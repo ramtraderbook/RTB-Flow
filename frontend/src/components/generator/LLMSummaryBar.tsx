@@ -10,7 +10,7 @@ const STOP_REASON_META: Record<string, any> = {
   budget_reservation_exhausted: { color: '#fbbf24', label: 'Presupuesto insuficiente para la próxima llamada', icon: '⚠', early: true, hint: 'El run se detuvo porque la reserva máxima de la próxima llamada excedería el presupuesto USD configurado.' },
   max_failures:     { color: '#f87171', label: 'Fallos consecutivos',        icon: '✕', early: true,  hint: 'El run se detuvo porque acumuló demasiados fallos seguidos (max_failures).' },
   patience_reached: { color: '#fbbf24', label: 'Sin mejora (patience)',      icon: '⚠', early: true,  hint: 'El run se detuvo porque no hubo mejora en el fitness por N iteraciones.' },
-  stopped:          { color: '#6b7280', label: 'Detenido externamente',      icon: '■', early: true,  hint: 'El run fue detenido manualmente antes de completarse.' },
+  stopped:          { color: '#94a3b8', label: 'Detenido externamente',      icon: '■', early: true,  hint: 'El run fue detenido manualmente antes de completarse.' },
   error:            { color: '#ef4444', label: 'Error fatal',                icon: '✕', early: true,  hint: 'El run se detuvo por un error no recuperable.' },
 }
 
@@ -33,7 +33,7 @@ const S: Record<string, any> = {
     alignItems: 'center',
     gap: 4,
   },
-  chipLabel: { color: '#6b7280', fontSize: 10 },
+  chipLabel: { color: '#94a3b8', fontSize: 12 },
   chipValue: (color) => ({ color, fontWeight: 'bold', fontSize: 12 }),
   dynamicAlert: {
     display: 'flex',
@@ -49,6 +49,20 @@ const S: Record<string, any> = {
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
+function unpricedRepair(iteration: any): boolean {
+  let audit = iteration?.llm_audit_json
+  if (typeof audit === 'string') {
+    try { audit = JSON.parse(audit) } catch { audit = null }
+  }
+  return [iteration?.unpriced_repair_timeouts, audit?.unpriced_repair_timeouts].some((value) => Number.isInteger(value) && value > 0)
+}
+
+function iterationCost(iteration: any): number | null {
+  if (unpricedRepair(iteration)) return null
+  const value = iteration?.cost_usd
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
 export default function LLMSummaryBar({ runStatus, iterations }: { runStatus?: any; iterations?: any[] }) {
   if (!runStatus) return null
 
@@ -61,7 +75,11 @@ export default function LLMSummaryBar({ runStatus, iterations }: { runStatus?: a
   const IN_PROGRESS_OUTCOMES = new Set(['backtesting', 'in_progress', 'prompting', 'validating'])
   const inProgress = iters.filter(i => IN_PROGRESS_OUTCOMES.has(i.outcome)).length
   const failed = total - passed - skipped - inProgress - (iters.length ? duplicates : 0)
-  const totalCost = iters.reduce((s, i) => s + (i.cost_usd || 0), 0)
+  const priced = iters.map(iterationCost)
+  const costIncomplete = priced.some((value) => value === null)
+  const totalCost = iters.length === 0 || costIncomplete ? null : priced.reduce((sum, value) => sum + (value ?? 0), 0)
+  const costTitle = iters.length === 0 ? 'sin iteraciones con costo' : costIncomplete ? 'costo incompleto: hay iteraciones sin precio' : undefined
+  const costText = totalCost === null ? '—' : `$${formatNumber(totalCost, 3)}`
   const totalTokens = iters.reduce((s, i) => s + (i.tokens_in || 0) + (i.tokens_out || 0), 0)
   const bestFitness = iters.length > 0
     ? Math.max(...iters.map(i => i.fitness_score ?? 0))
@@ -117,7 +135,7 @@ export default function LLMSummaryBar({ runStatus, iterations }: { runStatus?: a
       {/* SKIP */}
       <div style={S.chip}>
         <span style={S.chipLabel}>SKIP</span>
-        <span style={S.chipValue('#6b7280')}>{skipped}</span>
+        <span style={S.chipValue('#94a3b8')}>{skipped}</span>
       </div>
 
       {/* Best Fitness */}
@@ -133,7 +151,7 @@ export default function LLMSummaryBar({ runStatus, iterations }: { runStatus?: a
       {/* Cost */}
       <div style={S.chip}>
         <span style={S.chipLabel}>Cost</span>
-        <span style={S.chipValue('#fbbf24')}>${formatNumber(totalCost, 3)}</span>
+        <span title={costTitle} style={{ ...S.chipValue(totalCost === null ? '#94a3b8' : '#fbbf24'), fontVariantNumeric: 'tabular-nums' }}>{costText}</span>
       </div>
 
       {/* Tokens */}

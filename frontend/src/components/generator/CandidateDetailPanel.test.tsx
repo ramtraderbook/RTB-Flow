@@ -60,6 +60,22 @@ it.each([response({}, 500), response({ research: 'invalid', yaml: [], screening:
   expect(screen.queryByText('Registro de investigación')).not.toBeInTheDocument()
 })
 
+it('keeps the full-window action beside missing historical evidence', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => response(detail)))
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} badge="Validada" candidate={{ result_class: 'VALIDATED' }} />)
+  expect(await screen.findByText('Evidencia histórica no disponible')).toBeInTheDocument()
+  expect(screen.getByText('No es una aprobación de Replay de ventana completa.')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeEnabled()
+})
+
+it('keeps an independent full-window approval visible when historical metrics are missing', async () => {
+  const approved = { ...detail, fitness_json: { ...detail.fitness_json, replay_approval: { verdict: 'APPROVED', checks: [], date_from: '2026-03-01', date_to: '2026-03-10' } } }
+  vi.stubGlobal('fetch', vi.fn(async () => response(approved)))
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} badge="Validada" candidate={{ result_class: 'VALIDATED' }} />)
+  expect(await screen.findByText('Evidencia histórica no disponible')).toBeInTheDocument()
+  expect(screen.getByText('APROBADA · Replay completo')).toBeInTheDocument()
+})
+
 it('shows actual and legacy milestone windows in the Replay evidence', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => response(detail)))
   const view = render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} candidate={{ replay_trades: 12 }}

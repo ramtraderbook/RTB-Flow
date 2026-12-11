@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef } from 'react'
 import { fetchCapabilities } from '../../utils/runCapabilities'
+import { formatNumber } from '../../utils/format'
 import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
+import { formatElapsed, terminalElapsed } from './live/LiveKpis'
 
 const S: Record<string, any> = {
   wrap: {
@@ -145,11 +147,54 @@ function fmtDate(iso: any) {
   } catch { return iso }
 }
 
-function fmtElapsed(seconds: any) {
-  if (!seconds) return '—'
-  const m = Math.floor(seconds / 60)
-  const s = Math.round(seconds % 60)
-  return m > 0 ? `${m}m ${s}s` : `${s}s`
+function finiteCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function firstCount(...values: unknown[]): number | null {
+  for (const value of values) {
+    const count = finiteCount(value)
+    if (count != null) return count
+  }
+  return null
+}
+
+export const STAGE_TITLE = 'Terminadas incluyen fallos. Pasaron Cribado no son filas guardadas. Validada (clase) no es aprobación de ventana completa.'
+
+function plural(count: number, one: string, many: string): string {
+  return `${count.toLocaleString('es-AR')} ${count === 1 ? one : many}`
+}
+
+/** iterations_completed includes failures. candidates_count is saved rows, not passes. */
+export function stageSummary(run: any): string {
+  const finished = finiteCount(run?.iterations_completed)
+  const max = finiteCount(run?.max_iterations)
+  const generated = finished == null && run?.run_type !== 'llm' && !run?.lane ? finiteCount(run?.total_generated) : null
+  const passes = firstCount(run?.total_passed, run?.passed_count)
+  const validated = finiteCount(run?.validated_count)
+  const saved = finiteCount(run?.candidates_count)
+  const finishedLabel = finished == null
+    ? (generated == null ? 'terminadas: no disponible' : plural(generated, 'generada', 'generadas'))
+    : max != null ? `${finished.toLocaleString('es-AR')}/${max.toLocaleString('es-AR')} terminadas` : plural(finished, 'terminada', 'terminadas')
+  const passLabel = passes == null ? 'Pasaron Cribado: no disponible' : `Pasaron Cribado: ${passes.toLocaleString('es-AR')}`
+  const savedLabel = saved == null ? 'filas guardadas: no disponible' : plural(saved, 'fila guardada', 'filas guardadas')
+  const validatedLabel = validated == null ? 'validadas: no disponible' : plural(validated, 'validada (clase)', 'validadas (clase)')
+  return [finishedLabel, passLabel, savedLabel, validatedLabel].join(' · ')
+}
+
+export function costLabel(value: unknown): string {
+  return finiteCount(value) == null ? 'no disponible' : `${formatNumber(value as number, 3)} USD`
+}
+
+export function durationLabel(run: any): string {
+  const elapsed = finiteCount(run?.elapsed_seconds)
+  const start = Date.parse(run?.created_at)
+  const end = Date.parse(run?.completed_at)
+  const span = Number.isFinite(start) && Number.isFinite(end) && end >= start ? (end - start) / 1000 : null
+  if (elapsed != null && elapsed > 0) return formatElapsed(elapsed)
+  if (span != null && span > 0) return formatElapsed(span)
+  if (elapsed === 0 && span === 0) return formatElapsed(0)
+  return 'no disponible'
 }
 
 // Mismo contrato que loadStatus: sólo los estados terminales se muestran como
@@ -192,7 +237,11 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
   const rows: any[] = histTab === 'llm' ? (llmHistory || []) : (runHistory || []).map(enriched)
   const displayState = (run: any) => run.milestone_state || run.state || run.status
   const visibleRows = rows.filter(run => (histTab !== 'auto' || ['auto', 'combinator'].includes(run.run_type)) && (stateFilter === 'all' || displayState(run) === stateFilter))
-  const selectedRows = compared.map(id => [...(llmHistory || []), ...(runHistory || [])].find(run => run.run_id === id)).filter(Boolean)
+  const mergedRuns = new Map<string, any>()
+  for (const run of [...(runHistory || []), ...(llmHistory || [])]) {
+    if (run?.run_id) mergedRuns.set(run.run_id, { ...(mergedRuns.get(run.run_id) || {}), ...run })
+  }
+  const selectedRows = compared.map(id => mergedRuns.get(id)).filter(Boolean)
   const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('es-AR') : '—'
   const type = (run: any) => run.run_type === 'milestone' || run.lane === 'milestone' ? 'LLM · milestone' : getTypeMeta(run).label
   const statusLabel = (run: any) => ({ VALIDATED: 'Validada', COMPLETED_NO_VALIDATED_CANDIDATE: 'Sin candidata validada', FAILED: 'Rechazada', completed: 'Completada', started: 'En curso', running: 'En curso', generating: 'En curso', backtesting: 'En curso', GENERATING: 'En curso', SHORTLISTED: 'En curso', VALIDATING: 'En curso', paused: 'Pausada', stopped: 'Detenida', error: 'Fallida', failed: 'Fallida' }[displayState(run)] || displayState(run) || '—')
@@ -202,9 +251,9 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
     ['Inicio', run => fmtDate(run.created_at)], ['Fin', run => fmtDate(run.completed_at)],
     ['Estado / motivo', statusLabel],
     ['Iteraciones', run => run.iterations_completed != null && run.max_iterations != null ? `${number(run.iterations_completed)} / ${number(run.max_iterations)}` : number(run.iterations_completed ?? run.iters_total)],
-    ['Candidatas', run => number(run.candidates_count ?? (run.run_type === 'llm' ? null : run.total_generated))],
-    ['Validadas (Replay)', run => number(run.validated_count)],
-    ['Costo (USD)', run => number(run.total_cost_usd)], ['Duración', run => fmtElapsed(run.elapsed_seconds)],
+    ['Etapas', stageSummary],
+    ['Costo (USD)', run => costLabel(run.total_cost_usd)],
+    ['Duración', durationLabel],
   ]
 
   const handleLoad = async (run) => {
@@ -273,11 +322,11 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
           <button onClick={() => histTab === 'llm' ? useGeneratorStore.getState().loadLLMHistory() : loadHistory()}>Recargar</button>
           <button disabled={compared.length < 2 || compared.length > 4} onClick={() => setShowComparison(true)}>Comparar ({compared.length}/4)</button>
         </div>
-        {visibleRows.length === 0 ? <p className="gen-results-empty">{histTab === 'llm' && stateFilter === 'all' ? 'Sin runs LLM registrados' : 'Sin runs registrados aun'}</p> : <div className="gen-history-scroll"><table><thead><tr><th>Comparar</th><th>Run</th>{fields.slice(0, 8).map(([label]) => <th key={label}>{label}</th>)}<th>Acción</th></tr></thead><tbody>
+        {visibleRows.length === 0 ? <p className="gen-results-empty">{histTab === 'llm' && stateFilter === 'all' ? 'Sin runs LLM registrados' : 'Sin runs registrados aun'}</p> : <div className="gen-history-scroll"><table><thead><tr><th>Comparar</th><th>Run</th>{fields.map(([label]) => <th key={label}>{label}</th>)}<th>Acción</th></tr></thead><tbody>
           {visibleRows.map(run => <tr key={run.run_id} aria-selected={run.run_id === selectedRunId} onClick={() => handleLoad(run)}>
             <td><input type="checkbox" aria-label={`Comparar ${run.run_id}`} checked={compared.includes(run.run_id)} disabled={!compared.includes(run.run_id) && compared.length >= 4} onClick={event => event.stopPropagation()} onChange={event => { setShowComparison(false); setCompared(ids => event.target.checked ? [...ids, run.run_id] : ids.filter(id => id !== run.run_id)) }} /></td>
-            <td><button className="gen-history-link" onClick={event => { event.stopPropagation(); handleLoad(run) }}>{run.run_id}</button>{run.run_type === 'llm' && run.iters_passed != null && run.iters_total != null && <small>{number(run.iters_passed)}/{number(run.iters_total)} candidatas de Cribado</small>}{run.run_type !== 'llm' && <small>Modo: {run.mode?.toUpperCase() || '—'} | {number(run.total_passed)}/{number(run.total_tested)} pasaron</small>}<small>{fmtElapsed(run.elapsed_seconds)}</small></td>
-            {fields.slice(0, 8).map(([label, value], index) => <td key={label} className={index >= 5 ? 'gen-history-number' : undefined}>{index === 0 || index === 4 ? <span title={index === 4 ? run.terminal_reason || undefined : undefined} className={`gen-results-badge${index === 4 ? ` gen-history-status-${statusClass(run)}` : ''}`}>{value(run)}</span> : value(run)}</td>)}
+            <td><button className="gen-history-link" onClick={event => { event.stopPropagation(); handleLoad(run) }}>{run.run_id}</button>{run.run_type !== 'llm' && <small>Modo: {run.mode?.toUpperCase() || '—'} | {number(run.total_passed)}/{number(run.total_tested)} pasaron</small>}</td>
+            {fields.map(([label, value], index) => <td key={label} className={index >= 5 && label !== 'Etapas' ? 'gen-history-number' : undefined}>{index === 0 || index === 4 ? <span title={index === 4 ? run.terminal_reason || undefined : undefined} className={`gen-results-badge${index === 4 ? ` gen-history-status-${statusClass(run)}` : ''}`}>{value(run)}</span> : label === 'Etapas' ? <span title={STAGE_TITLE} style={{ display: 'inline-block', maxWidth: 280, whiteSpace: 'normal', lineHeight: 1.35 }}>{value(run)}</span> : value(run)}</td>)}
             <td><button aria-label={confirmDeleteId === run.run_id ? `Confirmar eliminación ${run.run_id}` : `Eliminar corrida ${run.run_id}`} title={confirmDeleteId === run.run_id ? 'Confirmar eliminacion' : `Eliminar corrida ${run.run_id}`} onClick={event => handleDelete(event, run.run_id)}>{confirmDeleteId === run.run_id ? 'Confirmar' : <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" /></svg>}</button></td>
           </tr>)}
         </tbody></table></div>}

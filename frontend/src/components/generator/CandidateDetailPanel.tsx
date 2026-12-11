@@ -99,6 +99,7 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
           <div>Holdout: {windowLabel(holdoutWindow)}</div>
           <div>Veredicto milestone: {badge ?? '—'}{reason ? ` · ${reason}` : ''}</div>
         </div>}
+        {(badge === 'Validada' || candidate?.result_class === 'VALIDATED') && replayMetrics?.profit_factor == null && replayMetrics?.profit_factor_haircut == null && candidate?.replay_pf == null && candidate?.replay_trades == null && windowLabel(holdoutWindow) === 'No disponible' && <div><p>Evidencia histórica no disponible</p><p>No es una aprobación de Replay de ventana completa.</p></div>}
         <ReplayApprovalPanel strategyId={validIdentity ? strategyId : null} runId={validIdentity ? detail.run_id : null} initialApproval={approval} />
       </section>
       {risk ? <SearchRiskCard risk={risk} /> : <div>Riesgo de búsqueda: sin evidencia disponible.</div>}

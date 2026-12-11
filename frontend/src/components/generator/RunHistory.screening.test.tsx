@@ -7,11 +7,13 @@ import { clearCapabilitiesCache } from '../../utils/runCapabilities'
 const initial = useGeneratorStore.getState()
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true); clearCapabilitiesCache() })
 
-it('labels LLM history counts as Cribado candidates', () => {
-  useGeneratorStore.setState({ runHistory: [{ run_id: 'llm_a', run_type: 'llm', iters_passed: 2, iters_total: 4 }], loadHistory: vi.fn() })
+it('does not rename an unscoped pass fraction as Cribado candidates', () => {
+  useGeneratorStore.setState({ runHistory: [{ run_id: 'llm_a', run_type: 'llm', iters_passed: 2, iters_total: 4, candidates_count: 2 }], loadHistory: vi.fn() })
   render(<RunHistory />)
   fireEvent.click(screen.getByRole('button', { name: /Historial de Runs/ }))
-  expect(screen.getByText(/2\/4 candidatas de Cribado/)).toBeInTheDocument()
+  expect(screen.queryByText(/candidatas de Cribado/)).not.toBeInTheDocument()
+  expect(screen.getByText(/Pasaron Cribado: no disponible/)).toBeInTheDocument()
+  expect(screen.getByText(/2 filas guardadas/)).toBeInTheDocument()
 })
 
 it.each([
