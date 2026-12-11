@@ -4,11 +4,12 @@ import { redactReservedWindowKeys } from './reservedWindowGuard'
 import { stateChrome, verdictChrome } from './campaignTheme'
 import { formatNumber } from '../../utils/formatNumber'
 import { tfColor } from '../../utils/colors'
+import { GATE_LABELS } from './gateLabels'
 
 const safe = (s: string | null | undefined) => s ? redactReservedWindowKeys(s).value : 'No disponible'
 const number = (n: number | null | undefined, decimals = 2, suffix = '') => typeof n === 'number' && Number.isFinite(n) ? formatNumber(n, decimals) + suffix : 'No disponible'
 const pnlClass = (n: number | null | undefined) => typeof n === 'number' && Number.isFinite(n) ? n > 0 ? 'campaign-positive' : n < 0 ? 'campaign-negative' : '' : ''
-const gateLabels: Record<string,string> = { optimization: 'OPT', approved_for_paper: 'PAPR', paper: 'PPR', testnet: 'TEST', approved_for_real: 'REAL', static: 'STAT', static_validation: 'STAT', smoke: 'SMK', semantic: 'SEM', semantic_verification: 'SEM', cribado: 'CRIB', replay: 'RPL', wfo: 'WFO', sensitivity: 'SENS', scenarios: 'SCN', latency: 'LAT', oos: 'OOS' }
+const gateLabels: Record<string,string> = { optimization: 'OPT', approved_for_paper: 'PAPR', paper: 'PPR', testnet: 'TEST', approved_for_real: 'REAL', static: 'STAT', static_validation: 'STAT', smoke: 'SMK', semantic: 'SEM', semantic_verification: 'SEM', cribado: 'CRIB', replay: 'RPL', wfo: 'WFO', true_wfo: GATE_LABELS.true_wfo, sensitivity: 'SENS', monte_carlo: GATE_LABELS.monte_carlo, scenarios: 'SCN', latency: 'LAT', oos: 'OOS' }
 function windowLabel(from: string | null, to: string | null) {
   const a = from?.match(/^(\d{4})-(\d{2})-(\d{2})$/), b = to?.match(/^(\d{4})-(\d{2})-(\d{2})$/)
   if (!a || !b) return 'No disponible'
