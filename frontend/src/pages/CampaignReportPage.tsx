@@ -5,6 +5,7 @@ import { useCandidateArtifacts } from '../components/campaign/useCampaignData'
 import StatusReportPanel from '../components/campaign/StatusReportPanel'
 import PerformanceReport from '../components/campaign/report/PerformanceReport'
 import StageInsights from '../components/campaign/report/StageInsights'
+import WfoPolicyPanel from '../components/campaign/report/WfoPolicyPanel'
 import { formatNumber } from '../utils/formatNumber'
 import { ACCENT, BORDER, PANEL, TEXT_PRIMARY, TEXT_SECONDARY, verdictChrome } from '../components/campaign/campaignTheme'
 import type { CSSProperties } from 'react'
@@ -18,6 +19,7 @@ const sections = [
   { id: 'balance', title: 'Balance' }, { id: 'metrics', title: 'Métricas' },
   { id: 'breakdowns', title: 'Desglose' }, { id: 'operation', title: 'Cómo opera' },
   { id: 'trades', title: 'Operaciones' }, { id: 'wfo', title: 'Walk-forward' },
+  { id: 'wfo-policy', title: 'Política WFO' },
   { id: 'sensitivity', title: 'Sensibilidad' }, { id: 'scenarios', title: 'Escenarios' },
   { id: 'oos', title: 'OOS' }, { id: 'history', title: 'Evidencia' },
 ]
@@ -73,6 +75,7 @@ function ReportBody({ campaignId, candidateId, search }: { campaignId: string; c
     {artifacts.performance.loading && <p role="status">Cargando rendimiento…</p>}
     {artifacts.performance.error && <ApiErrorBanner error={artifacts.performance.error} />}
     {!performanceMismatch && artifacts.performance.data && <PerformanceReport data={artifacts.performance.data} oosStatus={run.data?.oos_status} />}
+    <WfoPolicyPanel policy={(run.data as (typeof run.data & { wfo_policy?: Record<string, unknown> }))?.wfo_policy} />
     <StageInsights sensitivity={report.data?.stages.find(stage => stage.gate_id === 'sensitivity')} scenarios={report.data?.stages.find(stage => stage.gate_id === 'scenarios')} />
     <section id="report-history"><h2>Evidencia y límites de lectura</h2>
       <p><strong>Ausencia explícita, no ceros.</strong> Los datos no disponibles no representan resultados nulos ni aprobación.</p>
