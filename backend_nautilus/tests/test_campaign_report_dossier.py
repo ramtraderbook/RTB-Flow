@@ -3,6 +3,7 @@ import dataclasses
 import hashlib
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +39,91 @@ def _store(tmp_path, policy=None, *, seal=True):
     else:
         digest = None
     return store, digest
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_true_wfo_projects_verified_train_selection(tmp_path, monkeypatch, partial):
+    from backend_nautilus.analysis.optimization_grid import build_grid_plan
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+    from backend_nautilus.campaign import true_wfo
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.tests.test_campaign_true_wfo_driver import _stage_fixture, PROVENANCE
+    from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+
+    source = b'name: fixture\ncooldown_seconds: 300\nmax_daily_trades: 10\n'
+    axes = {'cooldown_seconds': {'step': 1, 'n_steps': 1}, 'max_daily_trades': {'step': 1, 'n_steps': 1}}
+    plan, _ = build_grid_plan(source, axes, 9, load_strategy=parse_strategy_dict)
+    declaration = {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}
+    params = json.dumps({'true_wfo': declaration, 'optimization': {'parameters': axes, 'max_points': 9, 'shortlist_k': 2}})
+    digest = hashlib.sha256(source).hexdigest()
+    folds = _stage_fixture(tmp_path, forward=18, grid=plan['points'])
+    for fold in folds:
+        legacy_ref = fold['legacy_train']['metrics']
+        legacy_metrics = json.loads(Path(legacy_ref['path']).read_bytes())
+        legacy_metrics.update(total_pnl_haircut=30, total_pnl_pct_haircut=30)
+        raw = json.dumps(legacy_metrics).encode()
+        Path(legacy_ref['path']).write_bytes(raw)
+        legacy_ref['sha256'] = hashlib.sha256(raw).hexdigest()
+        fold['forward_legacy']['sample']['train_pct'] = 30
+    economics = true_wfo.brief_trial_economics({})
+    for fold in folds:
+        fold['selection_identities'] = ([true_wfo.selection_identity(p, fold['train_window'], economics, 'cribado') for p in plan['points']]
+            + [true_wfo.selection_identity(p, fold['train_window'], economics, 'replay') for p in fold['points']])
+    evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d', yaml_sha256=digest,
+        plan_sha256=plan['plan_sha256'], folds=folds, initial_capital=500, read_bytes=lambda p: Path(p).read_bytes())
+    evidence.update(base_yaml_sha256=digest, engine_provenance=PROVENANCE,
+                    declaration_sha256=compute_params_sha256(json.dumps(declaration)))
+    if partial:
+        fold = folds[0]
+        ref = fold['legacy_train']['metrics']
+        metrics = json.loads(Path(ref['path']).read_bytes())
+        metrics['native_open_trades'] = 1
+        raw = json.dumps(metrics).encode()
+        Path(ref['path']).write_bytes(raw)
+        ref['sha256'] = hashlib.sha256(raw).hexdigest()
+        entries = list(fold['cribado'].values())
+        dispatches = []
+        for number, item in enumerate(entries, 1):
+            item['dispatch_id'] = number
+            dispatches.append({'dispatch_id': number, 'output_hashes': {'metrics': item['sha256']}})
+        for run in list(fold['train'].values()) + [fold['legacy_train'], fold['forward_native'], fold['forward_legacy']]:
+            number = len(dispatches) + 1
+            run['metrics']['dispatch_id'] = number
+            dispatches.append({'dispatch_id': number, 'output_hashes': {'metrics': run['metrics']['sha256'], 'trades': run['trades']['sha256']}})
+        fold['started_dispatches'] = dispatches
+        fold.pop('forward_native')
+        fold.pop('forward_legacy')
+        _, _, dsr = true_wfo.stage_dsr([], len(set(fold['selection_identities'])))
+        evidence.update(folds=[fold], partial=True, stopped_at={'fold': 0, 'stage': 'legacy_train'},
+                        reason='open position at forward window end (entry time not exported)',
+                        verdict='INCONCLUSIVE', aggregates={'native': 'INCONCLUSIVE', 'legacy': 'INCONCLUSIVE'}, dsr=dsr)
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'c')
+    _seed_candidate_at(db, 'c', 'd', 'MINTED', yaml_sha256=digest,
+                       owner_approval_ts_ms=1, approved_params_sha256=compute_params_sha256(params))
+    source_path = tmp_path / 'minted.yaml'
+    source_path.write_bytes(source)
+    store._conn.execute('UPDATE campaign_candidates SET params_json=?, yaml_path=? WHERE candidate_id=?', (params, str(source_path), 'd'))
+    store._conn.execute("INSERT INTO campaign_gate_results (campaign_id,candidate_id,gate_id,verdict,details_json,produced_at_ms) VALUES ('c','d','true_wfo',?,?,0)",
+                        (evidence['verdict'], json.dumps({'true_wfo_evidence': evidence})))
+    monkeypatch.setattr('backend_nautilus.campaign.machine.verify_true_wfo_gate', lambda *args: None)
+    report = build_candidate_status_report(store, campaign_id='c', candidate_id='d')
+    panel = next(s for s in report.stages if s.gate_id == 'true_wfo')
+    assert panel.integrity_checked
+    first = panel.details['folds'][0]
+    assert first['train_selection_verdict'] == 'PASS'
+    assert first['train'] == {'native': {'trades': 10, 'pnl_haircut': 20, 'objective': 20},
+                              'legacy': {'trades': 10, 'pnl_haircut': 30, 'objective': 30}}
+    assert 'forward_verdict' not in first
+    if partial:
+        assert first['forward'] == {}
+    else:
+        assert first['forward']['native']['pnl'] == 18
+    train_path = Path(folds[0]['train']['p0001']['metrics']['path'])
+    train_path.write_bytes(b'{}')
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='c', candidate_id='d')
+    store.close()
 
 
 def _policy():

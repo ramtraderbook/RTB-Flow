@@ -1202,7 +1202,7 @@ def _public_details(details, gate_id, verdict):
 def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, details, stored_verdict):
     """Rebuild the machine's approved bindings before projecting any fold data."""
     from backend_nautilus.campaign.authoring import compute_params_sha256
-    from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
+    from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration, objective
     from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, stability, brief_initial_capital, brief_trial_economics, pre_mint_base_yaml
     from backend_nautilus.analysis.optimization_grid import build_grid_plan
     from backend_nautilus.signals.strategy_loader import parse_strategy_dict
@@ -1258,10 +1258,23 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
             winner = fold['selection']['winner'] if fold['selection'] else None
             item = {'train_window': fold['train_window'], 'forward_window': fold['forward_window'],
                     'selected_point_id': winner['point_id'] if winner else None,
-                    'train_objective': winner['objective'] if winner else None, 'forward': {}}
+                    'train_objective': winner['objective'] if winner else None,
+                    'train_selection_verdict': fold['selection']['verdict'] if fold['selection'] else None,
+                    'train': {}, 'forward': {}}
             if winner:
                 point = points_by_id[winner['point_id']]
                 winners.append(dict(zip(axes, point['offsets'])))
+                for model, run in (('native', fold['train'][winner['point_id']]),
+                                   ('legacy', fold.get('legacy_train'))):
+                    if run is None:
+                        continue
+                    metrics = json.loads(verified_bytes[run['metrics']['path']])
+                    trades, pnl = metrics.get('total_trades'), metrics.get('total_pnl_haircut')
+                    item['train'][model] = {
+                        'trades': trades if type(trades) is int and trades >= 0 else None,
+                        'pnl_haircut': pnl if type(pnl) in (int, float) and math.isfinite(pnl) else None,
+                        'objective': objective(metrics, config['min_trades']),
+                    }
                 stopped = evidence.get('partial') is True and evidence['stopped_at']['fold'] == index
                 for model in (() if stopped else ('native', 'legacy')):
                     run = fold['forward_' + model]
