@@ -398,6 +398,10 @@ class StageRunStore:
             attempt = conn.execute('SELECT COALESCE(MAX(attempt),0)+1 FROM campaign_stage_runs WHERE candidate_id=? AND stage=?', (candidate_id, stage)).fetchone()[0]
             run_id = uuid.uuid4().hex
             conn.execute("INSERT INTO campaign_stage_runs (run_id,campaign_id,candidate_id,stage,plan_sha256,input_sha256,status,owner_id,owner_pid,owner_created_at,heartbeat_at_ms,lease_expires_at_ms,deadline_at_ms,attempt,created_at_ms) VALUES (?,?,?,?,?,?,'SPAWNING',?,?,?,?,?,?,?,?)", (run_id, campaign_id, candidate_id, stage, plan_sha256, input_sha256, owner_id, pid, identity.created_at, now, now + lease_ms, deadline_ms, attempt, now))
+            CampaignStore._append_event_on_connection(
+                conn, campaign_id=campaign_id, candidate_id=candidate_id,
+                kind='stage_started', stage=stage, payload={'attempt': attempt}, at_ms=now,
+                stage_run_id=run_id, dedup_key='stage_started:' + run_id)
             result = conn.execute('SELECT * FROM campaign_stage_runs WHERE run_id=?', (run_id,)).fetchone()
             return ClaimResult(dict(result), True, 'acquired')
 

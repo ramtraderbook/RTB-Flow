@@ -152,6 +152,22 @@ CREATE TABLE IF NOT EXISTS campaign_dispatch_ledger (
 );
 """
 
+CREATE_CAMPAIGN_EVENTS = """
+CREATE TABLE IF NOT EXISTS campaign_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version INTEGER NOT NULL DEFAULT 1,
+    campaign_id TEXT NOT NULL,
+    candidate_id TEXT,
+    stage_run_id TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('campaign_started','stage_started','stage_transition',
+        'verdict','engine_error','stall_detected','stall_cleared')),
+    stage TEXT,
+    payload_json TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    dedup_key TEXT UNIQUE
+);
+"""
+
 # Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
 # `database.py`), asi que el orden es cosmetico -- se conserva el orden
 # logico del DDL de design.md D-6.
@@ -168,6 +184,7 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGN_STAGE_RUNS_ACTIVE_INDEX,
     CREATE_CAMPAIGN_OPTIMIZATION_PROMOTIONS,
     CREATE_CAMPAIGN_DISPATCH_LEDGER,
+    CREATE_CAMPAIGN_EVENTS,
 )
 
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).

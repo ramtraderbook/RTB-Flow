@@ -48,6 +48,7 @@ from backend_nautilus.campaign.errors import (
 from backend_nautilus.campaign.schema import (
     CAMPAIGN_RECONCILE_TARGETS,
     CAMPAIGN_TABLES_DDL,
+    CREATE_CAMPAIGN_EVENTS,
 )
 
 _DEFAULT_BUSY_TIMEOUT_MS = 10000
@@ -154,6 +155,37 @@ class CampaignStore:
         for table, added_columns in CAMPAIGN_RECONCILE_TARGETS:
             self._reconcile_columns(table, added_columns)
         self._conn.commit()
+
+    def append_event(self, *, campaign_id: str, candidate_id: str | None, kind: str,
+                     stage: str | None, payload: dict, at_ms: int,
+                     stage_run_id: str | None = None, dedup_key: str | None = None) -> int:
+        """Append a versioned event using the caller's transaction, if any."""
+        return self._append_event_on_connection(
+            self._conn, campaign_id=campaign_id, candidate_id=candidate_id, kind=kind,
+            stage=stage, payload=payload, at_ms=at_ms, stage_run_id=stage_run_id, dedup_key=dedup_key)
+
+    @staticmethod
+    def _append_event_on_connection(conn, *, campaign_id, candidate_id, kind, stage,
+                                    payload, at_ms, stage_run_id=None, dedup_key=None):
+        if not isinstance(payload, dict) or type(at_ms) is not int:
+            raise ValueError('invalid event payload or timestamp')
+        encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False)
+        conn.execute(CREATE_CAMPAIGN_EVENTS)
+        cursor = conn.execute(
+            'INSERT INTO campaign_events (campaign_id,candidate_id,stage_run_id,kind,stage,payload_json,at_ms,dedup_key) '
+            'VALUES (?,?,?,?,?,?,?,?)',
+            (campaign_id, candidate_id, stage_run_id, kind, stage, encoded, at_ms, dedup_key))
+        return cursor.lastrowid
+
+    def list_events(self, campaign_id: str) -> list[dict]:
+        """List events in durable insertion order."""
+        rows = self._conn.execute('SELECT * FROM campaign_events WHERE campaign_id=? ORDER BY id', (campaign_id,))
+        result = []
+        for row in rows:
+            event = dict(row)
+            event['payload'] = json.loads(event.pop('payload_json'))
+            result.append(event)
+        return result
 
     def record_dispatch_started(self, campaign_id: str, candidate_id: str, stage: str,
                                 dispatch_type: str, trial_identity: str, trial_class: str,
@@ -589,6 +621,9 @@ class CampaignStore:
                     gate_result_id,
                 ),
             )
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='stage_transition', stage=None,
+                              payload={'from_state': from_state, 'to_state': to_state}, at_ms=ts_ms)
             self._conn.execute("COMMIT;")
         except BaseException as exc:
             # CUALQUIER excepcion durante el cuerpo transaccional -- incluido
@@ -689,6 +724,10 @@ class CampaignStore:
                     artifact_sha256, details_json, produced_at_ms,
                 ),
             )
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='engine_error' if verdict == 'ENGINE_ERROR' else 'verdict',
+                              stage=gate_id, payload={'verdict': verdict, 'gate_result_id': cursor.lastrowid},
+                              at_ms=produced_at_ms)
             self._conn.execute("COMMIT;")
             return cursor.lastrowid
         except BaseException as exc:
@@ -785,6 +824,12 @@ class CampaignStore:
             )
             if before_commit is not None:
                 before_commit(self._conn, gate_result_id)
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='verdict', stage=gate_id,
+                              payload={'verdict': verdict, 'gate_result_id': gate_result_id}, at_ms=produced_at_ms)
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='stage_transition', stage=gate_id,
+                              payload={'from_state': from_state, 'to_state': to_state}, at_ms=ts_ms)
             self._conn.execute("COMMIT;")
             return gate_result_id
         except BaseException as exc:
@@ -844,6 +889,9 @@ class CampaignStore:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                 (campaign_id, candidate_id, from_state, to_state, ts_ms, actor, reason),
             )
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='stage_transition', stage=None,
+                              payload={'from_state': from_state, 'to_state': to_state}, at_ms=ts_ms)
             self._conn.execute("COMMIT;")
         except BaseException as exc:
             self._conn.execute("ROLLBACK;")
@@ -939,6 +987,9 @@ class CampaignStore:
             )
             if binding is not None:
                 self._attach_link(config_id, campaign_id, candidate_id)
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='campaign_started', stage=None, payload={}, at_ms=created_at_ms,
+                              dedup_key='campaign_started:' + campaign_id)
             self._conn.execute("COMMIT;")
         except BaseException as exc:
             self._conn.execute("ROLLBACK;")

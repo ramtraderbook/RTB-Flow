@@ -57,6 +57,7 @@ _NOT_A_PLAIN_READ_METHOD = frozenset({
     "close",
     "read_snapshot",  # Transaction ownership only; yields the same store, no data.
     "ensure_schema",
+    "append_event",
     "compare_and_swap_transition",
     "record_dispatch_started",
     "record_dispatch_output_hashes",
@@ -83,6 +84,7 @@ _EXPECTED_READ_METHODS = frozenset({
     "list_transitions",
     "list_gate_results",
     "list_dispatches",
+    "list_events",
     "get_dispatch_output_hashes",
     "list_campaigns",
     "list_candidates_for_campaign",
@@ -347,6 +349,7 @@ _READ_METHOD_ARGS = {
     "list_transitions": ("cand1",),
     "list_gate_results": ("cand1",),
     "list_dispatches": ("camp1",),
+    "list_events": ("camp1",),
     "get_dispatch_output_hashes": (2,),
     "list_campaigns": (),
     "list_candidates_for_campaign": ("camp1",),
