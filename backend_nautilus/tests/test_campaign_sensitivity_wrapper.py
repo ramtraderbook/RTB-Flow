@@ -5,6 +5,93 @@ from types import SimpleNamespace
 from scripts.run_campaign_sensitivity import execute
 
 
+def test_cli_missing_passthrough_reports_error(tmp_path, monkeypatch, capsys):
+    import sys
+    from scripts import run_campaign_sensitivity as wrapper
+    monkeypatch.setattr(wrapper, 'ChildBinding', lambda: SimpleNamespace(run=lambda argv: None))
+    monkeypatch.setattr(sys, 'argv', ['wrapper', '--candidate-yaml', str(tmp_path / 'candidate.yaml'),
+        '--oat-json', '{}', '--is-from', '2026-02-01', '--is-to', '2026-02-28',
+        '--dsr-min', '0.5', '--out-dir', str(tmp_path / 'out')])
+    assert wrapper.main() == 2
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == 'ERROR: missing --input passthrough\n'
+
+
+def test_cli_rejects_bad_passthrough_and_window(tmp_path, monkeypatch, capsys):
+    import sys
+    from scripts import run_campaign_sensitivity as wrapper
+    replay = tmp_path / 'replay'
+    replay.mkdir()
+    (replay / 'metrics.json').write_text('{"date_from":"2026-01-01","date_to":"2026-03-01"}')
+    monkeypatch.setattr(wrapper, 'ChildBinding', lambda: SimpleNamespace(run=lambda argv: None))
+    base = ['wrapper', '--candidate-yaml', str(tmp_path / 'candidate.yaml'), '--oat-json', '{}',
+            '--is-from', '2026-02-01', '--is-to', '2026-02-28', '--dsr-min', '0.5', '--out-dir', str(tmp_path / 'out')]
+    for tail, message in [(['--input', str(replay), '--bad', 'x'], 'disallowed passthrough flag: --bad'),
+                          (['--input'], 'passthrough flag missing value'),
+                          (['--input', str(replay), '--input', str(replay)], 'duplicate passthrough flag'),
+                          (['--input', str(tmp_path / 'missing')], 'cannot read input results metrics.json'),
+                          (['--input', str(replay)], 'input results window outside the IS window')]:
+        monkeypatch.setattr(sys, 'argv', base + tail)
+        assert wrapper.main() == 2
+        captured = capsys.readouterr()
+        assert captured.out == ''
+        assert captured.err == f'ERROR: {message}\n'
+
+
+def test_cli_remaining_failures(tmp_path, monkeypatch, capsys):
+    import sys
+    from scripts import run_campaign_sensitivity as wrapper
+    source = tmp_path / 'candidate.yaml'
+    source.write_text('name: sample\n')
+    replay = tmp_path / 'replay'
+    replay.mkdir()
+    (replay / 'metrics.json').write_text('{"date_from":"2026-02-01","date_to":"2026-02-28"}')
+    base = ['wrapper', '--candidate-yaml', str(source), '--oat-json', '{}', '--is-from', '2026-02-01',
+            '--is-to', '2026-02-28', '--dsr-min', '0.5']
+    out = tmp_path / 'out'
+    state = {'case': ''}
+    def run(argv):
+        if argv[1].endswith('run_robustness.py'):
+            if state['case'] == 'child':
+                return SimpleNamespace(returncode=7)
+            (out / 'robustness.json').write_text(json.dumps({'run': {'strategy': '' if state['case'] == 'name' else 'sample'}}))
+            return SimpleNamespace(returncode=0)
+        if state['case'] == 'replay':
+            return SimpleNamespace(returncode=9)
+        directory = __import__('pathlib').Path(argv[argv.index('--output') + 1])
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'metrics.json').write_text('{}' if state['case'] == 'metrics' else json.dumps({'strategy_yaml_sha256': 'hash', 'date_from': '2026-02-01', 'date_to': '2026-02-28'}))
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(wrapper, 'ChildBinding', lambda: SimpleNamespace(run=run))
+    monkeypatch.setattr(wrapper, 'SensitivityGate', lambda *a: SimpleNamespace(evaluate=lambda *a, **k: SimpleNamespace(verdict=wrapper.Verdict.PASS)))
+    monkeypatch.setattr(wrapper, 'build_plan', lambda *a: ({'plan_sha256': 'plan', 'points': [{'point_id': 'p', 'yaml_sha256': 'hash'}]}, {'p': b'yaml'}))
+    identities = iter(['first', 'second'])
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *a: next(identities) if state['case'] == 'identity' else 'first')
+    monkeypatch.setattr(wrapper, 'evaluate_oat', lambda *a, **k: {})
+    cases = [('output', 2, 'missing --out-dir or --output'), ('child', 1, 'robustness child failed with exit 7'),
+             ('name', 1, 'robustness result missing strategy name'), ('fraction', 1, 'invalid --oat-min-robust-fraction'),
+             ('unsafe', 2, 'unsafe strategy filename'), ('replay', 1, 'replay child failed with exit 9'),
+             ('metrics', 1, 'replay metrics do not match point YAML or IS window'),
+             ('identity', 1, 'replay identity changed while points were replaying')]
+    for case, code, message in cases:
+        state['case'] = case
+        current_source = tmp_path / 'unsafe-name.yaml' if case == 'unsafe' else source
+        if case == 'unsafe':
+            current_source.write_text('name: sample\n')
+        argv = base.copy()
+        argv[argv.index('--candidate-yaml') + 1] = str(current_source)
+        if case != 'output':
+            argv += ['--out-dir', str(out), '--input', str(replay)]
+        if case == 'fraction':
+            argv += ['--oat-min-robust-fraction', '2']
+        monkeypatch.setattr(sys, 'argv', argv)
+        assert wrapper.main() == code
+        captured = capsys.readouterr()
+        assert captured.out == ''
+        assert captured.err == f'ERROR: {message}\n'
+
+
 def test_wrapper_resume_and_dsr(tmp_path):
     source = tmp_path / 'candidate.yaml'
     source.write_bytes(b'name: sample\ncooldown_seconds: 10\n')
