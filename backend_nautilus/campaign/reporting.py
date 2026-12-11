@@ -1208,7 +1208,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
         points_by_id = {point['point_id']: point for point in plan['points']}
         axes = list(config['parameters'])
         trials = set()
-        for fold in evidence['folds']:
+        for index, fold in enumerate(evidence['folds']):
             trials.update(fold['selection_identities'])
             winner = fold['selection']['winner'] if fold['selection'] else None
             item = {'train_window': fold['train_window'], 'forward_window': fold['forward_window'],
@@ -1217,7 +1217,8 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
             if winner:
                 point = points_by_id[winner['point_id']]
                 winners.append(dict(zip(axes, point['offsets'])))
-                for model in (() if 'started_dispatches' in fold else ('native', 'legacy')):
+                stopped = evidence.get('partial') is True and evidence['stopped_at']['fold'] == index
+                for model in (() if stopped else ('native', 'legacy')):
                     run = fold['forward_' + model]
                     sample = run['sample']
                     metrics = json.loads(verified_bytes[run['metrics']['path']])
@@ -1389,15 +1390,14 @@ def build_candidate_status_report(
                         raise ValueError('stage artifact differs from recorded evidence')
                 except (ValueError, TypeError, UnicodeError) as exc:
                     raise ReportIntegrityError('invalid true WFO stage artifact') from exc
-            if details.get('true_wfo_evidence', {}).get('partial') is True:
-                from backend_nautilus.campaign.contracts import GateResult
-                from backend_nautilus.campaign.machine import verify_true_wfo_gate
-                try:
-                    verify_true_wfo_gate(store, GateResult(gate_id=gate_id, campaign_id=campaign_id,
-                        candidate_id=candidate_id, verdict=Verdict(stored_verdict), artifact_path=row['artifact_path'],
-                        artifact_sha256=row['artifact_sha256'], details=details, produced_at_ms=row['produced_at_ms']))
-                except Exception as exc:
-                    raise ReportIntegrityError('invalid true WFO partial dispatch evidence') from exc
+            from backend_nautilus.campaign.contracts import GateResult
+            from backend_nautilus.campaign.machine import verify_true_wfo_gate
+            try:
+                verify_true_wfo_gate(store, GateResult(gate_id=gate_id, campaign_id=campaign_id,
+                    candidate_id=candidate_id, verdict=Verdict(stored_verdict), artifact_path=row['artifact_path'],
+                    artifact_sha256=row['artifact_sha256'], details=details, produced_at_ms=row['produced_at_ms']))
+            except Exception as exc:
+                raise ReportIntegrityError('invalid true WFO dispatch evidence') from exc
             true_wfo_public = _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate_row,
                                                        details, stored_verdict)
             integrity_checked = True

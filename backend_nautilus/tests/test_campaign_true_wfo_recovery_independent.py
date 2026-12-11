@@ -295,3 +295,88 @@ def test_library_recovers_after_owner_death_with_real_stage_store(inputs, monkey
                 selection['trial_identity'], 'selection', 10)
             store.record_dispatch_outcome(ident, 'ENGINE_ERROR', 10)
         assert projection(store._conn, 'c') == counts
+
+
+@pytest.mark.parametrize('case', ['cross_fold', 'completed_marker', 'negative_complete', 'negative_partial'])
+def test_recovery_refuses_forged_fold_and_id_anchors(env, monkeypatch, case):
+    from datetime import date
+    wrapper = sys.modules[WrapperRunner.__module__].wrapper
+    execute = wrapper.execute
+    if case in ('cross_fold', 'completed_marker'):
+        def altered(args, backtest):
+            def child(command):
+                result = backtest(command)
+                get = lambda flag: command[command.index(flag) + 1]
+                if ('--legacy-bar-exits' in command and get('--from') == '2026-01-06'
+                        and (date.fromisoformat(get('--to')) - date.fromisoformat(get('--from'))).days == 9):
+                    path = Path(get('--output'), 'metrics.json')
+                    metrics = json.loads(path.read_bytes())
+                    metrics['native_open_trades'] = 1
+                    path.write_text(json.dumps(metrics))
+                return result
+            return execute(args, child)
+        monkeypatch.setattr(wrapper, 'execute', altered)
+    original = checkpoint.apply_gate_result
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('interrupted')))
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(incomplete_cribado=case == 'negative_partial'), [])
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    progress = artifact.with_name('progress.json')
+    evidence = json.loads(artifact.read_bytes())
+    store = env[2]
+    if case in ('cross_fold', 'completed_marker'):
+        assert evidence['stopped_at'] == {'fold': 1, 'stage': 'legacy_train'}
+    if case == 'cross_fold':
+        previous, stopped = evidence['folds']
+        ref = previous['forward_native']['metrics']
+        stopped['started_dispatches'][-2] = {'dispatch_id': ref['dispatch_id'],
+                                              'output_hashes': store.get_dispatch_output_hashes(ref['dispatch_id'])}
+    elif case == 'completed_marker':
+        evidence['folds'][0]['started_dispatches'] = []
+    else:
+        fold = evidence['folds'][0]
+        ref = next(iter(fold['cribado'].values()))
+        old = ref['dispatch_id']
+        ref['dispatch_id'] = -1
+        if case == 'negative_partial':
+            next(r for r in fold['started_dispatches'] if r['dispatch_id'] == old)['dispatch_id'] = -1
+        store._conn.execute('UPDATE campaign_dispatch_ledger SET dispatch_id=-1 WHERE dispatch_id=?', (old,))
+        store._conn.commit()
+    artifact.write_text(json.dumps(evidence))
+    before = artifact.read_bytes(), progress.read_bytes()
+    rows = [dict(row) for row in store.list_dispatches('c')]
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    result = run(env, lambda *args, **kwargs: pytest.fail('must not dispatch'), [])
+    assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
+    assert ('identity' if case != 'completed_marker' else 'partial dispatches') in result['error']
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
+    assert [dict(row) for row in store.list_dispatches('c')] == rows
+    assert not store.list_gate_results('d')
+
+
+def test_complete_inconclusive_report_refuses_negative_dispatch_id(env):
+    import hashlib
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    from backend_nautilus.campaign.reporting import build_candidate_status_report, build_run_report
+    store = env[2]
+    prior = store.record_gate_evidence_only(campaign_id='c', candidate_id='d', gate_id='prior_wfo',
+        verdict='PASS', artifact_path=None, artifact_sha256=None, details_json='{}', produced_at_ms=1)
+    store._conn.execute('INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,ts_ms,actor,gate_result_id) VALUES (?,?,?,?,?,?,?)',
+                        ('c', 'd', 'REPLAY_PASSED', 'WFO_PASSED', 1, 'test', prior))
+    store._conn.commit()
+    run(env, WrapperRunner(low_forward=True), [])
+    row = store.list_gate_results('d')[-1]
+    artifact = Path(row['artifact_path'])
+    evidence = json.loads(artifact.read_bytes())
+    next(iter(evidence['folds'][0]['cribado'].values()))['dispatch_id'] = -1
+    artifact.write_text(json.dumps(evidence))
+    details = json.loads(row['details_json'])
+    details['true_wfo_evidence'] = evidence
+    store._conn.execute('UPDATE campaign_gate_results SET details_json=?, artifact_sha256=? WHERE id=?',
+                        (json.dumps(details), hashlib.sha256(artifact.read_bytes()).hexdigest(), row['id']))
+    store._conn.commit()
+    before = artifact.read_bytes(), artifact.with_name('progress.json').read_bytes()
+    for report in (build_candidate_status_report, build_run_report):
+        with pytest.raises(ReportIntegrityError):
+            report(store, campaign_id='c', candidate_id='d')
+    assert (artifact.read_bytes(), artifact.with_name('progress.json').read_bytes()) == before

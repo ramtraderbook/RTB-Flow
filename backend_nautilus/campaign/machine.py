@@ -189,13 +189,19 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
     from backend_nautilus.campaign.true_wfo import selection_identity
 
     rows = {row['dispatch_id']: row for row in store.list_dispatches(gate_result.campaign_id)}
+    if (evidence.get('partial') is True
+            and evidence.get('stopped_at', {}).get('fold') != len(evidence['folds']) - 1):
+        raise ValueError('invalid partial stop')
     approved = {point['point_id']: point for point in grid}
     seen = set()
     def check(ref, point, window, kind, trial_class, trades=None):
         dispatch_id = ref.get('dispatch_id')
         if type(dispatch_id) is not int or dispatch_id in seen:
             raise ValueError('missing or invalid dispatch identity reference')
+        if dispatch_id <= 0:
+            raise ValueError('missing dispatch identity row')
         seen.add(dispatch_id)
+        fold_seen.add(dispatch_id)
         row = rows.get(dispatch_id)
         if row is None:
             raise ValueError('missing dispatch identity row')
@@ -221,7 +227,11 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
         if store.get_dispatch_output_hashes(dispatch_id) != hashes:
             raise ValueError('dispatch replay identity mismatch or unanchored')
 
-    for fold in evidence['folds']:
+    for index, fold in enumerate(evidence['folds']):
+        fold_seen = set()
+        if ('started_dispatches' in fold and (evidence.get('partial') is not True
+                or evidence.get('stopped_at', {}).get('fold') != index)):
+            raise ValueError('invalid partial dispatches')
         train_window, forward_window = fold['train_window'], fold['forward_window']
         for point_id, ref in fold['cribado'].items():
             check(ref, approved[point_id], train_window, 'cribado', 'selection')
@@ -236,11 +246,15 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
                     check(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'])
         for ref in fold.get('started_dispatches', []):
             dispatch_id = ref['dispatch_id']
+            if type(dispatch_id) is not int or dispatch_id <= 0:
+                raise ValueError('missing dispatch identity row')
             row = rows.get(dispatch_id)
             if row is None or store.get_dispatch_output_hashes(dispatch_id) != ref['output_hashes']:
                 raise ValueError('partial dispatch output seal mismatch')
-            if dispatch_id in seen:
+            if dispatch_id in fold_seen:
                 continue
+            if dispatch_id in seen:
+                raise ValueError('partial forward identity mismatch')
             if not selection or selection['verdict'] != 'PASS':
                 raise ValueError('unexpected partial dispatch')
             payload = json.loads(row['trial_identity'])
@@ -255,6 +269,7 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
             if payload != expected:
                 raise ValueError('partial forward identity mismatch')
             seen.add(dispatch_id)
+            fold_seen.add(dispatch_id)
 
 
 def verify_true_wfo_gate(store, gate_result):

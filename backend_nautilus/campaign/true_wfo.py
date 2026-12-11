@@ -403,6 +403,8 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
         for index, (fold, windows) in enumerate(zip(folds, expected['fold_windows'])):
             stopped = partial and index == len(folds) - 1
             stage = evidence['stopped_at']['stage'] if stopped else None
+            if not stopped and 'started_dispatches' in fold:
+                return reject('invalid partial dispatches')
             if stopped:
                 refs = fold['started_dispatches']
                 if (not isinstance(refs, list) or not refs
