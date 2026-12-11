@@ -78,6 +78,106 @@ def test_real_replay_condition_exit_exports_boundary_decision(tmp_path, monkeypa
         engine.dispose()
 
 
+def test_real_replay_open_at_boundary_preserves_eod_decision(tmp_path, monkeypatch):
+    from backend_nautilus.tests import test_depth_strategy_replay_e2e as fixture
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+    engine, strat, _, instrument = fixture._build(tmp_path, 'passive_absorption_active', 'PassiveAbsorptionActor')
+    path = tmp_path / 'depth_e2e.yaml'
+    yaml = path.read_text(encoding='utf-8').replace('context_invalidation: true',
+                                                    'context_invalidation: false, max_hold_seconds: 86400')
+    path.write_text(yaml, encoding='utf-8')
+    try:
+        entry = _GRID_MS - 600000
+        books, trades = fixture._qualified(instrument, 'passive_absorption_active', entry)
+        fixture._feed(engine, instrument, books=books, trades=trades)
+        fixture._feed(engine, instrument, bars=[fixture._bar(instrument, entry)],
+                      trades=[fixture._tick(instrument, entry + 1000)])
+        fixture._feed(engine, instrument, trades=[fixture._tick(instrument, _GRID_MS - 38)],
+                      bars=[fixture._bar(instrument, _GRID_MS)])
+        assert strat._native_open_trade is not None
+        engine.end()
+        rows = strat.native_trades_for_metrics()
+        assert len(rows) == 1
+        assert rows[0]['exit_reason'] == 'END_OF_DATA'
+        assert rows[0]['pnl_net'] is None
+        assert rows[0]['exit_decision_ms'] == fixture.BASE_MS + _GRID_MS
+        assert rows[0]['funding_windows'][-1]['timestamp_ms'] == fixture.BASE_MS + _GRID_MS
+    finally:
+        engine.dispose()
+
+
+def test_end_of_data_native_close_exports_boundary_decision(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(strategies_dir='backend/signals/strategies',
+        registry=RegistryAdapter(), backtest_config=BacktestConfig(strategy_file=''),
+        execution_mode='nautilus_trade_fill'))
+    strat._native_submitted_client_ids.add('entry')
+    strat.on_order_filled(SimpleNamespace(ts_event=1_000_000_000, client_order_id='entry',
+        order_id='entry-order', position_id='pos', order_side='BUY', last_px=60000.0,
+        last_qty=0.007, commission=0.0))
+    strat._current_position = SimpleNamespace()
+    strat._instrument_id = 'BTCUSDT-PERP.BINANCE'
+    strat._last_bar_close_ms = strat._last_eval_ms = _GRID_MS
+    strat._last_bar_close_price = 60000.0
+    strat._accrue_funding(_bar(_GRID_MS - 1, 60000))
+    strat._accrue_funding(_bar(_GRID_MS, 60000))
+    fill_ns = (_GRID_MS - 38) * 1_000_000
+    def fill_close(*args):
+        strat.on_order_filled(SimpleNamespace(ts_event=fill_ns, client_order_id='exit',
+            order_id='exit-order', position_id='pos', order_side='SELL', last_px=60000.0,
+            last_qty=0.007, commission=0.0))
+        strat.on_position_closed({'position_id': 'pos', 'realized_pnl': 0.0,
+                                  'price': 60000.0, 'ts_event': fill_ns})
+    strat.close_all_positions = Mock(side_effect=fill_close)
+    strat.on_stop()
+    exported = strat.native_trades_for_metrics()[0]
+    assert exported['exit_reason'] == 'end_of_data_force_close'
+    assert exported['exit_fill_time_ms'] == _GRID_MS - 38
+    assert exported['exit_decision_ms'] == _GRID_MS
+    assert exported['funding_windows'][0]['timestamp_ms'] == _GRID_MS
+
+
+def test_end_of_data_stashed_max_hold_keeps_boundary_decision(monkeypatch):
+    from types import SimpleNamespace
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(strategies_dir='backend/signals/strategies',
+        registry=RegistryAdapter(), backtest_config=BacktestConfig(strategy_file=''),
+        execution_mode='nautilus_trade_fill'))
+    strat._native_submitted_client_ids.add('entry')
+    strat.on_order_filled(SimpleNamespace(ts_event=1_000_000_000, client_order_id='entry',
+        order_id='entry-order', position_id='pos', order_side='BUY', last_px=60000.0,
+        last_qty=0.007, commission=0.0))
+    strat._last_bar_close_ms = strat._last_eval_ms = _GRID_MS
+    strat._accrue_funding(_bar(_GRID_MS - 1, 60000))
+    strat._accrue_funding(_bar(_GRID_MS, 60000))
+    strat._native_ledger_trade_pending_close = strat._native_open_trade
+    strat._native_open_trade = None
+    strat._current_position = None
+    strat._pending_native_exit_reason = 'max_hold_time'
+    strat.on_stop()
+    fill_ns = (_GRID_MS - 38) * 1_000_000
+    strat.on_order_filled(SimpleNamespace(ts_event=fill_ns, client_order_id='exit',
+        order_id='exit-order', position_id='pos', order_side='SELL', last_px=60000.0,
+        last_qty=0.007, commission=0.0))
+    strat.on_position_closed({'position_id': 'pos', 'realized_pnl': 0.0,
+                              'price': 60000.0, 'ts_event': fill_ns})
+    exported = strat.native_trades_for_metrics()[0]
+    assert exported['exit_reason'] == 'max_hold_time'  # retain the existing reason
+    assert exported['exit_decision_ms'] == _GRID_MS
+    assert exported['funding_windows'][0]['timestamp_ms'] == _GRID_MS
+
+
 def test_three_window_export_sum_is_exact(monkeypatch):
     rates = iter((0.0001, 0.000083, 0.000083))
     monkeypatch.setattr(funding_rates, "table_meta", lambda: {"rows": 3})

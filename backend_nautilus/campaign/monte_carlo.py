@@ -162,7 +162,7 @@ def _adapt(trades, metrics, brief):
             terminal = _epoch_ms(terminal_trade['exit_time'])
             fill = terminal_trade.get('exit_fill_time_ms')
             decision = terminal_trade.get('exit_decision_ms')
-            condition_reasons = ('max_hold_time', 'exit_condition', 'context_invalidation', 'tape_exhaustion')
+            condition_reasons = ('max_hold_time', 'exit_condition', 'context_invalidation', 'tape_exhaustion', 'end_of_data_force_close')
             bracket_reasons = ('stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop')
             reason = terminal_trade.get('exit_reason')
             coverage_end = terminal

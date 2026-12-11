@@ -707,12 +707,36 @@ def test_bar_close_decision_controls_funding_eligibility(monkeypatch):
         adapted, _ = _adapt([{**trade, **changes}], metrics, {})
         assert 'funding_windows' not in adapted[0], changes
         assert adapted[0]['funding_exposure_error']
+    eod = {**trade, 'exit_reason': 'end_of_data_force_close'}
+    adapted, _ = _adapt([eod], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
     bracket = {**trade, 'exit_reason': 'stop_loss', 'exit_decision_ms': None,
                'funding_windows': [{**window, 'exit_timing': 'ambiguous_bracket'}]}
     metrics['funding_ambiguous_charged'] = 1
     adapted, _ = _adapt([bracket], metrics, {})
     assert 'funding_windows' not in adapted[0]
     assert adapted[0]['funding_exposure_error'] == 'settlement after verified exit eligibility time'
+
+
+def test_end_of_replay_boundary_funding_is_eligible(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    boundary = _epoch_ms('2026-09-02T00:00:00Z')
+    window = dict(timestamp_ms=boundary, side=1.0, quantity=1.0, mark_price=100.0,
+                  notional=100.0, rate=0.001, cash_flow=-0.1)
+    trade = dict(direction='LONG', entry_time='2026-09-01T23:00:00Z',
+                 exit_time='2026-09-01T23:59:59.962Z', exit_fill_time_ms=boundary-38,
+                 exit_decision_ms=boundary, exit_reason='max_hold_time', entry_price=100,
+                 exit_price=110, entry_quantity=1.0, position_size_usdt=100, entry_fee=0.02,
+                 exit_fee=0.055, pnl_gross=10, pnl_net=9.825, accrued_funding=-0.1,
+                 funding_windows=[window])
+    metrics = dict(maker_fees_pct=0.02, fees_pct=0.05, slippage_pct=0,
+                   total_trades=1, date_from='2026-09-01', date_to='2026-09-01')
+    adapted, _ = _adapt([trade], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
 
 
 def test_funding_stress_evaluation_uses_verified_replay_windows(tmp_path, monkeypatch):

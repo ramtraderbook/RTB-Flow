@@ -723,6 +723,15 @@ class YAMLSignalStrategy(Strategy):
 
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
+        # Preserve the final bar-close decision on rows that are still open
+        # while the native backtest stops. Do not infer this for closed rows.
+        if self._sim is None and not self._config.live_mode:
+            final_bar = getattr(self, '_last_bar_close_ms', None)
+            if final_bar is not None and final_bar > 0:
+                for trade in (getattr(self, '_native_open_trade', None),
+                              getattr(self, '_native_ledger_trade_pending_close', None)):
+                    if trade is not None and trade.get('status') == 'OPEN':
+                        trade['eod_exit_decision_ms'] = int(final_bar)
         if self._sim is not None and self._sim.position_open:
             close_price = self._sim.current_price
             if not close_price or close_price <= 0:
@@ -788,7 +797,7 @@ class YAMLSignalStrategy(Strategy):
                     "reason": "end_of_data_force_close",
                     "intended_price": intended_price,
                     "exit_price": None,
-                    "intended_time": self._last_eval_ms,
+                    "intended_time": self._last_bar_close_ms if self._last_bar_close_ms > 0 else self._last_eval_ms,
                     "close_pct": 100.0,
                     "source": "on_stop",
                 }
@@ -1095,9 +1104,9 @@ class YAMLSignalStrategy(Strategy):
                     "exit_time": exit_time,
                     "exit_fill_time_ms": (int(trade["exit_fill_time"]) // 1_000_000
                                           if trade.get("exit_fill_time") is not None else None),
-                    "exit_decision_ms": (int(trade["exit_intended_time"])
-                                         if trade.get("exit_reason") in ("max_hold_time", "exit_condition", "context_invalidation", "tape_exhaustion")
-                                         and trade.get("exit_intended_time") is not None else None),
+                    "exit_decision_ms": (int(trade.get("exit_intended_time") if trade.get("exit_intended_time") is not None else trade["eod_exit_decision_ms"])
+                                         if trade.get("exit_reason") in ("max_hold_time", "exit_condition", "context_invalidation", "tape_exhaustion", "end_of_data_force_close", "END_OF_DATA")
+                                         and (trade.get("exit_intended_time") is not None or trade.get("eod_exit_decision_ms") is not None) else None),
                     "exit_price": trade.get("exit_price"),
                     "exit_intended_price": trade.get("exit_intended_price"),
                     "exit_fill_delta": self._native_price_delta(
