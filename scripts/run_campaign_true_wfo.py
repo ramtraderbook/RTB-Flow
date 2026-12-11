@@ -90,6 +90,16 @@ def execute(args, runner=None):
         if not budget_admitted(len(plan['points']), declaration['budget_margin'], args.run_timeout_s):
             raise ValueError(f"true WFO budget exceeded: projected {estimate_budget(len(plan['points']), declaration['budget_margin']):.1f}s exceeds --run-timeout-s {args.run_timeout_s}s")
         identity = replay_identity(args.is_from, args.is_to)
+        selection_plan_digest = None
+        if candidate is not None and getattr(args, 'plan_digest', None):
+            from backend_nautilus.approval.optimization_checkpoint import plan_digest
+            supplied = args.plan_digest
+            window = (args.is_from, args.is_to)
+            if supplied == plan_digest(plan['plan_sha256'], window, identity, candidate['approved_params_sha256']):
+                normalized = json.loads(candidate['params_json'])
+                normalized['true_wfo']['budget_margin'] = 0.0
+                budget_free_approval = compute_params_sha256(json.dumps(normalized))
+                selection_plan_digest = plan_digest(plan['plan_sha256'], window, identity, budget_free_approval)
         from backend_nautilus.campaign.true_wfo import brief_initial_capital, brief_trial_economics
         economics = brief_trial_economics(brief if brief is not None else {'execution': {
             k: v for k, v in {'capital': args.capital, 'leverage': args.leverage}.items() if v is not None}})
@@ -126,6 +136,10 @@ def execute(args, runner=None):
             if context[0] is not None:
                 trial = json.loads(identity_json)
                 trial['plan_digest'] = getattr(args, 'plan_digest', None) or plan['plan_sha256']
+                if selection_plan_digest is not None:
+                    trial['plan_bound'] = True
+                    trial['grid_plan_sha256'] = plan['plan_sha256']
+                    trial['selection_plan_digest'] = selection_plan_digest
                 trial['replay_identity'] = identity
                 trial['exit_model'] = {None: None, 'native_bracket': 'native',
                                        'bar_close_heuristic': 'legacy_bar_exits'}[exit_model]

@@ -45,7 +45,7 @@ def _bind_progress(evidence, points, declaration):
     bindings = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': evidence['yaml_sha256'],
         'plan_sha256': evidence['plan_sha256'], 'base_yaml_sha256': evidence['base_yaml_sha256'],
         'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
-        'economics': true_wfo.brief_trial_economics({}), 'initial_capital': 500,
+        'economics': true_wfo.brief_trial_economics({}), 'initial_capital': 500.0,
         'engine_provenance': PROVENANCE, 'replay_identity': 'identity'}
     evidence['replay_identity'] = 'identity'
     evidence['progress_identity'] = json.dumps({'points': points, 'declaration': declaration,

@@ -335,6 +335,9 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
     def reject(reason):
         return False, None, reason
 
+    def same_json(left, right):
+        return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
     try:
         if not isinstance(evidence, dict) or not isinstance(expected, dict) or evidence.get('rule') != 'true-wfo-v1':
             return reject('invalid evidence')
@@ -363,6 +366,7 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 or len({p['point_id'] for p in grid}) != len(grid)):
             return reject('invalid approved grid')
         approved = {p['point_id']: p['yaml_sha256'] for p in grid}
+        approved_points = {p['point_id']: p for p in grid}
         folds = evidence['folds']
         partial = evidence.get('partial') is True
         if (not isinstance(folds, list) or len(expected['fold_windows']) != 3
@@ -395,7 +399,7 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             returns = forward_returns([load(record['forward_native']['trades']) for record in folds[:-1]
                                        if record['selection']['verdict'] == 'PASS'], initial_capital)
             _, _, dsr = stage_dsr(returns, len(set(identities)))
-            if (evidence.get('dsr') != dsr
+            if (not same_json(evidence.get('dsr'), dsr)
                     or evidence.get('aggregates') != {'native': 'INCONCLUSIVE', 'legacy': 'INCONCLUSIVE'}):
                 return reject('partial aggregate mismatch')
             return True, 'INCONCLUSIVE', ''
@@ -424,6 +428,10 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             points = fold['points']
             if (not isinstance(points, list) or len({p['point_id'] for p in points}) != len(points)
                     or any(approved.get(p['point_id']) != p['yaml_sha256'] for p in points)
+                    or any('offsets' in approved_points[p['point_id']] and
+                           (not isinstance(p.get('offsets'), list)
+                            or any(type(offset) is not int for offset in p['offsets'])
+                            or p['offsets'] != approved_points[p['point_id']]['offsets']) for p in points)
                     or set(fold['train']) != {p['point_id'] for p in points}
                     or set(fold['cribado']) != set(approved)):
                 return reject('approved grid mismatch')
@@ -487,7 +495,7 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 train[point['point_id']] = {'metrics_bytes': raw, 'metrics_sha256': run['metrics']['sha256']}
             selection = select_train(eligible, train, min_trades=expected['min_trades'])
             if stage == 'train':
-                if (eligible or selection != fold['selection'] or selection['verdict'] != 'INCONCLUSIVE'
+                if (eligible or not same_json(selection, fold['selection']) or selection['verdict'] != 'INCONCLUSIVE'
                         or evidence.get('reason') != selection['reason'] or len(refs) != len(grid) + len(points)):
                     return reject('invalid partial selection')
                 expected_refs = ([{'dispatch_id': ref.get('dispatch_id'), 'output_hashes': {'metrics': ref['sha256']}} for ref in fold['cribado'].values()]
@@ -495,7 +503,7 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 if any(ref not in refs for ref in expected_refs):
                     return reject('partial selection dispatch mismatch')
                 return verified_partial()
-            if selection != fold['selection'] or selection['verdict'] not in ('PASS', 'FAIL'):
+            if not same_json(selection, fold['selection']) or selection['verdict'] not in ('PASS', 'FAIL'):
                 return reject('selection mismatch or incomplete')
             if selection['verdict'] == 'FAIL':
                 continue
@@ -545,14 +553,14 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 sample = {'trades': metrics['total_trades'], 'train_pct': training['total_pnl_pct_haircut'],
                           'forward_pct': metrics['total_pnl_pct_haircut'], 'open_beyond_bound': False}
                 if (not isinstance(run.get('sample'), dict)
-                        or type(run['sample'].get('trades')) is not int or sample != run['sample']):
+                        or type(run['sample'].get('trades')) is not int or not same_json(sample, run['sample'])):
                     return reject('sample mismatch')
         if (not isinstance(evidence.get('dsr'), dict)
                 or any(type(evidence['dsr'].get(k)) is not int for k in ('n_trials', 'n_returns'))):
             return reject('invalid counts')
         derived = build_stage_evidence(**{key: evidence[key] for key in bindings}, folds=reconstructed_folds,
                                        initial_capital=initial_capital, read_bytes=verified_bytes.__getitem__)
-        if (evidence.get('dsr') != derived['dsr'] or evidence.get('aggregates') != derived['aggregates']
+        if (not same_json(evidence.get('dsr'), derived['dsr']) or evidence.get('aggregates') != derived['aggregates']
                 or evidence.get('verdict') != derived['verdict']):
             return reject('verdict mismatch')
         return True, derived['verdict'], ''

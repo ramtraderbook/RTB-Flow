@@ -165,6 +165,42 @@ def _attempts(conn, campaign_id):
                row['produced_at_ms'], int(complete))
 
 
+def _verified_cost_plans(conn, campaigns):
+    """Derive budget-neutral plan identities only from independently bound rows."""
+    from backend_nautilus.approval.optimization_checkpoint import plan_digest
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+
+    plans = {}
+    for campaign in campaigns:
+        cid = campaign['campaign_id']
+        rows = conn.execute('''SELECT d.trial_identity, c.params_json, c.approved_params_sha256,
+                              p.is_from, p.is_to FROM campaign_dispatch_ledger d
+                              JOIN campaign_candidates c ON c.candidate_id=d.candidate_id AND c.campaign_id=d.campaign_id
+                              JOIN campaigns p ON p.campaign_id=d.campaign_id
+                              WHERE d.campaign_id=? AND d.stage='true_wfo' ''', (cid,))
+        for row in rows:
+            try:
+                payload = json.loads(row['trial_identity'])
+                if payload.get('plan_bound') is not True:
+                    continue
+                grid, replay, actual = (payload[k] for k in ('grid_plan_sha256', 'replay_identity', 'plan_digest'))
+                if not all(isinstance(value, str) and value for value in (grid, replay, actual)):
+                    continue
+                approval = row['approved_params_sha256']
+                if compute_params_sha256(row['params_json']) != approval:
+                    continue
+                window = (row['is_from'], row['is_to'])
+                if plan_digest(grid, window, replay, approval) != actual:
+                    continue
+                params = json.loads(row['params_json'])
+                params['true_wfo']['budget_margin'] = 0.0
+                neutral = compute_params_sha256(json.dumps(params))
+                plans[(cid, actual)] = plan_digest(grid, window, replay, neutral)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+    return plans
+
+
 def projection(conn, campaign_id):
     """Calculate the same projection from atomic evidence without writing in read snapshots."""
     campaigns = conn.execute('''SELECT p.campaign_id FROM campaigns p
@@ -172,6 +208,7 @@ def projection(conn, campaign_id):
         WHERE p.is_from <= target.is_to AND p.is_to >= target.is_from
         ORDER BY p.campaign_id''', (campaign_id,)).fetchall()
     sources = {}
+    cost_plans = _verified_cost_plans(conn, campaigns)
     historical = list(_attempts(conn, campaign_id))
     identities = {attempt[3] for attempt in historical}
     stages = {stage: {attempt[3] for attempt in historical if attempt[4] == stage}
@@ -199,9 +236,16 @@ def projection(conn, campaign_id):
                     if row['stage'] == 'optimization':
                         payload.pop('plan_digest', None)
                     elif row['stage'] == 'true_wfo':
-                        # Output binding and dual exit models validate a dispatch;
-                        # they are not new selection configurations.
-                        for key in ('exit_model', 'replay_identity', 'output_hashes', 'output_hashes_json'):
+                        # Only a producer-verified bound plan can substitute for
+                        # the Replay identity. Unknown/historical bindings keep it.
+                        bound = payload.pop('plan_bound', None) is True
+                        payload.pop('grid_plan_sha256', None)
+                        payload.pop('selection_plan_digest', None)
+                        budget_free = cost_plans.get((cid, payload.get('plan_digest'))) if bound else None
+                        if budget_free is not None:
+                            payload['plan_digest'] = budget_free
+                            payload.pop('replay_identity', None)
+                        for key in ('exit_model', 'output_hashes', 'output_hashes_json'):
                             payload.pop(key, None)
                 identity = _digest(payload)
             else:

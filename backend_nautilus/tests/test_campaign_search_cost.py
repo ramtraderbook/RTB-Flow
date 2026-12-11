@@ -49,15 +49,27 @@ def test_true_wfo_retries_ignore_exit_model_and_provenance_without_changing_dsr(
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
     _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.approval.optimization_checkpoint import plan_digest
+    params = {'optimization': {'parameters': {'cooldown_seconds': {'step': 1, 'n_steps': 1}},
+                               'max_points': 3, 'shortlist_k': 2},
+              'true_wfo': {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}}
+    raw = json.dumps(params)
+    approved = compute_params_sha256(raw)
+    store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=? WHERE candidate_id=?',
+                        (raw, approved, 'cand1'))
+    store._conn.commit()
+    plan = plan_digest('grid', ('2026-01-01', '2026-04-30'), 'replay-context', approved)
     base = json.loads(dispatch_trial_identity('same', '2026-02-01', '2026-02-10', {'execution': {'capital': 1000}}))
-    base.update(dispatch_type='replay', point_id='p0000', plan_digest='plan')
+    base.update(dispatch_type='replay', point_id='p0000', plan_digest=plan,
+                plan_bound=True, grid_plan_sha256='grid', selection_plan_digest='producer-metadata')
     old = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(base), 'selection', 1)
     store.record_dispatch_outcome(old, 'ENGINE_ERROR', 2)
     before = projection(store._conn, 'camp1')
     returns = [0.01, -0.02, 0.03, -0.01, 0.02]
     dsr_before = stage_dsr(returns, before['selection_trials'])
     for i, role in enumerate(('native', 'legacy_bar_exits')):
-        value = {**base, 'exit_model': role, 'replay_identity': f'version-{i}',
+        value = {**base, 'exit_model': role, 'replay_identity': 'replay-context',
                  'output_hashes': {'metrics': str(i) * 64}}
         did = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(value), 'selection', 3 + i)
         store.record_dispatch_outcome(did, 'PASS', 5 + i)
@@ -82,6 +94,28 @@ def test_true_wfo_row_without_additive_fields_keeps_historical_identity(tmp_path
     before = projection(store._conn, 'camp1')['selection_trials']
     store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', identity, 'selection', 2)
     assert projection(store._conn, 'camp1')['selection_trials'] == before == 1
+    store.close()
+
+
+def test_true_wfo_projection_never_undercounts_unbound_replay_contexts(tmp_path):
+    from backend_nautilus.campaign.search_cost import projection
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    distinct = set()
+    for replay in ('r1', 'r2'):
+        for point in ('p0', 'p1'):
+            for day in ('01', '02'):
+                for capital in (500, 1000):
+                    value = {'yaml_sha256': point, 'point_id': point, 'dispatch_type': 'replay',
+                             'window_from': '2026-02-' + day, 'window_to': '2026-02-10',
+                             'execution_config': {'capital': capital}, 'plan_digest': 'same-grid-fallback',
+                             'replay_identity': replay, 'exit_model': 'native'}
+                    distinct.add((replay, point, day, capital))
+                    for role in ('native', 'legacy_bar_exits'):
+                        store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay',
+                            json.dumps({**value, 'exit_model': role}), 'selection', 1)
+    assert projection(store._conn, 'camp1')['selection_trials'] >= len(distinct)
     store.close()
 
 

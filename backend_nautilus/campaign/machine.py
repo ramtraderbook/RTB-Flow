@@ -218,11 +218,14 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
         if payload.pop('exit_model', 'missing') != exit_model:
             raise ValueError('dispatch exit model identity mismatch')
         payload.pop('plan_digest', None)
+        payload.pop('plan_bound', None)
+        payload.pop('grid_plan_sha256', None)
+        payload.pop('selection_plan_digest', None)
         if trial_class == 'selection':
             expected = json.loads(selection_identity(point, window, economics, kind))
         else:
             expected = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
-        if payload != expected:
+        if json.dumps(payload, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
             raise ValueError('dispatch trial identity mismatch')
         hashes = {'metrics': ref['sha256']}
         if trades is not None:
@@ -270,12 +273,15 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
                     or payload.pop('point_id', None) != winner['point_id']):
                 raise ValueError('partial forward identity mismatch')
             payload.pop('plan_digest', None)
+            payload.pop('plan_bound', None)
+            payload.pop('grid_plan_sha256', None)
+            payload.pop('selection_plan_digest', None)
             model = payload.pop('exit_model', None)
             if model not in ('native', 'legacy_bar_exits') or model in forward_models:
                 raise ValueError('partial forward identity mismatch')
             forward_models.append(model)
             expected = json.loads(dispatch_trial_identity(winner['yaml_sha256'], *forward_window, {'execution': economics}))
-            if payload != expected:
+            if json.dumps(payload, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
                 raise ValueError('partial forward identity mismatch')
             seen.add(dispatch_id)
             fold_seen.add(dispatch_id)
@@ -327,12 +333,23 @@ def verify_true_wfo_gate(store, gate_result):
         raise ValueError('replay identity mismatch')
     progress_identity = json.loads(evidence['progress_identity'])
     progress_bindings = progress_identity['bindings']
+    def same_json(left, right):
+        return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+    progress_declaration = progress_identity.get('declaration')
+    progress_points = progress_identity.get('points')
+    if (not isinstance(progress_declaration, dict)
+            or any(type(progress_declaration.get(k)) is not type(declaration[k]) for k in declaration)
+            or not isinstance(progress_points, list)
+            or any(not isinstance(p, dict) or ('offsets' in p and
+                   (not isinstance(p['offsets'], list) or any(type(offset) is not int for offset in p['offsets'])))
+                   for p in progress_points)):
+        raise ValueError('progress identity mismatch')
     if (progress_bindings.get('replay_identity') != current_replay
-            or progress_identity.get('points') != plan['points']
-            or progress_identity.get('declaration') != declaration
+            or not same_json(progress_identity.get('points'), plan['points'])
+            or not same_json(progress_identity.get('declaration'), declaration)
             or progress_identity.get('is_window') != [campaign['is_from'], campaign['is_to']]
-            or any(progress_bindings.get(k) != expected[k] for k in ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256', 'base_yaml_sha256', 'shortlist_policy', 'min_trades', 'economics', 'engine_provenance'))
-            or progress_bindings.get('initial_capital') != brief_initial_capital(json.loads(campaign['brief_json']))):
+            or any(not same_json(progress_bindings.get(k), expected[k]) for k in ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256', 'base_yaml_sha256', 'shortlist_policy', 'min_trades', 'economics', 'engine_provenance'))
+            or not same_json(progress_bindings.get('initial_capital'), brief_initial_capital(json.loads(campaign['brief_json'])))):
         raise ValueError('progress identity mismatch')
     _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
     if any(type(fold['holding_bound_days']) is not int or fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):

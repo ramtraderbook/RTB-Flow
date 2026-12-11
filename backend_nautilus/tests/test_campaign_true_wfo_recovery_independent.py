@@ -461,6 +461,123 @@ def test_invalid_role_or_numeric_field_fails_closed(env, monkeypatch, bad):
     assert not store.list_gate_results('d')
 
 
+@pytest.mark.parametrize('bad', [True, 0.0, '0'])
+def test_fold_grid_offset_requires_integer(env, monkeypatch, bad):
+    original = checkpoint.apply_gate_result
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('interrupted')))
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(), [])
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    progress = artifact.with_name('progress.json')
+    evidence = json.loads(artifact.read_bytes())
+    evidence['folds'][1]['points'][0]['offsets'][0] = bad
+    artifact.write_text(json.dumps(evidence))
+    before = artifact.read_bytes(), progress.read_bytes()
+    result = run(env, lambda *args, **kwargs: pytest.fail('must not dispatch'), [])
+    assert result == {'status': 'BLOCKED', 'state': 'WFO_PASSED',
+                      'error': 'true WFO evidence recovery failed: approved grid mismatch'}
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
+    assert not env[2].list_gate_results('d')
+
+
+@pytest.mark.parametrize('route', [('declaration', 'holding_bound_days'), ('declaration', 'purge_days'),
+                                  ('declaration', 'embargo_days'), ('points', 0, 'offsets', 0)])
+@pytest.mark.parametrize('kind', ['bool', 'float', 'string'])
+def test_progress_identity_numeric_type_is_strict(env, monkeypatch, route, kind):
+    original = checkpoint.apply_gate_result
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('interrupted')))
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(), [])
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    progress = artifact.with_name('progress.json')
+    evidence, journal = json.loads(artifact.read_bytes()), json.loads(progress.read_bytes())
+    identity = json.loads(journal['identity'])
+    target = identity
+    for key in route[:-1]:
+        target = target[key]
+    value = target[route[-1]]
+    target[route[-1]] = {'bool': bool(value), 'float': float(value), 'string': str(value)}[kind]
+    journal['identity'] = json.dumps(identity, sort_keys=True, separators=(',', ':'))
+    evidence['progress_identity'] = journal['identity']
+    artifact.write_text(json.dumps(evidence))
+    progress.write_text(json.dumps(journal))
+    before = artifact.read_bytes(), progress.read_bytes()
+    result = run(env, lambda *args, **kwargs: pytest.fail('must not dispatch'), [])
+    assert result == {'status': 'BLOCKED', 'state': 'WFO_PASSED',
+                      'error': 'true WFO evidence recovery failed: progress identity mismatch'}
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
+    assert not env[2].list_gate_results('d')
+
+
+def test_existing_campaign_dsr_and_cost_are_unchanged(env):
+    from backend_nautilus.campaign.reporting import build_candidate_status_report, build_run_report
+    store = env[2]
+    assert run(env, WrapperRunner(), [])['state'] == 'TRUE_WFO_PASSED'
+    panel = next(stage for stage in build_candidate_status_report(store, campaign_id='c', candidate_id='d').stages
+                 if stage.gate_id == 'true_wfo')
+    assert panel.details['dsr'] == {'n_trials': 15, 'n_returns': 30, 'dsr': 1.0}
+    cost = build_run_report(store, campaign_id='c', candidate_id='d').search_cost
+    assert (cost['selection_trials'], cost['validation_runs']) == (15, 9)
+
+
+def test_budget_margin_only_does_not_add_selection_trials(env):
+    from backend_nautilus.campaign.search_cost import projection
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.tests.test_campaign_driver import _seed_campaign, _seed_candidate_at
+    from backend_nautilus.tests.test_campaign_true_wfo_checkpoint import SOURCE
+    store = env[2]
+    assert run(env, WrapperRunner(), [])['state'] == 'TRUE_WFO_PASSED'
+    before = projection(store._conn, 'c')
+    approved = store.get_candidate_full('d')
+    params = json.loads(approved['params_json'])
+    params['true_wfo']['budget_margin'] = 0.2
+    raw = json.dumps(params)
+    _seed_campaign(env[1], 'another')
+    _seed_candidate_at(env[1], 'another', 'other', 'WFO_PASSED', yaml_sha256=approved['yaml_sha256'],
+                       owner_approval_ts_ms=1, approved_params_sha256=compute_params_sha256(raw))
+    store._conn.execute('UPDATE campaign_candidates SET params_json=?, yaml_path=? WHERE candidate_id=?',
+                        (raw, approved['yaml_path'], 'other'))
+    store._conn.commit()
+    result = checkpoint.run_checkpoint(store=store, db_path=env[1], campaign_id='another', candidate_id='other',
+        config_id='config', config={'version_id': approved['yaml_sha256']}, base_yaml=SOURCE,
+        staging_root=env[0] / 'staging', results_root=env[0] / 'results', staged_name='second_candidate',
+        runner=WrapperRunner(), timestamp=6, actor='test', preflight=lambda: None,
+        claim_run=lambda digest: (None, lambda ok: None), run_timeout_s=50000)
+    assert result['state'] == 'TRUE_WFO_PASSED'
+    after = projection(store._conn, 'c')
+    assert after['selection_trials'] == before['selection_trials'] == 15
+    assert after['validation_runs'] == before['validation_runs'] + 9 == 18
+
+
+def test_fallback_grid_digest_preserves_distinct_replay_trials(env, monkeypatch):
+    from backend_nautilus.campaign import oat_policy
+    from backend_nautilus.campaign.search_cost import projection
+    wrapper = sys.modules[WrapperRunner.__module__].wrapper
+    source = env[0] / 'engine-fixture' / 'scripts' / 'run_backtest_nautilus.py'
+    source.parent.mkdir(parents=True)
+    source.write_text('# engine one\n')
+    def identity(start, end):
+        return compute_replay_identity(start, end, project_root=source.parents[1])
+    for module in checkpoint, oat_policy, wrapper:
+        monkeypatch.setattr(module, 'replay_identity', identity)
+    execute = wrapper.execute
+    def without_digest(args, child):
+        args.plan_digest = None
+        return execute(args, child)
+    monkeypatch.setattr(wrapper, 'execute', without_digest)
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('interrupted')))
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(), [])
+    assert (projection(env[2]._conn, 'c')['selection_trials'], projection(env[2]._conn, 'c')['validation_runs']) == (15, 9)
+    source.write_text('# engine two\n')
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(), [])
+    counts = projection(env[2]._conn, 'c')
+    assert (counts['selection_trials'], counts['validation_runs']) == (30, 18)
+
+
 def test_complete_inconclusive_report_refuses_negative_dispatch_id(env):
     import hashlib
     from backend_nautilus.campaign.errors import ReportIntegrityError
