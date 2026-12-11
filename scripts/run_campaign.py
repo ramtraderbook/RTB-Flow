@@ -1,10 +1,7 @@
 """Library intake, parameter checkpoint and bounded execution; no financial approval."""
 import argparse
 import json
-import logging
-import re
 import sqlite3
-import threading
 import sys
 import time
 from pathlib import Path
@@ -89,72 +86,7 @@ def approve_checkpoint(db, config_id, campaign_id, candidate_id, params_path, ex
                 yaml_sha256=expected_hash, approved_params_sha256=params_hash, state=state)
 
 
-def recommend_wfo(brief):
-    """Use read-only preflight readers and the longest continuous validated IS segment."""
-    from backend_nautilus.campaign import preflight
-    from backend_nautilus.campaign.wfo_tf_policy import resolve_wfo_policy
-    from backend_nautilus.backtest import cache as cache_module
-    from backend_nautilus.backtest.actor_planner import native_engine_selection
-    selection = sorted(native_engine_selection())
-    plan = cache_module.actor_plan_with_imbalance_warmup(cache_module.default_actor_plan_metadata(), enabled=False, lookback_days=0)
-    context = cache_module.resolve_nautilus_cache_context(symbol='btcusdt', execution_mode='compat_fixed_slippage', actor_plan=plan)
-    start, end = brief['is_from'], brief['is_to']
-    days = list(preflight._days(start, end))
-    if not days:
-        raise ValueError('invalid IS window')
-    agg = preflight._coverage(start, end)
-    stale_dates = set()
-    stale_count = 0
-    owner = threading.get_ident()
-    class StaleFilter(logging.Filter):
-        def filter(self, record):
-            nonlocal stale_count
-            message = record.getMessage()
-            if record.thread == owner and message.startswith('Stale cache artifact rejected for nautilus_native:'):
-                stale_count += 1
-                match = re.search(r'date=(\d{4}-\d{2}-\d{2})\b.*stale_fields=\[([^]]*)\]', message)
-                if match and "'code_hash'" in match.group(2):
-                    stale_dates.add(match.group(1))
-                return False
-            return True
-    logger = logging.getLogger(cache_module.__name__)
-    stale_filter = StaleFilter()
-    logger.addFilter(stale_filter)
-    try:
-        cache = preflight._cache(start, end)
-    finally:
-        logger.removeFilter(stale_filter)
-        if stale_count:
-            logger.warning('Cribado cache: rejected %d stale artifacts (%d dates with code_hash mismatch)', stale_count, len(stale_dates))
-    oi = preflight._oi_coverage(start, end)
-    if (not isinstance(agg.get('complete'), bool) or not isinstance(agg.get('missing_days'), list)
-            or not isinstance(cache.get('uncovered_dates'), list) or not isinstance(oi, list)):
-        raise ValueError('coverage unavailable')
-    missing = set(agg['missing_days']) | set(cache['uncovered_dates']) | set(oi)
-    available = {day for day, _ in days}
-    if not missing <= available or agg['complete'] != (not agg['missing_days']):
-        raise ValueError('inconsistent coverage')
-    best = current = []
-    for day, _ in days:
-        if day in missing:
-            current = []
-        else:
-            current = current + [day]
-            if len(current) > len(best):
-                best = current
-    if not best:
-        result = resolve_wfo_policy(brief['timeframe'], usable_is_days=0)
-    else:
-        result = resolve_wfo_policy(brief['timeframe'], is_from=start, is_to=end,
-                                    coverage_from=best[0], coverage_to=best[-1])
-    result['cribado_engine_selection'] = selection
-    result['cribado_code_hash'] = context.code_hash
-    if available and set(cache['uncovered_dates']) == available and stale_dates >= available:
-        result['reason'] = ('cribado cache stale for engine selection ' + (','.join(selection) or 'python')
-                            + '; set RTB_NATIVE_ENGINE like scripts/start_lab.cmd')
-    return result
-
-
+from backend_nautilus.campaign.preflight import recommend_wfo
 def _positive_int(value):
     number = int(value)
     if number <= 0:

@@ -1154,6 +1154,9 @@ class CampaignDriver:
                 details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
             return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
         if gate_id == "wfo":
+            from backend_nautilus.campaign.stage_runs import wfo_policy_binding, attach_wfo_policy_binding
+            binding = (wfo_policy_binding(json.loads(self._store.get_campaign_full(ctx.campaign_id)['brief_json']))
+                       if self._store is not None else None)
             recovered = getattr(self, '_recovered_wfo', None)
             native_inputs = replace(stage_inputs, wfo_json_path=recovered['native']['artifact_path'], wfo_workers=None) if recovered else stage_inputs
             native = await self._evaluate_wfo(ctx, native_inputs, poll_interval_s)
@@ -1172,15 +1175,21 @@ class CampaignDriver:
                 refs = {name: {'artifact_path': result.artifact_path, 'artifact_sha256': result.artifact_sha256,
                                'source_path': result.details['source_path']}
                         for name, result in (('native', native), ('legacy', legacy))}
+                refs = attach_wfo_policy_binding(refs, binding)
                 ref = 'dual-wfo-recovery-v1:' + json.dumps(refs, sort_keys=True, separators=(',', ':'))
-                if _verified_wfo_recovery(ref, self._active_run['input_sha256']):
+                if _verified_wfo_recovery(ref, self._active_run['input_sha256'], binding):
                     self._stage_runs.set_dual_wfo_output(self._active_run['run_id'], self._owner_id, refs)
             models = {name: {**result.to_plain_dict(), 'verdict': result.verdict.value,
                              'artifact_path': result.artifact_path, 'artifact_sha256': result.artifact_sha256}
                       for name, result in (('native', native), ('legacy', legacy))}
-            from backend_nautilus.campaign.stage_runs import verify_dual_pair
+            models = attach_wfo_policy_binding(models, binding)
+            from backend_nautilus.campaign.stage_runs import verify_dual_pair, _verified_wfo_recovery
             try:
                 verify_dual_pair(gate_id, models)
+                if binding is not None:
+                    ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))
+                    if not _verified_wfo_recovery(ref, ctx.minted_yaml_sha256, binding):
+                        raise ValueError('WFO policy binding or bounds mismatch')
                 worst = worst_verdict((native.verdict, legacy.verdict))
                 failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
                                if result.verdict == worst and worst != Verdict.PASS), None)
@@ -2090,7 +2099,20 @@ class CampaignDriver:
         ]
         try:
             cmd_args += self._brief_execution_argv(stage="wfo")
-        except _BriefExecutionError as exc:
+            brief = json.loads(self._store.get_campaign_full(self._campaign_id)['brief_json'])
+            policy = brief.get('wfo_policy')
+            if policy is not None:
+                date_from, date_to = policy['usable_from'], policy['usable_to']
+                self._store.assert_window_is_in_sample(campaign_id=self._campaign_id,
+                                                       window_from=date_from, window_to=date_to)
+                cmd_args[5], cmd_args[7] = date_from, date_to
+                for option, field in (('--k-folds', 'n_folds'), ('--is-days', 'is_days'),
+                                      ('--oos-days', 'oos_days'), ('--purge-days', 'purge'),
+                                      ('--embargo-days', 'embargo')):
+                    if type(policy[field]) is not int:
+                        raise ValueError(f'invalid pinned WFO {field}')
+                    cmd_args += [option, str(policy[field])]
+        except (_BriefExecutionError, ValueError, TypeError, KeyError) as exc:
             return None, f"brief execution cannot be honored for wfo: {exc}"
         if seconds_per_day is not None:
             cmd_args += ["--seconds-per-day", repr(float(seconds_per_day))]

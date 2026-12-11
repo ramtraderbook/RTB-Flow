@@ -60,6 +60,150 @@ def test_coverage_nonoverlap_fails_closed():
                            coverage_from='2026-02-01', coverage_to='2026-03-01')
 
 
+def test_creation_requires_recommendation_or_reason_and_preserves_unpinned():
+    import json
+    from backend_nautilus.campaign.authoring import StrategyBrief, create_campaign
+    class Store:
+        rows = []
+        def create_campaign(self, **row): self.rows.append(row)
+    store = Store()
+    base = dict(symbol='BTCUSDT', timeframe='5m', directions='long', reference_capital=1000,
+                sizing={}, execution={}, is_from='2026-07-01', is_to='2026-08-31',
+                oos_from='2026-09-01', oos_to='2026-09-30', parameters={}, logic='test')
+    plain = StrategyBrief(**base)
+    old = plain.to_json()
+    assert 'wfo_policy' not in json.loads(old)
+    create_campaign(store, plain, campaign_id='a', candidate_id='b', ts_ms=1)
+    assert store.rows[-1]['brief_json'] == old
+    rec = resolve_wfo_policy('5m', is_from=base['is_from'], is_to=base['is_to'],
+                             coverage_from=base['is_from'], coverage_to=base['is_to'])
+    pin = StrategyBrief(**base, wfo_policy=rec)
+    create_campaign(store, pin, campaign_id='c', candidate_id='d', ts_ms=1,
+                    wfo_recommendation=rec)
+    assert json.loads(store.rows[-1]['brief_json'])['wfo_policy'] == rec
+    changed = {**rec, 'n_folds': rec['n_folds'] - 1}
+    with pytest.raises(ValueError):
+        create_campaign(store, StrategyBrief(**base, wfo_policy=changed), campaign_id='e', candidate_id='f', ts_ms=1, wfo_recommendation=rec)
+    assert len(store.rows) == 2
+    changed['override_reason'] = 'fewer folds requested'
+    create_campaign(store, StrategyBrief(**base, wfo_policy=changed), campaign_id='e', candidate_id='f', ts_ms=1, wfo_recommendation=rec)
+    assert len(store.rows) == 3
+
+
+def test_spawn_wfo_pin_geometry_and_unpinned_argv(tmp_path):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from backend_nautilus.campaign.driver import CampaignDriver
+    seen = []
+    class Store:
+        brief = {}
+        def get_campaign_full(self, campaign): return {'brief_json': json.dumps(self.brief)}
+        def assert_window_is_in_sample(self, **kw):
+            assert '2026-07-01' <= kw['window_from'] <= kw['window_to'] <= '2026-08-31'
+    store = Store()
+    async def spawn(*args, **kwargs):
+        seen.append(kwargs['cmd_args'])
+        return SimpleNamespace(status='done')
+    async def wait(*args, **kwargs): pass
+    obj = SimpleNamespace(_strategy_name='x', _strategies_dir='dir', _campaign_id='c', _store=store,
+                          _brief_execution_argv=lambda **kw: [], _ledger_spawn=spawn,
+                          _await_job=wait, _job_output=lambda job: 'result')
+    async def run():
+        return await CampaignDriver._spawn_wfo(obj, date_from='2026-07-01', date_to='2026-08-31', poll_interval_s=0)
+    asyncio.run(run())
+    assert seen[-1] == ['--strategy', 'x', '--strategies-dir', 'dir', '--from', '2026-07-01', '--to', '2026-08-31']
+    store.brief = {'wfo_policy': {'n_folds': 4, 'is_days': 12, 'oos_days': 6, 'purge': 1, 'embargo': 1,
+                                  'usable_from': '2026-07-10', 'usable_to': '2026-08-20'}}
+    asyncio.run(run())
+    assert seen[-1][4:8] == ['--from', '2026-07-10', '--to', '2026-08-20']
+    assert seen[-1][-10:] == ['--k-folds', '4', '--is-days', '12', '--oos-days', '6', '--purge-days', '1', '--embargo-days', '1']
+
+
+def _wfo_binding_fixture(tmp_path):
+    import hashlib
+    import json
+    from backend_nautilus.campaign.stage_runs import wfo_policy_binding
+    policy = {'version': 'btc-wfo-tf-v1', 'usable_from': '2026-07-01', 'usable_to': '2026-08-31', 'n_folds': 3}
+    binding = wfo_policy_binding({'wfo_policy': policy})
+    models = {}
+    for name, tag in [('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')]:
+        path = tmp_path / (name + '.json')
+        path.write_text(json.dumps({'strategy_yaml_sha256': 'abc', 'run': {'date_from': '2026-07-01', 'date_to': '2026-08-31'},
+                                    'folds': [{'is_window': ['2026-07-01', '2026-07-10'], 'oos_window': ['2026-07-12', '2026-07-16'],
+                                               'is_metrics': {'exit_model': tag}, 'oos_metrics': {'exit_model': tag}}]}))
+        models[name] = {'artifact_path': str(path), 'artifact_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                        'source_path': str(path), 'verdict': 'PASS', 'wfo_policy_binding': binding}
+    return policy, binding, models
+
+
+def test_completed_wfo_rejects_tampered_policy(tmp_path):
+    import json
+    from backend_nautilus.campaign.stage_runs import verified_dual_wfo
+    policy, binding, models = _wfo_binding_fixture(tmp_path)
+    row = {'id': 1, 'details_json': json.dumps({'exit_models': models}),
+           'artifact_path': models['native']['artifact_path'], 'artifact_sha256': models['native']['artifact_sha256']}
+    class Cursor:
+        def __init__(self, value): self.value = value
+        def fetchone(self): return self.value
+    class Conn:
+        def execute(self, query, args):
+            if 'FROM campaigns' in query: return Cursor({'brief_json': json.dumps({'wfo_policy': policy})})
+            return Cursor(row if 'campaign_gate_results' in query else {'ok': 1})
+    class Store:
+        _conn = Conn()
+        def get_candidate(self, _): return {'yaml_sha256': 'abc'}
+        def get_campaign_full(self, _): return {'brief_json': json.dumps({'wfo_policy': policy})}
+    store = Store()
+    assert verified_dual_wfo(store, 'c', 'd')
+    policy['usable_to'] = '2026-08-30'
+    assert not verified_dual_wfo(store, 'c', 'd')
+
+
+def test_recovery_wfo_rejects_tampered_policy(tmp_path):
+    import json
+    from backend_nautilus.campaign.stage_runs import _verified_wfo_recovery, wfo_policy_binding
+    policy, binding, models = _wfo_binding_fixture(tmp_path)
+    ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))
+    assert _verified_wfo_recovery(ref, 'abc', binding)
+    policy['n_folds'] = 4
+    assert _verified_wfo_recovery(ref, 'abc', wfo_policy_binding({'wfo_policy': policy})) is None
+
+
+def test_fixed_wfo_gate_records_pinned_policy(tmp_path):
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.gates.base import GateContext
+    from backend_nautilus.campaign.driver import CampaignDriver, StageInputs
+    policy, binding, models = _wfo_binding_fixture(tmp_path)
+    class Store:
+        def get_campaign_full(self, _): return {'brief_json': json.dumps({'wfo_policy': policy})}
+    driver = object.__new__(CampaignDriver)
+    driver._store, driver._active_run = Store(), None
+    driver._evaluate_wfo = AsyncMock(side_effect=[
+        GateResult('wfo', 'c', 'd', Verdict.PASS, model['artifact_path'], model['artifact_sha256'],
+                   {'source_path': model['source_path']}, 1)
+        for model in (models['native'], models['legacy'])])
+    ctx = GateContext('c', 'd', 'strategy', str(tmp_path), 1, minted_yaml_sha256='abc')
+    result = asyncio.run(driver._evaluate_stage('wfo', ctx, StageInputs(), 0))
+    assert result.verdict == Verdict.PASS
+    assert all(model['wfo_policy_binding'] == binding for model in result.to_plain_dict()['exit_models'].values())
+
+
+def test_unpinned_binding_does_not_add_evidence_keys(tmp_path):
+    import json
+    from backend_nautilus.campaign.stage_runs import wfo_policy_binding, attach_wfo_policy_binding, _verified_wfo_recovery
+    _, _, models = _wfo_binding_fixture(tmp_path)
+    models = {name: {k: v for k, v in model.items() if k != 'wfo_policy_binding'} for name, model in models.items()}
+    assert wfo_policy_binding({}) is None
+    assert attach_wfo_policy_binding(models, None) == models
+    assert all('wfo_policy_binding' not in model for model in models.values())
+    ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))
+    assert _verified_wfo_recovery(ref, 'abc') == models
+
+
 @pytest.mark.parametrize('timeframe', [None, '', '5m/15m', ['5m', '15m']])
 def test_ambiguous_timeframe_is_rejected(timeframe):
     with pytest.raises(ValueError):
