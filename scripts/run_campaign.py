@@ -86,6 +86,38 @@ def approve_checkpoint(db, config_id, campaign_id, candidate_id, params_path, ex
                 yaml_sha256=expected_hash, approved_params_sha256=params_hash, state=state)
 
 
+def recommend_wfo(brief):
+    """Use read-only preflight readers and the longest continuous validated IS segment."""
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.campaign.wfo_tf_policy import resolve_wfo_policy
+    start, end = brief['is_from'], brief['is_to']
+    days = list(preflight._days(start, end))
+    if not days:
+        raise ValueError('invalid IS window')
+    agg = preflight._coverage(start, end)
+    cache = preflight._cache(start, end)
+    oi = preflight._oi_coverage(start, end)
+    if (not isinstance(agg.get('complete'), bool) or not isinstance(agg.get('missing_days'), list)
+            or not isinstance(cache.get('uncovered_dates'), list) or not isinstance(oi, list)):
+        raise ValueError('coverage unavailable')
+    missing = set(agg['missing_days']) | set(cache['uncovered_dates']) | set(oi)
+    available = {day for day, _ in days}
+    if not missing <= available or agg['complete'] != (not agg['missing_days']):
+        raise ValueError('inconsistent coverage')
+    best = current = []
+    for day, _ in days:
+        if day in missing:
+            current = []
+        else:
+            current = current + [day]
+            if len(current) > len(best):
+                best = current
+    if not best:
+        return resolve_wfo_policy(brief['timeframe'], usable_is_days=0)
+    return resolve_wfo_policy(brief['timeframe'], is_from=start, is_to=end,
+                              coverage_from=best[0], coverage_to=best[-1])
+
+
 def _positive_int(value):
     number = int(value)
     if number <= 0:
@@ -168,6 +200,12 @@ def run_candidate(args):
 def main():
     parser = argparse.ArgumentParser(description='Campaign library intake, explicit parameter checkpoint and bounded execution (no financial approval or live arming).')
     commands = parser.add_subparsers(dest='command', required=True)
+    recommend = commands.add_parser('recommend-wfo', description='Read-only fixed WFO recommendation; never executes or approves.')
+    source = recommend.add_mutually_exclusive_group(required=True)
+    source.add_argument('--brief', help='JSON brief containing timeframe, is_from and is_to.')
+    source.add_argument('--campaign-id', help='Campaign whose frozen brief supplies the IS window.')
+    source.add_argument('--config-id', help='Configuration whose brief supplies the IS window.')
+    recommend.add_argument('--db', help='Existing database; required for campaign or config.')
     intake = commands.add_parser('import-yaml', description=(
         'Registers a library request only; does not create or advance a Campaign, '
         'mint, evaluate, or grant approval.'))
@@ -265,7 +303,22 @@ def main():
     if args.command == 'run' and args.wfo_json_path is not None and args.wfo_workers is not None:
         run.error('--wfo-json-path cannot be combined with --wfo-workers')
     try:
-        if args.command in ('ingest-evidence', 'evidence'):
+        if args.command == 'recommend-wfo':
+            if args.brief:
+                brief = json.loads(Path(args.brief).read_text(encoding='utf-8'))
+            else:
+                if not args.db or not Path(args.db).is_file():
+                    raise ValueError('existing campaign database required')
+                with CampaignStore(args.db, read_only=True) as store, store.read_snapshot():
+                    if args.campaign_id:
+                        brief = json.loads(store.get_campaign_full(args.campaign_id)['brief_json'])
+                    else:
+                        config = get_strategy_config(store, args.config_id)
+                        if config is None:
+                            raise ValueError('config not found')
+                        brief = config['brief']
+            result = recommend_wfo(brief)
+        elif args.command in ('ingest-evidence', 'evidence'):
             if not Path(args.db).is_file():
                 raise ValueError('campaign database not found')
             from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore

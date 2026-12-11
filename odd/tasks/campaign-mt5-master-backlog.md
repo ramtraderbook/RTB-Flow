@@ -39,3 +39,4 @@ MT5 terminal/account/MQL/tester-process/broker-clock controls; any order path or
 - L7 (owner, 2026-12-10, verbatim): "5m/15m/1h + recomendación (Recomendado)" — separate policy for 5m, 15m and 1h (scalping/intraday); at campaign creation, recommend the geometry from the strategy's timeframe and whether there is enough history.
 - L8 (owner, 2026-12-10, verbatim): "Solo registro, sin canal" — events in log/DB and in the UI; no external messages for now.
 - L9 (owner, 2026-12-10, verbatim): "Solo alerta (Recomendado)" — detect expired lease/heartbeat or exceeded time and alert; never touch states or relaunch; recovery stays manual under the current rules.
+- L10 (owner, 2026-12-10, verbatim): "Escalar a la historia disponible (Recomendado)" — preserve MT5 target fold counts M5=6, M15=6, H1=5, rolling and purge/embargo; scale geometry to validated history with provisional per-TF minimums and labelled Flow 3×10/5 fallback. Recalibrate when more OI history exists.

@@ -7,10 +7,10 @@ Estado: **propuesta, sin implementar**. B6, S1 y decisiones L6–L7 de
 
 - `odd/tasks/rtb-mt5-pipeline-gap.md` P1 describe selección por train y
   validación forward; `campaign-true-wfo-design.md` documenta el resolver MT5
-  classic: objetivo 6/5/3 folds según TF, mínimo 230 días por fold; true usa
-  cuatro ventanas anchored de 545 + 4×182 días. La ruta externa solicitada
-  `C:/Users/Administrator/Desktop/RTB-MT5 walkforward/policy.py` no fue accesible;
-  estos datos son referencia secundaria, no inspección directa del archivo.
+  classic: mínimo 230 días por fold; true usa cuatro ventanas anchored de
+  545 + 4×182 días. La ruta externa solicitada no fue accesible en esta sesión;
+  los objetivos 6/6/5 son los valores suministrados por el owner, no una
+  inspección directa del archivo.
 - Flow standalone: 3 folds rolling, IS bruto 10, forward 5, purge 1, embargo 1
   días calendario (`scripts/run_wfo_nautilus.py:94-102`). El generador resta
   purge del IS y avanza por forward (`purged_folds.py:51-160`). True WFO usa
@@ -20,29 +20,33 @@ Estado: **propuesta, sin implementar**. B6, S1 y decisiones L6–L7 de
 
 ## Política candidata `btc-wfo-tf-v1`
 
-La conversión de referencia **230 días bursátiles × 7/5 = 322 días
-calendario** preserva aproximadamente el número de semanas, no el número de
-sesiones ni de barras: BTC opera 24/7. MT5 no suministra una calibración BTC.
-Los horizontes siguientes son fracciones explícitamente propuestas de esos
-322 días (aproximadamente 1/7, 2/7 y 4/7), redondeadas a días; no se atribuyen
-al código MT5. Todas las filas usan rolling, purge=1 y embargo=1 días.
+L10 reemplaza la tabla fija: MT5 usa folds de 230 días, pero no aporta
+calibración BTC. Los objetivos suministrados por el owner son 6/6/5 folds
+para 5m/15m/1h. `usable_IS_days` cuenta días calendario consecutivos dentro
+de la intersección de la ventana IS congelada y cobertura validada de OI,
+aggTrades y, para el tramo Cribado, cache validado por contenido. Ante huecos
+se usa un tramo continuo explícito, nunca se suman días separados; el OOS
+final reservado queda fuera y warmup se verifica por separado.
 
-| TF | folds | IS bruto / efectivo | forward / stride | barras teóricas IS efectivo / forward | mínimo IS campaña |
-|---|---:|---:|---:|---:|---:|
-| 5m | 6 | 46 / 45 d | 14 d | 12.960 / 4.032 | 131 d |
-| 15m | 5 | 92 / 91 d | 28 d | 8.736 / 2.688 | 233 d |
-| 1h | 3 | 184 / 183 d | 56 d | 4.392 / 1.344 | 353 d |
+| TF | objetivo | min_fold_days | forward mínimo |
+|---|---:|---:|---:|
+| 5m | 6 | 10 | 3 días |
+| 15m | 6 | 16 | 5 días |
+| 1h | 5 | 31 | 10 días |
 
-Barras teóricas = días × 288/96/24, sin afirmar disponibilidad. El mínimo es
-`IS bruto + embargo + folds × forward`, inclusivo; purge ya está dentro del
-IS bruto. El OOS final reservado y cualquier warmup previo se agregan fuera de
-ese mínimo. Son ventanas más costosas que Flow actual y pueden no caber en el
-histórico disponible. El resolver devuelve geometría, versión y thresholds
-existentes del gate/report, incluida política WARNING y concentración explícita;
-no importa thresholds MT5 ni los afloja. No modificar defaults de WARNING,
-concentración, DSR ni severidad dual. Para TF distinto usar geometría Flow actual
-3/10/5/1/1 con thresholds existentes y etiqueta de fallback; no fingir que es
-una fila calibrada. TF ausente o ambiguo requiere elección explícita.
+Estos mínimos son **provisionales**: 3/5/10 días aportan respectivamente
+864/480/240 barras forward teóricas en mercado 24/7, sin prometer actividad,
+independencia estadística ni edge. Se recalibrarán con mayor historia OI.
+`folds = min(target_TF, floor(usable_IS_days / min_fold_days_TF))`;
+`forward = floor((usable_IS_days - 1) / (folds + 2))`, `IS bruto = 2 ×
+forward`, rolling, purge=1, embargo=1, stride=forward. Así `IS bruto +
+embargo + folds × forward <= usable_IS_days`; purge está dentro del IS bruto.
+Si no cabe ni un fold mínimo, usar la geometría Flow etiquetada fallback
+3×10/5, purge 1, embargo 1, sin afirmar que esta cabrá o que la cobertura es
+suficiente. TF distinto también usa fallback; TF ausente o ambiguo exige
+selección explícita. Desconocimiento o huecos de cobertura no autorizan a
+fabricar historia. El resolver conserva thresholds existentes del gate/report,
+WARNING y concentración; no importa thresholds MT5 ni relaja severidad dual.
 
 ## Creación, pin y consumo
 
@@ -68,9 +72,8 @@ una fila calibrada. TF ausente o ambiguo requiere elección explícita.
   existentes conservan comportamiento y verificación histórica.
 - L6 de `campaign-true-wfo.md` sobre geometría fija sigue vigente: fixed WFO
   conserva default actual salvo aplicación explícita del pin de política al
-  fixed gate. True WFO usa su geometría actual salvo pin explícito aplicable;
-  cuando se aplique, generalizar también presupuesto y validación de folds, no
-  solo argumentos. Nunca usar OOS final para selección. Ambos modelos reciben
+  fixed gate. True WFO conserva su geometría actual; esta política no la modifica.
+  Nunca usar OOS final para selección. Ambos modelos reciben
   el mismo plan y sus verdicts existentes se combinan sin relajarlos.
 
 ## Pruebas y riesgos

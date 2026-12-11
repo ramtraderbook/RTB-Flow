@@ -16,6 +16,25 @@ from backend_nautilus.tests.test_campaign_library_execution import inputs
 from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest, count
 
 
+def test_recommend_wfo_read_only_with_injected_coverage(tmp_path, monkeypatch, capsys):
+    from scripts import run_campaign
+    from backend_nautilus.campaign import preflight
+    brief = tmp_path / 'brief.json'
+    brief.write_text(json.dumps({'timeframe': '5m', 'is_from': '2026-07-01', 'is_to': '2026-08-31'}))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: ['2026-07-01'])
+    monkeypatch.setattr(preflight, '_cache', lambda a, b: {'uncovered_dates': ['2026-07-02']})
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'recommend-wfo', '--brief', str(brief)])
+    assert run_campaign.main() == 0
+    out = capsys.readouterr()
+    result = json.loads(out.out)
+    assert out.err == ''
+    assert result['usable_from'] == '2026-07-03'
+    assert result['usable_to'] == '2026-08-31'
+    assert result['usable_is_days'] == 60 and result['n_folds'] == 6
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['brief.json']
+
+
 def test_evidence_cli_ingest_list_and_refusal(evidence, monkeypatch, capsys):
     from scripts import run_campaign
     db, session, replay, snapshot, root = evidence

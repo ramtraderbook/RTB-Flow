@@ -1,5 +1,15 @@
 # Campaign pipeline: current intake safety
 
+## Recomendación WFO provisional
+
+`recommend-wfo` resuelve `btc-wfo-tf-v1` como consulta de solo lectura sobre
+el tramo continuo validado de IS (OI, aggTrades y cache Cribado). Objetivos
+5m/15m/1h: 6/6/5 folds; mínimos de forward 3/5/10 días, provisionales.
+El fallback 3×10/5 queda etiquetado y no demuestra cobertura suficiente. La
+salida no modifica Campaign ni los thresholds: el pin y el consumo de esta
+geometría aún no están implementados. Los gates WFO fijo y true WFO conservan
+sus geometrías actuales. Ver `CAMPAIGN_OPERATOR_RUNBOOK.md`.
+
 ## Monte Carlo opt-in
 
 Después de sensibilidad y antes de escenarios, `monte_carlo` reutiliza los trades IS de ambos Replay Nautilus frescos, nunca Cribado ni OOS. `mc-v1` autentica ambos inputs antes de decidir: evidencia insuficiente en cualquier modelo es INCONCLUSIVE; con evidencia completa, cualquier violación es FAIL; ambos deben pasar. El piloto exige al menos 30 trades por modelo, DD P90 ≤ 30% del capital y profit P10 ≥ 0%; ruina (equity ≤ 50% del capital) se informa, no gatea. No autoriza trading.

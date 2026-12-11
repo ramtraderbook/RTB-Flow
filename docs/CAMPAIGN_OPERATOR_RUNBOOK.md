@@ -27,6 +27,18 @@ Para optar por mesetas, agregue al objeto `optimization` el campo `"shortlist_po
 
 El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortlist_k + 1 + ceil(puntos de grilla / 10))`. Con OAT, el wrapper de sensibilidad recibe `--run-timeout-s × (puntos OAT + 1)` (puntos OAT excluye la baseline). Para ajustar estos presupuestos sin cambiar los demás procesos, use respectivamente `--optimization-timeout-s` y `--sensitivity-timeout-s`, positivos y en segundos. Sin la declaración correspondiente se mantiene el presupuesto original. Consulte [pipeline](CAMPAIGN_PIPELINE.md).
 
+## Recomendación WFO por timeframe (provisional)
+
+`"$PY" -B scripts/run_campaign.py recommend-wfo --brief "$BRIEF"` imprime una
+recomendación JSON sin crear campaña ni ejecutar un gate. También acepta
+`--db "$DB" --campaign-id "$CAMPAIGN"` o `--db "$DB" --config-id "$CONFIG"`.
+Consulta solo la ventana IS: usa el tramo continuo más largo con OI, aggTrades
+y cache Cribado validado por contenido. Seleccione `RTB_NATIVE_ENGINE` igual
+que el cache; cobertura no disponible produce error. El fallback 3×10/5 no
+afirma que esa geometría quepa. Los mínimos son provisionales y no constituyen
+aprobación. **La recomendación todavía no se puede fijar ni aplicar al gate**;
+WFO fijo y true WFO conservan su comportamiento actual.
+
 ## True WFO opt-in
 
 El ledger de despachos es estado confiable de la base de datos y no es evidencia independiente contra manipulación: quien pueda editar la base y los archivos puede falsificar una aceptación.
