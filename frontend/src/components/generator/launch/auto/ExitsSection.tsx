@@ -1,10 +1,10 @@
 import { clampRangePair } from '../../../../utils/rangeHelpers'
 export default function ExitsSection({ c, setCombinator, S, Toggle }: any) {
-  return <section className="gen-form-section" aria-label="Salidas">
+  return <section className="gen-form-section gen-row-span-2" aria-label="Salidas">
     <h2 className="gen-section-title">Salidas</h2>
           {/* SL Range */}
           <div style={S.section}>STOP LOSS</div>
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={S.col}>
               <div style={S.label}>SL MIN %</div>
               <input aria-label="SL mínimo AUTO"
@@ -50,7 +50,7 @@ export default function ExitsSection({ c, setCombinator, S, Toggle }: any) {
               <option value="fixed_pct">Fixed %</option>
             </select>
           </div>
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={S.col}>
               <div style={S.label}>TP1 MIN / MAX</div>
               <div style={{ display: 'flex', gap: 4 }}>
@@ -77,7 +77,7 @@ export default function ExitsSection({ c, setCombinator, S, Toggle }: any) {
 
           {/* Max hold + Trailing */}
           <div style={S.section}>GESTION DE POSICION</div>
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={S.col}>
               <div style={S.label}>MAX HOLD (seg min / max)</div>
               <div style={{ display: 'flex', gap: 4 }}>
@@ -90,13 +90,13 @@ export default function ExitsSection({ c, setCombinator, S, Toggle }: any) {
               </div>
             </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+          <div className="gen-trailing-row" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginBottom: 4, maxWidth: '100%', minWidth: 0 }}>
             <Toggle value={c.trailing_enabled} onChange={(v) => setCombinator({ trailing_enabled: v })} />
             <span style={{ color: c.trailing_enabled ? '#e5e7eb' : '#A7B3D0', fontSize: 11 }}>
               Trailing Stop
             </span>
             {c.trailing_enabled && (
-              <select aria-label="Tipo de trailing AUTO" style={{ ...S.select, width: 'auto', marginLeft: 4 }}
+              <select aria-label="Tipo de trailing AUTO" style={{ ...S.select, width: 'auto', maxWidth: '100%', minWidth: 0, flex: '1 1 10rem' }}
                 value={c.trailing_type}
                 onChange={(e) => setCombinator({ trailing_type: e.target.value })}>
                 <option value="structure">Structure (VPOC/swing)</option>

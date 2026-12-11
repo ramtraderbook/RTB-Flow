@@ -10,8 +10,8 @@ Tracking only, local. No deploy, paid searches, builds, backend changes, or comm
 
 ## Tasks
 
-- [ ] T1 — S1 — shell + all tabs — route: in progress — commit: pending
-- [ ] T2 — S1–S2 — launch form layouts — route: pending — commit: pending
+- [x] T1 — S1 — shell + all tabs — route: done — commit: 465fc1fe (8 focused), 76ea2ae2 (12 focused)
+- [ ] T2 — S1–S2 — launch form layouts — route: in progress — commit: pending
 - [ ] T3 — S2 — browser verification and fixes — route: pending — commit: pending
 - [ ] T5 — S4 — curve — route: pending — commit: pending
 - [ ] T6 — S4 — missing breakdown — route: pending — commit: pending
@@ -25,3 +25,4 @@ y la audtioria completa? porque solo aprcial»
 - L3 (constraints): local only; no deploy, no paid searches, no builds, no backend changes. Preserve all financial behaviors, controls, and labels. Previous audit: `odd/tasks/generator-audit-remediation.md` L10.
 - L4 (owner, approved option, verbatim): «Corregir ambos (recomendado)» «Distinguir cada punto por su instante y mostrar «sin desglose» cuando faltan las filas históricas. Sin alterar cálculos, datos guardados ni filtros.»
 - L5 (baseline): 2469 AUTO / 1868 LLM versus 1254 usable; offscreen at 2480×1348. T1 remains in progress. No commits.
+- L6 (parent-reported, same run as L5): 2480×1348, Chrome, dark, `:5191`, frozen clock `2026-12-11T22:15:00Z`, WS off, non-GET blocked, idle status mocked. Before screenshots: `.playwright-mcp/page-2026-12-11T23-17-08-429Z.jpeg` (AUTO), `.playwright-mcp/page-2026-12-11T23-17-20-371Z.jpeg` (LLM). T1 done at `465fc1fe` (8 focused) and `76ea2ae2` (12 focused). T2 in progress. No commit.

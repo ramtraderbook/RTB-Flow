@@ -90,18 +90,21 @@ describe('ConfigPanel strategy brief', () => {
     }
   })
 
-  it('keeps Spanish brief presets as distinct 44px targets', () => {
+  it('keeps Spanish brief presets as distinct desktop targets', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
     const buttons = ['continuación', 'reversión', 'ruptura'].map((label) => screen.getByRole('button', { name: `Preset: ${label}` }))
     expect(new Set(buttons).size).toBe(3)
     for (const button of buttons) {
       expect(button).toHaveTextContent(button.getAttribute('aria-label').replace('Preset: ', ''))
-      expect(Number.parseFloat(button.style.minHeight)).toBeGreaterThanOrEqual(44)
+      const height = Number.parseFloat(button.style.minHeight)
+      expect(height).toBeGreaterThanOrEqual(24)
+      expect(height).toBeGreaterThanOrEqual(28)
+      expect(height).toBeLessThanOrEqual(32)
       expect(Number.parseFloat(button.style.paddingTop)).toBeGreaterThan(0)
       expect(Number.parseFloat(button.style.paddingLeft)).toBeGreaterThan(0)
     }
-    expect(buttons[0].parentElement).toHaveStyle({ gap: '8px' })
+    expect(buttons[0].parentElement).toHaveStyle({ gap: '6px' })
   })
 
   it('explains disabled launch requirements', () => {

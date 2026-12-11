@@ -12,19 +12,21 @@ const TF_CONTEXT_OPTIONS = [
 ]
 
 export default function ScopeSection({ llm, setLLMConfig, S, handleTriggerTF, handleContextTF }: { llm: any; setLLMConfig: any; S: Record<string, any>; handleTriggerTF: (tf: string) => void; handleContextTF: (tf: string) => void }) {
-  return <section className="gen-form-section" aria-label="02 / Alcance">
+  return <section className="gen-form-section gen-llm-scope" aria-label="02 / Alcance">
     <p className="gen-section-eyebrow">02 / Alcance</p>
     <h2 className="gen-section-title">Definí el alcance</h2>
-      <fieldset style={{ border: '1px solid #374151', borderRadius: 4, margin: '0 0 10px', padding: 8 }}>
+      <fieldset style={{ border: '1px solid #374151', borderRadius: 4, margin: '0 0 6px', padding: '4px 6px' }}>
         <legend>Modo de ejecución LLM</legend>
-        <label style={{ ...S.checkRow, minHeight: 24, gap: 8, marginBottom: 8 }}><input type="radio" name="llm_lane" style={{ width: 24, height: 24, minWidth: 24, minHeight: 24, margin: 0, flexShrink: 0 }} checked={llm.launch_lane !== 'classic'} onChange={() => setLLMConfig({ launch_lane: 'milestone' })} /> Milestone</label>
-        <label style={{ ...S.checkRow, minHeight: 24, gap: 8, marginBottom: 8 }}><input type="radio" name="llm_lane" style={{ width: 24, height: 24, minWidth: 24, minHeight: 24, margin: 0, flexShrink: 0 }} checked={llm.launch_lane === 'classic'} onChange={() => setLLMConfig({ launch_lane: 'classic' })} /> Exploración clásica experimental</label>
+        <div className="gen-field-row" style={{ ...S.row, marginBottom: 4 }}>
+        <label style={{ ...S.checkRow, minHeight: 24, gap: 8, marginBottom: 0 }}><input type="radio" name="llm_lane" style={{ width: 24, height: 24, minWidth: 24, minHeight: 24, margin: 0, flexShrink: 0 }} checked={llm.launch_lane !== 'classic'} onChange={() => setLLMConfig({ launch_lane: 'milestone' })} /> Milestone</label>
+        <label style={{ ...S.checkRow, minHeight: 24, gap: 8, marginBottom: 0 }}><input type="radio" name="llm_lane" style={{ width: 24, height: 24, minWidth: 24, minHeight: 24, margin: 0, flexShrink: 0 }} checked={llm.launch_lane === 'classic'} onChange={() => setLLMConfig({ launch_lane: 'classic' })} /> Exploración clásica experimental</label>
+        </div>
         <div style={{ color: '#9ca3af', lineHeight: 1.5 }}>Classic explora sin la identidad ni los gates del milestone; no constituye aprobación financiera. Los finalistas requieren Replay fresco.</div>
       </fieldset>
-      <div style={S.row}>
+      <div className="gen-field-row gen-scope-fields" style={S.row}>
         <div style={S.col}>
           <div style={S.label}>DIRECCION</div>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div className="gen-choice-line" style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             {['LONG', 'SHORT', 'BOTH'].map((d) => (
               <label key={d} style={{ display: 'flex', alignItems: 'center', gap: 3, cursor: 'pointer' }}>
                 <input
@@ -53,7 +55,8 @@ export default function ScopeSection({ llm, setLLMConfig, S, handleTriggerTF, ha
       </div>
 
       {/* Trigger TFs */}
-      <div style={{ marginBottom: 8 }}>
+      <div className="gen-field-row" style={S.row}>
+      <div style={{ flex: 1, minWidth: 0 }}>
         <div style={S.label}>TIMEFRAMES TRIGGER</div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
           {TF_TRIGGER_OPTIONS.map(({ value, label }) => (
@@ -71,7 +74,7 @@ export default function ScopeSection({ llm, setLLMConfig, S, handleTriggerTF, ha
       </div>
 
       {/* Context TFs */}
-      <div style={{ marginBottom: 8 }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
         <div style={S.label}>TIMEFRAMES CONTEXTO</div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
           {TF_CONTEXT_OPTIONS.map(({ value, label }) => (
@@ -86,6 +89,7 @@ export default function ScopeSection({ llm, setLLMConfig, S, handleTriggerTF, ha
             </button>
           ))}
         </div>
+      </div>
       </div>
 
   </section>

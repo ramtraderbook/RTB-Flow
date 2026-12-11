@@ -1,10 +1,10 @@
 
 export default function WindowSection({ config, setConfig, dataRange, report, S }: { config: any; setConfig: any; dataRange: any; report: any; S: Record<string, any> }) {
-  return <section className="gen-form-section" aria-label="03 / Ventana">
+  return <section className="gen-form-section gen-llm-window" aria-label="03 / Ventana">
     <p className="gen-section-eyebrow">03 / Ventana</p>
     <h2 className="gen-section-title">Ventana de investigación</h2>
       <div style={S.section}>RANGO DE BACKTEST</div>
-      <div style={S.row}>
+      <div className="gen-field-row" style={S.row}>
         <div style={S.col}>
           <div style={S.label}>FECHA DESDE</div>
           <input

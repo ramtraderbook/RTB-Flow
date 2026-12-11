@@ -3,7 +3,7 @@ export default function GenerationSection({ c, setCombinator, S }: any) {
     <h2 className="gen-section-title">Generación</h2>
           {/* Max estrategias + Modo */}
           <div style={S.section}>GENERACION</div>
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={{ ...S.col, maxWidth: 120 }}>
               <div style={S.label}>MAX ESTRATEGIAS</div>
               <input aria-label="Máximo estrategias AUTO" type="number" step={10} style={S.input}

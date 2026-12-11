@@ -28,7 +28,7 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
       {showAdvanced && (
         <div style={{ marginTop: 4 }}>
           <ScreeningGateControls />
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={S.col}>
               <div style={S.label}>MIN PF</div>
               <input aria-label="PF mínimo AUTO" type="number" step={0.1} style={S.input}
@@ -48,7 +48,7 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
                 onChange={(e) => setConfig({ min_trades: +e.target.value })} />
             </div>
           </div>
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={S.col}>
               <div style={S.label}>MIN WR %</div>
               <input aria-label="Win rate mínimo AUTO" type="number" step={1} style={S.input}
@@ -68,7 +68,7 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
                 onChange={(e) => setConfig({ max_stagnation_pct: +e.target.value })} />
             </div>
           </div>
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={S.col}>
               <label><input type="checkbox" aria-label="Activar filtro de PnL promedio AUTO"
                 checked={config.min_avg_trade_pnl_enabled !== false}
@@ -80,7 +80,7 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
                 onChange={(e) => setConfig({ min_avg_trade_pnl: +e.target.value })} />
             </div>
           </div>
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={{ ...S.col, maxWidth: 120 }}>
               <div style={S.label}>TAKER FEE (dec)</div>
               <input aria-label="Taker fee AUTO" type="number" step={0.00001} style={S.input}

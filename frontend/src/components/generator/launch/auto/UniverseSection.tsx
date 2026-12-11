@@ -50,7 +50,7 @@ export default function UniverseSection({ c, setCombinator, handleModuleToggle, 
           )}
 
           {/* Num indicadores + Dirección */}
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={S.col}>
               <div style={S.label}>INDICADORES (min / max)</div>
               <div style={{ display: 'flex', gap: 4 }}>

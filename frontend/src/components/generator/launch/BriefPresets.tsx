@@ -7,8 +7,8 @@ const presets = [
 export default function BriefPresets({ onSelect }: { onSelect: (brief: string) => void }) {
   return <div data-brief-presets className="gen-brief-presets">
     <span>Ejemplos editables; no garantizan resultados.</span>
-    <div role="group" aria-label="Ejemplos de brief" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-      {presets.map(([label, brief]) => <button key={label} type="button" className="gen-brief-preset" aria-label={`Preset: ${label}`} style={{ minHeight: 44, minWidth: 44, paddingTop: 8, paddingBottom: 8, paddingLeft: 12, paddingRight: 12 }} onClick={() => onSelect(brief)}>{label}</button>)}
+    <div role="group" aria-label="Ejemplos de brief" style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+      {presets.map(([label, brief]) => <button key={label} type="button" className="gen-brief-preset" aria-label={`Preset: ${label}`} style={{ minHeight: 28, minWidth: 28, paddingTop: 4, paddingBottom: 4, paddingLeft: 8, paddingRight: 8 }} onClick={() => onSelect(brief)}>{label}</button>)}
     </div>
   </div>
 }

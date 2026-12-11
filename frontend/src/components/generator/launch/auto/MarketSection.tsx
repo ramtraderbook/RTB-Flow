@@ -1,7 +1,7 @@
 export default function MarketSection({ c, setCombinator, S, ChipSelect, TF_OPTIONS, MM_OPTIONS }: any) {
   return <section className="gen-form-section" aria-label="Dirección y mercado">
     <h2 className="gen-section-title">Dirección y mercado</h2>
-          <div style={S.row}>
+          <div className="gen-field-row" style={S.row}>
             <div style={S.col}>
               <div style={S.label}>DIRECCION</div>
               <div style={{ display: 'flex', gap: 6 }}>

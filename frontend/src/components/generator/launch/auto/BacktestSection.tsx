@@ -1,7 +1,7 @@
 export default function BacktestSection({ config, setConfig, S }: any) {
   return <section className="gen-form-section" aria-label="Backtest y capital">
     <h2 className="gen-section-title">Backtest y capital</h2>
-      <div style={S.row}>
+      <div className="gen-field-row" style={S.row}>
         <div style={S.col}>
           <div style={S.label}>FECHA DESDE</div>
           <input aria-label="Fecha desde AUTO" type="date" style={S.input}
@@ -15,7 +15,7 @@ export default function BacktestSection({ config, setConfig, S }: any) {
             onChange={(e) => setConfig({ date_to: e.target.value })} />
         </div>
       </div>
-      <div style={S.row}>
+      <div className="gen-field-row" style={S.row}>
         <div style={{ ...S.col, maxWidth: 100 }}>
           <div style={S.label}>CAPITAL USDT</div>
           <input aria-label="Capital AUTO" type="number" style={S.input}

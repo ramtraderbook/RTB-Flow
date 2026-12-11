@@ -16,27 +16,28 @@ import GenerationSection from './launch/auto/GenerationSection'
 import BacktestSection from './launch/auto/BacktestSection'
 import FitnessSection from './launch/auto/FitnessSection'
 import NotificationSection from './launch/auto/NotificationSection'
+import '../../styles/compact-launch.css'
 
 // ── Estilos ───────────────────────────────────────────────────────────────────
 const S: Record<string, any> = {
   wrap: {
     border: '1px solid #1f2937',
     borderRadius: 8,
-    padding: '12px 14px',
+    padding: '6px 8px',
     fontFamily: 'monospace',
-    fontSize: 12,
+    fontSize: 13,
     color: '#e5e7eb',
   },
   title: { fontWeight: 'bold', color: '#f9fafb', fontSize: 13, marginBottom: 10 },
-  label: { color: '#C4CCE4', marginBottom: 3, fontSize: 11 },
+  label: { color: '#C4CCE4', marginBottom: 2, fontSize: 12 },
   input: {
     background: '#0f172a',
     border: '1px solid #A7B3D0',
     borderRadius: 4,
     color: '#e5e7eb',
-    padding: '4px 8px',
+    padding: '4px 6px',
     fontFamily: 'monospace',
-    fontSize: 12,
+    fontSize: 13,
     width: '100%',
   },
   select: {
@@ -44,21 +45,21 @@ const S: Record<string, any> = {
     border: '1px solid #374151',
     borderRadius: 4,
     color: '#e5e7eb',
-    padding: '4px 8px',
+    padding: '4px 6px',
     fontFamily: 'monospace',
-    fontSize: 12,
+    fontSize: 13,
     cursor: 'pointer',
     width: '100%',
   },
-  row: { display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap' },
+  row: { display: 'flex', gap: 6, marginBottom: 4, flexWrap: 'wrap', alignItems: 'end' },
   col: { flex: 1, minWidth: 80 },
   section: {
-    marginTop: 10,
-    marginBottom: 6,
+    marginTop: 4,
+    marginBottom: 2,
     color: '#9ca3af',
     fontSize: 11,
     borderBottom: '1px solid #1f2937',
-    paddingBottom: 3,
+    paddingBottom: 2,
     letterSpacing: '0.06em',
   },
   tab: (active) => ({
@@ -86,9 +87,9 @@ const S: Record<string, any> = {
     whiteSpace: 'nowrap',
   }),
   toggle: (on) => ({
-    width: 32,
-    height: 16,
-    borderRadius: 8,
+    width: 40,
+    height: 24,
+    borderRadius: 12,
     background: on ? '#22c55e' : '#374151',
     position: 'relative',
     cursor: 'pointer',
@@ -96,13 +97,13 @@ const S: Record<string, any> = {
     flexShrink: 0,
   }),
   toggleThumb: (on) => ({
-    width: 12,
-    height: 12,
+    width: 18,
+    height: 18,
     borderRadius: '50%',
     background: '#fff',
     position: 'absolute',
-    top: 2,
-    left: on ? 18 : 2,
+    top: 3,
+    left: on ? 19 : 3,
     transition: 'left 0.2s',
   }),
   btnRun: (disabled) => ({
@@ -110,13 +111,13 @@ const S: Record<string, any> = {
     color: disabled ? '#4b5563' : '#fff',
     border: 'none',
     borderRadius: 6,
-    padding: '8px 20px',
+    padding: '4px 12px',
     fontFamily: 'monospace',
     fontSize: 13,
     fontWeight: 'bold',
     cursor: disabled ? 'not-allowed' : 'pointer',
     width: '100%',
-    marginTop: 6,
+    marginTop: 4,
     letterSpacing: '0.05em',
   }),
   btnStop: {
@@ -148,16 +149,22 @@ const S: Record<string, any> = {
   },
   checkRow: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 },
   checkBox: {
-    width: 13,
-    height: 13,
+    width: 24,
+    height: 24,
+    minWidth: 24,
+    minHeight: 24,
     cursor: 'pointer',
     accentColor: '#3b82f6',
+    flexShrink: 0,
   },
   checkBoxEmerald: {
-    width: 13,
-    height: 13,
+    width: 24,
+    height: 24,
+    minWidth: 24,
+    minHeight: 24,
     cursor: 'pointer',
     accentColor: '#34d399',
+    flexShrink: 0,
   },
   yamlError: {
     background: '#1c1917',
@@ -217,8 +224,8 @@ function SoundNotificationControl({ enabled, onChange }: { enabled?: any; onChan
         background: '#0f172a',
         border: `1px solid ${enabled ? '#22c55e' : '#374151'}`,
         borderRadius: 6,
-        padding: '8px 10px',
-        marginBottom: 8,
+        padding: '4px 8px',
+        marginBottom: 4,
       }}
       title="Reproduce un aviso sonoro cuando termina un run AUTO, MANUAL o LLM."
     >
@@ -438,7 +445,7 @@ function LLMConfigSection() {
   }
 
   return (
-    <div>
+    <div className="gen-launch-sections gen-launch-sections--llm">
       <HypothesisSection strategyBrief={strategyBrief} setLLMConfig={setLLMConfig} S={S} />
       <ScopeSection llm={llm} setLLMConfig={setLLMConfig} S={S} handleTriggerTF={handleTriggerTF} handleContextTF={handleContextTF} />
       {/* Iteraciones + Targets */}
@@ -518,7 +525,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
   // ── Render ───────────────────────────────────────────────────────────────
 
   return (
-    <div className="bg-panel" style={S.wrap}>
+    <div className="bg-panel gen-compact-launch" style={S.wrap}>
 
       {/* Tabs */}
       {mode === undefined && <div style={{ display: 'flex', borderBottom: '1px solid #1f2937', marginBottom: 10, gap: 2 }}>
@@ -530,7 +537,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
       </div>}
 
       <div className="gen-launch-layout"><div className="gen-launch-form">
-      {activeTab === 'auto' && <div>
+      {activeTab === 'auto' && <div className="gen-launch-sections gen-launch-sections--auto">
           <UniverseSection c={c} setCombinator={setCombinator} handleModuleToggle={handleModuleToggle} hasRequiredModules={hasRequiredModules} S={S} />
           <MarketSection c={c} setCombinator={setCombinator} S={S} ChipSelect={ChipSelect} TF_OPTIONS={TF_OPTIONS} MM_OPTIONS={MM_OPTIONS} />
           <ExitsSection c={c} setCombinator={setCombinator} S={S} Toggle={Toggle} />

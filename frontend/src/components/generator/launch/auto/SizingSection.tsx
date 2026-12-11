@@ -27,7 +27,7 @@ export default function SizingSection({ c, setCombinator, S }: any) {
           </div>
 
           {c.sizing_mode === 'convergence' && (
-            <div style={S.row}>
+            <div className="gen-field-row" style={S.row}>
               <div style={S.col}>
                 <div style={S.label}>BASE %</div>
                 <input aria-label="Base posición AUTO" type="number" step={0.1} min={0.1} style={S.input}
@@ -50,7 +50,7 @@ export default function SizingSection({ c, setCombinator, S }: any) {
           )}
 
           {c.sizing_mode === 'fixed_usd' && (
-            <div style={S.row}>
+            <div className="gen-field-row" style={S.row}>
               <div style={{ ...S.col, maxWidth: 140 }}>
                 <div style={S.label}>MONTO FIJO (USDT)</div>
                 <input aria-label="Monto fijo AUTO" type="number" step={10} min={1} style={S.input}
