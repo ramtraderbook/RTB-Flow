@@ -8,7 +8,6 @@ Tests:
 import sys
 import os
 import types
-import threading
 
 import pytest
 
@@ -93,11 +92,13 @@ def test_rolling_metrics_drawdown(PublisherThread):
 
 # ── Snapshot structure smoke test ─────────────────────────────────────────────
 
-def test_snapshot_keys_present(pub_mod):
+def test_snapshot_keys_present(pub_mod, tmp_path):
     """Verify _build_snapshot returns all required new keys."""
     import argparse
+    import time
 
-    # Minimal mocks — no real Nautilus objects needed
+    # Minimal mocks — no real Nautilus objects needed. Construct the publisher
+    # the same way production does so constructor-owned fields exist.
     mock_sim = types.SimpleNamespace(capital=1000.0, trade_history=[])
     mock_strategy = types.SimpleNamespace(
         _sim=mock_sim,
@@ -110,22 +111,23 @@ def test_snapshot_keys_present(pub_mod):
             return None
 
     args = argparse.Namespace(strategy="test", testnet=False)
-
-    thread = pub_mod._PublisherThread.__new__(pub_mod._PublisherThread)
-    thread._strategy = mock_strategy
-    thread._registry = MockRegistry()
-    thread._args = args
-    thread._start_ts = __import__("time").time()
-    thread._initial_capital = 1000.0
-    thread._stop_event = threading.Event()
-    thread._log = __import__("logging").getLogger("test")
-    thread._equity_history = []
-    thread._ohlc_5m_buffer = []
-    thread._last_ohlc_close = None
-    thread._reconciliation = None
-    thread._post_connect_check_scheduled = False
-    thread._instrument_id = None
-    thread._flatten_watcher = None
+    start_ts = time.time()
+    thread = pub_mod._PublisherThread(
+        strategy=mock_strategy,
+        registry=MockRegistry(),
+        args=args,
+        start_ts=start_ts,
+        initial_capital=1000.0,
+        snapshot_file=str(tmp_path / "snapshot.json"),
+        snapshot_file_tmp=str(tmp_path / "snapshot.json.tmp"),
+        reconciliation=None,
+        node=None,
+        flatten_watcher=None,
+        instrument_id=None,
+        market_data_getter=None,
+    )
+    assert thread._market_data_getter is None
+    assert thread.is_alive() is False
 
     snapshot = thread._build_snapshot()
 
@@ -148,3 +150,42 @@ def test_snapshot_keys_present(pub_mod):
     assert isinstance(snapshot["trade_history"], list)
     assert isinstance(snapshot["signal_log"], list)
     assert isinstance(snapshot["ohlc_5m"], list)
+
+    # Snapshot output from the real constructor (empty compat ledger, no node).
+    assert "market_data" not in snapshot
+    assert snapshot["indicator_engine"] == thread._indicator_engine
+    assert snapshot["strategy"] == "test"
+    assert snapshot["mode"] == "paper"
+    assert snapshot["status"] == "running"
+    assert snapshot["capital"] == 1000.0
+    assert snapshot["initial_capital"] == 1000.0
+    assert snapshot["pnl_total"] == 0.0
+    assert snapshot["pnl_pct"] == 0.0
+    assert snapshot["position"] is None
+    assert snapshot["reconciliation"] is None
+    assert snapshot["trade_history"] == []
+    assert snapshot["recent_trades"] == []
+    assert snapshot["signal_log"] == []
+    assert snapshot["ohlc_5m"] == []
+    assert snapshot["last_signal"] is None
+    assert snapshot["signals_today"] == 0
+    assert snapshot["rolling_metrics"] == {
+        "drawdown_max_pct": 0.0,
+        "win_rate": 0.0,
+        "profit_factor": 0.0,
+        "avg_duration_s": 0.0,
+    }
+    assert snapshot["account_status"] == {
+        "balance": 1000.0,
+        "equity": 1000.0,
+        "initial_capital": 1000.0,
+        "connected": False,
+        "data_stale": False,
+        "last_data_ts": None,
+        "source": "internal_ledger",
+    }
+    assert snapshot["equity_history"] == [[snapshot["heartbeat_ts"], 1000.0]]
+    assert snapshot["gate_status"] is None
+    assert snapshot["flatten_last_result"] is None
+    assert snapshot["macro_evaluation_decision_counts"] is None
+    assert snapshot["last_macro_evaluation_decision"] is None
