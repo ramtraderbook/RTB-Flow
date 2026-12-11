@@ -12,8 +12,10 @@ it('does not rename an unscoped pass fraction as Cribado candidates', () => {
   render(<RunHistory />)
   fireEvent.click(screen.getByRole('button', { name: /Historial de Runs/ }))
   expect(screen.queryByText(/candidatas de Cribado/)).not.toBeInTheDocument()
-  expect(screen.getByText(/Pasaron Cribado: no disponible/)).toBeInTheDocument()
-  expect(screen.getByText(/2 filas guardadas/)).toBeInTheDocument()
+  expect(screen.getByRole('cell', { name: /Pasaron Cribado: no disponible/ })).toHaveTextContent('—')
+  expect(screen.getByRole('cell', { name: /2 filas guardadas/ })).toHaveTextContent(/^2$/)
+  expect(screen.queryByRole('cell', { name: /Pasaron Cribado: 2/ })).not.toBeInTheDocument()
+  expect(screen.queryByText(/2 filas guardadas/)).not.toBeInTheDocument()
 })
 
 it.each([

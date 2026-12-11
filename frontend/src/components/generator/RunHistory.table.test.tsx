@@ -86,7 +86,12 @@ const historical = (run: object) => {
 
 it('names milestone stages from passes and saved rows, not from candidates_count', () => {
   historical({ run_id: 'ms', run_type: 'llm', status: 'completed', lane: 'milestone', iterations_completed: 10, max_iterations: 10, total_passed: 1, validated_count: 1, candidates_count: 1, total_cost_usd: 0.1177134, elapsed_seconds: 0, created_at: '2026-12-10T21:15:00Z', completed_at: '2026-12-10T21:16:30Z' })
-  expect(screen.getByText('10/10 terminadas · Pasaron Cribado: 1 · 1 fila guardada · 1 validada (clase)')).toBeVisible()
+  expect(screen.getByRole('columnheader', { name: 'Pasaron Cribado' })).toBeVisible()
+  expect(screen.getByRole('cell', { name: 'Pasaron Cribado: 1' })).toHaveTextContent(/^1$/)
+  expect(screen.getByRole('cell', { name: '1 fila guardada' })).toHaveTextContent(/^1$/)
+  expect(screen.getByRole('cell', { name: '1 validada (clase)' })).toHaveTextContent(/^1$/)
+  expect(screen.queryByText('Pasaron Cribado: 1')).not.toBeInTheDocument()
+  expect(screen.queryByText('10/10 terminadas · Pasaron Cribado: 1 · 1 fila guardada · 1 validada (clase)')).not.toBeInTheDocument()
   expect(screen.getByTitle(/incluyen fallos/)).toBeVisible()
   expect(screen.getByText('0,118 USD')).toBeVisible()
   expect(screen.getByText('1m 30s')).toBeVisible()
@@ -95,7 +100,11 @@ it('names milestone stages from passes and saved rows, not from candidates_count
 
 it('shows classic generated versus screened without inventing a denominator', () => {
   historical({ run_id: 'cl', run_type: 'llm', status: 'completed', lane: 'classic', iterations_completed: 10, max_iterations: 10, total_passed: 0, validated_count: 0, candidates_count: 0, total_cost_usd: null, elapsed_seconds: null })
-  expect(screen.getByText('10/10 terminadas · Pasaron Cribado: 0 · 0 filas guardadas · 0 validadas (clase)')).toBeVisible()
+  expect(screen.getByRole('cell', { name: 'Pasaron Cribado: 0' })).toHaveTextContent(/^0$/)
+  expect(screen.getByRole('cell', { name: '0 filas guardadas' })).toHaveTextContent(/^0$/)
+  expect(screen.getByRole('cell', { name: '0 validadas (clase)' })).toHaveTextContent(/^0$/)
+  expect(screen.queryByText('Pasaron Cribado: 0')).not.toBeInTheDocument()
+  expect(screen.queryByText('10/10 terminadas · Pasaron Cribado: 0 · 0 filas guardadas · 0 validadas (clase)')).not.toBeInTheDocument()
   expect(screen.getAllByText('no disponible').length).toBeGreaterThan(0)
   expect(screen.queryByText('0,000 USD')).not.toBeInTheDocument()
   expect(screen.queryByText('0/?')).not.toBeInTheDocument()
@@ -103,8 +112,12 @@ it('shows classic generated versus screened without inventing a denominator', ()
 
 it('does not treat saved strategy rows as screening passes when the pass count is absent', () => {
   historical({ run_id: 'saved-only', run_type: 'llm', status: 'completed', lane: 'milestone', iterations_completed: 10, max_iterations: 10, validated_count: 1, candidates_count: 1 })
-  expect(screen.getByText('10/10 terminadas · Pasaron Cribado: no disponible · 1 fila guardada · 1 validada (clase)')).toBeVisible()
-  expect(screen.queryByText(/Pasaron Cribado: 1/)).not.toBeInTheDocument()
+  expect(screen.getByRole('cell', { name: 'Pasaron Cribado: no disponible' })).toHaveTextContent('—')
+  expect(screen.getByRole('cell', { name: '1 fila guardada' })).toHaveTextContent(/^1$/)
+  expect(screen.getByRole('cell', { name: '1 validada (clase)' })).toHaveTextContent(/^1$/)
+  expect(screen.queryByText('Pasaron Cribado: no disponible')).not.toBeInTheDocument()
+  expect(screen.queryByText('10/10 terminadas · Pasaron Cribado: no disponible · 1 fila guardada · 1 validada (clase)')).not.toBeInTheDocument()
+  expect(screen.queryByRole('cell', { name: /Pasaron Cribado: 1/ })).not.toBeInTheDocument()
   expect(screen.queryByText(/1 filas/)).not.toBeInTheDocument()
 })
 

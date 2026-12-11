@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useId, type CSSProperties } from 'react'
 import { fetchCapabilities } from '../../utils/runCapabilities'
 import { formatNumber } from '../../utils/format'
 import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
@@ -160,13 +160,14 @@ function firstCount(...values: unknown[]): number | null {
 }
 
 export const STAGE_TITLE = 'Terminadas incluyen fallos. Pasaron Cribado no son filas guardadas. Validada (clase) no es aprobación de ventana completa.'
+export const HISTORY_STAGE_LEGEND = 'Terminadas incluyen fallos. Pasaron Cribado no son filas guardadas. Validada (clase) no es aprobación financiera ni de ventana completa.'
 
 function plural(count: number, one: string, many: string): string {
   return `${count.toLocaleString('es-AR')} ${count === 1 ? one : many}`
 }
 
 /** iterations_completed includes failures. candidates_count is saved rows, not passes. */
-export function stageSummary(run: any): string {
+export function stageParts(run: any) {
   const finished = finiteCount(run?.iterations_completed)
   const max = finiteCount(run?.max_iterations)
   const generated = finished == null && run?.run_type !== 'llm' && !run?.lane ? finiteCount(run?.total_generated) : null
@@ -179,7 +180,27 @@ export function stageSummary(run: any): string {
   const passLabel = passes == null ? 'Pasaron Cribado: no disponible' : `Pasaron Cribado: ${passes.toLocaleString('es-AR')}`
   const savedLabel = saved == null ? 'filas guardadas: no disponible' : plural(saved, 'fila guardada', 'filas guardadas')
   const validatedLabel = validated == null ? 'validadas: no disponible' : plural(validated, 'validada (clase)', 'validadas (clase)')
-  return [finishedLabel, passLabel, savedLabel, validatedLabel].join(' · ')
+  return { finished, generated, passes, saved, validated, finishedLabel, passLabel, savedLabel, validatedLabel }
+}
+
+export function stageSummary(run: any): string {
+  const parts = stageParts(run)
+  return [parts.finishedLabel, parts.passLabel, parts.savedLabel, parts.validatedLabel].join(' · ')
+}
+
+const HISTORY_TABLE: CSSProperties = { width: '100%', minWidth: 720 }
+const HEADER_WRAP: CSSProperties = { whiteSpace: 'normal', lineHeight: 1.15, overflowWrap: 'anywhere', verticalAlign: 'bottom' }
+const DATA_WRAP: CSSProperties = { whiteSpace: 'normal', overflowWrap: 'anywhere', verticalAlign: 'middle' }
+const STAGE_CELL: CSSProperties = { whiteSpace: 'nowrap', verticalAlign: 'middle' }
+const HEADER_TITLE: Record<string, string> = {
+  Generadas: 'Si no hay iteraciones, cuenta estrategias generadas. Si ya hay iteraciones, no se repiten aquí.',
+  'Pasaron Cribado': 'Pasaron Cribado no son filas guardadas.',
+  Guardadas: 'Filas guardadas no son pases de Cribado.',
+  'Validadas (clase)': 'Validada (clase) no es aprobación financiera ni de ventana completa.',
+}
+
+function countOrDash(value: number | null): string {
+  return value == null ? '—' : value.toLocaleString('es-AR')
 }
 
 export function costLabel(value: unknown): string {
@@ -220,6 +241,7 @@ async function isLiveMilestone(runId: string): Promise<boolean> {
 }
 
 export default function RunHistory({ embedded = false, onViewQuality }: { embedded?: boolean; onViewQuality?: () => void } = {}) {
+  const legendId = useId()
   const { runHistory, llmHistory, selectedRunId, loadHistory, loadRun, deleteRun, selectLLMRun } = useGeneratorStore()
   const [open, setOpen] = useState(false)
   const [histTab, setHistTab] = useState('all')
@@ -254,6 +276,17 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
     ['Etapas', stageSummary],
     ['Costo (USD)', run => costLabel(run.total_cost_usd)],
     ['Duración', durationLabel],
+  ]
+  const leading = fields.slice(0, 6)
+  const trailing = fields.slice(7)
+  const stageColumns: [string, (run: any) => string, (run: any) => string][] = [
+    ['Generadas', run => {
+      const parts = stageParts(run)
+      return parts.finished != null || parts.generated == null ? '—' : parts.generated.toLocaleString('es-AR')
+    }, run => stageParts(run).finished != null ? 'Iteraciones ya informadas.' : stageParts(run).finishedLabel],
+    ['Pasaron Cribado', run => countOrDash(stageParts(run).passes), run => stageParts(run).passLabel],
+    ['Guardadas', run => countOrDash(stageParts(run).saved), run => stageParts(run).savedLabel],
+    ['Validadas (clase)', run => countOrDash(stageParts(run).validated), run => stageParts(run).validatedLabel],
   ]
 
   const handleLoad = async (run) => {
@@ -322,14 +355,16 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
           <button onClick={() => histTab === 'llm' ? useGeneratorStore.getState().loadLLMHistory() : loadHistory()}>Recargar</button>
           <button disabled={compared.length < 2 || compared.length > 4} onClick={() => setShowComparison(true)}>Comparar ({compared.length}/4)</button>
         </div>
-        {visibleRows.length === 0 ? <p className="gen-results-empty">{histTab === 'llm' && stateFilter === 'all' ? 'Sin runs LLM registrados' : 'Sin runs registrados aun'}</p> : <div className="gen-history-scroll"><table><thead><tr><th>Comparar</th><th>Run</th>{fields.map(([label]) => <th key={label}>{label}</th>)}<th>Acción</th></tr></thead><tbody>
+        {visibleRows.length === 0 ? <p className="gen-results-empty">{histTab === 'llm' && stateFilter === 'all' ? 'Sin runs LLM registrados' : 'Sin runs registrados aun'}</p> : <><p id={legendId} title={STAGE_TITLE} style={{ margin: '0 0 6px', color: '#94a3b8', fontSize: 11, lineHeight: 1.3 }}>{HISTORY_STAGE_LEGEND}</p><div className="gen-history-scroll"><table style={HISTORY_TABLE} aria-describedby={legendId}><thead><tr><th scope="col" style={HEADER_WRAP}>Comparar</th><th scope="col" style={HEADER_WRAP}>Run</th>{leading.map(([label]) => <th key={label} scope="col" style={HEADER_WRAP}>{label}</th>)}{stageColumns.map(([label]) => <th key={label} scope="col" style={HEADER_WRAP} title={HEADER_TITLE[label]}>{label}</th>)}{trailing.map(([label]) => <th key={label} scope="col" style={HEADER_WRAP}>{label}</th>)}<th scope="col" style={HEADER_WRAP}>Acción</th></tr></thead><tbody>
           {visibleRows.map(run => <tr key={run.run_id} aria-selected={run.run_id === selectedRunId} onClick={() => handleLoad(run)}>
             <td><input type="checkbox" aria-label={`Comparar ${run.run_id}`} checked={compared.includes(run.run_id)} disabled={!compared.includes(run.run_id) && compared.length >= 4} onClick={event => event.stopPropagation()} onChange={event => { setShowComparison(false); setCompared(ids => event.target.checked ? [...ids, run.run_id] : ids.filter(id => id !== run.run_id)) }} /></td>
-            <td><button className="gen-history-link" onClick={event => { event.stopPropagation(); handleLoad(run) }}>{run.run_id}</button>{run.run_type !== 'llm' && <small>Modo: {run.mode?.toUpperCase() || '—'} | {number(run.total_passed)}/{number(run.total_tested)} pasaron</small>}</td>
-            {fields.map(([label, value], index) => <td key={label} className={index >= 5 && label !== 'Etapas' ? 'gen-history-number' : undefined}>{index === 0 || index === 4 ? <span title={index === 4 ? run.terminal_reason || undefined : undefined} className={`gen-results-badge${index === 4 ? ` gen-history-status-${statusClass(run)}` : ''}`}>{value(run)}</span> : label === 'Etapas' ? <span title={STAGE_TITLE} style={{ display: 'inline-block', maxWidth: 280, whiteSpace: 'normal', lineHeight: 1.35 }}>{value(run)}</span> : value(run)}</td>)}
+            <td style={DATA_WRAP}><button className="gen-history-link" style={DATA_WRAP} onClick={event => { event.stopPropagation(); handleLoad(run) }}>{run.run_id}</button>{run.run_type !== 'llm' && <small>Modo: {run.mode?.toUpperCase() || '—'} | {number(run.total_passed)}/{number(run.total_tested)} pasaron</small>}</td>
+            {leading.map(([label, value], index) => <td key={label} style={index === 5 ? STAGE_CELL : DATA_WRAP} className={index >= 5 ? 'gen-history-number' : undefined}>{index === 0 || index === 4 ? <span title={index === 4 ? run.terminal_reason || undefined : undefined} className={`gen-results-badge${index === 4 ? ` gen-history-status-${statusClass(run)}` : ''}`}>{value(run)}</span> : value(run)}</td>)}
+            {stageColumns.map(([label, text, name]) => <td key={label} className="gen-history-number" style={STAGE_CELL} aria-label={name(run)} title={name(run)}>{text(run)}</td>)}
+            {trailing.map(([label, value]) => <td key={label} className="gen-history-number" style={DATA_WRAP}>{value(run)}</td>)}
             <td><button aria-label={confirmDeleteId === run.run_id ? `Confirmar eliminación ${run.run_id}` : `Eliminar corrida ${run.run_id}`} title={confirmDeleteId === run.run_id ? 'Confirmar eliminacion' : `Eliminar corrida ${run.run_id}`} onClick={event => handleDelete(event, run.run_id)}>{confirmDeleteId === run.run_id ? 'Confirmar' : <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" /></svg>}</button></td>
           </tr>)}
-        </tbody></table></div>}
+        </tbody></table></div></>}
         {showComparison && selectedRows.length >= 2 && <section aria-label="Comparación de runs"><h3>Comparación descriptiva</h3><p>Sin ranking ni ganador. Cribado es aproximado; Replay es evidencia separada.</p><div className="gen-history-scroll"><table><thead><tr><th>Campo</th>{selectedRows.map(run => <th key={run.run_id}>{run.run_id}</th>)}</tr></thead><tbody>{fields.map(([label, value]) => <tr key={label}><th>{label}</th>{selectedRows.map(run => <td key={run.run_id}>{value(run)}</td>)}</tr>)}</tbody></table></div></section>}
       </>}
     </section>
