@@ -291,7 +291,9 @@ equity mid-hold — it folds into `pnl_net`/equity only at the position's
 terminal close (normal close, liquidation halt, or an EOD-open position via
 `unscored_open_funding` in the 3-way reconciliation).
 
-Each exported native trade includes `funding_windows`: settlement timestamp in UTC milliseconds, signed `side` (+1 long, -1 short), `quantity`, `mark_price` proxy, `notional`, `rate`, and signed `cash_flow`. Windows follow accrued funding to the surviving leg after partial exits; the partial row carries an empty list. Their cash-flow sum equals that row's `accrued_funding`. The synthetic EOD-open row remains excluded from `trades.json` by the existing persistence rule. Missing rates or skipped settlements remain gaps, not invented zero exposure.
+Each exported native trade includes `funding_windows`: settlement timestamp in UTC milliseconds, signed `side` (+1 long, -1 short), `quantity`, `mark_price` proxy, `notional`, `rate`, and signed `cash_flow`. Windows follow accrued funding to the surviving leg after partial exits; the partial row carries an empty list. Left-to-right additions from `0.0` reproduce that row's `accrued_funding` exactly; Python's `sum()` may use different float arithmetic. The synthetic EOD-open row remains excluded from `trades.json` by the existing persistence rule. Missing rates or skipped settlements remain gaps, not invented zero exposure.
+
+The archived funding design's ADR-0008 tie-breaker intentionally charges a still-open-looking bracket position even if a later-draining fill was intrabar; a condition-exit stash is also charged at bar close. Windows now disclose these cases as `exit_timing` (`ambiguous_bracket` or `bar_close_stash`). They are modeled accruals, not proof the venue held the position at settlement; a debit is conservative but a credit can be optimistic. Monte Carlo accepts a settlement after the exported exit only with this marker and within the same five-minute bar; older unmarked records fail closed.
 
 **Owner runbook (one-time + periodic refresh):**
 

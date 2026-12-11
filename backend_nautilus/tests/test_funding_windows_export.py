@@ -1,8 +1,36 @@
 """Funding settlement exposure is recorded without changing the ledger."""
 from backend_nautilus.backtest import funding_rates
+from backend_nautilus.analysis.stats.mc_engine import funding_cash_flow_total
 from backend_nautilus.tests.test_funding_settlement_seam import (
     _bar, _bare_funding_strategy, _open_trade, _GRID_MS,
 )
+
+
+def test_three_window_export_sum_is_exact(monkeypatch):
+    rates = iter((0.0001, 0.000083, 0.000083))
+    monkeypatch.setattr(funding_rates, "table_meta", lambda: {"rows": 3})
+    monkeypatch.setattr(funding_rates, "get_rate", lambda _: next(rates))
+    strategy = _bare_funding_strategy()
+    strategy._native_open_trade = _open_trade(entry_time_ms=1, remaining_quantity=0.5)
+    for ms in (_GRID_MS - 1, _GRID_MS, 2 * _GRID_MS, 3 * _GRID_MS):
+        strategy._accrue_funding(_bar(ms, 60_000))
+    row = strategy._native_open_trade
+    assert len(row["funding_windows"]) == 3
+    assert funding_cash_flow_total(row["funding_windows"]) == row["accrued_funding"]
+
+
+def test_ambiguous_bracket_fill_before_boundary_is_charged_by_design(monkeypatch):
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+    strat = _bare_funding_strategy()
+    strat._native_open_trade = _open_trade(entry_time_ms=1)
+    strat._native_open_trade['exit_fill_time'] = (_GRID_MS - 444) * 1_000_000
+    strat._pending_native_exit = {'source': 'bracket_fill'}
+    strat._accrue_funding(_bar(_GRID_MS - 1, 60000))
+    strat._accrue_funding(_bar(_GRID_MS, 60000))
+    assert strat.funding_ambiguous_charged == 1
+    assert strat._native_open_trade['funding_windows'][0]['timestamp_ms'] == _GRID_MS
+    assert strat._native_open_trade['funding_windows'][0]['exit_timing'] == 'ambiguous_bracket'
 
 
 def test_funding_windows_record_exact_accrual(monkeypatch):
@@ -16,7 +44,7 @@ def test_funding_windows_record_exact_accrual(monkeypatch):
     assert trade['funding_windows'] == [{'timestamp_ms': _GRID_MS, 'side': 1.0,
         'quantity': 0.5, 'mark_price': 60000.0, 'notional': 30000.0,
         'rate': 0.0001, 'cash_flow': -3.0}]
-    assert sum(w['cash_flow'] for w in trade['funding_windows']) == trade['accrued_funding'] == -3.0
+    assert funding_cash_flow_total(trade['funding_windows']) == trade['accrued_funding'] == -3.0
 
 
 def test_funding_recording_preserves_preexisting_trade_and_equity_bytes(monkeypatch):
@@ -61,7 +89,7 @@ def test_funding_windows_follow_remainder_on_partial_close(monkeypatch):
     assert closed['funding_windows'] == []
     assert remainder['funding_windows'] == [window]
     for trade in (closed, remainder):
-        assert sum(w['cash_flow'] for w in trade['funding_windows']) == trade['accrued_funding']
+        assert funding_cash_flow_total(trade['funding_windows']) == trade['accrued_funding']
 
 
 def test_funding_windows_survive_liquidation_and_eod(monkeypatch):
@@ -78,7 +106,7 @@ def test_funding_windows_survive_liquidation_and_eod(monkeypatch):
 
     monkeypatch.setattr(YAMLSignalStrategy, '_fire_liquidation_halt', with_record)
     _, liquidated, _ = _fire_liquidation_halt_with_funding(equity=100.0, accrued_funding=-4.0)
-    assert sum(w['cash_flow'] for w in liquidated['funding_windows']) == liquidated['accrued_funding']
+    assert funding_cash_flow_total(liquidated['funding_windows']) == liquidated['accrued_funding']
     strat = _bare_funding_close_strategy(equity=1000.0)
     trade = {'entry_time': 0, 'entry_side': 'BUY', 'entry_quantity': 1.0,
              'entry_fee': 0.0, 'status': 'OPEN', 'accrued_funding': -4.0,
@@ -88,7 +116,7 @@ def test_funding_windows_survive_liquidation_and_eod(monkeypatch):
     strat._last_bar_close_price = 50000.0
     strat._last_bar_close_ms = strat._last_eval_ms = 5000
     assert strat._force_close_native_end_of_data_if_backtest()
-    assert sum(w['cash_flow'] for w in trade['funding_windows']) == trade['accrued_funding']
+    assert funding_cash_flow_total(trade['funding_windows']) == trade['accrued_funding']
 
 
 def test_funding_windows_survive_public_trade_export_and_writer(monkeypatch):

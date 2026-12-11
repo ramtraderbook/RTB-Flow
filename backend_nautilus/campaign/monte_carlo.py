@@ -9,7 +9,8 @@ import json
 import math
 from pathlib import Path
 
-from backend_nautilus.analysis.stats.mc_engine import _exposure_error, evaluate_policy, simulate
+from backend_nautilus.analysis.stats.mc_engine import _exposure_error, evaluate_policy, funding_cash_flow_total, simulate
+from backend_nautilus.backtest import funding_rates
 from backend_nautilus.backtest.metrics import BacktestMetrics
 from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.optimization_policy import validate_monte_carlo
@@ -117,7 +118,13 @@ def _adapt(trades, metrics, brief):
             if not isinstance(records, list) or not _number(trade.get('accrued_funding')):
                 error = 'verified funding exposure missing'
                 break
-            total = 0.0
+            try:
+                if funding_rates.table_meta() is None:
+                    error = 'funding rate table unavailable or invalid'
+                    break
+            except funding_rates.FundingTableError:
+                error = 'funding rate table unavailable or invalid'
+                break
             for record in records:
                 if (not isinstance(record, dict)
                         or type(record.get('timestamp_ms')) is not int
@@ -128,26 +135,48 @@ def _adapt(trades, metrics, brief):
                         or record['cash_flow'] != -record['side'] * record['quantity'] * record['mark_price'] * record['rate']):
                     error = 'invalid funding settlement record'
                     break
-                total += record['cash_flow']
+                try:
+                    reference_rate = funding_rates.get_rate(record['timestamp_ms'])
+                except funding_rates.FundingTableError:
+                    error = 'funding rate table unavailable or invalid'
+                    break
+                if reference_rate is None:
+                    error = 'funding rate unavailable for settlement'
+                    break
+                if record['rate'] != reference_rate:
+                    error = 'funding rate does not match reference table'
+                    break
+                if reference_rate == 0:
+                    error = 'zero funding rate cannot verify mark proxy'
+                    break
             if error:
                 break
-            if total != trade['accrued_funding']:
+            if funding_cash_flow_total(records) != trade['accrued_funding']:
                 error = 'funding cash flow does not match accrued funding'
                 break
             windows.extend(records)
         if not error:
+            terminal = max(_epoch_ms(t['exit_time']) for t, _ in group)
+            coverage_end = terminal
             initial_qty = math.fsum(t['position_size_usdt'] / t['entry_price'] for t, _ in group)
             for record in windows:
+                ts = record['timestamp_ms']
+                if ts > terminal:
+                    if (record.get('exit_timing') not in ('ambiguous_bracket', 'bar_close_stash')
+                            or not 0 < ts - terminal < 300_000 or ts % 300_000):
+                        error = 'unverified settlement after terminal exit'
+                        break
+                    coverage_end = ts
                 exited = math.fsum(t['position_size_usdt'] / t['entry_price'] for t, _ in group
-                                   if _epoch_ms(t['exit_time']) < record['timestamp_ms'])
+                                   if t.get('is_partial') is True and _epoch_ms(t['exit_time']) < ts)
                 available = initial_qty - exited
-                if record['quantity'] > available and not math.isclose(record['quantity'], available, rel_tol=1e-9, abs_tol=1e-12):
-                    error = 'funding quantity exceeds open position'
+                if record['quantity'] != available:
+                    error = 'funding quantity does not match open position'
                     break
         if not error:
             item.update(funding_windows=sorted(windows, key=lambda w: w.get('timestamp_ms', -1)),
                         entry_time_ms=min(_epoch_ms(t['entry_time']) for t, _ in group),
-                        exit_time_ms=max(_epoch_ms(t['exit_time']) for t, _ in group))
+                        exit_time_ms=coverage_end)
             error = _exposure_error(item)
             if error:
                 item.pop('funding_windows')

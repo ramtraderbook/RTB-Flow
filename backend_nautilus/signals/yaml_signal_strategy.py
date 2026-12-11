@@ -5772,6 +5772,8 @@ class YAMLSignalStrategy(Strategy):
                 "timestamp_ms": boundary_ms, "side": side_sign,
                 "quantity": qty, "mark_price": float(bar.close),
                 "notional": qty * float(bar.close), "rate": rate, "cash_flow": cf,
+                **({'exit_timing': 'ambiguous_bracket'} if ambiguous_bracket and holder is open_trade
+                   else {'exit_timing': 'bar_close_stash'} if holder is stash else {}),
             })
             holder["accrued_funding"] = self._native_float(holder.get("accrued_funding")) + cf
             self.funding_windows_charged += 1
