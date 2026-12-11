@@ -57,12 +57,13 @@ def evaluate(store, *, now_ms, heartbeat_ms, budgets, campaign_id=None):
                     uncertain.append('stage_budget_missing')
                 elif type(created) is int and now_ms - created >= budget:
                     reasons.append('stage_budget_exceeded')
-            if reasons:
+            if is_active and (reasons or uncertain):
                 alert = {'campaign_id': run['campaign_id'], 'candidate_id': run['candidate_id'],
                          'run_id': run_id, 'stage': run['stage'], 'attempt': run['attempt'],
+                         'status': 'stalled' if reasons else 'uncertain',
                          'reasons': reasons, 'uncertainty': uncertain, 'policy_version': 1}
                 alerts.append(alert)
-                if previous is None:
+                if reasons and previous is None:
                     event_id = store.append_event(campaign_id=run['campaign_id'], candidate_id=run['candidate_id'],
                         kind='stall_detected', stage=run['stage'], stage_run_id=run_id,
                         payload=alert, at_ms=now_ms)
