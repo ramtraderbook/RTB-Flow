@@ -33,8 +33,9 @@ El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortli
 recomendación JSON sin crear campaña ni ejecutar un gate. También acepta
 `--db "$DB" --campaign-id "$CAMPAIGN"` o `--db "$DB" --config-id "$CONFIG"`.
 Consulta solo la ventana IS: usa el tramo continuo más largo con OI, aggTrades
-y cache Cribado validado por contenido. Seleccione `RTB_NATIVE_ENGINE` igual
-que el cache; cobertura no disponible produce error. El fallback 3×10/5 no
+y cache Cribado validado por contenido. La salida declara `cribado_engine_selection`
+y `cribado_code_hash`; los rechazos stale se resumen en una sola advertencia.
+Seleccione `RTB_NATIVE_ENGINE` igual que el cache; cobertura no disponible produce error. El fallback 3×10/5 no
 afirma que esa geometría quepa. Los mínimos son provisionales y no constituyen
 aprobación. **La recomendación todavía no se puede fijar ni aplicar al gate**;
 WFO fijo y true WFO conservan su comportamiento actual.

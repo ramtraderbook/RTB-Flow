@@ -35,6 +35,46 @@ def test_recommend_wfo_read_only_with_injected_coverage(tmp_path, monkeypatch, c
     assert sorted(p.name for p in tmp_path.iterdir()) == ['brief.json']
 
 
+def test_recommend_wfo_aggregates_stale_and_identifies_engine(monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+    from scripts import run_campaign
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.backtest import cache, actor_planner
+    monkeypatch.setattr(actor_planner, 'native_engine_selection', lambda: set())
+    monkeypatch.setattr(cache, 'resolve_nautilus_cache_context', lambda **kw: SimpleNamespace(code_hash='deadbeef'))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: [])
+    def stale(a, b):
+        log = logging.getLogger(cache.__name__)
+        for day in ('2026-07-01', '2026-07-02'):
+            log.warning("Stale cache artifact rejected for nautilus_native: date=%s cache_dir=x stale_fields=['code_hash']", day)
+        return {'uncovered_dates': ['2026-07-01', '2026-07-02']}
+    monkeypatch.setattr(preflight, '_cache', stale)
+    with caplog.at_level(logging.WARNING):
+        result = run_campaign.recommend_wfo({'timeframe': '5m', 'is_from': '2026-07-01', 'is_to': '2026-07-02'})
+    assert result['cribado_engine_selection'] == []
+    assert result['cribado_code_hash'] == 'deadbeef'
+    assert 'cribado cache stale' in result['reason'] and 'RTB_NATIVE_ENGINE' in result['reason']
+    assert len(caplog.records) == 1 and '2' in caplog.records[0].getMessage()
+
+
+def test_recommend_wfo_missing_cache_does_not_claim_stale(monkeypatch, caplog):
+    from types import SimpleNamespace
+    from scripts import run_campaign
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.backtest import cache, actor_planner
+    monkeypatch.setattr(actor_planner, 'native_engine_selection', lambda: {'vwap'})
+    monkeypatch.setattr(cache, 'resolve_nautilus_cache_context', lambda **kw: SimpleNamespace(code_hash='abcdef'))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: [])
+    monkeypatch.setattr(preflight, '_cache', lambda a, b: {'uncovered_dates': ['2026-07-01']})
+    result = run_campaign.recommend_wfo({'timeframe': '5m', 'is_from': '2026-07-01', 'is_to': '2026-07-01'})
+    assert result['cribado_engine_selection'] == ['vwap'] and result['cribado_code_hash'] == 'abcdef'
+    assert result['reason'] == 'insufficient validated IS coverage'
+    assert not caplog.records
+
+
 def test_evidence_cli_ingest_list_and_refusal(evidence, monkeypatch, capsys):
     from scripts import run_campaign
     db, session, replay, snapshot, root = evidence
