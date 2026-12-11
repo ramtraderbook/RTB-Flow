@@ -1038,6 +1038,64 @@ async def test_orphan_retries_are_bounded_across_coordinator_restart(prepared_st
 
 
 @pytest.mark.asyncio
+async def test_low_pf_explicit_rejection_still_advances_rank(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    async def launcher(_binding, _yaml):
+        return {'nautilus_run_id': 'naut_low_pf', 'artifact_dir': str(tmp_path / 'low-pf')}
+    receipt = {'accepted': False, 'result_class': 'EXPERIMENTAL', 'profit_factor': 0.17}
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: receipt)
+    await coordinator.tick('milestone_run')
+    await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    attempt, = await storage.get_validation_attempts('milestone_run')
+    assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 2
+    assert attempt['status'] == 'REJECTED' and attempt['receipt'] == receipt
+    assert await storage.get_validated_candidate('milestone_run') is None
+
+
+@pytest.mark.asyncio
+async def test_unrelated_dispatch_http_conflict_still_rejects(prepared_storage, monkeypatch):
+    from fastapi import HTTPException
+    from backend.generator import milestone_runtime
+    storage, _, _ = prepared_storage
+    async def conflict(*_args, **_kwargs):
+        raise HTTPException(status_code=409, detail='Fresh dispatch identity conflict')
+    monkeypatch.setattr(milestone_runtime, 'run_backtest', conflict)
+    coordinator = MilestoneCoordinator(storage, launcher=milestone_runtime.launch_fresh, verifier=None)
+    await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    attempt, = await storage.get_validation_attempts('milestone_run')
+    assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 2
+    assert attempt['status'] == 'REJECTED'
+
+
+@pytest.mark.asyncio
+async def test_dispatch_orphan_is_a_bounded_durable_retry(prepared_storage, monkeypatch):
+    from backend.generator.milestone_runtime import launch_fresh
+    from backend_nautilus.api import backtest_routes as api, fresh_run_artifacts as art
+
+    storage, _, _ = prepared_storage
+    def orphan(*args, **kwargs):
+        raise art.FreshDispatchOrphaned('dead child')
+    monkeypatch.setattr(art, 'recover_fresh_dispatch', orphan)
+    monkeypatch.setattr(api, '_check_data_available', lambda *args: ['day'])
+    monkeypatch.setattr(api, '_validate_yaml_content_static', lambda *args: {'valid': True, 'strategy_name': 'test'})
+    coordinator = MilestoneCoordinator(storage, launcher=launch_fresh, verifier=None)
+    await coordinator.tick('milestone_run')
+    for number in range(1, 4):
+        state = await coordinator.tick('milestone_run')
+        attempts = await storage.get_validation_attempts('milestone_run')
+        assert len(attempts) == number
+        assert attempts[-1]['status'] == 'INTERRUPTED'
+        assert attempts[-1]['receipt'] == {'interrupted': True, 'message': 'dead child'}
+        assert state['next_rank'] == 1
+        assert state['state'] == ('FAILED' if number == 3 else 'SHORTLISTED')
+        coordinator = MilestoneCoordinator(storage, launcher=launch_fresh, verifier=None)
+    assert state['terminal_reason'] == 'validation_retries_exhausted'
+    assert await storage.get_validated_candidate('milestone_run') is None
+
+
+@pytest.mark.asyncio
 async def test_orphaned_fresh_recovery_replays_the_same_bound_candidate(prepared_storage):
     storage, _, tmp_path = prepared_storage
 

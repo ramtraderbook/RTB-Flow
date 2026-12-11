@@ -9,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from fastapi import Response
+from fastapi import HTTPException, Response
 
 from backend.generator.milestone_coordinator import (
     TERMINAL_STATES,
@@ -17,7 +17,11 @@ from backend.generator.milestone_coordinator import (
     TransientPriceEvidenceError,
 )
 from backend_nautilus.api.backtest_routes import RunBody, run_backtest
-from backend_nautilus.api.fresh_run_artifacts import recover_fresh_dispatch, verify_fresh_artifacts
+from backend_nautilus.api.fresh_run_artifacts import (
+    FreshDispatchOrphaned,
+    recover_fresh_dispatch,
+    verify_fresh_artifacts,
+)
 
 
 def fidelity_summary_sha256(project_root: Path) -> str:
@@ -33,21 +37,28 @@ async def launch_fresh(binding: dict[str, Any], yaml_content: str) -> dict[str, 
     if binding.get("window_semantics") == "exclusive_end":
         from datetime import date
         date_to = (date.fromisoformat(date_to) - timedelta(days=1)).isoformat()
-    launched = await run_backtest(
-        RunBody(
-            yaml_content=yaml_content,
-            date_from=binding["date_from"], date_to=date_to,
-            capital=economics["capital_e8"] / 100_000_000,
-            leverage=economics["leverage"],
-            slippage_pct=economics["slippage_rate_ppb"] / 1_000_000_000 * 100,
-            fees_pct=economics["taker_fee_rate_ppb"] / 1_000_000_000 * 100,
-            maker_fees_pct=economics["maker_fee_rate_ppb"] / 1_000_000_000 * 100,
-            cache_mode="none", execution_mode=binding["execution_mode"],
-            planner_mode=binding["planner_mode"], parity_report=True,
-            expected_binding=binding,
-        ),
-        Response(),
-    )
+    try:
+        launched = await run_backtest(
+            RunBody(
+                yaml_content=yaml_content,
+                date_from=binding["date_from"], date_to=date_to,
+                capital=economics["capital_e8"] / 100_000_000,
+                leverage=economics["leverage"],
+                slippage_pct=economics["slippage_rate_ppb"] / 1_000_000_000 * 100,
+                fees_pct=economics["taker_fee_rate_ppb"] / 1_000_000_000 * 100,
+                maker_fees_pct=economics["maker_fee_rate_ppb"] / 1_000_000_000 * 100,
+                cache_mode="none", execution_mode=binding["execution_mode"],
+                planner_mode=binding["planner_mode"], parity_report=True,
+                expected_binding=binding,
+            ),
+            Response(),
+        )
+    except HTTPException as exc:
+        # Public API retains its 409; this in-process port restores the typed
+        # cause so a dispatch orphan consumes the durable transient budget.
+        if exc.status_code == 409 and isinstance(exc.__cause__, FreshDispatchOrphaned):
+            raise exc.__cause__ from None
+        raise
     return {
         "nautilus_run_id": launched["run_id"],
         "artifact_dir": launched["fresh_artifact_dir"],
