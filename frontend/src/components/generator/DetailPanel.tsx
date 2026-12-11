@@ -40,8 +40,20 @@ function fmtLabel(ms: any) {
   if (!ms) return ''
   try {
     const d = new Date(ms)
-    return d.toLocaleDateString('es-AR', { month: '2-digit', day: '2-digit' })
+    if (Number.isNaN(d.getTime())) return ''
+    return d.toLocaleDateString('es-AR', { month: '2-digit', day: '2-digit', timeZone: 'UTC' })
   } catch { return '' }
+}
+
+function fmtPointInstant(ms: any) {
+  if (ms == null || ms === '') return ''
+  const d = new Date(ms)
+  if (Number.isNaN(d.getTime())) return ''
+  const dd = String(d.getUTCDate()).padStart(2, '0')
+  const mo = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const hh = String(d.getUTCHours()).padStart(2, '0')
+  const mm = String(d.getUTCMinutes()).padStart(2, '0')
+  return `${dd}/${mo}/${d.getUTCFullYear()} ${hh}:${mm} UTC`
 }
 
 // ── Tooltip del gráfico ───────────────────────────────────────────────────────
@@ -49,6 +61,7 @@ function fmtLabel(ms: any) {
 function ChartTooltip({ active, payload }: { active?: any; payload?: any }) {
   if (!active || !payload || !payload.length) return null
   const pt = payload[0]?.payload || {}
+  const instant = fmtPointInstant(pt.timestamp)
   return (
     <div style={{
       background: '#0f172a',
@@ -59,7 +72,7 @@ function ChartTooltip({ active, payload }: { active?: any; payload?: any }) {
       fontSize: READABLE_SIZE,
       minWidth: 120,
     }}>
-      {pt.label && <div style={{ color: READABLE, marginBottom: 3 }}>{pt.label}</div>}
+      {instant && <div style={{ color: READABLE, marginBottom: 3 }}>{instant}</div>}
       <div style={{ color: '#93c5fd' }}>Equity: <b>${fmt(pt.equity)}</b></div>
       {pt.drawdown_pct != null && (
         <div style={{ color: pt.drawdown_pct < -5 ? '#f87171' : '#fbbf24' }}>
@@ -142,9 +155,9 @@ function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]
     const step = Math.max(1, Math.floor(equityCurve.length / 300))
     return equityCurve
       .filter((_: any, i: number) => i % step === 0 || i === equityCurve.length - 1)
-      .map((pt: any) => ({
+      .map((pt: any, i: number) => ({
         ...pt,
-        label: fmtLabel(pt.timestamp),
+        pointId: `${pt?.timestamp ?? 'na'}-${i}`,
       }))
   }, [equityCurve])
 
@@ -176,7 +189,8 @@ function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]
         </defs>
         <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
         <XAxis
-          dataKey="label"
+          dataKey="pointId"
+          tickFormatter={(id) => fmtLabel(data.find((d) => d.pointId === id)?.timestamp)}
           stroke="#374151"
           tick={{ fill: READABLE, fontSize: READABLE_SIZE }}
           interval="preserveStartEnd"
