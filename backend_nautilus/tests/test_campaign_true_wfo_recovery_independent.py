@@ -607,6 +607,22 @@ def test_dual_model_report_numeric_evidence_is_type_strict(monkeypatch, gate, ba
         reporting._verify_versioned_model_verdicts(gate, models, candidate_id='d')
 
 
+@pytest.mark.parametrize('echo', [True, 1.0, '1'])
+def test_replay_report_rejects_noninteger_trade_count_echo(monkeypatch, echo):
+    from backend_nautilus.campaign import reporting
+    from backend_nautilus.campaign.contracts import Verdict
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    monkeypatch.setattr(reporting, '_verify_artifact_hash', lambda **kwargs: b'{"total_trades": 1}')
+    monkeypatch.setattr(reporting, '_replay_evidence', lambda data: {})
+    monkeypatch.setattr(reporting, '_replay_verdict', lambda data: (Verdict.PASS, ''))
+    model = {'verdict': 'PASS', 'min_trades_check': {'total_trades': 1, 'min_trades': 1, 'below_min': False}}
+    models = {'native': model, 'legacy': model}
+    reporting._verify_versioned_model_verdicts('replay', models, candidate_id='d')
+    model['min_trades_check']['total_trades'] = echo
+    with pytest.raises(ReportIntegrityError, match='model evidence disagrees'):
+        reporting._verify_versioned_model_verdicts('replay', models, candidate_id='d')
+
+
 @pytest.mark.parametrize('which', ['full_float', 'full_signed_zero', 'partial_boolean', 'nonfinite'])
 def test_reports_reject_type_equal_evidence_disagreement(env, monkeypatch, which):
     import hashlib

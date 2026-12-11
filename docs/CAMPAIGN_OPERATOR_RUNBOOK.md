@@ -16,7 +16,7 @@ El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortli
 
 ## True WFO opt-in
 
-El ledger de despachos es estado confiable de la base de datos y no es evidencia independiente contra manipulación: quien pueda editar la base y los archivos puede falsificar una aceptación. Cada despacho true WFO registra el modelo de salida; evidencia histórica que dependa de filas sin ese campo falla cerrada y requiere una nueva ejecución. Por decisión del owner, toda fila true WFO que afirma un binding no verificable cuenta individualmente, incluso sin identidad Replay y aunque sea un reintento; puede sobrecontar y hacer el DSR más estricto. El owner confirmó que true WFO aún no tiene filas históricas en producción. Nunca se elimina la identidad Replay cuando el plan no la liga.
+El ledger de despachos es estado confiable de la base de datos y no es evidencia independiente contra manipulación: quien pueda editar la base y los archivos puede falsificar una aceptación. Cada despacho true WFO registra el modelo de salida; evidencia histórica que dependa de filas sin ese campo falla cerrada y requiere una nueva ejecución. Por decisión del owner, toda fila true WFO sin binding verificable cuenta individualmente, exista o no una marca de binding, incluso sin identidad Replay y aunque sea un reintento; puede sobrecontar y hacer el DSR más estricto. El owner confirmó que true WFO aún no tiene filas históricas en producción. Nunca se elimina la identidad Replay cuando el plan no la liga.
 
 Para añadir true WFO después del WFO dual fijo, apruebe ambas secciones juntas en `PARAMS`, por ejemplo:
 

@@ -38,7 +38,7 @@ def test_true_wfo_ledger_counts_selection_and_validation(tmp_path):
         dispatch = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', kind, identity, trial_class, 1)
         store.record_dispatch_outcome(dispatch, outcome, 2)
     summary = SearchCostStore(db).summary('camp1')
-    assert summary['selection_trials'] == 1
+    assert summary['selection_trials'] == 2  # both started rows lack verified bindings
     assert summary['validation_runs'] == 1
     store.close()
 
@@ -79,13 +79,17 @@ def test_true_wfo_unverified_history_counts_separately_from_verified_retries(tmp
     assert before['selection_trials'] == 1 and after['selection_trials'] == 2
     assert after['validation_runs'] == 2
     assert dsr_before[2]['n_trials'] == 1 and stage_dsr(returns, after['selection_trials'])[2]['n_trials'] == 2
+    unbound = {key: value for key, value in base.items() if key != 'plan_bound'}
+    for _ in range(2):
+        store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(unbound), 'selection', 8)
+    assert projection(store._conn, 'camp1')['selection_trials'] >= 4  # two unbound, one invalid, one verified pair
     distinct = {**base, 'execution_config': {**base['execution_config'], 'capital': 999}}
     store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(distinct), 'selection', 9)
-    assert projection(store._conn, 'camp1')['selection_trials'] == 3
+    assert projection(store._conn, 'camp1')['selection_trials'] == 5
     store.close()
 
 
-def test_true_wfo_row_without_additive_fields_keeps_historical_identity(tmp_path):
+def test_true_wfo_row_without_binding_counts_apart_from_historical_identity(tmp_path):
     from backend_nautilus.campaign.search_cost import projection, dispatch_trial_identity
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
@@ -94,7 +98,7 @@ def test_true_wfo_row_without_additive_fields_keeps_historical_identity(tmp_path
     store.record_dispatch_started('camp1', 'cand1', 'cribado', 'cribado', identity, 'selection', 1)
     before = projection(store._conn, 'camp1')['selection_trials']
     store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', identity, 'selection', 2)
-    assert projection(store._conn, 'camp1')['selection_trials'] == before == 1
+    assert before == 1 and projection(store._conn, 'camp1')['selection_trials'] == 2
     store.close()
 
 
@@ -146,6 +150,29 @@ def test_forged_binding_cannot_borrow_verified_plan_from_another_row(tmp_path):
                                             json.dumps(payload), 'selection', 1)
         store.record_dispatch_output_hashes(did, {'metrics': 'e' * 64, 'trades': 'f' * 64})
     assert projection(store._conn, 'camp1')['selection_trials'] >= 2
+    store.close()
+
+
+def test_unverified_true_wfo_rows_count_individually_even_with_identical_payloads(tmp_path):
+    from backend_nautilus.campaign.search_cost import projection
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    base = {'yaml_sha256': 'x', 'window_from': '2026-02-01', 'window_to': '2026-02-10',
+            'execution_config': {'capital': 1000}, 'plan_digest': 'same-grid'}
+    distinct_executions = 0
+    for marker in ('absent', False):
+        value = dict(base)
+        if marker != 'absent':
+            value['plan_bound'] = marker
+        for _ in range(2):
+            store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay',
+                                          json.dumps(value), 'selection', 1)
+            distinct_executions += 1
+    store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(base), 'validation', 1)
+    counts = projection(store._conn, 'camp1')
+    assert counts['selection_trials'] >= distinct_executions == 4
+    assert counts['validation_runs'] == 1
     store.close()
 
 

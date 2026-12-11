@@ -230,7 +230,10 @@ def projection(conn, campaign_id):
             # identity with historical hashes, including across campaigns.
             if row['stage'] not in ('optimization', 'true_wfo') and outcome not in (None, 'ENGINE_ERROR'):
                 continue
-            if row['trial_identity'].startswith('{'):
+            if row['stage'] == 'true_wfo' and (cid, row['dispatch_id']) not in cost_plans:
+                # No row may inherit another dispatch's verified binding.
+                identity = _digest({'unverified_true_wfo_dispatch': [cid, row['dispatch_id']]})
+            elif row['trial_identity'].startswith('{'):
                 payload = json.loads(row['trial_identity'])
                 if isinstance(payload, dict):
                     if row['stage'] == 'optimization':

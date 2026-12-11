@@ -694,6 +694,7 @@ def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *,
                     count = payload.get('total_trades')
                     threshold = minimum.get('min_trades')
                     if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
+                            or type(minimum.get('total_trades')) is not int
                             or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold)):
                         raise ValueError('minimum trade evidence differs')
                     if verdict is Verdict.PASS and count < threshold:
@@ -1491,7 +1492,9 @@ def build_candidate_status_report(
                     minimum = native_details.get('min_trades_check')
                     if isinstance(minimum, Mapping):
                         count, threshold = payload.get('total_trades'), minimum.get('min_trades')
-                        if not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0 or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold):
+                        if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
+                                or type(minimum.get('total_trades')) is not int or minimum.get('total_trades') != count
+                                or minimum.get('below_min') is not (count < threshold)):
                             raise ValueError('minimum trades differs')
                         if verdict is Verdict.PASS and count < threshold:
                             verdict = Verdict.FAIL
@@ -1556,6 +1559,7 @@ def build_candidate_status_report(
                             if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
                                     or not isinstance(legacy_minimum, Mapping)
                                     or legacy_minimum.get('min_trades') != threshold
+                                    or type(legacy_minimum.get('total_trades')) is not int
                                     or legacy_minimum.get('total_trades') != count
                                     or legacy_minimum.get('below_min') is not (count < threshold)):
                                 raise ValueError('legacy minimum trades differs')
