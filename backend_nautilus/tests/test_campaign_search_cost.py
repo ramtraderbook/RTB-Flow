@@ -43,6 +43,48 @@ def test_true_wfo_ledger_counts_selection_and_validation(tmp_path):
     store.close()
 
 
+def test_true_wfo_retries_ignore_exit_model_and_provenance_without_changing_dsr(tmp_path):
+    from backend_nautilus.campaign.search_cost import projection, dispatch_trial_identity
+    from backend_nautilus.campaign.true_wfo import stage_dsr
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    base = json.loads(dispatch_trial_identity('same', '2026-02-01', '2026-02-10', {'execution': {'capital': 1000}}))
+    base.update(dispatch_type='replay', point_id='p0000', plan_digest='plan')
+    old = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(base), 'selection', 1)
+    store.record_dispatch_outcome(old, 'ENGINE_ERROR', 2)
+    before = projection(store._conn, 'camp1')
+    returns = [0.01, -0.02, 0.03, -0.01, 0.02]
+    dsr_before = stage_dsr(returns, before['selection_trials'])
+    for i, role in enumerate(('native', 'legacy_bar_exits')):
+        value = {**base, 'exit_model': role, 'replay_identity': f'version-{i}',
+                 'output_hashes': {'metrics': str(i) * 64}}
+        did = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(value), 'selection', 3 + i)
+        store.record_dispatch_outcome(did, 'PASS', 5 + i)
+        store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(value), 'validation', 7 + i)
+    after = projection(store._conn, 'camp1')
+    assert before['selection_trials'] == after['selection_trials'] == 1
+    assert after['validation_runs'] == 2
+    assert stage_dsr(returns, after['selection_trials']) == dsr_before
+    distinct = {**base, 'execution_config': {**base['execution_config'], 'capital': 999}}
+    store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(distinct), 'selection', 9)
+    assert projection(store._conn, 'camp1')['selection_trials'] == 2
+    store.close()
+
+
+def test_true_wfo_row_without_additive_fields_keeps_historical_identity(tmp_path):
+    from backend_nautilus.campaign.search_cost import projection, dispatch_trial_identity
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    identity = dispatch_trial_identity('same', '2026-02-01', '2026-02-10', {'execution': {'capital': 1000}})
+    store.record_dispatch_started('camp1', 'cand1', 'cribado', 'cribado', identity, 'selection', 1)
+    before = projection(store._conn, 'camp1')['selection_trials']
+    store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', identity, 'selection', 2)
+    assert projection(store._conn, 'camp1')['selection_trials'] == before == 1
+    store.close()
+
+
 def _seed_wfo_fixture(db, store, tmp_path):
     _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     _seed_dual_replay_proof(store, tmp_path)

@@ -64,7 +64,7 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                         raise ValueError('cached run binding mismatch')
                 return result
             finish = record_dispatch(stage='true_wfo', dispatch_type=kind,
-                                     trial_class=trial_class, identity_json=trial_identity)
+                                     trial_class=trial_class, identity_json=trial_identity, exit_model=model)
             try:
                 raw = await (spawn_cribado(point, window) if model is None else spawn_replay(point, window, model))
                 result = {'metrics': {'path': raw['metrics_path'], 'sha256': raw['metrics_sha256']}}

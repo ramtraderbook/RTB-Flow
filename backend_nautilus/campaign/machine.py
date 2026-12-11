@@ -190,11 +190,12 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
 
     rows = {row['dispatch_id']: row for row in store.list_dispatches(gate_result.campaign_id)}
     if (evidence.get('partial') is True
-            and evidence.get('stopped_at', {}).get('fold') != len(evidence['folds']) - 1):
+            and (type(evidence.get('stopped_at', {}).get('fold')) is not int
+                 or evidence['stopped_at']['fold'] != len(evidence['folds']) - 1)):
         raise ValueError('invalid partial stop')
     approved = {point['point_id']: point for point in grid}
     seen = set()
-    def check(ref, point, window, kind, trial_class, trades=None):
+    def check(ref, point, window, kind, trial_class, trades=None, exit_model=None):
         dispatch_id = ref.get('dispatch_id')
         if type(dispatch_id) is not int or dispatch_id in seen:
             raise ValueError('missing or invalid dispatch identity reference')
@@ -214,6 +215,8 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
             raise ValueError('dispatch replay identity mismatch or unanchored')
         if payload.pop('point_id', None) != point['point_id']:
             raise ValueError('dispatch point identity mismatch')
+        if payload.pop('exit_model', 'missing') != exit_model:
+            raise ValueError('dispatch exit model identity mismatch')
         payload.pop('plan_digest', None)
         if trial_class == 'selection':
             expected = json.loads(selection_identity(point, window, economics, kind))
@@ -236,14 +239,16 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
         for point_id, ref in fold['cribado'].items():
             check(ref, approved[point_id], train_window, 'cribado', 'selection')
         for point_id, run in fold['train'].items():
-            check(run['metrics'], approved[point_id], train_window, 'replay', 'selection', run['trades'])
+            check(run['metrics'], approved[point_id], train_window, 'replay', 'selection', run['trades'], 'native')
         selection = fold['selection']
         if selection and selection['verdict'] == 'PASS':
             winner = approved[selection['winner']['point_id']]
             for key, window in (('legacy_train', train_window), ('forward_native', forward_window),
                                 ('forward_legacy', forward_window)):
                 if key in fold:
-                    check(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'])
+                    model = 'native' if key == 'forward_native' else 'legacy_bar_exits'
+                    check(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'], model)
+        forward_models = []
         for ref in fold.get('started_dispatches', []):
             dispatch_id = ref['dispatch_id']
             if type(dispatch_id) is not int or dispatch_id <= 0:
@@ -265,6 +270,10 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
                     or payload.pop('point_id', None) != winner['point_id']):
                 raise ValueError('partial forward identity mismatch')
             payload.pop('plan_digest', None)
+            model = payload.pop('exit_model', None)
+            if model not in ('native', 'legacy_bar_exits') or model in forward_models:
+                raise ValueError('partial forward identity mismatch')
+            forward_models.append(model)
             expected = json.loads(dispatch_trial_identity(winner['yaml_sha256'], *forward_window, {'execution': economics}))
             if payload != expected:
                 raise ValueError('partial forward identity mismatch')
@@ -326,7 +335,7 @@ def verify_true_wfo_gate(store, gate_result):
             or progress_bindings.get('initial_capital') != brief_initial_capital(json.loads(campaign['brief_json']))):
         raise ValueError('progress identity mismatch')
     _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
-    if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
+    if any(type(fold['holding_bound_days']) is not int or fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
         raise ValueError('holding bound mismatch')
     ok, derived, reason = verify_stage_evidence(evidence, expected=expected,
                                                  initial_capital=brief_initial_capital(json.loads(campaign['brief_json'])),

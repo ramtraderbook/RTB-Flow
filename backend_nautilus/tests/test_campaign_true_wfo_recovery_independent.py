@@ -354,6 +354,113 @@ def test_recovery_refuses_forged_fold_and_id_anchors(env, monkeypatch, case):
     assert not store.list_gate_results('d')
 
 
+def _interrupted_second_fold_open(env, monkeypatch):
+    from datetime import date
+    wrapper = sys.modules[WrapperRunner.__module__].wrapper
+    execute = wrapper.execute
+    def modified(args, backtest):
+        def child(command):
+            result = backtest(command)
+            get = lambda flag: command[command.index(flag) + 1]
+            if ('--legacy-bar-exits' in command and get('--from') == '2026-01-06'
+                    and (date.fromisoformat(get('--to')) - date.fromisoformat(get('--from'))).days == 9):
+                path = Path(get('--output'), 'metrics.json')
+                values = json.loads(path.read_bytes())
+                values['native_open_trades'] = 1
+                path.write_text(json.dumps(values))
+            return result
+        return execute(args, child)
+    monkeypatch.setattr(wrapper, 'execute', modified)
+    original = checkpoint.apply_gate_result
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('interrupted')))
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(), [])
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    return artifact, artifact.with_name('progress.json')
+
+
+def test_boolean_partial_fold_is_refused(env, monkeypatch):
+    artifact, progress = _interrupted_second_fold_open(env, monkeypatch)
+    evidence = json.loads(artifact.read_bytes())
+    evidence['stopped_at']['fold'] = True
+    artifact.write_text(json.dumps(evidence))
+    before = artifact.read_bytes(), progress.read_bytes()
+    rows = [dict(row) for row in env[2].list_dispatches('c')]
+    result = run(env, lambda *args, **kwargs: pytest.fail('must not dispatch'), [])
+    assert result == {'status': 'BLOCKED', 'state': 'WFO_PASSED',
+                      'error': 'true WFO evidence recovery failed: invalid partial stop'}
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
+    assert [dict(row) for row in env[2].list_dispatches('c')] == rows
+    assert not env[2].list_gate_results('d')
+
+
+def test_partial_forward_native_retry_cannot_impersonate_legacy(env, monkeypatch):
+    artifact, progress = _interrupted_second_fold_open(env, monkeypatch)
+    journal = json.loads(progress.read_bytes())
+    native = journal['steps']['forward_native:1']['metrics']['dispatch_id']
+    legacy = journal['steps']['forward_legacy:1']['metrics']['dispatch_id']
+    artifact.rename(env[0] / 'archived_partial.json')
+    del journal['steps']['forward_native:1']
+    progress.write_text(json.dumps(journal))
+    original = checkpoint.apply_gate_result
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('interrupted')))
+    runner = WrapperRunner()
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, runner, [])
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    assert runner.children == 1
+    evidence = json.loads(artifact.read_bytes())
+    retry = json.loads(progress.read_bytes())['steps']['forward_native:1']['metrics']['dispatch_id']
+    assert retry not in (native, legacy)
+    store = env[2]
+    hashes = store.get_dispatch_output_hashes(native)
+    assert hashes == store.get_dispatch_output_hashes(retry)
+    assert hashes != store.get_dispatch_output_hashes(legacy)
+    next(r for r in evidence['folds'][1]['started_dispatches'] if r['dispatch_id'] == legacy).update(dispatch_id=native, output_hashes=hashes)
+    artifact.write_text(json.dumps(evidence))
+    before = artifact.read_bytes(), progress.read_bytes()
+    rows = [dict(row) for row in store.list_dispatches('c')]
+    result = run(env, lambda *args, **kwargs: pytest.fail('must not dispatch'), [])
+    assert result == {'status': 'BLOCKED', 'state': 'WFO_PASSED',
+                      'error': 'true WFO evidence recovery failed: partial forward identity mismatch'}
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
+    assert [dict(row) for row in store.list_dispatches('c')] == rows
+    assert not store.list_gate_results('d')
+
+
+@pytest.mark.parametrize('bad', ['missing_exit_model', 'wrong_exit_model', 'boolean_holding_bound', 'boolean_n_trials'])
+def test_invalid_role_or_numeric_field_fails_closed(env, monkeypatch, bad):
+    artifact, progress = _interrupted_second_fold_open(env, monkeypatch)
+    store = env[2]
+    evidence = json.loads(artifact.read_bytes())
+    if bad.endswith('exit_model'):
+        did = evidence['folds'][0]['forward_native']['metrics']['dispatch_id']
+        row = next(row for row in store.list_dispatches('c') if row['dispatch_id'] == did)
+        payload = json.loads(row['trial_identity'])
+        if bad == 'missing_exit_model':
+            del payload['exit_model']
+        else:
+            payload['exit_model'] = 'legacy_bar_exits'
+        store._conn.execute('UPDATE campaign_dispatch_ledger SET trial_identity=? WHERE dispatch_id=?',
+                            (json.dumps(payload), did))
+        store._conn.commit()
+    else:
+        if bad == 'boolean_holding_bound':
+            evidence['folds'][1]['holding_bound_days'] = True
+        else:
+            evidence['dsr']['n_trials'] = True
+        artifact.write_text(json.dumps(evidence))
+    before = artifact.read_bytes(), progress.read_bytes()
+    rows = [dict(row) for row in store.list_dispatches('c')]
+    result = run(env, lambda *args, **kwargs: pytest.fail('must not dispatch'), [])
+    assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
+    assert 'evidence recovery failed' in result['error']
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
+    assert [dict(row) for row in store.list_dispatches('c')] == rows
+    assert not store.list_gate_results('d')
+
+
 def test_complete_inconclusive_report_refuses_negative_dispatch_id(env):
     import hashlib
     from backend_nautilus.campaign.errors import ReportIntegrityError

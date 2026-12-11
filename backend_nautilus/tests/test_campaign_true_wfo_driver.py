@@ -56,12 +56,12 @@ def _bind_dispatches(store, evidence, points):
     from backend_nautilus.campaign.search_cost import dispatch_trial_identity
     approved = {p['point_id']: p for p in points}
     economics = true_wfo.brief_trial_economics({})
-    def bind(ref, point, window, kind, trial_class, trades=None):
+    def bind(ref, point, window, kind, trial_class, trades=None, exit_model=None):
         if trial_class == 'selection':
             value = json.loads(true_wfo.selection_identity(point, window, economics, kind))
         else:
             value = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
-        value.update(point_id=point['point_id'], plan_digest='fixture', replay_identity='identity')
+        value.update(point_id=point['point_id'], plan_digest='fixture', replay_identity='identity', exit_model=exit_model)
         ref['dispatch_id'] = store.record_dispatch_started('c', 'd', 'true_wfo', kind,
             json.dumps(value, sort_keys=True, separators=(',', ':')), trial_class, 0)
         hashes = {'metrics': ref['sha256']}
@@ -72,11 +72,12 @@ def _bind_dispatches(store, evidence, points):
         for point_id, ref in fold['cribado'].items():
             bind(ref, approved[point_id], fold['train_window'], 'cribado', 'selection')
         for point_id, result in fold['train'].items():
-            bind(result['metrics'], approved[point_id], fold['train_window'], 'replay', 'selection', result['trades'])
+            bind(result['metrics'], approved[point_id], fold['train_window'], 'replay', 'selection', result['trades'], 'native')
         if fold['selection']['verdict'] == 'PASS':
             winner = approved[fold['selection']['winner']['point_id']]
             for key, window in (('legacy_train', fold['train_window']), ('forward_native', fold['forward_window']), ('forward_legacy', fold['forward_window'])):
-                bind(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'])
+                bind(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'],
+                     'native' if key == 'forward_native' else 'legacy_bar_exits')
 
 
 def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):

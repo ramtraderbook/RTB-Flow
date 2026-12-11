@@ -120,13 +120,15 @@ def execute(args, runner=None):
         local_dispatch = [min([0] + [step.get('metrics', {}).get('dispatch_id', 0)
                                      for step in progress.get('steps', {}).values()
                                      if type(step.get('metrics', {}).get('dispatch_id', 0)) is int])]
-        def record_dispatch(*, stage, dispatch_type, trial_class, identity_json):
+        def record_dispatch(*, stage, dispatch_type, trial_class, identity_json, exit_model):
             local_dispatch[0] -= 1
             dispatch_id = local_dispatch[0] if context[0] is None else None
             if context[0] is not None:
                 trial = json.loads(identity_json)
                 trial['plan_digest'] = getattr(args, 'plan_digest', None) or plan['plan_sha256']
                 trial['replay_identity'] = identity
+                trial['exit_model'] = {None: None, 'native_bracket': 'native',
+                                       'bar_close_heuristic': 'legacy_bar_exits'}[exit_model]
                 point = next(p for p in plan['points'] if p['yaml_sha256'] == trial['yaml_sha256'])
                 trial['point_id'] = point['point_id']
                 with CampaignStore(context[0], create=False) as store:

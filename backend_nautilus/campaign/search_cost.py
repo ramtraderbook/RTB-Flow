@@ -195,8 +195,14 @@ def projection(conn, campaign_id):
                 continue
             if row['trial_identity'].startswith('{'):
                 payload = json.loads(row['trial_identity'])
-                if row['stage'] == 'optimization' and isinstance(payload, dict):
-                    payload.pop('plan_digest', None)
+                if isinstance(payload, dict):
+                    if row['stage'] == 'optimization':
+                        payload.pop('plan_digest', None)
+                    elif row['stage'] == 'true_wfo':
+                        # Output binding and dual exit models validate a dispatch;
+                        # they are not new selection configurations.
+                        for key in ('exit_model', 'replay_identity', 'output_hashes', 'output_hashes_json'):
+                            payload.pop(key, None)
                 identity = _digest(payload)
             else:
                 identity = _digest(row['trial_identity'])

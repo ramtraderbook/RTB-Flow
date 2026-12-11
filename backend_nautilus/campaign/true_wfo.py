@@ -369,6 +369,7 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 or (not partial and len(folds) != 3) or (partial and not 1 <= len(folds) <= 3)):
             return reject('invalid folds')
         if partial and (evidence.get('verdict') != 'INCONCLUSIVE'
+                or type(evidence.get('stopped_at', {}).get('fold')) is not int
                 or evidence.get('stopped_at') != {'fold': len(folds) - 1, 'stage': evidence.get('stopped_at', {}).get('stage')}
                 or evidence['stopped_at']['stage'] not in ('cribado', 'train', 'legacy_train')):
             return reject('invalid partial stop')
@@ -387,6 +388,9 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             return raw
 
         def verified_partial():
+            if (not isinstance(evidence.get('dsr'), dict)
+                    or any(type(evidence['dsr'].get(k)) is not int for k in ('n_trials', 'n_returns'))):
+                return reject('invalid partial counts')
             identities = [item for record in folds for item in record['selection_identities']]
             returns = forward_returns([load(record['forward_native']['trades']) for record in folds[:-1]
                                        if record['selection']['verdict'] == 'PASS'], initial_capital)
@@ -401,6 +405,8 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
         if not isinstance(economics, dict):
             return reject('invalid trusted economics')
         for index, (fold, windows) in enumerate(zip(folds, expected['fold_windows'])):
+            if type(fold.get('holding_bound_days')) is not int or fold['holding_bound_days'] < 1:
+                return reject('invalid holding bound')
             stopped = partial and index == len(folds) - 1
             stage = evidence['stopped_at']['stage'] if stopped else None
             if not stopped and 'started_dispatches' in fold:
@@ -538,8 +544,12 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                     return reject('forward integrity failure')
                 sample = {'trades': metrics['total_trades'], 'train_pct': training['total_pnl_pct_haircut'],
                           'forward_pct': metrics['total_pnl_pct_haircut'], 'open_beyond_bound': False}
-                if sample != run['sample']:
+                if (not isinstance(run.get('sample'), dict)
+                        or type(run['sample'].get('trades')) is not int or sample != run['sample']):
                     return reject('sample mismatch')
+        if (not isinstance(evidence.get('dsr'), dict)
+                or any(type(evidence['dsr'].get(k)) is not int for k in ('n_trials', 'n_returns'))):
+            return reject('invalid counts')
         derived = build_stage_evidence(**{key: evidence[key] for key in bindings}, folds=reconstructed_folds,
                                        initial_capital=initial_capital, read_bytes=verified_bytes.__getitem__)
         if (evidence.get('dsr') != derived['dsr'] or evidence.get('aggregates') != derived['aggregates']
