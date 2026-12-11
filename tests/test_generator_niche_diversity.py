@@ -105,3 +105,131 @@ def test_complexity_limits_and_boundaries():
     errors = complexity_errors(_strategy(['k0', 'k1', 'k2', 'k3', 'k4'], ['k0'] * 7), semantic)
     assert len(errors) == 3
     assert all(any(value in error for error in errors) for value in ('4', '6', 'famil'))
+
+
+def _both_catalog():
+    return {'general': [
+        {'name': 'delta_5m', 'module': 'general'},
+        {'name': 'volume_5m', 'module': 'general'},
+        {'name': 'price_5m', 'module': 'general'},
+        {'name': 'event_5m', 'module': 'general'},
+    ]}
+
+
+def _both_semantic():
+    return {
+        'delta_5m': {'family': 'orderflow_momentum', 'horizon': 'scalping', 'role_hint': 'filter'},
+        'volume_5m': {'family': 'volume_regime', 'horizon': 'scalping', 'role_hint': 'filter'},
+        'price_5m': {'family': 'price_level', 'horizon': 'scalping', 'role_hint': 'filter'},
+        'event_5m': {'family': 'orderflow_event', 'horizon': 'scalping', 'role_hint': 'filter'},
+    }
+
+
+def _arm(builder):
+    builder._semantic_lookup = _both_semantic()
+    builder._viable_archetypes = ['momentum_continuation', 'breakout_confirmation']
+    builder._current_archetype = 'momentum_continuation'
+    builder._archetype_rr_index = 1
+
+
+def _user_text(builder, iteration, last=None, previous=None, last_directions=None, hypothesis_direction=None):
+    request = builder.build_request(
+        iteration, [], last_result=last, previous_results=previous,
+        last_directions=last_directions, hypothesis_direction=hypothesis_direction,
+    )
+    return request.messages[-1].content
+
+
+def _assert_yaml_direction_matches_niche(text, niche):
+    planned = niche[3]
+    other = 'SHORT' if planned == 'LONG' else 'LONG'
+    assert f'direction del YAML: `{planned}`.' in text
+    assert f'generá `direction: {other}`' not in text
+    assert f'DEBE ser `direction: {other}`' not in text
+    if '**Dirección**:' in text:
+        assert f'**Dirección**: {planned}' in text
+    if 'direction DEBE ser exactamente' in text:
+        assert f'direction DEBE ser exactamente `{planned}`' in text
+
+
+def test_both_prompt_direction_matches_planned_niche_on_rotation_resume_and_retry():
+    import json
+    from backend.generator.llm_designer.models import IterationOutcome, IterationResult
+    catalog = _both_catalog()
+    run = LLMRunConfig(run_id='both-agree', direction='BOTH',
+                       catalog_snapshot={'allowed_catalog': catalog, 'allowed_modules': ['general']})
+    live = PromptBuilder(run, DesignerConfig(), use_nautilus=False)
+    _arm(live)
+    previous = []
+    seen = set()
+    archetypes = set()
+    produced = (IterationOutcome.FAIL_VALIDATE, IterationOutcome.FAIL_PARSE, IterationOutcome.FAIL_PARSE)
+    for iteration in (1, 2, 3):
+        last = None if iteration == 1 else IterationResult(iteration=iteration - 1, outcome=produced[iteration - 2])
+        last_directions = [previous[-1]['direction_seen']] * 3 if previous else ['LONG', 'LONG', 'LONG']
+        text = _user_text(live, iteration, last, previous, last_directions)
+        niche = live.current_niche
+        assert niche is not None and niche[3] in ('LONG', 'SHORT')
+        _assert_yaml_direction_matches_niche(text, niche)
+        assert tuple(niche) not in seen
+        seen.add(tuple(niche))
+        archetypes.add(live.current_archetype)
+        previous.append({
+            'iteration': iteration, 'outcome': produced[iteration - 1].value,
+            'direction_seen': niche[3],
+            'llm_audit_json': json.dumps({'niche_v1': niche, 'catalog_exposure_v1': list(live.current_catalog_exposure)}),
+        })
+    assert archetypes == {'momentum_continuation', 'breakout_confirmation'}
+    resumed = PromptBuilder(run, DesignerConfig(), use_nautilus=False)
+    _arm(resumed)
+    replay = [{k: v for k, v in row.items() if k != 'direction_seen'} for row in previous]
+    text = _user_text(resumed, 4, IterationResult(iteration=3, outcome=IterationOutcome.FAIL_PARSE), replay,
+                      [previous[-1]['direction_seen']] * 3)
+    fresh = PromptBuilder(run, DesignerConfig(), use_nautilus=False)
+    _arm(fresh)
+    fresh_text = _user_text(fresh, 4, IterationResult(iteration=3, outcome=IterationOutcome.FAIL_PARSE), replay,
+                            [previous[-1]['direction_seen']] * 3)
+    assert resumed.current_niche == fresh.current_niche
+    assert tuple(resumed.current_niche) not in seen
+    _assert_yaml_direction_matches_niche(text, resumed.current_niche)
+    _assert_yaml_direction_matches_niche(fresh_text, fresh.current_niche)
+
+
+def test_hypothesis_direction_constrains_both_niche_and_prompt():
+    catalog = _both_catalog()
+    run = LLMRunConfig(run_id='both-hypothesis', direction='BOTH',
+                       catalog_snapshot={'allowed_catalog': catalog, 'allowed_modules': ['general']})
+    probe = PromptBuilder(run, DesignerConfig(), use_nautilus=False)
+    _arm(probe)
+    probe.build_request(1, [])
+    opposite = 'SHORT' if probe.current_niche[3] == 'LONG' else 'LONG'
+    constrained = PromptBuilder(run, DesignerConfig(), use_nautilus=False)
+    _arm(constrained)
+    text = _user_text(constrained, 1, hypothesis_direction=opposite)
+    assert constrained.current_niche[3] == opposite
+    _assert_yaml_direction_matches_niche(text, constrained.current_niche)
+
+
+def test_fixed_direction_and_legacy_both_without_niche_unchanged():
+    catalog = _both_catalog()
+    for fixed in ('LONG', 'SHORT'):
+        run = LLMRunConfig(run_id=f'fixed-{fixed}', direction=fixed,
+                           catalog_snapshot={'allowed_catalog': catalog, 'allowed_modules': ['general']})
+        builder = PromptBuilder(run, DesignerConfig(), use_nautilus=False)
+        _arm(builder)
+        text = builder.build_request(1, []).messages[-1].content
+        assert builder.current_niche[3] == fixed
+        assert f'**Dirección**: {fixed}' in text
+        assert 'direction del YAML:' not in text
+        assert builder._resolve_direction() == fixed
+    legacy = LLMRunConfig(run_id='legacy-both', direction='BOTH',
+                          catalog_snapshot={'allowed_catalog': catalog, 'allowed_modules': ['general']})
+    builder = PromptBuilder(legacy, DesignerConfig(), use_nautilus=False)
+    builder._semantic_lookup = {}
+    from backend.generator.llm_designer.models import IterationOutcome, IterationResult
+    last = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_PARSE)
+    text = builder.build_request(2, [], last_result=last, last_directions=['LONG']).messages[-1].content
+    assert builder.current_niche is None
+    assert 'direction del YAML:' not in text
+    assert 'generá `direction: SHORT`' in text
+    assert {builder._resolve_direction() for _ in range(100)} == {'LONG', 'SHORT'}

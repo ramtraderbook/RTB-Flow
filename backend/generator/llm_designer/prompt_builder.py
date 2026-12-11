@@ -483,7 +483,14 @@ class PromptBuilder:
         return (f'Catálogo: {len(eligible)} claves elegibles en {len(families)} familias; '
                 f'esta iteración muestra {len(set(self.current_catalog_exposure))} (cobertura acumulada {coverage:.1f}%)')
 
-    def select_niche(self, previous_results: list | None = None) -> str:
+    def _planned_niche_direction(self) -> str | None:
+        """Direction component of a planned 5-cell niche, if one was selected."""
+        niche = getattr(self, 'current_niche', None)
+        if isinstance(niche, (list, tuple)) and len(niche) == 5 and niche[3] in ('LONG', 'SHORT'):
+            return niche[3]
+        return None
+
+    def select_niche(self, previous_results: list | None = None, directions: tuple[str, ...] | None = None) -> str:
         """Select the same niche before planning and strategy generation."""
         from backend.generator.llm_designer.diversity import ARCHETYPE_THESES, choose_niche
         try:
@@ -504,8 +511,9 @@ class PromptBuilder:
             styles.append('partial')
         if close_range[1] >= 100:
             styles.append('full')
-        direction = getattr(self._run, 'direction', 'BOTH')
-        directions = (direction,) if direction in ('LONG', 'SHORT') else ('LONG', 'SHORT')
+        if directions is None:
+            direction = getattr(self._run, 'direction', 'BOTH')
+            directions = (direction,) if direction in ('LONG', 'SHORT') else ('LONG', 'SHORT')
         self.current_niche = choose_niche(pairs, self._run.run_id, previous_results or [], theses, styles,
                                           prior_counts=getattr(self, '_cross_run_niche_counts', None), directions=directions)
         from backend.generator.llm_designer.diversity import _audit
@@ -519,8 +527,18 @@ class PromptBuilder:
         after = len((visited | ({tuple(self.current_niche)} if self.current_niche else set())) & universe)
         self.current_niche_coverage = {'before': 100 * before / len(universe) if universe else None,
                                        'after': 100 * after / len(universe) if universe else None}
-        niche_text = (' / '.join(self.current_niche) if self.current_niche else 'sin combinación viable en el catálogo')
-        return f'Nicho de esta iteración: {niche_text}. Respetá las restricciones del operador.'
+        return self._niche_instruction_text()
+
+    def _niche_instruction_text(self) -> str:
+        """Instrucción del nicho ya elegido, incluida la dirección de un BOTH de 5 celdas."""
+        niche = getattr(self, 'current_niche', None)
+        niche_text = (' / '.join(niche) if niche else 'sin combinación viable en el catálogo')
+        instruction = f'Nicho de esta iteración: {niche_text}. Respetá las restricciones del operador.'
+        run_direction = str(getattr(self._run, 'direction', 'BOTH') or 'BOTH').upper().strip()
+        planned = self._planned_niche_direction()
+        if run_direction == 'BOTH' and planned is not None:
+            instruction += f' direction del YAML: `{planned}`.'
+        return instruction
 
     def build_request(
         self,
@@ -536,14 +554,27 @@ class PromptBuilder:
         archetype_prepared: bool = False,
         hypothesis_direction: str | None = None,
         previous_results: list | None = None,
+        niche_already_selected: bool = False,
     ) -> LLMRequest:
         """Construye el LLMRequest para la iteración dada."""
         self._hypothesis_direction = hypothesis_direction
+        run_direction = str(getattr(self._run, 'direction', 'BOTH') or 'BOTH').upper().strip()
+        locked_niche = (niche_already_selected and run_direction == 'BOTH'
+                        and self._planned_niche_direction() is not None)
+        if locked_niche:
+            # Una ficha posterior no puede reelegir el lado de un nicho de 5 celdas.
+            self._hypothesis_direction = None
         if not archetype_prepared:
             self.prepare_iteration(iteration, last_result, previous_results)
         system = self._build_system_prompt()
         catalog_header = self.select_catalog(previous_results)
-        catalog_header += '\n' + self.select_niche(previous_results)
+        if locked_niche:
+            catalog_header += '\n' + self._niche_instruction_text()
+        else:
+            niche_directions = ((hypothesis_direction,) if hypothesis_direction in ('LONG', 'SHORT') else None)
+            if run_direction in ('LONG', 'SHORT'):
+                niche_directions = None
+            catalog_header += '\n' + self.select_niche(previous_results, directions=niche_directions)
         catalog_header += '\nPresupuesto: máximo 4 required_conditions, 4 familias distintas y 6 optional_conditions.'
 
         if iteration == 1 or last_result is None:
@@ -788,6 +819,9 @@ class PromptBuilder:
             + render_archetype_prompt_section(self._current_archetype)
             + "\n\nOutput ONLY valid YAML, no markdown fences, no explanation outside the YAML."
         )
+        if (str(getattr(self._run, 'direction', 'BOTH') or 'BOTH').upper().strip() == 'BOTH'
+                and self._planned_niche_direction() is not None):
+            feedback += '\n\n' + self._niche_instruction_text()
 
         feedback = self._strategy_brief_context + "\n\n" + feedback
 
@@ -1141,15 +1175,18 @@ class PromptBuilder:
     def _resolve_direction(self) -> str:
         """Resuelve la dirección efectiva para una iteración.
 
-        Si el run_config tiene direction='BOTH', elige LONG o SHORT aleatoriamente
-        para que cada iteración genere una estrategia con dirección única.
-        El YAML generado NUNCA debe contener 'direction: BOTH'; el validator
-        solo acepta LONG | SHORT.
+        Si el run_config tiene direction='BOTH' y hay un nicho planificado de 5 celdas,
+        usa esa dirección determinística. Sin nicho viable conserva el sorteo legacy.
+        LONG/SHORT fijos no cambian. El YAML generado NUNCA debe contener
+        'direction: BOTH'; el validator solo acepta LONG | SHORT.
         """
         if getattr(self, '_hypothesis_direction', None) is not None:
             return self._hypothesis_direction
         d = self._run.direction.upper().strip()
         if d == "BOTH":
+            planned = self._planned_niche_direction()
+            if planned is not None:
+                return planned
             return random.choice(["LONG", "SHORT"])
         return d
 
@@ -1479,7 +1516,9 @@ class PromptBuilder:
         # Fix 3 — Guard de diversidad direccional para runs BOTH.
         # Si 3+ iteraciones consecutivas fueron el mismo lado, es MANDATO duro
         # (no sugerencia). Si solo la última fue un lado, sugiere el opuesto.
-        if self._run.direction.upper().strip() == "BOTH" and not getattr(self, '_hypothesis_direction', None):
+        if (self._run.direction.upper().strip() == "BOTH"
+                and not getattr(self, '_hypothesis_direction', None)
+                and self._planned_niche_direction() is None):
             dirs = last_directions or []
             mandate_direction: str = ""
             if len(dirs) >= 3 and all(d == dirs[-1] for d in dirs[-3:]):
