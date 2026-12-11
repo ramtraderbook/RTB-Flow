@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from conftest import configure_prompt_builder_stub
 
 from backend.generator.llm_designer.transcript import (
     append_transcript,
@@ -150,7 +151,7 @@ def _two_iteration_run(monkeypatch, root):
 
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
                               build_request=lambda **kwargs: request)
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     loop = it.StrategyIterator(LLMRunConfig(run_id='llm_hook_test', max_iterations=2,
                                            date_from='2025-02-01', date_to='2025-02-03'),
                                DesignerConfig(provider='openai', model='gpt-6.1-sol', max_budget_usd=1),

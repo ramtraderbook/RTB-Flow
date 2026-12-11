@@ -757,6 +757,7 @@ def serialize_catalog_for_prompt(
     max_per_module: int = 250,
     semantic_lookup: "dict[str, dict] | None" = None,
     verified_data_prefixes: tuple[str, ...] = (),
+    max_description_chars: int | None = None,
 ) -> str:
     """Serializa el catálogo filtrado en texto legible para el LLM.
 
@@ -835,6 +836,10 @@ def serialize_catalog_for_prompt(
                     ind_type = "str"
                 base = f'  - `{name}` | type: {ind_type} | {ind_desc}'
 
+            if max_description_chars is not None:
+                prefix, separator, description = base.rpartition(' | ')
+                if separator and len(description) > max_description_chars:
+                    base = prefix + separator + description[:max_description_chars] + '…'
             lines.append(base)
         if len(indicators) > max_per_module:
             lines.append(f"  (... y {len(indicators) - max_per_module} indicadores más)")

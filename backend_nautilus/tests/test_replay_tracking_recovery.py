@@ -30,6 +30,54 @@ def create(root):
     return context, output
 
 
+def test_completed_tracking_returns_verified_artifact_buffers_once(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    _, output = create(tmp_path)
+    tracking.finish(tmp_path / 'tracking', 'naut_fixture', 'done')
+    original = Path.read_bytes
+    reads = {}
+
+    def observed(path):
+        data = original(path)
+        if path.parent == output:
+            reads[path.name] = reads.get(path.name, 0) + 1
+        return data
+
+    monkeypatch.setattr(Path, 'read_bytes', observed)
+    record = tracking.load(tmp_path / 'tracking', 'naut_fixture', materialize=True)
+    assert reads == {name: 1 for name in ('metrics.json', 'equity.json', 'trades.json', 'example.yaml')}
+    assert json.loads(record['artifact_bytes']['metrics.json']) == {'result_class': 'VALIDATED'}
+    assert json.loads(record['artifact_bytes']['equity.json']) == []
+    assert json.loads(record['artifact_bytes']['trades.json']) == []
+    assert record['artifact_bytes']['example.yaml'].replace(b'\r\n', b'\n') == b'name: example\n'
+    assert tracking.load(tmp_path / 'tracking', 'naut_fixture')['artifact_bytes'] == {}
+
+
+def test_replay_evidence_uses_only_verified_buffers(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    context, output = create(tmp_path)
+    tracking.finish(tmp_path / 'tracking', 'naut_fixture', 'done')
+    monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', tmp_path / 'tracking')
+    monkeypatch.setattr(routes, '_RUNS', {})
+    original = Path.read_bytes
+    reads = {}
+
+    def observed(path):
+        data = original(path)
+        if path.parent == output:
+            reads[path.name] = reads.get(path.name, 0) + 1
+        return data
+
+    monkeypatch.setattr(Path, 'read_bytes', observed)
+    evidence = routes.get_run_replay_evidence('naut_fixture')
+    assert evidence == {'run_id': 'naut_fixture', 'strategy': 'example', 'artifact_key': 'example',
+                        'status': 'done', 'context': context, 'result_class': 'VALIDATED',
+                        'metrics': {'result_class': 'VALIDATED'}, 'equity_curve': [], 'trades': []}
+    assert reads == {name: 1 for name in ('metrics.json', 'equity.json', 'trades.json', 'example.yaml')}
+
+
 def test_milestone_launch_records_input_observation(tmp_path, monkeypatch):
     from backend.generator import milestone_runtime
     from backend_nautilus.api.fresh_run_artifacts import canonical_fresh_economics
