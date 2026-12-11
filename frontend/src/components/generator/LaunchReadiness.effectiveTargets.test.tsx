@@ -34,6 +34,13 @@ describe('LLM preflight effective targets', () => {
     expect(within(block).queryByText('Profit Factor mínimo')).not.toBeInTheDocument()
   })
 
+  it('formats thresholds and budget with the shared Latin grouping and four-digit precision', () => {
+    useGeneratorStore.setState({ llmPreflight: { ready: true, cost: { max_budget_usd: 1234.5678 }, effective_fitness_targets: { min_pf: 1234.5678 } } })
+    render(<LLMLaunchPreflight />)
+    expect(screen.getByText('Profit Factor mínimo').nextElementSibling).toHaveTextContent('1.234,5678')
+    expect(screen.getByText(/Presupuesto configurado/)).toHaveTextContent('$1.234,5678')
+  })
+
   it('keeps older preflight reports compatible', () => {
     useGeneratorStore.setState({ llmPreflight: { ready: true } })
     render(<LLMLaunchPreflight />)

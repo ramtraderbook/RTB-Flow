@@ -75,8 +75,8 @@ const COLUMNS = [
   { key: 'rank',                  label: '#',          sortable: false, width: 28 },
   { key: 'strategy_name',         label: 'NOMBRE',     sortable: true,  width: 180 },
   { key: 'direction',             label: 'DIR',        sortable: true,  width: 44 },
-  { key: 'profit_factor',         label: 'PF',         sortable: true,  width: 52 },
-  { key: 'win_rate',              label: 'WR%',        sortable: true,  width: 56 },
+  { key: 'profit_factor',         label: 'PF aprox.',  sortable: true,  width: 52 },
+  { key: 'win_rate',              label: 'WR% aprox.', sortable: true,  width: 56 },
   { key: 'max_drawdown_pct',      label: 'MaxDD%',     sortable: true,  width: 64 },
   { key: 'total_trades',          label: 'TRADES',     sortable: true,  width: 56 },
   { key: 'ret_dd_ratio',          label: 'RET/DD',     sortable: true,  width: 60 },
@@ -99,16 +99,6 @@ const S: Record<string, any> = {
   header: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
   title: { fontWeight: 'bold', color: '#f9fafb', fontSize: 13 },
   table: { width: '100%', borderCollapse: 'collapse', fontSize: 11 },
-  th: (sortable, active) => ({
-    color: active ? '#93c5fd' : '#6b7280',
-    padding: '4px 6px',
-    textAlign: 'left',
-    borderBottom: '1px solid #1f2937',
-    cursor: sortable ? 'pointer' : 'default',
-    userSelect: 'none',
-    fontWeight: active ? 'bold' : 'normal',
-    whiteSpace: 'nowrap',
-  }),
   td: {
     padding: '4px 6px',
     borderBottom: '1px solid #0f172a',
@@ -497,22 +487,20 @@ export default function ResultsTable() {
       )}
 
       {hasResults && (
-        <div style={{ overflowX: 'auto' }}>
-          <table style={S.table}>
+        <div className="gen-strategy-scroll" style={{ overflowX: 'auto' }}>
+          <p className="gen-strategy-note">aprox. (Cribado) solo para filas SCREENING; confirmar con Replay Nautilus fresco</p>
+          <table className="gen-strategy-table" style={S.table}>
             <thead>
               <tr>
                 {COLUMNS.map((col) => (
                   <th
                     key={col.key}
-                    style={{ ...S.th(col.sortable, sortKey === col.key), width: col.width }}
-                    onClick={() => col.sortable && setSort(col.key)}
+                    style={{ width: col.width }}
+                    aria-sort={col.sortable ? (sortKey === col.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none') : undefined}
                   >
-                    {col.label}
-                    {col.sortable && sortKey === col.key && (
-                      <span style={{ marginLeft: 3, fontSize: 9 }}>
-                        {sortDir === 'desc' ? '▼' : '▲'}
-                      </span>
-                    )}
+                    {col.sortable ? <button type="button" className="gen-strategy-sort" onClick={() => setSort(col.key)}>
+                      {col.label}{sortKey === col.key && <span aria-hidden="true"> {sortDir === 'desc' ? '▼' : '▲'}</span>}
+                    </button> : col.label}
                   </th>
                 ))}
               </tr>
@@ -756,7 +744,7 @@ export default function ResultsTable() {
                   showCandidate && (
                     <tr key={`cand-${rowId}`}>
                       <td colSpan={COLUMNS.length} style={{ padding: '4px 0 8px 0', border: 'none' }}>
-                        <CandidateDetailPanel strategyId={s.id} />
+                        <CandidateDetailPanel strategyId={s.id} expectedRunId={selectedRunId} />
                       </td>
                     </tr>
                   ),

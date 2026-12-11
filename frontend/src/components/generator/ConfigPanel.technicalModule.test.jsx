@@ -43,7 +43,10 @@ describe('ConfigPanel — technical module option (LLM tab)', () => {
 
     const option = screen.getByText(/Técnicos/)
     const checkbox = option.closest('label').querySelector('input[type="checkbox"]')
+    expect(checkbox.checked).toBe(true)
+    fireEvent.click(checkbox)
     expect(checkbox.checked).toBe(false)
+    expect(useGeneratorStore.getState().config.llm.indicator_filters.modules).not.toContain('technical')
 
     fireEvent.click(checkbox)
 

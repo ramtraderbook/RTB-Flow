@@ -9,7 +9,7 @@
  * B3: a row whose metrics carry liquidated=true shows a distinct LIQUIDATED badge.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import ResultsTable from './ResultsTable'
 
 vi.mock('../../hooks/useGenerator', () => ({
@@ -65,6 +65,23 @@ function _store(results) {
 
 beforeEach(() => {
   useGeneratorStore.mockReset()
+})
+
+it('exposes keyboard-operable sort controls, state and a bounded table scroller', () => {
+  const store = _store([_row()])
+  useGeneratorStore.mockReturnValue(store)
+  const { container } = render(<ResultsTable />)
+  const button = screen.getByRole('button', { name: 'PF aprox.' })
+  expect(button.closest('th')).toHaveAttribute('aria-sort', 'none')
+  expect(screen.getByRole('button', { name: /FITNESS/ }).closest('th')).toHaveAttribute('aria-sort', 'descending')
+  button.focus()
+  expect(button).toHaveFocus()
+  fireEvent.click(button)
+  expect(store.setSort).toHaveBeenCalledWith('profit_factor')
+  expect(screen.getByText(/aprox\. \(Cribado\)/)).toBeVisible()
+  expect(screen.getByRole('button', { name: 'WR% aprox.' })).toBeVisible()
+  expect(container.querySelector('.gen-strategy-scroll')).toHaveStyle({ overflowX: 'auto' })
+  expect(container.querySelector('.gen-strategy-table')).toBeInTheDocument()
 })
 
 describe('FIX B1 — infinite profit_factor renders ∞ green', () => {

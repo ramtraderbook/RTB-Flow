@@ -1,4 +1,5 @@
 import { DEFAULT_CONFIG, useGeneratorStore } from '../../hooks/useGenerator'
+import { formatNumber } from '../../utils/format'
 
 const inputStyle = { background: '#0f172a', color: '#e2e8f0', border: '1px solid #1e293b', width: '100%', padding: 4 }
 
@@ -38,7 +39,7 @@ export function ScreeningGateControls() {
 }
 
 const num = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
-  ? value.toLocaleString('de-DE', { maximumFractionDigits: 4 }) : '—'
+  ? formatNumber(value, 4).replace(/,?0+$/, '') : '—'
 
 /** Effective LLM fitness thresholds (iterator defaults merged), as the approximate Cribado prefilter applies them. */
 function EffectiveFitnessTargets({ targets, prefilterMinPf }: { targets: Record<string, unknown>; prefilterMinPf?: number }) {
@@ -68,12 +69,15 @@ export function LLMLaunchPreflight() {
   const report = useGeneratorStore((s) => s.llmPreflight)
   const check = useGeneratorStore((s) => s.preflightLLMRun)
   const loading = useGeneratorStore((s) => s.loading)
-  const money = (value: number) => value.toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 4 })
+  const money = (value: number) => formatNumber(value, 4).replace(/(,\d{2}\d?)0$/, '$1').replace(/(,\d{2})0$/, '$1')
   return <section aria-label="Requisitos de lanzamiento LLM" style={{ border: '1px solid #1e293b', padding: 8, margin: '8px 0' }}>
     <button type="button" disabled={loading} onClick={() => check?.()}>Comprobar requisitos</button>
     <p>Sin llamadas al modelo ni consumo de tokens. Iniciar LLM vuelve a verificar cache, proveedor y modelo antes de crear el run.</p>
     {report && <div role="status">
       <p>Última comprobación: {report.ready ? 'requisitos disponibles' : 'no listo'}.</p>
+      {report.design_window && report.holdout_window && <p>
+        {`Diseño: ${report.design_window.date_from.slice(8, 10)}-${report.design_window.date_from.slice(5, 7)} → ${report.design_window.date_to.slice(8, 10)}-${report.design_window.date_to.slice(5, 7)} · Validación fuera de muestra: ${report.holdout_window.date_from.slice(8, 10)}-${report.holdout_window.date_from.slice(5, 7)} → ${report.holdout_window.date_to.slice(8, 10)}-${report.holdout_window.date_to.slice(5, 7)}`}
+      </p>}
       <p>Cache: {report.cache?.ready ? 'cobertura verificada por contenido' : 'no disponible'}.
         Proveedor: {report.provider?.configured ? 'clave configurada (sin comprobar servicio)' : 'falta clave'}.
         Modelo: {report.provider?.model_available ? report.provider.model : 'no disponible en catálogo'}.</p>

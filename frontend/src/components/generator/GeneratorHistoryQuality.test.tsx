@@ -1,0 +1,50 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import GeneratorPage from '../../pages/GeneratorPage'
+import { useGeneratorStore } from '../../hooks/useGenerator'
+
+vi.mock('./ConfigPanel', () => ({ default: () => null }))
+vi.mock('./ProgressPanel', () => ({ default: () => null }))
+vi.mock('./ResultsTable', () => ({ default: () => null }))
+vi.mock('./results/AutoResults', () => ({ default: () => null }))
+vi.mock('./LLMResultsPanel', () => ({ default: () => <div>Reporte de calidad</div> }))
+const initial = useGeneratorStore.getState()
+afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
+const setup = (state: object, tab: string) => {
+  useGeneratorStore.setState({ ...initial, loadStatus: vi.fn(), loadHistory: vi.fn(), loadLLMHistory: vi.fn(), loadLLMIterations: vi.fn(), loadLLMTop: vi.fn(), ...state }, true)
+  return render(<MemoryRouter initialEntries={[`/?tab=${tab}`]}><GeneratorPage /></MemoryRouter>)
+}
+
+it('shows the history table and its quality action without expanding a legacy toggle', () => {
+  setup({ runHistory: [{ run_id: 'auto-1', run_type: 'auto', status: 'completed' }] }, 'history')
+  expect(screen.getByRole('heading', { name: /Corridas \(1\)/ })).toBeVisible()
+  expect(screen.getByRole('columnheader', { name: 'Run' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'auto-1' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: /Historial de Runs/ })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Ver calidad' }))
+  expect(screen.getByText('Elegí una corrida LLM en Historial para ver su calidad')).toBeVisible()
+})
+
+it('offers history rather than requesting an archive when no LLM run is selected', () => {
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  setup({ runId: 'stale', selectedRunId: null, runType: 'llm' }, 'quality')
+  expect(screen.getByText('Elegí una corrida LLM en Historial para ver su calidad')).toBeVisible()
+  expect(fetchMock).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Ir a Historial' }))
+  expect(screen.getByRole('heading', { name: /Corridas/ })).toBeVisible()
+})
+
+it('explains the milestone quality limitation', () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }))
+  setup({ runId: 'milestone', selectedRunId: 'milestone', runType: 'milestone' }, 'quality')
+  expect(screen.getByText('Las métricas de calidad por iteración se calculan solo para el carril clásico')).toBeVisible()
+})
+
+it('keeps the selected quality report visible when the archive API fails', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }))
+  setup({ runId: 'selected', selectedRunId: 'selected', runType: 'llm' }, 'quality')
+  expect(screen.getByText('Reporte de calidad')).toBeVisible()
+  expect(await screen.findByText('Mapa de nichos no disponible (la API no respondió)')).toBeVisible()
+})

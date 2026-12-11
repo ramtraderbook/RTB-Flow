@@ -229,7 +229,7 @@ function StatusBadge({ status }) {
 // Fila de stats genérica
 function StatsRow({ items }) {
   return (
-    <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+    <div className="gen-auto-kpis" style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
       {items.map(({ val, label, color }) => (
         <div key={label} style={{
           background: '#0d1526',
@@ -313,7 +313,9 @@ function PhaseTracker({ phases, active }) {
 
 // ── Panel contenedor compartido ───────────────────────────────────────────────
 
-function RunPanel({ title, status, runId, children }) {
+function RunPanel({ title, status, runId, runType, elapsed, children }) {
+  const { stopRun, pauseRun, resumeRun } = useGeneratorStore()
+  const active = ACTIVE_STATES.has(status) || status === 'paused'
   const isActive    = ACTIVE_STATES.has(status)
   const isCompleted = status === 'completed'
   const isError     = status === 'error'
@@ -330,16 +332,7 @@ function RunPanel({ title, status, runId, children }) {
     : '#34d39922'
 
   return (
-    <div style={{
-      background: '#090e1a',
-      border: `1px solid ${borderColor}`,
-      borderRadius: 8,
-      padding: '14px 16px',
-      fontFamily: 'monospace',
-      fontSize: 12,
-      color: '#e5e7eb',
-      animation: 'rtb-fade-in 0.2s ease',
-    }}>
+    <div className="gen-live-card gen-live-header">
       <style>{KEYFRAMES}</style>
 
       {/* Header */}
@@ -352,12 +345,18 @@ function RunPanel({ title, status, runId, children }) {
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           {runId && (
-            <span style={{ fontSize: 9, color: '#2d3a4a', marginRight: 4 }}>{runId}</span>
+            <span style={{ fontSize: 12, color: 'var(--secondary)', marginRight: 4 }}>{runId}</span>
           )}
           <StatusBadge status={status} />
         </div>
       </div>
 
+      <div className="gen-live-header-meta"><span>Carril: {runType || '—'}</span><span>Transcurrido: {fmtSeconds(elapsed)}</span></div>
+      {active && <div className="gen-live-controls">
+        <button type="button" disabled={runType !== 'llm' || !ACTIVE_STATES.has(status)} onClick={pauseRun}>Pausar</button>
+        <button type="button" disabled={runType !== 'llm' || status !== 'paused'} onClick={resumeRun}>Reanudar</button>
+        <button type="button" disabled={!active} onClick={stopRun}>Detener</button>
+      </div>}
       {children}
     </div>
   )
@@ -780,7 +779,7 @@ function ErrorBox({ msg }) {
 // COMPONENTE PRINCIPAL
 // ═══════════════════════════════════════════════════════════════════════════════
 
-export default function ProgressPanel() {
+export default function ProgressPanel({ children = null, terminalElapsedSeconds = null }: { children?: React.ReactNode; terminalElapsedSeconds?: number | null }) {
   const { status, progress, runId, runType } = useGeneratorStore()
   const notificationSoundEnabled = useGeneratorStore((s) => s.config.notification_sound_enabled)
   // NOTA (FIX 4 / R4 #6): el bridge store.generatorProgress -> syncProgress
@@ -860,7 +859,9 @@ export default function ProgressPanel() {
   }, [status, runId, notificationSoundEnabled])
 
   const backendElapsed = progress?.elapsed_seconds || 0
-  const elapsed = Math.round(backendElapsed > localElapsed ? backendElapsed : localElapsed)
+  const elapsed = !ACTIVE_STATES.has(status) && status !== 'paused' && terminalElapsedSeconds != null
+    ? Math.round(terminalElapsedSeconds)
+    : Math.round(backendElapsed > localElapsed ? backendElapsed : localElapsed)
 
   // No mostrar nada si está idle y sin datos
   if (status === 'idle' && !progress) return null
@@ -870,6 +871,7 @@ export default function ProgressPanel() {
     manual: 'BACKTEST MANUAL',
     auto:   'GENERADOR AUTO',
     llm:    'GENERADOR LLM',
+    milestone: 'GENERADOR LLM · MILESTONE',
   }
   const title = TITLES[runType] || 'GENERADOR'
 
@@ -879,7 +881,7 @@ export default function ProgressPanel() {
   if (!showPanel) return null
 
   return (
-    <RunPanel title={title} status={status} runId={runId}>
+    <RunPanel title={title} status={status} runId={runId} runType={runType} elapsed={elapsed}>
       {runType === 'manual' && (
         <ManualPanel status={status} progress={progress} elapsed={elapsed} />
       )}
@@ -889,6 +891,7 @@ export default function ProgressPanel() {
       {runType === 'llm' && (
         <LLMPanel status={status} progress={progress} elapsed={elapsed} />
       )}
+      {children}
       {/* Fallback si runType es null pero hay progreso */}
       {!runType && progress && (
         <AutoPanel status={status} progress={progress} elapsed={elapsed} />

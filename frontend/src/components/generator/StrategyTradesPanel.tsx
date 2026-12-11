@@ -235,7 +235,7 @@ export default function StrategyTradesPanel({
   } = useStrategyTrades(strategyId, { pageSize: 100 })
 
   return (
-    <div className="bg-panel border border-border" style={{
+    <div className="bg-panel border border-border gen-trades-detail" style={{
       borderRadius: 8,
       padding: '14px 16px',
       fontFamily: 'monospace',

@@ -1,10 +1,13 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
+import GeneratorShell, { useGeneratorTab } from '../components/generator/GeneratorShell'
+import '../styles/generator-theme.css'
 import ConfigPanel from '../components/generator/ConfigPanel'
 import ProgressPanel from '../components/generator/ProgressPanel'
 import ResultsTable from '../components/generator/ResultsTable'
+import AutoResults from '../components/generator/results/AutoResults'
 import LLMResultsPanel from '../components/generator/LLMResultsPanel'
-import MilestoneFunnel from '../components/generator/MilestoneFunnel'
 import RunHistory from '../components/generator/RunHistory'
+import NicheArchive from '../components/generator/NicheArchive'
 import { useGeneratorStore } from '../hooks/useGenerator'
 
 // ── Toast ─────────────────────────────────────────────────────────────────────
@@ -48,6 +51,10 @@ export default function GeneratorPage() {
   const loadLLMTop = useGeneratorStore((s) => s.loadLLMTop)
   const runType = useGeneratorStore((s) => s.runType)
   const runId = useGeneratorStore((s) => s.runId)
+  const selectedRunId = useGeneratorStore((s) => s.selectedRunId)
+  const status = useGeneratorStore((s) => s.status)
+  const [mode, setMode] = useState<'auto' | 'llm'>('auto')
+  const { tab, setTab } = useGeneratorTab(['started', 'generating', 'backtesting', 'paused'].includes(status))
 
   // Al montar: recuperar estado del run activo (si hubo reload) + cargar historial
   useEffect(() => {
@@ -65,38 +72,26 @@ export default function GeneratorPage() {
     }
   }, [runId, runType, loadLLMIterations, loadLLMTop])
 
+  // En vivo y Resultados muestran el tipo del run cargado; Lanzar conserva el modo del formulario.
+  const hasQualityRun = Boolean(runId && selectedRunId === runId && (runType === 'llm' || runType === 'milestone'))
+  const displayedMode = runId && (tab === 'live' || tab === 'results')
+    ? (runType === 'llm' || runType === 'milestone' ? 'llm' : 'auto')
+    : mode
+
   return (
-    <div
-      style={{
-        height: '100%',
-        overflowY: 'auto',
-        padding: '8px',
-      }}
-    >
-      {/* Layout 2 columnas en desktop */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'minmax(320px, 40%) 1fr',
-          gap: 8,
-          alignItems: 'start',
-        }}
-      >
-        {/* ── Columna izquierda: Config ─────────────────────────────── */}
-        <div>
-          <ConfigPanel />
-        </div>
-
-        {/* ── Columna derecha: Progress + Results + History ───────────── */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <ProgressPanel />
-          {runType === 'milestone' && <MilestoneFunnel />}
-          {runType === 'llm' ? <LLMResultsPanel /> : <ResultsTable />}
-          <RunHistory />
-        </div>
+    <div className="gen-theme">
+      <GeneratorShell mode={displayedMode} onModeChange={(next) => { setMode(next); setTab('launch') }} tab={tab} onTabChange={setTab} />
+      <div role="tabpanel" id="gen-panel" aria-labelledby={`gen-tab-${tab}`}>
+        <div hidden={tab !== 'launch'}><ConfigPanel mode={mode} onModeChange={setMode} /></div>
+        <div hidden={tab !== 'live'}>{runType !== 'llm' && runType !== 'milestone' && <ProgressPanel />}</div>
+        {tab === 'quality' && hasQualityRun && <section className="gen-quality-intro"><h2>Calidad de búsqueda</h2><p>Corrida seleccionada: {runId} · evidencia descriptiva, no financiera.</p></section>}
+        <div hidden={tab !== 'live' && tab !== 'results' && !(tab === 'quality' && hasQualityRun)}>{(runType === 'llm' || runType === 'milestone') && <LLMResultsPanel milestoneFunnel section={tab === 'live' || tab === 'results' || tab === 'quality' ? tab : 'live'} />}</div>
+        <div hidden={tab !== 'results'}>{runType === 'auto' ? <AutoResults /> : runType !== 'llm' && runType !== 'milestone' && <ResultsTable />}</div>
+        <div hidden={tab !== 'history'}><RunHistory embedded onViewQuality={() => setTab('quality')} /></div>
+        {tab === 'quality' && hasQualityRun && runType === 'milestone' && <p className="gen-quality-note">Las métricas de calidad por iteración se calculan solo para el carril clásico</p>}
+        {tab === 'quality' && hasQualityRun && <NicheArchive runId={runId!} />}
+        {tab === 'quality' && !hasQualityRun && <div className="gen-results-empty"><p>Elegí una corrida LLM en Historial para ver su calidad</p><button type="button" className="gen-history-action" onClick={() => setTab('history')}>Ir a Historial</button></div>}
       </div>
-
-      {/* Toast global */}
       <Toast toast={toast} />
     </div>
   )

@@ -92,6 +92,30 @@ it('shows excluded feed families and missing days without starting a run', async
   expect(fetch.mock.calls.some(([url]) => url.endsWith('/llm/milestones'))).toBe(false)
 })
 
+it('shows design and out-of-sample validation windows in European format', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true },
+      cost: { max_budget_usd: 5 }, design_window: { date_from: '2026-09-02', date_to: '2026-10-05' },
+      holdout_window: { date_from: '2026-10-06', date_to: '2026-10-12' } } : {} })))
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  expect(await screen.findByText('Diseño: 02-09 → 05-10 · Validación fuera de muestra: 06-10 → 12-10')).toBeInTheDocument()
+})
+
+it('requests classic preflight explicitly when classic is selected', async () => {
+  const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ ready: true,
+    cache: { ready: true }, provider: { configured: true, model_available: true }, cost: { max_budget_usd: 5 } }) }))
+  vi.stubGlobal('fetch', fetch)
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByLabelText('Exploración clásica experimental'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  await screen.findByText(/Última comprobación/)
+  expect(fetch.mock.calls.some(([url]) => String(url).endsWith('/llm/preflight?lane=classic'))).toBe(true)
+  expect(screen.queryByText(/Validación fuera de muestra/)).not.toBeInTheDocument()
+})
+
 it('shows stale fidelity authority as a launch config error', async () => {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
     ? { ready: false, cache: { ready: true }, provider: { configured: true, model_available: true },

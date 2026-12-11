@@ -90,7 +90,7 @@ export default function LLMSummaryBar({ runStatus, iterations }: { runStatus?: a
   const stopMeta = stopReason ? STOP_REASON_META[stopReason] : null
 
   return (
-    <div className="bg-panel" style={S.bar}>
+    <div className="bg-panel gen-llm-summary" style={S.bar}>
       {/* Iters */}
       <div style={S.chip}>
         <span style={S.chipLabel}>Iters</span>
