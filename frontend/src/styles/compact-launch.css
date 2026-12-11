@@ -138,6 +138,17 @@
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
+@container gen-launch-form (min-width: 1800px) {
+  .gen-theme .gen-compact-launch .gen-advanced-grid {
+    display: block;
+    column-count: 3;
+    column-gap: 16px;
+  }
+  .gen-theme .gen-compact-launch .gen-advanced-group {
+    break-inside: avoid;
+    margin-bottom: 8px;
+  }
+}
 .gen-compact-launch .gen-advanced-group {
   min-width: 0;
 }

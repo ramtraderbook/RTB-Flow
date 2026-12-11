@@ -123,6 +123,9 @@ describe('opciones avanzadas LLM', () => {
     }
     const css = readRepo('src/styles/compact-launch.css')
     expect(css).toMatch(/\.gen-advanced-grid\s*\{[\s\S]*?grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/)
+    expect(css).toMatch(/@container gen-launch-form \(min-width: 1800px\) \{[\s\S]*?\.gen-theme \.gen-compact-launch \.gen-advanced-grid \{[^}]*display:\s*block;[^}]*column-count:\s*3;[^}]*column-gap:\s*16px;/)
+    expect(css).toMatch(/@container gen-launch-form \(min-width: 1800px\) \{[\s\S]*?\.gen-theme \.gen-compact-launch \.gen-advanced-group \{[^}]*break-inside:\s*avoid;[^}]*margin-bottom:\s*8px;/)
+    expect(css).not.toMatch(/gen-advanced-grid[^{]*\{[^}]*!important/)
   })
 })
 
