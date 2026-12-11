@@ -40,11 +40,30 @@ function StatCard({ label, value, color, hint }: { label?: any; value?: any; col
   )
 }
 
-function StatsBar({ stats }: { stats?: any }) {
+function finiteCount(value: unknown): number {
+  const count = Number(value)
+  return Number.isFinite(count) ? count : 0
+}
+
+/** Stats globales vacías y lista sin filas: no hay desglose histórico, no un cero real. */
+function isMissingBreakdown(stats: any, trades: any[], total: unknown): boolean {
+  if (!stats) return false
+  return finiteCount(stats.total_trades) === 0 && trades.length === 0 && finiteCount(total) === 0
+}
+
+function StatsBar({ stats, missing }: { stats?: any; missing?: boolean }) {
   if (!stats) {
     return (
       <div style={{ color: CHROME, fontFamily: 'monospace', fontSize: 11, padding: '2px 0' }}>
         Cargando estadísticas...
+      </div>
+    )
+  }
+
+  if (missing) {
+    return (
+      <div role="status" aria-label="Sin desglose" style={{ color: '#e5e7eb', fontFamily: 'monospace', fontSize: 12, padding: '2px 0' }}>
+        Sin desglose
       </div>
     )
   }
@@ -108,7 +127,7 @@ const selectStyle: Record<string, any> = {
   cursor: 'pointer',
 }
 
-function FilterBar({ filters, setFilters, total, stats }: { filters: any; setFilters: any; total?: any; stats?: any }) {
+function FilterBar({ filters, setFilters, total, stats, missing }: { filters: any; setFilters: any; total?: any; stats?: any; missing?: boolean }) {
   const exitReasons = Object.keys(stats?.exit_reasons || {})
   const marketModes = Object.keys(stats?.by_market_mode || {})
   const resultButtons = [
@@ -194,9 +213,11 @@ function FilterBar({ filters, setFilters, total, stats }: { filters: any; setFil
         <option value="true">Solo parciales</option>
       </select>
 
-      <span style={{ color: CHROME, fontFamily: 'monospace', fontSize: 11, marginLeft: 'auto' }}>
-        {formatNumber(total, 0)} trades
-      </span>
+      {!missing && (
+        <span style={{ color: CHROME, fontFamily: 'monospace', fontSize: 11, marginLeft: 'auto' }}>
+          {formatNumber(total, 0)} trades
+        </span>
+      )}
 
       <button
         type="button"
@@ -239,6 +260,7 @@ export default function StrategyTradesPanel({
     loadMore,
     reload,
   } = useStrategyTrades(strategyId, { pageSize: 100 })
+  const missingBreakdown = isMissingBreakdown(stats, trades, total)
 
   return (
     <div className="bg-panel border border-border gen-trades-detail" style={{
@@ -301,7 +323,7 @@ export default function StrategyTradesPanel({
       </div>
 
       {/* Stats */}
-      <StatsBar stats={stats} />
+      <StatsBar stats={stats} missing={missingBreakdown} />
 
       {/* Filtros */}
       <FilterBar
@@ -309,6 +331,7 @@ export default function StrategyTradesPanel({
         setFilters={setFilters}
         total={total}
         stats={stats}
+        missing={missingBreakdown}
       />
 
       {/* Error */}
@@ -333,7 +356,7 @@ export default function StrategyTradesPanel({
       )}
 
       {/* Tabla */}
-      {(!loading || trades.length > 0) && !error && (
+      {(!loading || trades.length > 0) && !error && !missingBreakdown && (
         <VirtualizedTradesTable
           trades={trades}
           total={total}

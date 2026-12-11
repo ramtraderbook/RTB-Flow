@@ -1,19 +1,11 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 import StrategyTradesPanel from './StrategyTradesPanel'
 
-const api = vi.hoisted(() => ({
-  setFilters: vi.fn(),
-  reload: vi.fn(),
-}))
-
-vi.mock('./VirtualizedTradesTable', () => ({
-  default: () => <div data-testid="trades-table" />,
-}))
-vi.mock('./TradeDetailDrawer', () => ({ default: () => null }))
-
-vi.mock('../../hooks/useStrategyTrades', () => ({
-  default: () => ({
+const api = vi.hoisted(() => {
+  const setFilters = vi.fn()
+  const reload = vi.fn()
+  const populated = {
     trades: [{ id: 1 }],
     total: 12,
     stats: {
@@ -31,16 +23,47 @@ vi.mock('../../hooks/useStrategyTrades', () => ({
       by_market_mode: { RANGE: 1 },
     },
     loading: false,
-    error: null,
+    error: null as string | null,
     hasMore: false,
     filters: { pnl_filter: '', direction: '', market_mode: '', exit_reason: '', is_partial: '' },
-    setFilters: api.setFilters,
-    sort: { field: 'trade_idx', order: 'asc' },
+    setFilters,
+    sort: { field: 'trade_idx', order: 'asc' as const },
     setSort: vi.fn(),
     loadMore: vi.fn(),
-    reload: api.reload,
-  }),
+    reload,
+  }
+  return { setFilters, reload, populated, current: populated }
+})
+
+vi.mock('./VirtualizedTradesTable', () => ({
+  default: () => <div data-testid="trades-table" />,
 }))
+vi.mock('./TradeDetailDrawer', () => ({ default: () => null }))
+
+vi.mock('../../hooks/useStrategyTrades', () => ({
+  default: () => api.current,
+}))
+
+const emptyStats = {
+  win_rate: 0,
+  wins: 0,
+  losses: 0,
+  breakevens: 0,
+  total_pnl_net: 0,
+  avg_pnl_net: 0,
+  best_trade_pnl: 0,
+  worst_trade_pnl: 0,
+  total_trades: 0,
+  avg_duration_seconds: 0,
+  exit_reasons: {},
+  by_market_mode: {},
+}
+
+beforeEach(() => {
+  api.current = api.populated
+  api.setFilters.mockClear()
+  api.reload.mockClear()
+})
 
 function relLum(rgb: [number, number, number]): number {
   const lin = (channel: number) => {
@@ -147,5 +170,105 @@ describe('StrategyTradesPanel preserved contracts', () => {
     expect(api.reload).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByRole('button', { name: '✕ Cerrar' }))
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('StrategyTradesPanel missing historical breakdown', () => {
+  it('shows Sin desglose instead of zero KPIs when unfiltered stats and rows are empty', () => {
+    api.current = {
+      ...api.populated,
+      trades: [],
+      total: 0,
+      stats: emptyStats,
+      filters: { ...api.populated.filters },
+    }
+    renderPanel()
+    expect(screen.getByRole('status', { name: 'Sin desglose' })).toBeInTheDocument()
+    expect(screen.queryByText('0,0%')).not.toBeInTheDocument()
+    expect(screen.queryByText('+0,00')).not.toBeInTheDocument()
+    expect(screen.queryByText('0 trades')).not.toBeInTheDocument()
+    expect(screen.queryByText('0W / 0L / 0BE')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('trades-table')).not.toBeInTheDocument()
+    expect(screen.queryByText('No hay trades para los filtros seleccionados.')).not.toBeInTheDocument()
+  })
+
+  it('keeps real zero KPIs when the dataset has trades', () => {
+    api.current = {
+      ...api.populated,
+      trades: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }],
+      total: 4,
+      stats: {
+        ...emptyStats,
+        losses: 4,
+        total_trades: 4,
+        exit_reasons: { stop_loss: 4 },
+        by_market_mode: { RANGE: 4 },
+      },
+    }
+    renderPanel()
+    expect(screen.queryByRole('status', { name: 'Sin desglose' })).not.toBeInTheDocument()
+    expect(screen.getByText('0,0%')).toBeInTheDocument()
+    expect(screen.getAllByText('+0,00').length).toBeGreaterThan(0)
+    expect(screen.getByText('4 trades')).toBeInTheDocument()
+    expect(screen.getByTestId('trades-table')).toBeInTheDocument()
+  })
+
+  it('keeps global stats when a filter returns an empty list', () => {
+    api.current = {
+      ...api.populated,
+      trades: [],
+      total: 0,
+      filters: { ...api.populated.filters, pnl_filter: 'win' },
+    }
+    renderPanel()
+    expect(screen.queryByRole('status', { name: 'Sin desglose' })).not.toBeInTheDocument()
+    expect(screen.getByText('60,0%')).toBeInTheDocument()
+    expect(screen.getByText('+12,50')).toBeInTheDocument()
+    expect(screen.getByText('0 trades')).toBeInTheDocument()
+    expect(screen.getByTestId('trades-table')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Wins' })).toBeInTheDocument()
+  })
+
+  it('still says Sin desglose if a filter is applied to an empty unfiltered dataset', () => {
+    api.current = {
+      ...api.populated,
+      trades: [],
+      total: 0,
+      stats: emptyStats,
+      filters: { ...api.populated.filters, pnl_filter: 'loss' },
+    }
+    renderPanel()
+    expect(screen.getByRole('status', { name: 'Sin desglose' })).toBeInTheDocument()
+    expect(screen.queryByText('0,0%')).not.toBeInTheDocument()
+    expect(screen.queryByText('+0,00')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Losses' })).toBeInTheDocument()
+  })
+})
+
+describe('StrategyTradesPanel loading and errors stay intact', () => {
+  it('keeps the loading copy and does not invent Sin desglose before stats arrive', () => {
+    api.current = {
+      ...api.populated,
+      trades: [],
+      total: 0,
+      stats: null,
+      loading: true,
+    }
+    renderPanel()
+    expect(screen.getByText('Cargando estadísticas...')).toBeInTheDocument()
+    expect(screen.getByText('Cargando trades...')).toBeInTheDocument()
+    expect(screen.queryByRole('status', { name: 'Sin desglose' })).not.toBeInTheDocument()
+    expect(screen.queryByText('0,0%')).not.toBeInTheDocument()
+  })
+
+  it('keeps the error banner when the trades request fails', () => {
+    api.current = {
+      ...api.populated,
+      error: 'Estrategia no encontrada.',
+    }
+    renderPanel()
+    expect(screen.getByText('Estrategia no encontrada.')).toBeInTheDocument()
+    expect(screen.getByText('60,0%')).toBeInTheDocument()
+    expect(screen.queryByTestId('trades-table')).not.toBeInTheDocument()
   })
 })

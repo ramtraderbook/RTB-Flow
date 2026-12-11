@@ -68,6 +68,26 @@ it('keeps the full-window action beside missing historical evidence', async () =
   expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeEnabled()
 })
 
+it('shows Sin desglose instead of zero KPIs when Ver operaciones has no historical rows', async () => {
+  const emptyStats = {
+    total_trades: 0, win_rate: 0, wins: 0, losses: 0, breakevens: 0,
+    total_pnl_net: 0, avg_pnl_net: 0, best_trade_pnl: 0, worst_trade_pnl: 0,
+    avg_duration_seconds: 0, exit_reasons: {}, by_market_mode: {},
+  }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = String(url)
+    if (path.includes('/trades/stats')) return response(emptyStats)
+    if (path.includes('/trades')) return response({ trades: [], total: 0 })
+    return response({ ...detail, fitness_json: { ...detail.fitness_json, total_trades: 55 } })
+  }))
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} candidate={{ total_trades: 55 }} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Ver operaciones' }))
+  expect(await screen.findByRole('status', { name: 'Sin desglose' })).toBeInTheDocument()
+  expect(screen.queryByText('0,0%')).not.toBeInTheDocument()
+  expect(screen.queryByText('+0,00')).not.toBeInTheDocument()
+  expect(screen.queryByText('55 trades')).not.toBeInTheDocument()
+})
+
 it('keeps an independent full-window approval visible when historical metrics are missing', async () => {
   const approved = { ...detail, fitness_json: { ...detail.fitness_json, replay_approval: { verdict: 'APPROVED', checks: [], date_from: '2026-03-01', date_to: '2026-03-10' } } }
   vi.stubGlobal('fetch', vi.fn(async () => response(approved)))
