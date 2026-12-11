@@ -189,7 +189,9 @@ def campaign_wfo_seal(conn, campaign_id):
     if not isinstance(document, dict) or set(document) != {'policy'}:
         raise ValueError('invalid WFO policy seal')
     policy = document['policy']
-    if brief.get('wfo_policy') != policy or (policy is None and 'wfo_policy' in brief):
+    brief_policy = json.dumps(brief.get('wfo_policy'), sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+    sealed_policy = json.dumps(policy, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+    if brief_policy != sealed_policy or (policy is None and 'wfo_policy' in brief):
         raise ValueError('campaign WFO policy differs from immutable seal')
     if policy is not None and (not isinstance(policy, dict) or policy.get('version') != 'btc-wfo-tf-v1'):
         raise ValueError('unknown WFO policy version')

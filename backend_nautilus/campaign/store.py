@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -49,9 +50,9 @@ from backend_nautilus.campaign.errors import (
 from backend_nautilus.campaign.schema import (
     CAMPAIGN_RECONCILE_TARGETS,
     CAMPAIGN_TABLES_DDL,
-    CREATE_CAMPAIGN_EVENTS,
+    CREATE_CAMPAIGN_EVENTS, CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE,
     CREATE_WFO_POLICY_SEALS, CREATE_WFO_POLICY_SEALS_NO_UPDATE,
-    CREATE_WFO_POLICY_SEALS_NO_DELETE,
+    CREATE_WFO_POLICY_SEALS_NO_DELETE, CREATE_WFO_POLICY_SEALS_NO_REPLACE,
 )
 
 _DEFAULT_BUSY_TIMEOUT_MS = 10000
@@ -158,6 +159,8 @@ class CampaignStore:
         """
         for ddl in CAMPAIGN_TABLES_DDL:
             self._conn.execute(ddl)
+        for ddl in (CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE):
+            self._conn.execute(ddl)
         for table, added_columns in CAMPAIGN_RECONCILE_TARGETS:
             self._reconcile_columns(table, added_columns)
         self._conn.commit()
@@ -177,8 +180,11 @@ class CampaignStore:
         if type(at_ms) is not int:
             raise ValueError('invalid event timestamp')
         validate_payload(kind, payload)
+        if dedup_key is not None and (not isinstance(dedup_key, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}', dedup_key)):
+            raise ValueError('invalid event dedup key')
         encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False)
-        conn.execute(CREATE_CAMPAIGN_EVENTS)
+        for ddl in (CREATE_CAMPAIGN_EVENTS, CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE):
+            conn.execute(ddl)
         cursor = conn.execute(
             'INSERT INTO campaign_events (campaign_id,candidate_id,stage_run_id,kind,stage,payload_json,at_ms,dedup_key) '
             'VALUES (?,?,?,?,?,?,?,?)',
@@ -195,7 +201,13 @@ class CampaignStore:
         result = []
         for row in rows:
             event = dict(row)
-            event['payload'] = project_payload(event['kind'], json.loads(event.pop('payload_json')))
+            event.pop('dedup_key', None)
+            raw = event.pop('payload_json')
+            try:
+                event['payload'] = project_payload(event['kind'], json.loads(raw))
+            except (ValueError, TypeError):
+                event['payload'] = None
+                event['payload_error'] = 'malformed'
             result.append(event)
         return result
 
@@ -988,7 +1000,7 @@ class CampaignStore:
             ) from exc
 
         try:
-            for ddl in (CREATE_WFO_POLICY_SEALS, CREATE_WFO_POLICY_SEALS_NO_UPDATE, CREATE_WFO_POLICY_SEALS_NO_DELETE):
+            for ddl in (CREATE_WFO_POLICY_SEALS, CREATE_WFO_POLICY_SEALS_NO_UPDATE, CREATE_WFO_POLICY_SEALS_NO_DELETE, CREATE_WFO_POLICY_SEALS_NO_REPLACE):
                 self._conn.execute(ddl)
             if binding is not None:
                 config_id, version_id, strategy_id, yaml_bytes, snapshot = binding
@@ -1006,6 +1018,11 @@ class CampaignStore:
                 (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to),
             )
             policy = json.loads(brief_json).get('wfo_policy')
+            if policy is not None:
+                from backend_nautilus.campaign.wfo_tf_policy import validate_pinned_policy
+                if not isinstance(policy, dict):
+                    raise ValueError('invalid WFO policy')
+                validate_pinned_policy(policy, {k: v for k, v in policy.items() if k != 'override_reason'})
             sealed = json.dumps({'policy': policy}, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
             self._conn.execute('INSERT INTO campaign_wfo_policy_seals VALUES (?, ?, ?, ?)',
                 (campaign_id, sealed, hashlib.sha256(sealed.encode('utf-8')).hexdigest(), created_at_ms))

@@ -419,6 +419,15 @@ def apply_gate_result(
     """
     _guard_verdict_recognized(gate_result.verdict)
     _guard_identity(store, gate_result.campaign_id, gate_result.candidate_id)
+    if gate_result.gate_id == 'wfo':
+        from backend_nautilus.campaign.stage_runs import _campaign_wfo_binding, _verified_wfo_recovery
+        binding = _campaign_wfo_binding(store._conn, gate_result.campaign_id)
+        if binding is not None and 'seal_sha256' in binding:
+            models = gate_result.to_plain_dict().get('exit_models')
+            ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))
+            candidate = store.get_candidate(gate_result.candidate_id)
+            if not _verified_wfo_recovery(ref, candidate['yaml_sha256'], binding):
+                raise ValueError('WFO gate missing valid pinned evidence')
     if (gate_result.gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL)
             and 'exit_models' in gate_result.details):
         from backend_nautilus.campaign.stage_runs import verify_replay_snapshots

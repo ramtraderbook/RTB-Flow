@@ -57,7 +57,7 @@ def test_creation_refuses_noninteger_wfo_geometry(tmp_path, field, value):
     assert store.get_campaign_full('camp1') is None
 
 
-@pytest.mark.parametrize('edit', ['remove', 'insert', 'version', 'artifact_geometry'])
+@pytest.mark.parametrize('edit', ['remove', 'insert', 'version', 'artifact_geometry', 'type_alias'])
 def test_first_dispatch_cannot_rebind_frozen_wfo_policy(tmp_path, edit):
     _, store = _make_store(tmp_path)
     rec = policy()
@@ -74,6 +74,8 @@ def test_first_dispatch_cannot_rebind_frozen_wfo_policy(tmp_path, edit):
         brief['wfo_policy'] = rec
     elif edit == 'version':
         brief['wfo_policy']['version'] = 'unregistered-test-version'
+    elif edit == 'type_alias':
+        brief['wfo_policy']['purge'] = True
     store._conn.execute('UPDATE campaigns SET brief_json=? WHERE campaign_id=?',
                         (json.dumps(brief), 'camp1'))
 
@@ -101,7 +103,7 @@ def test_first_dispatch_cannot_rebind_frozen_wfo_policy(tmp_path, edit):
     except (CampaignError, ValueError):
         assert not verified_dual_wfo(store, 'camp1', 'cand1')
         return
-    if edit in ('remove', 'insert', 'version'):
+    if edit in ('remove', 'insert', 'version', 'type_alias'):
         assert not jobs.spawn_calls, 'edited brief reached WFO dispatch'
     assert result.verdict.value != 'PASS'
     assert not verified_dual_wfo(store, 'camp1', 'cand1')
@@ -172,3 +174,51 @@ def test_interrupted_wfo_cannot_recover_after_brief_edit(tmp_path):
         asyncio.run(driver.resume(**args))
     assert len(jobs.spawn_calls) == before
     assert not verified_dual_wfo(store, 'camp1', 'cand1')
+
+
+def test_public_create_cannot_seal_unrecognized_policy(tmp_path):
+    _, store = _make_store(tmp_path)
+    brief = StrategyBrief(**BASE, wfo_policy={**policy(), 'version': 'unknown'})
+    with pytest.raises((ValueError, CampaignError)):
+        store.create_campaign(
+            campaign_id='c', candidate_id='d', created_at_ms=1,
+            symbol=brief.symbol, brief_json=brief.to_json(),
+            is_from=brief.is_from, is_to=brief.is_to,
+            oos_from=brief.oos_from, oos_to=brief.oos_to,
+        )
+    assert store.get_campaign('c') is None
+
+
+def test_sealed_wfo_cannot_reject_without_bound_evidence(tmp_path):
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.machine import apply_gate_result
+
+    _, store = _make_store(tmp_path)
+    p = policy()
+    create_campaign(store, StrategyBrief(**BASE, wfo_policy=p),
+                    campaign_id='c', candidate_id='d', ts_ms=1,
+                    wfo_recommendation=p)
+    store._conn.execute("UPDATE campaign_candidates SET state='REPLAY_PASSED'")
+    with pytest.raises((ValueError, CampaignError)):
+        apply_gate_result(
+            store, GateResult('wfo', 'c', 'd', Verdict.FAIL, None, None, {}, 2),
+            ts_ms=2,
+        )
+    assert store.get_candidate('d')['state'] == 'REPLAY_PASSED'
+    assert not store.list_gate_results('d')
+
+
+def test_policy_seal_rejects_sqlite_replace(tmp_path):
+    import sqlite3
+
+    _, store = _make_store(tmp_path)
+    create_campaign(store, StrategyBrief(**BASE), campaign_id='c',
+                    candidate_id='d', ts_ms=1)
+    original = tuple(store._conn.execute(
+        'SELECT * FROM campaign_wfo_policy_seals WHERE campaign_id=?', ('c',)
+    ).fetchone())
+    with pytest.raises(sqlite3.IntegrityError):
+        store._conn.execute(
+            'INSERT OR REPLACE INTO campaign_wfo_policy_seals VALUES (?,?,?,?)',
+            (*original[:3], 2),
+        )

@@ -209,3 +209,58 @@ def test_read_only_api_returns_events_and_open_alerts():
         assert len(result['events']) == 3
         assert len(result['open_alerts']) == 1
         assert result['open_alerts'][0]['kind'] == 'stall_detected'
+
+
+@pytest.mark.parametrize('sql', [
+    'UPDATE campaign_events SET at_ms=2 WHERE id=?',
+    'DELETE FROM campaign_events WHERE id=?',
+])
+def test_event_rows_reject_rewrite(tmp_path, sql):
+    with CampaignStore(str(tmp_path / 'campaign.db')) as store:
+        event_id = store.append_event(
+            campaign_id='c', candidate_id='d', kind='verdict',
+            stage='wfo', payload={'verdict': 'PASS'}, at_ms=1,
+        )
+        before = store.list_events('c')
+        with pytest.raises(sqlite3.IntegrityError):
+            store._conn.execute(sql, (event_id,))
+        assert store.list_events('c') == before
+
+
+def test_event_history_does_not_expose_raw_dedup_text(tmp_path):
+    marker = 'synthetic private file contents'
+    with CampaignStore(str(tmp_path / 'campaign.db')) as store:
+        store.ensure_schema()
+        store._conn.execute(
+            'INSERT INTO campaign_events '
+            '(campaign_id,kind,payload_json,at_ms,dedup_key) VALUES (?,?,?,?,?)',
+            ('c', 'verdict', '{"verdict":"PASS"}', 1, marker),
+        )
+        events = store.list_events('c')
+        assert events[0]['payload'] == {'verdict': 'PASS'}
+        assert marker not in json.dumps(events)
+
+
+def test_invalid_dedup_key_is_rejected_without_writing(tmp_path):
+    with CampaignStore(str(tmp_path / 'campaign.db')) as store:
+        with pytest.raises(ValueError, match='dedup'):
+            store.append_event(campaign_id='c', candidate_id='d', kind='verdict',
+                               stage='wfo', payload={'verdict': 'PASS'}, at_ms=1,
+                               dedup_key='private content')
+        store.ensure_schema()
+        assert store.list_events('c') == []
+
+
+def test_one_malformed_legacy_payload_does_not_hide_history(tmp_path):
+    with CampaignStore(str(tmp_path / 'campaign.db')) as store:
+        store.ensure_schema()
+        store._conn.execute(
+            'INSERT INTO campaign_events '
+            '(campaign_id,kind,payload_json,at_ms) VALUES (?,?,?,?)',
+            ('c', 'verdict', '{broken', 1),
+        )
+        good = store.append_event(
+            campaign_id='c', candidate_id='d', kind='verdict',
+            stage='wfo', payload={'verdict': 'PASS'}, at_ms=2,
+        )
+        assert any(e['id'] == good for e in store.list_events('c'))

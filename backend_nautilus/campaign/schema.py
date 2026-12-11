@@ -168,6 +168,15 @@ CREATE TABLE IF NOT EXISTS campaign_events (
 );
 """
 
+CREATE_CAMPAIGN_EVENTS_NO_UPDATE = """
+CREATE TRIGGER IF NOT EXISTS campaign_events_no_update BEFORE UPDATE ON campaign_events
+BEGIN SELECT RAISE(ABORT, 'campaign events are append-only'); END;
+"""
+CREATE_CAMPAIGN_EVENTS_NO_DELETE = """
+CREATE TRIGGER IF NOT EXISTS campaign_events_no_delete BEFORE DELETE ON campaign_events
+BEGIN SELECT RAISE(ABORT, 'campaign events are append-only'); END;
+"""
+
 # Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
 # `database.py`), asi que el orden es cosmetico -- se conserva el orden
 # logico del DDL de design.md D-6.
@@ -183,6 +192,12 @@ BEGIN SELECT RAISE(ABORT, 'WFO policy seal is immutable'); END;
 """
 CREATE_WFO_POLICY_SEALS_NO_DELETE = """
 CREATE TRIGGER IF NOT EXISTS campaign_wfo_seal_no_delete BEFORE DELETE ON campaign_wfo_policy_seals
+BEGIN SELECT RAISE(ABORT, 'WFO policy seal is immutable'); END;
+"""
+
+CREATE_WFO_POLICY_SEALS_NO_REPLACE = """
+CREATE TRIGGER IF NOT EXISTS campaign_wfo_seal_no_replace BEFORE INSERT ON campaign_wfo_policy_seals
+WHEN EXISTS (SELECT 1 FROM campaign_wfo_policy_seals WHERE campaign_id = NEW.campaign_id)
 BEGIN SELECT RAISE(ABORT, 'WFO policy seal is immutable'); END;
 """
 
@@ -203,6 +218,7 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_WFO_POLICY_SEALS,
     CREATE_WFO_POLICY_SEALS_NO_UPDATE,
     CREATE_WFO_POLICY_SEALS_NO_DELETE,
+    CREATE_WFO_POLICY_SEALS_NO_REPLACE,
 )
 
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).
