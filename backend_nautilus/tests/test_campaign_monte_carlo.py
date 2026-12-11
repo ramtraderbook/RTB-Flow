@@ -652,12 +652,14 @@ def test_funding_uses_exact_quantities_across_partial_exits(monkeypatch):
                 'quantity': qty, 'mark_price': 100.0, 'notional': qty * 100.0,
                 'rate': 0.001, 'cash_flow': -qty * 100.0 * 0.001}
     base = {'direction': 'LONG', 'entry_time': '2026-01-02T07:00:00Z',
-            'entry_price': 100, 'position_size_usdt': 50, 'entry_quantity': 0.5}
+            'entry_price': 100, 'position_size_usdt': 50, 'entry_quantity': 1.0,
+            'opening_quantity': 1.0}
     trades = [
         {**base, 'exit_time': '2026-01-02T09:00:00Z', 'exit_price': 110,
          'pnl_gross': 5, 'entry_fee': 0.02, 'exit_fee': 0.011, 'pnl_net': 4.969,
          'is_partial': True, 'accrued_funding': 0.0, 'funding_windows': [],
-         'funding_quantity_before_exit': 1.0, 'funding_quantity_after_exit': 0.5},
+         'funding_quantity_before_exit': 1.0, 'funding_quantity_after_exit': 0.5,
+         'closed_quantity': 0.5},
         {**base, 'exit_time': '2026-01-02T17:00:00Z', 'exit_price': 120,
          'pnl_gross': 10, 'entry_fee': 0, 'exit_fee': 0.03,
          'pnl_net': 9.82, 'is_partial': False, 'accrued_funding': -0.15000000000000002,
@@ -669,6 +671,14 @@ def test_funding_uses_exact_quantities_across_partial_exits(monkeypatch):
                'total_trades': 2, 'date_from': '2026-01-01', 'date_to': '2026-01-30'}
     adapted, _ = _adapt(trades, metrics, {})
     assert adapted[0]['funding_windows'] == trades[1]['funding_windows']
+    for index, field, value in [(0, 'funding_quantity_before_exit', 0.9),
+                                (0, 'entry_quantity', 0.9), (1, 'entry_quantity', 0.9),
+                                (0, 'closed_quantity', 0.4)]:
+        forged = [dict(t) for t in trades]
+        forged[index][field] = value
+        result, _ = _adapt(forged, metrics, {})
+        assert 'funding_windows' not in result[0], field
+        assert result[0]['funding_exposure_error']
 
 
 def test_bar_close_decision_controls_funding_eligibility(monkeypatch):
@@ -681,7 +691,7 @@ def test_bar_close_decision_controls_funding_eligibility(monkeypatch):
     window = dict(timestamp_ms=boundary, side=1.0, quantity=1.0, mark_price=100.0,
                   notional=100.0, rate=0.001, cash_flow=-0.1, exit_timing='bar_close_stash')
     trade = dict(direction='LONG', entry_time='2026-09-01T07:00:00Z',
-                 exit_time='2026-09-01T07:59:59.556Z', exit_fill_time_ms=boundary-444,
+                 exit_time='2026-09-01T07:59:59.556Z', exit_fill_time_ms=boundary-443,
                  exit_decision_ms=boundary, exit_reason='max_hold_time', entry_price=100,
                  exit_price=110, entry_quantity=1.0, position_size_usdt=100, entry_fee=0.02,
                  exit_fee=0.055, pnl_gross=10, pnl_net=9.825, accrued_funding=-0.1,

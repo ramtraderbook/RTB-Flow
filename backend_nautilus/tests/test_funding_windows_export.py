@@ -45,6 +45,39 @@ def test_bar_close_condition_exit_fill_timestamp_and_funding(monkeypatch):
     assert row['funding_windows'][0]['timestamp_ms'] == _GRID_MS
 
 
+def test_real_replay_condition_exit_exports_boundary_decision(tmp_path, monkeypatch):
+    import pandas as pd
+    from pathlib import Path
+    from backend_nautilus.tests import test_depth_strategy_replay_e2e as fixture
+    # Seed the tiny replay with price movement from the committed aggTrades fixture.
+    source = Path(__file__).parent / 'fixtures/data/btcusdt/aggTrades/2026-03-10.parquet'
+    frame = pd.read_parquet(source)
+    prices = frame['price'].iloc[:2].astype(float).tolist()
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+    engine, strat, registry, instrument = fixture._build(tmp_path, 'passive_absorption_active', 'PassiveAbsorptionActor')
+    path = tmp_path / 'depth_e2e.yaml'
+    yaml = path.read_text(encoding='utf-8').replace('context_invalidation: true', 'context_invalidation: false, max_hold_seconds: 300')
+    path.write_text(yaml, encoding='utf-8')
+    try:
+        entry = _GRID_MS - 600000
+        books, trades = fixture._qualified(instrument, 'passive_absorption_active', entry)
+        fixture._feed(engine, instrument, books=books, trades=trades)
+        fixture._feed(engine, instrument, bars=[fixture._bar(instrument, entry)],
+                      trades=[fixture._tick(instrument, entry + 1000)])
+        last_price = 50000 + prices[1] - prices[0]
+        fixture._feed(engine, instrument, trades=[fixture._tick(instrument, _GRID_MS - 443, price=last_price)],
+                      bars=[fixture._bar(instrument, _GRID_MS)])
+        engine.end()
+        rows = strat.native_trades_for_metrics()
+        assert len(rows) == 1 and rows[0]['exit_reason'] == 'max_hold_time'
+        assert rows[0]['exit_decision_ms'] == fixture.BASE_MS + _GRID_MS
+        assert rows[0]['exit_fill_time_ms'] is not None
+        assert rows[0]['funding_windows'][-1]['timestamp_ms'] == fixture.BASE_MS + _GRID_MS
+    finally:
+        engine.dispose()
+
+
 def test_three_window_export_sum_is_exact(monkeypatch):
     rates = iter((0.0001, 0.000083, 0.000083))
     monkeypatch.setattr(funding_rates, "table_meta", lambda: {"rows": 3})
@@ -124,7 +157,11 @@ def test_funding_windows_follow_remainder_on_partial_close(monkeypatch):
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(YAMLSignalStrategy, '_record_native_partial_close', with_record)
-    _, closed, remainder = _drive_partial_close_carry(accrued_funding=-4.0)
+    strat, closed, remainder = _drive_partial_close_carry(accrued_funding=-4.0)
+    exported = strat.native_trades_for_metrics()
+    assert [row['opening_quantity'] for row in exported] == [0.2, 0.2]
+    assert [row['entry_quantity'] for row in exported] == [0.2, 0.2]
+    assert exported[0]['closed_quantity'] == 0.1
     assert closed['funding_windows'] == []
     assert remainder['funding_windows'] == [window]
     for trade in (closed, remainder):

@@ -1082,7 +1082,9 @@ class YAMLSignalStrategy(Strategy):
                     "direction": self._native_direction_from_side(trade.get("entry_side")),
                     "entry_time": entry_time,
                     "entry_price": trade.get("entry_price"),
-                    "entry_quantity": trade.get("entry_quantity"),
+                    "entry_quantity": trade.get("opening_quantity", trade.get("entry_quantity")),
+                    "opening_quantity": trade.get("opening_quantity"),
+                    "closed_quantity": trade.get("entry_quantity") if trade.get("is_partial") else None,
                     **({"funding_quantity_before_exit": trade["funding_quantity_before_exit"],
                         "funding_quantity_after_exit": trade["funding_quantity_after_exit"]}
                        if "funding_quantity_before_exit" in trade else {}),
@@ -3296,6 +3298,7 @@ class YAMLSignalStrategy(Strategy):
                 "entry_intended_price": (self._pending_native_entry or {}).get("intended_price"),
                 "entry_intended_time": (self._pending_native_entry or {}).get("intended_time"),
                 "entry_quantity": fill.get("quantity"),
+                "opening_quantity": fill.get("quantity"),
                 "entry_fee": fill.get("commission"),
                 "entry_side": fill.get("order_side"),
                 "convergence_score": (self._pending_native_entry or {}).get("convergence_score", 0),
@@ -3963,6 +3966,7 @@ class YAMLSignalStrategy(Strategy):
             "entry_intended_price": open_trade.get("entry_intended_price"),
             "entry_intended_time": open_trade.get("entry_intended_time"),
             "entry_quantity": remaining_qty,
+            "opening_quantity": open_trade.get("opening_quantity"),
             "entry_fee": remaining_entry_fee,
             "entry_side": open_trade.get("entry_side"),
             "convergence_score": open_trade.get("convergence_score", 0),
@@ -4177,6 +4181,7 @@ class YAMLSignalStrategy(Strategy):
             "entry_intended_price": open_trade.get("entry_intended_price"),
             "entry_intended_time": open_trade.get("entry_intended_time"),
             "entry_quantity": remaining_qty,
+            "opening_quantity": open_trade.get("opening_quantity"),
             "entry_fee": remaining_entry_fee,
             "entry_side": open_trade.get("entry_side"),
             "convergence_score": open_trade.get("convergence_score", 0),
@@ -5017,6 +5022,7 @@ class YAMLSignalStrategy(Strategy):
         self._native_open_trade["entry_quantity"] = self._sum_native_values(
             self._native_open_trade.get("entry_quantity"), fill.get("quantity")
         )
+        self._native_open_trade["opening_quantity"] = self._native_open_trade["entry_quantity"]
         self._native_open_trade["entry_fee"] = self._sum_native_values(
             self._native_open_trade.get("entry_fee"), fill.get("commission")
         )

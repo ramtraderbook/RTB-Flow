@@ -168,14 +168,14 @@ def _adapt(trades, metrics, brief):
             coverage_end = terminal
             if decision is not None:
                 if (reason not in condition_reasons or type(decision) is not int or type(fill) is not int
-                        or decision % 300_000 or fill > terminal or not 0 <= decision - fill <= 300_000):
+                        or decision % 300_000 or not 0 <= decision - fill <= 300_000):
                     error = 'invalid exit decision or fill timing'
                 else:
                     coverage_end = decision
             elif reason in condition_reasons:
                 error = 'bar-close decision timing missing'
             elif reason in bracket_reasons:
-                if type(fill) is not int or fill > terminal:
+                if type(fill) is not int:
                     error = 'verified bracket fill timing missing'
                 else:
                     coverage_end = fill
@@ -183,10 +183,26 @@ def _adapt(trades, metrics, brief):
                 error = 'unverifiable exit reason for funding exposure'
             partials = sorted((t for t, _ in group if t.get('is_partial') is True),
                               key=lambda t: _epoch_ms(t['exit_time']))
-            initial_qty = (partials[0].get('funding_quantity_before_exit') if partials
-                           else group[0][0].get('entry_quantity'))
+            initial_qty = (partials[0].get('opening_quantity') if partials
+                           else terminal_trade.get('entry_quantity'))
             if not _number(initial_qty) or initial_qty <= 0:
                 error = 'exact position quantity unavailable'
+            if not error and partials:
+                if any(t.get('opening_quantity') != initial_qty or t.get('entry_quantity') != initial_qty
+                       for t, _ in group):
+                    error = 'opening quantity mismatch across trade legs'
+                else:
+                    remaining = initial_qty
+                    for partial in partials:
+                        before = partial.get('funding_quantity_before_exit')
+                        after = partial.get('funding_quantity_after_exit')
+                        closed = partial.get('closed_quantity')
+                        if (not all(_number(v) for v in (before, after, closed))
+                                or before != remaining or closed <= 0 or after <= 0
+                                or after != before - closed):
+                            error = 'partial quantity chain mismatch'
+                            break
+                        remaining = after
             for record in windows:
                 if error:
                     break
