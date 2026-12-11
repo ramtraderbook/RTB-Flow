@@ -1,5 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
+
+const NAVY = [11, 16, 38]
+const DEEP = [18, 26, 58]
+
+function contrastRatio(color, background) {
+  const match = String(color).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)
+  if (!match) throw new Error(`unreadable color ${color}`)
+  const lin = (channel) => { const c = channel / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4 }
+  const L = (r, g, b) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+  const fg = L(+match[1], +match[2], +match[3])
+  const bg = L(...background)
+  return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05)
+}
 
 import ConfigPanel from './ConfigPanel'
 import { useGeneratorStore } from '../../hooks/useGenerator'
@@ -55,11 +68,47 @@ describe('ConfigPanel strategy brief', () => {
     expect(screen.queryByText('REQUERIDO')).not.toBeInTheDocument()
   })
 
+  it('names the brief in Spanish and keeps its counter readable on navy', () => {
+    render(<ConfigPanel />)
+    fireEvent.click(screen.getByText('LLM'))
+    const input = screen.getByLabelText('Brief de estrategia')
+    expect(input).toHaveAttribute(
+      'placeholder',
+      'Describí la hipótesis de trading, el setup, la confirmación y las restricciones que el LLM debe explorar.',
+    )
+    expect(input).not.toHaveAttribute('placeholder', expect.stringMatching(/hypothesis/i))
+    const counter = screen.getByText('0/4000')
+    expect(Number.parseFloat(counter.style.fontSize)).toBeLessThan(18)
+    expect(contrastRatio(counter.style.color, NAVY)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(counter.style.color, DEEP)).toBeGreaterThanOrEqual(4.5)
+    const scope = screen.getByRole('region', { name: /alcance/i })
+    for (const name of ['SHORT', 'BOTH']) {
+      const label = within(scope).getByText(name)
+      expect(Number.parseFloat(label.style.fontSize)).toBeLessThan(18)
+      expect(contrastRatio(label.style.color, NAVY)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(label.style.color, DEEP)).toBeGreaterThanOrEqual(4.5)
+    }
+  })
+
+  it('keeps Spanish brief presets as distinct 44px targets', () => {
+    render(<ConfigPanel />)
+    fireEvent.click(screen.getByText('LLM'))
+    const buttons = ['continuación', 'reversión', 'ruptura'].map((label) => screen.getByRole('button', { name: `Preset: ${label}` }))
+    expect(new Set(buttons).size).toBe(3)
+    for (const button of buttons) {
+      expect(button).toHaveTextContent(button.getAttribute('aria-label').replace('Preset: ', ''))
+      expect(Number.parseFloat(button.style.minHeight)).toBeGreaterThanOrEqual(44)
+      expect(Number.parseFloat(button.style.paddingTop)).toBeGreaterThan(0)
+      expect(Number.parseFloat(button.style.paddingLeft)).toBeGreaterThan(0)
+    }
+    expect(buttons[0].parentElement).toHaveStyle({ gap: '8px' })
+  })
+
   it('explains disabled launch requirements', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
     expect(screen.getByText('Completá el brief de estrategia para iniciar.')).toBeInTheDocument()
-    fireEvent.change(screen.getByLabelText('STRATEGY BRIEF'), { target: { value: 'Hypothesis' } })
+    fireEvent.change(screen.getByLabelText('Brief de estrategia'), { target: { value: 'Hypothesis' } })
     expect(screen.queryByText('Completá el brief de estrategia para iniciar.')).not.toBeInTheDocument()
   })
 
@@ -67,7 +116,7 @@ describe('ConfigPanel strategy brief', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
 
-    const input = screen.getByLabelText('STRATEGY BRIEF')
+    const input = screen.getByLabelText('Brief de estrategia')
     expect(input).toHaveAttribute('required')
     expect(input).toHaveAttribute('maxlength', '4000')
 
@@ -81,7 +130,7 @@ describe('ConfigPanel strategy brief', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
     const launch = screen.getByRole('button', { name: 'Lanzar búsqueda' })
-    const input = screen.getByLabelText('STRATEGY BRIEF')
+    const input = screen.getByLabelText('Brief de estrategia')
 
     expect(launch).toBeDisabled()
     fireEvent.change(input, { target: { value: '   ' } })
@@ -105,7 +154,7 @@ describe('ConfigPanel strategy brief', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
 
-    expect(screen.getByLabelText('STRATEGY BRIEF')).toHaveValue('')
+    expect(screen.getByLabelText('Brief de estrategia')).toHaveValue('')
     expect(screen.getByText(`0/${4000}`)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Lanzar búsqueda' })).toBeDisabled()
   })

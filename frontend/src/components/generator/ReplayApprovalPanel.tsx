@@ -16,7 +16,7 @@ import {
 const C = {
   ok: '#4ade80',
   bad: '#f87171',
-  muted: '#6b7280',
+  muted: '#C4CCE4',
   text: '#d1d5db',
   border: '#1f2937',
   warn: '#fbbf24',
@@ -145,7 +145,7 @@ export default function ReplayApprovalPanel({ strategyId, runId, initialApproval
     <div style={S.box}>
       <div style={S.title}>Aprobación · Replay Nautilus de ventana completa</div>
       {!approval && (
-        <div style={S.note}>
+        <div className="gen-replay-note" style={S.note}>
           Esta estrategia es una <b style={{ color: C.warn }}>candidata</b>: pasó el Cribado, cuyas
           métricas son aproximadas. Solo queda <b>aprobada</b> si cumple tus filtros en un Replay
           Nautilus de toda la ventana (fills fieles).

@@ -31,7 +31,7 @@ export default function WindowSection({ config, setConfig, dataRange, report, S 
         </div>
       </div>
       {dataRange?.min_date && (
-        <div style={{ color: '#6b7280', fontSize: 10, marginBottom: 8, marginTop: -4 }}>
+        <div style={{ color: '#A7B3D0', fontSize: 10, marginBottom: 8, marginTop: -4 }}>
           Data disponible: {dataRange.min_date} a {dataRange.max_date} ({dataRange.available_days} días)
         </div>
       )}

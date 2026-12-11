@@ -17,7 +17,7 @@ export default function MarketSection({ c, setCombinator, S, ChipSelect, TF_OPTI
                     <span style={{
                       color: c.direction === d
                         ? (d === 'LONG' ? '#4ade80' : d === 'SHORT' ? '#f87171' : '#93c5fd')
-                        : '#6b7280',
+                        : '#A7B3D0',
                       fontSize: 11,
                     }}>
                       {d}

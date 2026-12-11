@@ -6,7 +6,7 @@ export default function HypothesisSection({ strategyBrief, setLLMConfig, S }: { 
     <h2 className="gen-section-title">¿Qué querés explorar?</h2>
       <div style={{ marginBottom: 8 }}>
         <label htmlFor="llm-strategy-brief" style={{ ...S.label, display: 'block' }}>
-          STRATEGY BRIEF
+          Brief de estrategia
         </label>
         <textarea
           id="llm-strategy-brief"
@@ -16,9 +16,9 @@ export default function HypothesisSection({ strategyBrief, setLLMConfig, S }: { 
           style={{ ...S.input, resize: 'vertical', lineHeight: 1.4 }}
           value={strategyBrief}
           onChange={(e) => setLLMConfig({ strategy_brief: e.target.value })}
-          placeholder="Describe the trading hypothesis, setup, confirmation, and constraints the LLM should explore."
+          placeholder="Describí la hipótesis de trading, el setup, la confirmación y las restricciones que el LLM debe explorar."
         />
-        <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2, textAlign: 'right' }}>
+        <div style={{ color: '#A7B3D0', fontSize: 10, marginTop: 2, textAlign: 'right' }}>
           {strategyBrief.length}/{STRATEGY_BRIEF_MAX_LENGTH}
         </div>
         <BriefPresets onSelect={(brief) => setLLMConfig({ strategy_brief: brief })} />

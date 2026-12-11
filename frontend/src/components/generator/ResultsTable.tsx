@@ -51,7 +51,7 @@ const isEvalNotClean = (s: any) =>
   )
 
 // Style + render wrapper for a metric cell whose value is unreliable (partial eval).
-const partialCellStyle = { color: '#6b7280', textDecoration: 'line-through', opacity: 0.7 }
+const partialCellStyle = { color: '#C4CCE4', textDecoration: 'line-through' }
 const PARTIAL_TITLE =
   'Eval no limpia (eval_errors/dropped_values): métricas PARCIALES, no confiables. ' +
   'La fila ya está de-rankeada (fitness 0). Re-evaluar con un Replay Nautilus fresco.'
@@ -61,7 +61,7 @@ const PARTIAL_TITLE =
 // trustworthy as a VALIDATED Replay Nautilus run. Mute (grey, no strikethrough —
 // the numbers are approximate, not dropped) their PF/WR/DD/net cells so the
 // semantic colors don't read as full-confidence. The SCREENING badge/tooltip stay.
-const screeningCellStyle = { color: '#9ca3af', opacity: 0.65 }
+const screeningCellStyle = { color: '#A7B3D0' }
 const SCREENING_METRIC_TITLE =
   'SCREENING (Cribado/cache): PnL/WR APROXIMADOS (exits a cierre de vela 5m, no tick). ' +
   'Números de-enfatizados a propósito — confirmar con un Replay Nautilus fresco.'
@@ -135,7 +135,7 @@ const S: Record<string, any> = {
   }),
   emptyMsg: {
     textAlign: 'center',
-    color: '#4b5563',
+    color: '#C4CCE4',
     padding: '32px 0',
     fontSize: 12,
   },
@@ -145,7 +145,7 @@ const S: Record<string, any> = {
     gap: 8,
     marginBottom: 6,
     fontSize: 11,
-    color: '#6b7280',
+    color: '#C4CCE4',
   },
   expandedRow: {
     background: '#0f172a',
@@ -362,11 +362,9 @@ export default function ResultsTable() {
     }
 
     alert(
-      `Validación batch: ${okCount}/${candidates.length} validadas con Replay Nautilus fresco.`
-      + (approvedCount + rejectedCount > 0
-        ? `\nFiltros sobre el Replay completo: ${approvedCount} aprobadas, ${rejectedCount} rechazadas.`
-        : '')
-      + (failures.length ? `\n\nNo validadas:\n${failures.join('\n')}` : '')
+      `Validación batch: ${okCount}/${candidates.length} completados con Replay Nautilus fresco.\n`
+      + `Lanzadas y completadas: ${okCount}. Aprobadas por filtros: ${approvedCount}. Rechazadas por filtros: ${rejectedCount}. Completar el Replay no es aprobación.`
+      + (failures.length ? `\n\nNo completadas:\n${failures.join('\n')}` : '')
     )
   }
 
@@ -392,7 +390,7 @@ export default function ResultsTable() {
                 </span>
               )}
               {allResults.length > results.length && (
-                <span style={{ color: '#6b7280', fontWeight: 'normal', marginLeft: 6, fontSize: 11 }}>
+                <span style={{ color: '#C4CCE4', fontWeight: 'normal', marginLeft: 6, fontSize: 11 }}>
                   / {allResults.length} total
                 </span>
               )}
@@ -406,7 +404,7 @@ export default function ResultsTable() {
             <label style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
               <input
                 type="checkbox"
-                style={{ accentColor: '#6b7280', cursor: 'pointer' }}
+                style={{ accentColor: '#A7B3D0', cursor: 'pointer' }}
                 checked={showAllResults}
                 onChange={(e) => setShowAllResults(e.target.checked)}
               />
@@ -441,7 +439,7 @@ export default function ResultsTable() {
             onChange={(e) => setTopN(Math.max(1, Math.min(screeningCount, Number(e.target.value) || 1)))}
             style={{
               width: 48, background: '#1e293b', color: '#e2e8f0',
-              border: '1px solid #475569', borderRadius: 4, padding: '2px 4px', fontSize: 12,
+              border: '1px solid #A7B3D0', borderRadius: 4, padding: '2px 4px', fontSize: 12,
             }}
           />
           <span className="text-fg-dim" style={{ fontSize: 11 }}>
@@ -488,13 +486,14 @@ export default function ResultsTable() {
 
       {hasResults && (
         <div className="gen-strategy-scroll" style={{ overflowX: 'auto' }}>
-          <p className="gen-strategy-note">aprox. (Cribado) solo para filas SCREENING; confirmar con Replay Nautilus fresco</p>
+          <p className="gen-strategy-note" style={{ color: '#C4CCE4', fontSize: 12 }}>aprox. (Cribado) solo para filas SCREENING; confirmar con Replay Nautilus fresco</p>
           <table className="gen-strategy-table" style={S.table}>
             <thead>
               <tr>
                 {COLUMNS.map((col) => (
                   <th
                     key={col.key}
+                    className={col.key === 'strategy_name' ? 'gen-strategy-pin-id' : col.key === 'actions' ? 'gen-strategy-pin-action' : undefined}
                     style={{ width: col.width }}
                     aria-sort={col.sortable ? (sortKey === col.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none') : undefined}
                   >
@@ -535,14 +534,14 @@ export default function ResultsTable() {
                     onClick={() => setExpanded(rowId)}
                   >
                     {/* Rank */}
-                    <td style={{ ...S.td, color: '#4b5563', textAlign: 'center' }}>
+                    <td style={{ ...S.td, color: '#C4CCE4', textAlign: 'center' }}>
                       {idx + 1}
                     </td>
 
                     {/* Nombre */}
-                    <td style={{ ...S.td, maxWidth: 180 }}>
+                    <td className="gen-strategy-pin-id" style={{ ...S.td, maxWidth: 180 }}>
                       <span title={s.strategy_name} style={{
-                        color: s.passes_filters === 1 ? '#e5e7eb' : '#6b7280',
+                        color: s.passes_filters === 1 ? '#e5e7eb' : '#C4CCE4',
                         display: 'block',
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
@@ -641,7 +640,7 @@ export default function ResultsTable() {
                     </td>
 
                     {/* Ret/DD */}
-                    <td style={metricCell((s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280')} title={metricTitle}>
+                    <td style={metricCell((s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#C4CCE4')} title={metricTitle}>
                       {fmt(s.ret_dd_ratio)}
                     </td>
 
@@ -656,11 +655,12 @@ export default function ResultsTable() {
                     </td>
 
                     {/* Acciones */}
-                    <td style={{ ...S.td, width: 130 }} onClick={(e) => e.stopPropagation()}>
+                    <td className="gen-strategy-pin-action" style={{ ...S.td, width: 130 }} onClick={(e) => e.stopPropagation()}>
                       <button
-                        style={S.btn('#6b7280')}
+                        style={S.btn('#C4CCE4')}
                         onClick={() => setExpanded(rowId)}
                         title="Ver detalle"
+                        aria-label={`Ver detalle de ${s.strategy_name || 'estrategia'}`}
                       >
                         {isExpanded ? 'Cerrar' : 'Ver'}
                       </button>
@@ -674,7 +674,7 @@ export default function ResultsTable() {
                        {runType !== 'milestone' && <button
                          style={S.btn(
                            confirmSaveId === s.id ? '#fbbf24'
-                           : savingId === s.id ? '#6b7280'
+                           : savingId === s.id ? '#C4CCE4'
                            : '#4ade80'
                          )}
                          onClick={() => handleSave(s)}
@@ -705,7 +705,7 @@ export default function ResultsTable() {
                        </button>
                        {runType !== 'milestone' && s.result_class === 'SCREENING' && (
                          <button
-                           style={S.btn(promotingId === s.id ? '#6b7280' : '#22d3ee')}
+                           style={S.btn(promotingId === s.id ? '#C4CCE4' : '#22d3ee')}
                            onClick={(e) => { e.stopPropagation(); handlePromoteFresh(s) }}
                            disabled={promotingId === s.id}
                            title="Launch fresh Nautilus replay (no cache) for this SCREENING result. This is the required step to VALIDATED (per promotion ladder). Reuses nautilus /run machinery."
@@ -720,7 +720,7 @@ export default function ResultsTable() {
                     <tr key={`exp-${rowId}`}>
                       <td colSpan={COLUMNS.length} style={{ padding: '4px 0 8px 0', border: 'none' }}>
                         {detailLoading && (
-                          <div style={{ color: '#4b5563', fontFamily: 'monospace', fontSize: 11, padding: '16px 0', textAlign: 'center' }}>
+                          <div style={{ color: '#C4CCE4', fontFamily: 'monospace', fontSize: 11, padding: '16px 0', textAlign: 'center' }}>
                             Cargando detalle...
                           </div>
                         )}

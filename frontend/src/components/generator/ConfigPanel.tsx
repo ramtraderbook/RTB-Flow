@@ -28,16 +28,15 @@ const S: Record<string, any> = {
     color: '#e5e7eb',
   },
   title: { fontWeight: 'bold', color: '#f9fafb', fontSize: 13, marginBottom: 10 },
-  label: { color: '#6b7280', marginBottom: 3, fontSize: 11 },
+  label: { color: '#C4CCE4', marginBottom: 3, fontSize: 11 },
   input: {
     background: '#0f172a',
-    border: '1px solid #374151',
+    border: '1px solid #A7B3D0',
     borderRadius: 4,
     color: '#e5e7eb',
     padding: '4px 8px',
     fontFamily: 'monospace',
     fontSize: 12,
-    outline: 'none',
     width: '100%',
   },
   select: {
@@ -48,7 +47,6 @@ const S: Record<string, any> = {
     padding: '4px 8px',
     fontFamily: 'monospace',
     fontSize: 12,
-    outline: 'none',
     cursor: 'pointer',
     width: '100%',
   },
@@ -67,7 +65,7 @@ const S: Record<string, any> = {
     padding: '5px 14px',
     borderRadius: '4px 4px 0 0',
     background: active ? '#1e293b' : 'transparent',
-    color: active ? '#f9fafb' : '#6b7280',
+    color: active ? '#f9fafb' : '#C4CCE4',
     fontFamily: 'monospace',
     fontSize: 11,
     fontWeight: active ? 'bold' : 'normal',
@@ -80,7 +78,7 @@ const S: Record<string, any> = {
     borderRadius: 4,
     border: `1px solid ${active ? (color || '#3b82f6') : '#374151'}`,
     background: active ? `${color || '#3b82f6'}22` : 'transparent',
-    color: active ? (color || '#93c5fd') : '#6b7280',
+    color: active ? (color || '#93c5fd') : '#C4CCE4',
     fontFamily: 'monospace',
     fontSize: 10,
     cursor: 'pointer',
@@ -143,7 +141,6 @@ const S: Record<string, any> = {
     padding: '8px',
     fontFamily: 'monospace',
     fontSize: 11,
-    outline: 'none',
     width: '100%',
     resize: 'vertical',
     lineHeight: 1.6,
@@ -230,7 +227,7 @@ function SoundNotificationControl({ enabled, onChange }: { enabled?: any; onChan
           <div style={{ color: enabled ? '#4ade80' : '#9ca3af', fontSize: 11, fontWeight: 'bold', letterSpacing: '0.04em' }}>
             NOTIFICACION SONORA: {enabled ? 'ON' : 'OFF'}
           </div>
-          <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
+          <div style={{ color: '#C4CCE4', fontSize: 10, marginTop: 2 }}>
             Aviso al terminar AUTO, MANUAL o LLM
           </div>
         </div>

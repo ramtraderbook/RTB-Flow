@@ -62,7 +62,7 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
             </button>
           ))}
         </div>
-        <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
+        <div style={{ color: '#A7B3D0', fontSize: 10, marginTop: 2 }}>
           {Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
             ? `Round-robin restringido a ${llm.enabled_archetypes.length} arquetipo(s).`
             : 'Round-robin sobre todos los arquetipos canónicos (default).'}
@@ -88,7 +88,7 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
             <option value="lessons">Aprendizajes</option>
             <option value="both">Ganadoras + aprendizajes</option>
           </select>
-          <div style={{ color: '#6b7280', fontSize: 10, marginTop: 3 }}>
+          <div style={{ color: '#A7B3D0', fontSize: 10, marginTop: 3 }}>
             {(llm.memory_mode ?? 'off') === 'off' && 'El LLM no recibe contexto de runs anteriores.'}
             {(llm.memory_mode ?? 'off') === 'winners' && `Inyecta hasta ${llm.memory_top_n ?? 5} ganadoras (mejores por PF) como referencia.`}
             {(llm.memory_mode ?? 'off') === 'lessons' && 'Inyecta aprendizajes agregados: arquetipos, triggers y exits con edge histórico.'}
@@ -124,7 +124,7 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
                 checked={llm.indicator_filters.modules.includes(value)}
                 onChange={() => handleModule(value)}
               />
-              <span style={{ color: llm.indicator_filters.modules.includes(value) ? '#e5e7eb' : '#6b7280' }}>
+              <span style={{ color: llm.indicator_filters.modules.includes(value) ? '#e5e7eb' : '#A7B3D0' }}>
                 {label}
               </span>
             </label>
@@ -137,7 +137,7 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
       <h3>Objetivos de fitness</h3>
       {/* Fitness targets */}
       <div style={S.section}>FITNESS TARGETS</div>
-      <div data-testid="fitness-targets-note" style={{ fontSize: 10, color: '#6b7280', lineHeight: 1.45, margin: '2px 0 8px' }}>
+      <div data-testid="fitness-targets-note" style={{ fontSize: 10, color: '#A7B3D0', lineHeight: 1.45, margin: '2px 0 8px' }}>
         Tus filtros se aplican <b style={{ color: '#9ca3af' }}>dos veces</b>. 1) <b style={{ color: '#fbbf24' }}>Prefiltro en Cribado</b>:
         descartan candidatas sobre métricas aproximadas. 2) <b style={{ color: '#4ade80' }}>Aprobación en Replay completo</b>:
         se vuelven a aplicar sobre fills fieles; solo eso cuenta como aprobada. MIN TRADES en 0 = mínimo automático en el
@@ -218,7 +218,7 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
       {/* Exit constraints avanzados */}
       <div style={S.section}>SALIDAS AVANZADAS — LLM</div>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
-        <div style={{ color: '#6b7280', fontSize: 11, lineHeight: 1.5 }}>
+        <div style={{ color: '#A7B3D0', fontSize: 11, lineHeight: 1.5 }}>
           Defaults permisivos para exploración: dan espacio al trade sin volver a TP basura ni cierres prematuros.
           <br />
           <span style={{ color: '#9ca3af' }}>max_hold</span> es el tiempo máximo en posición: si no toca SL/TP antes, se cierra por tiempo.
@@ -433,7 +433,7 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
             />
             <span style={{ ...S.label, marginBottom: 0 }}>OVERRIDE TEMPERATURA MANUAL</span>
           </label>
-          <div style={{ color: '#6b7280', fontSize: 10, marginLeft: 22, marginTop: -2 }}>
+          <div style={{ color: '#A7B3D0', fontSize: 10, marginLeft: 22, marginTop: -2 }}>
             Default: temperatura adaptativa (proporcional al run).
             Exploración inicial 0.7 → refinamiento 0.3 → 0.8 si se estanca → 0.5 después del primer pass.
           </div>

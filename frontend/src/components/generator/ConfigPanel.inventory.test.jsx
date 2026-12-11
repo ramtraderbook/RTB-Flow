@@ -26,7 +26,7 @@ describe('presets de hipótesis', () => {
     fireEvent.click(screen.getByRole('button', { name: `Preset: ${preset}` }))
     const after = useGeneratorStore.getState().config.llm
     expect(after.strategy_brief).toBe(expected)
-    expect(screen.getByLabelText('STRATEGY BRIEF')).toHaveValue(expected)
+    expect(screen.getByLabelText('Brief de estrategia')).toHaveValue(expected)
     expect({ ...after, strategy_brief: before.strategy_brief }).toEqual(before)
     expect(screen.getByRole('button', { name: 'Preset: reversión' })).toBeInTheDocument()
   })
@@ -154,7 +154,7 @@ describe('inventario de controles existentes', () => {
       "select::Para scalping/intraday default deny: el contexto no debe cerrar prematuramente trades del trigger.",
       "select::Proveedor LLM",
       "select::Tipos de trailing permitidos. Breakeven es el default más conservador; none desactiva trailing.",
-      "textarea::STRATEGY BRIEF",
+      "textarea::Brief de estrategia",
     ]
   `) })
 })

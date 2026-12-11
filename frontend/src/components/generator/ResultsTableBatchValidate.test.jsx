@@ -116,6 +116,9 @@ describe('Batch top-N validation (ResultsTable)', () => {
     // Summary alert fired.
     expect(window.alert).toHaveBeenCalled()
     const summary = window.alert.mock.calls.map((c) => String(c[0])).join('\n')
-    expect(summary).toMatch(/3\/3 validadas/)
+    expect(summary).toMatch(/3\/3 completados/)
+    expect(summary).toMatch(/Aprobadas por filtros: 0/)
+    expect(summary).toMatch(/Completar el Replay no es aprobación/)
+    expect(summary).not.toMatch(/validadas/)
   })
 })

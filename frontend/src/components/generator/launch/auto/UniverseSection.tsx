@@ -16,7 +16,7 @@ export default function UniverseSection({ c, setCombinator, handleModuleToggle, 
                   checked={c.modules.includes(id)}
                   onChange={() => handleModuleToggle(id)}
                 />
-                <span style={{ color: c.modules.includes(id) ? '#e5e7eb' : '#6b7280' }}>{label}</span>
+                <span style={{ color: c.modules.includes(id) ? '#e5e7eb' : '#A7B3D0' }}>{label}</span>
               </label>
             ))}
           </div>

@@ -7,7 +7,7 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
         style={{
           background: 'transparent',
           border: 'none',
-          color: '#6b7280',
+          color: '#A7B3D0',
           fontFamily: 'monospace',
           fontSize: 11,
           cursor: 'pointer',

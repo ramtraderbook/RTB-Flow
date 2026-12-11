@@ -20,6 +20,16 @@ const REJECTED = {
 }
 const APPROVED = { ...REJECTED, verdict: 'APPROVED' as const, checks: REJECTED.checks.map((c) => ({ ...c, passed: true })) }
 
+function contrastOnDeep(color: string) {
+  const match = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)
+  if (!match) throw new Error(`unreadable color ${color}`)
+  const lin = (channel: number) => { const c = channel / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4 }
+  const L = (r: number, g: number, b: number) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+  const fg = L(+match[1], +match[2], +match[3])
+  const bg = L(18, 26, 58)
+  return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05)
+}
+
 describe('ReplayApprovalTable', () => {
   it('shows the verdict and one row per filter with observed vs required', () => {
     render(<ReplayApprovalTable approval={REJECTED} />)
@@ -50,7 +60,9 @@ describe('ReplayApprovalPanel', () => {
   it('explains that a Cribado candidate is not approved yet', () => {
     render(<ReplayApprovalPanel strategyId={7} runId="run_1" />)
     expect(screen.getByText(/candidata/)).toBeInTheDocument()
-    expect(screen.getByText(/métricas son aproximadas/)).toBeInTheDocument()
+    const note = screen.getByText(/métricas son aproximadas/).closest('div') as HTMLElement
+    expect(note).toHaveClass('gen-replay-note')
+    expect(contrastOnDeep(note.style.color)).toBeGreaterThanOrEqual(4.5)
     expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeEnabled()
   })
   it('visibly reports denied browser storage without launching', async () => {

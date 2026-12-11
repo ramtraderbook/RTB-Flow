@@ -12,7 +12,7 @@ function show() {
 it('muestra el brief y sus presets en Hipótesis', () => {
   show()
   const section = screen.getByRole('region', { name: /hipótesis/i })
-  expect(within(section).getByLabelText('STRATEGY BRIEF')).toBeInTheDocument()
+  expect(within(section).getByLabelText('Brief de estrategia')).toBeInTheDocument()
   expect(within(section).getByRole('button', { name: 'Preset: reversión' })).toBeInTheDocument()
   expect(within(section).getByText(/0\/4000/)).toBeInTheDocument()
 })

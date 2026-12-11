@@ -18,7 +18,7 @@ export default function SizingSection({ c, setCombinator, S }: any) {
                     checked={c.sizing_mode === opt.value}
                     onChange={() => setCombinator({ sizing_mode: opt.value })}
                   />
-                  <span style={{ color: c.sizing_mode === opt.value ? '#93c5fd' : '#6b7280', fontSize: 11 }}>
+                  <span style={{ color: c.sizing_mode === opt.value ? '#93c5fd' : '#A7B3D0', fontSize: 11 }}>
                     {opt.label}
                   </span>
                 </label>
@@ -58,7 +58,7 @@ export default function SizingSection({ c, setCombinator, S }: any) {
                   onChange={(e) => setCombinator({ fixed_usd_amount: +e.target.value })} />
               </div>
               <div style={{ ...S.col, display: 'flex', alignItems: 'flex-end', paddingBottom: 2 }}>
-                <span style={{ color: '#6b7280', fontSize: 10 }}>
+                <span style={{ color: '#A7B3D0', fontSize: 10 }}>
                   Monto fijo por operación independiente del capital total
                 </span>
               </div>

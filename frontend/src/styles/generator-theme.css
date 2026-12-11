@@ -10,7 +10,7 @@
 .gen-tabs { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--raised); margin:12px 0 20px; }
 .gen-tabs button { background:none; border:0; border-bottom:2px solid transparent; color:var(--secondary); padding:12px; cursor:pointer; }
 .gen-tabs button[aria-selected=true] { border-color:var(--electric); color:var(--text); font-weight:700; }
-.gen-theme :focus-visible { outline:3px solid var(--focus); outline-offset:3px; }
+.gen-theme :focus-visible { outline:3px solid var(--focus) !important; outline-offset:3px; }
 .gen-theme .gen-launch-layout { display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:var(--s4); align-items:start; }
 .gen-theme .gen-launch-form, .gen-theme .gen-launch-review { background:var(--deep); border:1px solid var(--raised); border-radius:var(--r3); padding:var(--s5); min-width:0; }
 .gen-theme .gen-launch-review { position:sticky; top:var(--s4); color:var(--secondary); }
@@ -101,6 +101,21 @@
 .gen-theme .gen-strategy-table th { background:var(--elevated); color:var(--secondary); white-space:nowrap; text-align:left; }
 .gen-theme .gen-strategy-sort { background:none; border:0; padding:0; color:inherit; font:inherit; cursor:pointer; }
 .gen-theme .gen-strategy-note { color:var(--secondary); font-size:var(--t12); }
+.gen-theme .gen-brief-presets { display:flex; flex-direction:column; gap:8px; color:var(--secondary); font-size:var(--t12); }
+.gen-theme .gen-brief-preset { box-sizing:border-box; min-height:44px; min-width:44px; padding:8px 12px; border:1px solid var(--muted); border-radius:var(--r2); background:var(--elevated); color:var(--text); font:var(--t13) system-ui,sans-serif; }
+.gen-theme .gen-results-scroll, .gen-theme .gen-strategy-scroll { overflow-x:auto; max-width:100%; }
+.gen-theme .gen-results-table, .gen-theme .gen-strategy-table { border-collapse:separate; border-spacing:0; width:max-content; min-width:100%; }
+.gen-theme :is(.gen-results-pin-id,.gen-results-pin-action,.gen-strategy-pin-id,.gen-strategy-pin-action) { position:sticky; z-index:2; background:var(--deep); }
+.gen-theme :is(.gen-results-pin-id,.gen-strategy-pin-id) { left:0; }
+.gen-theme :is(.gen-results-pin-action,.gen-strategy-pin-action) { right:0; }
+.gen-theme :is(th.gen-results-pin-id,th.gen-results-pin-action,th.gen-strategy-pin-id,th.gen-strategy-pin-action) { background:var(--elevated); z-index:3; }
+/* 390px scrollport is ~312px; sticky identity (~265px) plus sticky action (~115px) overlap and cover every middle cell. Release both pins so identity, metrics, and actions stay in horizontal scroll and in tab order. Desktop sticky is unchanged. */
+@media (max-width:720px) {
+  .gen-theme :is(.gen-results-scroll,.gen-strategy-scroll) { scroll-padding-inline:12px; }
+  .gen-theme :is(.gen-results-pin-id,.gen-results-pin-action,.gen-strategy-pin-id,.gen-strategy-pin-action) { position:static; left:auto; right:auto; z-index:auto; }
+  .gen-theme :is(.gen-results-pin-id,.gen-results-pin-action,.gen-strategy-pin-id,.gen-strategy-pin-action) :focus-visible { scroll-margin-inline:12px; }
+}
+.gen-theme .gen-replay-note { color:var(--secondary); font-size:var(--t12); }
 .gen-theme [aria-label="Embudo de iteraciones"] { font-family:system-ui,sans-serif !important; }
 .gen-theme [aria-label="Embudo de iteraciones"] :is(div,th,td) { font-family:system-ui,sans-serif; font-size:var(--t12) !important; }
 .gen-theme [aria-label="Embudo de iteraciones"] td { font-variant-numeric:tabular-nums; }

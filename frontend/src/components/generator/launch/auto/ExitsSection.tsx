@@ -92,7 +92,7 @@ export default function ExitsSection({ c, setCombinator, S, Toggle }: any) {
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
             <Toggle value={c.trailing_enabled} onChange={(v) => setCombinator({ trailing_enabled: v })} />
-            <span style={{ color: c.trailing_enabled ? '#e5e7eb' : '#6b7280', fontSize: 11 }}>
+            <span style={{ color: c.trailing_enabled ? '#e5e7eb' : '#A7B3D0', fontSize: 11 }}>
               Trailing Stop
             </span>
             {c.trailing_enabled && (

@@ -12,8 +12,8 @@ Branch `fix/generator-audit-remediation`. Deployed baseline `b7597214`. No deplo
 ## Tasks
 
 - [x] T1 — S1 — live state — route: done — commit: b7e9ac30
-- [ ] T2 — S1, S3 — history/results/evidence — route: in progress — commit: pending
-- [ ] T3 — S2 — visual controls and tables — route: pending — commit: pending
+- [x] T2 — S1, S3 — history/results/evidence — route: done — commit: 2ec988df
+- [ ] T3 — S2 — visual controls and tables — route: in progress — commit: pending
 - [ ] T4 — S3 — detail/quality — route: pending — commit: pending
 - [ ] T5 — S4 — diversity — route: pending — commit: pending
 - [ ] T6 — S5 — regression/audit — route: pending — commit: pending
@@ -24,3 +24,5 @@ Branch `fix/generator-audit-remediation`. Deployed baseline `b7597214`. No deplo
 - L2: "Listo, gracias, pero por favor verifica que hayamos alcanzado los objetivos iniciales todos los objetivos que tenías que hacer las cuestiones que tenías que corregir. En la mejora del front en auditaste, el nuevo front agüitaste en la página web, verificaste tu mismo con play weed con el msp que te permite abrir el explorador para que tú vayas viendo que todo esté bien. aduitaste con:rtb-financial-ui-audit: audit ?"
 - L3 (parent-reported, T1 done): commit `b7e9ac30` (`fix(generator): show consistent LLM progress and milestone iteration evidence`). 51 focused tests passed with React act warnings. Playwright on preview 5191 confirmed classic completed 10/10 without 0/? or 'Run LLM en curso', and milestone explains missing classic rows with 10 iterations.
 - L4 (parent-reported): T2 route in progress, commit pending. T5 preliminary 18 focused green; no full verdict. T3, T4, and T6 remain pending. No deployment, no paid searches, no commit.
+- L5 (parent-reported, T2 done): commit `2ec988df` (`fix(generator): distinguish saved rows, screening passes and replay evidence`), local review slice boundary. Preview compare classic vs milestone: 10 saved each, 0 vs 1 passes, 0,286 and 0,118 USD, 25m9s/14m44s, missing historical proof plus full action, partial 4. 89 focused passed before the later T4 heading change. 77 combined, including two request regressions resolved by T4 NicheArchive. T3 route in progress (mobile overlap fix), commit pending.
+- L6 (parent-reported, T5 still pending): preliminary `1331` tests passed, `1` skipped. Independent review found missing iterator enforcement for BOTH; follow-up underway. No full verdict. T4 and T6 remain pending. No deployment, no paid searches, no commit.
