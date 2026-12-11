@@ -75,6 +75,63 @@ def test_recommend_wfo_missing_cache_does_not_claim_stale(monkeypatch, caplog):
     assert not caplog.records
 
 
+@pytest.mark.parametrize('choice', ['accept', 'override', 'reject', 'unpinned'])
+def test_wfo_pin_creation_through_cli(tmp_path, monkeypatch, capsys, choice):
+    from types import SimpleNamespace
+    from scripts import run_campaign
+    from backend_nautilus.backtest import cache, actor_planner
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.tests.test_campaign_intake_cli import BRIEF, YAML
+    monkeypatch.setattr(actor_planner, 'native_engine_selection', lambda: set())
+    monkeypatch.setattr(cache, 'resolve_nautilus_cache_context', lambda **kw: SimpleNamespace(code_hash='deadbeef'))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: [])
+    monkeypatch.setattr(preflight, '_cache', lambda a, b: {'uncovered_dates': []})
+    recommendation = preflight.recommend_wfo(BRIEF)
+    brief = dict(BRIEF)
+    if choice != 'unpinned':
+        policy = dict(recommendation)
+        if choice in ('override', 'reject'):
+            policy['n_folds'] -= 1
+        if choice == 'override':
+            policy['override_reason'] = 'operator requests fewer folds'
+        brief['wfo_policy'] = policy
+    yaml_path, brief_path, db = (tmp_path / 'strategy.yaml', tmp_path / 'brief.json', tmp_path / 'campaign.db')
+    yaml_path.write_bytes(YAML)
+    brief_path.write_text(json.dumps(brief), encoding='utf-8')
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'import-yaml', '--yaml', str(yaml_path), '--brief', str(brief_path),
+                                     '--expected-sha256', hashlib.sha256(YAML).hexdigest(), '--strategy-id', 'example', '--db', str(db)])
+    assert run_campaign.main() == 0
+    imported = capsys.readouterr()
+    assert imported.err == ''
+    config = json.loads(imported.out)['config_id']
+    with sqlite3.connect(db) as conn:
+        before = tuple(conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                       for table in ('campaigns', 'campaign_candidates', 'campaign_strategy_links'))
+    if choice == 'unpinned':
+        monkeypatch.setattr(preflight, 'recommend_wfo', lambda _: pytest.fail('unpinned creation read coverage'))
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'create', '--db', str(db), '--config-id', config,
+                                     '--campaign-id', 'camp', '--candidate-id', 'candidate', '--ts-ms', '1'])
+    code = run_campaign.main()
+    output = capsys.readouterr()
+    with sqlite3.connect(db) as conn:
+        row = conn.execute('SELECT brief_json FROM campaigns WHERE campaign_id=?', ('camp',)).fetchone()
+        counts = tuple(conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                       for table in ('campaigns', 'campaign_candidates', 'campaign_strategy_links'))
+    if choice == 'reject':
+        assert (code, output.out, output.err) == (2, '', 'WFO policy override requires a reason\n')
+        assert row is None and counts == before
+    else:
+        assert code == 0 and output.err == '' and json.loads(output.out)['state'] == 'IDEA'
+        assert counts == tuple(n + 1 for n in before)
+        stored = json.loads(row[0])
+        if choice == 'unpinned':
+            assert row[0] == json.dumps({**BRIEF, 'min_trades': None}, sort_keys=True)
+            assert 'wfo_policy' not in stored
+        else:
+            assert stored['wfo_policy'] == policy
+
+
 def test_evidence_cli_ingest_list_and_refusal(evidence, monkeypatch, capsys):
     from scripts import run_campaign
     db, session, replay, snapshot, root = evidence

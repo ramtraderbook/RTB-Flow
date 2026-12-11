@@ -204,6 +204,72 @@ def test_unpinned_binding_does_not_add_evidence_keys(tmp_path):
     assert _verified_wfo_recovery(ref, 'abc') == models
 
 
+def test_pinned_wfo_interrupted_recovery_reuses_both_outputs(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.campaign import driver as module
+    from backend_nautilus.campaign.driver import StageInputs
+    from backend_nautilus.campaign.process_identity import ProcessIdentity
+    from backend_nautilus.campaign.stage_runs import StageRunStore, verified_dual_wfo, wfo_policy_binding
+    from backend_nautilus.tests.test_campaign_driver import (_FakeJobManager, _make_driver, _make_store,
+        _seed_campaign, _seed_candidate_at, _seed_dual_replay_proof, _write_wfo, _NOW_MS)
+    class Probe:
+        dead = False
+        child_calls = 0
+        def current_identity(self): return 10, ProcessIdentity(True, 1.0)
+        def identity(self, pid):
+            if pid == 11 and not self.dead:
+                self.child_calls += 1
+                alive = self.child_calls in (1, 3)
+            else:
+                alive = not self.dead and pid == 10
+            return ProcessIdentity(alive, 1.0 if alive else None)
+    class Jobs(_FakeJobManager):
+        async def spawn(self, **kwargs):
+            job = await super().spawn(**kwargs)
+            job.proc = SimpleNamespace(pid=11)
+            return job
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+    _seed_dual_replay_proof(store, tmp_path)
+    policy = resolve_wfo_policy('5m', is_from='2026-01-01', is_to='2026-04-30',
+                                coverage_from='2026-01-01', coverage_to='2026-04-30')
+    with sqlite3.connect(db) as conn:
+        conn.execute('UPDATE campaigns SET brief_json=? WHERE campaign_id=?', (json.dumps({'wfo_policy': policy}), 'camp1'))
+    folds = generate_folds(policy['usable_from'], policy['usable_to'], k_folds=policy['n_folds'],
+                           is_days=policy['is_days'], oos_days=policy['oos_days'],
+                           purge_days=policy['purge'], embargo_days=policy['embargo'])
+    def produce(model):
+        def output():
+            path = tmp_path / (model + '.json')
+            _write_wfo(path, folds=[{'is_window': [f.is_from, f.is_to], 'oos_window': [f.oos_from, f.oos_to],
+                                     'is_metrics': {'exit_model': model}, 'oos_metrics': {'exit_model': model}} for f in folds])
+            return str(path), 'done', None
+        return output
+    probe = Probe()
+    runs = StageRunStore(db, lambda: 100, probe)
+    jobs = Jobs([produce('native_bracket'), produce('bar_close_heuristic')])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    driver._stage_runs = runs
+    apply = module.apply_gate_result
+    def crash(*args, **kwargs): raise asyncio.CancelledError()
+    monkeypatch.setattr(module, 'apply_gate_result', crash)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(wfo_workers=2), poll_interval_s=0))
+    assert len(jobs.spawn_calls) == 2
+    probe.dead = True
+    monkeypatch.setattr(module, 'apply_gate_result', apply)
+    result = asyncio.run(driver.resume(now_ms=_NOW_MS, stage_inputs=StageInputs(wfo_workers=2), poll_interval_s=0))
+    assert result.verdict.value == 'PASS' and len(jobs.spawn_calls) == 2
+    assert [row['status'] for row in runs.list_runs() if row['stage'] == 'wfo'] == ['COMPLETE']
+    binding = wfo_policy_binding({'wfo_policy': policy})
+    assert all(model['wfo_policy_binding'] == binding for model in result.details['exit_models'].values())
+    assert verified_dual_wfo(store, 'camp1', 'cand1')
+
+
 @pytest.mark.parametrize('timeframe', [None, '', '5m/15m', ['5m', '15m']])
 def test_ambiguous_timeframe_is_rejected(timeframe):
     with pytest.raises(ValueError):

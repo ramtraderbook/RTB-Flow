@@ -5,10 +5,18 @@
 `recommend-wfo` resuelve `btc-wfo-tf-v1` como consulta de solo lectura sobre
 el tramo continuo validado de IS (OI, aggTrades y cache Cribado). Objetivos
 5m/15m/1h: 6/6/5 folds; mínimos de forward 3/5/10 días, provisionales.
-El fallback 3×10/5 queda etiquetado y no demuestra cobertura suficiente. La
-salida no modifica Campaign ni los thresholds: el pin y el consumo de esta
-geometría aún no están implementados. Los gates WFO fijo y true WFO conservan
-sus geometrías actuales. Ver `CAMPAIGN_OPERATOR_RUNBOOK.md`.
+El fallback 3×10/5 queda etiquetado y no demuestra cobertura suficiente. El
+operador puede copiar la recomendación completa a `wfo_policy` en el brief;
+una geometría distinta requiere `override_reason` no vacío y debe caber en la
+cobertura validada. La creación vuelve a resolver la recomendación y no permite
+cambiar versión, timeframe, thresholds ni identidad/límites de cobertura.
+
+El WFO fijo usa la geometría y los límites congelados. La evidencia dual guarda
+la versión, SHA-256 canónico del bloque completo y límites; al verificar un
+resultado completo o recuperado se rederivan del brief y las discrepancias se
+rehúsan. Esto no aprueba trading ni modifica true WFO. Sin pin, creación,
+serialización, argv y evidencia conservan el comportamiento histórico, sin
+consulta de cobertura adicional. Ver `CAMPAIGN_OPERATOR_RUNBOOK.md`.
 
 ## Monte Carlo opt-in
 
