@@ -93,6 +93,29 @@ def test_recommend_wfo_read_only_with_injected_coverage(tmp_path, monkeypatch, c
     assert sorted(p.name for p in tmp_path.iterdir()) == ['brief.json']
 
 
+def test_recommend_wfo_reports_cold_cribado_and_replay(monkeypatch):
+    from types import SimpleNamespace
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.backtest import cache, actor_planner
+    monkeypatch.setattr(actor_planner, 'native_engine_selection', lambda: set())
+    monkeypatch.setattr(cache, 'resolve_nautilus_cache_context', lambda **kw: SimpleNamespace(code_hash='abc'))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: [])
+    monkeypatch.setattr(preflight, '_cache', lambda a, b: {'uncovered_dates': [], 'warmup_by_day': {
+        '2026-07-01': {'warmup_days_requested': 60, 'warmup_days_achieved': 59, 'warmup_degraded': True, 'chunk_start_day': '2026-05-02'},
+        '2026-07-02': {'warmup_days_requested': 60, 'warmup_days_achieved': 60, 'warmup_degraded': False, 'chunk_start_day': '2026-05-03'}}})
+    monkeypatch.setattr(preflight, '_kline_seed_coverage', lambda start: {'available_from': '2026-06-01', 'exists': True}, raising=False)
+    result = preflight.recommend_wfo({'timeframe': '5m', 'is_from': '2026-07-01', 'is_to': '2026-07-02'})
+    assert result['usable_from'] == '2026-07-01'
+    warmup = result['warmup']
+    assert warmup['replay']['aggtrades_preroll_days'] == 0
+    assert warmup['replay']['ok'] is False
+    assert warmup['cribado']['ok'] is False
+    assert '2026-07-01' in warmup['cribado']['gaps']
+    assert warmup['cribado']['days']['2026-07-02']['warmup_days_achieved'] == 60
+    assert warmup['ok'] is False
+
+
 def test_recommend_wfo_aggregates_stale_and_identifies_engine(monkeypatch, caplog):
     import logging
     from types import SimpleNamespace

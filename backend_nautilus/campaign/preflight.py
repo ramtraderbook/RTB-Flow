@@ -55,13 +55,30 @@ def _cache(start, end):
     plan = actor_plan_with_imbalance_warmup(default_actor_plan_metadata(), enabled=False, lookback_days=0)
     context = resolve_nautilus_cache_context(symbol='btcusdt', execution_mode='compat_fixed_slippage', actor_plan=plan)
     uncovered = []
+    warmup_by_day = {}
     for day in DataLoader()._date_range(start, end):
         cached = storage.load(CacheKey.from_context(context, date=day))
         if cached is None or is_dead_day(cached.snapshots):
             uncovered.append(day)
+        else:
+            metadata = cached.metadata
+            if 'warmup_days_achieved' in metadata:
+                warmup_by_day[day] = {key: metadata.get(key) for key in (
+                    'warmup_days_requested', 'warmup_days_achieved', 'warmup_degraded', 'chunk_start_day')}
     first, final = (uncovered[0], uncovered[-1]) if uncovered else (start, end)
-    return {'uncovered_dates': uncovered,
-            'build_command': f'python scripts/build_cache_nautilus.py --from {first} --to {final}'}
+    result = {'uncovered_dates': uncovered,
+              'build_command': f'python scripts/build_cache_nautilus.py --from {first} --to {final}'}
+    if warmup_by_day:
+        result['warmup_by_day'] = warmup_by_day
+    return result
+
+
+def _kline_seed_coverage(start):
+    """Inspect dated kline files without loading or modifying production data."""
+    folder = _ROOT / 'data/btcusdt/klines_1m'
+    days = sorted(path.stem for path in folder.glob('*.parquet')
+                  if path.is_file() and _civil_day(path.stem) is not None and path.stem < start)
+    return {'available_from': days[0] if days else None, 'exists': bool(days)}
 
 
 def recommend_wfo(brief):
@@ -126,7 +143,34 @@ def recommend_wfo(brief):
     result['cribado_code_hash'] = context.code_hash
     result['coverage_gaps'] = {'aggTrades': agg['missing_days'], 'oi': oi,
                                'cribado': cache['uncovered_dates']}
-    result['warmup'] = {'status': 'unknown', 'reason': 'required replay warmup coverage not independently verified'}
+    # ADR-0012 is a recommendation, not an assertion about a cache build.
+    # Missing provenance is insufficient evidence, never assumed to be 60 days.
+    metadata = cache.get('warmup_by_day', {})
+    selected = {day: metadata.get(day) for day in best}
+    gaps = []
+    for day, entry in selected.items():
+        if (not isinstance(entry, dict)
+                or type(entry.get('warmup_days_achieved')) is not int
+                or entry['warmup_days_achieved'] < 60
+                or type(entry.get('warmup_days_requested')) is not int
+                or entry['warmup_days_requested'] < entry['warmup_days_achieved']
+                or _civil_day(entry.get('chunk_start_day')) is None
+                or _civil_day(day) - _civil_day(entry['chunk_start_day']) < entry['warmup_days_achieved']
+                or entry.get('warmup_degraded') is not False):
+            gaps.append(day)
+    klines = _kline_seed_coverage(best[0]) if best else {'available_from': None, 'exists': False}
+    result['warmup'] = {
+        'required_days_by_leg': {'replay_aggtrades': 0, 'cribado_recommended': 60},
+        'available_from_by_source': {'klines_1m': klines['available_from']},
+        'replay': {'aggtrades_preroll_days': 0,
+                   'kline_seeding': {**klines, 'source': 'data/btcusdt/klines_1m/*.parquet',
+                                     'method': 'pre-start 1m OHLCV bars, aggregated for seeded actors; filename presence only'},
+                   'note': 'Replay has no aggTrades pre-roll; first-fold indicators depend on kline seeding',
+                   'ok': False},
+        'cribado': {'recommended_days': 60, 'days': selected, 'gaps': gaps,
+                    'ok': bool(best) and not gaps},
+        'ok': False, 'gaps': gaps,
+    }
     if available and set(cache['uncovered_dates']) == available and stale_dates >= available:
         result['reason'] = ('cribado cache stale for engine selection ' + (','.join(selection) or 'python')
                             + '; set RTB_NATIVE_ENGINE like scripts/start_lab.cmd')

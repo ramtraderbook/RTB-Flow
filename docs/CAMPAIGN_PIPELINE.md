@@ -16,9 +16,11 @@ incluido su marcador explícito cuando no hay pin. El hash del sello entra en el
 plan; dispatch, evidencia y recuperación rechazan cambios posteriores del brief
 contra ese sello, y comprueban los folds exactos para pins nuevos. Las campañas
 anteriores sin fila de sello conservan su comportamiento histórico (legacy-unpinned).
-La recomendación informa huecos por fuente; el warmup queda `unknown` porque aún
-no se verifica independientemente y no debe asumirse suficiente. Esto no aprueba
-trading ni modifica true WFO. Ver `CAMPAIGN_OPERATOR_RUNBOOK.md`.
+La recomendación informa warmup por carril: Replay tiene cero pre-roll de
+aggTrades y solo comprueba nombres de archivos de klines previas; su `ok` sigue
+siendo falso. Para Cribado expone la metadata de cada día y señala como huecos
+provenance faltante, degradada o con menos de los 60 días recomendados por
+ADR-0012. Esto no aprueba trading ni modifica true WFO. Ver `CAMPAIGN_OPERATOR_RUNBOOK.md`.
 
 ## Monte Carlo opt-in
 

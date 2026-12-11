@@ -43,8 +43,12 @@ El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortli
 
 ## Recomendación WFO por timeframe (provisional)
 
-La respuesta lista huecos por fuente y marca warmup `unknown`: todavía no hay
-verificación independiente de warmup, por lo que no se debe asumir suficiente.
+La respuesta lista huecos por fuente y warmup por carril. Replay no reproduce
+aggTrades anteriores al inicio: muestra pre-roll 0 y `ok: false`; la existencia
+por nombre de klines 1m previas no prueba que todos los actores estén calientes.
+Cribado muestra por día la metadata de warmup solicitada y lograda y el inicio
+del chunk; faltantes, degradados o menos de los 60 días recomendados por
+ADR-0012 son huecos. El resultado global permanece `ok: false` por Replay.
 Campañas nuevas sellan el pin o un marcador sin pin al crearse; no edite luego
 el brief: la verificación y el dispatch lo rechazan. Campañas anteriores sin
 sello siguen su comportamiento histórico (legacy-unpinned).
