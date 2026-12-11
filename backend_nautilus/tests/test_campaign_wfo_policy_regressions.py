@@ -222,3 +222,125 @@ def test_policy_seal_rejects_sqlite_replace(tmp_path):
             'INSERT OR REPLACE INTO campaign_wfo_policy_seals VALUES (?,?,?,?)',
             (*original[:3], 2),
         )
+
+
+@pytest.mark.parametrize('field,value', [
+    ('version', True), ('timeframe', 15), ('mode', False),
+    ('n_folds', 1.0), ('is_days', True), ('oos_days', '5'),
+    ('purge', -0.0), ('embargo', float('nan')),
+    ('usable_is_days', True), ('usable_from', 123), ('usable_to', False),
+    ('fallback', 0), ('reason', 7),
+    ('thresholds.pass_min_profitable_folds', True),
+    ('thresholds.pass_median_decay_gt', 'bad'),
+    ('thresholds.warning_min_profitable_folds', 1.0),
+    ('thresholds.warning_median_decay_gt', float('inf')),
+    ('thresholds.dsr_warning_max', float('-inf')),
+    ('thresholds.dsr_hard_fail_max', True),
+    ('thresholds.accept_warning', 1),
+    ('thresholds.max_fold_profit_share', 'bad'),
+])
+def test_public_store_rejects_bad_policy_field_types(tmp_path, field, value):
+    import copy
+    _, store = _make_store(tmp_path)
+    p = copy.deepcopy(policy())
+    target = p
+    keys = field.split('.')
+    for key in keys[:-1]:
+        target = target[key]
+    target[keys[-1]] = value
+    brief = StrategyBrief(**BASE, wfo_policy=p)
+    with pytest.raises((ValueError, CampaignError, TypeError)):
+        store.create_campaign(campaign_id='c', candidate_id='d', created_at_ms=1,
+            symbol=brief.symbol, brief_json=brief.to_json(), is_from=brief.is_from,
+            is_to=brief.is_to, oos_from=brief.oos_from, oos_to=brief.oos_to)
+    assert store.get_campaign('c') is None
+
+
+def test_public_store_rejects_negative_zero_integer_token(tmp_path):
+    _, store = _make_store(tmp_path)
+    brief = StrategyBrief(**BASE, wfo_policy=policy())
+    raw = brief.to_json().replace('"pass_min_profitable_folds": 2', '"pass_min_profitable_folds": -0')
+    assert '-0' in raw
+    with pytest.raises(ValueError):
+        store.create_campaign(campaign_id='c', candidate_id='d', created_at_ms=1,
+            symbol=brief.symbol, brief_json=raw, is_from=brief.is_from, is_to=brief.is_to,
+            oos_from=brief.oos_from, oos_to=brief.oos_to)
+    assert store.get_campaign('c') is None
+
+
+def test_wfo_pin_is_rechecked_in_gate_transaction(tmp_path, monkeypatch):
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.machine import apply_gate_result
+    from backend_nautilus.campaign import stage_runs
+
+    db, store = _make_store(tmp_path)
+    p = policy()
+    create_campaign(store, StrategyBrief(**BASE, wfo_policy=p),
+                    campaign_id='c', candidate_id='d', ts_ms=1, wfo_recommendation=p)
+    store._conn.execute("UPDATE campaign_candidates SET state='REPLAY_PASSED', yaml_sha256=?",
+                        (_MINTED_HASH,))
+    monkeypatch.setattr(stage_runs, '_verified_wfo_recovery', lambda *args: {'valid': True})
+    original = store.apply_gate_evidence_and_transition
+
+    def change_brief_then_commit(**kwargs):
+        import sqlite3
+        with sqlite3.connect(db) as other:
+            brief = json.loads(store.get_campaign_full('c')['brief_json'])
+            brief['wfo_policy']['purge'] = True
+            other.execute("UPDATE campaigns SET brief_json=? WHERE campaign_id='c'", (json.dumps(brief),))
+        return original(**kwargs)
+
+    monkeypatch.setattr(store, 'apply_gate_evidence_and_transition', change_brief_then_commit)
+    result = GateResult('wfo', 'c', 'd', Verdict.FAIL, None, None, {'exit_models': {}}, 2)
+    with pytest.raises((ValueError, CampaignError)):
+        apply_gate_result(store, result, ts_ms=2)
+    assert store.get_candidate('d')['state'] == 'REPLAY_PASSED'
+    assert not store.list_gate_results('d')
+
+
+@pytest.mark.parametrize('path,value', [
+    ('cribado_engine_selection', 'rust'),
+    ('cribado_engine_selection.0', False),
+    ('cribado_code_hash', 42),
+    ('coverage_gaps.oi', '2026-01-11'),
+    ('coverage_gaps.aggTrades.0', True),
+    ('warmup.required_days_by_leg.cribado_recommended', 60.0),
+    ('warmup.available_from_by_source.klines_1m', False),
+    ('warmup.replay.aggtrades_preroll_days', -0.0),
+    ('warmup.replay.kline_seeding.exists', 1),
+    ('warmup.replay.kline_seeding.method', None),
+    ('warmup.cribado.recommended_days', True),
+    ('warmup.cribado.days.2026-01-11.warmup_degraded', 0),
+    ('warmup.cribado.days.2026-01-11.warmup_days_achieved', 60.0),
+    ('warmup.cribado.days.2026-01-11.chunk_start_day', 123),
+    ('warmup.cribado.gaps', [True]),
+    ('warmup.ok', 0),
+])
+def test_public_store_rejects_bad_coverage_metadata(tmp_path, path, value):
+    p = policy()
+    p.update(cribado_engine_selection=['volume_profile'], cribado_code_hash='abc',
+        coverage_gaps={'aggTrades': ['2026-01-11'], 'oi': [], 'cribado': []},
+        warmup={
+            'required_days_by_leg': {'replay_aggtrades': 0, 'cribado_recommended': 60},
+            'available_from_by_source': {'klines_1m': None},
+            'replay': {'aggtrades_preroll_days': 0, 'note': 'note', 'ok': False,
+                'kline_seeding': {'available_from': None, 'exists': False, 'source': 'source', 'method': 'method'}},
+            'cribado': {'recommended_days': 60, 'gaps': [], 'ok': True,
+                'days': {'2026-01-11': {'warmup_days_requested': 60, 'warmup_days_achieved': 60,
+                                       'warmup_degraded': False, 'chunk_start_day': '2025-11-12'}}},
+            'ok': False, 'gaps': []})
+    target = p
+    keys = path.split('.')
+    for key in keys[:-1]:
+        target = target[int(key)] if isinstance(target, list) else target[key]
+    if isinstance(target, list):
+        target[int(keys[-1])] = value
+    else:
+        target[keys[-1]] = value
+    _, store = _make_store(tmp_path)
+    brief = StrategyBrief(**BASE, wfo_policy=p)
+    with pytest.raises((ValueError, CampaignError, TypeError)):
+        store.create_campaign(campaign_id='c', candidate_id='d', created_at_ms=1,
+            symbol=brief.symbol, brief_json=brief.to_json(), is_from=brief.is_from,
+            is_to=brief.is_to, oos_from=brief.oos_from, oos_to=brief.oos_to)
+    assert store.get_campaign('c') is None

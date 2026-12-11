@@ -67,6 +67,105 @@ _DEFAULT_BUSY_TIMEOUT_MS = 10000
 _BUSY_MESSAGE_MARKERS = ("database is locked", "database is busy")
 
 
+def _validate_wfo_policy_types(policy):
+    """Validate the resolver and optional preflight envelope before sealing."""
+    from backend_nautilus.campaign.optimization_policy import _civil_day
+
+    def obj(value, required, optional=()):
+        if type(value) is not dict or not set(required) <= value.keys() or value.keys() - set(required) - set(optional):
+            raise ValueError('invalid WFO policy object')
+    def text(value):
+        if type(value) is not str:
+            raise ValueError('invalid WFO policy text')
+    def integer(value):
+        if type(value) is not int or value < 0:
+            raise ValueError('invalid WFO policy integer')
+    def boolean(value):
+        if type(value) is not bool:
+            raise ValueError('invalid WFO policy boolean')
+    def number(value):
+        if type(value) not in (int, float) or not math.isfinite(value) or (value == 0 and math.copysign(1, value) < 0):
+            raise ValueError('invalid WFO policy number')
+    def day(value, nullable=False):
+        if nullable and value is None:
+            return
+        if type(value) is not str or _civil_day(value) is None:
+            raise ValueError('invalid WFO policy date')
+    def dates(value):
+        if type(value) is not list:
+            raise ValueError('invalid WFO policy dates')
+        for item in value:
+            day(item)
+
+    fields = ('version', 'timeframe', 'mode', 'n_folds', 'is_days', 'oos_days', 'purge', 'embargo',
+              'thresholds', 'usable_from', 'usable_to', 'usable_is_days', 'fallback', 'reason')
+    extras = ('override_reason', 'cribado_engine_selection', 'cribado_code_hash', 'coverage_gaps', 'warmup')
+    obj(policy, fields, extras)
+    for key in ('version', 'timeframe', 'mode', 'reason'):
+        text(policy[key])
+    if 'override_reason' in policy:
+        text(policy['override_reason'])
+    for key in ('n_folds', 'is_days', 'oos_days', 'purge', 'embargo', 'usable_is_days'):
+        integer(policy[key])
+    for key in ('usable_from', 'usable_to'):
+        day(policy[key], nullable=True)
+    boolean(policy['fallback'])
+    thresholds = policy['thresholds']
+    ints = ('pass_min_profitable_folds', 'warning_min_profitable_folds')
+    nums = ('pass_median_decay_gt', 'warning_median_decay_gt', 'dsr_warning_max', 'dsr_hard_fail_max')
+    obj(thresholds, (*ints, *nums, 'accept_warning', 'max_fold_profit_share'))
+    for key in ints:
+        integer(thresholds[key])
+    for key in nums:
+        number(thresholds[key])
+    boolean(thresholds['accept_warning'])
+    if thresholds['max_fold_profit_share'] is not None:
+        number(thresholds['max_fold_profit_share'])
+    if 'cribado_engine_selection' in policy:
+        selection = policy['cribado_engine_selection']
+        if type(selection) is not list:
+            raise ValueError('invalid WFO engine selection')
+        for item in selection:
+            text(item)
+    if 'cribado_code_hash' in policy:
+        text(policy['cribado_code_hash'])
+    if 'coverage_gaps' in policy:
+        gaps = policy['coverage_gaps']
+        obj(gaps, ('aggTrades', 'oi', 'cribado'))
+        for value in gaps.values():
+            dates(value)
+    if 'warmup' in policy:
+        warmup = policy['warmup']
+        obj(warmup, ('required_days_by_leg', 'available_from_by_source', 'replay', 'cribado', 'ok', 'gaps'))
+        required = warmup['required_days_by_leg']
+        obj(required, ('replay_aggtrades', 'cribado_recommended'))
+        for value in required.values(): integer(value)
+        available = warmup['available_from_by_source']
+        obj(available, ('klines_1m',))
+        day(available['klines_1m'], nullable=True)
+        replay = warmup['replay']
+        obj(replay, ('aggtrades_preroll_days', 'kline_seeding', 'note', 'ok'))
+        integer(replay['aggtrades_preroll_days']); text(replay['note']); boolean(replay['ok'])
+        seed = replay['kline_seeding']
+        obj(seed, ('available_from', 'exists', 'source', 'method'))
+        day(seed['available_from'], nullable=True); boolean(seed['exists']); text(seed['source']); text(seed['method'])
+        cribado = warmup['cribado']
+        obj(cribado, ('recommended_days', 'days', 'gaps', 'ok'))
+        integer(cribado['recommended_days']); dates(cribado['gaps']); boolean(cribado['ok'])
+        if type(cribado['days']) is not dict:
+            raise ValueError('invalid WFO warmup days')
+        for key, entry in cribado['days'].items():
+            day(key)
+            if entry is None:
+                continue
+            obj(entry, ('warmup_days_requested', 'warmup_days_achieved', 'warmup_degraded', 'chunk_start_day'))
+            for name in ('warmup_days_requested', 'warmup_days_achieved'):
+                if entry[name] is not None: integer(entry[name])
+            if entry['warmup_degraded'] is not None: boolean(entry['warmup_degraded'])
+            day(entry['chunk_start_day'], nullable=True)
+        boolean(warmup['ok']); dates(warmup['gaps'])
+
+
 def _validate_dispatch_output_hashes(hashes):
     if (not isinstance(hashes, dict) or set(hashes) not in ({'metrics'}, {'metrics', 'trades'})
             or any(not isinstance(value, str) or len(value) != 64
@@ -728,6 +827,7 @@ class CampaignStore:
         artifact_sha256: str | None,
         details_json: str,
         produced_at_ms: int,
+        before_commit=None,
     ) -> int:
         """Evidencia SOLA, sin transicion -- verdicts `INCONCLUSIVE`/
         `ENGINE_ERROR` (design.md D-3): no consumen presupuesto ni rechazan,
@@ -763,6 +863,8 @@ class CampaignStore:
                     artifact_sha256, details_json, produced_at_ms,
                 ),
             )
+            if before_commit is not None:
+                before_commit(self._conn, cursor.lastrowid)
             self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
                               kind='engine_error' if verdict == 'ENGINE_ERROR' else 'verdict',
                               stage=gate_id, payload={'verdict': verdict if verdict in ('PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR') else 'UNKNOWN',
@@ -1017,11 +1119,14 @@ class CampaignStore:
                 "(?, ?, ?, ?, ?, ?, ?, ?)",
                 (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to),
             )
-            policy = json.loads(brief_json).get('wfo_policy')
+            # Preserve the sign of integer -0 until policy validation; json.loads
+            # normally collapses it to the indistinguishable integer 0.
+            policy = json.loads(brief_json, parse_int=lambda raw: -0.0 if raw == '-0' else int(raw)).get('wfo_policy')
             if policy is not None:
                 from backend_nautilus.campaign.wfo_tf_policy import validate_pinned_policy
                 if not isinstance(policy, dict):
                     raise ValueError('invalid WFO policy')
+                _validate_wfo_policy_types(policy)
                 validate_pinned_policy(policy, {k: v for k, v in policy.items() if k != 'override_reason'})
             sealed = json.dumps({'policy': policy}, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
             self._conn.execute('INSERT INTO campaign_wfo_policy_seals VALUES (?, ?, ?, ?)',
