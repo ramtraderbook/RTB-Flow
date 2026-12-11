@@ -659,8 +659,8 @@ def funnel_status(campaign_id: str):
 @router.get('/{campaign_id}/observability')
 def campaign_observability(campaign_id: str):
     """Read recorded history and open episodes; never evaluates or writes."""
-    from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
-    with _store_session() as store:
+    from backend_nautilus.api.campaign_routes import _redact_campaign
+    with CampaignStore(str(_db_path()), read_only=True, create=False, sidecar_free=True) as store:
         if store.get_campaign(campaign_id) is None:
             raise HTTPException(404, 'campaign not found')
         if not store._has_events_table():

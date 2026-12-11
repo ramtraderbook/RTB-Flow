@@ -1,4 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import sys
+
+from scripts import run_campaign
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -6,6 +10,43 @@ from backend_nautilus.campaign.process_identity import ProcessIdentity
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.watchdog import evaluate
+
+
+def test_read_only_store_reads_uncheckpointed_wal(tmp_path):
+    db = tmp_path / 'campaign.db'
+    with CampaignStore(str(db)) as writer:
+        writer._conn.execute('CREATE TABLE wal_probe (value TEXT)')
+        writer._conn.execute("INSERT INTO wal_probe VALUES ('uncheckpointed')")
+        assert Path(str(db) + '-wal').exists()
+        with CampaignStore(str(db), read_only=True, sidecar_free=True) as reader:
+            assert reader._conn.execute('SELECT value FROM wal_probe').fetchone()[0] == 'uncheckpointed'
+
+
+def test_watchdog_dry_run_does_not_record_or_create_sidecars(tmp_path, monkeypatch):
+    db = tmp_path / 'campaign.db'
+    runs = StageRunStore(str(db), lambda: 100, Probe())
+    runs.claim('campaign', 'candidate', 'replay', 'plan', 'input', 'owner', 5)
+    with CampaignStore(str(db)) as store:
+        store.ensure_schema()
+    del runs
+    before = hashlib.sha256(db.read_bytes()).digest()
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'watchdog', '--db', str(db), '--now-ms', '105', '--dry-run'])
+    assert run_campaign.main() == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['campaign.db']
+    assert hashlib.sha256(db.read_bytes()).digest() == before
+
+
+def test_events_read_does_not_create_sidecars(tmp_path, monkeypatch):
+    from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign
+    db, store = _make_store(tmp_path)
+    store.close()
+    _seed_campaign(db, 'camp1')
+    path = Path(db)
+    before = hashlib.sha256(path.read_bytes()).digest()
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'events', '--db', db, '--campaign-id', 'camp1'])
+    assert run_campaign.main() == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
+    assert hashlib.sha256(path.read_bytes()).digest() == before
 
 
 class Probe:

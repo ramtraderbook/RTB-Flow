@@ -49,6 +49,8 @@ from backend_nautilus.campaign.schema import (
     CAMPAIGN_RECONCILE_TARGETS,
     CAMPAIGN_TABLES_DDL,
     CREATE_CAMPAIGN_EVENTS,
+    CREATE_WFO_POLICY_SEALS, CREATE_WFO_POLICY_SEALS_NO_UPDATE,
+    CREATE_WFO_POLICY_SEALS_NO_DELETE,
 )
 
 _DEFAULT_BUSY_TIMEOUT_MS = 10000
@@ -77,7 +79,7 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
 
 
 def _open_db(db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
-             read_only: bool = False, create: bool = True) -> sqlite3.Connection:
+             read_only: bool = False, create: bool = True, sidecar_free: bool = False) -> sqlite3.Connection:
     """Abre una conexion sqlite3 con WAL + `busy_timeout` + `row_factory`.
 
     Modo autocommit (`isolation_level=None`): el store controla las
@@ -87,8 +89,11 @@ def _open_db(db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
     """
     if read_only or not create:
         mode = 'ro' if read_only else 'rw'
+        uri = Path(db_path).resolve().as_uri() + '?mode=' + mode
+        if read_only and sidecar_free and not Path(str(Path(db_path).resolve()) + '-wal').exists():
+            uri += '&immutable=1'
         conn = sqlite3.connect(
-            Path(db_path).resolve().as_uri() + '?mode=' + mode, uri=True,
+            uri, uri=True,
             timeout=busy_timeout_ms / 1000.0, isolation_level=None,
         )
     else:
@@ -110,12 +115,12 @@ class CampaignStore:
     """
 
     def __init__(self, db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
-                 read_only: bool = False, create: bool = True) -> None:
+                 read_only: bool = False, create: bool = True, sidecar_free: bool = False) -> None:
         self._db_path = db_path
         self._busy_timeout_ms = busy_timeout_ms
         self._read_only = read_only
         self._read_snapshot_active = False
-        self._conn = _open_db(db_path, busy_timeout_ms=busy_timeout_ms, read_only=read_only, create=create)
+        self._conn = _open_db(db_path, busy_timeout_ms=busy_timeout_ms, read_only=read_only, create=create, sidecar_free=sidecar_free)
 
     @contextmanager
     def read_snapshot(self):
@@ -967,6 +972,8 @@ class CampaignStore:
             ) from exc
 
         try:
+            for ddl in (CREATE_WFO_POLICY_SEALS, CREATE_WFO_POLICY_SEALS_NO_UPDATE, CREATE_WFO_POLICY_SEALS_NO_DELETE):
+                self._conn.execute(ddl)
             if binding is not None:
                 config_id, version_id, strategy_id, yaml_bytes, snapshot = binding
                 row = self._conn.execute(
@@ -982,6 +989,10 @@ class CampaignStore:
                 "(?, ?, ?, ?, ?, ?, ?, ?)",
                 (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to),
             )
+            policy = json.loads(brief_json).get('wfo_policy')
+            sealed = json.dumps({'policy': policy}, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+            self._conn.execute('INSERT INTO campaign_wfo_policy_seals VALUES (?, ?, ?, ?)',
+                (campaign_id, sealed, hashlib.sha256(sealed.encode('utf-8')).hexdigest(), created_at_ms))
             self._conn.execute(
                 "INSERT INTO campaign_candidates (candidate_id, campaign_id, "
                 "state, params_json, owner_approval_ts_ms, "

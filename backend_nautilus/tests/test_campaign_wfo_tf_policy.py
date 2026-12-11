@@ -98,6 +98,14 @@ def test_spawn_wfo_pin_geometry_and_unpinned_argv(tmp_path):
     seen = []
     class Store:
         brief = {}
+        @property
+        def _conn(self):
+            import sqlite3
+            conn = sqlite3.connect(':memory:')
+            conn.row_factory = sqlite3.Row
+            conn.execute('CREATE TABLE campaigns (campaign_id TEXT, brief_json TEXT)')
+            conn.execute('INSERT INTO campaigns VALUES (?, ?)', ('c', json.dumps(self.brief)))
+            return conn
         def get_campaign_full(self, campaign): return {'brief_json': json.dumps(self.brief)}
         def assert_window_is_in_sample(self, **kw):
             assert '2026-07-01' <= kw['window_from'] <= kw['window_to'] <= '2026-08-31'
@@ -147,8 +155,9 @@ def test_completed_wfo_rejects_tampered_policy(tmp_path):
         def __init__(self, value): self.value = value
         def fetchone(self): return self.value
     class Conn:
-        def execute(self, query, args):
+        def execute(self, query, args=()):
             if 'FROM campaigns' in query: return Cursor({'brief_json': json.dumps({'wfo_policy': policy})})
+            if 'sqlite_master' in query: return Cursor(None)
             return Cursor(row if 'campaign_gate_results' in query else {'ok': 1})
     class Store:
         _conn = Conn()
@@ -179,6 +188,14 @@ def test_fixed_wfo_gate_records_pinned_policy(tmp_path):
     from backend_nautilus.campaign.driver import CampaignDriver, StageInputs
     policy, binding, models = _wfo_binding_fixture(tmp_path)
     class Store:
+        @property
+        def _conn(self):
+            import sqlite3
+            conn = sqlite3.connect(':memory:')
+            conn.row_factory = sqlite3.Row
+            conn.execute('CREATE TABLE campaigns (campaign_id TEXT, brief_json TEXT)')
+            conn.execute('INSERT INTO campaigns VALUES (?, ?)', ('c', json.dumps({'wfo_policy': policy})))
+            return conn
         def get_campaign_full(self, _): return {'brief_json': json.dumps({'wfo_policy': policy})}
     driver = object.__new__(CampaignDriver)
     driver._store, driver._active_run = Store(), None

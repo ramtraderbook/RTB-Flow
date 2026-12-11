@@ -159,6 +159,8 @@ def wfo_policy_binding(brief):
     policy = brief['wfo_policy']
     if not isinstance(policy, dict) or not all(isinstance(policy.get(k), str) and policy[k] for k in ('version', 'usable_from', 'usable_to')):
         raise ValueError('invalid pinned WFO policy')
+    if policy['version'] != 'btc-wfo-tf-v1':
+        raise ValueError('unknown WFO policy version')
     encoded = json.dumps(policy, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('utf-8')
     return {'version': policy['version'], 'sha256': hashlib.sha256(encoded).hexdigest(),
             'usable_from': policy['usable_from'], 'usable_to': policy['usable_to']}
@@ -170,9 +172,36 @@ def attach_wfo_policy_binding(models, binding):
     return {name: {**model, 'wfo_policy_binding': binding} for name, model in models.items()}
 
 
-def _campaign_wfo_binding(conn, campaign_id):
+def campaign_wfo_seal(conn, campaign_id):
+    """Return policy and seal digest; no row retains the legacy brief behavior."""
     row = conn.execute('SELECT brief_json FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
-    return wfo_policy_binding(json.loads(row['brief_json'])) if row else None
+    if row is None:
+        return None, None
+    brief = json.loads(row['brief_json'])
+    table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_wfo_policy_seals'").fetchone()
+    seal = conn.execute('SELECT sealed_json, sha256 FROM campaign_wfo_policy_seals WHERE campaign_id=?', (campaign_id,)).fetchone() if table else None
+    if seal is None:
+        return brief.get('wfo_policy'), None
+    raw, digest = seal['sealed_json'], seal['sha256']
+    if hashlib.sha256(raw.encode('utf-8')).hexdigest() != digest:
+        raise ValueError('WFO policy seal hash mismatch')
+    document = json.loads(raw)
+    if not isinstance(document, dict) or set(document) != {'policy'}:
+        raise ValueError('invalid WFO policy seal')
+    policy = document['policy']
+    if brief.get('wfo_policy') != policy or (policy is None and 'wfo_policy' in brief):
+        raise ValueError('campaign WFO policy differs from immutable seal')
+    if policy is not None and (not isinstance(policy, dict) or policy.get('version') != 'btc-wfo-tf-v1'):
+        raise ValueError('unknown WFO policy version')
+    return policy, digest
+
+
+def _campaign_wfo_binding(conn, campaign_id):
+    policy, digest = campaign_wfo_seal(conn, campaign_id)
+    binding = wfo_policy_binding({'wfo_policy': policy}) if policy is not None else None
+    if binding is not None and digest is not None:
+        binding = {**binding, 'seal_sha256': digest, 'geometry': {key: policy[key] for key in ('n_folds', 'is_days', 'oos_days', 'purge', 'embargo')}}
+    return binding
 
 
 def _wfo_binding_matches(models, binding, payloads):
@@ -185,6 +214,16 @@ def _wfo_binding_matches(models, binding, payloads):
             if run.get('date_from') != binding['usable_from'] or run.get('date_to') != binding['usable_to']:
                 logging.getLogger(__name__).warning('WFO policy bounds mismatch for %s', name)
                 return False
+            if 'geometry' in binding:
+                from backend_nautilus.analysis.wfo.purged_folds import generate_folds
+                geometry = binding['geometry']
+                folds = generate_folds(binding['usable_from'], binding['usable_to'],
+                    k_folds=geometry['n_folds'], is_days=geometry['is_days'], oos_days=geometry['oos_days'],
+                    purge_days=geometry['purge'], embargo_days=geometry['embargo'])
+                expected = [([fold.is_from, fold.is_to], [fold.oos_from, fold.oos_to]) for fold in folds]
+                actual = [(fold['is_window'], fold['oos_window']) for fold in payload['folds']]
+                if actual != expected:
+                    return False
     return True
 
 

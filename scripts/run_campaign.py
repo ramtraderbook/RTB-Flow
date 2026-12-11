@@ -265,6 +265,7 @@ def main():
     watchdog.add_argument('--db', required=True)
     watchdog.add_argument('--campaign-id')
     watchdog.add_argument('--now-ms', type=int, help='Injected UTC milliseconds; defaults to current time.')
+    watchdog.add_argument('--dry-run', action='store_true', help='Read alerts without recording episodes.')
     events = commands.add_parser('events', description='Read campaign event history; earlier history may be incomplete.')
     events.add_argument('--db', required=True)
     events.add_argument('--campaign-id', required=True)
@@ -285,9 +286,12 @@ def main():
             else:
                 if not args.db or not Path(args.db).is_file():
                     raise ValueError('existing campaign database required')
-                with CampaignStore(args.db, read_only=True) as store, store.read_snapshot():
+                with CampaignStore(args.db, read_only=True, sidecar_free=True) as store, store.read_snapshot():
                     if args.campaign_id:
-                        brief = json.loads(store.get_campaign_full(args.campaign_id)['brief_json'])
+                        campaign = store.get_campaign_full(args.campaign_id)
+                        if campaign is None:
+                            raise ValueError('campaign not found')
+                        brief = json.loads(campaign['brief_json'])
                     else:
                         config = get_strategy_config(store, args.config_id)
                         if config is None:
@@ -323,15 +327,16 @@ def main():
         elif args.command in ('watchdog', 'events'):
             if not Path(args.db).is_file():
                 raise ValueError('campaign database not found')
-            with CampaignStore(args.db, read_only=True, create=False) as reader:
+            with CampaignStore(args.db, read_only=True, create=False, sidecar_free=True) as reader:
                 has_events = reader._has_events_table()
-            with CampaignStore(args.db, read_only=args.command == 'events' or not has_events, create=False) as store:
+            recording = args.command == 'watchdog' and has_events and not args.dry_run
+            with CampaignStore(args.db, read_only=not recording, create=False, sidecar_free=not recording) as store:
                 if args.command == 'events':
                     result = store.list_events(args.campaign_id) if has_events else []
                 else:
                     from backend_nautilus.campaign.watchdog import evaluate
                     result = evaluate(store, now_ms=args.now_ms if args.now_ms is not None else int(time.time() * 1000),
-                                      heartbeat_ms=None, budgets={}, campaign_id=args.campaign_id, record=has_events)
+                                      heartbeat_ms=None, budgets={}, campaign_id=args.campaign_id, record=recording)
                 from backend_nautilus.api.campaign_routes import _redact_items
                 result = _redact_items(store, result)
                 if not has_events:

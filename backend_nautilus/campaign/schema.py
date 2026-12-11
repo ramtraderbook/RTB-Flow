@@ -171,6 +171,21 @@ CREATE TABLE IF NOT EXISTS campaign_events (
 # Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
 # `database.py`), asi que el orden es cosmetico -- se conserva el orden
 # logico del DDL de design.md D-6.
+CREATE_WFO_POLICY_SEALS = """
+CREATE TABLE IF NOT EXISTS campaign_wfo_policy_seals (
+    campaign_id TEXT PRIMARY KEY, sealed_json TEXT NOT NULL,
+    sha256 TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+);
+"""
+CREATE_WFO_POLICY_SEALS_NO_UPDATE = """
+CREATE TRIGGER IF NOT EXISTS campaign_wfo_seal_no_update BEFORE UPDATE ON campaign_wfo_policy_seals
+BEGIN SELECT RAISE(ABORT, 'WFO policy seal is immutable'); END;
+"""
+CREATE_WFO_POLICY_SEALS_NO_DELETE = """
+CREATE TRIGGER IF NOT EXISTS campaign_wfo_seal_no_delete BEFORE DELETE ON campaign_wfo_policy_seals
+BEGIN SELECT RAISE(ABORT, 'WFO policy seal is immutable'); END;
+"""
+
 CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGNS,
     CREATE_CAMPAIGN_CANDIDATES,
@@ -185,6 +200,9 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGN_OPTIMIZATION_PROMOTIONS,
     CREATE_CAMPAIGN_DISPATCH_LEDGER,
     CREATE_CAMPAIGN_EVENTS,
+    CREATE_WFO_POLICY_SEALS,
+    CREATE_WFO_POLICY_SEALS_NO_UPDATE,
+    CREATE_WFO_POLICY_SEALS_NO_DELETE,
 )
 
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).

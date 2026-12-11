@@ -11,12 +11,14 @@ una geometría distinta requiere `override_reason` no vacío y debe caber en la
 cobertura validada. La creación vuelve a resolver la recomendación y no permite
 cambiar versión, timeframe, thresholds ni identidad/límites de cobertura.
 
-El WFO fijo usa la geometría y los límites congelados. La evidencia dual guarda
-la versión, SHA-256 canónico del bloque completo y límites; al verificar un
-resultado completo o recuperado se rederivan del brief y las discrepancias se
-rehúsan. Esto no aprueba trading ni modifica true WFO. Sin pin, creación,
-serialización, argv y evidencia conservan el comportamiento histórico, sin
-consulta de cobertura adicional. Ver `CAMPAIGN_OPERATOR_RUNBOOK.md`.
+El WFO fijo usa geometría y límites congelados en un sello de creación inmutable,
+incluido su marcador explícito cuando no hay pin. El hash del sello entra en el
+plan; dispatch, evidencia y recuperación rechazan cambios posteriores del brief
+contra ese sello, y comprueban los folds exactos para pins nuevos. Las campañas
+anteriores sin fila de sello conservan su comportamiento histórico (legacy-unpinned).
+La recomendación informa huecos por fuente; el warmup queda `unknown` porque aún
+no se verifica independientemente y no debe asumirse suficiente. Esto no aprueba
+trading ni modifica true WFO. Ver `CAMPAIGN_OPERATOR_RUNBOOK.md`.
 
 ## Monte Carlo opt-in
 

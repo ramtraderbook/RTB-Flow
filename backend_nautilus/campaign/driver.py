@@ -851,6 +851,11 @@ class CampaignDriver:
         if gate_id in SPAWNING_GATES or gate_id == 'monte_carlo':
             plan = {"gate_id": gate_id, "minted_yaml_sha256": candidate_row["yaml_sha256"],
                     "stage_inputs": {key: asdict(stage_inputs)[key] for key in _STAGE_INPUT_FIELDS.get(gate_id, ())}}
+            if gate_id == 'wfo':
+                from backend_nautilus.campaign.stage_runs import campaign_wfo_seal
+                _, seal_sha256 = campaign_wfo_seal(self._store._conn, self._campaign_id)
+                if seal_sha256 is not None:
+                    plan['wfo_policy_seal_sha256'] = seal_sha256
             if gate_id == 'monte_carlo':
                 plan['approved_params_sha256'] = self._store.get_candidate_full(self._candidate_id)['approved_params_sha256']
             if gate_id == 'sensitivity':
@@ -1154,8 +1159,8 @@ class CampaignDriver:
                 details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
             return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
         if gate_id == "wfo":
-            from backend_nautilus.campaign.stage_runs import wfo_policy_binding, attach_wfo_policy_binding
-            binding = (wfo_policy_binding(json.loads(self._store.get_campaign_full(ctx.campaign_id)['brief_json']))
+            from backend_nautilus.campaign.stage_runs import _campaign_wfo_binding, attach_wfo_policy_binding
+            binding = (_campaign_wfo_binding(self._store._conn, ctx.campaign_id)
                        if self._store is not None else None)
             recovered = getattr(self, '_recovered_wfo', None)
             native_inputs = replace(stage_inputs, wfo_json_path=recovered['native']['artifact_path'], wfo_workers=None) if recovered else stage_inputs
@@ -2099,8 +2104,8 @@ class CampaignDriver:
         ]
         try:
             cmd_args += self._brief_execution_argv(stage="wfo")
-            brief = json.loads(self._store.get_campaign_full(self._campaign_id)['brief_json'])
-            policy = brief.get('wfo_policy')
+            from backend_nautilus.campaign.stage_runs import campaign_wfo_seal
+            policy, _ = campaign_wfo_seal(self._store._conn, self._campaign_id)
             if policy is not None:
                 date_from, date_to = policy['usable_from'], policy['usable_to']
                 self._store.assert_window_is_in_sample(campaign_id=self._campaign_id,

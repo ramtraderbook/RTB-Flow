@@ -124,6 +124,9 @@ def recommend_wfo(brief):
                                     coverage_from=best[0], coverage_to=best[-1])
     result['cribado_engine_selection'] = selection
     result['cribado_code_hash'] = context.code_hash
+    result['coverage_gaps'] = {'aggTrades': agg['missing_days'], 'oi': oi,
+                               'cribado': cache['uncovered_dates']}
+    result['warmup'] = {'status': 'unknown', 'reason': 'required replay warmup coverage not independently verified'}
     if available and set(cache['uncovered_dates']) == available and stale_dates >= available:
         result['reason'] = ('cribado cache stale for engine selection ' + (','.join(selection) or 'python')
                             + '; set RTB_NATIVE_ENGINE like scripts/start_lab.cmd')

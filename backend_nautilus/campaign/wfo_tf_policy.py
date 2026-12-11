@@ -1,6 +1,4 @@
 """Pure, provisional fixed-WFO recommendation; never changes gate thresholds."""
-import re
-
 from backend_nautilus.campaign.optimization_policy import _civil_day
 from backend_nautilus.analysis.wfo.report import DSR_HARD_FAIL_MAX
 
@@ -14,17 +12,19 @@ def validate_pinned_policy(policy, recommendation):
     if not isinstance(policy, dict) or not isinstance(recommendation, dict):
         raise ValueError('pinned WFO policy requires a fresh recommendation')
     clean = {key: value for key, value in policy.items() if key != 'override_reason'}
+    if clean.get('version') != _VERSION:
+        raise ValueError('unknown WFO policy version')
     if set(clean) != set(recommendation):
         raise ValueError('pinned WFO policy fields do not match recommendation')
     reason = policy.get('override_reason')
     if clean != recommendation and (not isinstance(reason, str) or not reason.strip()):
         raise ValueError('WFO policy override requires a reason')
     for key in ('version', 'timeframe', 'mode', 'thresholds', 'usable_from', 'usable_to',
-                'usable_is_days', 'cribado_engine_selection', 'cribado_code_hash'):
+                'usable_is_days', 'cribado_engine_selection', 'cribado_code_hash', 'coverage_gaps', 'warmup'):
         if key in recommendation and clean[key] != recommendation[key]:
             raise ValueError(f'WFO policy cannot override {key}')
-    for key in ('n_folds', 'is_days', 'oos_days'):
-        if type(clean[key]) is not int or clean[key] < 1:
+    for key in ('n_folds', 'is_days', 'oos_days', 'purge', 'embargo'):
+        if type(clean[key]) is not int or clean[key] < (0 if key in ('purge', 'embargo') else 1):
             raise ValueError(f'invalid WFO policy {key}')
     if (clean['purge'] != 1 or clean['embargo'] != 1 or clean['is_days'] <= clean['purge']
             or not clean['usable_from'] or not clean['usable_to']
@@ -36,7 +36,7 @@ def validate_pinned_policy(policy, recommendation):
 def resolve_wfo_policy(timeframe, *, usable_is_days=None, is_from=None, is_to=None,
                        coverage_from=None, coverage_to=None):
     """Resolve from an injected contiguous coverage interval or its day count."""
-    if not isinstance(timeframe, str) or not re.fullmatch(r'[1-9][0-9]*(?:m|h|d|w)', timeframe):
+    if timeframe not in ('5m', '15m', '1h', '4h', '1D'):
         raise ValueError('timeframe must be one unambiguous timeframe')
     bounds = (is_from, is_to, coverage_from, coverage_to)
     usable_from = usable_to = None

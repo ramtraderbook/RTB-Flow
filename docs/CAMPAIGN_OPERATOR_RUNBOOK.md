@@ -6,12 +6,13 @@ Campaign no lanza sesiones paper ni testnet y no arma mainnet. El PnL de Cribado
 
 ```sh
 "$PY" -B scripts/run_campaign.py watchdog --db "$DB" --campaign-id "$CAMPAIGN"
+"$PY" -B scripts/run_campaign.py watchdog --db "$DB" --campaign-id "$CAMPAIGN" --dry-run
 "$PY" -B scripts/run_campaign.py events --db "$DB" --campaign-id "$CAMPAIGN"
 ```
 
 `watchdog` evalúa solo al invocarlo, devuelve JSON y sale con código 0 incluso con alertas. Una lease o deadline vencida no demuestra que el proceso haya muerto; `uncertain` señala datos o política insuficientes. El CLI no configura un umbral de heartbeat ni budgets por etapa: declara esa incertidumbre, sin inventar una duración. `--now-ms` permite inspección determinista. Cada apertura de stall se registra una sola vez; una línea de log identifica la alerta nueva. `events` lista el historial; la historia anterior a la instalación puede estar incompleta. `GET /api/campaigns/{campaign_id}/observability` consulta eventos y alertas registradas sin evaluar ni escribir.
 
-En bases anteriores a `campaign_events`, `events` devuelve una lista vacía con `events_table: "absent (database predates campaign events)"`. El watchdog y el endpoint calculan alertas actuales sin guardarlas e indican `recorded: false` con la misma nota; la inspección no migra la base. Una escritura posterior de Campaign agrega la tabla sin backfill.
+`--dry-run` calcula alertas sin registrar episodios. Las lecturas puras usan modo inmutable cuando no existe WAL y leen el WAL cuando existe; el watchdog normal sigue siendo una escritura. En bases anteriores a `campaign_events`, `events` devuelve una lista vacía con `events_table: "absent (database predates campaign events)"`. El watchdog y el endpoint calculan alertas actuales sin guardarlas e indican `recorded: false` con la misma nota; la inspección no migra la base. Una escritura posterior de Campaign agrega la tabla sin backfill.
 
 El watchdog no cambia estado, claims ni procesos, no cancela ni relanza y no envía mensajes externos. La recuperación sigue siendo manual: verifique identidad de dueño e hijo y siga las reglas existentes de `jobs`/`release-run`; una alerta por sí sola no autoriza liberar ni relanzar.
 
@@ -41,6 +42,12 @@ Para optar por mesetas, agregue al objeto `optimization` el campo `"shortlist_po
 El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortlist_k + 1 + ceil(puntos de grilla / 10))`. Con OAT, el wrapper de sensibilidad recibe `--run-timeout-s × (puntos OAT + 1)` (puntos OAT excluye la baseline). Para ajustar estos presupuestos sin cambiar los demás procesos, use respectivamente `--optimization-timeout-s` y `--sensitivity-timeout-s`, positivos y en segundos. Sin la declaración correspondiente se mantiene el presupuesto original. Consulte [pipeline](CAMPAIGN_PIPELINE.md).
 
 ## Recomendación WFO por timeframe (provisional)
+
+La respuesta lista huecos por fuente y marca warmup `unknown`: todavía no hay
+verificación independiente de warmup, por lo que no se debe asumir suficiente.
+Campañas nuevas sellan el pin o un marcador sin pin al crearse; no edite luego
+el brief: la verificación y el dispatch lo rechazan. Campañas anteriores sin
+sello siguen su comportamiento histórico (legacy-unpinned).
 
 `"$PY" -B scripts/run_campaign.py recommend-wfo --brief "$BRIEF"` imprime una
 recomendación JSON sin crear campaña ni ejecutar un gate. También acepta
