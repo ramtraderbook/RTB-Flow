@@ -11,6 +11,8 @@ Campaign no lanza sesiones paper ni testnet y no arma mainnet. El PnL de Cribado
 
 `watchdog` evalúa solo al invocarlo, devuelve JSON y sale con código 0 incluso con alertas. Una lease o deadline vencida no demuestra que el proceso haya muerto; `uncertain` señala datos o política insuficientes. El CLI no configura un umbral de heartbeat ni budgets por etapa: declara esa incertidumbre, sin inventar una duración. `--now-ms` permite inspección determinista. Cada apertura de stall se registra una sola vez; una línea de log identifica la alerta nueva. `events` lista el historial; la historia anterior a la instalación puede estar incompleta. `GET /api/campaigns/{campaign_id}/observability` consulta eventos y alertas registradas sin evaluar ni escribir.
 
+En bases anteriores a `campaign_events`, `events` devuelve una lista vacía con `events_table: "absent (database predates campaign events)"`. El watchdog y el endpoint calculan alertas actuales sin guardarlas e indican `recorded: false` con la misma nota; la inspección no migra la base. Una escritura posterior de Campaign agrega la tabla sin backfill.
+
 El watchdog no cambia estado, claims ni procesos, no cancela ni relanza y no envía mensajes externos. La recuperación sigue siendo manual: verifique identidad de dueño e hijo y siga las reglas existentes de `jobs`/`release-run`; una alerta por sí sola no autoriza liberar ni relanzar.
 
 ## Monte Carlo opcional

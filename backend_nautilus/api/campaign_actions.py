@@ -663,6 +663,13 @@ def campaign_observability(campaign_id: str):
     with _store_session() as store:
         if store.get_campaign(campaign_id) is None:
             raise HTTPException(404, 'campaign not found')
+        if not store._has_events_table():
+            from backend_nautilus.campaign.watchdog import evaluate
+            alerts = evaluate(store, now_ms=_now_ms(), heartbeat_ms=None, budgets={},
+                              campaign_id=campaign_id, record=False)
+            return _redact_campaign(store, campaign_id,
+                {'events': [], 'open_alerts': alerts, 'recorded': False,
+                 'events_table': 'absent (database predates campaign events)'})
         events = store.list_events(campaign_id)
         open_alerts = {}
         for event in events:

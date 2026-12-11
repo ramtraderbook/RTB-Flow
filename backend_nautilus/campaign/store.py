@@ -179,13 +179,17 @@ class CampaignStore:
             (campaign_id, candidate_id, stage_run_id, kind, stage, encoded, at_ms, dedup_key))
         return cursor.lastrowid
 
+    def _has_events_table(self) -> bool:
+        return self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_events'").fetchone() is not None
+
     def list_events(self, campaign_id: str) -> list[dict]:
         """List events in durable insertion order."""
+        from backend_nautilus.campaign.events import project_payload
         rows = self._conn.execute('SELECT * FROM campaign_events WHERE campaign_id=? ORDER BY id', (campaign_id,))
         result = []
         for row in rows:
             event = dict(row)
-            event['payload'] = json.loads(event.pop('payload_json'))
+            event['payload'] = project_payload(event['kind'], json.loads(event.pop('payload_json')))
             result.append(event)
         return result
 

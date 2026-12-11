@@ -1,6 +1,8 @@
 """Append-only campaign event persistence."""
 
 import hashlib
+import json
+import sqlite3
 import pytest
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -9,7 +11,7 @@ from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.campaign.process_identity import ProcessIdentity
 from backend_nautilus.campaign.contracts import GateResult, Verdict
-from backend_nautilus.campaign.machine import transition, apply_gate_result
+from backend_nautilus.campaign.machine import transition, apply_gate_result, mint
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign import library
 from backend_nautilus.campaign.authoring import StrategyBrief
@@ -41,6 +43,17 @@ def test_event_schema_migrates_and_records_in_order():
                 store.append_event(campaign_id='campaign', candidate_id='candidate', kind='verdict',
                                    stage='oos', payload={'verdict': 'PASS', 'contents': 'secret 2024-03-01'}, at_ms=124)
             assert len(store.list_events('campaign')) == 1
+
+
+def test_historical_event_payload_is_projected_on_read():
+    with TemporaryDirectory() as tmp:
+        with CampaignStore(str(Path(tmp) / 'campaign.db')) as store:
+            store.ensure_schema()
+            store._conn.execute("INSERT INTO campaign_events (campaign_id,candidate_id,kind,stage,payload_json,at_ms) VALUES (?,?,?,?,?,?)",
+                ('c', 'd', 'verdict', 'oos', '{"verdict":"PASS","contents":"secret 2024-03-01","gate_result_id":3}', 1))
+            event = store.list_events('c')[0]
+            assert event['payload'] == {'verdict': 'PASS', 'gate_result_id': 3}
+            assert 'secret' not in str(event) and '2024-03-01' not in str(event)
 
 
 def test_stage_claim_records_one_event_without_changing_guard():
@@ -107,6 +120,71 @@ def test_optimization_verdict_is_atomic_and_idempotent():
             events = [e for e in store.list_events('c') if e['kind'] == 'verdict']
             assert len(events) == 1 and events[0]['stage'] == 'optimization'
             assert events[0]['payload']['verdict'] == 'PASS'
+
+
+def test_stub_ladder_records_ordered_events(monkeypatch):
+    from backend_nautilus.campaign import monte_carlo
+    monkeypatch.setattr(monte_carlo, 'approved_parameters', lambda *args: {})
+    with TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / 'campaign.db')
+        runs = StageRunStore(db, lambda: 10, Probe())
+        with CampaignStore(db) as store:
+            store.create_campaign(campaign_id='c', candidate_id='d', created_at_ms=1,
+                symbol='BTCUSDT', brief_json='{}', is_from='a', is_to='b', oos_from='c', oos_to='d',
+                params_json='{}', owner_approval_ts_ms=1, approved_params_sha256='approved')
+            transition(store, campaign_id='c', candidate_id='d', from_state=CampaignState.IDEA,
+                       to_state=CampaignState.GENERATED, ts_ms=2, actor='test')
+            gates = ['static_validation', 'smoke', 'semantic_verification', 'cribado', 'replay',
+                     'wfo', 'sensitivity', 'scenarios', 'latency', 'oos', 'approved_for_paper']
+            expected = [('campaign_started', None), ('stage_transition', None)]
+            for i, gate in enumerate(gates):
+                if gate == 'cribado':
+                    mint(store, campaign_id='c', candidate_id='d', from_state=CampaignState.SEMANTIC_VERIFIED,
+                         yaml_bytes=b'name: stub', params_sha256='approved', ts_ms=3, actor='test')
+                    expected.append(('stage_transition', None))
+                claim = runs.claim('c', 'd', gate, 'plan', 'input', 'owner', 100)
+                assert claim.acquired
+                expected.append(('stage_started', gate))
+                result = GateResult(gate, 'c', 'd', Verdict.PASS, None, None, {}, 10 + i)
+                apply_gate_result(store, result, ts_ms=10 + i)
+                runs.complete(claim.run['run_id'], 'owner')
+                expected.extend([('verdict', gate), ('stage_transition', gate)])
+            assert [(e['kind'], e['stage']) for e in store.list_events('c')] == expected
+            assert store.get_candidate('d')['state'] == 'APPROVED_FOR_PAPER'
+
+
+@pytest.mark.parametrize('gate,state', [('true_wfo', 'WFO_PASSED'), ('monte_carlo', 'SENSITIVITY_PASSED')])
+@pytest.mark.parametrize('verdict', [Verdict.PASS, Verdict.ENGINE_ERROR])
+def test_checkpoint_event_and_gate_are_atomic(gate, state, verdict, monkeypatch):
+    from backend_nautilus.campaign import machine, monte_carlo
+    monkeypatch.setattr(machine, 'verify_true_wfo_gate', lambda *args: None)
+    evidence = {'verdict': 'PASS', 'stats': 1}
+    monkeypatch.setattr(monte_carlo, 'approved_parameters', lambda *args: {'monte_carlo': {}})
+    monkeypatch.setattr(monte_carlo, 'evaluate_candidate', lambda *args: evidence)
+    monkeypatch.setattr(monte_carlo, 'input_snapshot', lambda *args: {'digest': 1})
+    with TemporaryDirectory() as tmp:
+        for fail in (True, False):
+            with CampaignStore(str(Path(tmp) / ('fail.db' if fail else 'ok.db'))) as store:
+                store.ensure_schema()
+                store.create_campaign(campaign_id='c', candidate_id='d', created_at_ms=1,
+                    symbol='BTCUSDT', brief_json='{}', is_from='a', is_to='b', oos_from='c', oos_to='d')
+                store._conn.execute('UPDATE campaign_candidates SET state=?,params_json=? WHERE candidate_id=?',
+                                    (state, json.dumps({'true_wfo': {}}), 'd'))
+                details = {'monte_carlo_evidence': evidence} if gate == 'monte_carlo' and verdict is Verdict.PASS else {}
+                result = GateResult(gate, 'c', 'd', verdict, None, None, details, 2)
+                kind = 'verdict' if verdict is Verdict.PASS else 'engine_error'
+                if fail:
+                    store._conn.execute("CREATE TRIGGER reject_event BEFORE INSERT ON campaign_events WHEN NEW.kind='" + kind + "' BEGIN SELECT RAISE(ABORT, 'event failure'); END")
+                    with pytest.raises(sqlite3.IntegrityError):
+                        apply_gate_result(store, result, ts_ms=2)
+                    assert store._conn.execute('SELECT count(*) FROM campaign_gate_results').fetchone()[0] == 0
+                    assert store.get_candidate('d')['state'] == state
+                else:
+                    gate_id = apply_gate_result(store, result, ts_ms=2)
+                    events = [e for e in store.list_events('c') if e['kind'] == kind]
+                    assert len(events) == 1 and events[0]['stage'] == gate
+                    assert events[0]['payload'] == {'verdict': verdict.value, 'gate_result_id': gate_id}
+                    assert store._conn.execute('SELECT verdict FROM campaign_gate_results WHERE id=?', (gate_id,)).fetchone()[0] == verdict.value
 
 
 def test_read_only_api_returns_events_and_open_alerts():

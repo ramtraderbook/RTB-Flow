@@ -16,6 +16,47 @@ from backend_nautilus.tests.test_campaign_library_execution import inputs
 from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest, count
 
 
+def test_pre_events_database_read_commands_are_non_migrating(monkeypatch, capsys):
+    from tempfile import TemporaryDirectory
+    from contextlib import closing
+    from scripts import run_campaign
+    from backend_nautilus.api import campaign_actions, campaign_routes
+    from backend_nautilus.campaign.schema import CAMPAIGN_TABLES_DDL, CREATE_CAMPAIGN_EVENTS
+    with TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / 'old.db')
+        with closing(sqlite3.connect(db)) as conn, conn:
+            for ddl in CAMPAIGN_TABLES_DDL:
+                if ddl != CREATE_CAMPAIGN_EVENTS:
+                    conn.execute(ddl)
+            conn.execute("INSERT INTO campaigns (campaign_id,created_at_ms,symbol,brief_json,is_from,is_to,oos_from,oos_to) VALUES ('c',1,'BTCUSDT','{}','2024-01-01','2024-02-01','2024-03-01','2024-04-01')")
+            conn.execute("INSERT INTO campaign_stage_runs (run_id,campaign_id,candidate_id,stage,plan_sha256,input_sha256,status,owner_id,owner_pid,owner_created_at,heartbeat_at_ms,lease_expires_at_ms,attempt,created_at_ms) VALUES ('r','c','d','replay','p','i','RUNNING','owner',1,1,100,105,1,100)")
+        note = 'absent (database predates campaign events)'
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'events', '--db', db, '--campaign-id', 'c'])
+        assert run_campaign.main() == 0
+        assert json.loads(capsys.readouterr().out) == {'events': [], 'events_table': note}
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'watchdog', '--db', db, '--campaign-id', 'c', '--now-ms', '105'])
+        assert run_campaign.main() == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['recorded'] is False and result['events_table'] == note
+        assert result['alerts'][0]['reasons'] == ['lease_expired']
+        monkeypatch.setattr(campaign_actions, '_now_ms', lambda: 105)
+        token = campaign_routes.lab_db_path.set(db)
+        try:
+            response = campaign_actions.campaign_observability('c')
+        finally:
+            campaign_routes.lab_db_path.reset(token)
+        assert response['events'] == [] and response['recorded'] is False and response['events_table'] == note
+        assert response['open_alerts'][0]['reasons'] == ['lease_expired']
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='campaign_events'").fetchone() is None
+        from backend_nautilus.campaign.store import CampaignStore
+        with CampaignStore(db, create=False) as store:
+            store.record_gate_evidence_only(campaign_id='c', candidate_id='d', gate_id='replay',
+                verdict='ENGINE_ERROR', artifact_path=None, artifact_sha256=None, details_json='{}', produced_at_ms=106)
+            assert store._has_events_table()
+            assert store.list_events('c')[0]['kind'] == 'engine_error'
+
+
 def test_watchdog_and_events_commands(monkeypatch, capsys):
     from tempfile import TemporaryDirectory
     from scripts import run_campaign

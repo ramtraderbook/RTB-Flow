@@ -323,15 +323,21 @@ def main():
         elif args.command in ('watchdog', 'events'):
             if not Path(args.db).is_file():
                 raise ValueError('campaign database not found')
-            with CampaignStore(args.db, read_only=args.command == 'events', create=False) as store:
+            with CampaignStore(args.db, read_only=True, create=False) as reader:
+                has_events = reader._has_events_table()
+            with CampaignStore(args.db, read_only=args.command == 'events' or not has_events, create=False) as store:
                 if args.command == 'events':
-                    result = store.list_events(args.campaign_id)
+                    result = store.list_events(args.campaign_id) if has_events else []
                 else:
                     from backend_nautilus.campaign.watchdog import evaluate
                     result = evaluate(store, now_ms=args.now_ms if args.now_ms is not None else int(time.time() * 1000),
-                                      heartbeat_ms=None, budgets={}, campaign_id=args.campaign_id)
+                                      heartbeat_ms=None, budgets={}, campaign_id=args.campaign_id, record=has_events)
                 from backend_nautilus.api.campaign_routes import _redact_items
                 result = _redact_items(store, result)
+                if not has_events:
+                    note = 'absent (database predates campaign events)'
+                    result = ({'events': result, 'events_table': note} if args.command == 'events' else
+                              {'alerts': result, 'recorded': False, 'events_table': note})
         elif args.command in ('jobs', 'release-run'):
             if not Path(args.db).is_file():
                 raise ValueError('campaign database not found')

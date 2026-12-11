@@ -17,6 +17,21 @@ _DIAGNOSTICS = {'lease_expired', 'heartbeat_expired', 'deadline_exceeded', 'stag
                 'heartbeat_policy_missing', 'stage_budget_missing'}
 
 
+def project_payload(kind, payload):
+    """Project legacy payloads field-by-field; never return unknown values."""
+    if kind not in _FIELDS or not isinstance(payload, dict):
+        return {}
+    result = {}
+    for key in _FIELDS[kind] & payload.keys():
+        value = payload[key]
+        try:
+            validate_payload(kind, {key: value})
+        except (ValueError, TypeError):
+            continue
+        result[key] = value
+    return result
+
+
 def validate_payload(kind, payload):
     if kind not in _FIELDS or not isinstance(payload, dict) or set(payload) - _FIELDS[kind]:
         raise ValueError('invalid event payload')

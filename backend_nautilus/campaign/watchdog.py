@@ -6,7 +6,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def evaluate(store, *, now_ms, heartbeat_ms, budgets, campaign_id=None):
+def evaluate(store, *, now_ms, heartbeat_ms, budgets, campaign_id=None, record=True):
     """Evaluate and record alert episodes in a single serialized snapshot."""
     if type(now_ms) is not int or (heartbeat_ms is not None and
             (type(heartbeat_ms) is not int or heartbeat_ms <= 0)):
@@ -19,8 +19,9 @@ def evaluate(store, *, now_ms, heartbeat_ms, budgets, campaign_id=None):
         params = () if campaign_id is None else (campaign_id,)
         where = '' if campaign_id is None else ' WHERE campaign_id=?'
         runs = [dict(r) for r in store._conn.execute('SELECT * FROM campaign_stage_runs' + where, params)]
-        events = store._conn.execute("SELECT * FROM campaign_events WHERE kind IN ('stall_detected','stall_cleared')" +
-                                     ('' if campaign_id is None else ' AND campaign_id=?') + ' ORDER BY id', params)
+        events = (store._conn.execute("SELECT * FROM campaign_events WHERE kind IN ('stall_detected','stall_cleared')" +
+                                      ('' if campaign_id is None else ' AND campaign_id=?') + ' ORDER BY id', params)
+                  if record else ())
         active = {}
         for event in events:
             if event['kind'] == 'stall_detected':
@@ -74,14 +75,14 @@ def evaluate(store, *, now_ms, heartbeat_ms, budgets, campaign_id=None):
                          'status': 'stalled' if reasons else 'uncertain',
                          'reasons': reasons, 'uncertainty': uncertain, 'policy_version': 1}
                 alerts.append(alert)
-                if reasons and previous is None:
+                if record and reasons and previous is None:
                     event_id = store.append_event(campaign_id=run['campaign_id'], candidate_id=run['candidate_id'],
                         kind='stall_detected', stage=run['stage'], stage_run_id=run_id,
                         payload={key: alert[key] for key in ('attempt', 'status', 'reasons', 'uncertainty', 'policy_version')}, at_ms=now_ms)
                     opened.append((event_id, alert))
         return alerts
 
-    alerts = store._link_transaction(operation, write=True)
+    alerts = store._link_transaction(operation, write=record)
     for event_id, alert in opened:
         logger.warning('campaign watchdog alert event_id=%s %s', event_id, json.dumps(alert, sort_keys=True))
     return alerts
