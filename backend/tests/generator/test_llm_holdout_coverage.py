@@ -37,6 +37,54 @@ def test_preflight_holdout_oi_coverage(tmp_path, monkeypatch, missing):
         assert not result['ready']
 
 
+@pytest.mark.parametrize('files_in_repo', [False, True])
+def test_relative_root_uses_replay_cwd_for_preflight_and_admission(tmp_path, monkeypatch, files_in_repo):
+    from pathlib import Path
+
+    lab = tmp_path / 'lab'
+    repo = tmp_path / 'repo'
+    lab.mkdir()
+    repo.mkdir()
+    monkeypatch.chdir(lab)
+    monkeypatch.setattr(backtest_routes, '_PROJECT_ROOT', repo)
+    monkeypatch.setattr(backtest_routes, '_DATA_DIR', Path('relative-data'))
+    folder = (repo if files_in_repo else lab) / 'relative-data' / 'btcusdt' / 'oi_history'
+    folder.mkdir(parents=True)
+    days = [(date(2026, 3, 25) + timedelta(days=i)).isoformat() for i in range(7)]
+    for day in days:
+        (folder / f'{day}.parquet').touch()
+    storage = MagicMock()
+    storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
+    storage.get_running_batch_run = AsyncMock(return_value=None)
+    storage.admit_screening_milestone = AsyncMock()
+    monkeypatch.setattr(routes, '_storage', storage)
+    monkeypatch.setattr(routes, '_engine', MagicMock(data_dir=str(tmp_path)))
+    monkeypatch.setattr(routes, '_milestone_coordinator', MagicMock())
+    monkeypatch.setattr(routes, '_fidelity_gate_ready', lambda: True)
+    monkeypatch.setattr(routes, '_current_run_id', None)
+    monkeypatch.setattr(routes, '_current_process', None)
+    monkeypatch.setattr(routes, '_current_task', None)
+    app = FastAPI()
+    app.include_router(routes.router)
+    body = {'strategy_brief': 'scalping', 'run_config': {'date_from': '2026-03-01', 'date_to': '2026-03-31'}}
+    with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400'), \
+         patch.object(routes, '_preflight_prompt_tokens', return_value=100), \
+         patch.object(routes, '_preflight_launch_checks', return_value={'milestone_configured': True, 'engine_available': True, 'run_in_progress': None, 'config_errors': []}), \
+         patch('backend.llm.factory.list_available_providers', return_value=[{'provider': 'opencode_zen', 'configured': True}]), \
+         patch.object(routes.subprocess, 'Popen') as spawn, TestClient(app) as client:
+        preflight = client.post('/api/generator/llm/preflight', json=body)
+        assert preflight.status_code == 200
+        errors = preflight.json()['launch']['config_errors']
+        expected = 'Faltan archivos OI del holdout para Replay: ' + ', '.join(days)
+        assert errors == ([] if files_in_repo else [expected])
+        if not files_in_repo:
+            response = client.post('/api/generator/llm/milestones', json=body)
+            assert response.status_code == 400
+            assert response.json()['detail'] == expected
+            storage.admit_screening_milestone.assert_not_awaited()
+            spawn.assert_not_called()
+
+
 def test_admission_rechecks_after_preflight(tmp_path, monkeypatch):
     monkeypatch.setattr(backtest_routes, '_DATA_DIR', tmp_path)
     folder = tmp_path / 'btcusdt' / 'oi_history'
