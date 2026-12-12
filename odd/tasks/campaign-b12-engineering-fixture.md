@@ -18,7 +18,7 @@ Status: active
 - T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7) Risk items: 1 and 3. Route: dedicated fix; blocked on independent confirmation; commit: pending (separate commit).
 - T2 [in progress] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6) Route: parent CLI; owner updated authorization based on local evidence (L10); job63 ongoing, preliminary evidence in L11; commit: pending.
 - T6 [in progress] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Route: separate worktree; commit: pending.
-- T7 [pending] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Route: pending; commit: pending.
+- T7 [in progress] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Reproduction and local correction evidence in L13–L14; separate isolated review pending. Route: isolated worktree; commit: pending.
 - T3 [pending] Verify uncovered integration paths and recovery. (S5, S6) Route: integration tests; synthetic probe from CRIBADO_PASSED, reopen API partial (`448fcc67`); commit: pending.
 - T4 [pending] Verify presentation and document evidence. (S5, S6) Route: fixture QA; synthetic tooling (`6238bf83`) and parent browser rerun only; commit: pending.
 
@@ -102,4 +102,16 @@ Confirmed jobs remain `SPAWNING`, stale for 1418142 ms, with no child recorded d
 
 ### L12 — Multi-fill price discrepancy
 
-Trade #30: entry 64477.29166666667, quantity 0.012, exit 64219.2, gross -3.0963 versus arithmetic -3.0971. The hypothesis is that the exported exit price is the last slice rather than the per-leg VWAP; this is not confirmed. T7 tracks diagnosis and correction only if proven. T2 remains in flight.
+Trade #30: entry 64477.29166666667, quantity 0.012, exit 64219.2, gross -3.0963 versus arithmetic -3.0971. The hypothesis at this point was that the exported exit price is the last slice rather than the per-leg VWAP; see L13 for reproduction. T7 tracks diagnosis and correction only if proven. T2 remains in flight.
+
+### L13 — Native multi-fill reproduction
+
+Verified fresh standalone August 6 native job65 raw events: exit at 1786058528187 ms, same order, 0.008@64219.3 and 0.004@64219.2. `PositionClosed` reports `last_px` 64219.2 and `avg_px_close` 64219.26666666667. The export uses the last price, not VWAP; gross -3.0963 is correct. T7 reproduction is established; correction and verification remain pending.
+
+The parent directly ran an MC `_adapt` diagnostic on the unmodified optimizer replay p0000, 77 rows: ambiguous liquidity side only for #30, rate 0.0005500005709611248. This is not an official MC gate.
+
+### L14 — Lifecycle and native price fixes: local evidence
+
+In isolated worktree `campaign-b12-lifecycle`, T6 uses the original deadline with synchronous heartbeats, a controlled timeout regression and real child cleanup. Suites of 156 and 53 passed; the parent focused run passed 7. T7 passed 14 tests including deferred, stashed, invalid and overflow cases.
+
+Fresh August 6 jobs65/66 matched the same slices; fixed price 64219.26666666667. Six rows were unchanged except `exit_price`, `exit_fill_delta`, `exit_signal_fill_delta` and `haircut_cost_usdt`, with the latter verified against notional; equity bytes were identical. Net -14.245571905351937; funding -0.066505205352. The adapter changed from ambiguous to accepted; this is not an MC verdict. Job67, a corrected fresh 38-day comparison, is in flight. Separate isolated review of T6 and T7 remains pending.
