@@ -1,3 +1,5 @@
+import copy
+
 import pytest
 
 from backend.api import generator_routes
@@ -24,6 +26,42 @@ async def test_rejected_receipt_projects_verified_replay_metrics(monkeypatch):
     assert row["result_class"] == "SCREENING"
     assert result["attempts"][0]["receipt"]["reason"] == "insuficiente"
     assert result["candidate"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt,expected_reason,expect_metrics", [
+    ({"accepted": False, "error": "ArtifactVerificationError", "message": "fresh result is not VALIDATED"}, "El resultado fresco no está VALIDATED.", False),
+    ({"accepted": False, "error": "ArtifactVerificationError", "message": "fresh result is not VALIDATED", "metrics": {"profit_factor": 9, "total_trades": 9}}, "El resultado fresco no está VALIDATED.", False),
+    ({"accepted": False, "error": "OtherError", "message": "private exception text", "reason": "private exception text"}, "No se pudo verificar el Replay fresco.", False),
+    ({"accepted": False, "error": "ArtifactVerificationError", "message": "private exception text"}, "No se pudo verificar el Replay fresco.", False),
+    ({"accepted": False, "reason": "insuficiente", "metrics": {"profit_factor": 2}}, "insuficiente", True),
+])
+async def test_rejected_receipt_safe_reason_and_unchanged_attempt(monkeypatch, receipt, expected_reason, expect_metrics):
+    attempt = {"run_id": "run", "rank": 1, "strategy_id": 7, "status": "REJECTED", "receipt": receipt}
+    original = copy.deepcopy(attempt)
+
+    class Storage:
+        async def get_milestone(self, run_id): return {"state": "VALIDATING"}
+        async def get_run_config_dict(self, run_id): return {}
+        async def get_llm_run_config(self, run_id): raise KeyError(run_id)
+        async def get_run_iterations(self, run_id): return []
+        async def get_shortlist(self, run_id): return [{"run_id": run_id, "rank": 1, "strategy_id": 7, "yaml_sha256": "a" * 64}]
+        async def get_validation_attempts(self, run_id): return [attempt]
+        async def get_validated_candidate(self, run_id): return None
+        async def get_strategy_detail(self, strategy_id): return {}
+
+    monkeypatch.setattr(generator_routes, "_storage", Storage())
+    result = await generator_routes.get_screening_milestone("run")
+    row = result["shortlist"][0]
+    assert row["replay_reason"] == expected_reason
+    assert row["replay_status"] == "REJECTED"
+    assert row["replay_metrics"] == ({"profit_factor": 2} if expect_metrics else {})
+    assert row["replay_pf"] == (2 if expect_metrics else None)
+    assert row["replay_trades"] is None
+    assert row["result_class"] == "SCREENING"
+    assert result["candidate"] is None
+    assert result["attempts"] == [original]
+    assert attempt == original
 
 
 @pytest.mark.asyncio
@@ -69,7 +107,7 @@ async def test_latest_attempt_identity_and_direct_metrics_preserved(monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("latest", [
-    {"rank": 1, "strategy_id": 8, "status": "REJECTED", "receipt": {"metrics": {"profit_factor": 2, "total_trades": 3}}},
+    {"rank": 1, "strategy_id": 8, "status": "REJECTED", "receipt": {"accepted": False, "error": "ArtifactVerificationError", "message": "fresh result is not VALIDATED", "metrics": {"profit_factor": 2, "total_trades": 3}}},
     {"rank": 1, "strategy_id": 7, "status": "RUNNING"},
     {"rank": 1, "strategy_id": 7, "status": "REJECTED", "receipt": {"metrics": {"profit_factor": 2}, "verified_receipt": {"metrics": {"profit_factor": 3}}}},
     {"rank": 1, "strategy_id": 7, "status": "REJECTED", "receipt": {"verified_receipt": {"metrics": {"profit_factor": "bad", "total_trades": True}}}},
@@ -89,4 +127,5 @@ async def test_invalid_or_newer_attempt_never_reuses_old_evidence(monkeypatch, l
     row = (await generator_routes.get_screening_milestone("run"))["shortlist"][0]
     assert row["replay_pf"] is None
     assert row["replay_trades"] is None
+    assert row["replay_reason"] is None
     assert not row["replay_metrics"]

@@ -3926,7 +3926,10 @@ async def get_screening_milestone(run_id: str) -> dict:
         ) and (item.get("run_id") is None or item["run_id"] == run_id)
         receipt = attempt.get("receipt") if identity_ok and attempt.get("status") in ("ACCEPTED", "REJECTED") else None
         metrics = {}
-        if isinstance(receipt, dict):
+        invalid_fresh_result = (isinstance(receipt, dict)
+            and receipt.get("error") == "ArtifactVerificationError"
+            and receipt.get("message") == "fresh result is not VALIDATED")
+        if isinstance(receipt, dict) and not invalid_fresh_result:
             direct = receipt.get("metrics")
             verified = receipt.get("verified_receipt")
             nested = verified.get("metrics") if isinstance(verified, dict) else None
@@ -3955,7 +3958,19 @@ async def get_screening_milestone(run_id: str) -> dict:
         projected["replay_trades"] = trades if type(trades) is int and trades >= 0 else None
         projected["replay_metrics"] = metrics
         projected["replay_status"] = attempt.get("status") if identity_ok else None
-        projected["replay_reason"] = receipt.get("reason") if isinstance(receipt, dict) and attempt.get("status") == "REJECTED" else None
+        reason = None
+        if isinstance(receipt, dict) and attempt.get("status") == "REJECTED":
+            if receipt.get("error"):
+                if (receipt.get("accepted") is False
+                        and receipt.get("error") == "ArtifactVerificationError"
+                        and receipt.get("message") == "fresh result is not VALIDATED"
+                        and not receipt.get("reason")):
+                    reason = "El resultado fresco no está VALIDATED."
+                else:
+                    reason = "No se pudo verificar el Replay fresco."
+            else:
+                reason = receipt.get("reason")
+        projected["replay_reason"] = reason
         projected["id"] = int(item["strategy_id"])
         projected["canonical_yaml_sha256"] = item["yaml_sha256"]
         projected["result_class"] = (
