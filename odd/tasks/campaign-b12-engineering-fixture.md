@@ -17,11 +17,11 @@ Status: active
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
 - T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7) Risk items: 1 and 3. Route: dedicated fix; blocked on independent confirmation; commit: pending (separate commit).
-- T2 [in progress] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6, S9) Route: parent CLI; r2 preserved at CRIBADO_PASSED, r3 authorized under L16 conditions; commit: pending.
-- T6 [in progress] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Route: separate worktree; commit: pending.
-- T7 [done] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Independent T7 review MET; commit: `2e3b5572` in `fix/campaign-blocking-run-lifecycle`.
-- T3 [pending] Verify uncovered integration paths and recovery. (S5, S6) Route: integration tests; synthetic probe from CRIBADO_PASSED, reopen API partial (`448fcc67`); commit: pending.
-- T4 [pending] Verify presentation and document evidence. (S5, S6) Route: fixture QA; synthetic tooling (`6238bf83`) and parent browser rerun only; commit: pending.
+- T2 [done] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6, S9) Route: parent CLI; real r3 run stopped as required at terminal rejection (L23); r2 preserved at CRIBADO_PASSED.
+- T6 [done] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Commit: `216b4f00`, integrated as `013681f7`; recheck evidence in L17.
+- T7 [done] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Independent T7 review MET; commit: `2e3b5572` in `fix/campaign-blocking-run-lifecycle`, integrated as `cbafeb12`.
+- T3 [pending] Verify uncovered integration paths and recovery. (S5, S6) Route: integration tests; synthetic scope validated (L18), not evidence of real producers; commit: `3e04968b`.
+- T4 [done] Verify bounded presentation QA and document evidence. (S5, S6) Route: fixture QA; r2 commit `09f27caf`, r3 test tooling commit `a36324f5` (439 added lines); evidence and UI limitation in L24.
 
 ## Log
 
@@ -128,3 +128,57 @@ T6's initial independent review found a blocker: cleanup failure allowing retry.
 ### L16 — New corrected-engine campaign decision
 
 «Nueva campaña con el motor corregido (recomendado)» «Autorizás `b12-engfix-r3` / `b12-engfix-long-r3` en otra base protegida, con la misma configuración 2a4e4cde…, YAML 15e17997… y parámetros 7423232b… (DSR 0,95). Repetir desde optimización tras verificar las correcciones. Preservar r2. Sin OOS, promoción ni órdenes.»
+
+### L17 — Integrated lifecycle and runtime identity
+
+T6 is done in `216b4f00`, integrated as `013681f7`; T7 was integrated as `cbafeb12`. The T6 recheck passed 112 tests and six independent probes; the prior baseline had four failed and two passed. Persisted `cleanup_unconfirmed` prevents a replacement claim after wrapper and owner death; a clean timeout permits retry. The probes used sequential real Windows children.
+
+The r3 runtime is `013681f7` plus the existing uncommitted T5 product diff. `git diff -- backend_nautilus/approval/true_wfo_checkpoint.py backend_nautilus/campaign/machine.py | sha256sum` = `73c76867a206050c435398eeec2723a2b2c354be656212a32f409bb07729c8ab`. T5 remains independently unverified under L10.
+
+### L18 — r3 progress and synthetic integration scope
+
+r3 job75 verified the exact approved binding and preflight; job74 passed 112 integration tests. Job76 is running optimization: its first real `RUNNING` state verified the owner/child relationship and age 14476 ms. Job77 frontend passed 187 tests across 27 files.
+
+T3 synthetic scope was validated using existing `448fcc67` and new `test_campaign_engineering_post_mc.py` (parent: 2 passed): temporary synthetic receipts for scenarios ROBUST and latency PASS/FAIL, reopen transition hashes and no extra dispatch through `LATENCY_PASSED` or `CANDIDATE_REJECTED`, with no OOS. This is not evidence of real producers. Commit remains pending until r3 runtime is stable. T4 real UI verification was pending at this point; see L19.
+
+### L19 — Intermediate real r2 presentation
+
+The parent observed a real pre-Replay r2 SQLite backup with `quick_check` OK; six reader tests passed. API report, run-report and transitions returned HTTP 200 on the redacted r2 copy, with no performance claimed. The browser harness initially failed on a duplicate hash locator; after scoping it, the rerun passed for the real r2 `CRIBADO_PASSED` state, optimization winner, state, YAML, transition cells and unavailable performance offline. Vite was stopped. This is distinct from the synthetic HTTP 200/409 checks in L8.
+
+Intermediate T4 presentation is checked; r3 final presentation and campaign results remain pending. If reached, external operator scenarios and latency producers must be run separately per the runbook. No OOS.
+
+### L20 — r3 optimization and Cribado
+
+Job76 completed optimization in 42m34s: COMPLETE, PASS, winner `p0000`. All five metric hashes were verified. Both fresh Replay points had 77 trades, adjusted 280.95381718854253 and `max_drawdown_abs` 18.212369935351944; the full `p0000` ledger equals the corrected standalone. Engineering only, not promotion evidence.
+
+Job79 performed six individual transitions through `CRIBADO_PASSED`; all present gates PASS. Static and smoke were linked, not integrity reverified. `YAML_HASH_MATCH`, barrier and bindings were checked, and the T5 product diff was unchanged. Job80 launched fresh dual Replay; no verdict yet.
+
+### L21 — Fresh dual Replay
+
+Job80 completed fresh dual Replay in 36m41s: PASS, integrity checked and transition linked, with `YAML_HASH_MATCH` and barrier verified. Both models had 77 entries with identical times and prices, 63 TP1 and 14 SL each; all 77 exit prices and times differed. The native full ledger matches `p0000`; adjusted native 280.95381718854253 versus legacy 251.14592402854183. Engineering only, not promotion evidence.
+
+Job81 fixed WFO is running; no verdict recorded yet.
+
+### L22 — Fixed WFO
+
+Job-81 completed in 46m53s at `WFO_PASSED`; gate integrity, transition link, both artifact hashes, approved YAML and guard were verified. Each model had 3/3 positive internal validation windows within the approved IS, with 12/16/13 trades. Native results were 17.2493/75.8825/69.7156 USDT and legacy results were 12.2375/69.7055/72.4654 USDT. Engineering evidence only, not promotion evidence.
+
+Job-82 True WFO launched; no verdict yet.
+
+### L23 — True WFO terminal rejection
+
+Job82 completed in 30m35s: `true_wfo` FAIL, job COMPLETE and `CANDIDATE_REJECTED`. Integrity, transition, DB guard and YAML were verified; the copy `quick_check` was OK. The real run stopped as required at terminal rejection.
+
+All three first-train Cribado points had 16 trades; only mandatory `p0000` Replay was VALIDATED, with 16 trades below the approved 20 despite +76.4338 adjusted. See `optimization_policy.py:158–187` and `true_wfo.py:299–327`. Folds 2/3 `p0000` had 25/27 train and 10/12 forward trades per model. The missing first winner makes both model aggregates INCONCLUSIVE and the overall verdict FAIL; DSR .934984 was not the cause.
+
+Fourteen selection and six validation dispatch outcomes were PASS (accepted executions, not campaign verdicts); nine train/forward and three first-screen metric hashes were checked. This is not T5 independent certification. No retry, promotion or OOS.
+
+Delivery review burden is approximately 18k lines across 129 commits. Preserve slice boundaries for the delivery decision; no publishing.
+
+### L24 — Bounded r3 presentation QA
+
+On isolated real r3 redacted data, three GETs returned HTTP 200 and 13 reader checks passed after resolving 409 harness-only provenance reads via an exact caller/window/path guard. Chromium offline PASS, with performance blocked; Vite was stopped. Confirmed `CANDIDATE_REJECTED`, FAIL with no first-fold winner, `p0000` in each of the latter two folds, 14 selection trials, eight DB-wide validation runs (six True WFO), 22 returns and DSR 0.9350. No live or OOS.
+
+UI limitation: the first fold shows FAIL and unavailable but does not expose 16 versus 20; that cause was determined separately from evidence. T4 bounded presentation QA is done in `a36324f5` (439 added lines of test tooling). T5 and the prior integrated verifier remain blocked.
+
+Current slice boundary: 18412 authored lines across 130 commits as of `a36324f5`. Preserve slice boundaries for delivery; no push.
