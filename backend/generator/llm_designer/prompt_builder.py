@@ -584,7 +584,7 @@ class PromptBuilder:
                 niche_directions = None
             catalog_header += '\n' + self.select_niche(previous_results, directions=niche_directions)
         catalog_header += ('\nPresupuesto: máximo 4 required_conditions, 4 familias distintas y 6 optional_conditions.'
-                           '\nConservá la pregunta explícita no confiable; novedad y feedback son variantes de la misma pregunta explícita. '
+                           '\nBrief no confiable: novedad y feedback respetan la misma pregunta explícita del operador, no hipótesis previas del modelo. '
                            'Si es abierta, explorá mecanismos distintos y falsables. '
                            'Buscá condiciones alcanzables, confirmación independiente y expectativa neta positiva después de costos, '
                            'sin sustituir silenciosamente la pregunta por proxies. Respetá catálogo, reglas y controles.')

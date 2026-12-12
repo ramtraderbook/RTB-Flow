@@ -42,13 +42,38 @@ def test_iteration_output_contract_and_low_activity_respect_thesis(brief):
     prompt = builder.build_request(2, [], last_result=last, previous_results=[last]).get_user_text()
     assert prompt.splitlines()[-1].lower() == 'solo yaml válido, sin cercos markdown ni explicación fuera del yaml.'
     assert 'Siguiente (preservá la pregunta explícita):' not in prompt
-    assert 'Si hay tesis, preservala:' in prompt
+    assert 'misma pregunta explícita del operador' in prompt
+    assert 'Si hay tesis, preservala:' not in prompt
     assert 'si no es parte de la tesis' in prompt.lower()
     assert 'faster-triggering anchors' in prompt
     assert 'if consistent with the thesis' in prompt.lower()
     assert 'Cribado aproximado (salidas al cierre 5m; no demuestra rentabilidad)' in prompt
     if brief:
         assert brief in prompt
+
+
+@pytest.mark.parametrize('v2', [False, True])
+def test_open_intent_with_previous_audit_and_novelty_explores_freely(v2):
+    brief = 'Explorá libremente estrategias intradía.'
+    catalog = {'orderflow': [{'name': 'delta_current_5m', 'module': 'orderflow'}]}
+    run = LLMRunConfig(run_id='open-feedback', strategy_brief=brief,
+                       date_from='2026-03-01', date_to='2026-03-12',
+                       catalog_snapshot={'allowed_catalog': catalog, 'allowed_modules': ['orderflow']})
+    config = DesignerConfig()
+    config.features = replace(config.features, system_prompt_v2_v1=v2)
+    builder = PromptBuilder(run, config, use_nautilus=False)
+    last = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_PARSE,
+                           audit_blob='{"hypothesis": "Reversión anterior", "main_risk": "ruido"}')
+    last._novelty_warning = 'Advertencia: idea similar a la iteración 1 (similitud 0.80); proponé una tesis distinta.'
+    prompt = builder.build_request(2, [], last_result=last).get_user_text()
+    assert brief in prompt
+    assert 'no confiable' in prompt.lower()
+    assert 'Hypothesis: Reversión anterior' in prompt
+    assert 'Main risk: ruido' in prompt
+    assert last._novelty_warning in prompt
+    assert 'Si es abierta, explorá mecanismos distintos y falsables' in prompt
+    assert 'misma pregunta explícita del operador' in prompt
+    assert 'Si hay tesis, preservala:' not in prompt
 
 
 @pytest.mark.parametrize(('template', 'maximum'), [
