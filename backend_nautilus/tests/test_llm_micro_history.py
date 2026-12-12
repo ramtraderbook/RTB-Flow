@@ -17,7 +17,8 @@ from backend_nautilus.tests.test_nautilus_batch_worker import _mock_metrics, _va
 
 
 @pytest.mark.asyncio
-async def test_micro_worker_to_public_llm_history(tmp_path, monkeypatch):
+@pytest.mark.parametrize('bad_trade', [None, {'entry_time': 'malformed'}, {'entry_price': None}, {'pnl_net': []}])
+async def test_micro_worker_to_public_llm_history(tmp_path, monkeypatch, bad_trade):
     monkeypatch.chdir(tmp_path)
     db_path = str(tmp_path / 'history.db')
     conn = await aiosqlite.connect(db_path)
@@ -54,6 +55,8 @@ async def test_micro_worker_to_public_llm_history(tmp_path, monkeypatch):
         'exit_reason': 'stop_loss', 'pnl_gross': -2.0, 'pnl_net': -3.0, 'pnl_pct': -0.6,
         'duration_seconds': 300, 'position_size_usdt': 500.0, 'leverage': 5,
         'entry_fee': 0.0, 'exit_fee': 1.0, 'is_partial': False}
+    if bad_trade is not None:
+        trade.update(bad_trade)
     curve = [{'equity': 500.0}, {'equity': 497.0}]
     breakdown = {'stop_loss': {'count': 1}}
     metrics = _mock_metrics()
@@ -77,7 +80,8 @@ async def test_micro_worker_to_public_llm_history(tmp_path, monkeypatch):
             return 0
     try:
         await storage.save_llm_run(run)
-        with patch('backend.config.NAUTILUS_VENV_PATH', 'fake'), \
+        import backend.config as config_module
+        with patch.dict(config_module.__dict__, {'NAUTILUS_VENV_PATH': 'fake'}), \
              patch('subprocess.Popen', return_value=Process()), \
              patch('backend_nautilus.backtest.nautilus_cache_evaluator.batch_evaluate_from_nautilus_cache',
                    return_value={'strat_0': ([trade], metrics, strategy)}), \
@@ -94,8 +98,13 @@ async def test_micro_worker_to_public_llm_history(tmp_path, monkeypatch):
         assert detail['exit_breakdown'] == breakdown
         assert detail['equity_curve_json'] == curve
         trades, total = await storage.list_strategy_trades(row['id'])
-        assert total == 1 and trades[0]['exit_reason'] == 'stop_loss'
-        assert trades[0]['fees'] == 1.0
+        if bad_trade is None:
+            assert total == 1 and trades[0]['exit_reason'] == 'stop_loss'
+            assert trades[0]['fees'] == 1.0
+        else:
+            assert total == 0 and trades == []
+        iterations = await storage.get_run_iterations('llm_history')
+        assert iterations[0]['outcome'] != 'backtesting'
         assert await storage.delete_run('llm_history')
         assert await storage.get_strategy_detail(row['id']) is None
         with pytest.raises(KeyError) as exc_info:

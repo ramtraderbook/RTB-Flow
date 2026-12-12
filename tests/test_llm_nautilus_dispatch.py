@@ -177,7 +177,8 @@ async def test_use_nautilus_true_spawns_worker_per_iteration(tmp_path, monkeypat
         "filter_failures": "[]", "equity_curve_json": "[]",
     })
 
-    with patch("backend.config.NAUTILUS_VENV_PATH", fake_python), \
+    import backend.config as config_module
+    with patch.dict(config_module.__dict__, {"NAUTILUS_VENV_PATH": fake_python}), \
          patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
 
         yaml_dict_local = {
@@ -218,7 +219,7 @@ async def test_micro_run_captures_bound_evidence_before_cleanup(tmp_path, monkey
     iterator = _make_iterator(True)
     micro_id = f"{iterator._run.run_id}__iter1"
     evidence = {"run_id": micro_id, "strategy_name": "test_strategy",
-                "trades": [{"entry_fee": 0.0, "exit_fee": 0.0}],
+                "trades": [{"entry_time": 1700000000000, "entry_price": 50000.0, "entry_fee": 0.0, "exit_fee": 0.0}],
                 "by_exit_reason": {"stop_loss": 0}}
     iterator._storage.get_first_strategy_row.return_value = {
         "run_id": micro_id, "strategy_name": "test_strategy",
