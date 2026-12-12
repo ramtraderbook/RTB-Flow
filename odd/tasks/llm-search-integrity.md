@@ -18,7 +18,7 @@ S3: “El siguiente objetivo es que el Generator produzca hipótesis más cohere
 - [x] T7 S1 — Worker: prevent paid milestone launch with a nonvalidatable historical holdout at preflight and admission, preserving validation rules and classic. Implementation 572db5f6; fixture verification at 8555830a; relative-root fix b33ed528 and test commit b87c5430. Independent recheck remains T6.
 - [x] T6 S1/S2 — Independent verifier and regression. (local verification done; evidence commit e46df355)
 - [x] T8 S3 — Worker: shared prompt quality plus docs and tests. (local implementation 0c50177d)
-- [ ] T9 S3 — Verification. (job115 and independent review pending)
+- [x] T9 S3 — Verification. (local; commits 4393ce79 and 8ab188ed)
 
 ## Constraints
 
@@ -26,7 +26,7 @@ No historical writes, cache hash changes, relaxations, real orders, services, de
 
 ## Risk
 
-Items 1, 3, 4. Item 3: shared paths and shared prompt. Item 1: persistence if applicable.
+Items 1, 3, 4. Item 3: shared paths and shared prompts, independently verified. Item 1: persistence if applicable.
 
 ## Log
 
@@ -50,3 +50,6 @@ L17: Independent recheck frozen e46df355 versus e459c06c: four probes changed fr
 L18: “ok acepto, continua!” then “El siguiente objetivo es que el Generator produzca hipótesis más coherentes, diversas y
  operables, sin aumentar el gasto ni relajar los filtros de rentabilidad.... esto va en general? sin importar que sea classic o milestone?” then “ok continua”. Decision: shared LLM guidance across providers, Classic & Milestone; explicit question preserved across iterations, autonomous exploration for open input, feasibility/novelty, costs and feedback under current constraints. No hard gate or claim generation empirically improved.
 L19: S3 previous 40 baseline tests passed (probe e459c06c identical generator/llm/tests files versus d449bb5e); 8 new tests failed on old code. Initial request measurement grew 102–119 tokens; subsequent catalog precedence regression job114: 1 failed, 47 passed; restored exact catalog precedence, parent 14 passed. Preflight estimate chars//4 synthetic two-key catalog (Classic/Milestone windows, v1/v2, open/explicit, first and PF<1, with/without novelty + audit) reduced first by 66 and iterations by 17–23; same system IDs. No additional calls. Not real billed amounts nor proof of output quality. T9 pending job115 and independent review. Risk item 3.
+L20: Job115 48 focused passed but broad 2 failed, 2789 passed, 1 skipped (PF feedback literal, LONG/SHORT rounding boundary); 4393ce79 fixed both, YAML qualifier and low activity; job116 2793 passed, 1 skipped, 1 warning before last correction. Independent 34 tests & 120 requests per version still saw prior model thesis confusing open brief. 8ab188ed fixes operator scope; new tests 4 failed, 8 passed on 4393ce79 → 12 passed; independent S3 met both lanes in 8 offline cases and 12 tests. Parent 32 estimates versus d449bb5e: −63 first, −11 to −21 iterations after removing intermediate +1. No billed measurement or provider quality proof. T9 final broad regression pending.
+L21: Deployed b7597214 A–E: 75 proposals, 59 screening, 37 financial + 18 activity rejected, 4 Fresh Replay, zero validated; USD 16.587106 separate from first 2.114608. 87 indicator names, 72 required Order Flow, no required technical but 8 effectively require technical via N of M. 8 direction discrepancies confined to fail_validate. A/D none; B #3221 and C #3256/#3244 EXPERIMENTAL missing holdout OI, positive C diagnostics not proof; E #3321 6 trades, PF haircut 0.29955, adjusted −6.52 rejected. No new searches; fixes local.
+L22: Job-117 final regression at 8ab188ed: backend/tests/generator backend/tests/test_generator_nautilus_preflight.py tests exit 0; 2795 passed, 1 existing R02 skip (tests/test_semantic_validator.py:551), 1 pytest fixture deprecation warning. Risk item 3: shared prompts, independently verified. Local only.
