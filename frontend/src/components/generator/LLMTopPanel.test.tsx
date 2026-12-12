@@ -81,6 +81,45 @@ describe('shortlist actions', () => {
     expect(screen.queryByRole('button', { name: '← Volver a resultados' })).not.toBeInTheDocument()
   })
 
+  it('shows rejected bounded Replay metrics without replacing the rejection', async () => {
+    const row = { ...candidate, replay_pf: 0, replay_trades: 0 }
+    render(<LLMTopPanel topResults={[candidate]} milestoneStatus={{ shortlist: [row], attempts: [{ rank: 1, status: 'REJECTED', receipt: { reason: 'insuficiente', verified_receipt: { metrics: { profit_factor: 1.2, profit_factor_haircut: 0, total_trades: 0 } } } }] }} />)
+    expect(screen.getByText('insuficiente')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Ver detalle de Alpha' }))
+    const evidence = await screen.findByRole('region', { name: 'Replay Nautilus (fresco)' })
+    expect(evidence).toHaveTextContent('PF Replay: 1,20')
+    expect(evidence).toHaveTextContent('Trades Replay: 0')
+    expect(evidence).toHaveTextContent('PF ajustado por costes / haircut: 0,00')
+    expect(evidence).toHaveTextContent('Veredicto milestone: Rechazada · insuficiente')
+  })
+
+  it('uses the server projection even when an old receipt conflicts', async () => {
+    const row = { ...candidate, replay_status: 'REJECTED', replay_reason: 'servidor', replay_metrics: { profit_factor: 0, total_trades: 0 }, replay_pf: 0 }
+    render(<LLMTopPanel topResults={[candidate]} milestoneStatus={{ shortlist: [row], attempts: [{ rank: 1, status: 'ACCEPTED', receipt: { metrics: { profit_factor: 9 } } }] }} />)
+    expect(screen.getByText('servidor')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Ver detalle de Alpha' }))
+    const evidence = await screen.findByRole('region', { name: 'Replay Nautilus (fresco)' })
+    expect(evidence).toHaveTextContent('PF Replay: 0,00')
+    expect(evidence).toHaveTextContent('Veredicto milestone: Rechazada')
+  })
+
+  it('treats null projection as authoritative over old rejected receipts', async () => {
+    const row = { ...candidate, replay_status: null, replay_reason: null, replay_metrics: null, replay_pf: null, replay_trades: null }
+    render(<LLMTopPanel topResults={[candidate]} milestoneStatus={{ shortlist: [row], attempts: [{ rank: 1, status: 'REJECTED', receipt: { reason: 'viejo', metrics: { profit_factor: 9 } } }] }} />)
+    expect(screen.queryByText('viejo')).not.toBeInTheDocument()
+    expect(within(screen.getByRole('table')).getByText('Lista corta')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Ver detalle de Alpha' }))
+    const evidence = await screen.findByRole('region', { name: 'Replay Nautilus (fresco)' })
+    expect(evidence).toHaveTextContent('PF Replay: —')
+    expect(evidence).not.toHaveTextContent('9,00')
+  })
+
+  it('does not attach a foreign strategy rejection at the same rank', () => {
+    render(<LLMTopPanel topResults={[candidate]} milestoneStatus={{ attempts: [{ rank: 1, strategy_id: 43, run_id: 'run-a', attempt_no: 1, status: 'REJECTED', receipt: { reason: 'otra estrategia', metrics: { profit_factor: 8 } } }] }} />)
+    expect(screen.queryByText('otra estrategia')).not.toBeInTheDocument()
+    expect(within(screen.getByRole('table')).getByText('Lista corta')).toBeInTheDocument()
+  })
+
   it('explains absent API fields', () => {
     render(<LLMTopPanel topResults={[candidate]} />)
     expect(screen.getAllByTitle('no informado por la API').length).toBeGreaterThan(0)

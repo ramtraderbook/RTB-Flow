@@ -264,6 +264,7 @@ async def test_server_owned_progress_pure_get(monkeypatch):
             "direction": None, "profit_factor": None, "win_rate": None,
             "max_drawdown_pct": None, "total_trades": None, "fitness_score": None,
             "replay_pf": None, "replay_trades": None,
+            "replay_metrics": {}, "replay_status": None, "replay_reason": None,
         }],
         "attempts": [{"attempt_id": "attempt_1", "status": "RUNNING"}],
         "candidate": None, "downstream_calls": 0,

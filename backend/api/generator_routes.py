@@ -3915,11 +3915,62 @@ async def get_screening_milestone(run_id: str) -> dict:
         strategy = _sanitize_inf_metrics(strategy)
         for field in ("direction", "profit_factor", "win_rate", "max_drawdown_pct", "total_trades", "fitness_score"):
             projected[field] = strategy.get(field)
-        attempt = next((a for a in reversed(attempts) if a.get("rank") == item["rank"] and a.get("status") in ("ACCEPTED", "REJECTED") and isinstance(a.get("receipt"), dict)), None)
-        metrics = (attempt["receipt"].get("metrics") or {}) if attempt else {}
-        metrics = _sanitize_inf_metrics(metrics) if isinstance(metrics, dict) else {}
-        projected["replay_pf"] = metrics.get("profit_factor_haircut", metrics.get("profit_factor"))
-        projected["replay_trades"] = metrics.get("total_trades")
+        ranked = [a for a in attempts if a.get("rank") == item["rank"]]
+        if ranked and all(type(a.get("attempt_no")) is int for a in ranked):
+            attempt = max(ranked, key=lambda a: a["attempt_no"])
+        else:
+            attempt = ranked[-1] if ranked else None
+        identity_ok = bool(attempt) and all(
+            attempt.get(key) is None or attempt[key] == expected
+            for key, expected in (("strategy_id", item["strategy_id"]), ("run_id", run_id))
+        ) and (item.get("run_id") is None or item["run_id"] == run_id)
+        receipt = attempt.get("receipt") if identity_ok and attempt.get("status") in ("ACCEPTED", "REJECTED") else None
+        metrics = {}
+        invalid_fresh_result = (isinstance(receipt, dict)
+            and receipt.get("error") == "ArtifactVerificationError"
+            and receipt.get("message") == "fresh result is not VALIDATED")
+        if isinstance(receipt, dict) and not invalid_fresh_result:
+            direct = receipt.get("metrics")
+            verified = receipt.get("verified_receipt")
+            nested = verified.get("metrics") if isinstance(verified, dict) else None
+            if "verified_receipt" in receipt:
+                if isinstance(nested, dict) and ("metrics" not in receipt or direct == nested):
+                    metrics = nested
+            elif isinstance(direct, dict):
+                metrics = direct
+        # Only expose fields consumed by this DTO; receipt content is untrusted.
+        clean_metrics = {}
+        for key in ("profit_factor", "profit_factor_haircut"):
+            if key in metrics:
+                value = metrics[key]
+                if type(value) in (int, float) and not math.isnan(value) and value >= 0:
+                    clean_metrics[key] = _coerce_metric_scalar(value)
+                elif key == "profit_factor_haircut":
+                    # Presence of an invalid haircut must not fall back to raw PF.
+                    clean_metrics[key] = None
+        trades = metrics.get("total_trades")
+        if type(trades) is int and trades >= 0:
+            clean_metrics["total_trades"] = trades
+        metrics = clean_metrics
+        pf = metrics.get("profit_factor_haircut", metrics.get("profit_factor"))
+        trades = metrics.get("total_trades")
+        projected["replay_pf"] = pf if type(pf) in (int, float) and math.isfinite(pf) else None
+        projected["replay_trades"] = trades if type(trades) is int and trades >= 0 else None
+        projected["replay_metrics"] = metrics
+        projected["replay_status"] = attempt.get("status") if identity_ok else None
+        reason = None
+        if isinstance(receipt, dict) and attempt.get("status") == "REJECTED":
+            if receipt.get("error"):
+                if (receipt.get("accepted") is False
+                        and receipt.get("error") == "ArtifactVerificationError"
+                        and receipt.get("message") == "fresh result is not VALIDATED"
+                        and not receipt.get("reason")):
+                    reason = "El resultado fresco no está VALIDATED."
+                else:
+                    reason = "No se pudo verificar el Replay fresco."
+            else:
+                reason = receipt.get("reason")
+        projected["replay_reason"] = reason
         projected["id"] = int(item["strategy_id"])
         projected["canonical_yaml_sha256"] = item["yaml_sha256"]
         projected["result_class"] = (
