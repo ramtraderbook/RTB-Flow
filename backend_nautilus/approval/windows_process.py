@@ -168,21 +168,27 @@ class WindowsJobProcess:
             code = self._proc.poll()
             return code if self._job is None or self._job.active() == 0 else None
 
-    def wait(self) -> int:
+    def wait(self, *, on_heartbeat=None, heartbeat_interval_s=20) -> int:
         try:
+            next_heartbeat = (time.monotonic() + _budget(heartbeat_interval_s, "heartbeat_interval_s")
+                              if on_heartbeat is not None else None)
             while True:
                 with self._lock:
                     if self._broken:
                         raise self._broken
                     if self._job is None:
                         return self._proc.returncode
-                    if time.monotonic() >= self._deadline:
+                    now = time.monotonic()
+                    if now >= self._deadline:
                         raise subprocess.TimeoutExpired(self.args, self.run_timeout_s)
                     code = self.poll()
                     if code is not None:
                         self._job.close()
                         self._job = None
                         return code
+                if next_heartbeat is not None and now >= next_heartbeat:
+                    on_heartbeat()
+                    next_heartbeat = time.monotonic() + heartbeat_interval_s
                 time.sleep(0.01)
         except BaseException:
             self.terminate()

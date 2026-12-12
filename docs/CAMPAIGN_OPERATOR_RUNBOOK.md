@@ -176,6 +176,8 @@ Exit 0 significa invocación terminada, no PASS; 2 error; 3 BUSY; 4 PREFLIGHT_BL
 
 Solo libere tras comprobar independientemente que ningún hijo queda activo; la expiración del lease no prueba limpieza. Ante `cleanup_unconfirmed`, no relance a ciegas. La UI pierde el historial de jobs al reiniciar; los stage runs durables son la autoridad.
 
+Durante optimization, true WFO, smoke y reproducción semántica, el registro identifica el wrapper exterior contenido por PID y tiempo de creación; no identifica cada worker anidado. Mientras espera el árbol, el controlador renueva el heartbeat aproximadamente cada 20 segundos en el mismo hilo. Una identidad no verificable o limpieza incierta exige recuperación conservadora; un heartbeat o PID por sí solo no prueba que todo el árbol haya terminado. Esta observabilidad no repara ejecuciones históricas.
+
 Para activar OAT, incluya en el `params.json` usado por `approve-parameters`:
 
 ```json
