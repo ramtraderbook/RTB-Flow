@@ -27,9 +27,9 @@ Status: active
 - T7 [done] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Independent T7 review MET; commit: `2e3b5572` in `fix/campaign-blocking-run-lifecycle`, integrated as `cbafeb12`.
 - T3 [done] Verify uncovered integration paths and recovery within the validated synthetic scope. (S5, S6) Route: integration tests; synthetic scope validated (L18), not evidence of real producers; commit: `3e04968b`.
 - T4 [done] Verify bounded presentation QA and document evidence. (S5, S6) Route: fixture QA; r2 commit `09f27caf`, r3 test tooling commit `a36324f5` (439 added lines); evidence and UI limitation in L24.
-- T8 [in progress] Report verified train rejection reason and observed versus required count when proven, with API/UI tests and docs, using a runtime separate from r3. (S5, S6, S10) Route: bounded worker and parent checks; commit: pending.
-- T9 [pending] Prepare and precheck r4 real-history nonpromotable diagnostic under unchanged gates. (S1–S4, S10, S11) Route: bounded worker and parent checks; commit: pending.
-- T10 [pending] Run the real diagnostic only after owner approval of exact new bindings. (S5, S6, S11) Route: bounded worker and parent checks; commit: pending.
+- T8 [done] Report verified train rejection reason and observed versus required count when proven, with API/UI tests and docs, using a runtime separate from r3. (S5, S6, S10) Route: bounded worker and parent checks; commit: `d03ce852` on isolated branch `feat/campaign-b12-reasons`.
+- T9 [done] Prepare and precheck r4 real-history nonpromotable diagnostic under unchanged gates. (S1–S4, S10, S11) Route: bounded worker and parent checks; generator `745fdaab`, proposal helper `85cce4d5`; evidence in L27–L28.
+- T10 [pending] Run the real diagnostic only after owner approval of the exact new bindings in L27. (S5, S6, S11) Route: bounded worker and parent checks; commit: pending.
 
 ## Log
 
@@ -199,3 +199,19 @@ claro, pues continua:  Mi recomendación es corregir la explicación de los rech
  suficiente actividad en todas las ventanas, manteniendo intactos los criterios de aprobación.
 
 No new verifier attempts are authorized by this wording.
+
+### L26 — Rejection explanation and r4 precheck
+
+T8 is done in `d03ce852` on isolated branch `feat/campaign-b12-reasons`. The public synthetic `/report` covered positive PnL with 16 versus 20 and absence of a reason for PnL-only rejection; 170 pytest passed with one warning. The parent differential checked the old/new verified panel on seven cases: six projections were identical after removing the additive field; 189 Vitest passed. Frozen r3 was not recertified under another source identity.
+
+Job85: r4 fixture `65d860c4`, actual Cribado 223 signals. Fixed-window counts: 59/18, 48/73, 57/55; true-WFO counts: 42/15, 43/12, 38/39. No PnL was used. A more balanced alternative is being explored; no configuration is approved.
+
+### L27 — Balanced r4 proposal
+
+T9 generator `745fdaab`; proposal helper `85cce4d5`; balanced output `results/b12-engineering/r4/balanced`. Job86 produced 133 real Cribado signals (no economics): fixed counts 38/18, 41/31, 39/32; true-WFO counts 25/15, 32/12, 34/21. Jobs 87/89/90 fresh standalone native one-day runs had three identical entries and distinct TP prices across .54/.55/.56 for all three; YAML hashes were verified. Job88 standalone 38-day run is pending.
+
+Only proposed parameter changes versus r3: optimization/OAT axis `take_profit.value` ±.01; empty `parameters` preserved, brief logic updated. Proposed, not approved: config `558f84bb8eaa651c57e30063a91f4422e85d0140de79566beadbad52ed7c71ba`, YAML `f9956cdc5f96fea78f608f13bce5e7fc9f5469cbebc24aa5116b8519ddd9e350`, params `06fd8b29604bd4d2420651aede86b80f4c985604eb3c89eea4b0ab949960724a`.
+
+### L28 — Standalone r4 precheck
+
+Job88 standalone 38-day native Replay completed in 17m51s, VALIDATED, with matching YAML hash. It produced 133 closed rows: 125 TP1 and 8 SL; each gross reconciled. The adapter accepted the rows; this is not an MC verdict. Counts in L27 were confirmed across 12 internal segments in one continuous Replay, not independent fold runs. The initial diagnostic used milliseconds; actual native `entry_time` is in nanoseconds, and the checking was corrected. No edge or campaign verdict is established.
