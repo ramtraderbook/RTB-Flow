@@ -3960,17 +3960,35 @@ async def get_screening_milestone(run_id: str) -> dict:
             direct = receipt.get("metrics")
             verified = receipt.get("verified_receipt")
             nested = verified.get("metrics") if isinstance(verified, dict) else None
-            if "verified_receipt" in receipt:
+            source = verified if "verified_receipt" in receipt else receipt
+            bound = "expected_binding" in attempt or (isinstance(source, dict) and "expected_binding_sha256" in source)
+            binding_ok = not bound
+            if bound:
+                from backend_nautilus.api.fresh_run_artifacts import _json_hash
+                from backend.generator.screening_priority import canonical_yaml_sha256
+                binding = attempt.get("expected_binding")
+                try:
+                    yaml_hash = binding.get("yaml_sha256") if isinstance(binding, dict) else None
+                    yaml_content = strategy.get("yaml_content")
+                    binding_ok = (isinstance(source, dict) and isinstance(yaml_hash, str)
+                        and yaml_hash == item.get("yaml_sha256")
+                        and (yaml_content is None or canonical_yaml_sha256(yaml_content) == yaml_hash)
+                        and source.get("expected_binding_sha256") == _json_hash(binding))
+                except (TypeError, ValueError):
+                    binding_ok = False
+            if binding_ok and "verified_receipt" in receipt:
                 if isinstance(nested, dict) and ("metrics" not in receipt or direct == nested):
                     metrics = nested
-            elif isinstance(direct, dict):
+            elif binding_ok and "verified_receipt" not in receipt and isinstance(direct, dict):
                 metrics = direct
         # Only expose fields consumed by this DTO; receipt content is untrusted.
         clean_metrics = {}
         for key in ("profit_factor", "profit_factor_haircut"):
             if key in metrics:
                 value = metrics[key]
-                if type(value) in (int, float) and not math.isnan(value) and value >= 0:
+                if value == "Infinity":
+                    clean_metrics[key] = value
+                elif type(value) in (int, float) and not math.isnan(value) and value >= 0:
                     clean_metrics[key] = _coerce_metric_scalar(value)
                 elif key == "profit_factor_haircut":
                     # Presence of an invalid haircut must not fall back to raw PF.
@@ -3981,7 +3999,7 @@ async def get_screening_milestone(run_id: str) -> dict:
         metrics = clean_metrics
         pf = metrics.get("profit_factor_haircut", metrics.get("profit_factor"))
         trades = metrics.get("total_trades")
-        projected["replay_pf"] = pf if type(pf) in (int, float) and math.isfinite(pf) else None
+        projected["replay_pf"] = pf if pf == "Infinity" or (type(pf) in (int, float) and math.isfinite(pf)) else None
         projected["replay_trades"] = trades if type(trades) is int and trades >= 0 else None
         projected["replay_metrics"] = metrics
         projected["replay_status"] = attempt.get("status") if identity_ok else None

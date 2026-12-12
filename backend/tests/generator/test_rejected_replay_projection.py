@@ -2,7 +2,42 @@ import copy
 
 import pytest
 
+from backend_nautilus.api.fresh_run_artifacts import _json_hash
+
 from backend.api import generator_routes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['foreign', 'missing', 'valid', 'infinity', 'invalid_haircut'])
+async def test_bound_rejected_evidence(monkeypatch, case):
+    binding = {'yaml_sha256': 'a' * 64, 'fidelity_gate_sha256': 'b' * 64}
+    digest = _json_hash(binding)
+    metrics = {'profit_factor': 3.1, 'profit_factor_haircut': 3, 'total_trades': 2}
+    if case == 'infinity':
+        metrics.update(profit_factor='Infinity', profit_factor_haircut='Infinity')
+    if case == 'invalid_haircut':
+        metrics['profit_factor_haircut'] = 'inf'
+    verified = {'accepted': True, 'result_class': 'VALIDATED', 'expected_binding_sha256': digest, 'artifact_hashes': {}, 'process_identity': {}, 'metrics': metrics}
+    if case == 'foreign': verified['expected_binding_sha256'] = _json_hash({**binding, 'yaml_sha256': 'c' * 64})
+    if case == 'missing': verified.pop('expected_binding_sha256')
+    attempt = {'run_id': 'run', 'strategy_id': 7, 'rank': 1, 'attempt_no': 1, 'status': 'REJECTED', 'expected_binding': binding, 'receipt': {'accepted': False, 'reason': 'fresh_replay_below_targets: trades 2 < 5', 'verified_receipt': verified}}
+    class Storage:
+        async def get_milestone(self, run_id): return {'state': 'VALIDATING'}
+        async def get_run_config_dict(self, run_id): return {}
+        async def get_llm_run_config(self, run_id): raise KeyError(run_id)
+        async def get_run_iterations(self, run_id): return []
+        async def get_shortlist(self, run_id): return [{'rank': 1, 'strategy_id': 7, 'yaml_sha256': 'a' * 64}]
+        async def get_validation_attempts(self, run_id): return [attempt]
+        async def get_validated_candidate(self, run_id): return None
+        async def get_strategy_detail(self, strategy_id): return {}
+    monkeypatch.setattr(generator_routes, '_storage', Storage())
+    result = await generator_routes.get_screening_milestone('run')
+    row = result['shortlist'][0]
+    assert row['replay_status'] == 'REJECTED'
+    assert row['result_class'] == 'SCREENING'
+    assert result['candidate'] is None
+    assert row['replay_trades'] == (None if case in ('foreign', 'missing') else 2)
+    assert row['replay_pf'] == ({'valid': 3, 'infinity': 'Infinity'}.get(case))
 
 
 @pytest.mark.asyncio
