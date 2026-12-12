@@ -301,6 +301,10 @@ Por cada iteración:
 > quedó retirada por diagnóstico inicial incorrecto, no como tarea pendiente.
 > Ver [corrección del hallazgo y evidencia](SCREENING_SELECTION_AUDIT.md).
 
+### Calidad de hipótesis compartida
+
+En Classic y Milestone, el prompt inicial y los siguientes orientan al modelo a conservar la pregunta explícita del operador como dato no confiable; ante intención abierta, a explorar mecanismos propios distintos y falsables. Piden condiciones alcanzables, confirmación independiente compatible y expectativa neta positiva después de costos, sin sustituir silenciosamente la pregunta por proxies. La novedad y el feedback se interpretan dentro de esa pregunta cuando existe. Es orientación, no garantía de adopción ni de edge; no modifica validadores, filtros, presupuesto ni aprobación.
+
 ### Límite de confianza del strategy brief
 
 `strategy_brief` expresa la intención del operador, pero es **input no confiable**. El helper `format_untrusted_strategy_brief()` lo representa dentro de un bloque XML escapado y repite el mismo contrato en el prompt inicial, cada iteración, los reintentos de reparación semántica, los runs reconstruidos desde SQLite y `LoopSummary.to_dict()`.
