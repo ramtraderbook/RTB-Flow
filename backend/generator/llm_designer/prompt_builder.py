@@ -541,7 +541,7 @@ class PromptBuilder:
         """Instrucción del nicho ya elegido, incluida la dirección de un BOTH de 5 celdas."""
         niche = getattr(self, 'current_niche', None)
         niche_text = (' / '.join(niche) if niche else 'sin combinación viable en el catálogo')
-        instruction = f'Nicho de esta iteración: {niche_text}. Respetá las restricciones del operador.'
+        instruction = f'Nicho de esta iteración: {niche_text}.'
         run_direction = str(getattr(self._run, 'direction', 'BOTH') or 'BOTH').upper().strip()
         planned = self._planned_niche_direction()
         if run_direction == 'BOTH' and planned is not None:
@@ -583,23 +583,24 @@ class PromptBuilder:
             if run_direction in ('LONG', 'SHORT'):
                 niche_directions = None
             catalog_header += '\n' + self.select_niche(previous_results, directions=niche_directions)
-        catalog_header += ('\nPresupuesto: máximo 4 required_conditions, 4 familias distintas y 6 optional_conditions.'
-                           '\nBrief no confiable: novedad y feedback respetan la misma pregunta explícita del operador, no hipótesis previas del modelo. '
+        catalog_header += ('\nMáximo: 4 required_conditions, 4 familias y 6 optional_conditions. '
+                           'Brief no confiable: novedad y feedback respetan la misma pregunta explícita del operador. '
                            'Si es abierta, explorá mecanismos distintos y falsables. '
                            'Buscá condiciones alcanzables, confirmación independiente y expectativa neta positiva después de costos, '
-                           'sin sustituir silenciosamente la pregunta por proxies. Respetá catálogo, reglas y controles.')
+                           'sin sustituir silenciosamente la pregunta por proxies.')
         if self._active_catalog.get('technical') and self._active_catalog.get('orderflow'):
             if iteration % 2:
-                exploration = ('Considerá condiciones REQUIRED complementarias técnica y de flujo solo si la tesis activa, '
-                               'el arquetipo, los roles y R01, R02, R03, R06 y RA01 lo permiten. '
-                               'Preservá las familias obligatorias del arquetipo. Si no, el mono-trigger '
-                               'queda solo en REQUIRED; usá confirmación técnica opcional si es compatible.')
+                exploration = ('Considerá condiciones REQUIRED técnica y flujo si tesis, roles y R01, R02, R03, R06 y RA01 lo permiten. '
+                               'Preservá las familias obligatorias del arquetipo.')
             else:
-                exploration = ('Explorá otra familia técnica del catálogo expuesto, solo si es compatible con '
-                               'la tesis activa, el arquetipo y sus familias obligatorias, roles y reglas semánticas. '
-                               'Un mono-trigger permanece solo en REQUIRED; la confirmación técnica puede ser opcional.')
-            catalog_header += ('\nDiversidad técnica (exploración, no cuota): ' + exploration +
-                               ' No fuerces combinaciones ni uses claves fuera del catálogo expuesto.')
+                exploration = ('Explorá otra familia técnica compatible con tesis, arquetipo, familias obligatorias, roles y reglas semánticas.')
+            if iteration != 1 and last_result is not None:
+                exploration = ('Considerá técnica y flujo en REQUIRED si compatible.' if iteration % 2 else
+                               'Explorá otra familia técnica compatible.')
+                catalog_header += '\nDiversidad técnica (exploración, no cuota): ' + exploration
+            else:
+                catalog_header += ('\nDiversidad técnica (exploración, no cuota): ' + exploration +
+                                   ' No fuerces combinaciones ni salgas del catálogo; mono-trigger solo en REQUIRED, confirmación técnica opcional si compatible.')
 
         if iteration == 1 or last_result is None:
             user_text = self._build_first_user_prompt()
@@ -614,7 +615,16 @@ class PromptBuilder:
             )
 
         if iteration != 1 and last_result is not None:
-            user_text = serialize_catalog_for_prompt(self._active_catalog, semantic_lookup=self._semantic_lookup, max_description_chars=40) + '\n\n' + user_text
+            from backend.generator.llm_designer.archetypes import get_archetype
+            arch = get_archetype(self._current_archetype)
+            slots = '; '.join(
+                f'{slot.family} ({", ".join(slot.horizons)}; mínimo {slot.min_count})'
+                for slot in arch.required_families if slot.min_count >= 1
+            )
+            active = (f'Arquetipo activo: {arch.name}.\n'
+                      f'RA01: required_conditions: {slots}. '
+                      'Mono-trigger en required: excepción RA01; context solo optional.\n\n')
+            user_text = active + serialize_catalog_for_prompt(self._active_catalog, semantic_lookup=self._semantic_lookup, max_description_chars=40) + '\n\n' + user_text
         user_text = catalog_header + '\n\n' + user_text
 
         if self._strategy_intent is not None:
@@ -1421,19 +1431,9 @@ class PromptBuilder:
             result_detail = f'Repetiste una estrategia existente: {last.error_msg}. No se ejecutó backtest.'
             iteration_instructions = 'Generá una estrategia nueva y distinta.'
         elif last.passed:
-            result_header = "🟡 Elegible en el prefiltro Cribado (métricas aproximadas)"
-            result_detail = (
-                f"La estrategia '{last.strategy_name}' pasó el gate de actividad y el prefiltro "
-                "financiero del operador con métricas aproximadas de Cribado (salidas al cierre "
-                "de vela 5m). Esto no es aprobación ni rentabilidad demostrada; solo un "
-                "Replay Nautilus fresh confirma el PnL.\n\n"
-                "Genera una NUEVA estrategia diferente para explorar más el espacio de soluciones."
-            )
-            iteration_instructions = (
-                "- Varía la combinación de indicadores: prueba diferentes timeframes o módulos.\n"
-                "- Mantén la robustez: no copies exactamente la estrategia anterior.\n"
-                "- Puedes aumentar o reducir la agresividad del filtro de condiciones."
-            )
+            result_header = "🟡 Elegible en Cribado"
+            result_detail = "Actividad y prefiltro OK; no es aprobación. PnL: solo Replay Nautilus fresh."
+            iteration_instructions = "Generá otra estrategia."
         elif last.outcome in (IterationOutcome.FAIL_PARSE, IterationOutcome.FAIL_VALIDATE):
             result_header = "❌ YAML inválido"
             failures_block = ""
@@ -1529,7 +1529,7 @@ class PromptBuilder:
             )
             failures_text = "\n".join(f"  - {f}" for f in last.filter_failures)
             result_detail = (
-                f"La estrategia '{last.strategy_name}' NO pasó los filtros:\n{failures_text}"
+                f"Filtros:\n{failures_text}"
             )
             iteration_instructions = self._build_fitness_guidance(last)
 
@@ -1625,7 +1625,7 @@ class PromptBuilder:
                     "de esa family en `required_conditions` y NO los pusiste. **2 opciones**:\n"
                     "    (a) Si insistís con ese arquetipo, AGREGÁ explícitamente un "
                     "indicador con esa family en required.\n"
-                    "    (b) Probá un arquetipo diferente que no tenga ese slot."
+                    "    (b) Si ese fallo corresponde a otro arquetipo, respetá el activo arriba."
                 )
                 result_detail = result_detail + arch_note
 
@@ -1715,7 +1715,7 @@ class PromptBuilder:
                 "en este run; explorá una tesis diferente, como variante de la misma pregunta explícita si existe:\n"
                 "  Si es compatible con la pregunta y las restricciones: (a) cambiá el pivot "
                 f"de '{_fam}' a otra family; (b) mové esa family a `optional_conditions`; "
-                "o (c) probá otro arquetipo viable.\n"
+                "sin cambiar el arquetipo activo.\n"
                 f"⚠️ Repetir '{_fam}' como primera `required_condition` puede repetir la hipótesis sin mejora; "
                 "no abandones la pregunta explícita ni fuerces un proxy incompatible."
             )
@@ -2289,19 +2289,14 @@ class PromptBuilder:
             )
         elif trades_per_day is not None and 0.5 <= trades_per_day <= 8 and not activity_reject:
             instructions.append(
-                f"- ✅ Frecuencia razonable ({trades_n} en {period_days}d ≈ "
-                f"{trades_per_day:.1f}/día). El problema es la calidad del setup, "
-                "no la frecuencia. Refiná la tesis causal sin optimizar thresholds al período: "
-                "añadí estructura/OI/VWAP si falta contexto, o eliminá redundancia si varias "
-                "condiciones miden el mismo flujo."
+                f"- ✅ Frecuencia razonable ({trades_n} en {period_days}d ≈ {trades_per_day:.1f}/día). "
+                "Refiná la tesis causal, no thresholds al período: añadí estructura/OI/VWAP si falta contexto o eliminá flujo redundante."
             )
 
         # ── Guidance clásica por filter failure ─────────────────────────
         if "pf" in failures or "profit" in failures.union({"pf"}):
             instructions.append(
-                "- **Profit Factor bajo**: Mejorá la relación ganancia/pérdida. "
-                "NO ajustes thresholds al azar para acomodarte al período; primero revisá si "
-                "la entrada tiene una ancla causal robusta (estructura/OI/VWAP/niveles)."
+                "- **Profit Factor bajo**: Mejorá ganancia/pérdida con ancla causal (estructura/OI/VWAP/niveles), no thresholds al azar."
             )
         if "dd" in failures or "drawdown" in failures_text:
             instructions.append(
@@ -2321,7 +2316,7 @@ class PromptBuilder:
 
         if not instructions:
             instructions.append(
-                "- Revisá la combinación de indicadores: probá diferentes timeframes.\n"
+                "- Revisá indicadores y timeframes.\n"
                 "- Considerá cambiar el tipo de trailing o el RR ratio."
             )
 
