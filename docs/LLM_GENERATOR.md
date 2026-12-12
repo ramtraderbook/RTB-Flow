@@ -166,11 +166,38 @@ polling cada 4s. Los eventos `llm_activity` llegan por WebSocket para actualizac
    direccional y estilo de salida (parcial o total, sujeto a las restricciones del
    operador). Se elige el menos usado con desempate determinístico por run y se guarda
    en `llm_audit_json.niche_v1` para reanudar; no usa resultados de validación.
+   En un run `direction=BOTH`, un nicho nuevo de 5 celdas fija una sola dirección
+   antes del planner. Esa dirección se mantiene en el planner, la ficha, el prompt
+   renderizado, el YAML, la reparación semántica y el `niche_v1` persistido, también
+   al rotar arquetipo o catálogo y al reanudar. No se realinea el nicho a una ficha
+   del lado opuesto. Sólo en ese nicho, una ficha o un YAML de otro lado se rechaza
+   como fallo de validación antes del Cribado y antes de un dry-run exitoso; no se
+   reescribe la dirección ni se tocan los gates financieros. LONG y SHORT fijos, y
+   un BOTH sin nicho viable, no usan ese rechazo previo: un dry-run sigue pudiendo
+   persistir SKIPPED aunque la reparación semántica cambie el lado, y el desajuste
+   ficha/YAML se sigue rechazando después, en el camino de Cribado, para todos los
+   carriles. El sorteo y el mandato que alterna la última dirección emitida siguen
+   sólo si no hay nicho viable (semántica legacy, LONG/SHORT al azar). Sin nicho
+   viable, una dirección de ficha de hipótesis sigue mandando el prompt de esa solicitud.
 5. El YAML final tiene un presupuesto de hasta 4 condiciones requeridas, 4 familias
    distintas y 6 opcionales. Familias sin clasificación semántica se cuentan por
    indicador base conservadoramente. La novedad compara los nombres base requeridos
-   mediante Jaccard, con solapamiento de familia/horizonte: coincidencia exacta se
-   rechaza con capa `novelty`, similitud ≥ 0,8 avisa en el siguiente feedback.
+   elegidos (no las claves ofrecidas en el prompt) mediante Jaccard, con solapamiento
+   de familia/horizonte: coincidencia exacta se rechaza con capa `novelty`, similitud
+   ≥ 0,8 avisa en el siguiente feedback. Por debajo de 0,8 no avisa. No ordena por
+   PnL ni WR de Cribado. Las opcionales no entran en la comparación.
+
+Límites vigentes de diversidad (no son aprobación ni ranking). Cada iteración ofrece
+hasta 250 claves por módulo: es exposición ofrecida, no lo que el modelo elige.
+Medición offline de este checkout sobre el catálogo efectivo por defecto
+(`general`/`orderflow`/`technical`, gate de Cribado, ventana sin liquidaciones):
+173 + 428 + 123 = 724 claves elegibles. `orderflow` no cabe en una iteración (250 de
+428); en 2 iteraciones la unión ofrecida cubre las 724 y, dentro de cada módulo, los
+conteos difieren como máximo en 1. Un fixture sintético de la misma forma (260/100/40)
+reproduce esa cobertura ofrecida y distingue un elegido de 4 nombres, que no es el
+slice ofrecido. Celdas históricas de 4 componentes no tienen dirección y no fijan el
+YAML. Un nicho nuevo de 5 celdas en `direction=BOTH` sí fija el lado: si el YAML o la
+ficha no coinciden, la iteración se rechaza antes del Cribado.
 6. El validador semántico mantiene sus reglas: mezclas de horizonte, redundancias,
    triggers usados como filtros, etc. La rotación no modifica la identidad de una
    solicitud explícita ni utiliza resultados de validación fuera de muestra. Cuando

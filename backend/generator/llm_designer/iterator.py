@@ -50,7 +50,7 @@ from backend.generator.llm_designer.models import (
 )
 from backend.generator.llm_designer.hypothesis import Issue, card_sha256, fingerprint_card
 from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
-from backend.generator.llm_designer.prompt_builder import PromptBuilder
+from backend.generator.llm_designer.prompt_builder import PromptBuilder, planned_niche_direction
 from backend.generator.llm_designer.response_parser import ResponseParser
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
@@ -1690,9 +1690,11 @@ class StrategyIterator:
             planner_catalog = filter_catalog_for_archetype(catalog, archetypes[0])
             result._catalog_exposure = [name for name, entry in planner_catalog.items() if planner._supported(name, entry)]
             self._active_budget_planner = planner
+            planned_direction = self._both_planned_direction()
             try:
                 planned = await planner.plan_brief(
-                    {'direction': self._run.direction, 'archetypes': archetypes, 'strategy_brief': self._run.strategy_brief},
+                    {'direction': planned_direction or self._run.direction, 'archetypes': archetypes,
+                     'strategy_brief': self._run.strategy_brief},
                     self._strategy_intent, catalog, self._prior_hypotheses,
                 )
             except BudgetReservationExhausted:
@@ -1751,6 +1753,21 @@ class StrategyIterator:
                     await self._persist_rejected(result, iteration, 'hypothesis_planner', result.error_msg, planner_details)
                 return result
             planned.card = bind_provenance(planned.card)
+            if planned_direction is not None and planned.card.direction != planned_direction:
+                result._planner_failure = True
+                result._planner_issue_messages = ['Direction is not allowed by the run']
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = 'hypothesis_planner: Direction is not allowed by the run'
+                result.latency_ms = (time.time() - t0) * 1000
+                await self._persist_iteration(result, iteration)
+                await self._persist_rejected(
+                    result, iteration, 'hypothesis_planner', result.error_msg,
+                    {'issues': [{'code': 'direction', 'severity': 'error', 'field': 'direction',
+                                 'message': 'Direction is not allowed by the run'}],
+                     'retry_count': planned.retry_count,
+                     'rejected_card': planned.card.model_dump(mode='json')},
+                )
+                return result
             result._hypothesis_card = {
                 'schema_version': 1, 'card': planned.card.model_dump(mode='json'),
                 'card_sha256': card_sha256(planned.card), 'fingerprint': fingerprint_card(planned.card, catalog),
@@ -1765,22 +1782,28 @@ class StrategyIterator:
                 return result
             hypothesis_kwargs['hypothesis_context'] = planner.serialize_card_for_strategy_prompt(planned.card)
             hypothesis_kwargs['archetype_prepared'] = True
-            hypothesis_kwargs['hypothesis_direction'] = planned.card.direction
+            hypothesis_kwargs['niche_already_selected'] = planned_direction is not None
+            if planned_direction is None:
+                hypothesis_kwargs['hypothesis_direction'] = planned.card.direction
         embedded_snapshot = None
         if (self._cfg.features.hypothesis_planner_v1 and self._cfg.planner_mode == 'embedded'
                 and self._cfg.features.structured_strategy_draft_v1):
             # M2.6 embedded: sin llamada previa; la ficha llega en la respuesta tipada y se
             # valida con el mismo snapshot que usa el planner separado.
-            archetype = self._prompt_builder.prepare_iteration(iteration, last_result, getattr(self, '_rejection_history', None))
-            self._prompt_builder.select_catalog(getattr(self, '_rejection_history', None))
+            rejection_history = getattr(self, '_rejection_history', None)
+            archetype = self._prompt_builder.prepare_iteration(iteration, last_result, rejection_history)
+            self._prompt_builder.select_catalog(rejection_history)
+            self._prompt_builder.select_niche(rejection_history)
+            planned_direction = self._both_planned_direction()
             allowed = set(self._prompt_builder.current_catalog_exposure)
             embedded_snapshot = {
-                'direction': self._run.direction,
+                'direction': planned_direction or self._run.direction,
                 'archetypes': [archetype],
                 'filtered_catalog': {name: value for name, value in self._get_semantic_catalog().items() if name in allowed},
                 'prior_fingerprints': list(self._prior_hypotheses), 'strategy_intent': self._strategy_intent,
             }
             hypothesis_kwargs['archetype_prepared'] = True
+            hypothesis_kwargs['niche_already_selected'] = planned_direction is not None
             if self._hypothesis_planner is None:
                 self._hypothesis_planner = HypothesisPlanner(self._provider)
             hypothesis_kwargs['hypothesis_context'] = self._hypothesis_planner.embedded_card_rules(embedded_snapshot)
@@ -2106,6 +2129,8 @@ class StrategyIterator:
             from backend.generator.nautilus_indicator_gate import _iter_condition_refs
             actual = {name for _, name in _iter_condition_refs(yaml_dict) if name}
             result._hypothesis_warnings = sorted(actual - set(hypothesis['card']['indicator_requirements']))
+        if await self._reject_planned_niche_direction(result, iteration, yaml_dict):
+            return result
 
         # Fix 3 — Registrar dirección de esta iter para el guard de diversidad
         try:
@@ -2453,6 +2478,10 @@ class StrategyIterator:
                     "[StrategyIterator] no se pudo persistir el rechazo del gate "
                     "iter=%d: %s", iteration, _pr_exc,
                 )
+            return result
+
+        # Dirección final, después del retry semántico y antes del éxito de dry-run o del Cribado.
+        if await self._reject_card_or_niche_direction(result, iteration, yaml_dict):
             return result
 
         # ── 4b. Dry-run: ahora sí saltar el backtest pesado ──────────────────
@@ -3607,6 +3636,43 @@ class StrategyIterator:
         strip = lambda data: {k: v for k, v in data.items() if k != 'provenance'}
         return strip(card.model_dump(mode='json')) == strip(bound['card'])
 
+    def _both_planned_direction(self) -> str | None:
+        """Dirección de un nicho nuevo de 5 celdas en un run BOTH; None si no aplica."""
+        if str(getattr(self._run, 'direction', '') or '').upper().strip() != 'BOTH':
+            return None
+        return planned_niche_direction(getattr(self._prompt_builder, 'current_niche', None))
+
+    async def _reject_planned_niche_direction(self, result: IterationResult, iteration: int,
+                                              yaml_dict: dict) -> bool:
+        """Rechaza un YAML de otro lado antes del Cribado. No reescribe la dirección."""
+        planned = self._both_planned_direction()
+        if planned is None:
+            return False
+        if str(yaml_dict.get('direction', '')).strip().upper() == planned:
+            return False
+        result.outcome = IterationOutcome.FAIL_VALIDATE
+        result.error_msg = 'hypothesis_direction_mismatch'
+        await self._persist_rejected(result, iteration, 'hypothesis_direction_mismatch', result.error_msg)
+        return True
+
+    async def _reject_card_or_niche_direction(self, result: IterationResult, iteration: int,
+                                              yaml_dict: dict) -> bool:
+        """Antes de dry-run, sólo un BOTH con nicho de 5 celdas bloquea otro lado.
+
+        LONG/SHORT fijos y BOTH sin nicho conservan el chequeo de ficha posterior
+        al dry-run: un dry-run no rechaza un desajuste introducido por la reparación.
+        """
+        if self._both_planned_direction() is None:
+            return False
+        hypothesis = getattr(result, '_hypothesis_card', None)
+        if isinstance(hypothesis, dict) and isinstance(hypothesis.get('card'), dict):
+            if str(yaml_dict.get('direction', '')).strip().upper() != hypothesis['card'].get('direction'):
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = 'hypothesis_direction_mismatch'
+                await self._persist_rejected(result, iteration, 'hypothesis_direction_mismatch', result.error_msg)
+                return True
+        return await self._reject_planned_niche_direction(result, iteration, yaml_dict)
+
     async def _bind_embedded_card(self, result: IterationResult, parse_result: Any, snapshot: dict,
                                   iteration: int, t0: float) -> bool:
         """planner_mode=embedded: valida la ficha de la misma respuesta; True si rechazó.
@@ -3619,6 +3685,10 @@ class StrategyIterator:
             self._hypothesis_planner = HypothesisPlanner(self._provider)
         issues = (self._hypothesis_planner.validate_card(card, snapshot) if card is not None else
                   [Issue(code='card_missing', severity='error', field='hypothesis_card', message='Embedded card missing')])
+        planned = self._both_planned_direction()
+        if card is not None and planned is not None and card.direction != planned:
+            issues = list(issues) + [Issue(code='direction', severity='error', field='direction',
+                                           message='Direction is not allowed by the run')]
         errors = [issue for issue in issues if issue.severity == 'error']
         if card is not None:
             # La procedencia la fija el run, nunca el modelo — también en fichas rechazadas.
