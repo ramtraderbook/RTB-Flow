@@ -16,6 +16,16 @@ YAML_SHA = '15e17997500f9c74478d88f62475436ea8bd3d5b442cf807d220ea22c149c601'
 REPO = Path(__file__).resolve().parents[2]
 SNAPSHOT = REPO / 'results/b12-engineering-ui/r2/snapshot.db'
 ROOTS = tuple(REPO / 'results/b12-engineering' / name for name in ('results', 'staging', 'inputs', 'proposal'))
+_NATIVE_INPUTS = frozenset(
+    ['Cargo.toml', 'Cargo.lock'] + [f'src/{name}.rs' for name in (
+        'absorption', 'aggressive', 'bar_stats', 'changepoint', 'cvd', 'delta',
+        'extras', 'flow_confluence', 'flow_ema', 'footprint', 'funding',
+        'general_accumulators', 'imbalance', 'level_rejection', 'lib',
+        'liquidation', 'net_positions', 'oi_signals', 'oi_tracker', 'price_levels',
+        'pynum', 'sweep', 'technical', 'trapped', 'velocity', 'volume_profile',
+        'vwap', 'vwap_multiperiod',
+    )]
+)
 
 
 class BoundaryError(ValueError):
@@ -68,14 +78,14 @@ def inspect_snapshot(db, roots):
 
 
 @contextlib.contextmanager
-def observe_reads(roots, repo):
+def observe_reads(roots, repo, extra_read=None):
     """Observe Python opens during GET; trusted code and imports are not sandboxed."""
     roots = tuple(Path(p).absolute() for p in roots)
     repo = Path(repo).absolute()
     original_open, original_io, original_os = builtins.open, io.open, os.open
     violations = []
 
-    def verify(path):
+    def verify(path, mode=None):
         if isinstance(path, int):
             return
         p = Path(os.fsdecode(path)).absolute()
@@ -84,18 +94,26 @@ def observe_reads(roots, repo):
         try:
             if any('oos' in part.casefold() for part in p.parts):
                 raise BoundaryError('reserved read')
+            if extra_read is not None and extra_read(path, mode):
+                return
             if p.suffix.lower() not in ('.py', '.pyc', '.pyd', '.dll'):
-                check_artifact(p, roots)
+                engine = repo / 'backend_nautilus/native/engine'
+                mmr = repo / 'backend_nautilus/backtest/data/binance_btcusdt_usdtm_mmr.json'
+                if (p == mmr or
+                    (p.is_relative_to(engine) and p.relative_to(engine).as_posix() in _NATIVE_INPUTS)):
+                    check_artifact(p, (p.parent,))
+                else:
+                    check_artifact(p, roots)
         except BoundaryError:
             violations.append(True)
             raise
 
     def open_builtin(file, *args, **kwargs):
-        verify(file)
+        verify(file, args[0] if args else kwargs.get('mode', 'r'))
         return original_open(file, *args, **kwargs)
 
     def open_io(file, *args, **kwargs):
-        verify(file)
+        verify(file, args[0] if args else kwargs.get('mode', 'r'))
         return original_io(file, *args, **kwargs)
 
     def open_os(file, flags, *args, **kwargs):
