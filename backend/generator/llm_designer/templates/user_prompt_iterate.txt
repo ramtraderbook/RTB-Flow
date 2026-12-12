@@ -15,7 +15,7 @@
 
 {iteration_instructions}
 
-**Recuerda — NAMING EXACTO**: solo usa indicadores de la lista ALLOWED INDICATORS del prompt inicial.
+**Recuerda — NAMING EXACTO**: si este mensaje incluye un catálogo ALLOWED INDICATORS actual, esa lista gobierna esta iteración por encima de las listas y ejemplos anteriores. Si no hay rotación, solo usa indicadores de la lista ALLOWED INDICATORS del prompt inicial.
 - Escribe el nombre COMPLETO incluyendo el timeframe: `delta_5m`, `volume_5m_regime`, `cvd_direction_15m`
 - NUNCA uses el campo `timeframe:` separado: el timeframe forma parte del nombre del indicador
 - NUNCA inventes nombres: si no aparece en ALLOWED INDICATORS, no existe en el sistema
