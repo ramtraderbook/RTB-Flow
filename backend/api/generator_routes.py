@@ -3570,8 +3570,9 @@ async def _start_llm_run_locked(
     # venv isolation from backend_nautilus is mandatory.
     if intent is None or intent.mode == "automatic":
         _get_nautilus_venv_python()
-        # Same cache-coverage preflight as AUTO/MANUAL: fail loud before spawn.
-        _ensure_nautilus_cache_coverage_or_400(
+        # Content loading can take minutes; retain the admission lock while it runs off-loop.
+        await asyncio.to_thread(
+            _ensure_nautilus_cache_coverage_or_400,
             run_config.date_from,
             run_config.date_to,
             imbalance_warmup_days=run_config.imbalance_warmup_days,
@@ -3696,7 +3697,8 @@ async def _start_llm_run_locked(
                 # prerequisite succeeds; otherwise a recoverable HTTP 400 would
                 # strand the run as in_progress without a worker.
                 _get_nautilus_venv_python()
-                _ensure_nautilus_cache_coverage_or_400(
+                await asyncio.to_thread(
+                    _ensure_nautilus_cache_coverage_or_400,
                     run_config.date_from,
                     run_config.date_to,
                     imbalance_warmup_days=run_config.imbalance_warmup_days,
