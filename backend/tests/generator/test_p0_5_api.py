@@ -199,6 +199,7 @@ async def test_milestone_status_projects_content_bound_shortlist_for_ui(
         "expected_binding_sha256": _json_hash(attempt["expected_binding"]),
         "metrics": {"profit_factor_haircut": 1.12, "profit_factor": 1.2, "total_trades": 8},
     }
+    receipt["receipt_sha256"] = _json_hash(receipt)
     await conn.execute("UPDATE fresh_validation_attempts SET receipt_json=? WHERE run_id=?", (json.dumps(receipt), run_id))
     await conn.execute("INSERT INTO llm_iterations (run_id, iteration, cost_usd, strategy_name, created_at) VALUES (?, ?, ?, 'test', '2026-01-01')", (run_id, 1, 0.125))
     await conn.execute("INSERT INTO llm_iterations (run_id, iteration, cost_usd, strategy_name, created_at) VALUES (?, ?, ?, 'test', '2026-01-01')", (run_id, 2, 0.25))

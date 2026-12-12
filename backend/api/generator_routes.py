@@ -3973,7 +3973,9 @@ async def get_screening_milestone(run_id: str) -> dict:
                     binding_ok = (isinstance(source, dict) and isinstance(yaml_hash, str)
                         and yaml_hash == item.get("yaml_sha256")
                         and (yaml_content is None or canonical_yaml_sha256(yaml_content) == yaml_hash)
-                        and source.get("expected_binding_sha256") == _json_hash(binding))
+                        and source.get("expected_binding_sha256") == _json_hash(binding)
+                        and source.get("receipt_sha256") == _json_hash(
+                            {key: value for key, value in source.items() if key != "receipt_sha256"}))
                 except (TypeError, ValueError):
                     binding_ok = False
             if binding_ok and "verified_receipt" in receipt:

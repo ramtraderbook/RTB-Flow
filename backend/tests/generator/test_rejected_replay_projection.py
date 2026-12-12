@@ -20,6 +20,7 @@ async def test_bound_rejected_evidence(monkeypatch, case):
     verified = {'accepted': True, 'result_class': 'VALIDATED', 'expected_binding_sha256': digest, 'artifact_hashes': {}, 'process_identity': {}, 'metrics': metrics}
     if case == 'foreign': verified['expected_binding_sha256'] = _json_hash({**binding, 'yaml_sha256': 'c' * 64})
     if case == 'missing': verified.pop('expected_binding_sha256')
+    verified['receipt_sha256'] = _json_hash(verified)
     attempt = {'run_id': 'run', 'strategy_id': 7, 'rank': 1, 'attempt_no': 1, 'status': 'REJECTED', 'expected_binding': binding, 'receipt': {'accepted': False, 'reason': 'fresh_replay_below_targets: trades 2 < 5', 'verified_receipt': verified}}
     class Storage:
         async def get_milestone(self, run_id): return {'state': 'VALIDATING'}
@@ -38,6 +39,42 @@ async def test_bound_rejected_evidence(monkeypatch, case):
     assert result['candidate'] is None
     assert row['replay_trades'] == (None if case in ('foreign', 'missing') else 2)
     assert row['replay_pf'] == ({'valid': 3, 'infinity': 'Infinity'}.get(case))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize('change', ['none', 'profit_factor_haircut', 'total_trades', 'missing_digest', 'bad_digest', 'extra_field'])
+async def test_bound_receipt_digest_covers_projected_metrics(monkeypatch, nested, change):
+    binding = {'yaml_sha256': 'a' * 64}
+    source = {'schema_version': '1.0', 'accepted': True, 'result_class': 'VALIDATED',
+              'expected_binding_sha256': _json_hash(binding), 'artifact_hashes': {},
+              'process_identity': {}, 'metrics': {'profit_factor_haircut': 1.5, 'total_trades': 2}}
+    source['receipt_sha256'] = _json_hash(source)
+    if change in ('profit_factor_haircut', 'total_trades'):
+        source['metrics'][change] = 9
+    elif change == 'missing_digest':
+        source.pop('receipt_sha256')
+    elif change == 'bad_digest':
+        source['receipt_sha256'] = '0' * 64
+    elif change == 'extra_field':
+        source['extra'] = 'tampered'
+    receipt = {'accepted': False, 'reason': 'insuficiente', 'verified_receipt': source} if nested else source
+    attempt = {'rank': 1, 'strategy_id': 7, 'status': 'REJECTED', 'expected_binding': binding, 'receipt': receipt}
+
+    class Storage:
+        async def get_milestone(self, run_id): return {'state': 'VALIDATING'}
+        async def get_run_config_dict(self, run_id): return {}
+        async def get_llm_run_config(self, run_id): raise KeyError(run_id)
+        async def get_run_iterations(self, run_id): return []
+        async def get_shortlist(self, run_id): return [{'rank': 1, 'strategy_id': 7, 'yaml_sha256': 'a' * 64}]
+        async def get_validation_attempts(self, run_id): return [attempt]
+        async def get_validated_candidate(self, run_id): return None
+        async def get_strategy_detail(self, strategy_id): return {}
+
+    monkeypatch.setattr(generator_routes, '_storage', Storage())
+    row = (await generator_routes.get_screening_milestone('run'))['shortlist'][0]
+    assert row['replay_metrics'] == ({'profit_factor_haircut': 1.5, 'total_trades': 2} if change == 'none' else {})
+    assert row['result_class'] == 'SCREENING'
 
 
 @pytest.mark.asyncio
