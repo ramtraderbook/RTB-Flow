@@ -1,10 +1,55 @@
 import copy
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from backend.generator.screening_priority import canonical_yaml_sha256
+
 import pytest
 
 from backend_nautilus.api.fresh_run_artifacts import _json_hash
 
 from backend.api import generator_routes
+
+
+@pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize('changed', ['none', 'run_id', 'strategy_id', 'dispatch_id', 'missing_run_id', 'missing_strategy_id', 'malformed'])
+def test_production_binding_identity_and_bad_yaml_http(monkeypatch, nested, changed):
+    yaml_content = 'name: candidate\ndirection: LONG\n'
+    yaml_hash = canonical_yaml_sha256(yaml_content)
+    def make_attempt(rank, strategy_id):
+        binding = {'schema_version': '1.0', 'run_id': 'run', 'strategy_id': strategy_id,
+                   'dispatch_id': f'dispatch-{rank}', 'yaml_sha256': yaml_hash,
+                   'date_from': '2026-01-01', 'date_to': '2026-01-08', 'economics': {'leverage': 2}}
+        if rank == 1 and changed in ('run_id', 'strategy_id', 'dispatch_id'):
+            binding[changed] = {'run_id': 'other', 'strategy_id': 9, 'dispatch_id': 'other'}[changed]
+        if rank == 1 and changed.startswith('missing_'):
+            binding.pop(changed.removeprefix('missing_'))
+        source = {'expected_binding_sha256': _json_hash(binding), 'metrics': {'profit_factor_haircut': 1.5, 'total_trades': 2}}
+        source['receipt_sha256'] = _json_hash(source)
+        return {'run_id': 'run', 'rank': rank, 'strategy_id': strategy_id, 'dispatch_id': f'dispatch-{rank}',
+                'status': 'REJECTED', 'expected_binding': binding,
+                'receipt': {'verified_receipt': source} if nested else source}
+    attempts = [make_attempt(1, 7), make_attempt(2, 8)]
+    class Storage:
+        async def get_milestone(self, run_id): return {'state': 'COMPLETED_NO_VALIDATED_CANDIDATE'}
+        async def get_run_config_dict(self, run_id): return {}
+        async def get_llm_run_config(self, run_id): raise KeyError(run_id)
+        async def get_run_iterations(self, run_id): return []
+        async def get_shortlist(self, run_id): return [{'run_id': run_id, 'rank': rank, 'strategy_id': sid, 'yaml_sha256': yaml_hash} for rank, sid in ((1, 7), (2, 8))]
+        async def get_validation_attempts(self, run_id): return attempts
+        async def get_validated_candidate(self, run_id): return None
+        async def get_strategy_detail(self, strategy_id): return {'yaml_content': 'name: [broken' if strategy_id == 7 and changed == 'malformed' else yaml_content}
+    monkeypatch.setattr(generator_routes, '_storage', Storage())
+    app = FastAPI()
+    app.include_router(generator_routes.router)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get('/api/generator/llm/milestones/run')
+    assert response.status_code == 200
+    data = response.json()
+    assert data['state'] == 'COMPLETED_NO_VALIDATED_CANDIDATE'
+    first, second = data['shortlist']
+    assert (first['replay_pf'], first['replay_trades']) == ((1.5, 2) if changed == 'none' else (None, None))
+    assert (second['replay_pf'], second['replay_trades']) == (1.5, 2)
 
 
 @pytest.mark.asyncio

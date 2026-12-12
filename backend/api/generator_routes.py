@@ -3971,12 +3971,18 @@ async def get_screening_milestone(run_id: str) -> dict:
                     yaml_hash = binding.get("yaml_sha256") if isinstance(binding, dict) else None
                     yaml_content = strategy.get("yaml_content")
                     binding_ok = (isinstance(source, dict) and isinstance(yaml_hash, str)
+                        and all(key not in binding or binding[key] == expected
+                                for key, expected in (("run_id", run_id), ("strategy_id", item["strategy_id"])))
+                        and (attempt.get("dispatch_id") is None or (
+                            binding.get("dispatch_id") == attempt["dispatch_id"]
+                            and binding.get("run_id") == run_id
+                            and binding.get("strategy_id") == item["strategy_id"]))
                         and yaml_hash == item.get("yaml_sha256")
                         and (yaml_content is None or canonical_yaml_sha256(yaml_content) == yaml_hash)
                         and source.get("expected_binding_sha256") == _json_hash(binding)
                         and source.get("receipt_sha256") == _json_hash(
                             {key: value for key, value in source.items() if key != "receipt_sha256"}))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, yaml.YAMLError):
                     binding_ok = False
             if binding_ok and "verified_receipt" in receipt:
                 if isinstance(nested, dict) and ("metrics" not in receipt or direct == nested):

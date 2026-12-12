@@ -110,7 +110,7 @@ async def validated_storage(tmp_path):
     ranked = rank_screening_candidates(await storage.list_screening_candidates(run.run_id))
     await storage.persist_shortlist(run.run_id, ranked)
     shortlist = await storage.get_shortlist(run.run_id)
-    expected_binding = {"yaml_sha256": shortlist[0]["yaml_sha256"]}
+    expected_binding = {"run_id": run.run_id, "strategy_id": strategy_id, "yaml_sha256": shortlist[0]["yaml_sha256"]}
     attempt = await storage.claim_validation_dispatch(
         run.run_id, shortlist[0], expected_binding, owner="test", lease_seconds=30
     )
