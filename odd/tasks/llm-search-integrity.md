@@ -17,8 +17,8 @@ S3: “El siguiente objetivo es que el Generator produzca hipótesis más cohere
 - [x] T5 S1 — Rejected Replay evidence projection: T5a done (local d36f318c); T5b fixed safe rejection explanation (0b56877f); foreign receipt binding and Infinity PF follow-up done (UI 9ed5a453, API b37127cf). No approval changes.
 - [x] T7 S1 — Worker: prevent paid milestone launch with a nonvalidatable historical holdout at preflight and admission, preserving validation rules and classic. Implementation 572db5f6; fixture verification at 8555830a; relative-root fix b33ed528 and test commit b87c5430. Independent recheck remains T6.
 - [x] T6 S1/S2 — Independent verifier and regression. (local verification done; evidence commit e46df355)
-- [ ] T8 S3 — Worker: shared prompt quality plus docs and tests. (pending)
-- [ ] T9 S3 — Verification. (pending)
+- [x] T8 S3 — Worker: shared prompt quality plus docs and tests. (local implementation 0c50177d)
+- [ ] T9 S3 — Verification. (job115 and independent review pending)
 
 ## Constraints
 
@@ -49,3 +49,4 @@ L16: RED foreign, missing digest, Infinity on prior e459c06c: 3 failed, 14 passe
 L17: Independent recheck frozen e46df355 versus e459c06c: four probes changed from 4 failed to 4 passed using genuine Fresh finalizer; 73 tests passed. S1 scoped code met; S2 prompt guidance only, no guarantee of model adoption and no profitable edge shown. Job107 frontend: 1533 passed across 168 files, act warnings; no browser recheck. Job108 backend/tests/generator + backend/tests/test_generator_nautilus_preflight.py + tests: 2783 passed, 1 existing R02 skipped (test_semantic_validator.py:551), 1 deprecated pytest fixture warning. Prior 71 determinism/worker passed. git diff --check versus 096c0788 and b7597214 clean. No deployment or paid test of local patch. Separate A–E ongoing.
 L18: “ok acepto, continua!” then “El siguiente objetivo es que el Generator produzca hipótesis más coherentes, diversas y
  operables, sin aumentar el gasto ni relajar los filtros de rentabilidad.... esto va en general? sin importar que sea classic o milestone?” then “ok continua”. Decision: shared LLM guidance across providers, Classic & Milestone; explicit question preserved across iterations, autonomous exploration for open input, feasibility/novelty, costs and feedback under current constraints. No hard gate or claim generation empirically improved.
+L19: S3 previous 40 baseline tests passed (probe e459c06c identical generator/llm/tests files versus d449bb5e); 8 new tests failed on old code. Initial request measurement grew 102–119 tokens; subsequent catalog precedence regression job114: 1 failed, 47 passed; restored exact catalog precedence, parent 14 passed. Preflight estimate chars//4 synthetic two-key catalog (Classic/Milestone windows, v1/v2, open/explicit, first and PF<1, with/without novelty + audit) reduced first by 66 and iterations by 17–23; same system IDs. No additional calls. Not real billed amounts nor proof of output quality. T9 pending job115 and independent review. Risk item 3.
