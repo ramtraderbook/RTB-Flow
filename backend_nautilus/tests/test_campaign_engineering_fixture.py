@@ -1,7 +1,9 @@
 """Portable checks for the B12 engineering fixture. Never reads or writes repo data."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -27,9 +29,9 @@ def _write_synthetic(root: Path, fixture) -> None:
         rows = []
         for minute in range(24 * 60):
             moment = day + timedelta(minutes=minute)
-            price = 50000 + index * 2000 + minute
+            price = 50000 if index == 0 else 50000 + index * 2000 + minute
             high = low = float(price)
-            if minute in (5, 6 * 60 + 5, 12 * 60 + 5, 18 * 60 + 5):
+            if index != 0 and minute in (5, 6 * 60 + 5, 12 * 60 + 5, 18 * 60 + 5):
                 entry = float(50000 + index * 2000 + minute - 1)
                 if minute != 12 * 60 + 5:
                     high = entry * (1 + (fixture.TP_PCT + 0.2) / 100)
@@ -48,6 +50,31 @@ def _write_synthetic(root: Path, fixture) -> None:
         pd.DataFrame(rows).to_parquet(out, index=False)
         day += timedelta(days=1)
         index += 1
+
+
+def test_examples_use_official_utc_day_windows():
+    from backend_nautilus.campaign.semantic_inputs import load_semantic_inputs
+
+    fixture = _generator()
+    stamp = int(datetime(2026, 7, 26, 12, 5, tzinfo=timezone.utc).timestamp() * 1000)
+    picks = [("2026-07-26", stamp, 64000.0, "win", stamp + 300000)]
+    digest = hashlib.sha256(b"fixture").hexdigest()
+    raw = fixture._examples(picks, digest)
+
+    class ISOnlyStore:
+        def assert_window_is_in_sample(self, *, campaign_id, window_from, window_to):
+            assert campaign_id == "fixture"
+            assert fixture.WINDOW_START <= window_from <= window_to <= fixture.WINDOW_END
+
+    inputs = load_semantic_inputs(ISOnlyStore(), campaign_id="fixture", path="examples.json",
+                                  expected_yaml_sha256=digest, read_bytes=lambda _: raw)
+    assert [(w.example_id, w.date_from, w.date_to) for w in inputs.day_windows] == [
+        ("smoke-signal-day", "2026-07-26", "2026-07-26"),
+        ("smoke-no-signal-gap", "2026-07-25", "2026-07-25"),
+    ]
+    examples = json.loads(raw)["examples"]
+    assert [e["expectation"] for e in examples] == ["signal_emitted", "no_signal"]
+    assert examples[0]["side"] == "long"
 
 
 def test_fixture_contract_stays_inside_temp(tmp_path):

@@ -287,31 +287,25 @@ def _examples(picks: list[tuple], digest: str) -> bytes:
         counts[row[0]] = counts.get(row[0], 0) + 1
     smoke_day = next(day for day in counts if counts[day] > 0)
     quiet_day = next((day.isoformat() for day in _dates() if day.isoformat() not in counts), None)
-    hours = {datetime.fromtimestamp(row[1] / 1000, timezone.utc).hour for row in picks if row[0] == smoke_day}
-    quiet_hour = next((hour for hour in range(24) if hour not in hours), None)
+    if quiet_day is None:
+        raise RuntimeError("no full IS day without engineered equalities")
+
+    def day_window(day: str) -> dict[str, str]:
+        next_day = date.fromisoformat(day) + timedelta(days=1)
+        return {"from": f"{day}T00:00:00Z", "to": f"{next_day.isoformat()}T00:00:00Z"}
+
     examples = [{
         "example_id": "smoke-signal-day",
         "description": "Design target for engineered equalities. Not engine-verified. Never promotable.",
-        "window": {"from": f"{smoke_day}T00:00:00Z", "to": f"{smoke_day}T23:59:59Z"},
+        "window": day_window(smoke_day),
         "expectation": "signal_emitted",
         "side": "long",
+    }, {
+        "example_id": "smoke-no-signal-gap",
+        "description": "Design target for a full IS day without engineered equalities. Not engine-verified.",
+        "window": day_window(quiet_day),
+        "expectation": "no_signal",
     }]
-    if quiet_hour is not None:
-        examples.append({
-            "example_id": "smoke-no-signal-gap",
-            "description": "Design target with no engineered equality. Not engine-verified. Count is not claimed.",
-            "window": {"from": f"{smoke_day}T{quiet_hour:02d}:10:00Z", "to": f"{smoke_day}T{quiet_hour:02d}:40:00Z"},
-            "expectation": "no_signal",
-        })
-    elif quiet_day is not None:
-        examples.append({
-            "example_id": "smoke-no-signal-gap",
-            "description": "Design target for a day with zero engineered equalities. Not engine-verified.",
-            "window": {"from": f"{quiet_day}T00:00:00Z", "to": f"{quiet_day}T23:59:59Z"},
-            "expectation": "no_signal",
-        })
-    else:
-        raise RuntimeError("no honest no-signal window inside the inspected IS")
     payload = {
         "schema_version": 1,
         "meta": {"strategy_yaml_sha256": digest, "generated_at": "2026-08-31T00:00:00Z"},
@@ -441,7 +435,7 @@ def check_fixture(root: Path | str) -> dict:
     from backend.signals.semantic_validator import validate_strategy_semantics
     from backend_nautilus.analysis.optimization_grid import build_grid_plan
     from backend_nautilus.analysis.sensitivity_oat import build_oat_plan
-    from backend_nautilus.campaign.authoring import load_acceptance_examples
+    from backend_nautilus.campaign.semantic_inputs import load_semantic_inputs
     from backend_nautilus.campaign.optimization_policy import validate_declaration, validate_true_wfo
     from backend_nautilus.signals.strategy_loader import parse_strategy_dict
     from backend_nautilus.signals.strategy_validator import validate_and_normalize_strategy
@@ -463,7 +457,14 @@ def check_fixture(root: Path | str) -> dict:
         raise RuntimeError("optimization grid is not the single inert axis")
     if any(not (0.0 >= value and 1.0 >= value) for value in axis_values):
         raise RuntimeError("axis is not strictly below the delta_ratio domain")
-    examples = load_acceptance_examples(str(out / "acceptance_examples.json"), expected_yaml_sha256=hashlib.sha256(raw).hexdigest(), read_bytes=lambda path: Path(path).read_bytes())
+    class ISOnlyStore:
+        def assert_window_is_in_sample(self, *, campaign_id, window_from, window_to):
+            if not (WINDOW_START <= window_from <= window_to <= WINDOW_END):
+                raise ValueError("semantic example outside inspected IS")
+
+    semantic = load_semantic_inputs(ISOnlyStore(), campaign_id="fixture", path=str(out / "acceptance_examples.json"),
+                                    expected_yaml_sha256=digest, read_bytes=lambda path: Path(path).read_bytes())
+    examples = semantic.examples_file
     raw_examples = json.loads((out / "acceptance_examples.json").read_bytes())["examples"]
     if any("count_min" in item or "count_max" in item for item in raw_examples):
         raise RuntimeError("examples claim an engine count that was not executed")
@@ -481,6 +482,9 @@ def check_fixture(root: Path | str) -> dict:
     last = frame[frame["open_time"] % 300_000 == 240_000]
     for open_ms, value in zip(last["open_time"], last["close"]):
         observed[_stamp(int(open_ms) + 60_000)] = float(value)
+    quiet = next(window for window in semantic.day_windows if window.example_id == "smoke-no-signal-gap")
+    if any(quiet.date_from <= stamp[:10] <= quiet.date_to and value in closes for stamp, value in observed.items()):
+        raise RuntimeError("no-signal day contains an engineered equality")
     previous = None
     for row in manifest["selections"]:
         if row["close"] != observed[row["close_time"]] or int(row["close_time"][14:16]) % 15 == 0:
