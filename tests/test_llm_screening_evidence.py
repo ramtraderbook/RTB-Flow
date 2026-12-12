@@ -22,6 +22,7 @@ def test_rejects_unbound_or_corrupt_evidence(change):
     {"entry_price": None}, {"entry_price": float('nan')},
     {"exit_time": "bad"}, {"id": []}, {"pnl_net": {}},
     {"direction": []}, {"entry_fee": None}, {"status": "OPEN"},
+    *[{key: "bad\ud800json"} for key in ("strategy_name", "direction", "exit_reason", "market_mode")],
 ])
 def test_invalid_trade_does_not_discard_breakdown(patch):
     trade = {"entry_time": 1234, "entry_price": 50000.0, "entry_fee": 0.0, "exit_fee": 1.0}
@@ -29,6 +30,14 @@ def test_invalid_trade_does_not_discard_breakdown(patch):
     evidence = {"run_id": "r", "strategy_name": "s", "trades": [trade], "by_exit_reason": {"stop_loss": {"count": 1}}}
     row = {"run_id": "r", "strategy_name": "s", "fitness_json": json.dumps({"_llm_evidence_v1": evidence})}
     assert extract_evidence(row, "r", "s") == {"by_exit_reason": evidence["by_exit_reason"]}
+
+
+def test_valid_unicode_trade_is_preserved():
+    trade = {"entry_time": 1234, "entry_price": 50000.0, "entry_fee": 0.0, "exit_fee": 1.0,
+             "strategy_name": "estrategia ñ", "direction": "LONG", "exit_reason": "salida ✓", "market_mode": "rango"}
+    evidence = {"run_id": "r", "strategy_name": "s", "trades": [trade]}
+    row = {"run_id": "r", "strategy_name": "s", "fitness_json": json.dumps({"_llm_evidence_v1": evidence})}
+    assert extract_evidence(row, "r", "s") == {"trades": [trade]}
 
 
 def test_missing_envelope_compatible():

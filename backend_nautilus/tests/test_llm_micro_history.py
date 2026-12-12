@@ -17,7 +17,7 @@ from backend_nautilus.tests.test_nautilus_batch_worker import _mock_metrics, _va
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('bad_trade', [None, {'entry_time': 'malformed'}, {'entry_price': None}, {'pnl_net': []}])
+@pytest.mark.parametrize('bad_trade', [None, {'entry_time': 'malformed'}, {'entry_price': None}, {'pnl_net': []}, {'exit_reason': 'bad\ud800json'}])
 async def test_micro_worker_to_public_llm_history(tmp_path, monkeypatch, bad_trade):
     monkeypatch.chdir(tmp_path)
     db_path = str(tmp_path / 'history.db')

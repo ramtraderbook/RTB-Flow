@@ -25,8 +25,13 @@ def _trade_valid(trade):
             return False
     for key in ("strategy_name", "direction", "exit_reason", "market_mode"):
         value = trade.get(key)
-        if value is not None and not isinstance(value, str):
-            return False
+        if value is not None:
+            if not isinstance(value, str):
+                return False
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                return False
     return True
 
 
