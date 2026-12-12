@@ -1911,7 +1911,8 @@ async def cmd_preflight(args: argparse.Namespace) -> int:
         payload, report = _load_preflight(args.config, args.mode)
         if args.api and report['ok']:
             _require_requests()
-            readiness = _json_object(requests.post(_url(args.api, '/llm/preflight'), json=payload, timeout=30))
+            path = '/llm/preflight?lane=classic' if args.mode == 'classic' else '/llm/preflight'
+            readiness = _json_object(requests.post(_url(args.api, path), json=payload, timeout=30))
             report['readiness'] = readiness
             # Readiness negativa (cache/proveedor) también bloquea, como en la web.
             if readiness.get('ready') is False:
