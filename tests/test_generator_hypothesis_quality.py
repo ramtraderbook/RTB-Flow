@@ -76,6 +76,30 @@ def test_open_intent_with_previous_audit_and_novelty_explores_freely(v2):
     assert 'Si hay tesis, preservala:' not in prompt
 
 
+@pytest.mark.parametrize('v2', [False, True])
+@pytest.mark.parametrize('outcome', [IterationOutcome.PASS, IterationOutcome.FAIL_FITNESS])
+def test_rotated_archetype_and_required_slots_in_subsequent_request(v2, outcome):
+    from backend.generator.llm_designer.archetypes import get_archetype
+
+    catalog = {'orderflow': [{'name': 'delta_current_5m', 'module': 'orderflow'}],
+               'technical': [{'name': 'rsi_5m', 'module': 'technical'}]}
+    run = LLMRunConfig(run_id='rotation', direction='LONG', date_from='2026-03-01', date_to='2026-03-12',
+                       catalog_snapshot={'allowed_catalog': catalog, 'allowed_modules': list(catalog)})
+    config = DesignerConfig()
+    config.features = replace(config.features, system_prompt_v2_v1=v2)
+    builder = PromptBuilder(run, config, use_nautilus=False)
+    first = builder.current_archetype
+    last = IterationResult(iteration=1, outcome=outcome)
+    prompt = builder.build_request(2, [], last_result=last).get_user_text()
+    assert builder.current_archetype != first
+    assert f'Arquetipo activo: {builder.current_archetype}' in prompt
+    for slot in get_archetype(builder.current_archetype).required_families:
+        if slot.min_count:
+            assert slot.family in prompt
+            for horizon in slot.horizons:
+                assert horizon in prompt
+
+
 @pytest.mark.parametrize(('template', 'maximum'), [
     ('user_prompt_first.txt', 3766), ('user_prompt_iterate.txt', 696),
 ])
