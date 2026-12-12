@@ -13,6 +13,11 @@ Status: active
 - S8: «ok vamos soluciona todo y deja operativa todo el flujo de campaña»
 - S9: «Nueva campaña con el motor corregido (recomendado)» «Autorizás `b12-engfix-r3` / `b12-engfix-long-r3` en otra base protegida, con la misma configuración 2a4e4cde…, YAML 15e17997… y parámetros 7423232b… (DSR 0,95). Repetir desde optimización tras verificar las correcciones. Preservar r2. Sin OOS, promoción ni órdenes.»
 
+- S10: «claro, pues continua:  Mi recomendación es corregir la explicación de los rechazos y preparar una nueva estrategia de diagnóstico r4, con
+ suficiente actividad en todas las ventanas, manteniendo intactos los criterios de aprobación.»
+- S11: «esto lo ibas a hacer, ya que no tenemos una estrateiga comprobada que tenga rentabilidad, tu ibas a asumir una estrategia de papel que pase por las pruebas faltantes: Falta recorrer con datos reales sensibilidad, Monte Carlo,
+ escenarios y latencia dentro de una misma campaña. También quedan pendientes dos verificaciones independientes.»
+
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
@@ -20,8 +25,11 @@ Status: active
 - T2 [done] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6, S9) Route: parent CLI; real r3 run stopped as required at terminal rejection (L23); r2 preserved at CRIBADO_PASSED.
 - T6 [done] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Commit: `216b4f00`, integrated as `013681f7`; recheck evidence in L17.
 - T7 [done] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Independent T7 review MET; commit: `2e3b5572` in `fix/campaign-blocking-run-lifecycle`, integrated as `cbafeb12`.
-- T3 [pending] Verify uncovered integration paths and recovery. (S5, S6) Route: integration tests; synthetic scope validated (L18), not evidence of real producers; commit: `3e04968b`.
+- T3 [done] Verify uncovered integration paths and recovery within the validated synthetic scope. (S5, S6) Route: integration tests; synthetic scope validated (L18), not evidence of real producers; commit: `3e04968b`.
 - T4 [done] Verify bounded presentation QA and document evidence. (S5, S6) Route: fixture QA; r2 commit `09f27caf`, r3 test tooling commit `a36324f5` (439 added lines); evidence and UI limitation in L24.
+- T8 [in progress] Report verified train rejection reason and observed versus required count when proven, with API/UI tests and docs, using a runtime separate from r3. (S5, S6, S10) Route: bounded worker and parent checks; commit: pending.
+- T9 [pending] Prepare and precheck r4 real-history nonpromotable diagnostic under unchanged gates. (S1–S4, S10, S11) Route: bounded worker and parent checks; commit: pending.
+- T10 [pending] Run the real diagnostic only after owner approval of exact new bindings. (S5, S6, S11) Route: bounded worker and parent checks; commit: pending.
 
 ## Log
 
@@ -182,3 +190,12 @@ On isolated real r3 redacted data, three GETs returned HTTP 200 and 13 reader ch
 UI limitation: the first fold shows FAIL and unavailable but does not expose 16 versus 20; that cause was determined separately from evidence. T4 bounded presentation QA is done in `a36324f5` (439 added lines of test tooling). T5 and the prior integrated verifier remain blocked.
 
 Current slice boundary: 18412 authored lines across 130 commits as of `a36324f5`. Preserve slice boundaries for delivery; no push.
+
+### L25 — User request
+
+esto lo ibas a hacer, ya que no tenemos una estrateiga comprobada que tenga rentabilidad, tu ibas a asumir una estrategia de papel que pase por las pruebas faltantes: Falta recorrer con datos reales sensibilidad, Monte Carlo,
+ escenarios y latencia dentro de una misma campaña. También quedan pendientes dos verificaciones independientes.
+claro, pues continua:  Mi recomendación es corregir la explicación de los rechazos y preparar una nueva estrategia de diagnóstico r4, con
+ suficiente actividad en todas las ventanas, manteniendo intactos los criterios de aprobación.
+
+No new verifier attempts are authorized by this wording.
