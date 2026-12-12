@@ -10,12 +10,15 @@ Status: active
 - S5: "No necesitamos demostrar que esa estrategia tiene edge. Necesitamos demostrar que la maquinaria funciona de principio a fin, incluyendo cálculos, transiciones, persistencia, recuperación y presentación de resultados."
 - S6: "Y si algún filtro impide completar el recorrido, debemos distinguir entre una limitación de la estrategia y un defecto del sistema. y en probar todo lo que falta de /campaings"
 - S7: «Corregir y verificar (recomendado)» «Guardar el resultado de los despachos verificados junto con la etapa, sin cambiar filtros, repetir cálculos ni reescribir campañas históricas.»
+- S8: «ok vamos soluciona todo y deja operativa todo el flujo de campaña»
 
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
 - T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7) Risk items: 1 and 3. Route: dedicated fix; blocked on independent confirmation; commit: pending (separate commit).
-- T2 [pending] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6) Route: parent CLI; parameters conditionally approved, run blocked behind T5 and not run; commit: pending.
+- T2 [in progress] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6) Route: parent CLI; owner updated authorization based on local evidence (L10); job63 ongoing, preliminary evidence in L11; commit: pending.
+- T6 [in progress] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Route: separate worktree; commit: pending.
+- T7 [pending] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Route: pending; commit: pending.
 - T3 [pending] Verify uncovered integration paths and recovery. (S5, S6) Route: integration tests; synthetic probe from CRIBADO_PASSED, reopen API partial (`448fcc67`); commit: pending.
 - T4 [pending] Verify presentation and document evidence. (S5, S6) Route: fixture QA; synthetic tooling (`6238bf83`) and parent browser rerun only; commit: pending.
 
@@ -80,3 +83,23 @@ T3: synthetic probe starting at `CRIBADO_PASSED`; reopen API coverage partial in
 The historical missing-ledger backfill test failed then passed, verifying the exact committed `INCONCLUSIVE` receipt and no duplicate. Parent job58: 58 tests passed. Parent job60 expanded regression: 351 passed, 15 deprecation warnings, exit 0 in 99.41s; this overlaps job58 and is not additive. This does not change the independent verification blocker. The human authorized «Sí, solo código y pruebas (recomendado)» for minimal Git preparation.
 
 The T5 independent recheck setup stopped with `source/index changed or copied index differs; no probes permitted`, exit 1, with zero independent probes. Static review found no new blocker; no retries. Independent verification is incomplete: T5 is blocked on confirmation, and the conditionally approved T2 run remains blocked behind T5.
+
+### L10 — Updated diagnostic authorization
+
+«continúa pyes, porque te detiene»
+
+«Sí, ejecutar el diagnóstico aislado» «Usar exclusivamente la configuración aprobada 7423232b…, sin OOS, promoción ni órdenes. La corrección seguirá sin certificación independiente.»
+
+The owner updated authorization for T2 based on local evidence. No results were available at this point; see L11. T5 remains blocked on independent confirmation; L9 records the prior boundary.
+
+### L11 — Campaign flow and diagnostic progress
+
+«ok vamos soluciona todo y deja operativa todo el flujo de campaña»
+
+T2: job61 registration, hashes and preflight OK. Job62 rejected invalid intraday acceptance bounds at IDEA; corrected via `116aaf10`. Job63 is ongoing. The first 38-day p0000 native run produced 77/77 timed entries, 63 TP and 14 SL, net 292.76666917854254 and haircut-adjusted 280.95381743854256. Maximum per-trade price-vs-gross discrepancy is 0.0008 and remains under investigation; this is not promotion evidence.
+
+Confirmed jobs remain `SPAWNING`, stale for 1418142 ms, with no child recorded despite active descendant Python processes. T6 tracks the observable blocking stage ownership and heartbeat fix in a separate worktree.
+
+### L12 — Multi-fill price discrepancy
+
+Trade #30: entry 64477.29166666667, quantity 0.012, exit 64219.2, gross -3.0963 versus arithmetic -3.0971. The hypothesis is that the exported exit price is the last slice rather than the per-leg VWAP; this is not confirmed. T7 tracks diagnosis and correction only if proven. T2 remains in flight.
