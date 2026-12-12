@@ -1320,6 +1320,7 @@ class StrategyIterator:
                 "min_trades": _ff.min_trades,
                 "financial_prefilter": True,
             },
+            "llm_capture_evidence_v1": True,
             "generated_strategies": [
                 {"name": strategy_name, "yaml": yaml_content_local}
             ],
@@ -1441,14 +1442,17 @@ class StrategyIterator:
                 )
 
             # Extraer equity_curve_json del fitness_row si existe
-            if fitness_row:
+            if (fitness_row and fitness_row.get("run_id") == micro_id
+                    and fitness_row.get("strategy_name") == strategy_name):
                 try:
                     _eq_raw = fitness_row.get("equity_curve_json") or "[]"
                     equity_curve = json.loads(_eq_raw) if isinstance(_eq_raw, str) else []
                 except Exception:
                     equity_curve = []
 
-            return {}, equity_curve, None, fitness_row
+            from backend.generator.llm_screening_evidence import extract_evidence
+            evidence = extract_evidence(fitness_row, micro_id, strategy_name)
+            return evidence, equity_curve, None, fitness_row
         finally:
             # Cleanup garantizado del micro-run en cualquier salida (cascada a
             # generator_strategies). Idempotente: si ya no existe, es no-op.
@@ -2552,7 +2556,7 @@ class StrategyIterator:
             result._hypothesis_warnings = sorted(actual - set(hypothesis_card['card']['indicator_requirements']))
             self._prior_hypotheses.append(hypothesis_card['fingerprint'])
         try:
-            _metrics_n, equity_curve_n, bt_error_n, fitness_row_n = (
+            _evidence_n, equity_curve_n, bt_error_n, fitness_row_n = (
                 await self._eval_via_nautilus_subprocess(
                     yaml_dict_local=yaml_dict_local_n,
                     strategy_name=result.strategy_name,
@@ -2622,7 +2626,8 @@ class StrategyIterator:
             iteration_number=iteration,
             metrics=metrics_n,
             equity_curve=equity_curve_n,
-            trades=[],
+            trades=_evidence_n.get("trades", []),
+            exit_breakdown=_evidence_n.get("by_exit_reason"),
             fitness_result=fitness_result_n,
         )
         return result
@@ -3994,6 +3999,7 @@ class StrategyIterator:
         equity_curve: list | None = None,
         trades: list | None = None,
         fitness_result: Any = None,
+        exit_breakdown: dict | None = None,
     ) -> None:
         """Persiste la iteración en storage. Silencia errores para no interrumpir el loop."""
         try:
@@ -4002,6 +4008,7 @@ class StrategyIterator:
                 "metrics": metrics or {},
                 "equity_curve": equity_curve or [],
                 "trades": trades or [],
+                "exit_breakdown": exit_breakdown,
                 "outcome": result.outcome.value,
                 "error": result.error_msg,
                 "cross_run_note": getattr(result, "cross_run_note", ""),

@@ -211,6 +211,33 @@ async def test_use_nautilus_true_spawns_worker_per_iteration(tmp_path, monkeypat
     iterator._storage.delete_run.assert_called()
 
 
+@pytest.mark.asyncio
+async def test_micro_run_captures_bound_evidence_before_cleanup(tmp_path, monkeypatch):
+    import json
+    monkeypatch.chdir(tmp_path)
+    iterator = _make_iterator(True)
+    micro_id = f"{iterator._run.run_id}__iter1"
+    evidence = {"run_id": micro_id, "strategy_name": "test_strategy",
+                "trades": [{"entry_fee": 0.0, "exit_fee": 0.0}],
+                "by_exit_reason": {"stop_loss": 0}}
+    iterator._storage.get_first_strategy_row.return_value = {
+        "run_id": micro_id, "strategy_name": "test_strategy",
+        "equity_curve_json": '[{"equity": 0}]',
+        "fitness_json": json.dumps({"_llm_evidence_v1": evidence}),
+    }
+    proc = MagicMock(pid=123, **{"wait.return_value": 0})
+    import backend.config as config_module
+    with patch.dict(config_module.__dict__, {"NAUTILUS_VENV_PATH": "fake"}), patch("subprocess.Popen", return_value=proc):
+        captured, equity, error, row = await iterator._eval_via_nautilus_subprocess(
+            {"name": "test_strategy"}, "test_strategy", 1, "results")
+    config = json.loads(iterator._storage.save_manual_run_config.await_args.kwargs["config_json"])
+    assert config["llm_capture_evidence_v1"] is True
+    assert captured == {"trades": evidence["trades"], "by_exit_reason": evidence["by_exit_reason"]}
+    assert equity == [{"equity": 0}]
+    assert error is None and row is not None
+    iterator._storage.delete_run.assert_awaited_once_with(micro_id)
+
+
 # ── S2: venv missing → HTTP 400 before DB write ───────────────────────────────
 
 def test_missing_venv_returns_400_before_db_write():
