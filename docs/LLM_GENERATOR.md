@@ -187,6 +187,14 @@ polling cada 4s. Los eventos `llm_activity` llegan por WebSocket para actualizac
    ≥ 0,8 avisa en el siguiente feedback. Por debajo de 0,8 no avisa. No ordena por
    PnL ni WR de Cribado. Las opcionales no entran en la comparación.
 
+Cuando el catálogo renderizado incluye tanto `technical` como `orderflow`, el mensaje
+alterna orientación exploratoria: considera condiciones requeridas complementarias solo
+si la tesis, el arquetipo, sus familias obligatorias, los roles y las reglas semánticas
+lo permiten; un mono-trigger permanece solo y puede acompañarse de confirmación técnica
+opcional compatible. En otros turnos invita a explorar otra familia técnica expuesta.
+No es una cuota ni garantiza combinaciones válidas o edge: la exposición se mide por
+claves ofrecidas y el uso real se observa separadamente en los YAML generados.
+
 Límites vigentes de diversidad (no son aprobación ni ranking). Cada iteración ofrece
 hasta 250 claves por módulo: es exposición ofrecida, no lo que el modelo elige.
 Medición offline de este checkout sobre el catálogo efectivo por defecto

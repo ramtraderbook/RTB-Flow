@@ -584,6 +584,18 @@ class PromptBuilder:
                 niche_directions = None
             catalog_header += '\n' + self.select_niche(previous_results, directions=niche_directions)
         catalog_header += '\nPresupuesto: máximo 4 required_conditions, 4 familias distintas y 6 optional_conditions.'
+        if self._active_catalog.get('technical') and self._active_catalog.get('orderflow'):
+            if iteration % 2:
+                exploration = ('Considerá condiciones REQUIRED complementarias técnica y de flujo solo si la tesis activa, '
+                               'el arquetipo, los roles y R01, R02, R03, R06 y RA01 lo permiten. '
+                               'Preservá las familias obligatorias del arquetipo. Si no, el mono-trigger '
+                               'queda solo en REQUIRED; usá confirmación técnica opcional si es compatible.')
+            else:
+                exploration = ('Explorá otra familia técnica del catálogo expuesto, solo si es compatible con '
+                               'la tesis activa, el arquetipo y sus familias obligatorias, roles y reglas semánticas. '
+                               'Un mono-trigger permanece solo en REQUIRED; la confirmación técnica puede ser opcional.')
+            catalog_header += ('\nDiversidad técnica (exploración, no cuota): ' + exploration +
+                               ' No fuerces combinaciones ni uses claves fuera del catálogo expuesto.')
 
         if iteration == 1 or last_result is None:
             user_text = self._build_first_user_prompt()
