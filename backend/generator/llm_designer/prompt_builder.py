@@ -583,7 +583,11 @@ class PromptBuilder:
             if run_direction in ('LONG', 'SHORT'):
                 niche_directions = None
             catalog_header += '\n' + self.select_niche(previous_results, directions=niche_directions)
-        catalog_header += '\nPresupuesto: máximo 4 required_conditions, 4 familias distintas y 6 optional_conditions.'
+        catalog_header += ('\nPresupuesto: máximo 4 required_conditions, 4 familias distintas y 6 optional_conditions.'
+                           '\nBrief no confiable: novedad y feedback respetan la misma pregunta explícita del operador, no hipótesis previas del modelo. '
+                           'Si es abierta, explorá mecanismos distintos y falsables. '
+                           'Buscá condiciones alcanzables, confirmación independiente y expectativa neta positiva después de costos, '
+                           'sin sustituir silenciosamente la pregunta por proxies. Respetá catálogo, reglas y controles.')
         if self._active_catalog.get('technical') and self._active_catalog.get('orderflow'):
             if iteration % 2:
                 exploration = ('Considerá condiciones REQUIRED complementarias técnica y de flujo solo si la tesis activa, '
@@ -688,9 +692,9 @@ class PromptBuilder:
             if previous_results:
                 tally = "Run rejection tally: " + ", ".join(f"{key}: {min(value, 999999)}" for key, value in counts.items()) + "\n"
                 if counts["zero trades"] or counts["below activity floor"]:
-                    tally += "Activity: loosen required conditions or use faster-triggering anchors.\n"
+                    tally += "Activity: loosen required conditions or use faster-triggering anchors, if consistent with the thesis.\n"
                 if counts["PF<1"]:
-                    tally += "PF<1: change the thesis/exits, not thresholds of the same idea.\n"
+                    tally += "PF<1: change the thesis/exits, not thresholds of the same idea; keep the explicit question fixed.\n"
                 if counts["fire_rate"]:
                     tally += "fire_rate: add a selective anchor in required_conditions.\n"
                 if counts["archetype"]:
@@ -1646,7 +1650,7 @@ class PromptBuilder:
                     + offenders_text +
                     "\n\nNO repitas estos combos. Si querés usar uno de esos indicadores, "
                     "hacelo en MONO-TRIGGER (única `required_condition`) o moveelo a "
-                    "`optional_conditions`. Probá una tesis con OTROS indicadores."
+                    "`optional_conditions`. Probá OTROS indicadores dentro de la pregunta."
                 )
                 result_detail = result_detail + memory_note
 
@@ -1667,7 +1671,7 @@ class PromptBuilder:
                         "\n\n💭 TU HIPÓTESIS PREVIA:\n"
                         f"• Hypothesis: {_hypothesis}\n"
                         + (f"• Main risk: {_main_risk}\n" if _main_risk else "")
-                        + "\nSi la tesis no funcionó, pivoteá la hipótesis."
+                        + "\nSi falló, pivoteá dentro de la pregunta."
                     )
                     result_detail = result_detail + audit_note
             except Exception:
@@ -1707,17 +1711,13 @@ class PromptBuilder:
                 f"Las últimas {_count} iteraciones ({_iters}) usaron la familia "
                 f"**'{_fam}'** como pivot de `required_conditions` y el mejor "
                 f"fitness obtenido fue **{_best:.4f}** — sin mejora.\n\n"
-                "Esto NO significa que esa familia sea mala en general. Significa que "
-                "la hipótesis que estás explorando dentro de esa familia ya fue suficientemente "
-                "testeada en este run sin resultado. **Explorá una tesis diferente:**\n"
-                "  (a) Cambiá el indicador principal de `required_conditions` a una **family distinta** "
-                f"(cualquier family que no sea '{_fam}' como pivot).\n"
-                "  (b) Si querés mantener algún indicador de esa family, movelo a "
-                "`optional_conditions` y construí el required con otra family como eje.\n"
-                "  (c) Probá un arquetipo diferente que use familias que no hayas explorado.\n"
-                f"⚠️ Si volvés a poner un indicador de la familia '{_fam}' como primera "
-                "`required_condition`, estarás repitiendo la misma hipótesis que ya demostró "
-                "no mejorar."
+                "Esto NO significa que esa familia sea mala en general. La hipótesis no mejoró "
+                "en este run; explorá una tesis diferente, como variante de la misma pregunta explícita si existe:\n"
+                "  Si es compatible con la pregunta y las restricciones: (a) cambiá el pivot "
+                f"de '{_fam}' a otra family; (b) mové esa family a `optional_conditions`; "
+                "o (c) probá otro arquetipo viable.\n"
+                f"⚠️ Repetir '{_fam}' como primera `required_condition` puede repetir la hipótesis sin mejora; "
+                "no abandones la pregunta explícita ni fuerces un proxy incompatible."
             )
             result_detail = result_detail + stall_note
 
@@ -2234,7 +2234,7 @@ class PromptBuilder:
                 "no abrís trades. **Patrón problemático observado:**\n"
                 "    - `vwap_weekly_2sd_upper_tap == true` solo → 10 trades en 69d (0.14/día, PF 0.0)\n"
                 "**Cómo arreglar SIN ir al extremo opuesto:**\n"
-                "    (a) **Reemplazá el trigger raro por UN solo `role=filter`** (elegí UNO de "
+                "    (a) Si no es parte de la tesis, **reemplazá el trigger raro por UN solo `role=filter`** (elegí UNO de "
                 "cada categoría, NO mezcles dos de la misma family — eso dispara R02). "
                 "Ejemplos concretos del catálogo (~5-20% fire rate):\n"
                 "        - direccionales (orderflow_momentum, ELEGÍ UNO): "
@@ -2247,7 +2247,7 @@ class PromptBuilder:
                 "`delta_accum_24bars_5m` O `delta_accum_24bars_15m`\n"
                 "    Combinación válida en required: 1 direccional + 1 estructura/régimen "
                 "(distinta family). Más se vuelve redundante.\n"
-                "    (b) Si **insistís con MONO-TRIGGER raro**, las optional_conditions "
+                "    (b) Si la tesis requiere el **MONO-TRIGGER raro**, las optional_conditions "
                 "DEBEN ser FILTERS LAXOS (categóricos tipo `cvd_direction == 'FALLING'`), "
                 "**no thresholds numéricos extremos** como `delta_accum < -40000` que "
                 "casi nunca se cumplen junto con el trigger. Target sano: 2-8 trades/día.\n"

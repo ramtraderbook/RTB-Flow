@@ -1,25 +1,9 @@
-## Resultado de la iteración {iteration_number}
-
-**Estrategia**: `{strategy_name}`
-**Outcome**: {outcome}
+{iteration_number}: {strategy_name} · {outcome}
 {score_line}
-### Métricas aproximadas de Cribado (salidas al cierre de vela 5m; no rentabilidad demostrada)
-
+Cribado aproximado (salidas al cierre 5m; no demuestra rentabilidad):
 {metrics_text}
-
-### {result_header}
-
-{result_detail}
-
-## Instrucciones para la siguiente iteración
-
-{iteration_instructions}
-
+{result_header}: {result_detail}
+Siguiente: {iteration_instructions}
 **Recuerda — NAMING EXACTO**: si este mensaje incluye un catálogo ALLOWED INDICATORS actual, esa lista gobierna esta iteración por encima de las listas y ejemplos anteriores. Si no hay rotación, solo usa indicadores de la lista ALLOWED INDICATORS del prompt inicial.
-- Escribe el nombre COMPLETO incluyendo el timeframe: `delta_5m`, `volume_5m_regime`, `cvd_direction_15m`
-- NUNCA uses el campo `timeframe:` separado: el timeframe forma parte del nombre del indicador
-- NUNCA inventes nombres: si no aparece en ALLOWED INDICATORS, no existe en el sistema
-- `stop_loss` siempre dentro de `exit_config`, nunca a nivel top-level
-- `exit_config` debe contener al menos `stop_loss` y uno de `tp1_rr` o `trailing_type`
-
-Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.
+Nombre con timeframe (`delta_5m`), sin `timeframe:`. `exit_config`: `stop_loss` (no top-level) y `tp1_rr` o `trailing_type`.
+Solo YAML válido, sin cercos Markdown ni explicación fuera del YAML.

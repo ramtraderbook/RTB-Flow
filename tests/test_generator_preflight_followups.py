@@ -55,15 +55,38 @@ def test_realistic_quote_prices_configured_calls_once_without_retries():
          patch.object(routes, '_feed_exclusions', return_value={}), \
          patch('backend.generator.llm_designer.prompt_builder.random.choice', return_value='LONG'), \
          patch.object(routes, '_preflight_prompt_tokens', wraps=routes._preflight_prompt_tokens) as measure:
-        requested = routes.LLMRunBody.model_validate(body)
-        prompt_tokens = routes._preflight_prompt_tokens(requested)
-        with patch('backend.generator.llm_designer.prompt_builder.random.choice', return_value='SHORT'):
-            short_tokens = routes._preflight_prompt_tokens(requested)
+        from backend.generator.llm_designer.prompt_builder import PromptBuilder
+        original_build = PromptBuilder.build_request
+        rendered = []
+
+        def capture_prompt(builder, *args, **kwargs):
+            prompt = original_build(builder, *args, **kwargs)
+            rendered.append(len(prompt.system_prompt) + sum(len(m.content) for m in prompt.messages))
+            return prompt
+
+        residues = set()
+        boundary = None
+        with patch.object(PromptBuilder, 'build_request', capture_prompt):
+            for brief in ('flujo', 'flujos', 'impulso', 'rupturas'):
+                body['strategy_brief'] = brief
+                requested = routes.LLMRunBody.model_validate(body)
+                long_tokens = routes._preflight_prompt_tokens(requested)
+                long_length = rendered[-1]
+                with patch('backend.generator.llm_designer.prompt_builder.random.choice', return_value='SHORT'):
+                    short_tokens = routes._preflight_prompt_tokens(requested)
+                short_length = rendered[-1]
+                assert long_tokens == max(1, long_length // 4)
+                assert short_tokens == max(1, short_length // 4)
+                residues.add(long_length % 4)
+                if short_tokens == long_tokens + 1:
+                    boundary = (brief, long_tokens, short_tokens)
+        assert residues == {0, 1, 2, 3}
+        assert boundary is not None
+        body['strategy_brief'], prompt_tokens, short_tokens = boundary
         cost = check(body)['cost']
         effective = measure.call_args.args[0]
         assert routes._preflight_prompt_tokens(effective) == prompt_tokens
-    # BOTH randomly resolves LONG/SHORT; T4 changed prompt length enough for the
-    # one-character difference to cross a len(text)//4 token boundary. Pin it.
+    # BOTH resolves LONG/SHORT; the selected example crosses a token boundary.
     assert short_tokens == prompt_tokens + 1
     designer = sum((prompt_tokens + 5000 * i + 500 * 5) / 1e6 for i in range(3))
     planner = (8056 + 2054 * 5) / 1e6
