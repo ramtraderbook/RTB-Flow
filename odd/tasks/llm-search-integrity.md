@@ -14,7 +14,7 @@ S2: “el objetivo ya no es probar el funcionamiento.  el objetivo es encontrar 
 - [x] T4 S1 — Worker: actual Cribado equity and trades for new LLM searches without altering metrics. (39833a41, 0cfce476, 40e9de77)
 - [x] T5 S1 — Rejected Replay evidence projection: T5a done (local d36f318c); T5b fixed safe rejection explanation (0b56877f); foreign receipt binding and Infinity PF follow-up done (UI 9ed5a453, API b37127cf). No approval changes.
 - [x] T7 S1 — Worker: prevent paid milestone launch with a nonvalidatable historical holdout at preflight and admission, preserving validation rules and classic. Implementation 572db5f6; fixture verification at 8555830a; relative-root fix b33ed528 and test commit b87c5430. Independent recheck remains T6.
-- [ ] T6 S1/S2 — Independent verifier and regression. (awaits renewed independent verification and jobs107/108)
+- [x] T6 S1/S2 — Independent verifier and regression. (local verification done; evidence commit e46df355)
 
 ## Constraints
 
@@ -22,7 +22,7 @@ No historical writes, cache hash changes, relaxations, real orders, services, de
 
 ## Risk
 
-Item 3: shared paths. Item 1: persistence if applicable.
+Items 1, 3, 4. Item 3: shared paths. Item 1: persistence if applicable.
 
 ## Log
 
@@ -42,3 +42,4 @@ L13: T6 preliminary frozen e459c06c probes: 33 + 10 passed but three issues. A f
 L14: Job106 parent rerun: 153 passed; broad 2772 passed, 1 existing R02 skip (test_semantic_validator.py:551), 1 pytest fixture deprecation. Frozen T6 final: S1 unmet; 33 + 10 passed and synthetic actual simulator SHORT prices, fees, curve and filtering correct (baseline empty), production save 422 unchanged. Four independent probes failed across L13 issues, including actual admission with mocked worker spawned. S2 conditional guidance met; actual YAML adoption and profitability unproven. T5, T6 and T7 remain open. No UI deployment.
 L15: Prior frozen e459c06c: six new failures, 2 relative roots and 4 milestone_relative admission cases; existing 20 passed, test harness anyio warning. Parent corrected run 32/32 passed, including positive single spawn. Independent recheck remains T6; T5 pending.
 L16: RED foreign, missing digest, Infinity on prior e459c06c: 3 failed, 14 passed; 2 UI failures. One positive fixture missing digest corrected without changing assertions. Parent confirms 47 backend and 44 UI passed. Three existing real original rejected receipts matched expected_binding_sha256 and canonical YAML via read-only checks. T6 awaits renewed independent verification and jobs107/108.
+L17: Independent recheck frozen e46df355 versus e459c06c: four probes changed from 4 failed to 4 passed using genuine Fresh finalizer; 73 tests passed. S1 scoped code met; S2 prompt guidance only, no guarantee of model adoption and no profitable edge shown. Job107 frontend: 1533 passed across 168 files, act warnings; no browser recheck. Job108 backend/tests/generator + backend/tests/test_generator_nautilus_preflight.py + tests: 2783 passed, 1 existing R02 skipped (test_semantic_validator.py:551), 1 deprecated pytest fixture warning. Prior 71 determinism/worker passed. git diff --check versus 096c0788 and b7597214 clean. No deployment or paid test of local patch. Separate A–E ongoing.
