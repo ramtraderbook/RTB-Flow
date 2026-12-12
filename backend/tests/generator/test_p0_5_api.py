@@ -192,7 +192,14 @@ async def test_milestone_status_projects_content_bound_shortlist_for_ui(
     await storage.merge_run_config_json(run_id, {"designer": {"provider": "zen", "model": "model-x"}, "design_window": {"date_from": "2026-01-01", "date_to": "2026-01-03"}, "holdout_window": {"date_from": "2026-01-04", "date_to": "2026-01-10"}})
     conn = storage._db._conn
     await conn.execute("UPDATE generator_strategies SET profit_factor=1.3, win_rate=45.2, max_drawdown_pct=6.5, total_trades=20, fitness_score=0.7 WHERE id=?", (strategy_id,))
-    await conn.execute("UPDATE fresh_validation_attempts SET receipt_json=? WHERE run_id=?", (json.dumps({"metrics": {"profit_factor_haircut": 1.12, "profit_factor": 1.2, "total_trades": 8}}), run_id))
+    from backend_nautilus.api.fresh_run_artifacts import _json_hash
+
+    attempt = (await storage.get_validation_attempts(run_id))[0]
+    receipt = {
+        "expected_binding_sha256": _json_hash(attempt["expected_binding"]),
+        "metrics": {"profit_factor_haircut": 1.12, "profit_factor": 1.2, "total_trades": 8},
+    }
+    await conn.execute("UPDATE fresh_validation_attempts SET receipt_json=? WHERE run_id=?", (json.dumps(receipt), run_id))
     await conn.execute("INSERT INTO llm_iterations (run_id, iteration, cost_usd, strategy_name, created_at) VALUES (?, ?, ?, 'test', '2026-01-01')", (run_id, 1, 0.125))
     await conn.execute("INSERT INTO llm_iterations (run_id, iteration, cost_usd, strategy_name, created_at) VALUES (?, ?, ?, 'test', '2026-01-01')", (run_id, 2, 0.25))
     await conn.commit()

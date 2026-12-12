@@ -93,6 +93,25 @@ describe('shortlist actions', () => {
     expect(evidence).toHaveTextContent('Veredicto milestone: Rechazada · insuficiente')
   })
 
+  it('renders projected loss-free rejected evidence without approval', async () => {
+    const row = { ...candidate, result_class: 'SCREENING', replay_status: 'REJECTED', replay_reason: 'fresh_replay_below_targets: trades 2 < 5', replay_metrics: { profit_factor: 'Infinity', profit_factor_haircut: 'Infinity', total_trades: 2 }, replay_pf: 'Infinity', replay_trades: 2 }
+    render(<LLMTopPanel topResults={[candidate]} milestoneStatus={{ shortlist: [row] }} />)
+    expect(within(screen.getByRole('table')).getByText('∞')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Ver detalle de Alpha' }))
+    const evidence = await screen.findByRole('region', { name: 'Replay Nautilus (fresco)' })
+    expect(evidence).toHaveTextContent('PF Replay: ∞')
+    expect(evidence).toHaveTextContent('PF ajustado por costes / haircut: ∞')
+    expect(evidence).toHaveTextContent('Trades Replay: 2')
+    expect(evidence).toHaveTextContent('Rechazada')
+  })
+
+  it('does not use bound receipt fallback when no projection is supplied', async () => {
+    render(<LLMTopPanel topResults={[candidate]} milestoneStatus={{ attempts: [{ rank: 1, strategy_id: 42, expected_binding: { yaml_sha256: 'a' }, status: 'REJECTED', receipt: { verified_receipt: { metrics: { profit_factor: 3 } } } }] }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Ver detalle de Alpha' }))
+    const evidence = await screen.findByRole('region', { name: 'Replay Nautilus (fresco)' })
+    expect(evidence).toHaveTextContent('PF Replay: —')
+  })
+
   it('uses the server projection even when an old receipt conflicts', async () => {
     const row = { ...candidate, replay_status: 'REJECTED', replay_reason: 'servidor', replay_metrics: { profit_factor: 0, total_trades: 0 }, replay_pf: 0 }
     render(<LLMTopPanel topResults={[candidate]} milestoneStatus={{ shortlist: [row], attempts: [{ rank: 1, status: 'ACCEPTED', receipt: { metrics: { profit_factor: 9 } } }] }} />)

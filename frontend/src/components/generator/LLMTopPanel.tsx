@@ -69,10 +69,11 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
     const direct = receipt?.metrics
     const nested = receipt?.verified_receipt?.metrics
     const hasVerified = object(receipt) && Object.hasOwn(receipt, 'verified_receipt')
-    const rawMetrics = projected ? item.replay_metrics : hasVerified
+    const bound = attempt && (Object.hasOwn(attempt, 'expected_binding') || Object.hasOwn(receipt || {}, 'expected_binding_sha256') || Object.hasOwn(receipt?.verified_receipt || {}, 'expected_binding_sha256'))
+    const rawMetrics = projected ? item.replay_metrics : bound ? undefined : hasVerified
       ? object(receipt.verified_receipt) && object(nested) && (!Object.hasOwn(receipt, 'metrics') || equal(direct, nested)) ? nested : undefined
       : object(direct) ? direct : undefined
-    const number = (v: any) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
+    const number = (v: any) => v === 'Infinity' && projected ? Infinity : typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
     const replayMetrics = object(rawMetrics) ? { ...rawMetrics, profit_factor: number(rawMetrics.profit_factor), profit_factor_haircut: number(rawMetrics.profit_factor_haircut) } : undefined
     return { item, index, badge, reason: projected ? item.replay_reason : status === 'REJECTED' ? receipt?.reason : undefined, replayMetrics }
   }).filter(({ item, badge }) => (!direction || item.direction === direction) && (!state || badge === state))
