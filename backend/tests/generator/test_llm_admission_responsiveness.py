@@ -27,7 +27,7 @@ async def test_slow_coverage_keeps_health_responsive_and_guards_admission(monkey
     storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     storage.get_running_batch_run = AsyncMock(return_value=None)
     storage.find_idempotent_request = AsyncMock(return_value=('reserved', 'request') if lane == 'staged' else None)
-    existing = MagicMock(status='staged', catalog_snapshot={})
+    existing = MagicMock(status='staged', catalog_snapshot={}, holdout_window=None)
     storage.get_llm_run_config = AsyncMock(return_value=existing)
     storage.admit_request_aware_llm_run = AsyncMock(return_value=('reserved', 'request', False))
     storage.admit_screening_milestone = AsyncMock(side_effect=lambda run, intent, runtime: (run.run_id, intent.request_id, True))
@@ -36,6 +36,12 @@ async def test_slow_coverage_keeps_health_responsive_and_guards_admission(monkey
     storage.prepare_request_run_retry = AsyncMock(return_value=True)
     storage.record_worker_launch = AsyncMock()
     storage._db._path = str(tmp_path / 'unused.db')
+    from backend_nautilus.api import backtest_routes
+    monkeypatch.setattr(backtest_routes, '_DATA_DIR', tmp_path)
+    oi = tmp_path / 'btcusdt' / 'oi_history'
+    oi.mkdir(parents=True)
+    for day in range(25, 32):
+        (oi / f'2026-03-{day:02d}.parquet').touch()
     engine = MagicMock(data_dir=str(tmp_path))
     process = MagicMock(pid=1234)
     process.poll.return_value = None

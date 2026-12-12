@@ -1,5 +1,7 @@
 # LLM Generator — RTB-Flow v1.0
 
+Las nuevas iteraciones LLM capturan equity y, cuando están disponibles y vinculados al micro-run, trades cerrados y desglose de salidas de Cribado. Son diagnósticos aproximados, no evidencia de edge ni sustituto de Replay Nautilus fresco; datos ausentes o inválidos no se reconstruyen.
+
 Sistema de generación autónoma de estrategias de trading usando LLMs. El LLM Designer es el tercer
 modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML directo).
 
@@ -1149,6 +1151,7 @@ fitness en el Replay fresco. En la evidencia de
   falla se reporta como *descartada por el prefiltro financiero aproximado*. Las
   métricas y el fitness score del prompt se etiquetan como aproximados del Cribado.
 - **Separación temporal de nuevos milestones:** los últimos 7 días inclusivos del rango solicitado se reservan para Replay; el diseño y Cribado terminan el día anterior y deben conservar al menos 14 días. `POST /api/generator/llm/preflight` comprueba la cobertura y actividad del diseño y devuelve `design_window` y `holdout_window`; un rango demasiado corto produce un error de configuración y no queda listo. Para classic, el frontend usa `?lane=classic` (sin separación). El status del run expone ambas ventanas solo cuando están persistidas. El request y su identidad siguen vinculados al rango solicitado; la configuración persistida del worker contiene la ventana de diseño y ambas ventanas derivadas. El prompt recibe únicamente la ventana de diseño. Runs almacenados sin `holdout_window` conservan el selector histórico de 7 días que termina en la última señal de Cribado; no se reinterpretan. El carril classic no cambia: queda pendiente decidir si su aprobación Replay también debe exigir holdout.
+- **Cobertura OI del holdout:** el preflight y la admisión de milestones exigen un archivo diario OI para cada uno de los 7 días reservados, en la misma raíz de datos que Replay; informan las fechas faltantes antes de lanzar. Antes de reintentar, elegí un holdout con cobertura o restaurá los días faltantes desde un archivo existente y confiable. El endpoint `openInterestHist` de Binance solo ofrece aproximadamente los últimos 30 días; el OI anterior generalmente no se puede descargar. El chequeo solo verifica presencia de archivos, no contenido ni calidad, y no garantiza `VALIDATED`. La ausencia de liquidaciones por sí sola no bloquea esta admisión; classic no cambia.
 - **Replay acotado del milestone:** `VALIDATED` exige un Replay fresco de 7 días
   (`BOUNDED_EXECUTABILITY_FIDELITY`) con fidelidad aprobada, PF ≥ `fitness_targets.min_pf`
   efectivo (default 1,0) y suficientes trades. El mínimo automático es el mismo de
