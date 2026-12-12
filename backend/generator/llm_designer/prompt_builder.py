@@ -621,7 +621,7 @@ class PromptBuilder:
                 f'{slot.family} ({", ".join(slot.horizons)}; mínimo {slot.min_count})'
                 for slot in arch.required_families if slot.min_count >= 1
             )
-            active = (f'Arquetipo activo: {arch.name}.\n'
+            active = (f'Arquetipo activo: {self._current_archetype}.\n'
                       f'RA01: required_conditions: {slots}. '
                       'Mono-trigger en required: excepción RA01; context solo optional.\n\n')
             user_text = active + serialize_catalog_for_prompt(self._active_catalog, semantic_lookup=self._semantic_lookup, max_description_chars=40) + '\n\n' + user_text
@@ -1433,7 +1433,7 @@ class PromptBuilder:
         elif last.passed:
             result_header = "🟡 Elegible en Cribado"
             result_detail = "Actividad y prefiltro OK; no es aprobación. PnL: solo Replay Nautilus fresh."
-            iteration_instructions = "Generá otra estrategia."
+            iteration_instructions = "Generá NUEVA estrategia."
         elif last.outcome in (IterationOutcome.FAIL_PARSE, IterationOutcome.FAIL_VALIDATE):
             result_header = "❌ YAML inválido"
             failures_block = ""
