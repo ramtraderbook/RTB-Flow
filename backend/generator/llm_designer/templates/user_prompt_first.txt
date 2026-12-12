@@ -1,7 +1,6 @@
-Necesito que diseñes una estrategia de trading algorítmico para BTCUSDT Perpetual Futures.
+Diseña una estrategia para BTCUSDT Perpetual Futures.
 
 ## Configuración del run
-
 - **Dirección**: {direction}
 - **Timeframes de trigger**: {trigger_timeframes}
 - **Timeframes de contexto**: {context_timeframes}
@@ -10,89 +9,25 @@ Necesito que diseñes una estrategia de trading algorítmico para BTCUSDT Perpet
 - **Módulos permitidos**: {allowed_modules_text}
 
 ## Prefiltro financiero del operador (deben cumplirse TODOS)
-
-Aplicado sobre métricas aproximadas de Cribado, con salidas al cierre de vela 5m; no demuestra rentabilidad.
-
+Métricas aproximadas de Cribado, salidas al cierre 5m; no demuestra rentabilidad.
 {fitness_targets_text}
 
-## Restricciones de salida (incluye EXIT POLICY — ver abajo)
-
+## Restricciones de salida (incluye EXIT POLICY)
 {exit_constraints_text}
-
-Las líneas marcadas "política: allow/optional/deny" arriba son la **EXIT POLICY** de
-este run — son AUTORITATIVAS y tienen prioridad sobre cualquier default de
-`context_invalidation`/`exit_on_exhaustion` que aparezca en los ejemplos del system
-prompt.
+La EXIT POLICY allow/optional/deny es autoritativa sobre los ejemplos del system prompt: emití explícitamente `context_invalidation` y `exit_on_exhaustion` según esa política.
 
 ## ALLOWED INDICATORS — SOLO USA ESTOS, cualquier otro será rechazado
-
-Estos son los ÚNICOS indicadores válidos para este run. Están filtrados por los módulos [{allowed_modules_text}] y por el modo de backtest `{backtest_mode}`.
-
+Módulos [{allowed_modules_text}], modo `{backtest_mode}`:
 {allowed_catalog_text}
 
-## Cómo usar los indicadores — REGLA ÚNICA
-
-**Escribe siempre el nombre COMPLETO y EXACTO en el campo `indicator`. NUNCA uses campo `timeframe`.**
-
-El nombre ya incluye el timeframe cuando aplica:
-
-```yaml
-# ✅ CORRECTO — nombre exacto del catálogo
-- module: orderflow
-  indicator: delta_5m
-  operator: ">"
-  value: 0
-
-# ✅ CORRECTO — TF en el medio del nombre
-- module: general
-  indicator: volume_5m_regime
-  operator: "=="
-  value: "HIGH"
-
-# ✅ CORRECTO — nombre exacto fijo (sin TF variable)
-- module: general
-  indicator: oi_trend_1h
-  operator: "=="
-  value: "rising"
-
-# ❌ INCORRECTO — nombre incompleto + timeframe separado (RECHAZADO)
-- module: orderflow
-  indicator: delta
-  timeframe: "5m"     ← NO HAGAS ESTO
-
-# ❌ INCORRECTO — nombre base sin TF (NO EXISTE en el registry)
-- module: general
-  indicator: volume_regime
-  timeframe: "5m"     ← NO HAGAS ESTO
-```
-
-Nunca uses un nombre que no aparezca textualmente en la lista ALLOWED INDICATORS de arriba.
-Nunca uses un módulo que no aparezca en [{allowed_modules_text}].
-
 ## Instrucciones
-
-1. Diseña una estrategia {direction} que explote señales de Order Flow en timeframes cortos ({trigger_timeframes}).
-2. Usa 1-2 indicadores en `required_conditions` (AND lógico) — deben ser señales core de alta confianza, pero SIN sobrefiltrar.
-3. Agrega 2-4 opciones en `optional_conditions` con `min_required: 1` o `2` según complejidad. Prioriza generar suficientes trades.
-4. El SL debe estar entre {sl_range_text} dentro de `exit_config.stop_loss`.
-5. Para `context_invalidation` y `exit_on_exhaustion` en el exit_config, seguí la **EXIT POLICY** de la sección "Restricciones de salida" de arriba — es autoritativa sobre cualquier ejemplo del system prompt. Siempre emití ambos campos explícitos, nunca los omitas.
-6. NO incluyas `position_size` — se inyecta automáticamente.
-7. `stop_loss` VA DENTRO de `exit_config`, nunca como campo top-level.
-8. NO uses campo `timeframe` en ninguna condición — el timeframe ya está en el nombre del indicador.
-9. Evita thresholds absolutos extremos (ej: delta > 100000, volume_zscore > 5, etc.) salvo que el catálogo/contexto lo justifique claramente.
-10. Para maximizar trades útiles en fast mode, prefiere indicadores categóricos/booleanos/regímenes (`*_direction`, `*_regime`, `*_increasing`, `*_active`) antes que umbrales numéricos muy restrictivos.
-
-## ⚠️ RECORDATORIO DE NAMING — LEE ANTES DE GENERAR
-
-Usá SOLO los nombres que aparecen TEXTUALMENTE en ALLOWED INDICATORS de arriba.
-Cada nombre ya incluye el timeframe cuando aplica. Errores que causan rechazo inmediato:
-- `indicator: delta` → INCORRECTO; usá `delta_5m` o `delta_15m`
-- `indicator: volume_regime` → INCORRECTO; usá `volume_5m_regime` o `volume_15m_regime`
-- `indicator: cvd_direction` → INCORRECTO; usá `cvd_direction_5m` o `cvd_direction_15m`
-- Cualquier nombre con campo `timeframe:` separado → RECHAZADO
+1. Diseña una estrategia {direction} de Order Flow en {trigger_timeframes}.
+2. Usa 1-2 señales core en `required_conditions` (AND), sin sobrefiltrar, y 2-4 en `optional_conditions` con `min_required: 1` o `2`; buscá actividad sin sacrificar la tesis.
+3. `stop_loss` va DENTRO de `exit_config`, entre {sl_range_text}, nunca top-level. NO incluyas `position_size`: se inyecta automáticamente.
+4. Usá el nombre COMPLETO y EXACTO de ALLOWED INDICATORS en `indicator`; NUNCA uses campo `timeframe`. Ejemplos: `delta_5m`, `volume_5m_regime`, `oi_trend_1h`, no `delta` ni `volume_regime` con timeframe separado.
+5. Evita thresholds absolutos extremos (ej. delta > 100000, volume_zscore > 5) salvo justificación del catálogo/contexto. Para actividad en fast mode preferí indicadores categóricos/booleanos/regímenes (`*_direction`, `*_regime`, `*_increasing`, `*_active`) a umbrales muy restrictivos.
 
 {archetype_examples_section}
 
 Genera el YAML ahora:
-
 Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.

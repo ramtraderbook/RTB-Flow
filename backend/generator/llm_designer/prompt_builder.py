@@ -48,6 +48,17 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def planned_niche_direction(niche) -> str | None:
+    """Side of an explicit 5-cell niche. Any other shape is not a planned side."""
+    if not isinstance(niche, (list, tuple)) or len(niche) != 5:
+        return None
+    if not all(isinstance(part, str) and part for part in niche):
+        return None
+    if niche[3] not in ('LONG', 'SHORT'):
+        return None
+    return niche[3]
+
+
 # ─── Directorio de templates ──────────────────────────────────────────────────
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -483,7 +494,11 @@ class PromptBuilder:
         return (f'Catálogo: {len(eligible)} claves elegibles en {len(families)} familias; '
                 f'esta iteración muestra {len(set(self.current_catalog_exposure))} (cobertura acumulada {coverage:.1f}%)')
 
-    def select_niche(self, previous_results: list | None = None) -> str:
+    def _planned_niche_direction(self) -> str | None:
+        """Direction component of a planned 5-cell niche, if one was selected."""
+        return planned_niche_direction(getattr(self, 'current_niche', None))
+
+    def select_niche(self, previous_results: list | None = None, directions: tuple[str, ...] | None = None) -> str:
         """Select the same niche before planning and strategy generation."""
         from backend.generator.llm_designer.diversity import ARCHETYPE_THESES, choose_niche
         try:
@@ -504,8 +519,9 @@ class PromptBuilder:
             styles.append('partial')
         if close_range[1] >= 100:
             styles.append('full')
-        direction = getattr(self._run, 'direction', 'BOTH')
-        directions = (direction,) if direction in ('LONG', 'SHORT') else ('LONG', 'SHORT')
+        if directions is None:
+            direction = getattr(self._run, 'direction', 'BOTH')
+            directions = (direction,) if direction in ('LONG', 'SHORT') else ('LONG', 'SHORT')
         self.current_niche = choose_niche(pairs, self._run.run_id, previous_results or [], theses, styles,
                                           prior_counts=getattr(self, '_cross_run_niche_counts', None), directions=directions)
         from backend.generator.llm_designer.diversity import _audit
@@ -519,8 +535,18 @@ class PromptBuilder:
         after = len((visited | ({tuple(self.current_niche)} if self.current_niche else set())) & universe)
         self.current_niche_coverage = {'before': 100 * before / len(universe) if universe else None,
                                        'after': 100 * after / len(universe) if universe else None}
-        niche_text = (' / '.join(self.current_niche) if self.current_niche else 'sin combinación viable en el catálogo')
-        return f'Nicho de esta iteración: {niche_text}. Respetá las restricciones del operador.'
+        return self._niche_instruction_text()
+
+    def _niche_instruction_text(self) -> str:
+        """Instrucción del nicho ya elegido, incluida la dirección de un BOTH de 5 celdas."""
+        niche = getattr(self, 'current_niche', None)
+        niche_text = (' / '.join(niche) if niche else 'sin combinación viable en el catálogo')
+        instruction = f'Nicho de esta iteración: {niche_text}.'
+        run_direction = str(getattr(self._run, 'direction', 'BOTH') or 'BOTH').upper().strip()
+        planned = self._planned_niche_direction()
+        if run_direction == 'BOTH' and planned is not None:
+            instruction += f' direction del YAML: `{planned}`.'
+        return instruction
 
     def build_request(
         self,
@@ -536,15 +562,45 @@ class PromptBuilder:
         archetype_prepared: bool = False,
         hypothesis_direction: str | None = None,
         previous_results: list | None = None,
+        niche_already_selected: bool = False,
     ) -> LLMRequest:
         """Construye el LLMRequest para la iteración dada."""
         self._hypothesis_direction = hypothesis_direction
+        run_direction = str(getattr(self._run, 'direction', 'BOTH') or 'BOTH').upper().strip()
+        locked_niche = (niche_already_selected and run_direction == 'BOTH'
+                        and self._planned_niche_direction() is not None)
+        if locked_niche:
+            # Una ficha posterior no puede reelegir el lado de un nicho de 5 celdas.
+            self._hypothesis_direction = None
         if not archetype_prepared:
             self.prepare_iteration(iteration, last_result, previous_results)
         system = self._build_system_prompt()
         catalog_header = self.select_catalog(previous_results)
-        catalog_header += '\n' + self.select_niche(previous_results)
-        catalog_header += '\nPresupuesto: máximo 4 required_conditions, 4 familias distintas y 6 optional_conditions.'
+        if locked_niche:
+            catalog_header += '\n' + self._niche_instruction_text()
+        else:
+            niche_directions = ((hypothesis_direction,) if hypothesis_direction in ('LONG', 'SHORT') else None)
+            if run_direction in ('LONG', 'SHORT'):
+                niche_directions = None
+            catalog_header += '\n' + self.select_niche(previous_results, directions=niche_directions)
+        catalog_header += ('\nMáximo: 4 required_conditions, 4 familias y 6 optional_conditions. '
+                           'Brief no confiable: novedad y feedback respetan la misma pregunta explícita del operador. '
+                           'Si es abierta, explorá mecanismos distintos y falsables. '
+                           'Buscá condiciones alcanzables, confirmación independiente y expectativa neta positiva después de costos, '
+                           'sin sustituir silenciosamente la pregunta por proxies.')
+        if self._active_catalog.get('technical') and self._active_catalog.get('orderflow'):
+            if iteration % 2:
+                exploration = ('Considerá condiciones REQUIRED técnica y flujo si tesis, roles y R01, R02, R03, R06 y RA01 lo permiten. '
+                               'Preservá las familias obligatorias del arquetipo.')
+            else:
+                exploration = ('Explorá otra familia técnica compatible con tesis, arquetipo, familias obligatorias, roles y reglas semánticas.')
+            if iteration != 1 and last_result is not None:
+                exploration = ('Considerá técnica y flujo en REQUIRED si compatible.' if iteration % 2 else
+                               'Explorá otra familia técnica compatible.')
+                catalog_header += '\nDiversidad técnica (exploración, no cuota): ' + exploration
+            else:
+                catalog_header += ('\nDiversidad técnica (exploración, no cuota): ' + exploration +
+                                   ' No fuerces combinaciones ni salgas del catálogo; mono-trigger solo en REQUIRED, confirmación técnica opcional si compatible.')
 
         if iteration == 1 or last_result is None:
             user_text = self._build_first_user_prompt()
@@ -559,7 +615,16 @@ class PromptBuilder:
             )
 
         if iteration != 1 and last_result is not None:
-            user_text = serialize_catalog_for_prompt(self._active_catalog, semantic_lookup=self._semantic_lookup, max_description_chars=40) + '\n\n' + user_text
+            from backend.generator.llm_designer.archetypes import get_archetype
+            arch = get_archetype(self._current_archetype)
+            slots = '; '.join(
+                f'{slot.family} ({", ".join(slot.horizons)}; mínimo {slot.min_count})'
+                for slot in arch.required_families if slot.min_count >= 1
+            )
+            active = (f'Arquetipo activo: {self._current_archetype}.\n'
+                      f'RA01: required_conditions: {slots}. '
+                      'Mono-trigger en required: excepción RA01; context solo optional.\n\n')
+            user_text = active + serialize_catalog_for_prompt(self._active_catalog, semantic_lookup=self._semantic_lookup, max_description_chars=40) + '\n\n' + user_text
         user_text = catalog_header + '\n\n' + user_text
 
         if self._strategy_intent is not None:
@@ -637,9 +702,9 @@ class PromptBuilder:
             if previous_results:
                 tally = "Run rejection tally: " + ", ".join(f"{key}: {min(value, 999999)}" for key, value in counts.items()) + "\n"
                 if counts["zero trades"] or counts["below activity floor"]:
-                    tally += "Activity: loosen required conditions or use faster-triggering anchors.\n"
+                    tally += "Activity: loosen required conditions or use faster-triggering anchors, if consistent with the thesis.\n"
                 if counts["PF<1"]:
-                    tally += "PF<1: change the thesis/exits, not thresholds of the same idea.\n"
+                    tally += "PF<1: change the thesis/exits, not thresholds of the same idea; keep the explicit question fixed.\n"
                 if counts["fire_rate"]:
                     tally += "fire_rate: add a selective anchor in required_conditions.\n"
                 if counts["archetype"]:
@@ -788,6 +853,9 @@ class PromptBuilder:
             + render_archetype_prompt_section(self._current_archetype)
             + "\n\nOutput ONLY valid YAML, no markdown fences, no explanation outside the YAML."
         )
+        if (str(getattr(self._run, 'direction', 'BOTH') or 'BOTH').upper().strip() == 'BOTH'
+                and self._planned_niche_direction() is not None):
+            feedback += '\n\n' + self._niche_instruction_text()
 
         feedback = self._strategy_brief_context + "\n\n" + feedback
 
@@ -1141,15 +1209,18 @@ class PromptBuilder:
     def _resolve_direction(self) -> str:
         """Resuelve la dirección efectiva para una iteración.
 
-        Si el run_config tiene direction='BOTH', elige LONG o SHORT aleatoriamente
-        para que cada iteración genere una estrategia con dirección única.
-        El YAML generado NUNCA debe contener 'direction: BOTH'; el validator
-        solo acepta LONG | SHORT.
+        Si el run_config tiene direction='BOTH' y hay un nicho planificado de 5 celdas,
+        usa esa dirección determinística. Sin nicho viable conserva el sorteo legacy.
+        LONG/SHORT fijos no cambian. El YAML generado NUNCA debe contener
+        'direction: BOTH'; el validator solo acepta LONG | SHORT.
         """
         if getattr(self, '_hypothesis_direction', None) is not None:
             return self._hypothesis_direction
         d = self._run.direction.upper().strip()
         if d == "BOTH":
+            planned = self._planned_niche_direction()
+            if planned is not None:
+                return planned
             return random.choice(["LONG", "SHORT"])
         return d
 
@@ -1360,19 +1431,9 @@ class PromptBuilder:
             result_detail = f'Repetiste una estrategia existente: {last.error_msg}. No se ejecutó backtest.'
             iteration_instructions = 'Generá una estrategia nueva y distinta.'
         elif last.passed:
-            result_header = "🟡 Elegible en el prefiltro Cribado (métricas aproximadas)"
-            result_detail = (
-                f"La estrategia '{last.strategy_name}' pasó el gate de actividad y el prefiltro "
-                "financiero del operador con métricas aproximadas de Cribado (salidas al cierre "
-                "de vela 5m). Esto no es aprobación ni rentabilidad demostrada; solo un "
-                "Replay Nautilus fresh confirma el PnL.\n\n"
-                "Genera una NUEVA estrategia diferente para explorar más el espacio de soluciones."
-            )
-            iteration_instructions = (
-                "- Varía la combinación de indicadores: prueba diferentes timeframes o módulos.\n"
-                "- Mantén la robustez: no copies exactamente la estrategia anterior.\n"
-                "- Puedes aumentar o reducir la agresividad del filtro de condiciones."
-            )
+            result_header = "🟡 Elegible en Cribado"
+            result_detail = "Actividad y prefiltro OK; no es aprobación. PnL: solo Replay Nautilus fresh."
+            iteration_instructions = "Generá NUEVA estrategia."
         elif last.outcome in (IterationOutcome.FAIL_PARSE, IterationOutcome.FAIL_VALIDATE):
             result_header = "❌ YAML inválido"
             failures_block = ""
@@ -1468,7 +1529,7 @@ class PromptBuilder:
             )
             failures_text = "\n".join(f"  - {f}" for f in last.filter_failures)
             result_detail = (
-                f"La estrategia '{last.strategy_name}' NO pasó los filtros:\n{failures_text}"
+                f"Filtros:\n{failures_text}"
             )
             iteration_instructions = self._build_fitness_guidance(last)
 
@@ -1479,7 +1540,9 @@ class PromptBuilder:
         # Fix 3 — Guard de diversidad direccional para runs BOTH.
         # Si 3+ iteraciones consecutivas fueron el mismo lado, es MANDATO duro
         # (no sugerencia). Si solo la última fue un lado, sugiere el opuesto.
-        if self._run.direction.upper().strip() == "BOTH" and not getattr(self, '_hypothesis_direction', None):
+        if (self._run.direction.upper().strip() == "BOTH"
+                and not getattr(self, '_hypothesis_direction', None)
+                and self._planned_niche_direction() is None):
             dirs = last_directions or []
             mandate_direction: str = ""
             if len(dirs) >= 3 and all(d == dirs[-1] for d in dirs[-3:]):
@@ -1562,7 +1625,7 @@ class PromptBuilder:
                     "de esa family en `required_conditions` y NO los pusiste. **2 opciones**:\n"
                     "    (a) Si insistís con ese arquetipo, AGREGÁ explícitamente un "
                     "indicador con esa family en required.\n"
-                    "    (b) Probá un arquetipo diferente que no tenga ese slot."
+                    "    (b) Si ese fallo corresponde a otro arquetipo, respetá el activo arriba."
                 )
                 result_detail = result_detail + arch_note
 
@@ -1587,7 +1650,7 @@ class PromptBuilder:
                     + offenders_text +
                     "\n\nNO repitas estos combos. Si querés usar uno de esos indicadores, "
                     "hacelo en MONO-TRIGGER (única `required_condition`) o moveelo a "
-                    "`optional_conditions`. Probá una tesis con OTROS indicadores."
+                    "`optional_conditions`. Probá OTROS indicadores dentro de la pregunta."
                 )
                 result_detail = result_detail + memory_note
 
@@ -1608,7 +1671,7 @@ class PromptBuilder:
                         "\n\n💭 TU HIPÓTESIS PREVIA:\n"
                         f"• Hypothesis: {_hypothesis}\n"
                         + (f"• Main risk: {_main_risk}\n" if _main_risk else "")
-                        + "\nSi la tesis no funcionó, pivoteá la hipótesis."
+                        + "\nSi falló, pivoteá dentro de la pregunta."
                     )
                     result_detail = result_detail + audit_note
             except Exception:
@@ -1648,17 +1711,13 @@ class PromptBuilder:
                 f"Las últimas {_count} iteraciones ({_iters}) usaron la familia "
                 f"**'{_fam}'** como pivot de `required_conditions` y el mejor "
                 f"fitness obtenido fue **{_best:.4f}** — sin mejora.\n\n"
-                "Esto NO significa que esa familia sea mala en general. Significa que "
-                "la hipótesis que estás explorando dentro de esa familia ya fue suficientemente "
-                "testeada en este run sin resultado. **Explorá una tesis diferente:**\n"
-                "  (a) Cambiá el indicador principal de `required_conditions` a una **family distinta** "
-                f"(cualquier family que no sea '{_fam}' como pivot).\n"
-                "  (b) Si querés mantener algún indicador de esa family, movelo a "
-                "`optional_conditions` y construí el required con otra family como eje.\n"
-                "  (c) Probá un arquetipo diferente que use familias que no hayas explorado.\n"
-                f"⚠️ Si volvés a poner un indicador de la familia '{_fam}' como primera "
-                "`required_condition`, estarás repitiendo la misma hipótesis que ya demostró "
-                "no mejorar."
+                "Esto NO significa que esa familia sea mala en general. La hipótesis no mejoró "
+                "en este run; explorá una tesis diferente, como variante de la misma pregunta explícita si existe:\n"
+                "  Si es compatible con la pregunta y las restricciones: (a) cambiá el pivot "
+                f"de '{_fam}' a otra family; (b) mové esa family a `optional_conditions`; "
+                "sin cambiar el arquetipo activo.\n"
+                f"⚠️ Repetir '{_fam}' como primera `required_condition` puede repetir la hipótesis sin mejora; "
+                "no abandones la pregunta explícita ni fuerces un proxy incompatible."
             )
             result_detail = result_detail + stall_note
 
@@ -2175,7 +2234,7 @@ class PromptBuilder:
                 "no abrís trades. **Patrón problemático observado:**\n"
                 "    - `vwap_weekly_2sd_upper_tap == true` solo → 10 trades en 69d (0.14/día, PF 0.0)\n"
                 "**Cómo arreglar SIN ir al extremo opuesto:**\n"
-                "    (a) **Reemplazá el trigger raro por UN solo `role=filter`** (elegí UNO de "
+                "    (a) Si no es parte de la tesis, **reemplazá el trigger raro por UN solo `role=filter`** (elegí UNO de "
                 "cada categoría, NO mezcles dos de la misma family — eso dispara R02). "
                 "Ejemplos concretos del catálogo (~5-20% fire rate):\n"
                 "        - direccionales (orderflow_momentum, ELEGÍ UNO): "
@@ -2188,7 +2247,7 @@ class PromptBuilder:
                 "`delta_accum_24bars_5m` O `delta_accum_24bars_15m`\n"
                 "    Combinación válida en required: 1 direccional + 1 estructura/régimen "
                 "(distinta family). Más se vuelve redundante.\n"
-                "    (b) Si **insistís con MONO-TRIGGER raro**, las optional_conditions "
+                "    (b) Si la tesis requiere el **MONO-TRIGGER raro**, las optional_conditions "
                 "DEBEN ser FILTERS LAXOS (categóricos tipo `cvd_direction == 'FALLING'`), "
                 "**no thresholds numéricos extremos** como `delta_accum < -40000` que "
                 "casi nunca se cumplen junto con el trigger. Target sano: 2-8 trades/día.\n"
@@ -2230,19 +2289,14 @@ class PromptBuilder:
             )
         elif trades_per_day is not None and 0.5 <= trades_per_day <= 8 and not activity_reject:
             instructions.append(
-                f"- ✅ Frecuencia razonable ({trades_n} en {period_days}d ≈ "
-                f"{trades_per_day:.1f}/día). El problema es la calidad del setup, "
-                "no la frecuencia. Refiná la tesis causal sin optimizar thresholds al período: "
-                "añadí estructura/OI/VWAP si falta contexto, o eliminá redundancia si varias "
-                "condiciones miden el mismo flujo."
+                f"- ✅ Frecuencia razonable ({trades_n} en {period_days}d ≈ {trades_per_day:.1f}/día). "
+                "Refiná la tesis causal, no thresholds al período: añadí estructura/OI/VWAP si falta contexto o eliminá flujo redundante."
             )
 
         # ── Guidance clásica por filter failure ─────────────────────────
         if "pf" in failures or "profit" in failures.union({"pf"}):
             instructions.append(
-                "- **Profit Factor bajo**: Mejorá la relación ganancia/pérdida. "
-                "NO ajustes thresholds al azar para acomodarte al período; primero revisá si "
-                "la entrada tiene una ancla causal robusta (estructura/OI/VWAP/niveles)."
+                "- **Profit Factor bajo**: Mejorá ganancia/pérdida con ancla causal (estructura/OI/VWAP/niveles), no thresholds al azar."
             )
         if "dd" in failures or "drawdown" in failures_text:
             instructions.append(
@@ -2262,7 +2316,7 @@ class PromptBuilder:
 
         if not instructions:
             instructions.append(
-                "- Revisá la combinación de indicadores: probá diferentes timeframes.\n"
+                "- Revisá indicadores y timeframes.\n"
                 "- Considerá cambiar el tipo de trailing o el RR ratio."
             )
 

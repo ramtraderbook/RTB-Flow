@@ -29,6 +29,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import yaml
+
 from backend.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -41,6 +43,18 @@ logger = get_logger(__name__)
 
 
 BATCH_LAUNCH_LEASE_SECONDS = 120
+
+
+def _yaml_direction(content: str | None) -> str | None:
+    """Extrae sólo una dirección explícita del YAML de nivel superior."""
+    if not isinstance(content, str):
+        return None
+    try:
+        parsed = yaml.safe_load(content)
+    except yaml.YAMLError:
+        return None
+    direction = parsed.get('direction') if isinstance(parsed, dict) else None
+    return direction if isinstance(direction, str) and direction in ('LONG', 'SHORT') else None
 
 
 def batch_heartbeat_now() -> str:
@@ -428,6 +442,10 @@ def shared_write(method):
             return await method(self, *args, **kwargs)
     return wrapper
 
+
+# Per-task admission guard, inherited by the existing storage calls without changing callers.
+from contextvars import ContextVar
+admission_guard_context = ContextVar('generator_admission_guard', default=None)
 
 # Same contention tolerance as the shared connection (backend/storage/database.py, busy_timeout 10000 ms).
 DEDICATED_BUSY_TIMEOUT_S = 10.0
@@ -1274,8 +1292,11 @@ class GeneratorStorage:
     # ── Métodos LLM ───────────────────────────────────────────────────────────
 
     @shared_write
-    async def save_llm_run(self, run_config: "LLMRunConfig") -> str:
+    async def save_llm_run(self, run_config: "LLMRunConfig", *, admission_guard=None) -> str:
         """Persiste un nuevo run LLM en generator_runs. Retorna run_id."""
+        admission_guard = admission_guard or admission_guard_context.get()
+        if admission_guard is not None:
+            await admission_guard()
         errors = run_config.validate()
         if errors:
             raise ValueError("; ".join(errors))
@@ -1329,6 +1350,8 @@ class GeneratorStorage:
                 now_iso,
             ),
         )
+        if admission_guard is not None:
+            await admission_guard()
         logger.info("GeneratorStorage: LLM run %s creado", run_config.run_id)
         return run_config.run_id
 
@@ -1341,12 +1364,15 @@ class GeneratorStorage:
         create_milestone: bool = False,
         legacy_request: "StrategyRequest | None" = None,
         legacy_run_config: "LLMRunConfig | None" = None,
+        admission_guard=None,
     ) -> tuple[str, str, bool]:
         """Atomically persist a complete run and its immutable human intent."""
+        admission_guard = admission_guard or admission_guard_context.get()
         async with self._request_admission_lock:
             return await self._admit_request_aware_llm_run_locked(
                 run_config, intent, runtime_config, create_milestone=create_milestone,
                 legacy_request=legacy_request, legacy_run_config=legacy_run_config,
+                admission_guard=admission_guard,
             )
 
     async def _admit_request_aware_llm_run_locked(
@@ -1358,6 +1384,7 @@ class GeneratorStorage:
         create_milestone: bool = False,
         legacy_request: "StrategyRequest | None" = None,
         legacy_run_config: "LLMRunConfig | None" = None,
+        admission_guard=None,
     ) -> tuple[str, str, bool]:
         from backend.generator.strategy_intent import canonical_json, request_payload_sha256
 
@@ -1437,6 +1464,8 @@ class GeneratorStorage:
         try:
             await tx.execute("PRAGMA foreign_keys=ON")
             await tx.execute("BEGIN IMMEDIATE")
+            if admission_guard is not None:
+                await admission_guard()
             await tx.execute(
                 """
                 INSERT INTO generator_runs (
@@ -1482,9 +1511,14 @@ class GeneratorStorage:
                        ) VALUES (?, 'GENERATING', 0, 1, ?, ?)""",
                     (run_config.run_id, now_iso, now_iso),
                 )
+            if admission_guard is not None:
+                await admission_guard()
             await tx.commit()
         except Exception as exc:
             await tx.rollback()
+            from starlette.exceptions import HTTPException
+            if isinstance(exc, HTTPException):
+                raise
             async with conn.execute(
                 "SELECT i.run_id, i.request_id, i.request_payload_sha256, r.config_json "
                 "FROM strategy_intents i JOIN generator_runs r ON r.run_id = i.run_id "
@@ -1511,10 +1545,11 @@ class GeneratorStorage:
         run_config: "LLMRunConfig",
         intent: "StrategyIntent",
         runtime_config: dict[str, Any],
+        *, admission_guard=None,
     ) -> tuple[str, str, bool]:
         """Atomically persist the run, intent, and milestone authority row."""
         return await self.admit_request_aware_llm_run(
-            run_config, intent, runtime_config, create_milestone=True
+            run_config, intent, runtime_config, create_milestone=True, admission_guard=admission_guard
         )
 
     async def admit_fallback_screening_milestone(
@@ -2425,8 +2460,11 @@ class GeneratorStorage:
         ]
 
     @shared_write
-    async def prepare_request_run_retry(self, run_id: str) -> bool:
+    async def prepare_request_run_retry(self, run_id: str, *, admission_guard=None) -> bool:
         """Atomically move a staged/launch-error reservation back to runnable."""
+        admission_guard = admission_guard or admission_guard_context.get()
+        if admission_guard is not None:
+            await admission_guard()
         conn = self._db._conn
         assert conn is not None
         cursor = await conn.execute(
@@ -2435,6 +2473,8 @@ class GeneratorStorage:
                  WHERE run_id=? AND status IN ('staged', 'error')""",
             (datetime.now(timezone.utc).isoformat(), run_id),
         )
+        if admission_guard is not None:
+            await admission_guard()
         return cursor.rowcount == 1
 
     async def find_idempotent_request(
@@ -2712,7 +2752,9 @@ class GeneratorStorage:
 
         now_iso = datetime.now(timezone.utc).isoformat()
         strategy_name = fitness_result.get("strategy_name") or backtest_result.get("strategy_name") or "llm_strategy"
-        direction = fitness_result.get("direction") or backtest_result.get("direction") or "LONG"
+        direction = fitness_result.get("direction") or backtest_result.get("direction")
+        if not direction:
+            direction = (_yaml_direction(yaml_content) or "") if backtest_result.get("outcome") in ("fail_parse", "fail_validate", "fail_provider", "fail_backtest", "skipped") else "LONG"
         yaml_path = yaml_path or strategy_yaml
         passes_filters = bool(fitness_result.get("passes_filters") or fitness_result.get("fitness_passed"))
         passed_int = 1 if passes_filters else 0
@@ -3091,6 +3133,8 @@ class GeneratorStorage:
             results = []
             for row in rows:
                 d = dict(zip(cols, row))
+                if d.get('outcome') in ('fail_parse', 'fail_validate', 'fail_provider', 'fail_backtest', 'skipped'):
+                    d['direction'] = _yaml_direction(d.get('yaml_content'))
                 # Deserializar campos JSON (incluyendo rejection_details)
                 for field in ("filter_failures", "exit_reasons_json", "fitness_breakdown_json", "equity_curve_json", "fitness_json", "rejection_details"):
                     raw = d.get(field)
@@ -3455,6 +3499,14 @@ class GeneratorStorage:
                 return None
             cols = [d[0] for d in cursor.description]
             result = dict(zip(cols, row))
+
+        async with conn.execute(
+            "SELECT outcome, yaml_content FROM llm_iterations WHERE run_id = ? AND iteration = ?",
+            (result['run_id'], result['iteration_number']),
+        ) as cursor:
+            iteration = await cursor.fetchone()
+        if iteration and iteration[0] in ('fail_parse', 'fail_validate', 'fail_provider', 'fail_backtest', 'skipped'):
+            result['direction'] = _yaml_direction(iteration[1])
 
         # Parsear campos JSON
         for field in (

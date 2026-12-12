@@ -7,6 +7,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from backend.tests.generator.holdout_oi_test_helpers import seed_holdout_oi
 from backend.api import generator_routes as routes
 from backend.generator.storage import GeneratorStorage
 from backend.storage.database import Database
@@ -57,6 +58,7 @@ def _replay(root, run_id, start, end, actual_end, actual_start=None, missing_dat
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['preflight', 'design', 'full', 'actual_mismatch', 'start_mismatch', 'missing_date', 'legacy', 'missing', 'gap', 'extra', 'duplicate', 'malformed', 'unsorted', 'empty', 'wrong_owner', 'wrong_strategy', 'invalid_class', 'rejected', 'tampered'])
 async def test_milestone_public_paths_full_requested_window(tmp_path, monkeypatch, case):
+    seed_holdout_oi(monkeypatch, tmp_path / 'holdout', '2026-10-12')
     db = Database(str(tmp_path / 'generator.db'))
     await db.connect()
     storage = GeneratorStorage(db)

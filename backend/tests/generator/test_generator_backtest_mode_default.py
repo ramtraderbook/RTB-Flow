@@ -9,6 +9,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from backend.tests.generator.holdout_oi_test_helpers import seed_holdout_oi
 from backend.api import generator_routes as routes
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
@@ -119,7 +120,8 @@ async def test_classic_full_matches_llm_rejection(context, endpoint, extra):
 
 
 @pytest.mark.asyncio
-async def test_milestone_omitted_modules_uses_defaults(context, monkeypatch):
+async def test_milestone_omitted_modules_uses_defaults(context, monkeypatch, tmp_path):
+    seed_holdout_oi(monkeypatch, tmp_path / 'holdout', '2026-03-10')
     client, storage, _, _ = context
     monkeypatch.setattr(routes, '_milestone_coordinator', MagicMock())
     response = await client.post('llm/milestones', json={'strategy_brief': 'Trade order flow'})
@@ -236,7 +238,8 @@ async def test_historical_admission_mismatch_reports_executable_configuration(co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['fast', None])
-async def test_q1_milestone_uses_precise_catalog(context, monkeypatch, mode):
+async def test_q1_milestone_uses_precise_catalog(context, monkeypatch, mode, tmp_path):
+    seed_holdout_oi(monkeypatch, tmp_path / 'holdout', '2026-03-10')
     client, storage, _, catalog = context
     monkeypatch.setattr(routes, '_milestone_coordinator', MagicMock())
     response = await client.post('llm/milestones', json={'strategy_brief': 'Trade order flow',

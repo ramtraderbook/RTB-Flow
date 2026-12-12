@@ -158,7 +158,7 @@ def test_http_500_reconciles_committed_run(tmp_path):
     corpus, _ = ab.load_corpus()
     class Committed(FakeAPI):
         def request(self, method, path, body=None):
-            if method == 'POST' and not path.endswith('/preflight'):
+            if method == 'POST' and not path.split('?')[0].endswith('/preflight'):
                 self.launches += 1
                 self.runs = [{'run_id': 'llm_acaffc755c6a', 'created_at': '9999-01-01T00:00:00+00:00', 'config_json': json.dumps({'label': body['run_config']['label']})},
                              {'run_id': 'old', 'created_at': '2000-01-01T00:00:00+00:00'}]
@@ -186,7 +186,7 @@ class FakeAPI:
         self.launches = 0
         self.polls = 0
     def request(self, method, path, body=None):
-        if path.endswith('/preflight'):
+        if path.split('?')[0].endswith('/preflight'):
             return {'ready': self.ready, 'cache': {'ready': self.ready}, 'provider': {'configured': self.ready, 'model_available': self.ready}}
         if method == 'POST':
             self.launches += 1
@@ -247,6 +247,28 @@ def test_milestone_terminal_states(tmp_path, state):
     records = ab.execute(plan, api, tmp_path, poll_seconds=0)
     assert len(records) == 1 and api.polls == 2  # one poll + the final status read after the terminal state
     assert records[0]['milestone_state'] == state
+
+
+@pytest.mark.parametrize(('arm', 'suffix'), [('classic_v3', '?lane=classic'), ('milestone', '')])
+def test_cli_preflight_selects_lane(monkeypatch, tmp_path, capsys, arm, suffix):
+    import sys
+    class LaneAPI(FakeAPI):
+        def request(self, method, path, body=None):
+            if '/preflight' in path:
+                self.preflight = (method, path, body)
+                return {'ready': False, 'cache': {'ready': False}, 'provider': {'configured': True, 'model_available': True}}
+            return super().request(method, path, body)
+    api = LaneAPI()
+    monkeypatch.setattr(ab, 'Client', lambda _: api)
+    monkeypatch.setattr(sys, 'argv', ['generator_ab', '--experiment', 'exp2', '--out', str(tmp_path / 'out'), '--only', f'S05:{arm}'])
+    ab.main()
+    out = capsys.readouterr()
+    assert out.out == 'Verdict: inconclusive\n'
+    assert 'preflight not ready' in out.err
+    assert api.preflight[0:2] == ('POST', '/api/generator/llm/preflight' + suffix)
+    assert api.preflight[2]['strategy_brief']
+    assert api.launches == 0
+    assert not (tmp_path / 'out' / 'results.jsonl').exists()
 
 
 def test_preflight_stops(tmp_path):

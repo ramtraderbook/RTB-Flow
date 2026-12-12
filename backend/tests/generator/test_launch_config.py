@@ -85,10 +85,13 @@ def test_preflight_lane_default_and_design_window_boundary(end, too_short):
     {**BASE, "run_config": {**BASE["run_config"], "date_from": "2026-03-10", "date_to": "2026-01-01"}},
 ])
 def test_milestone_http_admission_parity(payload):
-    from fastapi import HTTPException
+    from fastapi import HTTPException, Request
 
-    async def admission(body, *, screening_milestone):
+    async def admission(body, *, screening_milestone, http_request):
         assert screening_milestone
+        assert isinstance(http_request, Request)
+        assert http_request.method == "POST"
+        assert http_request.url.path == "/api/generator/llm/milestones"
         try:
             _, config = routes._build_milestone_request(body, "llm_preflight")
             routes._build_designer_config(body)

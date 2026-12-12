@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 import yaml
@@ -3162,6 +3162,25 @@ def _feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
     return generator_feed_exclusions(data_dir, date_from, date_to)
 
 
+def _holdout_oi_error(holdout: dict) -> str | None:
+    """Comprueba nombres de archivos en la misma raíz que usa Replay."""
+    from backend_nautilus.api import backtest_routes
+    from backend_nautilus.backtest.data_coverage import historical_feed_coverage
+
+    data_dir = backtest_routes._PROJECT_ROOT / backtest_routes._DATA_DIR
+    coverage = historical_feed_coverage(data_dir, "btcusdt", holdout["date_from"], holdout["date_to"])
+    missing = coverage["feeds"]["oi_history"]["missing_dates"]
+    if missing:
+        return "Faltan archivos OI del holdout para Replay: " + ", ".join(missing)
+    return None
+
+
+def _ensure_holdout_oi_or_400(holdout: dict) -> None:
+    message = _holdout_oi_error(holdout)
+    if message:
+        raise HTTPException(status_code=400, detail=message)
+
+
 def _retired_claude_message(body: LLMRunBody) -> str | None:
     from backend.llm.catalog import get_provider_info
 
@@ -3268,6 +3287,10 @@ def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
     launch = _preflight_launch_checks(body)
     if split_error:
         launch["config_errors"].append(split_error)
+    elif lane == 'milestone':
+        holdout_error = _holdout_oi_error(windows['holdout_window'])
+        if holdout_error:
+            launch["config_errors"].append(holdout_error)
     retired_message = _retired_claude_message(body)
     if retired_message:
         launch["config_errors"].append(retired_message)
@@ -3414,13 +3437,13 @@ async def llm_cost_report() -> dict:
 # ── Endpoints LLM — runs autónomos ───────────────────────────────────────────
 
 @router.post("/llm/runs")
-async def start_llm_run(body: LLMRunBody) -> dict:
+async def start_llm_run(body: LLMRunBody, request: Request = None) -> dict:
     async with _llm_start_lock:
-        return await _start_llm_run_locked(body)
+        return await _start_llm_run_locked(body, http_request=request)
 
 
 @router.post("/llm/milestones")
-async def start_screening_milestone(body: MilestoneRunBody) -> dict:
+async def start_screening_milestone(body: MilestoneRunBody, request: Request = None) -> dict:
     """Start the server-owned workflow whose terminal boundary is VALIDATED."""
 
     if _milestone_coordinator is None:
@@ -3434,11 +3457,11 @@ async def start_screening_milestone(body: MilestoneRunBody) -> dict:
     async with _llm_start_lock:
         if not await asyncio.to_thread(_fidelity_gate_ready):
             raise HTTPException(status_code=400, detail=_FIDELITY_NOT_READY)
-        return await _start_llm_run_locked(body, screening_milestone=True)
+        return await _start_llm_run_locked(body, screening_milestone=True, http_request=request)
 
 
 async def _start_llm_run_locked(
-    body: LLMRunBody | MilestoneRunBody, *, screening_milestone: bool = False
+    body: LLMRunBody | MilestoneRunBody, *, screening_milestone: bool = False, http_request: Request | None = None
 ) -> dict:
     """Inicia un run LLM autónomo en un subprocess separado.
 
@@ -3552,6 +3575,8 @@ async def _start_llm_run_locked(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         run_config.design_window = {"date_from": design[0].isoformat(), "date_to": design[1].isoformat()}
         run_config.holdout_window = {"date_from": holdout[0].isoformat(), "date_to": holdout[1].isoformat()}
+        if supplied_request is None or prior is None:
+            await asyncio.to_thread(_ensure_holdout_oi_or_400, run_config.holdout_window)
         run_config.date_from = run_config.design_window["date_from"]
         run_config.date_to = run_config.design_window["date_to"]
         try:
@@ -3570,8 +3595,9 @@ async def _start_llm_run_locked(
     # venv isolation from backend_nautilus is mandatory.
     if intent is None or intent.mode == "automatic":
         _get_nautilus_venv_python()
-        # Same cache-coverage preflight as AUTO/MANUAL: fail loud before spawn.
-        _ensure_nautilus_cache_coverage_or_400(
+        # Content loading can take minutes; retain the admission lock while it runs off-loop.
+        await asyncio.to_thread(
+            _ensure_nautilus_cache_coverage_or_400,
             run_config.date_from,
             run_config.date_to,
             imbalance_warmup_days=run_config.imbalance_warmup_days,
@@ -3606,6 +3632,20 @@ async def _start_llm_run_locked(
         )
 
     logger.info("[llm_run timing] catalog_snapshot build: %.1fs", time.perf_counter() - _t_catalog)
+
+    async def admission_guard():
+        if http_request is not None and await http_request.is_disconnected():
+            raise HTTPException(status_code=499, detail="Client disconnected before admission")
+
+    await admission_guard()
+
+    async def guarded_admission(method, *args, **kwargs):
+        from backend.generator.storage import admission_guard_context
+        token = admission_guard_context.set(admission_guard)
+        try:
+            return await method(*args, **kwargs)
+        finally:
+            admission_guard_context.reset(token)
 
     # Persistir el run en DB — incluye config_json con designer embebido
     from backend.generator.fitness import effective_llm_fitness_targets
@@ -3666,8 +3706,8 @@ async def _start_llm_run_locked(
                 }
                 legacy_config.catalog_snapshot["backtest_mode"] = "fast"
                 admission_kwargs = {"legacy_request": legacy_request, "legacy_run_config": legacy_config}
-            admitted_run_id, request_id, created = await admission(
-                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus},
+            admitted_run_id, request_id, created = await guarded_admission(
+                admission, run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus},
                 **admission_kwargs,
             )
             if created:
@@ -3696,17 +3736,22 @@ async def _start_llm_run_locked(
                 # prerequisite succeeds; otherwise a recoverable HTTP 400 would
                 # strand the run as in_progress without a worker.
                 _get_nautilus_venv_python()
-                _ensure_nautilus_cache_coverage_or_400(
+                if getattr(existing, "holdout_window", None):
+                    await asyncio.to_thread(_ensure_holdout_oi_or_400, existing.holdout_window)
+                await asyncio.to_thread(
+                    _ensure_nautilus_cache_coverage_or_400,
                     run_config.date_from,
                     run_config.date_to,
                     imbalance_warmup_days=run_config.imbalance_warmup_days,
                 )
-                if not await storage.prepare_request_run_retry(admitted_run_id):
+                if http_request is not None and await http_request.is_disconnected():
+                    raise HTTPException(status_code=499, detail="Client disconnected before admission")
+                if not await guarded_admission(storage.prepare_request_run_retry, admitted_run_id):
                     raise RuntimeError("request-aware run is no longer resumable")
                 run_id = admitted_run_id
                 run_config = existing
         else:
-            await storage.save_llm_run(run_config)
+            await guarded_admission(storage.save_llm_run, run_config)
             try:
                 await storage.merge_run_config_json(run_id, {
                     "designer": designer_dict,
@@ -3913,11 +3958,88 @@ async def get_screening_milestone(run_id: str) -> dict:
         strategy = _sanitize_inf_metrics(strategy)
         for field in ("direction", "profit_factor", "win_rate", "max_drawdown_pct", "total_trades", "fitness_score"):
             projected[field] = strategy.get(field)
-        attempt = next((a for a in reversed(attempts) if a.get("rank") == item["rank"] and a.get("status") in ("ACCEPTED", "REJECTED") and isinstance(a.get("receipt"), dict)), None)
-        metrics = (attempt["receipt"].get("metrics") or {}) if attempt else {}
-        metrics = _sanitize_inf_metrics(metrics) if isinstance(metrics, dict) else {}
-        projected["replay_pf"] = metrics.get("profit_factor_haircut", metrics.get("profit_factor"))
-        projected["replay_trades"] = metrics.get("total_trades")
+        ranked = [a for a in attempts if a.get("rank") == item["rank"]]
+        if ranked and all(type(a.get("attempt_no")) is int for a in ranked):
+            attempt = max(ranked, key=lambda a: a["attempt_no"])
+        else:
+            attempt = ranked[-1] if ranked else None
+        identity_ok = bool(attempt) and all(
+            attempt.get(key) is None or attempt[key] == expected
+            for key, expected in (("strategy_id", item["strategy_id"]), ("run_id", run_id))
+        ) and (item.get("run_id") is None or item["run_id"] == run_id)
+        receipt = attempt.get("receipt") if identity_ok and attempt.get("status") in ("ACCEPTED", "REJECTED") else None
+        metrics = {}
+        invalid_fresh_result = (isinstance(receipt, dict)
+            and receipt.get("error") == "ArtifactVerificationError"
+            and receipt.get("message") == "fresh result is not VALIDATED")
+        if isinstance(receipt, dict) and not invalid_fresh_result:
+            direct = receipt.get("metrics")
+            verified = receipt.get("verified_receipt")
+            nested = verified.get("metrics") if isinstance(verified, dict) else None
+            source = verified if "verified_receipt" in receipt else receipt
+            bound = "expected_binding" in attempt or (isinstance(source, dict) and "expected_binding_sha256" in source)
+            binding_ok = not bound
+            if bound:
+                from backend_nautilus.api.fresh_run_artifacts import _json_hash
+                from backend.generator.screening_priority import canonical_yaml_sha256
+                binding = attempt.get("expected_binding")
+                try:
+                    yaml_hash = binding.get("yaml_sha256") if isinstance(binding, dict) else None
+                    yaml_content = strategy.get("yaml_content")
+                    binding_ok = (isinstance(source, dict) and isinstance(yaml_hash, str)
+                        and all(key not in binding or binding[key] == expected
+                                for key, expected in (("run_id", run_id), ("strategy_id", item["strategy_id"])))
+                        and (attempt.get("dispatch_id") is None or (
+                            binding.get("dispatch_id") == attempt["dispatch_id"]
+                            and binding.get("run_id") == run_id
+                            and binding.get("strategy_id") == item["strategy_id"]))
+                        and yaml_hash == item.get("yaml_sha256")
+                        and (yaml_content is None or canonical_yaml_sha256(yaml_content) == yaml_hash)
+                        and source.get("expected_binding_sha256") == _json_hash(binding)
+                        and source.get("receipt_sha256") == _json_hash(
+                            {key: value for key, value in source.items() if key != "receipt_sha256"}))
+                except (TypeError, ValueError, yaml.YAMLError):
+                    binding_ok = False
+            if binding_ok and "verified_receipt" in receipt:
+                if isinstance(nested, dict) and ("metrics" not in receipt or direct == nested):
+                    metrics = nested
+            elif binding_ok and "verified_receipt" not in receipt and isinstance(direct, dict):
+                metrics = direct
+        # Only expose fields consumed by this DTO; receipt content is untrusted.
+        clean_metrics = {}
+        for key in ("profit_factor", "profit_factor_haircut"):
+            if key in metrics:
+                value = metrics[key]
+                if value == "Infinity":
+                    clean_metrics[key] = value
+                elif type(value) in (int, float) and not math.isnan(value) and value >= 0:
+                    clean_metrics[key] = _coerce_metric_scalar(value)
+                elif key == "profit_factor_haircut":
+                    # Presence of an invalid haircut must not fall back to raw PF.
+                    clean_metrics[key] = None
+        trades = metrics.get("total_trades")
+        if type(trades) is int and trades >= 0:
+            clean_metrics["total_trades"] = trades
+        metrics = clean_metrics
+        pf = metrics.get("profit_factor_haircut", metrics.get("profit_factor"))
+        trades = metrics.get("total_trades")
+        projected["replay_pf"] = pf if pf == "Infinity" or (type(pf) in (int, float) and math.isfinite(pf)) else None
+        projected["replay_trades"] = trades if type(trades) is int and trades >= 0 else None
+        projected["replay_metrics"] = metrics
+        projected["replay_status"] = attempt.get("status") if identity_ok else None
+        reason = None
+        if isinstance(receipt, dict) and attempt.get("status") == "REJECTED":
+            if receipt.get("error"):
+                if (receipt.get("accepted") is False
+                        and receipt.get("error") == "ArtifactVerificationError"
+                        and receipt.get("message") == "fresh result is not VALIDATED"
+                        and not receipt.get("reason")):
+                    reason = "El resultado fresco no está VALIDATED."
+                else:
+                    reason = "No se pudo verificar el Replay fresco."
+            else:
+                reason = receipt.get("reason")
+        projected["replay_reason"] = reason
         projected["id"] = int(item["strategy_id"])
         projected["canonical_yaml_sha256"] = item["yaml_sha256"]
         projected["result_class"] = (

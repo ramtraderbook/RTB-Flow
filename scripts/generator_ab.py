@@ -463,7 +463,8 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
                 break
             body = run_body(item, budget)
             body['run_config']['label'] = label
-            preflight = client.request('POST', '/api/generator/llm/preflight', body)
+            preflight_path = '/api/generator/llm/preflight' + ('' if item['arm'] == 'milestone' else '?lane=classic')
+            preflight = client.request('POST', preflight_path, body)
             if not (preflight.get('ready') is True and _object(preflight.get('cache')).get('ready') is True and _object(preflight.get('provider')).get('configured') is True and _object(preflight.get('provider')).get('model_available') is True):
                 print(f"Stopping before {item['brief_id']}/{item['arm']}: preflight not ready: {json.dumps({k: preflight.get(k) for k in ('ready', 'cache', 'provider', 'launch')}, default=str)[:800]}", file=sys.stderr)
                 break

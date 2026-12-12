@@ -110,7 +110,7 @@ async def validated_storage(tmp_path):
     ranked = rank_screening_candidates(await storage.list_screening_candidates(run.run_id))
     await storage.persist_shortlist(run.run_id, ranked)
     shortlist = await storage.get_shortlist(run.run_id)
-    expected_binding = {"yaml_sha256": shortlist[0]["yaml_sha256"]}
+    expected_binding = {"run_id": run.run_id, "strategy_id": strategy_id, "yaml_sha256": shortlist[0]["yaml_sha256"]}
     attempt = await storage.claim_validation_dispatch(
         run.run_id, shortlist[0], expected_binding, owner="test", lease_seconds=30
     )
@@ -192,7 +192,15 @@ async def test_milestone_status_projects_content_bound_shortlist_for_ui(
     await storage.merge_run_config_json(run_id, {"designer": {"provider": "zen", "model": "model-x"}, "design_window": {"date_from": "2026-01-01", "date_to": "2026-01-03"}, "holdout_window": {"date_from": "2026-01-04", "date_to": "2026-01-10"}})
     conn = storage._db._conn
     await conn.execute("UPDATE generator_strategies SET profit_factor=1.3, win_rate=45.2, max_drawdown_pct=6.5, total_trades=20, fitness_score=0.7 WHERE id=?", (strategy_id,))
-    await conn.execute("UPDATE fresh_validation_attempts SET receipt_json=? WHERE run_id=?", (json.dumps({"metrics": {"profit_factor_haircut": 1.12, "profit_factor": 1.2, "total_trades": 8}}), run_id))
+    from backend_nautilus.api.fresh_run_artifacts import _json_hash
+
+    attempt = (await storage.get_validation_attempts(run_id))[0]
+    receipt = {
+        "expected_binding_sha256": _json_hash(attempt["expected_binding"]),
+        "metrics": {"profit_factor_haircut": 1.12, "profit_factor": 1.2, "total_trades": 8},
+    }
+    receipt["receipt_sha256"] = _json_hash(receipt)
+    await conn.execute("UPDATE fresh_validation_attempts SET receipt_json=? WHERE run_id=?", (json.dumps(receipt), run_id))
     await conn.execute("INSERT INTO llm_iterations (run_id, iteration, cost_usd, strategy_name, created_at) VALUES (?, ?, ?, 'test', '2026-01-01')", (run_id, 1, 0.125))
     await conn.execute("INSERT INTO llm_iterations (run_id, iteration, cost_usd, strategy_name, created_at) VALUES (?, ?, ?, 'test', '2026-01-01')", (run_id, 2, 0.25))
     await conn.commit()
@@ -264,6 +272,7 @@ async def test_server_owned_progress_pure_get(monkeypatch):
             "direction": None, "profit_factor": None, "win_rate": None,
             "max_drawdown_pct": None, "total_trades": None, "fitness_score": None,
             "replay_pf": None, "replay_trades": None,
+            "replay_metrics": {}, "replay_status": None, "replay_reason": None,
         }],
         "attempts": [{"attempt_id": "attempt_1", "status": "RUNNING"}],
         "candidate": None, "downstream_calls": 0,
