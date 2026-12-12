@@ -692,9 +692,9 @@ class PromptBuilder:
             if previous_results:
                 tally = "Run rejection tally: " + ", ".join(f"{key}: {min(value, 999999)}" for key, value in counts.items()) + "\n"
                 if counts["zero trades"] or counts["below activity floor"]:
-                    tally += "Activity: loosen required conditions or use faster-triggering anchors.\n"
+                    tally += "Activity: loosen required conditions or use faster-triggering anchors, if consistent with the thesis.\n"
                 if counts["PF<1"]:
-                    tally += "PF<1: change thesis/exits, not just thresholds.\n"
+                    tally += "PF<1: change the thesis/exits, not thresholds of the same idea; keep the explicit question fixed.\n"
                 if counts["fire_rate"]:
                     tally += "fire_rate: add a selective anchor in required_conditions.\n"
                 if counts["archetype"]:
@@ -2234,7 +2234,7 @@ class PromptBuilder:
                 "no abrís trades. **Patrón problemático observado:**\n"
                 "    - `vwap_weekly_2sd_upper_tap == true` solo → 10 trades en 69d (0.14/día, PF 0.0)\n"
                 "**Cómo arreglar SIN ir al extremo opuesto:**\n"
-                "    (a) **Reemplazá el trigger raro por UN solo `role=filter`** (elegí UNO de "
+                "    (a) Si no es parte de la tesis, **reemplazá el trigger raro por UN solo `role=filter`** (elegí UNO de "
                 "cada categoría, NO mezcles dos de la misma family — eso dispara R02). "
                 "Ejemplos concretos del catálogo (~5-20% fire rate):\n"
                 "        - direccionales (orderflow_momentum, ELEGÍ UNO): "
@@ -2247,7 +2247,7 @@ class PromptBuilder:
                 "`delta_accum_24bars_5m` O `delta_accum_24bars_15m`\n"
                 "    Combinación válida en required: 1 direccional + 1 estructura/régimen "
                 "(distinta family). Más se vuelve redundante.\n"
-                "    (b) Si **insistís con MONO-TRIGGER raro**, las optional_conditions "
+                "    (b) Si la tesis requiere el **MONO-TRIGGER raro**, las optional_conditions "
                 "DEBEN ser FILTERS LAXOS (categóricos tipo `cvd_direction == 'FALLING'`), "
                 "**no thresholds numéricos extremos** como `delta_accum < -40000` que "
                 "casi nunca se cumplen junto con el trigger. Target sano: 2-8 trades/día.\n"

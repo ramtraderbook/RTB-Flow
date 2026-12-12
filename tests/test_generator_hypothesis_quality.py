@@ -28,6 +28,29 @@ def test_shared_hypothesis_guidance_in_public_requests(v2, brief):
             assert brief in prompt
 
 
+@pytest.mark.parametrize('brief', ['', '¿Funciona sweep como disparador?'])
+def test_iteration_output_contract_and_low_activity_respect_thesis(brief):
+    catalog = {'orderflow': [{'name': 'delta_current_5m', 'module': 'orderflow'}]}
+    run = LLMRunConfig(run_id='iteration-contract', strategy_brief=brief,
+                       date_from='2026-03-01', date_to='2026-03-12',
+                       catalog_snapshot={'allowed_catalog': catalog, 'allowed_modules': ['orderflow']})
+    config = DesignerConfig()
+    config.features = replace(config.features, system_prompt_v2_v1=True)
+    builder = PromptBuilder(run, config, use_nautilus=False)
+    last = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS,
+                           backtest_metrics={'total_trades': 0, 'profit_factor': 0})
+    prompt = builder.build_request(2, [], last_result=last, previous_results=[last]).get_user_text()
+    assert prompt.splitlines()[-1].lower() == 'solo yaml válido, sin cercos markdown ni explicación fuera del yaml.'
+    assert 'Siguiente (preservá la pregunta explícita):' not in prompt
+    assert 'Si hay tesis, preservala:' in prompt
+    assert 'si no es parte de la tesis' in prompt.lower()
+    assert 'faster-triggering anchors' in prompt
+    assert 'if consistent with the thesis' in prompt.lower()
+    assert 'Cribado aproximado (salidas al cierre 5m; no demuestra rentabilidad)' in prompt
+    if brief:
+        assert brief in prompt
+
+
 @pytest.mark.parametrize(('template', 'maximum'), [
     ('user_prompt_first.txt', 3766), ('user_prompt_iterate.txt', 696),
 ])

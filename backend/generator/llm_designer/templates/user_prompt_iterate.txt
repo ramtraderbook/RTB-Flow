@@ -3,7 +3,7 @@
 Cribado aproximado (salidas al cierre 5m; no demuestra rentabilidad):
 {metrics_text}
 {result_header}: {result_detail}
-Siguiente (preservá la pregunta explícita): {iteration_instructions}
+Si hay tesis, preservala: {iteration_instructions}
 **Recuerda — NAMING EXACTO**: si este mensaje incluye un catálogo ALLOWED INDICATORS actual, esa lista gobierna esta iteración por encima de las listas y ejemplos anteriores. Si no hay rotación, solo usa indicadores de la lista ALLOWED INDICATORS del prompt inicial.
-Nombre completo con timeframe (`delta_5m`), sin `timeframe:`. `exit_config`: `stop_loss` (no top-level) y `tp1_rr` o `trailing_type`.
-Solo YAML válido, sin markdown ni explicación.
+Nombre con timeframe (`delta_5m`), sin `timeframe:`. `exit_config`: `stop_loss` (no top-level) y `tp1_rr` o `trailing_type`.
+Solo YAML válido, sin cercos Markdown ni explicación fuera del YAML.
