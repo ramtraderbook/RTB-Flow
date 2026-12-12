@@ -116,6 +116,8 @@ async def test_missing_ledger_advances_each_rank_under_recovery_guard(prepared_s
 
 @pytest.mark.asyncio
 async def test_milestone_admission_persists_design_worker_window(prepared_storage, monkeypatch, tmp_path):
+    from backend.tests.generator.holdout_oi_test_helpers import seed_holdout_oi
+    seed_holdout_oi(monkeypatch, tmp_path / 'holdout', '2026-10-12')
     from unittest.mock import AsyncMock, MagicMock
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient

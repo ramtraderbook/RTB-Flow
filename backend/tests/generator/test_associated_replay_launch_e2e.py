@@ -8,6 +8,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from backend.tests.generator.holdout_oi_test_helpers import seed_holdout_oi
 from backend.api import generator_routes as routes
 from backend.generator.storage import GeneratorStorage
 from backend.storage.database import Database
@@ -35,6 +36,7 @@ START, END = '2026-09-02', '2026-10-12'
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['full', 'interior_gap', 'tampered'])
 async def test_associated_launch_and_promotion(tmp_path, monkeypatch, case):
+    seed_holdout_oi(monkeypatch, tmp_path / 'data', '2026-10-12')
     db = Database(str(tmp_path / 'generator.db'))
     await db.connect()
     storage = GeneratorStorage(db)

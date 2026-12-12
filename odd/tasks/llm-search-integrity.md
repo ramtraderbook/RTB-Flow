@@ -13,8 +13,8 @@ S2: “el objetivo ya no es probar el funcionamiento.  el objetivo es encontrar 
 - [x] T3 S1/S2 — Worker: technical diversity constraints. (local 6093f25f)
 - [x] T4 S1 — Worker: actual Cribado equity and trades for new LLM searches without altering metrics. (39833a41, 0cfce476, 40e9de77)
 - [x] T5 S1 — Rejected Replay evidence projection: T5a done (local d36f318c); T5b fixed safe rejection explanation (0b56877f), without arbitrary exception or promotion.
-- [ ] T7 S1 — Worker: prevent paid milestone launch with a nonvalidatable historical holdout at preflight and admission, preserving validation rules and classic. (in progress; before T6 verification)
-- [ ] T6 S1/S2 — Independent verifier and regression. (pending commit)
+- [ ] T7 S1 — Worker: prevent paid milestone launch with a nonvalidatable historical holdout at preflight and admission, preserving validation rules and classic. (implementation 572db5f6; fixture verification at 8555830a; parent repeat job106 pending)
+- [ ] T6 S1/S2 — Independent verifier and regression. (independent verification starting in parallel; pending)
 
 ## Constraints
 
@@ -36,3 +36,5 @@ L7: Production evidence: llm_eb4b6a3cf79c #3221 actually returned REJECTED recei
 L8: B /result gate passed, parity pass, but historical_feed_coverage_validation_status WARNING: all 7 oi_history missing 2026-05-01..07; address without weakening class. Job-99 full frontend: 1531/1531 passed, 168 files, exit 0 on T5a; jsdom relative URL noise.
 L9: T5b RED 4/38, GREEN 42 parent rerun, versus 37 on T5a and 56 broad prior in base. T4b/c consumer + SQLite 0cfce476: parent 24 + 1 passed after correcting test delete KeyError contract; docs staged later alongside shared T7 docs. T4 remains open: job101 heartbeat 1 failed (4-arg call broken), 69 passed; baseline heartbeat 11 passed. T7 in progress. Operational default Desktop root filename coverage: C 7 missing OI; D 07-24 missing; E zero OI gaps. No modified operational data.
 L10: Before fix heartbeat 10 passed, one failed; baseline 11 passed. Preserved noncapture call; parent 52 passed; job102 71 passed across both determinism suites plus worker + SQLite. T7 still pending. D holdout moved to July 25–31 solely for OI coverage (design June 20–July 24). Desktop default root Parquet metadata for D/E: 7 OI files each, 288 rows each day, and 7 nonempty aggTrades each. Neither checks content nor proves actual process root.
+L11: Baseline 69c6ee47 job103: 2738 passed, 1 skipped, 1 warning. T7 differential: absent preflight errors 1 and 7 missing; staged missing spawned mocked worker versus expected 400; complete/legacy/active/classic passed on base. New launch missing test on base reached missing venv instead of expected reason, not proof it spawned. Candidate 26/26; no hash paths or deployment. T6 awaits broad job104 result.
+L12: T7 fixtures verified by worker at HEAD 8555830a. Job104: 29 failed, 2743 passed, 1 skipped, 1 warning; missing fixture OI files. Base job105: 153 passed; worker RED 29 failed, 124 passed, then GREEN 153 passed with unchanged assertions. Parent repeat job106 pending. T6 independent verification starting in parallel; whole work remains incomplete.

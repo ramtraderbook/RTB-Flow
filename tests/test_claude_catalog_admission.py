@@ -6,11 +6,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.tests.generator.holdout_oi_test_helpers import seed_holdout_oi
 from backend.api import generator_routes as routes
 
 
 @pytest.mark.parametrize('provider', ['anthropic', 'opencode_zen'])
-def test_retired_claude_is_rejected_before_launch_and_reported_by_preflight(provider):
+def test_retired_claude_is_rejected_before_launch_and_reported_by_preflight(provider, tmp_path, monkeypatch):
+    seed_holdout_oi(monkeypatch, tmp_path / 'holdout', '2026-03-10')
     body = {'strategy_brief': 'scalping', 'designer': {'provider': provider, 'model': 'claude-sonnet-4-5'}}
     app = FastAPI()
     app.include_router(routes.router)

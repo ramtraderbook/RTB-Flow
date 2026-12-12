@@ -3162,6 +3162,25 @@ def _feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
     return generator_feed_exclusions(data_dir, date_from, date_to)
 
 
+def _holdout_oi_error(holdout: dict) -> str | None:
+    """Comprueba nombres de archivos en la misma raíz que usa Replay."""
+    from backend_nautilus.api import backtest_routes
+    from backend_nautilus.backtest.data_coverage import historical_feed_coverage
+
+    data_dir = backtest_routes._PROJECT_ROOT / backtest_routes._DATA_DIR
+    coverage = historical_feed_coverage(data_dir, "btcusdt", holdout["date_from"], holdout["date_to"])
+    missing = coverage["feeds"]["oi_history"]["missing_dates"]
+    if missing:
+        return "Faltan archivos OI del holdout para Replay: " + ", ".join(missing)
+    return None
+
+
+def _ensure_holdout_oi_or_400(holdout: dict) -> None:
+    message = _holdout_oi_error(holdout)
+    if message:
+        raise HTTPException(status_code=400, detail=message)
+
+
 def _retired_claude_message(body: LLMRunBody) -> str | None:
     from backend.llm.catalog import get_provider_info
 
@@ -3268,6 +3287,10 @@ def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
     launch = _preflight_launch_checks(body)
     if split_error:
         launch["config_errors"].append(split_error)
+    elif lane == 'milestone':
+        holdout_error = _holdout_oi_error(windows['holdout_window'])
+        if holdout_error:
+            launch["config_errors"].append(holdout_error)
     retired_message = _retired_claude_message(body)
     if retired_message:
         launch["config_errors"].append(retired_message)
@@ -3552,6 +3575,8 @@ async def _start_llm_run_locked(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         run_config.design_window = {"date_from": design[0].isoformat(), "date_to": design[1].isoformat()}
         run_config.holdout_window = {"date_from": holdout[0].isoformat(), "date_to": holdout[1].isoformat()}
+        if supplied_request is None or prior is None:
+            await asyncio.to_thread(_ensure_holdout_oi_or_400, run_config.holdout_window)
         run_config.date_from = run_config.design_window["date_from"]
         run_config.date_to = run_config.design_window["date_to"]
         try:
@@ -3697,6 +3722,8 @@ async def _start_llm_run_locked(
                 # prerequisite succeeds; otherwise a recoverable HTTP 400 would
                 # strand the run as in_progress without a worker.
                 _get_nautilus_venv_python()
+                if getattr(existing, "holdout_window", None):
+                    await asyncio.to_thread(_ensure_holdout_oi_or_400, existing.holdout_window)
                 await asyncio.to_thread(
                     _ensure_nautilus_cache_coverage_or_400,
                     run_config.date_from,
