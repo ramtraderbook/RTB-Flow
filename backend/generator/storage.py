@@ -443,6 +443,10 @@ def shared_write(method):
     return wrapper
 
 
+# Per-task admission guard, inherited by the existing storage calls without changing callers.
+from contextvars import ContextVar
+admission_guard_context = ContextVar('generator_admission_guard', default=None)
+
 # Same contention tolerance as the shared connection (backend/storage/database.py, busy_timeout 10000 ms).
 DEDICATED_BUSY_TIMEOUT_S = 10.0
 
@@ -1288,8 +1292,11 @@ class GeneratorStorage:
     # ── Métodos LLM ───────────────────────────────────────────────────────────
 
     @shared_write
-    async def save_llm_run(self, run_config: "LLMRunConfig") -> str:
+    async def save_llm_run(self, run_config: "LLMRunConfig", *, admission_guard=None) -> str:
         """Persiste un nuevo run LLM en generator_runs. Retorna run_id."""
+        admission_guard = admission_guard or admission_guard_context.get()
+        if admission_guard is not None:
+            await admission_guard()
         errors = run_config.validate()
         if errors:
             raise ValueError("; ".join(errors))
@@ -1343,6 +1350,8 @@ class GeneratorStorage:
                 now_iso,
             ),
         )
+        if admission_guard is not None:
+            await admission_guard()
         logger.info("GeneratorStorage: LLM run %s creado", run_config.run_id)
         return run_config.run_id
 
@@ -1355,12 +1364,15 @@ class GeneratorStorage:
         create_milestone: bool = False,
         legacy_request: "StrategyRequest | None" = None,
         legacy_run_config: "LLMRunConfig | None" = None,
+        admission_guard=None,
     ) -> tuple[str, str, bool]:
         """Atomically persist a complete run and its immutable human intent."""
+        admission_guard = admission_guard or admission_guard_context.get()
         async with self._request_admission_lock:
             return await self._admit_request_aware_llm_run_locked(
                 run_config, intent, runtime_config, create_milestone=create_milestone,
                 legacy_request=legacy_request, legacy_run_config=legacy_run_config,
+                admission_guard=admission_guard,
             )
 
     async def _admit_request_aware_llm_run_locked(
@@ -1372,6 +1384,7 @@ class GeneratorStorage:
         create_milestone: bool = False,
         legacy_request: "StrategyRequest | None" = None,
         legacy_run_config: "LLMRunConfig | None" = None,
+        admission_guard=None,
     ) -> tuple[str, str, bool]:
         from backend.generator.strategy_intent import canonical_json, request_payload_sha256
 
@@ -1451,6 +1464,8 @@ class GeneratorStorage:
         try:
             await tx.execute("PRAGMA foreign_keys=ON")
             await tx.execute("BEGIN IMMEDIATE")
+            if admission_guard is not None:
+                await admission_guard()
             await tx.execute(
                 """
                 INSERT INTO generator_runs (
@@ -1496,9 +1511,14 @@ class GeneratorStorage:
                        ) VALUES (?, 'GENERATING', 0, 1, ?, ?)""",
                     (run_config.run_id, now_iso, now_iso),
                 )
+            if admission_guard is not None:
+                await admission_guard()
             await tx.commit()
         except Exception as exc:
             await tx.rollback()
+            from starlette.exceptions import HTTPException
+            if isinstance(exc, HTTPException):
+                raise
             async with conn.execute(
                 "SELECT i.run_id, i.request_id, i.request_payload_sha256, r.config_json "
                 "FROM strategy_intents i JOIN generator_runs r ON r.run_id = i.run_id "
@@ -1525,10 +1545,11 @@ class GeneratorStorage:
         run_config: "LLMRunConfig",
         intent: "StrategyIntent",
         runtime_config: dict[str, Any],
+        *, admission_guard=None,
     ) -> tuple[str, str, bool]:
         """Atomically persist the run, intent, and milestone authority row."""
         return await self.admit_request_aware_llm_run(
-            run_config, intent, runtime_config, create_milestone=True
+            run_config, intent, runtime_config, create_milestone=True, admission_guard=admission_guard
         )
 
     async def admit_fallback_screening_milestone(
@@ -2439,8 +2460,11 @@ class GeneratorStorage:
         ]
 
     @shared_write
-    async def prepare_request_run_retry(self, run_id: str) -> bool:
+    async def prepare_request_run_retry(self, run_id: str, *, admission_guard=None) -> bool:
         """Atomically move a staged/launch-error reservation back to runnable."""
+        admission_guard = admission_guard or admission_guard_context.get()
+        if admission_guard is not None:
+            await admission_guard()
         conn = self._db._conn
         assert conn is not None
         cursor = await conn.execute(
@@ -2449,6 +2473,8 @@ class GeneratorStorage:
                  WHERE run_id=? AND status IN ('staged', 'error')""",
             (datetime.now(timezone.utc).isoformat(), run_id),
         )
+        if admission_guard is not None:
+            await admission_guard()
         return cursor.rowcount == 1
 
     async def find_idempotent_request(

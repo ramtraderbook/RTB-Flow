@@ -3633,8 +3633,19 @@ async def _start_llm_run_locked(
 
     logger.info("[llm_run timing] catalog_snapshot build: %.1fs", time.perf_counter() - _t_catalog)
 
-    if http_request is not None and await http_request.is_disconnected():
-        raise HTTPException(status_code=499, detail="Client disconnected before admission")
+    async def admission_guard():
+        if http_request is not None and await http_request.is_disconnected():
+            raise HTTPException(status_code=499, detail="Client disconnected before admission")
+
+    await admission_guard()
+
+    async def guarded_admission(method, *args, **kwargs):
+        from backend.generator.storage import admission_guard_context
+        token = admission_guard_context.set(admission_guard)
+        try:
+            return await method(*args, **kwargs)
+        finally:
+            admission_guard_context.reset(token)
 
     # Persistir el run en DB — incluye config_json con designer embebido
     from backend.generator.fitness import effective_llm_fitness_targets
@@ -3695,8 +3706,8 @@ async def _start_llm_run_locked(
                 }
                 legacy_config.catalog_snapshot["backtest_mode"] = "fast"
                 admission_kwargs = {"legacy_request": legacy_request, "legacy_run_config": legacy_config}
-            admitted_run_id, request_id, created = await admission(
-                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus},
+            admitted_run_id, request_id, created = await guarded_admission(
+                admission, run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus},
                 **admission_kwargs,
             )
             if created:
@@ -3735,12 +3746,12 @@ async def _start_llm_run_locked(
                 )
                 if http_request is not None and await http_request.is_disconnected():
                     raise HTTPException(status_code=499, detail="Client disconnected before admission")
-                if not await storage.prepare_request_run_retry(admitted_run_id):
+                if not await guarded_admission(storage.prepare_request_run_retry, admitted_run_id):
                     raise RuntimeError("request-aware run is no longer resumable")
                 run_id = admitted_run_id
                 run_config = existing
         else:
-            await storage.save_llm_run(run_config)
+            await guarded_admission(storage.save_llm_run, run_config)
             try:
                 await storage.merge_run_config_json(run_id, {
                     "designer": designer_dict,
