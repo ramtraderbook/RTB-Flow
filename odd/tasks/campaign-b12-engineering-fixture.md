@@ -14,8 +14,8 @@ Status: active
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
-- T5 [in progress] Persist the verified dispatch outcome atomically with the stage. (S7) Risk items: 1 and 3. Route: dedicated fix; historical backfill reproduced then fixed, verification pending; commit: pending (separate commit).
-- T2 [pending] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6) Route: parent CLI; not run; commit: pending.
+- T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7) Risk items: 1 and 3. Route: dedicated fix; blocked on independent confirmation; commit: pending (separate commit).
+- T2 [pending] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6) Route: parent CLI; parameters conditionally approved, run blocked behind T5 and not run; commit: pending.
 - T3 [pending] Verify uncovered integration paths and recovery. (S5, S6) Route: integration tests; synthetic probe from CRIBADO_PASSED, reopen API partial (`448fcc67`); commit: pending.
 - T4 [pending] Verify presentation and document evidence. (S5, S6) Route: fixture QA; synthetic tooling (`6238bf83`) and parent browser rerun only; commit: pending.
 
@@ -74,3 +74,9 @@ The parent verified a fresh disposable CLI import/create: IDEA `REQUESTED_UNVERI
 ### L8 — Synthetic probes and pending proof
 
 T3: synthetic probe starting at `CRIBADO_PASSED`; reopen API coverage partial in `448fcc67`. T4: synthetic tooling in `6238bf83`; the parent browser rerun passed with HTTP 200 and 409 while blocking both app sockets after harness fixes. These are preliminary synthetic probes, not completion of T3 or T4. T2 remains pending and has not run. T5 historical backfill was reproduced and then fixed; verification remains pending.
+
+### L9 — S7 verification boundary
+
+The historical missing-ledger backfill test failed then passed, verifying the exact committed `INCONCLUSIVE` receipt and no duplicate. Parent job58: 58 tests passed. Parent job60 expanded regression: 351 passed, 15 deprecation warnings, exit 0 in 99.41s; this overlaps job58 and is not additive. This does not change the independent verification blocker. The human authorized «Sí, solo código y pruebas (recomendado)» for minimal Git preparation.
+
+The T5 independent recheck setup stopped with `source/index changed or copied index differs; no probes permitted`, exit 1, with zero independent probes. Static review found no new blocker; no retries. Independent verification is incomplete: T5 is blocked on confirmation, and the conditionally approved T2 run remains blocked behind T5.
