@@ -50,11 +50,31 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
   const rows = candidates.map((row, index) => {
     const source = isMilestone ? milestoneStatus?.shortlist?.find(item => item.strategy_id === row.strategy_id) : null
     const item = source ? { ...row, ...source, metrics: { profit_factor: source.profit_factor, win_rate: source.win_rate, max_drawdown_pct: source.max_drawdown_pct } } : !isMilestone ? { ...row, metrics: { profit_factor: row.profit_factor, win_rate: row.win_rate, max_drawdown_pct: row.max_drawdown_pct } } : row
-    const attempt = [...(milestoneStatus?.attempts || [])].reverse().find(a => a.rank === item.rank && a.status === 'REJECTED')
+    const ranked = (milestoneStatus?.attempts || []).filter(a => a.rank === item.rank)
+    const attempt = ranked.length && ranked.every(a => Number.isInteger(a.attempt_no)) ? ranked.reduce((a, b) => a.attempt_no > b.attempt_no ? a : b) : ranked.at(-1)
+    const identityOk = attempt && (attempt.strategy_id == null || attempt.strategy_id === (item.strategy_id ?? item.id)) && (attempt.run_id == null || attempt.run_id === runId) && (item.run_id == null || item.run_id === runId)
     const validated = item.result_class === 'VALIDATED' || (milestoneStatus?.candidate?.strategy_id != null && milestoneStatus.candidate.strategy_id === item.strategy_id)
-    const badge = !isMilestone ? 'Cribado aprox.' : validated ? 'Validada' : attempt ? 'Rechazada' : 'Lista corta'
-    const replayAttempt = [...(milestoneStatus?.attempts || [])].reverse().find(a => a.rank === item.rank && (a.status === 'REJECTED' || a.status === 'ACCEPTED'))
-    return { item, index, badge, reason: attempt?.receipt?.reason, replayMetrics: replayAttempt?.receipt?.metrics }
+    const projected = Object.hasOwn(item, 'replay_metrics') || Object.hasOwn(item, 'replay_status') || Object.hasOwn(item, 'replay_reason')
+    const status = projected ? item.replay_status : identityOk ? attempt?.status : null
+    const badge = !isMilestone ? 'Cribado aprox.' : validated ? 'Validada' : status === 'REJECTED' ? 'Rechazada' : 'Lista corta'
+    const receipt = !projected && identityOk && ['REJECTED', 'ACCEPTED'].includes(attempt.status) ? attempt.receipt : null
+    const object = (value: any) => value !== null && typeof value === 'object' && !Array.isArray(value)
+    const equal = (a: any, b: any): boolean => {
+      if (a === b) return true
+      if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, index) => equal(value, b[index]))
+      if (!object(a) || !object(b)) return false
+      const keys = Object.keys(a)
+      return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && equal(a[key], b[key]))
+    }
+    const direct = receipt?.metrics
+    const nested = receipt?.verified_receipt?.metrics
+    const hasVerified = object(receipt) && Object.hasOwn(receipt, 'verified_receipt')
+    const rawMetrics = projected ? item.replay_metrics : hasVerified
+      ? object(receipt.verified_receipt) && object(nested) && (!Object.hasOwn(receipt, 'metrics') || equal(direct, nested)) ? nested : undefined
+      : object(direct) ? direct : undefined
+    const number = (v: any) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
+    const replayMetrics = object(rawMetrics) ? { ...rawMetrics, profit_factor: number(rawMetrics.profit_factor), profit_factor_haircut: number(rawMetrics.profit_factor_haircut) } : undefined
+    return { item, index, badge, reason: projected ? item.replay_reason : status === 'REJECTED' ? receipt?.reason : undefined, replayMetrics }
   }).filter(({ item, badge }) => (!direction || item.direction === direction) && (!state || badge === state))
   if (!isMilestone) rows.sort((a, b) => {
     const iteration = (item: any) => {
