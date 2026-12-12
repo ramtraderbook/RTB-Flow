@@ -937,7 +937,10 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
         elapsed = time.monotonic() - t0  # wall-clock-ok: outer subprocess elapsed-time telemetry, not a decision/indicator value
 
         # ── 6. Persist to DB ──────────────────────────────────────────────────
-        _save_results(conn, run_id, fitness_results, elapsed, llm_capture)
+        if llm_capture:
+            _save_results(conn, run_id, fitness_results, elapsed, llm_capture)
+        else:
+            _save_results(conn, run_id, fitness_results, elapsed)
 
         logger.info(
             "NautilusBatchWorker completed — run_id=%s strategies=%d elapsed=%.1fs",
