@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from backend.generator.llm_designer.hypothesis_planner import PlannerResult
+from backend.generator.features import GeneratorFeatures
 from backend.generator.llm_designer.models import IterationOutcome
 from backend.generator.llm_designer.prompt_builder import PromptBuilder
 from backend.signals.semantic_validator import SemanticIssue, SemanticValidationResult, Severity
@@ -292,6 +293,43 @@ async def test_semantic_repair_names_niche_and_blocks_opposite_side(tmp_path):
     assert _persisted_niche(storage) == niche
     assert yaml.safe_load(result.yaml_content)['direction'] == opposite
     iterator._eval_via_nautilus_subprocess.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('planned', [True, False])
+async def test_repaired_direction_gate_precedes_paid_critic(tmp_path, planned):
+    iterator, provider, planner, storage = setup_iterator(False, 'off', PlannerResult())
+    _arm(iterator, direction='BOTH' if planned else 'LONG')
+    iterator._cfg.dry_run = True
+    iterator._cfg.semantic_repair_attempts = 1
+    iterator._cfg.features = GeneratorFeatures(hypothesis_critic_v1=True)
+    iterator._cfg.critic_mode = 'llm'
+    _silence_local_gates(iterator)
+    niche = _oracle(iterator) if planned else None
+    initial = niche[3] if planned else 'LONG'
+    opposite = 'SHORT' if initial == 'LONG' else 'LONG'
+    provider.generate = AsyncMock(side_effect=[_response(_yaml(initial), .2), _response(_yaml(opposite), .3)])
+    iterator._apply_hypothesis_critic = AsyncMock(return_value=False)
+    with _reach_dry_run(_repair_then_pass()):
+        result = await iterator._run_iteration(1, None, str(tmp_path), str(tmp_path))
+    assert provider.generate.await_count == 2
+    assert result.cost_usd == pytest.approx(.5)
+    assert yaml.safe_load(result.yaml_content)['direction'] == opposite
+    iterator._eval_via_nautilus_subprocess.assert_not_awaited()
+    if planned:
+        assert result.outcome == IterationOutcome.FAIL_VALIDATE
+        assert result.error_msg == 'hypothesis_direction_mismatch'
+        iterator._apply_hypothesis_critic.assert_not_awaited()
+        assert _persisted_niche(storage) == niche
+        rejected = storage.save_rejected_strategy.await_args_list
+        assert len(rejected) == 1
+        assert rejected[0].kwargs['rejection_layer'] == 'hypothesis_direction_mismatch'
+        assert rejected[0].kwargs['outcome'] == 'fail_validate'
+    else:
+        assert result.outcome == IterationOutcome.SKIPPED
+        iterator._apply_hypothesis_critic.assert_awaited_once()
+        assert not storage.save_rejected_strategy.await_count
+        assert storage.save_llm_iteration.await_count == 1
 
 
 def _repair_then_pass():

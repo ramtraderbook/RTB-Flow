@@ -110,7 +110,7 @@ async def validated_storage(tmp_path):
     ranked = rank_screening_candidates(await storage.list_screening_candidates(run.run_id))
     await storage.persist_shortlist(run.run_id, ranked)
     shortlist = await storage.get_shortlist(run.run_id)
-    expected_binding = {"yaml_sha256": shortlist[0]["yaml_sha256"]}
+    expected_binding = {"run_id": run.run_id, "strategy_id": strategy_id, "yaml_sha256": shortlist[0]["yaml_sha256"]}
     attempt = await storage.claim_validation_dispatch(
         run.run_id, shortlist[0], expected_binding, owner="test", lease_seconds=30
     )
@@ -199,6 +199,7 @@ async def test_milestone_status_projects_content_bound_shortlist_for_ui(
         "expected_binding_sha256": _json_hash(attempt["expected_binding"]),
         "metrics": {"profit_factor_haircut": 1.12, "profit_factor": 1.2, "total_trades": 8},
     }
+    receipt["receipt_sha256"] = _json_hash(receipt)
     await conn.execute("UPDATE fresh_validation_attempts SET receipt_json=? WHERE run_id=?", (json.dumps(receipt), run_id))
     await conn.execute("INSERT INTO llm_iterations (run_id, iteration, cost_usd, strategy_name, created_at) VALUES (?, ?, ?, 'test', '2026-01-01')", (run_id, 1, 0.125))
     await conn.execute("INSERT INTO llm_iterations (run_id, iteration, cost_usd, strategy_name, created_at) VALUES (?, ?, ?, 'test', '2026-01-01')", (run_id, 2, 0.25))

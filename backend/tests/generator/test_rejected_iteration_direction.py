@@ -42,6 +42,39 @@ async def test_rejected_directions_and_historical_projection(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_failed_backtest_direction_provisional_terminal_and_legacy(tmp_path):
+    db = Database(str(tmp_path / 'test.sqlite'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        await storage.save_llm_run(LLMRunConfig(run_id='run', strategy_brief='scalp', date_from='2026-01-01', date_to='2026-01-02', indicator_filters={'modules': ['general']}))
+        await storage.upsert_llm_iteration_early('run', 1, 'backtesting', yaml_content='direction: SHORT\n')
+        provisional = await storage.get_run_iterations('run')
+        assert provisional[0]['outcome'] == 'backtesting'
+        assert provisional[0]['direction'] is None
+        short_id = await storage.save_llm_iteration('run', 1, '', 'direction: SHORT\n', {'outcome': 'fail_backtest'}, {})
+        unknown_id = await storage.save_llm_iteration('run', 2, '', 'direction: [', {'outcome': 'fail_backtest'}, {})
+        await storage.update_run_stats('run', best_fitness=0, passed_count=0, failed_count=2)
+        rows = await storage.get_run_iterations('run')
+        assert [(r['outcome'], r['direction']) for r in rows] == [('fail_backtest', 'SHORT'), ('fail_backtest', None)]
+        assert (await storage.get_strategy_detail(short_id))['direction'] == 'SHORT'
+        assert (await storage.get_strategy_detail(unknown_id))['direction'] is None
+        run = await storage.get_run_detail('run')
+        assert (run['total_tested'], run['passed_count'], run['failed_count']) == (2, 0, 2)
+        # Reproduce historical fabricated values; reads must never rewrite them.
+        await db._conn.execute('UPDATE generator_strategies SET direction=? WHERE id IN (?, ?)', ('LONG', short_id, unknown_id))
+        await db._conn.commit()
+        before = db._conn.total_changes
+        assert [r['direction'] for r in await storage.get_run_iterations('run')] == ['SHORT', None]
+        assert (await storage.get_strategy_detail(short_id))['direction'] == 'SHORT'
+        assert (await storage.get_strategy_detail(unknown_id))['direction'] is None
+        assert db._conn.total_changes == before
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_successful_iteration_preserves_explicit_direction(tmp_path):
     db = Database(str(tmp_path / 'test.sqlite'))
     await db.connect()

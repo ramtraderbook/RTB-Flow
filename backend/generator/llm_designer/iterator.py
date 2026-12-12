@@ -2416,6 +2416,9 @@ class StrategyIterator:
         # docs/generator_evals/M6_INVARIANT_MAP.md). Errores bloquean antes del
         # Cribado; warnings/info quedan en el audit. Nunca afirma rentabilidad.
         if getattr(getattr(self._cfg, 'features', None), 'hypothesis_critic_v1', False):
+            # Un retry semántico puede cambiar el lado: rechazar antes del crítico pago.
+            if await self._reject_card_or_niche_direction(result, iteration, yaml_dict):
+                return result
             # El sizing es run-owned; inspeccionarlo antes del Cribado para ligar
             # findings al mismo YAML que será evaluado y persistido.
             yaml_dict = _apply_position_size_override(yaml_dict, self._run)

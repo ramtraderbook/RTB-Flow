@@ -2728,7 +2728,7 @@ class GeneratorStorage:
         strategy_name = fitness_result.get("strategy_name") or backtest_result.get("strategy_name") or "llm_strategy"
         direction = fitness_result.get("direction") or backtest_result.get("direction")
         if not direction:
-            direction = (_yaml_direction(yaml_content) or "") if backtest_result.get("outcome") in ("fail_parse", "fail_validate", "fail_provider", "skipped") else "LONG"
+            direction = (_yaml_direction(yaml_content) or "") if backtest_result.get("outcome") in ("fail_parse", "fail_validate", "fail_provider", "fail_backtest", "skipped") else "LONG"
         yaml_path = yaml_path or strategy_yaml
         passes_filters = bool(fitness_result.get("passes_filters") or fitness_result.get("fitness_passed"))
         passed_int = 1 if passes_filters else 0
@@ -3107,7 +3107,7 @@ class GeneratorStorage:
             results = []
             for row in rows:
                 d = dict(zip(cols, row))
-                if d.get('outcome') in ('fail_parse', 'fail_validate', 'fail_provider', 'skipped'):
+                if d.get('outcome') in ('fail_parse', 'fail_validate', 'fail_provider', 'fail_backtest', 'skipped'):
                     d['direction'] = _yaml_direction(d.get('yaml_content'))
                 # Deserializar campos JSON (incluyendo rejection_details)
                 for field in ("filter_failures", "exit_reasons_json", "fitness_breakdown_json", "equity_curve_json", "fitness_json", "rejection_details"):
@@ -3479,7 +3479,7 @@ class GeneratorStorage:
             (result['run_id'], result['iteration_number']),
         ) as cursor:
             iteration = await cursor.fetchone()
-        if iteration and iteration[0] in ('fail_parse', 'fail_validate', 'fail_provider', 'skipped'):
+        if iteration and iteration[0] in ('fail_parse', 'fail_validate', 'fail_provider', 'fail_backtest', 'skipped'):
             result['direction'] = _yaml_direction(iteration[1])
 
         # Parsear campos JSON
