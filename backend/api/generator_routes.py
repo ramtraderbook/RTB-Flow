@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 import yaml
@@ -3437,13 +3437,13 @@ async def llm_cost_report() -> dict:
 # ── Endpoints LLM — runs autónomos ───────────────────────────────────────────
 
 @router.post("/llm/runs")
-async def start_llm_run(body: LLMRunBody) -> dict:
+async def start_llm_run(body: LLMRunBody, request: Request = None) -> dict:
     async with _llm_start_lock:
-        return await _start_llm_run_locked(body)
+        return await _start_llm_run_locked(body, http_request=request)
 
 
 @router.post("/llm/milestones")
-async def start_screening_milestone(body: MilestoneRunBody) -> dict:
+async def start_screening_milestone(body: MilestoneRunBody, request: Request = None) -> dict:
     """Start the server-owned workflow whose terminal boundary is VALIDATED."""
 
     if _milestone_coordinator is None:
@@ -3457,11 +3457,11 @@ async def start_screening_milestone(body: MilestoneRunBody) -> dict:
     async with _llm_start_lock:
         if not await asyncio.to_thread(_fidelity_gate_ready):
             raise HTTPException(status_code=400, detail=_FIDELITY_NOT_READY)
-        return await _start_llm_run_locked(body, screening_milestone=True)
+        return await _start_llm_run_locked(body, screening_milestone=True, http_request=request)
 
 
 async def _start_llm_run_locked(
-    body: LLMRunBody | MilestoneRunBody, *, screening_milestone: bool = False
+    body: LLMRunBody | MilestoneRunBody, *, screening_milestone: bool = False, http_request: Request | None = None
 ) -> dict:
     """Inicia un run LLM autónomo en un subprocess separado.
 
@@ -3633,6 +3633,9 @@ async def _start_llm_run_locked(
 
     logger.info("[llm_run timing] catalog_snapshot build: %.1fs", time.perf_counter() - _t_catalog)
 
+    if http_request is not None and await http_request.is_disconnected():
+        raise HTTPException(status_code=499, detail="Client disconnected before admission")
+
     # Persistir el run en DB — incluye config_json con designer embebido
     from backend.generator.fitness import effective_llm_fitness_targets
     effective_targets = effective_llm_fitness_targets(run_config.fitness_targets)
@@ -3730,6 +3733,8 @@ async def _start_llm_run_locked(
                     run_config.date_to,
                     imbalance_warmup_days=run_config.imbalance_warmup_days,
                 )
+                if http_request is not None and await http_request.is_disconnected():
+                    raise HTTPException(status_code=499, detail="Client disconnected before admission")
                 if not await storage.prepare_request_run_retry(admitted_run_id):
                     raise RuntimeError("request-aware run is no longer resumable")
                 run_id = admitted_run_id
