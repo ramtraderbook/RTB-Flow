@@ -11,14 +11,15 @@ Status: active
 - S6: "Y si algún filtro impide completar el recorrido, debemos distinguir entre una limitación de la estrategia y un defecto del sistema. y en probar todo lo que falta de /campaings"
 - S7: «Corregir y verificar (recomendado)» «Guardar el resultado de los despachos verificados junto con la etapa, sin cambiar filtros, repetir cálculos ni reescribir campañas históricas.»
 - S8: «ok vamos soluciona todo y deja operativa todo el flujo de campaña»
+- S9: «Nueva campaña con el motor corregido (recomendado)» «Autorizás `b12-engfix-r3` / `b12-engfix-long-r3` en otra base protegida, con la misma configuración 2a4e4cde…, YAML 15e17997… y parámetros 7423232b… (DSR 0,95). Repetir desde optimización tras verificar las correcciones. Preservar r2. Sin OOS, promoción ni órdenes.»
 
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
 - T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7) Risk items: 1 and 3. Route: dedicated fix; blocked on independent confirmation; commit: pending (separate commit).
-- T2 [in progress] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6) Route: parent CLI; owner updated authorization based on local evidence (L10); job63 ongoing, preliminary evidence in L11; commit: pending.
+- T2 [in progress] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6, S9) Route: parent CLI; r2 preserved at CRIBADO_PASSED, r3 authorized under L16 conditions; commit: pending.
 - T6 [in progress] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Route: separate worktree; commit: pending.
-- T7 [in progress] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Reproduction and local correction evidence in L13–L14; separate isolated review pending. Route: isolated worktree; commit: pending.
+- T7 [done] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Independent T7 review MET; commit: `2e3b5572` in `fix/campaign-blocking-run-lifecycle`.
 - T3 [pending] Verify uncovered integration paths and recovery. (S5, S6) Route: integration tests; synthetic probe from CRIBADO_PASSED, reopen API partial (`448fcc67`); commit: pending.
 - T4 [pending] Verify presentation and document evidence. (S5, S6) Route: fixture QA; synthetic tooling (`6238bf83`) and parent browser rerun only; commit: pending.
 
@@ -114,4 +115,16 @@ The parent directly ran an MC `_adapt` diagnostic on the unmodified optimizer re
 
 In isolated worktree `campaign-b12-lifecycle`, T6 uses the original deadline with synchronous heartbeats, a controlled timeout regression and real child cleanup. Suites of 156 and 53 passed; the parent focused run passed 7. T7 passed 14 tests including deferred, stashed, invalid and overflow cases.
 
-Fresh August 6 jobs65/66 matched the same slices; fixed price 64219.26666666667. Six rows were unchanged except `exit_price`, `exit_fill_delta`, `exit_signal_fill_delta` and `haircut_cost_usdt`, with the latter verified against notional; equity bytes were identical. Net -14.245571905351937; funding -0.066505205352. The adapter changed from ambiguous to accepted; this is not an MC verdict. Job67, a corrected fresh 38-day comparison, is in flight. Separate isolated review of T6 and T7 remains pending.
+Fresh August 6 jobs65/66 matched the same slices; fixed price 64219.26666666667. Six rows were unchanged except `exit_price`, `exit_fill_delta`, `exit_signal_fill_delta` and `haircut_cost_usdt`, with the latter verified against notional; equity bytes were identical. Net -14.245571905351937; funding -0.066505205352. The adapter changed from ambiguous to accepted; this is not an MC verdict. Job67, a corrected fresh 38-day comparison, was in flight at this point; see L15. Separate isolated review of T6 and T7 was pending at this point; see L15.
+
+### L15 — r2 results and fix verification
+
+Job63 COMPLETE: optimization winner `p0000`; all five metric hashes verified; `p0000` = `p0001`, 77 trades. Static, smoke, both semantic checks, mint `YAML_HASH_MATCH`, and Cribado PASS including integrity and transition binding. r2 is preserved at `CRIBADO_PASSED`.
+
+T7 is done in `2e3b5572` on `fix/campaign-blocking-run-lifecycle`; independent T7 review MET. Job67's corrected fresh 38-day IS differential had identical equity bytes and 77 net, fee, funding and other records; only stop exits 7, 26, 30, 33, 36, 40 and 48 and associated deltas/haircut changed. Net 292.76666917854254, funding -0.939986041458, corrected adjusted 280.95381718854253. The MC adapter accepts all 77; this is not an MC gate.
+
+T6's initial independent review found a blocker: cleanup failure allowing retry. The local fix passed 24 tests; recheck remains pending.
+
+### L16 — New corrected-engine campaign decision
+
+«Nueva campaña con el motor corregido (recomendado)» «Autorizás `b12-engfix-r3` / `b12-engfix-long-r3` en otra base protegida, con la misma configuración 2a4e4cde…, YAML 15e17997… y parámetros 7423232b… (DSR 0,95). Repetir desde optimización tras verificar las correcciones. Preservar r2. Sin OOS, promoción ni órdenes.»
