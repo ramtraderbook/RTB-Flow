@@ -29,6 +29,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import yaml
+
 from backend.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -41,6 +43,18 @@ logger = get_logger(__name__)
 
 
 BATCH_LAUNCH_LEASE_SECONDS = 120
+
+
+def _yaml_direction(content: str | None) -> str | None:
+    """Extrae sólo una dirección explícita del YAML de nivel superior."""
+    if not isinstance(content, str):
+        return None
+    try:
+        parsed = yaml.safe_load(content)
+    except yaml.YAMLError:
+        return None
+    direction = parsed.get('direction') if isinstance(parsed, dict) else None
+    return direction if isinstance(direction, str) and direction in ('LONG', 'SHORT') else None
 
 
 def batch_heartbeat_now() -> str:
@@ -2712,7 +2726,9 @@ class GeneratorStorage:
 
         now_iso = datetime.now(timezone.utc).isoformat()
         strategy_name = fitness_result.get("strategy_name") or backtest_result.get("strategy_name") or "llm_strategy"
-        direction = fitness_result.get("direction") or backtest_result.get("direction") or "LONG"
+        direction = fitness_result.get("direction") or backtest_result.get("direction")
+        if not direction:
+            direction = (_yaml_direction(yaml_content) or "") if backtest_result.get("outcome") in ("fail_parse", "fail_validate", "fail_provider", "skipped") else "LONG"
         yaml_path = yaml_path or strategy_yaml
         passes_filters = bool(fitness_result.get("passes_filters") or fitness_result.get("fitness_passed"))
         passed_int = 1 if passes_filters else 0
@@ -3091,6 +3107,8 @@ class GeneratorStorage:
             results = []
             for row in rows:
                 d = dict(zip(cols, row))
+                if d.get('outcome') in ('fail_parse', 'fail_validate', 'fail_provider', 'skipped'):
+                    d['direction'] = _yaml_direction(d.get('yaml_content'))
                 # Deserializar campos JSON (incluyendo rejection_details)
                 for field in ("filter_failures", "exit_reasons_json", "fitness_breakdown_json", "equity_curve_json", "fitness_json", "rejection_details"):
                     raw = d.get(field)
@@ -3455,6 +3473,14 @@ class GeneratorStorage:
                 return None
             cols = [d[0] for d in cursor.description]
             result = dict(zip(cols, row))
+
+        async with conn.execute(
+            "SELECT outcome, yaml_content FROM llm_iterations WHERE run_id = ? AND iteration = ?",
+            (result['run_id'], result['iteration_number']),
+        ) as cursor:
+            iteration = await cursor.fetchone()
+        if iteration and iteration[0] in ('fail_parse', 'fail_validate', 'fail_provider', 'skipped'):
+            result['direction'] = _yaml_direction(iteration[1])
 
         # Parsear campos JSON
         for field in (
