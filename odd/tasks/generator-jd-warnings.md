@@ -10,15 +10,21 @@ S6 “Resolver todas las advertencias” — JD-A-006: "For the default catalog 
 S7 “Resolver todas las advertencias” — JD-B-005: "The new cancellation test cancels the ASGI task directly, but a normal HTTP client disconnect does not cancel this handler. The launch route does not observe disconnects during or after the long coverage check, so a client can time out and report launch failure while Lab later persists the run and starts a billable worker."
 S8 “Resolver todas las advertencias” — JD-B-001: "The bound Replay projection checks the digest of the expected request, not the digest of the verified receipt that covers its metrics. If persisted PF or trade count changes while the request digest is left intact, the API still displays the changed numbers as Fresh Replay evidence. This does not change the approval gate, but it misstates the evidence operators use to assess a rejection."
 ## Tasks
-- [ ] T1 S1 — Distinguir Classic de Milestone en preflight CLI y A/B. Route: gentle-ai-worker; commit: pending.
-- [ ] T2 S2 — Validar identidad de Replay y aislar YAML inválido. Route: gentle-ai-worker; commit: pending.
-- [ ] T3 S3 — Evitar que datos opcionales dañen la persistencia del Cribado. Route: gentle-ai-worker; commit: pending.
-- [ ] T4 S4 — Recuperar la dirección de fail_backtest. Route: gentle-ai-worker; commit: pending.
-- [ ] T5 S5 — Evitar crítica paga tras reparación con dirección inválida. Route: gentle-ai-worker; commit: pending.
-- [ ] T6 S6 — Mostrar el arquetipo activo y medir el prompt contra master. Route: gentle-ai-worker; commit: pending.
-- [ ] T7 S7 — Evitar lanzamientos tras desconexión HTTP durante admisión. Route: gentle-ai-worker; commit: pending.
-- [ ] T8 S8 — Integrar el parche crítico verificado y comprobar regresiones. Route: parent + independent verification; commit: pending.
+- [x] T1 S1 — Distinguir Classic de Milestone en preflight CLI y A/B. Route: gentle-ai-worker; commit: d6434a56.
+- [x] T2 S2 — Validar identidad de Replay y aislar YAML inválido. Route: gentle-ai-worker; commit: 501f4818.
+- [x] T3 S3 — Evitar que datos opcionales dañen la persistencia del Cribado. Route: gentle-ai-worker; commits: 17babdb8, 7d7c75d6.
+- [x] T4 S4 — Recuperar la dirección de fail_backtest. Route: gentle-ai-worker; commit: 95108730.
+- [x] T5 S5 — Evitar crítica paga tras reparación con dirección inválida. Route: gentle-ai-worker; commit: 65edfb5e.
+- [x] T6 S6 — Mostrar el arquetipo activo y medir el prompt contra master. Route: gentle-ai-worker; commits: 529741fb, eb4f0c82.
+- [x] T7 S7 — Evitar lanzamientos tras desconexión HTTP durante admisión. Route: gentle-ai-worker; commits: c07b0965, 6b4256cd, a821a5a3.
+- [x] T8 S8 — Integrar el parche crítico verificado y comprobar regresiones. Route: parent + independent verification; commits: eca0753f (JD-B-001), 2f727bb6 (docs).
 ## Log
 L1: ok continua
 L2: Resolver todas las advertencias — Consolidar duplicados, corregir los problemas confirmados y verificar localmente. Sin desplegar ni gastar en búsquedas.
 L3: JD-B-001 duplicates the critical correction. Independent probe before follow-up: 12 expected failures on baseline, all 16 passed with the patch, plus 59 focused. Risk: items 1, 3, 4 (persistence, shared behavior, admission concurrency). No hashed surfaces.
+L4: T1 d6434a56: 98 tests; both Classic clients failed in baseline. T2 501f4818: 12 failed, 61 passed → 73 passed. T3 17babdb8: 9+3 failed → 26+4 passed, including SQLite. T4 95108730: 1 failed → 4 passed. T5 65edfb5e: 1 failed → 18 passed. Differential against eca0753f. T8 partially addressed by eca0753f for JD-B-001; T6, T7 and final verification pending.
+L5: T7 c07b0965: differential 4 failed, 1 passed on baseline → all 5 passed on candidate, plus 61 admission controls. SQLite state unchanged when disconnect observed before acceptance; retry after acceptance exactly one spawn, not guaranteed if disconnect not observed. T8 evidence: 31 passed micro + determinism; S6, broad regression and independent review remain pending.
+L6: Independent probe c07b0965 showed unencodable SQLite text in exit_reason and disconnect while blocked at BEGIN IMMEDIATE; T3 and T7 reopened. T6 standard fixture: 6 green; small catalog: +1 in 4; actual passed=True pending.
+L7: T3 17babdb8 + 7d7c75d6: 5 prior Unicode failures → 27 green. T6 529741fb and T7 c07b0965 + 6b4256cd remain pending follow-up. Independent T8 verified S1, S2, S4, S5 and S8, then rechecked S3, S6 and S7 on 6b4256cd (75 tests, 3 independent probes): SQLite disconnect during writer contention returned 499 with unchanged DB/WAL, no row or launch; connected retry launches once. S6: 12 sampled prompts 1882–2356 characters shorter vs b7597214; parent measured 24 budgets at or below master including small catalogs. Job120 interim: 6 failed, two already fixed and four reproduced (NUEVA, archetype mock, two http_request mock mismatches); follow-ups pending. No billed measurement.
+L8: T6 completed with 529741fb and eb4f0c82 (canonical archetype id, NUEVA); T7 completed with c07b0965, 6b4256cd and a821a5a3 (HTTP mock assertion). 46 + 14 tests passed. T8 docs 2f727bb6; broad final job122 and independent narrow recheck pending.
+L9: Job121 before last patches: 4 failed / 2875 passed; final independent recheck at 2f727bb6 reproduced four failures on prior code, then 60/60 passed. Final job122 exit 0: 2879 passed, 1 pre-existing R02 skip (tests/test_semantic_validator.py:551), 1 PytestRemovedIn10Warning. All S1–8 verified locally. No new Judgment Day, paid calls or rollout; no evidence of improved edge. Risk items 1/3/4 independently verified.

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import threading
+import aiosqlite
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -79,6 +80,77 @@ async def test_disconnect_during_coverage_never_launches(monkeypatch, tmp_path, 
     storage.record_worker_launch.assert_not_awaited()
     storage.admit_screening_milestone.assert_not_awaited()
     spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lane', ['request', 'classic', 'staged'])
+async def test_disconnect_while_sqlite_writer_lock_is_held(monkeypatch, tmp_path, lane):
+    db = Database(str(tmp_path / 'generator.db'))
+    await db.connect()
+    storage = GeneratorStorage(db)
+    await storage.initialize()
+    blocker = await aiosqlite.connect(db._path)
+    spawn = MagicMock(return_value=MagicMock(pid=77))
+    for name, value in {'_storage': storage, '_engine': MagicMock(data_dir=str(tmp_path)),
+                        '_ws_manager': None, '_current_run_id': None, '_current_process': None,
+                        '_current_task': None, '_llm_start_lock': asyncio.Lock(),
+                        '_get_nautilus_venv_python': lambda: 'python',
+                        '_ensure_nautilus_cache_coverage_or_400': lambda *a, **k: None,
+                        '_populate_runtime_catalog': lambda *a, **k: {},
+                        '_resolve_llm_logs_root': lambda: str(tmp_path)}.items():
+        monkeypatch.setattr(routes, name, value)
+    monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+    app = FastAPI()
+    app.include_router(routes.router)
+    payload = ({'strategy_brief': 'Order-flow scalping', 'run_config': {'date_from': '2026-03-01', 'date_to': '2026-03-31'}}
+               if lane == 'classic' else {'strategy_request': request_payload(**({'mode': 'staged', 'ambiguities': []} if lane == 'staged' else {}))})
+    messages = asyncio.Queue()
+    sent = []
+    async def send(message):
+        sent.append(message)
+    scope = {'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.3'},
+             'http_version': '1.1', 'method': 'POST', 'scheme': 'http',
+             'path': '/api/generator/llm/runs', 'raw_path': b'/', 'query_string': b'',
+             'headers': [(b'content-type', b'application/json')], 'server': ('test', 80),
+             'client': ('test', 123), 'root_path': ''}
+    async def start():
+        await messages.put({'type': 'http.request', 'body': json.dumps(payload).encode(), 'more_body': False})
+        return asyncio.create_task(app(scope, messages.get, send))
+    if lane == 'staged':
+        initial = await start()
+        await asyncio.wait_for(initial, 5)
+        assert next(m['status'] for m in sent if m['type'] == 'http.response.start') == 200
+        sent.clear()
+    before = await storage.list_runs()
+    assert len(before) == (1 if lane == 'staged' else 0)
+    entered = asyncio.Event()
+    execute = aiosqlite.Connection.execute
+    def observed_execute(connection, sql, *args, **kwargs):
+        if connection is not blocker and sql == 'BEGIN IMMEDIATE':
+            entered.set()
+        return execute(connection, sql, *args, **kwargs)
+    monkeypatch.setattr(aiosqlite.Connection, 'execute', observed_execute)
+    await blocker.execute('BEGIN IMMEDIATE')
+    task = await start()
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not task.done()
+        async with aiosqlite.connect(db._path) as reader:
+            async with reader.execute('SELECT COUNT(*) FROM generator_runs') as cursor:
+                assert (await cursor.fetchone())[0] == len(before)
+        await messages.put({'type': 'http.disconnect'})
+        await blocker.rollback()
+        await asyncio.wait_for(task, 5)
+        assert [m['status'] for m in sent if m['type'] == 'http.response.start'] == [499]
+        assert json.loads(next(m['body'] for m in sent if m['type'] == 'http.response.body')) == {'detail': 'Client disconnected before admission'}
+        assert await storage.list_runs() == before
+        spawn.assert_not_called()
+    finally:
+        if routes._current_task is not None:
+            routes._current_task.cancel()
+            await asyncio.gather(routes._current_task, return_exceptions=True)
+        await blocker.close()
+        await db.close()
 
 
 @pytest.mark.asyncio
