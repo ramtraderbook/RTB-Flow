@@ -203,7 +203,7 @@ export default function ImbalanceTable() {
 
                   {/* Buy count + percentile */}
                   <div className="flex flex-col items-center leading-none">
-                    <span style={{ color: buyCnt > 0 ? '#22c55e' : 'var(--color-text-muted)', fontWeight: 600 }}>
+                    <span style={{ color: buyCnt == null ? 'var(--color-text-muted)' : buyCnt > 0 ? '#22c55e' : 'var(--color-neutral)', fontWeight: 600 }}>
                       {buyCnt ?? '—'}
                     </span>
                     {buyPct != null && (
@@ -215,7 +215,7 @@ export default function ImbalanceTable() {
 
                   {/* Sell count + percentile */}
                   <div className="flex flex-col items-center leading-none">
-                    <span style={{ color: sellCnt > 0 ? '#ef4444' : 'var(--color-text-muted)', fontWeight: 600 }}>
+                    <span style={{ color: sellCnt == null ? 'var(--color-text-muted)' : sellCnt > 0 ? '#ef4444' : 'var(--color-neutral)', fontWeight: 600 }}>
                       {sellCnt ?? '—'}
                     </span>
                     {sellPct != null && (

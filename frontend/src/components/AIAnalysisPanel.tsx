@@ -782,7 +782,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
             {/* Fila 4: modelo + tokens + costo */}
             {usage.model && (
               <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                <span className="text-xs font-mono px-1.5 py-0.5 rounded" style={{ backgroundColor: 'var(--color-panel-alt)', color: 'var(--color-focus-ring)', border: '1px solid var(--color-border)' }}>
+                <span className="text-xs font-mono px-1.5 py-0.5 rounded" style={{ backgroundColor: 'var(--color-panel-alt)', color: 'var(--color-info)', border: '1px solid var(--color-border)' }}>
                   {usage.model.replace('claude-', 'C-').replace('gemini-', 'G-').replace('gpt-', 'GPT-')}
                 </span>
                 {usage.input_tokens != null && (
