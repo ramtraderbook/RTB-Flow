@@ -12,6 +12,7 @@ from backend.tests.route_signature import ROUTE_TABLE_PROGRAM, route_signature
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "lab_split_route_baseline.json"
+LAB_ONLY_ROUTES = [["APIRoute", "/api/campaigns/{campaign_id}/candidates/{candidate_id}/stress-details", ["GET"]]]
 LAB_PREFIXES = (
     "/api/cache", "/api/nautilus/backtest", "/api/nautilus/live",
     "/api/nautilus/fleet", "/api/robustness", "/api/campaigns",
@@ -43,6 +44,7 @@ def test_default_route_signature_matches_baseline(monkeypatch):
         RTB_LAB_EXTERNAL="0",
     )
     assert actual == json.loads(FIXTURE.read_text(encoding="utf-8"))
+    assert not any(route in actual for route in LAB_ONLY_ROUTES)
 
 
 def test_external_lab_removes_only_lab_routes_in_same_order():
@@ -124,7 +126,8 @@ def test_lab_routes_and_health(monkeypatch):
     app = create_lab_app()
     actual = signature(app)
     baseline = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    assert [route for route in actual if is_lab(route)] == [route for route in baseline if is_lab(route)]
+    assert [route for route in actual if is_lab(route) and route not in LAB_ONLY_ROUTES] == [route for route in baseline if is_lab(route)]
+    assert all(route in actual for route in LAB_ONLY_ROUTES)
     assert ["APIRoute", "/api/lab/health", ["GET"]] in actual
     excluded = ("/api/ws", "/api/generator", "/api/analysis", "/api/price")
     assert not any(route[1].startswith(excluded) for route in actual)
