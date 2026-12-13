@@ -58,7 +58,7 @@ const styles = {
     background: bg,
     width: 'fit-content',
   }),
-  guardWarning: { color: NEGATIVE, fontWeight: 'bold' as const, marginLeft: 4 },
+  guardWarning: { color: TEXT_PRIMARY, fontWeight: 'bold' as const, marginLeft: 4 },
 }
 
 /** `candidate.yaml_path` is a server-provided string rendered verbatim —
@@ -76,7 +76,7 @@ function GuardedYamlPath({ path }: { path: string }) {
           title="Se ocultó una clave reservada de la ventana OOS embebida en esta ruta — nunca debería aparecer aquí; repórtelo como un bug."
           style={styles.guardWarning}
         >
-          ⚠
+          ⚠<span aria-hidden="true" style={{ color: NEGATIVE }}>●</span>
         </span>
       )}
     </>

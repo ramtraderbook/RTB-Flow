@@ -26,7 +26,7 @@ import ScenarioBoard from './ScenarioBoard'
 import StudyExplorer from './StudyExplorer'
 import BooksBuildTab from './BooksBuildTab'
 import { useStudies } from '../../hooks/useSetupProbability'
-import { ACCENT, BORDER, INPUT_BG, TEXT_SECONDARY, TEXT_MUTED, PANEL_ALT } from './setupProbabilityTheme'
+import { CHROME_ACCENT, BORDER, INPUT_BG, TEXT_SECONDARY, TEXT_MUTED, PANEL_ALT } from './setupProbabilityTheme'
 
 const FALLBACK_DISCLAIMER =
   'Frecuencias empíricas sobre BTCUSDT histórico. No es edge en vivo. No es PnL de Cribado. No ' +
@@ -49,8 +49,8 @@ const styles = {
   },
   tabRow: { display: 'flex', gap: 6, marginBottom: 10 },
   tabBtn: (active: boolean) => ({
-    background: active ? ACCENT : INPUT_BG,
-    border: '1px solid ' + (active ? ACCENT : BORDER),
+    background: active ? CHROME_ACCENT : INPUT_BG,
+    border: '1px solid ' + (active ? CHROME_ACCENT : BORDER),
     borderRadius: 4,
     color: active ? 'white' : TEXT_SECONDARY,
     fontSize: 11,

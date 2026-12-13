@@ -84,6 +84,16 @@ describe('CandidateList', () => {
     expect(screen.queryByText(/2026-07-01/)).not.toBeInTheDocument()
   })
 
+  it('shows a readable warning with a red marker on a selected row', () => {
+    render(<CandidateList state={{ data: [candidate({ yaml_path: '{"oos_from":"2026-07-01"}' })], loading: false, error: null }} selectedCandidateId="cand-1" onSelect={vi.fn()} />)
+    const row = screen.getByRole('option', { selected: true })
+    const warning = screen.getByRole('alert')
+    expect(row).toContainElement(warning)
+    expect(warning.style.color).toBe('var(--color-text)')
+    expect(warning.querySelector('[aria-hidden="true"]')).toHaveStyle({ color: '#ef4444' })
+    expect(screen.queryByText(/2026-07-01/)).not.toBeInTheDocument()
+  })
+
   it('renders a 409 ReportIntegrityError banner distinctly (unusual here, but must never crash)', () => {
     render(
       <CandidateList

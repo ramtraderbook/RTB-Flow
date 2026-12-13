@@ -90,7 +90,7 @@ const styles = {
   },
   infoBanner: {
     color: TEXT_SECONDARY,
-    background: 'rgba(148,163,184,0.06)',
+    background: 'var(--color-panel-alt)',
     border: `1px solid ${BORDER}`,
     borderRadius: 4,
     padding: '6px 10px',

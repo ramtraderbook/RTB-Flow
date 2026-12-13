@@ -102,7 +102,7 @@ const styles = {
     cursor: 'pointer',
   }),
   onboard: {
-    background: 'rgba(148,163,184,0.05)',
+    background: 'var(--color-panel-alt)',
     border: `1px solid ${BORDER}`,
     borderRadius: 4,
     padding: '8px 10px',

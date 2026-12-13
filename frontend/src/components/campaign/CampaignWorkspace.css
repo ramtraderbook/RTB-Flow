@@ -12,7 +12,7 @@
 }
 .campaign-workspace * { box-sizing: border-box; }
 .campaign-workspace h1 { font-size: 34px; font-weight: 650; letter-spacing: -.04em; line-height: 1.2; margin: 8px 0 12px; }
-.campaign-workspace h1 > span { color: var(--campaign-accent); }
+.campaign-workspace h1 > span { color: var(--color-focus-ring); }
 .campaign-workspace h2 { font-size: 16px; font-weight: 600; margin: 0; }
 .campaign-workspace h3 { font-size: 17px; font-weight: 600; line-height: 1.5; margin: 4px 0 6px; }
 .campaign-workspace p { margin: 6px 0; }
@@ -27,13 +27,13 @@
 .campaign-workspace button { color: var(--campaign-text); background: var(--campaign-input); border: 1px solid var(--campaign-border); border-radius: 6px; padding: 9px 14px; min-height: 38px; cursor: pointer; white-space: normal; font: inherit; transition: border-color .15s, background-color .15s; }
 .campaign-workspace button:hover:not(:disabled) { border-color: var(--campaign-muted); background: var(--campaign-panel); }
 .campaign-workspace button:disabled { opacity: .6; cursor: wait; }
-.campaign-workspace :is(button, a, summary):focus-visible { outline: 2px solid var(--campaign-accent); outline-offset: 4px; }
+.campaign-workspace :is(button, a, summary):focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 4px; }
 .campaign-workspace nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; border-bottom: 1px solid var(--campaign-border); }
 .campaign-workspace nav button { display: flex; align-items: center; gap: 12px; text-align: left; padding: 18px 20px; min-height: 62px; border: 0; border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0; background: transparent; font-size: 14px; font-weight: 600; }
-.campaign-workspace nav button[aria-pressed='true'] { background: var(--campaign-panel); border-bottom-color: var(--campaign-accent); color: var(--campaign-text); }
+.campaign-workspace nav button[aria-pressed='true'] { background: var(--campaign-panel); border-bottom-color: var(--color-focus-ring); color: var(--campaign-text); }
 .campaign-nav-number { color: var(--campaign-muted); font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 400; }
 .campaign-nav-arrow { margin-left: auto; color: var(--campaign-muted); }
-.campaign-workspace nav button[aria-pressed='true'] .campaign-nav-arrow { color: var(--campaign-accent); }
+.campaign-workspace nav button[aria-pressed='true'] .campaign-nav-arrow { color: var(--color-focus-ring); }
 .campaign-view-intro { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 24px; color: var(--campaign-muted); padding: 18px 0 24px; font-size: 12px; }
 .campaign-view-intro p { margin: 0; }
 .campaign-view-intro > span { font-size: 11px; }
@@ -41,7 +41,7 @@
 .campaign-index-title { display: flex; align-items: center; gap: 16px; }
 .campaign-layout-toggle { display: inline-flex; border: 1px solid var(--campaign-border); border-radius: 6px; overflow: hidden; }
 .campaign-workspace .campaign-layout-toggle button { border: 0; border-radius: 0; min-height: 32px; white-space: nowrap; }
-.campaign-workspace .campaign-layout-toggle button[aria-pressed='true'] { background: var(--campaign-panel); color: var(--campaign-accent); }
+.campaign-workspace .campaign-layout-toggle button[aria-pressed='true'] { background: var(--campaign-panel); color: var(--color-focus-ring); }
 .campaign-results-scroll { overflow-x: auto; max-width: 100%; }
 .campaign-results-table { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; font: 11px 'JetBrains Mono', monospace; }
 .campaign-results-table th, .campaign-results-table td { white-space: nowrap; overflow-wrap: normal; padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--campaign-border); }
@@ -58,9 +58,9 @@
 .campaign-record-state p:first-child { color: var(--campaign-text); font-weight: 600; }
 .campaign-record-state p + p { color: var(--campaign-muted); }
 .campaign-workspace .campaign-evidence-button { border-color: var(--campaign-border); background: var(--campaign-input); font-size: 12px; text-align: left; line-height: 1.5; }
-.campaign-evidence-button > span { color: var(--campaign-accent); }
-.campaign-workspace a { color: var(--campaign-text); text-decoration-color: var(--campaign-accent); text-underline-offset: 4px; display: inline-block; padding: 8px 0; }
-.campaign-workspace a:hover { color: var(--campaign-accent); }
+.campaign-evidence-button > span { color: var(--color-focus-ring); }
+.campaign-workspace a { color: var(--campaign-text); text-decoration-color: var(--color-focus-ring); text-underline-offset: 4px; display: inline-block; padding: 8px 0; }
+.campaign-workspace a:hover { color: var(--color-focus-ring); }
 .campaign-workspace code { font-family: 'JetBrains Mono', monospace; font-size: 11px; overflow-wrap: anywhere; }
 .campaign-workspace summary { cursor: pointer; min-height: 40px; padding: 9px 0; color: var(--campaign-muted); font-size: 12px; }
 .campaign-workspace summary:hover, .campaign-workspace details[open] > summary { color: var(--campaign-text); }
@@ -83,11 +83,11 @@
 .campaign-filters label { display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--campaign-muted); min-width: 0; }
 .campaign-search { flex: 1 1 260px; }
 .campaign-filters :is(input, select) { width: 100%; min-height: 38px; color: var(--campaign-text); background: var(--campaign-input); border: 1px solid var(--campaign-border); border-radius: 5px; padding: 8px; font: inherit; }
-.campaign-filters :is(input, select):focus-visible { outline: 2px solid var(--campaign-accent); outline-offset: 3px; }
+.campaign-filters :is(input, select):focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 3px; }
 .campaign-page-count { color: var(--campaign-muted); font-size: 11px; }
 .campaign-run-rows { gap: 0; border-top: 1px solid var(--campaign-border); }
 .campaign-run-rows > li { padding: 12px 16px; border: 0; border-bottom: 1px solid var(--campaign-border); border-radius: 0; background: transparent; }
-.campaign-run-rows > li:nth-child(even) { background: var(--campaign-panel); }
+.campaign-run-rows > li:nth-child(even) { background: var(--color-row-alt); }
 .campaign-run-rows h3 { font-size: 14px; margin: 0; }
 .campaign-run-rows .campaign-record { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) auto; gap: 16px; }
 .campaign-run-rows .campaign-record-state { border-left: 0; padding-left: 0; }

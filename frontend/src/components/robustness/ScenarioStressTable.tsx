@@ -59,12 +59,12 @@ interface ScenarioStressTableProps {
 
 const styles = {
   card: {
-    border: '1px solid #1f2937',
+    border: '1px solid var(--color-border)',
     borderRadius: 8,
     padding: 12,
   },
   title: {
-    color: '#9ca3af',
+    color: 'var(--color-text-secondary)',
     fontSize: 11,
     fontWeight: 'bold' as const,
     letterSpacing: '0.04em',
@@ -89,25 +89,25 @@ const styles = {
     background: bg,
     width: 'fit-content',
   }),
-  summary: { color: '#9ca3af', fontSize: 11 },
-  summaryLabel: { color: '#6b7280' },
-  summaryValue: { color: '#e5e7eb', fontWeight: 'bold' as const },
-  interpretation: { color: '#6b7280', fontSize: 10, fontStyle: 'italic' as const, marginBottom: 8 },
-  disclaimer: { color: '#6b7280', fontSize: 9, fontStyle: 'italic' as const, marginBottom: 8 },
+  summary: { color: 'var(--color-text-secondary)', fontSize: 11 },
+  summaryLabel: { color: 'var(--color-text-muted)' },
+  summaryValue: { color: 'var(--color-text)', fontWeight: 'bold' as const },
+  interpretation: { color: 'var(--color-text-muted)', fontSize: 10, fontStyle: 'italic' as const, marginBottom: 8 },
+  disclaimer: { color: 'var(--color-text-muted)', fontSize: 9, fontStyle: 'italic' as const, marginBottom: 8 },
   tableWrap: { overflowX: 'auto' as const },
   table: { width: '100%', borderCollapse: 'collapse' as const, fontSize: 10 },
   th: {
     textAlign: 'left' as const,
-    color: '#6b7280',
+    color: 'var(--color-text-muted)',
     fontWeight: 'bold' as const,
     padding: '4px 6px',
-    borderBottom: '1px solid #1f2937',
+    borderBottom: '1px solid var(--color-border)',
     whiteSpace: 'nowrap' as const,
   },
   td: {
-    color: '#e5e7eb',
+    color: 'var(--color-text)',
     padding: '4px 6px',
-    borderBottom: '1px solid #1f2937',
+    borderBottom: '1px solid var(--color-border)',
     whiteSpace: 'nowrap' as const,
     fontFamily: MONO,
   },
@@ -115,9 +115,9 @@ const styles = {
   // Decision text uses the pure semantic colors (§2), not the lighter
   // #4ade80/#f87171 background variants.
   passText: { color: POSITIVE, fontWeight: 'bold' as const },
-  failText: { color: NEGATIVE, fontWeight: 'bold' as const },
+  failText: { color: 'var(--color-text)', fontWeight: 'bold' as const },
   legend: { color: TEXT_MUTED, fontSize: 9, marginTop: 8, lineHeight: 1.5 },
-  empty: { color: '#6b7280', fontSize: 11, padding: 8 },
+  empty: { color: 'var(--color-text-muted)', fontSize: 11, padding: 8 },
 }
 
 function gateBadgeColors(gate?: string | null) {
@@ -206,7 +206,7 @@ export default function ScenarioStressTable({ report }: ScenarioStressTableProps
                     ) : s.passed ? (
                       <span style={styles.passText}>PASA</span>
                     ) : (
-                      <span style={styles.failText}>FALLA</span>
+                      <span style={styles.failText}>FALLA <span aria-hidden="true" style={{ color: NEGATIVE }}>●</span></span>
                     )}
                   </td>
                 </tr>

@@ -18,13 +18,13 @@ import { useState } from 'react'
 import { useStudies, useBookBuildJob } from '../../hooks/useSetupProbability'
 import { formatDuration } from '../../utils/formatNumber'
 import HelpPanel from './HelpPanel'
-import { jobStatusChrome, BORDER, INPUT_BG, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, PANEL_ALT, ROW_ALT, MONO, NEGATIVE, WARNING, ACCENT } from './setupProbabilityTheme'
+import { jobStatusChrome, BORDER, INPUT_BG, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, PANEL_ALT, ROW_ALT, MONO, NEGATIVE, WARNING, CHROME_ACCENT } from './setupProbabilityTheme'
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
 const styles = {
   onboard: {
-    background: 'rgba(148,163,184,0.05)',
+    background: 'var(--color-panel-alt)',
     border: `1px solid ${BORDER}`,
     borderRadius: 4,
     padding: '8px 10px',
@@ -56,7 +56,7 @@ const styles = {
   },
   fieldError: { color: '#fca5a5', fontSize: 10, marginTop: -2, marginBottom: 4 },
   btn: {
-    background: ACCENT,
+    background: CHROME_ACCENT,
     border: 'none',
     borderRadius: 4,
     color: 'white',
@@ -116,7 +116,7 @@ const styles = {
   },
   infoBanner: {
     color: TEXT_SECONDARY,
-    background: 'rgba(148,163,184,0.06)',
+    background: 'var(--color-panel-alt)',
     border: `1px solid ${BORDER}`,
     borderRadius: 4,
     padding: '6px 10px',

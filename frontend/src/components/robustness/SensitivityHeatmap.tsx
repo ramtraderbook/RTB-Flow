@@ -27,26 +27,26 @@ interface SensitivityHeatmapProps {
 
 const styles = {
   card: {
-    border: '1px solid #1f2937',
+    border: '1px solid var(--color-border)',
     borderRadius: 8,
     padding: 12,
   },
   title: {
-    color: '#9ca3af',
+    color: 'var(--color-text-secondary)',
     fontSize: 11,
     fontWeight: 'bold' as const,
     letterSpacing: '0.04em',
     textTransform: 'uppercase' as const,
     marginBottom: 8,
   },
-  empty: { color: '#6b7280', fontSize: 11, padding: 8 },
+  empty: { color: 'var(--color-text-muted)', fontSize: 11, padding: 8 },
   row: {
     display: 'flex',
     alignItems: 'center' as const,
     gap: 10,
     marginBottom: 6,
   },
-  paramLabel: { color: '#9ca3af', fontSize: 11, minWidth: 140, fontFamily: 'monospace' },
+  paramLabel: { color: 'var(--color-text-secondary)', fontSize: 11, minWidth: 140, fontFamily: 'monospace' },
   cell: (bg: string) => ({
     flex: 1,
     height: 20,
@@ -59,7 +59,7 @@ const styles = {
     fontWeight: 'bold' as const,
     color: '#0f172a',
   }),
-  metricNote: { color: '#6b7280', fontSize: 9, minWidth: 90, textAlign: 'right' as const },
+  metricNote: { color: 'var(--color-text-muted)', fontSize: 9, minWidth: 90, textAlign: 'right' as const },
 }
 
 // Stability color scale — reuses the semantic green/amber/red palette (not

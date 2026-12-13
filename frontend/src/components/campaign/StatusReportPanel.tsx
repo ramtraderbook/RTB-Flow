@@ -58,7 +58,7 @@ const styles = {
   }),
   stageGrid: { display: 'flex', flexDirection: 'column' as const, gap: 8 },
   stageCard: (highlight: boolean) => ({
-    border: `1px solid ${highlight ? BORDER : '#0d1520'}`,
+    border: `1px solid ${highlight ? BORDER : 'var(--color-border-row)'}`,
     borderRadius: 6,
     padding: 10,
     opacity: highlight ? 1 : 0.6,

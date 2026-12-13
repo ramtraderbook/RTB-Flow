@@ -17,14 +17,15 @@ export const NEUTRAL = '#94a3b8'
 export const ENGINE_ERROR_COLOR = '#a855f7'
 
 // Chrome (§8).
-export const BORDER = '#1e293b'
-export const PANEL = '#111827'
-export const ROW_ALT = 'rgba(30,41,59,0.3)'
-export const TEXT_PRIMARY = '#e2e8f0'
-export const TEXT_SECONDARY = '#94a3b8'
-export const TEXT_MUTED = '#475569'
-export const INPUT_BG = '#0d1117'
-export const ACCENT = '#f472b6'
+export const BORDER = 'var(--color-border)'
+export const PANEL = 'var(--color-panel)'
+export const ROW_ALT = 'var(--color-row-alt)'
+export const TEXT_PRIMARY = 'var(--color-text)'
+export const TEXT_SECONDARY = 'var(--color-text-secondary)'
+export const TEXT_MUTED = 'var(--color-text-muted)'
+export const INPUT_BG = 'var(--color-panel-alt)'
+// Hex is required by list selection backgrounds that append an alpha suffix.
+export const ACCENT = '#4F46E5'
 
 export const MONO = "'JetBrains Mono', monospace"
 
