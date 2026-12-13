@@ -174,6 +174,8 @@ export const supportsLLMCritic = (provider: string) => provider === 'openai' || 
 
 export function buildLLMRunBody(config: GeneratorConfig) {
   const llm = config.llm
+  const requiredPatterns = llm.composition?.required_indicator_patterns.map(pattern => pattern.trim()).filter(Boolean) ?? []
+  const forbiddenPatterns = llm.composition?.forbidden_indicator_patterns.map(pattern => pattern.trim()).filter(Boolean) ?? []
   const classic = llm.launch_lane === 'classic'
   const featureNames = ['exploration_progress_v1', 'memory_evidence_tiers_v1', 'hypothesis_planner_v1',
     'structured_strategy_draft_v1', 'hypothesis_critic_v1', 'research_record_v1', 'quality_dashboard_v1', 'system_prompt_v2_v1']
@@ -200,10 +202,10 @@ export function buildLLMRunBody(config: GeneratorConfig) {
       fitness_targets: llm.fitness_targets,
       screening_gates: config.screening_gates,
       indicator_filters: llm.indicator_filters,
-      ...(llm.composition?.enabled && (llm.composition.required_modules.length || llm.composition.required_indicator_patterns.length || llm.composition.forbidden_indicator_patterns.length) ? { composition: {
+      ...(llm.composition?.enabled && (llm.composition.required_modules.length || requiredPatterns.length || forbiddenPatterns.length) ? { composition: {
         required_modules: llm.composition.required_modules,
-        required_indicator_patterns: llm.composition.required_indicator_patterns,
-        forbidden_indicator_patterns: llm.composition.forbidden_indicator_patterns,
+        required_indicator_patterns: requiredPatterns,
+        forbidden_indicator_patterns: forbiddenPatterns,
       } } : {}),
       use_memory: !!llm.use_memory,
       memory_top_n: llm.memory_top_n ?? 5,

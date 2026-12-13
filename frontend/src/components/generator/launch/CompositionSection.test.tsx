@@ -21,11 +21,17 @@ describe('composition controls', () => {
     fireEvent.change(screen.getByLabelText('Patrones prohibidos'), { target: { value: 'rsi_*' } })
     expect(screen.getByText('El patrón rsi_* figura como requerido y prohibido')).toBeTruthy()
   })
-  it('reports an empty pattern with the backend message', () => {
+  it('preserves blank lines while editing and validates trimmed patterns', () => {
     render(<Fixture />)
     fireEvent.click(screen.getByLabelText('Composición obligatoria (operador)'))
-    fireEvent.change(screen.getByLabelText('Patrones requeridos'), { target: { value: 'rsi_*\n ' } })
-    expect(screen.getByRole('alert')).toHaveTextContent('La regla required_indicator_patterns contiene una entrada vacía o inválida')
+    const required = screen.getByLabelText('Patrones requeridos')
+    fireEvent.change(required, { target: { value: ' rsi_* \n \n' } })
+    expect(required).toHaveValue(' rsi_* \n \n')
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.change(required, { target: { value: ' rsi_* \nrsi_*\n' } })
+    expect(screen.getByRole('alert')).toHaveTextContent('La regla required_indicator_patterns contiene entradas duplicadas')
+    fireEvent.change(screen.getByLabelText('Patrones prohibidos'), { target: { value: ' rsi_* ' } })
+    expect(screen.getByText('El patrón rsi_* figura como requerido y prohibido')).toBeTruthy()
   })
   it('reports a required module removed from the selected modules', () => {
     function ChangingModules() {

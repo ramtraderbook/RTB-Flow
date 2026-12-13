@@ -6,15 +6,16 @@ export default function CompositionSection({ llm, setLLMConfig, configErrors = [
   const errors: string[] = []
   if (composition.enabled) {
     for (const field of ['required_modules', 'required_indicator_patterns', 'forbidden_indicator_patterns'] as const) {
-      const values: string[] = composition[field]
+      const values: string[] = field === 'required_modules' ? composition[field] : composition[field].map((value: string) => value.trim()).filter(Boolean)
       if (values.some((value) => !value.trim())) errors.push(`La regla ${field} contiene una entrada vacía o inválida`)
       if (new Set(values).size !== values.length) errors.push(`La regla ${field} contiene entradas duplicadas`)
     }
     for (const module of composition.required_modules) {
       if (!llm.indicator_filters.modules.includes(module)) errors.push(`La regla required_modules: ${module} no tiene claves permitidas en el catálogo efectivo`)
     }
-    for (const pattern of new Set<string>(composition.required_indicator_patterns)) {
-      if (composition.forbidden_indicator_patterns.includes(pattern)) errors.push(`El patrón ${pattern} figura como requerido y prohibido`)
+    const forbidden = new Set<string>(composition.forbidden_indicator_patterns.map((pattern: string) => pattern.trim()).filter(Boolean))
+    for (const pattern of new Set<string>(composition.required_indicator_patterns.map((value: string) => value.trim()).filter(Boolean))) {
+      if (forbidden.has(pattern)) errors.push(`El patrón ${pattern} figura como requerido y prohibido`)
     }
   }
   const patterns = (field: 'required_indicator_patterns' | 'forbidden_indicator_patterns', label: string) => <label style={{ display: 'block', marginTop: 8 }}>

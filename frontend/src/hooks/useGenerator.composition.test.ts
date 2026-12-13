@@ -7,7 +7,7 @@ afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, tru
 
 describe('LLM launch POST', () => {
   it.each([false, true])('posts the final request with composition enabled=%s', async (enabled) => {
-    const composition = { enabled, required_modules: ['technical'], required_indicator_patterns: ['rsi_*'], forbidden_indicator_patterns: ['*vwap*'] }
+    const composition = { enabled, required_modules: ['technical'], required_indicator_patterns: [' rsi_* ', ''], forbidden_indicator_patterns: [' ', ' *vwap* '] }
     const config = structuredClone(DEFAULT_CONFIG)
     config.llm.strategy_brief = 'scalping'
     config.llm.composition = composition
@@ -43,6 +43,14 @@ describe('LLM composition body', () => {
     const empty = { enabled: true, required_modules: [], required_indicator_patterns: [], forbidden_indicator_patterns: [] }
     expect(JSON.stringify(buildLLMRunBody({ ...DEFAULT_CONFIG, llm: { ...DEFAULT_CONFIG.llm, composition: empty } }))).toBe(baseline)
     expect(JSON.stringify(buildLLMRunBody({ ...DEFAULT_CONFIG, llm: { ...DEFAULT_CONFIG.llm, composition: { ...empty, enabled: false } } }))).toBe(baseline)
+  })
+  it('normalizes patterns for both preflight and launch without mutating editor state', () => {
+    const composition = { enabled: true, required_modules: ['technical'], required_indicator_patterns: [' rsi_* ', ' ', ''], forbidden_indicator_patterns: ['', ' *vwap* ', ''] }
+    const body = buildLLMRunBody({ ...DEFAULT_CONFIG, llm: { ...DEFAULT_CONFIG.llm, composition } })
+    expect((body.run_config as any).composition).toEqual({ required_modules: ['technical'], required_indicator_patterns: ['rsi_*'], forbidden_indicator_patterns: ['*vwap*'] })
+    expect(composition.required_indicator_patterns).toEqual([' rsi_* ', ' ', ''])
+    const empty = { ...composition, required_modules: [], required_indicator_patterns: [' ', ''], forbidden_indicator_patterns: [''] }
+    expect(JSON.stringify(buildLLMRunBody({ ...DEFAULT_CONFIG, llm: { ...DEFAULT_CONFIG.llm, composition: empty } }))).toBe(JSON.stringify(buildLLMRunBody(DEFAULT_CONFIG)))
   })
   it('sends enabled nonempty composition without UI state', () => {
     const composition = { enabled: true, required_modules: ['technical'], required_indicator_patterns: ['rsi_*'], forbidden_indicator_patterns: ['*vwap*'] }
