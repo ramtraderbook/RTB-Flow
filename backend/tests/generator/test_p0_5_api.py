@@ -278,6 +278,12 @@ async def test_server_owned_progress_pure_get(monkeypatch):
         "candidate": None, "downstream_calls": 0,
         "provider": None, "model": None, "max_iterations": None, "total_cost_usd": None,
         "design_window": None, "holdout_window": None, "terminal_reason": None,
+        "mechanism_diversity": {
+            "yaml_count": 0, "unparseable_count": 0,
+            "distinct_indicators": 0, "distinct_mechanisms": 0,
+            "normalized_entropy": None, "dominant_mechanism": None,
+            "dominant_share": None, "mechanism_counts": [],
+        },
     }
 
 
