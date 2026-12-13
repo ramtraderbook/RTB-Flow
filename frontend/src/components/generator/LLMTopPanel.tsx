@@ -47,7 +47,6 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
     <form onSubmit={event => { event.preventDefault(); if (/^\d+$/.test(lookup)) setLookupId(lookup) }}><label>ID de estrategia <input value={lookup} onChange={event => setLookup(event.target.value)} /></label><button type="submit">Buscar estrategia</button></form>
     {lookupId && (!saved && !savedError && unlinked ? <div role="status">Cargando listado de estrategias…</div> : saved && !saved.some(item => String(item.id) === lookupId) ? <div role="status">Detalle de estrategia no disponible para esta corrida.</div> : <CandidateDetailPanel key={lookupId} strategyId={lookupId} expectedRunId={runId} onBack={() => setLookupId(null)} />)}
   </section>
-  if (candidates.length === 0) return <div className="gen-results-empty">Sin candidatas de Cribado aún.</div>
   const rows = candidates.map((row, index) => {
     const source = isMilestone ? milestoneStatus?.shortlist?.find(item => item.strategy_id === row.strategy_id) : null
     const item = source ? { ...row, ...source, metrics: { profit_factor: source.profit_factor, win_rate: source.win_rate, max_drawdown_pct: source.max_drawdown_pct } } : !isMilestone ? { ...row, metrics: { profit_factor: row.profit_factor, win_rate: row.win_rate, max_drawdown_pct: row.max_drawdown_pct } } : row
@@ -97,7 +96,7 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
     <label>Dirección <select value={direction} onChange={event => setDirection(event.target.value)}><option value="">Todas</option><option>LONG</option><option>SHORT</option></select></label><label>Buscar <input value={search} onChange={event => setSearch(event.target.value)} /></label></div>
     <div className="gen-results-scroll"><table aria-label="Estrategias" className="gen-results-table">
       <thead><tr><th colSpan={3}>Candidata</th><th colSpan={5}>Cribado aprox.</th><th colSpan={1}>Replay Nautilus</th><th>Acciones</th></tr><tr><th>Rango / estrategia</th><th>Dir.</th><th>Estado</th><th>PF aprox. (Cribado)</th><th>WR aprox. (Cribado)</th><th>Max DD aprox. (Cribado)</th><th>Trades aprox. (Cribado)</th><th>Fitness aprox. (Cribado)</th><th>PF Replay</th><th>Acciones</th></tr></thead>
-      <tbody>{rows.map(({ item: iter, index, badge, reason }) => {
+      <tbody>{rows.length === 0 && <tr><td colSpan={10}>{candidates.length === 0 ? 'Sin candidatas de Cribado aún.' : 'Sin estrategias para estos filtros.'}</td></tr>}{rows.map(({ item: iter, index, badge, reason }) => {
         const m = iter.metrics || {}
         return <tr key={iter.id || index} onClick={() => select(iter)}>
           <td>#{isMilestone ? (iter.rank ?? index + 1) : (iter.iteration_number ?? iter.iteration ?? '—')} · <span>{iter.strategy_name || '—'}</span></td><td title={iter.direction == null ? 'no informado por la API' : undefined}>{iter.direction || '—'}</td>
@@ -107,7 +106,7 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
         </tr>
       })}</tbody>
     </table></div>
-    {rows.length === 0 && <div className="gen-results-empty">Sin estrategias para estos filtros.</div>}
+    {!selectedRow && <aside className="llm-results-preview" aria-label="Vista previa de candidata">Seleccioná una candidata</aside>}
     {selectedRow && selected && <CandidateDetailPanel key={String(selected.id)} strategyId={selected.id} expectedRunId={runId} onBack={() => setSelected(null)}
       candidate={selectedRow.item} badge={selectedRow.badge} reason={selectedRow.reason} replayMetrics={selectedRow.replayMetrics}
       designWindow={milestoneStatus?.design_window} holdoutWindow={milestoneStatus?.holdout_window} />}

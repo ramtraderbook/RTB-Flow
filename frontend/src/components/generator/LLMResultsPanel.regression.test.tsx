@@ -87,8 +87,8 @@ it('shows backend milestone windows in live and results', async () => {
   expect(await within(header).findByText('Diseño / Cribado: 2026-09-02 → 2026-10-05')).toBeVisible()
   expect(within(header).getByText('Holdout / Replay: 2026-10-06 → 2026-10-12')).toBeVisible()
   const summary = screen.getByRole('region', { name: 'Resumen de la corrida' })
-  expect(within(summary).getByText('Diseño / Cribado: 2026-09-02 → 2026-10-05')).toBeVisible()
-  expect(within(summary).getByText('Holdout / Replay: 2026-10-06 → 2026-10-12')).toBeVisible()
+  expect(within(summary).getByText('2026-09-02 → 2026-10-05')).toBeVisible()
+  expect(within(summary).getByText('2026-10-06 → 2026-10-12')).toBeVisible()
 })
 
 it('shows and toggles classic iteration detail on the results tab', async () => {

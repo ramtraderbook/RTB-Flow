@@ -8,6 +8,7 @@ import AutoResults from '../components/generator/results/AutoResults'
 import LLMResultsPanel from '../components/generator/LLMResultsPanel'
 import RunHistory from '../components/generator/RunHistory'
 import NicheArchive from '../components/generator/NicheArchive'
+import { CompareRuns } from '../components/generator/LLMQualityPanel'
 import { useGeneratorStore } from '../hooks/useGenerator'
 
 // ── Toast ─────────────────────────────────────────────────────────────────────
@@ -79,16 +80,16 @@ export default function GeneratorPage() {
     : mode
 
   return (
-    <div className="gen-theme">
+    <div className="gen-theme gen-shell-wrapper">
       <GeneratorShell mode={displayedMode} onModeChange={(next) => { setMode(next); setTab('launch') }} tab={tab} onTabChange={setTab} />
       <div role="tabpanel" id="gen-panel" aria-labelledby={`gen-tab-${tab}`}>
         <div hidden={tab !== 'launch'}><ConfigPanel mode={mode} onModeChange={setMode} /></div>
         <div hidden={tab !== 'live'}>{runType !== 'llm' && runType !== 'milestone' && <ProgressPanel />}</div>
         {tab === 'quality' && hasQualityRun && <section className="gen-quality-intro"><h2>Calidad de búsqueda</h2><p>Corrida seleccionada: {runId} · evidencia descriptiva, no financiera.</p></section>}
-        <div className={tab === 'quality' ? 'llm-page-quality-board' : undefined} hidden={tab !== 'live' && tab !== 'results' && !(tab === 'quality' && hasQualityRun)}>{(runType === 'llm' || runType === 'milestone') && <LLMResultsPanel milestoneFunnel hideQualityArchive section={tab === 'live' || tab === 'results' || tab === 'quality' ? tab : 'live'} />}{tab === 'quality' && hasQualityRun && <NicheArchive runId={runId!} />}</div>
+        {tab === 'quality' && hasQualityRun && runType === 'milestone' && <section className="llm-quality-notice"><h3>Carril milestone</h3><p>Las métricas de calidad por iteración se calculan solo para el carril clásico</p></section>}
+        <div className={tab === 'quality' ? 'llm-page-quality-board' : undefined} hidden={tab !== 'live' && tab !== 'results' && !(tab === 'quality' && hasQualityRun)}>{(runType === 'llm' || runType === 'milestone') && (tab !== 'quality' || runType !== 'milestone') && <LLMResultsPanel milestoneFunnel hideQualityArchive section={tab === 'live' || tab === 'results' || tab === 'quality' ? tab : 'live'} />}{tab === 'quality' && hasQualityRun && <NicheArchive runId={runId!} />}{tab === 'quality' && hasQualityRun && runType === 'milestone' && <section className="gen-quality-card"><CompareRuns runId={runId!} url={`/api/generator/llm/runs/${encodeURIComponent(runId!)}/quality`} /></section>}</div>
         <div hidden={tab !== 'results'}>{runType === 'auto' ? <AutoResults /> : runType !== 'llm' && runType !== 'milestone' && <ResultsTable />}</div>
         <div hidden={tab !== 'history'}><RunHistory embedded onViewQuality={() => setTab('quality')} /></div>
-        {tab === 'quality' && hasQualityRun && runType === 'milestone' && <p className="gen-quality-note">Las métricas de calidad por iteración se calculan solo para el carril clásico</p>}
         {tab === 'quality' && !hasQualityRun && <div className="gen-results-empty"><p>Elegí una corrida LLM en Historial para ver su calidad</p><button type="button" className="gen-history-action" onClick={() => setTab('history')}>Ir a Historial</button></div>}
       </div>
       <Toast toast={toast} />

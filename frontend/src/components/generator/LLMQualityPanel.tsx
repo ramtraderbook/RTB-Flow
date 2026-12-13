@@ -65,7 +65,7 @@ const compareError = (status: number | null) => {
   return 'No se pudo comparar (error del servidor o de red). Reintentá.'
 }
 
-function CompareRuns({ runId, url }: { runId: string; url: string }) {
+export function CompareRuns({ runId, url }: { runId: string; url: string }) {
   const [other, setOther] = useState('')
   const [state, setState] = useState<{ runId: string; target: string; comparison?: Comparison; error?: string; pending?: boolean } | null>(null)
   const sequence = useRef(0)

@@ -57,7 +57,7 @@ it('offers history rather than requesting an archive when no LLM run is selected
 it('explains the milestone quality limitation', () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }))
   setup({ runId: 'milestone', selectedRunId: 'milestone', runType: 'milestone' }, 'quality')
-  expect(screen.getByText('Las métricas de calidad por iteración se calculan solo para el carril clásico')).toBeVisible()
+  expect(screen.getByText('Las métricas de calidad por iteración se calculan solo para el carril clásico').closest('section')).toHaveClass('llm-quality-notice')
 })
 
 it('keeps the selected quality report visible when the archive API fails', async () => {

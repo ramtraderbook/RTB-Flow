@@ -14,7 +14,7 @@ function Location() { return <output data-testid="location">{useLocation().searc
 
 it('navigates the Generator tabs and mode with URL and keyboard', () => {
   const { container } = render(<MemoryRouter><GeneratorPage /><Location /></MemoryRouter>)
-  expect(container.querySelector('.gen-theme')).toBeTruthy()
+  expect(container.querySelector('.gen-theme')).toHaveClass('gen-shell-wrapper')
   expect(screen.getAllByRole('tab')).toHaveLength(5)
   expect(screen.getByText('Config llm')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'LLM', pressed: true })).toBeVisible()
@@ -26,6 +26,7 @@ it('navigates the Generator tabs and mode with URL and keyboard', () => {
   fireEvent.click(screen.getByRole('button', { name: 'LLM', pressed: false }))
   expect(screen.getByRole('button', { name: 'LLM', pressed: true })).toBeVisible()
   fireEvent.click(screen.getByRole('tab', { name: 'En vivo' }))
+  expect(container.querySelector('.gen-theme')).toHaveClass('gen-shell-wrapper')
   expect(screen.getByTestId('location')).toHaveTextContent('tab=live')
   expect(screen.getByText('Progress marker')).toBeVisible()
   fireEvent.keyDown(screen.getByRole('tab', { name: 'En vivo' }), { key: 'ArrowRight' })
