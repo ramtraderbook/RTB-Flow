@@ -10,6 +10,20 @@ from backend.api import generator_routes as routes
 from backend_nautilus.api import backtest_routes
 
 
+def test_missing_preroll_aggtrades_blocks_admission(tmp_path, monkeypatch):
+    monkeypatch.setattr(backtest_routes, '_DATA_DIR', tmp_path)
+    oi = tmp_path / 'btcusdt' / 'oi_history'
+    oi.mkdir(parents=True)
+    for i in range(21):
+        (oi / f'{(date(2026, 3, 11) + timedelta(days=i)).isoformat()}.parquet').touch()
+    folder = tmp_path / 'btcusdt' / 'aggTrades'
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in range(1, 21):
+        (folder / f'{(date(2026, 3, 11) + timedelta(days=i)).isoformat()}.parquet').touch()
+    error = routes._holdout_oi_error({'date_from': '2026-03-25', 'date_to': '2026-03-31'})
+    assert error and 'aggTrades' in error and '2026-03-11' in error
+
+
 @pytest.mark.parametrize('missing', [1, 7, 0])
 def test_preflight_holdout_oi_coverage(tmp_path, monkeypatch, missing):
     monkeypatch.setattr(backtest_routes, '_DATA_DIR', tmp_path)
@@ -18,6 +32,10 @@ def test_preflight_holdout_oi_coverage(tmp_path, monkeypatch, missing):
     days = [(date(2026, 3, 11) + timedelta(days=i)).isoformat() for i in range(21)]
     for day in days[missing:]:
         (folder / f'{day}.parquet').touch()
+    trades = tmp_path / 'btcusdt' / 'aggTrades'
+    trades.mkdir(parents=True)
+    for day in days:
+        (trades / f'{day}.parquet').touch()
     app = FastAPI()
     app.include_router(routes.router)
     body = {'strategy_brief': 'scalping', 'run_config': {'date_from': '2026-03-01', 'date_to': '2026-03-31'}}
@@ -51,8 +69,11 @@ def test_relative_root_uses_replay_cwd_for_preflight_and_admission(tmp_path, mon
     folder = (repo if files_in_repo else lab) / 'relative-data' / 'btcusdt' / 'oi_history'
     folder.mkdir(parents=True)
     days = [(date(2026, 3, 11) + timedelta(days=i)).isoformat() for i in range(21)]
+    trades = folder.parent / 'aggTrades'
+    trades.mkdir(parents=True)
     for day in days:
         (folder / f'{day}.parquet').touch()
+        (trades / f'{day}.parquet').touch()
     storage = MagicMock()
     storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     storage.get_running_batch_run = AsyncMock(return_value=None)
@@ -90,8 +111,11 @@ def test_admission_rechecks_after_preflight(tmp_path, monkeypatch):
     folder = tmp_path / 'btcusdt' / 'oi_history'
     folder.mkdir(parents=True)
     days = [(date(2026, 3, 11) + timedelta(days=i)).isoformat() for i in range(21)]
+    trades = folder.parent / 'aggTrades'
+    trades.mkdir(parents=True)
     for day in days:
         (folder / f'{day}.parquet').touch()
+        (trades / f'{day}.parquet').touch()
     storage = MagicMock()
     storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     storage.get_running_batch_run = AsyncMock(return_value=None)

@@ -3233,6 +3233,9 @@ def _holdout_oi_error(holdout: dict) -> str | None:
     missing = coverage["feeds"]["oi_history"]["missing_dates"]
     if missing:
         return "Faltan archivos OI del precalentamiento o holdout para Replay: " + ", ".join(sorted(missing))
+    missing = coverage["feeds"]["aggTrades"]["missing_dates"]
+    if missing:
+        return "Faltan archivos aggTrades del precalentamiento o holdout para Replay: " + ", ".join(sorted(missing))
     return None
 
 

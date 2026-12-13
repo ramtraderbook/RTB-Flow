@@ -7,6 +7,17 @@ def rules(**kwargs):
     return CompositionRules.from_dict(kwargs)
 
 
+def test_overwritten_required_description_does_not_satisfy_composition():
+    strategy = {'required_conditions': [
+        {'description': 'same', 'module': 'technical', 'indicator': 'rsi'},
+        {'description': 'same', 'module': 'orderflow', 'indicator': 'delta'},
+    ]}
+    result = evaluate_composition(strategy, rules(required_modules=['technical', 'orderflow'],
+                                                   required_indicator_patterns=['rsi*']))
+    assert [(v['rule_type'], v['value']) for v in result] == [
+        ('required_modules', 'technical'), ('required_indicator_patterns', 'rsi*')]
+
+
 def test_required_module_rule_counts_matching_optionals_together():
     r = rules(required_modules=['technical'])
     tech = {'module': 'technical', 'indicator': 'rsi'}

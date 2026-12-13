@@ -10,5 +10,9 @@ def seed_holdout_oi(monkeypatch, data_dir, end):
     folder = data_dir / 'btcusdt' / 'oi_history'
     folder.mkdir(parents=True, exist_ok=True)
     last = date.fromisoformat(end)
+    trades = data_dir / 'btcusdt' / 'aggTrades'
+    trades.mkdir(parents=True, exist_ok=True)
     for offset in range(7 + FRESH_PREROLL_DAYS):
-        (folder / f'{(last - timedelta(days=offset)).isoformat()}.parquet').touch()
+        name = f'{(last - timedelta(days=offset)).isoformat()}.parquet'
+        (folder / name).touch()
+        (trades / name).touch()

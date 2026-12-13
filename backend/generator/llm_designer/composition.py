@@ -61,6 +61,17 @@ def evaluate_composition(strategy_dict: object, rules: CompositionRules) -> list
     valid = effectively_required_conditions(strategy_dict) is not None
     required = strategy_dict.get('required_conditions', []) if valid else []
     optional = strategy_dict.get('optional_conditions', {}) if valid else {}
+    # Nautilus keys required results by description: only the last result for
+    # each key participates in its AND. Mirror the loader's empty default.
+    if valid:
+        surviving = {}
+        for condition in required:
+            description = condition.get('description', '')
+            if not isinstance(description, str):
+                valid = False
+                break
+            surviving[description] = condition
+        required = list(surviving.values())
     conditions = optional.get('conditions', [])
     minimum = optional.get('min_required', 0)
     violations = []
