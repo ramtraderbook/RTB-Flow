@@ -148,7 +148,7 @@ async def test_real_sqlite_admission(monkeypatch, tmp_path, lane, composition):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('contradiction', [False, True])
+@pytest.mark.parametrize('contradiction', [False, True, 'same'])
 async def test_reserved_milestone_retry_checks_persisted_composition(monkeypatch, tmp_path, contradiction):
     from backend.generator.storage import GeneratorStorage
     from backend.generator.strategy_intent import StrategyIntent
@@ -165,6 +165,8 @@ async def test_reserved_milestone_retry_checks_persisted_composition(monkeypatch
     run.status = 'staged'
     run.composition = ({'required_indicator_patterns': ['price'], 'forbidden_indicator_patterns': ['price*']}
                        if contradiction else {'required_indicator_patterns': ['missing_*']})
+    if contradiction == 'same':
+        run.composition['forbidden_indicator_patterns'] = ['price']
     run.catalog_snapshot['allowed_catalog'] = {'general': [{'name': 'price', 'module': 'general', 'type': 'numeric', 'description': ''}]}
     await storage.admit_screening_milestone(run, StrategyIntent.seal(body.strategy_request), {'designer': {}, 'use_nautilus': True})
     spawn = MagicMock()
@@ -184,10 +186,19 @@ async def test_reserved_milestone_retry_checks_persisted_composition(monkeypatch
     app = FastAPI()
     app.include_router(routes.router)
     try:
+        async def snapshot():
+            rows = []
+            for table in ('generator_runs', 'generator_milestones'):
+                async with db._conn.execute(f'SELECT * FROM {table}') as cursor:
+                    rows.append(await cursor.fetchall())
+            return rows
+        before = await snapshot()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             response = await client.post('/api/generator/llm/runs', json={'strategy_request': payload})
         assert response.status_code == 400, response.text
-        expected = ('La regla required_indicator_patterns: price queda sin claves por forbidden_indicator_patterns: price*'
+        assert await snapshot() == before
+        expected = ('El patrón price figura como requerido y prohibido' if contradiction == 'same' else
+                    'La regla required_indicator_patterns: price queda sin claves por forbidden_indicator_patterns: price*'
                     if contradiction else 'La regla required_indicator_patterns: missing_* no coincide con claves del catálogo efectivo')
         assert response.json()['detail'] == expected
         assert (await storage.get_llm_run_config('reserved')).status == 'staged'
@@ -197,6 +208,14 @@ async def test_reserved_milestone_retry_checks_persisted_composition(monkeypatch
             assert (await cursor.fetchone())[0] == 1
         spawn.assert_not_called()
         provider.assert_not_called()
+        if contradiction == 'same':
+            monkeypatch.setattr(routes, '_current_run_id', 'reserved')
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                resumed = await client.post('/api/generator/llm/runs/reserved/resume')
+            assert resumed.status_code == 400
+            assert resumed.json()['detail'] == expected
+            assert await snapshot() == before
+            routes._engine.request_resume.assert_not_called()
     finally:
         if routes._current_task is not None:
             routes._current_task.cancel()

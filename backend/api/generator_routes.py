@@ -3130,7 +3130,11 @@ def _composition_problems(run, builder):
     from backend.generator.llm_designer.composition import CompositionRules
     if run.composition is None:
         return []
-    return check_viability(CompositionRules.from_dict(run.composition), builder._get_allowed_catalog())
+    try:
+        rules = CompositionRules.from_dict(run.composition)
+    except ValueError as exc:
+        return [{'message_es': str(exc)}]
+    return check_viability(rules, builder._get_allowed_catalog())
 
 
 def _preflight_prompt_tokens(body):
@@ -4242,6 +4246,17 @@ async def stop_llm_run(run_id: str) -> dict:
     return {"status": "stop_requested", "run_id": run_id}
 
 
+async def _ensure_resumable_composition(storage, run_id: str) -> None:
+    from backend.generator.llm_designer.composition import CompositionRules
+
+    run = await storage.get_llm_run_config(run_id)
+    if run is not None and run.composition is not None:
+        try:
+            CompositionRules.from_dict(run.composition)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 async def _recovered_control(run_id: str, action: str) -> dict | None:
     if _current_run_id is not None:
         return None
@@ -4254,6 +4269,7 @@ async def _recovered_control(run_id: str, action: str) -> dict | None:
             if action == 'pause':
                 await storage.request_llm_pause(run_id)
                 return {'status': 'pause_requested', 'run_id': run_id}
+            await _ensure_resumable_composition(storage, run_id)
             await storage.request_llm_resume(run_id)
             return {'status': 'resumed', 'run_id': run_id}
     return None
@@ -4317,6 +4333,7 @@ async def resume_llm_run(run_id: str) -> dict:
 
     # Señalizar vía DB (para el worker subprocess)
     storage = _get_storage()
+    await _ensure_resumable_composition(storage, run_id)
     try:
         await storage.request_llm_resume(run_id)
     except Exception as exc:

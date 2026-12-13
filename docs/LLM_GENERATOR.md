@@ -31,6 +31,7 @@ Una regla requerida es efectiva si coincide con una condición requerida o si `m
 
 En Classic y Milestone, el preflight comprueba las reglas contra el catálogo efectivo del run, considerando módulos permitidos, exclusiones, cobertura histórica y compatibilidad Nautilus. Si una regla no tiene claves compatibles, responde `ready=false` y enumera los errores en `launch.config_errors`. La admisión y el reintento escalonado también comprueban la viabilidad y rechazan con HTTP 400 antes de persistir, lanzar procesos o llamar al proveedor. Los mensajes son:
 
+- `El patrón {pattern} figura como requerido y prohibido` (configuración persistida contradictoria; también rechaza reanudar con HTTP 400)
 - `La regla required_modules: {module} no tiene claves permitidas en el catálogo efectivo`
 - `La regla required_indicator_patterns: {pattern} no coincide con claves del catálogo efectivo`
 - `La regla required_modules: {module} queda sin claves por forbidden_indicator_patterns: {patterns}`
