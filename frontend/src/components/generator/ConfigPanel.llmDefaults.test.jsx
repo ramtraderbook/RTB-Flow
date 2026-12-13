@@ -53,7 +53,7 @@ describe('LLM generator defaults', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
     for (const label of ['MIN WR %', 'MIN AVG PNL $', 'MIN PAYOUT']) {
-      const input = screen.getByText(label).parentElement.querySelector('input[type="number"]')
+      const input = screen.getByText(label).parentElement.querySelector('input[type="text"]')
       expect(input.value).toBe('0')
     }
   })
@@ -62,7 +62,7 @@ describe('LLM generator defaults', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
     const toggle = screen.getByRole('checkbox', { name: 'Activar filtro de PnL promedio' })
-    const input = screen.getByText('MIN AVG PNL $').parentElement.querySelector('input[type="number"]')
+    const input = screen.getByText('MIN AVG PNL $').parentElement.querySelector('input[type="text"]')
     expect(toggle).not.toBeChecked()
     expect(input).toBeDisabled()
     fireEvent.click(toggle)

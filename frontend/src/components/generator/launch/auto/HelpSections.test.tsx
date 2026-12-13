@@ -22,6 +22,6 @@ describe('ayuda de secciones AUTO', () => {
     expect(screen.queryByText(text)).toBeNull()
     fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Monto fijo AUTO' }))
     expect(within(screen.getByRole('tooltip')).getByText(text)).toBeTruthy()
-    expect((screen.getByRole('spinbutton', { name: 'Monto fijo AUTO' }) as HTMLInputElement).value).toBe('100')
+    expect((screen.getByRole('textbox', { name: 'Monto fijo AUTO' }) as HTMLInputElement).value).toBe('100')
   })
 })

@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import ConfigPanel from './ConfigPanel'
+import { readFileSync } from 'node:fs'
+const theme = readFileSync('src/styles/generator-theme.css', 'utf8')
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
 const initial = useGeneratorStore.getState()
 afterEach(() => { vi.restoreAllMocks(); useGeneratorStore.setState(initial, true) })
 
 describe('tablero LLM', () => {
+  it('aprovecha la altura disponible en pantallas de al menos 2200px', () => {
+    expect(theme).toMatch(/@media\s*\(min-width:\s*2200px\)\s*\{[^}]*\.gen-board-root[^}]*display:\s*flex/)
+  })
   it('cuenta los cambios del presupuesto y los resta al restaurar', () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({}) })))
     useGeneratorStore.setState({ config: structuredClone(initial.config) })
@@ -31,6 +36,42 @@ describe('tablero LLM', () => {
     expect(within(inspector).getByLabelText('Proveedor LLM')).toBeInTheDocument()
     expect(within(inspector).getByText('Composición obligatoria (operador)')).toBeInTheDocument()
     expect(screen.getByRole('complementary', { name: 'Revisión previa' })).toBeInTheDocument()
+  })
+})
+
+it('conserva los valores numéricos al ingresar decimales con coma', () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({}) })))
+  const config = structuredClone(initial.config)
+  config.combinator.sl_range = [0.5, 1.5]
+  config.combinator.tp1_range = [1.5, 3]
+  config.screening_gates.min_trades_per_day = 0.2
+  config.taker_fee = 0.001
+  config.llm.max_budget_usd = 6
+  useGeneratorStore.setState({ config })
+  const view = render(<ConfigPanel mode="auto" />)
+  for (const [name, value] of [['SL mínimo AUTO', '0,3'], ['TP1 máximo AUTO', '3,5'], ['Mínimo automático por día', '0,15'], ['Taker fee AUTO', '0,00055']]) {
+    fireEvent.change(screen.getByRole('textbox', { name }), { target: { value } })
+  }
+  expect(useGeneratorStore.getState().config.combinator.sl_range[0]).toBe(0.3)
+  expect(useGeneratorStore.getState().config.combinator.tp1_range[1]).toBe(3.5)
+  expect(useGeneratorStore.getState().config.screening_gates.min_trades_per_day).toBe(0.15)
+  expect(useGeneratorStore.getState().config.taker_fee).toBe(0.00055)
+  view.rerender(<ConfigPanel mode="llm" />)
+  fireEvent.change(screen.getByRole('textbox', { name: 'MAX BUDGET USD' }), { target: { value: '5' } })
+  expect(useGeneratorStore.getState().config.llm.max_budget_usd).toBe(5)
+})
+
+describe('resumen AUTO', () => {
+  it('identifica cada timeframe con el color de su horizonte', () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({}) })))
+    const config = structuredClone(initial.config)
+    config.combinator.timeframes = ['1m', '3m', '5m', '15m', '1h', '4h', '1D']
+    useGeneratorStore.setState({ config })
+    render(<ConfigPanel mode="auto" />)
+    const summary = screen.getByRole('region', { name: 'Resumen de la búsqueda' })
+    for (const [tf, color] of [['1m', '5m'], ['3m', '5m'], ['5m', '5m'], ['15m', '15m'], ['1h', '1h'], ['4h', '4h'], ['1D', '1d']]) {
+      expect(within(summary).getByText(tf)).toHaveStyle({ color: `var(--tf-${color})` })
+    }
   })
 })
 

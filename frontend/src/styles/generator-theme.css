@@ -76,6 +76,9 @@
 .gen-theme:has([role=tabpanel] > div:not([hidden]) .gen-board-root) > [role=tabpanel], .gen-theme:has([role=tabpanel] > div:not([hidden]) .gen-board-root) > [role=tabpanel] > div:not([hidden]), .gen-board-root { flex:1; min-height:0; }
 .gen-theme:has([role=tabpanel] > div:not([hidden]) .gen-board-root) > [role=tabpanel], .gen-theme:has([role=tabpanel] > div:not([hidden]) .gen-board-root) > [role=tabpanel] > div:not([hidden]) { display:flex; flex-direction:column; }
 .gen-theme .gen-board { flex:1; min-height:0; height:100%; gap:12px; }
+@media (min-width:2200px) {
+  .gen-theme .gen-board-root { display:flex; flex-direction:column; min-height:0; }
+}
 .gen-theme .gen-auto-board { grid-template-columns:minmax(0,1fr) 320px; }
 .gen-theme .gen-auto-board .gen-board-content { display:block; min-width:0; min-height:0; overflow:auto; scrollbar-width:thin; }
 .gen-theme .gen-auto-columns { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; min-height:100%; }

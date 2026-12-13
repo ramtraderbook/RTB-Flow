@@ -1,3 +1,4 @@
+import DecimalInput from '../DecimalInput'
 import HelpPopover from '../../HelpPopover'
 
 export default function SizingSection({ c, setCombinator, S , count }: any) {
@@ -32,19 +33,19 @@ export default function SizingSection({ c, setCombinator, S , count }: any) {
             <div style={S.row}>
               <div style={S.col}>
                 <div style={S.label}>BASE %</div>
-                <input aria-label="Base posición AUTO" type="number" step={0.1} min={0.1} style={S.input}
+                <DecimalInput aria-label="Base posición AUTO"  step={0.1} min={0.1} style={S.input}
                   value={c.base_pct}
                   onChange={(e) => setCombinator({ base_pct: +e.target.value })} />
               </div>
               <div style={S.col}>
                 <div style={S.label}>+% EXTRA OPC</div>
-                <input aria-label="Extra opcional AUTO" type="number" step={0.05} min={0} style={S.input}
+                <DecimalInput aria-label="Extra opcional AUTO"  step={0.05} min={0} style={S.input}
                   value={c.per_extra_optional}
                   onChange={(e) => setCombinator({ per_extra_optional: +e.target.value })} />
               </div>
               <div style={S.col}>
                 <div style={S.label}>MAX %</div>
-                <input aria-label="Máximo posición AUTO" type="number" step={0.5} min={0.1} style={S.input}
+                <DecimalInput aria-label="Máximo posición AUTO"  step={0.5} min={0.1} style={S.input}
                   value={c.max_pct}
                   onChange={(e) => setCombinator({ max_pct: +e.target.value })} />
               </div>
@@ -55,7 +56,7 @@ export default function SizingSection({ c, setCombinator, S , count }: any) {
             <div style={S.row}>
               <div style={{ ...S.col, maxWidth: 140 }}>
                 <div style={S.label}>MONTO FIJO (USDT) <HelpPopover label="Ayuda: Monto fijo AUTO"><span style={{ color: '#6b7280', fontSize: 11 }}>Monto fijo por operación independiente del capital total</span></HelpPopover></div>
-                <input aria-label="Monto fijo AUTO" type="number" step={10} min={1} style={S.input}
+                <DecimalInput aria-label="Monto fijo AUTO"  step={10} min={1} style={S.input}
                   value={c.fixed_usd_amount}
                   onChange={(e) => setCombinator({ fixed_usd_amount: +e.target.value })} />
               </div>

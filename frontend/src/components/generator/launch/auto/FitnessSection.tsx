@@ -1,3 +1,4 @@
+import DecimalInput from '../DecimalInput'
 import { ScreeningGateControls } from '../../LaunchReadiness'
 export default function FitnessSection({ config, setConfig, S, showAdvanced, setShowAdvanced , count }: any) {
   return <section className="gen-form-section" aria-label="Filtros de fitness">
@@ -31,13 +32,13 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
           <div style={S.row}>
             <div style={S.col}>
               <div style={S.label}>MIN PF</div>
-              <input aria-label="PF mínimo AUTO" type="number" step={0.1} style={S.input}
+              <DecimalInput aria-label="PF mínimo AUTO"  step={0.1} style={S.input}
                 value={config.min_profit_factor}
                 onChange={(e) => setConfig({ min_profit_factor: +e.target.value })} />
             </div>
             <div style={S.col}>
               <div style={S.label}>MAX DD %</div>
-              <input aria-label="Drawdown máximo AUTO" type="number" step={1} style={S.input}
+              <DecimalInput aria-label="Drawdown máximo AUTO"  step={1} style={S.input}
                 value={config.max_drawdown_pct}
                 onChange={(e) => setConfig({ max_drawdown_pct: +e.target.value })} />
             </div>
@@ -51,7 +52,7 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
           <div style={S.row}>
             <div style={S.col}>
               <div style={S.label}>MIN WR %</div>
-              <input aria-label="Win rate mínimo AUTO" type="number" step={1} style={S.input}
+              <DecimalInput aria-label="Win rate mínimo AUTO"  step={1} style={S.input}
                 value={config.min_win_rate}
                 onChange={(e) => setConfig({ min_win_rate: +e.target.value })} />
             </div>
@@ -63,7 +64,7 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
             </div>
             <div style={S.col}>
               <div style={S.label}>MAX STAG %</div>
-              <input aria-label="Estancamiento máximo AUTO" type="number" step={5} style={S.input}
+              <DecimalInput aria-label="Estancamiento máximo AUTO"  step={5} style={S.input}
                 value={config.max_stagnation_pct}
                 onChange={(e) => setConfig({ max_stagnation_pct: +e.target.value })} />
             </div>
@@ -73,7 +74,7 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
               <label><input type="checkbox" aria-label="Activar filtro de PnL promedio AUTO"
                 checked={config.min_avg_trade_pnl_enabled !== false}
                 onChange={(e) => setConfig({ min_avg_trade_pnl_enabled: e.target.checked })} /> MIN AVG PNL $</label>
-              <input type="number" step={0.1} style={S.input}
+              <DecimalInput  step={0.1} style={S.input}
                 aria-label="PnL promedio mínimo AUTO"
                 disabled={config.min_avg_trade_pnl_enabled === false}
                 value={config.min_avg_trade_pnl}
@@ -83,13 +84,13 @@ export default function FitnessSection({ config, setConfig, S, showAdvanced, set
           <div style={S.row}>
             <div style={{ ...S.col, maxWidth: 120 }}>
               <div style={S.label}>TAKER FEE (dec)</div>
-              <input aria-label="Taker fee AUTO" type="number" step={0.00001} style={S.input}
+              <DecimalInput aria-label="Taker fee AUTO"  step={0.00001} style={S.input}
                 value={config.taker_fee}
                 onChange={(e) => setConfig({ taker_fee: +e.target.value })} />
             </div>
             <div style={{ ...S.col, maxWidth: 120 }}>
               <div style={S.label}>MAKER FEE (dec)</div>
-              <input aria-label="Maker fee AUTO" type="number" step={0.00001} style={S.input}
+              <DecimalInput aria-label="Maker fee AUTO"  step={0.00001} style={S.input}
                 value={config.maker_fee}
                 onChange={(e) => setConfig({ maker_fee: +e.target.value })} />
             </div>

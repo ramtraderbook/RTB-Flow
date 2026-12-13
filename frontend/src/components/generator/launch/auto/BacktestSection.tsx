@@ -1,3 +1,4 @@
+import DecimalInput from '../DecimalInput'
 export default function BacktestSection({ config, setConfig, S , count }: any) {
   return <section className="gen-form-section" aria-label="Backtest y capital">
     <h2 className="gen-section-title">Backtest y capital <span className="gen-group-count">{count}</span></h2>
@@ -18,7 +19,7 @@ export default function BacktestSection({ config, setConfig, S , count }: any) {
       <div style={S.row}>
         <div style={{ ...S.col, maxWidth: 100 }}>
           <div style={S.label}>CAPITAL USDT</div>
-          <input aria-label="Capital AUTO" type="number" style={S.input}
+          <DecimalInput aria-label="Capital AUTO"  style={S.input}
             value={config.initial_capital}
             onChange={(e) => setConfig({ initial_capital: +e.target.value })} />
         </div>
@@ -30,7 +31,7 @@ export default function BacktestSection({ config, setConfig, S , count }: any) {
         </div>
         <div style={{ ...S.col, maxWidth: 80 }}>
           <div style={S.label}>SLIPPAGE %</div>
-          <input aria-label="Slippage AUTO" type="number" step={0.001} style={S.input}
+          <DecimalInput aria-label="Slippage AUTO"  step={0.001} style={S.input}
             value={config.slippage_pct}
             onChange={(e) => setConfig({ slippage_pct: +e.target.value })} />
         </div>

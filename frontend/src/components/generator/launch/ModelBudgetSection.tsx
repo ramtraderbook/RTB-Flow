@@ -1,3 +1,4 @@
+import DecimalInput from './DecimalInput'
 import { supportsLLMCritic } from '../../../hooks/useGenerator'
 import HelpPopover from '../HelpPopover'
 
@@ -8,8 +9,8 @@ export default function ModelBudgetSection({ count, llm, setLLMConfig, llmLoadin
       <div style={S.section}>MODELO LLM <HelpPopover label="Ayuda: Fallback del modelo"><p>Ante falta de créditos de OpenCode Zen, el fallback usa OpenAI gpt-6.1-sol.</p></HelpPopover></div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>PROVIDER</div>
-          <select
+          <label id="llm-model-provider-label" style={S.label}>PROVIDER</label>
+          <select aria-labelledby="llm-model-provider-label"
             style={S.select}
             aria-label="Proveedor LLM"
             value={llm.provider}
@@ -30,8 +31,8 @@ export default function ModelBudgetSection({ count, llm, setLLMConfig, llmLoadin
           </select>
         </div>
         <div style={S.col}>
-          <div style={S.label}>MODEL</div>
-          <select
+          <label id="llm-model-model-label" style={S.label}>MODEL</label>
+          <select aria-labelledby="llm-model-model-label"
             style={S.select}
             aria-label="Modelo LLM"
             value={llm.model || ''}
@@ -49,9 +50,9 @@ export default function ModelBudgetSection({ count, llm, setLLMConfig, llmLoadin
     <p>Fallback: OpenAI gpt-6.1-sol.</p>
     <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>MAX BUDGET USD</div>
-          <input
-            type="number" step={0.5} min={0.1}
+          <label id="llm-model-max-budget-usd-label" style={S.label}>MAX BUDGET USD</label>
+          <DecimalInput aria-labelledby="llm-model-max-budget-usd-label"
+             step={0.5} min={0.1}
             style={S.input}
             title="Límite de gasto en API del LLM para este run (en USD). El run se detiene si se supera este costo estimado. Más alto = más iteraciones posibles. Ejemplo: 2.0 USD alcanza para ~40–80 iteraciones con Claude Haiku."
             value={llm.max_budget_usd}

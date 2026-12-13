@@ -1,3 +1,4 @@
+import DecimalInput from './launch/DecimalInput'
 import { DEFAULT_CONFIG, useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
 import HelpPopover from './HelpPopover'
@@ -19,15 +20,15 @@ export function ScreeningGateControls() {
     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
       {controls.map(([key, label, step, max]) => <label key={key} style={{ flex: '1 1 150px' }}>
         {label}
-        <input type="number" aria-label={label} min={0} max={max} step={step} style={inputStyle}
+        <DecimalInput  aria-label={label} min={0} max={max} step={step} style={inputStyle}
           value={key === 'min_active_bucket_pct' ? Number((gates[key] * 100).toFixed(4)) : gates[key]}
           onChange={(e) => setConfig({ screening_gates: { ...gates,
             [key]: key === 'min_trades_floor' ? Math.trunc(Number(e.target.value)) : Number(e.target.value) / (key === 'min_active_bucket_pct' ? 100 : 1) } })} />
       </label>)}
       <div style={{ flex: '1 1 150px' }}><label>
         Piso PF del Cribado (solo experimentos)
-        <input type="number" aria-label="Piso PF del Cribado (solo experimentos)" min={0} max={1} step="any" style={inputStyle}
-          value={gates.prefilter_min_pf ?? ''}
+        <DecimalInput  aria-label="Piso PF del Cribado (solo experimentos)" min={0} max={1} step="any" style={inputStyle}
+          allowEmpty value={gates.prefilter_min_pf ?? ''}
           onChange={(e) => {
             const { prefilter_min_pf: _previous, ...otherGates } = gates
             setConfig({ screening_gates: e.target.value === '' ? otherGates : { ...otherGates, prefilter_min_pf: Number(e.target.value) } })
