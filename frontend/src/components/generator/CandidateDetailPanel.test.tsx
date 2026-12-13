@@ -15,6 +15,22 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
+it('navigates the detail tabs by keyboard while keeping evidence visible', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => response(detail)))
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} />)
+  const summary = await screen.findByRole('tab', { name: 'Resumen' })
+  expect(summary).toHaveAttribute('aria-selected', 'true')
+  expect(screen.getByRole('table', { name: 'Comparación de métricas' })).toBeVisible()
+  fireEvent.keyDown(summary, { key: 'ArrowRight' })
+  expect(screen.getByRole('tab', { name: 'Aprobación y riesgo' })).toHaveFocus()
+  expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeVisible()
+  fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' })
+  expect(screen.getByRole('tab', { name: 'YAML' })).toHaveFocus()
+  expect(screen.getByText('name: Alpha')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Ver YAML' }))
+  expect(screen.getByRole('tab', { name: 'YAML' })).toHaveAttribute('aria-selected', 'true')
+})
+
 it('separates screening, bounded replay and missing holdout evidence', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => response(detail)))
   render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} candidate={{ replay_trades: 12 }} replayMetrics={{ profit_factor: 1.25 }} />)
@@ -106,7 +122,7 @@ it('maps persisted flat fitness metrics and leaves missing exit statistics unkno
   expect(screen.getByText('WR —')).toBeInTheDocument()
   expect(screen.getByText('PnL —')).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'YAML' }))
-  expect(screen.getByText('name: Alpha')).toBeInTheDocument()
+  expect(screen.getAllByText('name: Alpha').some(node => node.closest('.gen-reasoning-detail'))).toBe(true)
 })
 
 it('shows the server save rejection message and allows a later retry without duplicate requests', async () => {
