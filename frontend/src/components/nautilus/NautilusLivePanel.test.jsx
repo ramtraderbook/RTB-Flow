@@ -332,7 +332,7 @@ describe('NautilusLivePanel — StatusBar mode color', () => {
     render(<NautilusLivePanel />)
     expect(screen.queryByText('MAINNET')).not.toBeInTheDocument()
     const unknownLabel = screen.getByText('UNKNOWN')
-    expect(unknownLabel.style.color).toBe('rgb(100, 116, 139)') // #64748b (neutral)
+    expect(unknownLabel.style.color).toBe('rgb(148, 163, 184)') // L8: readable data neutral
   })
 })
 

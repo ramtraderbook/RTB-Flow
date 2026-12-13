@@ -132,7 +132,10 @@ describe('SessionSelector', () => {
         isLoading={false}
       />
     )
-    expect(screen.getByText('OFFLINE')).toBeInTheDocument()
+    const badge = screen.getByText('OFFLINE')
+    expect(badge).toBeInTheDocument()
+    // L8: offline remains neutral, but uses the readable data-neutral grey.
+    expect(badge.style.color).toBe('rgb(148, 163, 184)')
   })
 
   it('calls onSelect with the correct session_id when a row is clicked', async () => {

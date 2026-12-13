@@ -103,8 +103,8 @@ export default function ModeSelector({ onModeChange, onLaunch, disabled = false 
 
   const segmentStyle = (value: CockpitMode) => ({
     ...SEGMENT_BASE,
-    background: mode === value ? (value === 'real' ? '#7f1d1d' : '#1e293b') : 'transparent',
-    color: mode === value ? (value === 'real' ? '#f87171' : '#e2e8f0') : '#64748b',
+    background: mode === value ? (value === 'real' ? '#7f1d1d' : 'var(--color-surface-2)') : 'transparent',
+    color: mode === value ? (value === 'real' ? '#f87171' : '#e2e8f0') : 'var(--color-text-muted)',
     borderColor: mode === value && value === 'real' ? '#f87171' : '#334155',
   })
 
@@ -141,8 +141,8 @@ export default function ModeSelector({ onModeChange, onLaunch, disabled = false 
             border: 'none',
             marginLeft: 'auto',
             letterSpacing: '0.05em',
-            background: launchDisabled ? '#1e293b' : (isReal ? '#7f1d1d' : '#14532d'),
-            color: launchDisabled ? '#475569' : (isReal ? '#f87171' : '#4ade80'),
+            background: launchDisabled ? 'var(--color-surface-2)' : (isReal ? '#7f1d1d' : '#14532d'),
+            color: launchDisabled ? 'var(--color-text-muted)' : (isReal ? '#f87171' : '#4ade80'),
             cursor: launchDisabled ? 'not-allowed' : 'pointer',
           }}
         >

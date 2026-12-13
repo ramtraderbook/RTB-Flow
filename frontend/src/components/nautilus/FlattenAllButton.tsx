@@ -149,8 +149,8 @@ export default function FlattenAllButton({
           borderRadius: 4,
           border: '1px solid #7f1d1d',
           letterSpacing: '0.08em',
-          background: disabled ? '#1e293b' : '#7f1d1d',
-          color: disabled ? '#475569' : '#fca5a5',
+          background: disabled ? 'var(--color-surface-2)' : '#7f1d1d',
+          color: disabled ? 'var(--color-text-muted)' : '#fca5a5',
           cursor: disabled ? 'not-allowed' : 'pointer',
         }}
       >

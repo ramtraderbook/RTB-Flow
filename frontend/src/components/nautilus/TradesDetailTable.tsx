@@ -206,7 +206,7 @@ function renderCell(col, t) {
     case 'convergence_score':
       return <span style={{ color: '#a78bfa', fontWeight: 600 }}>{t.convergence_score ?? '—'}</span>
     case 'market_mode':
-      return <span style={{ color: '#64748b', fontSize: 10 }}>{t.market_mode || '—'}</span>
+      return <span style={{ color: 'var(--color-neutral)', fontSize: 10 }}>{t.market_mode || '—'}</span>
     default:
       return '—'
   }

@@ -120,8 +120,8 @@ export default function AccountStatusPanel({ sessionId = null }: AccountStatusPa
                 fontSize: 9,
                 fontWeight: 700,
                 letterSpacing: '0.05em',
-                background: source === 'venue' ? '#052e1b' : source === 'internal_ledger' ? '#422006' : '#1e293b',
-                color: source === 'venue' ? '#4ade80' : source === 'internal_ledger' ? '#f59e0b' : '#64748b',
+                background: source === 'venue' ? '#052e1b' : source === 'internal_ledger' ? '#422006' : 'var(--color-surface-2)',
+                color: source === 'venue' ? '#4ade80' : source === 'internal_ledger' ? '#f59e0b' : '#94a3b8',
                 border: `1px solid ${source === 'venue' ? '#14532d' : source === 'internal_ledger' ? '#78350f' : '#334155'}`,
               }}
             >

@@ -71,7 +71,7 @@ function StatusBar({ state, isConnected }: { state: any; isConnected: boolean })
   if (!isConnected) {
     return (
       <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
-        <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#475569' }} />
+        <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#94a3b8' }} />
         <span className="text-fg-muted" style={{ fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em' }}>
           CONNECTING...
         </span>
@@ -116,7 +116,7 @@ function StatusBar({ state, isConnected }: { state: any; isConnected: boolean })
   // show danger styling). UNKNOWN mode (T1) must render neutrally — NEVER
   // fall back to the scary MAINNET label when the mode is simply not
   // reported yet.
-  const modeColor = state.mode === 'paper' ? '#22c55e' : state.mode === 'testnet' ? '#f59e0b' : state.mode === 'mainnet' ? '#ef4444' : '#64748b'
+  const modeColor = state.mode === 'paper' ? '#22c55e' : state.mode === 'testnet' ? '#f59e0b' : state.mode === 'mainnet' ? '#ef4444' : '#94a3b8'
 
   // JD round-2 NEW-2: exit_wedged is ALIVE (node kept running deliberately —
   // see ExitWedgedAlert) but is NOT "everything fine". Rendering the same
@@ -167,7 +167,7 @@ function PositionCard({ state }: { state: any }) {
     return (
       <div style={{ ...CARD, marginBottom: 8 }}>
         <div style={{ ...LABEL, marginBottom: 6 }}>POSITION</div>
-        <div style={{ color: '#64748b', fontFamily: 'monospace', fontSize: 16, fontWeight: 700, letterSpacing: '0.1em' }}>
+        <div style={{ color: 'var(--color-text-muted)', fontFamily: 'monospace', fontSize: 16, fontWeight: 700, letterSpacing: '0.1em' }}>
           FLAT
         </div>
       </div>
@@ -473,8 +473,8 @@ function ReconciliationAlert({
             borderRadius: 4,
             border: '1px solid #7f1d1d',
             letterSpacing: '0.05em',
-            background: isPending ? '#1e293b' : '#7f1d1d',
-            color: isPending ? '#475569' : '#fca5a5',
+            background: isPending ? 'var(--color-surface-2)' : '#7f1d1d',
+            color: isPending ? 'var(--color-text-muted)' : '#fca5a5',
             cursor: isPending ? 'not-allowed' : 'pointer',
           }}
         >

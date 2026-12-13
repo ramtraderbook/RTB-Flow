@@ -8,7 +8,7 @@
  *   running → #22c55e (green)
  *   refused → #ef4444 (danger red — mainnet reconciliation_refused diagnostic)
  *   halted  → #f59e0b (amber warning)
- *   offline → #64748b (neutral grey)
+ *   offline → #94a3b8 (neutral grey)
  *
  * Numeric format: European convention (period thousands, comma decimal) via
  * Intl.NumberFormat.
@@ -40,7 +40,7 @@ const STATUS_CFG = {
   // operator scanning the picker needs to spot it immediately.
   refused: { color: '#ef4444', glow: '0 0 6px #ef4444', label: 'REFUSED' },
   halted: { color: '#f59e0b', glow: '0 0 5px #f59e0b', label: 'HALTED' },
-  offline: { color: '#64748b', glow: 'none', label: 'OFFLINE' },
+  offline: { color: '#94a3b8', glow: 'none', label: 'OFFLINE' },
 }
 
 function StatusDot({ status }) {
