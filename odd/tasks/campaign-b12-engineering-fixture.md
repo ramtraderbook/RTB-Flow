@@ -52,9 +52,9 @@ el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana e
 - T14 [done] Complete backend reporting details for Scenarios and Latency. (S14) Functional backend checks and integration verified (L50–L51); commit: `9a4b476a`.
 - T16 [done] Fix Lab DB schema validation at startup with a read-only validator, never modifying the actual DB or T5. (S5, S6, S14) Risk item 3: shared contract. Functional backend checks verified (L51); separate commit: `92506ecb`. Native review remains unavailable.
 - T17 [done] Correct the single failing paper test fixture and verify the filtered synthetic regression suite within the verified backend scope; no frontend, live or OOS execution. (S5, S6, S14) Fixture commit `bd4b779b`, test-double repair in `111d5f2a`; integrated verification in L55.
-- T18 [pending] Run real r4 OOS once and confirm paper refusal by the engineering guard (S15) Risk: item 1 (consumes the single OOS look, irreversible).
-- T19 [pending] Synthetic end-to-end campaign through APPROVED_FOR_REAL with real gates, no live processes or orders (S15) Risk: item 2/3.
-- T15 [deferred] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14) Route: pending; commit: pending.
+- T18 [done] Run real r4 OOS once and confirm paper refusal by the engineering guard (S15) Risk: item 1 (consumes the single OOS look, irreversible). Evidence: L57.
+- T19 [done] Synthetic end-to-end campaign through APPROVED_FOR_REAL with real gates, no live processes or orders (S15) Risk: item 2/3. Commit: `6fe87c72`; verifier MET after one correction (L57).
+- T15 [in progress] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14) Route: pending; commit: pending.
 
 ## Log
 
@@ -432,3 +432,13 @@ Historical archive `86bf234c` and the accepted policy remain unchanged: previous
 «Campaña sintética hasta APPROVED_FOR_REAL (recomendado)» «Base aislada, evidencia simulada y gates reales hasta APPROVED_FOR_REAL. Sin procesos live, sin órdenes y mainnet sigue apagado.»
 
 The six `b12_eng_*` triggers refuse `APPROVED_FOR_PAPER` and later states by design (S4). This supersedes the earlier no-OOS constraint only for r4's single real OOS look. No paper, testnet or mainnet execution and no orders are authorized. T18 and T19 are pending; T15 remains last.
+
+### L57 — Real OOS and synthetic full ladder
+
+The r4 OOS ran from anchor worktree `D:/RTB-Flow/.worktrees/b12-r4-anchor` at `86bf234c`; replay identity equal to r4 true WFO evidence: True. Data coverage was 56/56 days for aggTrades, klines, OI and liquidations. Backup `pre-oos-step.db` had `quick_check` ok. One official step exited 0 with `STEP_LIMIT`, advancing to `OOS_PASSED`: gate id 13 PASS, artifact SHA verified, transition `LATENCY_PASSED` -> `OOS_PASSED` linked, and the OOS look consumed with verdict PASS and `gate_result_id` 13.
+
+The validated native-bracket `nautilus_trade_fill` Replay used 500 USDT and 5x: 8 trades, total PnL -1.139 USDT (-0.228%), win rate 50%, PF 0.927 and max drawdown 1.595%. FINDING (owner decision, not changed): `OosGate` passes on VALIDATED classification without a profitability threshold, so a losing OOS still yields `OOS_PASSED`. IS 133 trades +84% versus OOS 8 trades -0.23% shows the hindsight fixture has no edge, as declared.
+
+On protected copy `paper-guard-probe.db`, the paper guard probe with `--accept-scenarios-caution` evaluated `approved_for_paper`; the trigger aborted with `engineering database refuses paper-or-later advancement`, exit 2. State remained `OOS_PASSED`, with no new gate row or transition (14). Backup `post-oos-step.db` was ok.
+
+T19 synthetic ladder commit `6fe87c72`: verifier MET after one correction. Unsigned/legacy evidence through `execute_library` leaves DB/WAL unchanged; the signed ladder reaches `APPROVED_FOR_REAL`; the mainnet guard refuses with exit 2. Advisory: the low-level driver accepts unsigned testnet manifests only from internal callers, not CLI/API (`driver.py:1238-1246`). T15 is now in progress.
