@@ -22,14 +22,14 @@ const C = {
   red: '#ef4444',
   yellow: '#f59e0b',
   purple: '#a78bfa',
-  muted: '#475569',
-  text: '#cbd5e1',
-  label: '#94a3b8',
-  dimLabel: '#64748b',
-  border: '#1e293b',
-  borderDark: '#0f172a',
-  bgPanel: '#111827',
-  bgHeader: '#0d1117',
+  muted: 'var(--color-text-muted)',
+  text: 'var(--color-text-secondary)',
+  label: 'var(--color-text-secondary)',
+  dimLabel: 'var(--color-text-muted)',
+  border: 'var(--color-border)',
+  borderDark: 'var(--color-border-row)',
+  bgPanel: 'var(--color-panel)',
+  bgHeader: 'var(--color-panel-alt)',
   bgAlert: 'rgba(245, 158, 11, 0.15)',
 }
 
@@ -57,7 +57,7 @@ const TAP_KEYS = {
 
 const TOOLTIP_VOLUME_PROFILE = (
   <div>
-    <div style={{ color: C.yellow, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       Volume Profile — Mapa de aceptación por volumen
     </div>
     <div style={{ color: C.label, marginBottom: 8, fontSize: '0.65rem' }}>

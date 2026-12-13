@@ -12,13 +12,13 @@ const DEPTHS = [
 
 const TOOLTIP_OB_DEPTH = (
   <div>
-    <div style={{ color: '#38bdf8', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       OB DEPTH — Liquidez pasiva del book
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Compara liquidez BID vs ASK dentro de distintas profundidades alrededor del precio.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text-secondary)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: '#22c55e', fontWeight: 700 }}>Bid Liq.</span> = liquidez compradora pasiva; posible soporte.</div>
       <div><span style={{ color: '#ef4444', fontWeight: 700 }}>Ask Liq.</span> = liquidez vendedora pasiva; posible resistencia.</div>
       <div><span style={{ color: '#38bdf8', fontWeight: 700 }}>Ratio &gt; 1</span> = domina BID; más soporte relativo.</div>
@@ -38,27 +38,27 @@ function fmtBTC(val) {
 }
 
 function fmtRatio(val) {
-  if (val == null || val === '') return { text: '—', color: '#475569' }
+  if (val == null || val === '') return { text: '—', color: 'var(--color-text-muted)' }
   const n = Number(val)
-  if (isNaN(n)) return { text: '—', color: '#475569' }
-  let color = '#64748b'
+  if (isNaN(n)) return { text: '—', color: 'var(--color-text-muted)' }
+  let color = 'var(--color-neutral)'
   if (n > 1.2) color = '#22c55e'
   else if (n < 0.8) color = '#ef4444'
   return { text: formatNumber(n, 2), color }
 }
 
 function fmtPressure(val) {
-  if (!val) return { text: '—', color: '#475569' }
+  if (!val) return { text: '—', color: 'var(--color-text-muted)' }
   if (val === 'BID_HEAVY') return { text: '🟢 BID', color: '#22c55e' }
   if (val === 'ASK_HEAVY') return { text: '🔴 ASK', color: '#ef4444' }
-  return { text: '⚪ BAL', color: '#64748b' }
+  return { text: '⚪ BAL', color: 'var(--color-neutral)' }
 }
 
 function fmtGlobalPressure(val) {
   if (!val) return null
   if (val === 'BID_HEAVY') return { text: 'BID HEAVY', bg: '#166534', color: '#4ade80' }
   if (val === 'ASK_HEAVY') return { text: 'ASK HEAVY', bg: '#7f1d1d', color: '#f87171' }
-  return { text: 'BALANCED', bg: '#1e293b', color: '#94a3b8' }
+  return { text: 'BALANCED', bg: 'var(--color-surface-2)', color: 'var(--color-text-secondary)' }
 }
 
 export default function OBDepthTable() {
@@ -128,7 +128,7 @@ export default function OBDepthTable() {
               className="grid px-3 py-1"
               style={{
                 gridTemplateColumns: '50px 1fr 1fr 60px 80px',
-                borderBottom: '1px solid #0d1520',
+                borderBottom: '1px solid var(--color-border-row)',
               }}
             >
               <span style={{ color: '#38bdf8', fontWeight: 600 }}>{label}</span>
@@ -170,7 +170,7 @@ export default function OBDepthTable() {
                   : Number(depth['dom_ratio']) < 0.8
                     ? '#ef4444'
                     : '#94a3b8'
-                : '#475569',
+                : 'var(--color-text-muted)',
             }}
           >
             {depth['dom_ratio'] != null ? formatNumber(depth['dom_ratio'], 2) : '—'}

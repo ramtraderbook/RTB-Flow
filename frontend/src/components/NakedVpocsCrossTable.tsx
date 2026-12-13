@@ -66,14 +66,14 @@ export default function NakedVpocsCrossTable() {
         </div>
 
         {rows.map(({ tf, abovePrice, belowPrice, aboveDist, belowDist, aboveBars, belowBars, count }) => {
-          const countColor = count > 0 ? '#e2e8f0' : '#334155'
+          const countColor = count > 0 ? 'var(--color-text)' : 'var(--color-text-muted)' 
           return (
             <div
               key={tf}
               className="grid px-3 py-1"
               style={{
                 gridTemplateColumns: '36px 90px 54px 90px 54px 36px',
-                borderBottom: '1px solid #0d1520',
+                borderBottom: '1px solid var(--color-border-row)',
               }}
             >
               <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
@@ -81,14 +81,14 @@ export default function NakedVpocsCrossTable() {
               {/* Más cercano arriba (resistencia → rojo) */}
               <span
                 className="text-right pr-1"
-                style={{ color: abovePrice != null ? '#f43f5e' : '#334155' }}
+                style={{ color: abovePrice != null ? '#f43f5e' : 'var(--color-text-muted)' }}
                 title={aboveBars != null ? `hace ${aboveBars} barras` : ''}
               >
                 {abovePrice != null ? `$${fmtPrice(abovePrice)}` : '—'}
               </span>
               <span
                 className="text-right pr-1"
-                style={{ color: aboveDist != null ? '#f43f5e' : '#334155', fontSize: '10px' }}
+                style={{ color: aboveDist != null ? '#f43f5e' : 'var(--color-text-muted)', fontSize: '10px' }}
               >
                 {fmtDist(aboveDist)}
               </span>
@@ -96,14 +96,14 @@ export default function NakedVpocsCrossTable() {
               {/* Más cercano abajo (soporte → verde) */}
               <span
                 className="text-right pr-1"
-                style={{ color: belowPrice != null ? '#22c55e' : '#334155' }}
+                style={{ color: belowPrice != null ? '#22c55e' : 'var(--color-text-muted)' }}
                 title={belowBars != null ? `hace ${belowBars} barras` : ''}
               >
                 {belowPrice != null ? `$${fmtPrice(belowPrice)}` : '—'}
               </span>
               <span
                 className="text-right pr-1"
-                style={{ color: belowDist != null ? '#22c55e' : '#334155', fontSize: '10px' }}
+                style={{ color: belowDist != null ? '#22c55e' : 'var(--color-text-muted)', fontSize: '10px' }}
               >
                 {fmtDist(belowDist)}
               </span>
@@ -114,7 +114,7 @@ export default function NakedVpocsCrossTable() {
         })}
       </div>
 
-      <div className="px-3 py-1 border-t border-border" style={{ color: '#334155', fontSize: '10px' }}>
+      <div className="px-3 py-1 border-t border-border" style={{ color: 'var(--color-text-muted)', fontSize: '10px' }}>
         ↑ resistencia (rojo) · ↓ soporte (verde) · hover sobre precio = barras desde formación · tolerancia ±0,05%
       </div>
     </div>

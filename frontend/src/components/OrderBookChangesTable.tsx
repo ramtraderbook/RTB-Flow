@@ -3,8 +3,8 @@ import { formatNumber } from '../utils/format'
 import useStore from '../hooks/useStore'
 
 // ── Constantes visuales ────────────────────────────────────────────────────
-const BORDER      = '#1e293b'
-const TEXT_DIM    = '#94a3b8'
+const BORDER      = 'var(--color-border)'
+const TEXT_DIM    = 'var(--color-text-secondary)' 
 const GREEN       = '#22c55e'
 const RED         = '#ef4444'
 const PIVOT_COLOR = '#f59e0b'
@@ -355,9 +355,9 @@ export default function OrderBookChangesTable() {
               onClick={() => handleWindow(w)}
               title={`Ventana ${w}`}
               style={{
-                background:    w === window ? '#1e3a5f' : 'transparent',
-                color:         w === window ? '#60a5fa' : TEXT_DIM,
-                border:        `1px solid ${w === window ? '#3b82f6' : BORDER}`,
+                background:    w === window ? 'var(--color-primary-wash)' : 'transparent',
+                color:         w === window ? 'var(--color-text)' : TEXT_DIM,
+                border:        `1px solid ${w === window ? 'var(--color-primary)' : BORDER}`,
                 borderRadius:  '3px',
                 padding:       '1px 5px',
                 fontSize:      '9px',
@@ -379,9 +379,9 @@ export default function OrderBookChangesTable() {
               onClick={() => handleBucket(b)}
               title={`Bucket $${b}`}
               style={{
-                background:    b === bucket ? '#1e3a5f' : 'transparent',
-                color:         b === bucket ? '#60a5fa' : TEXT_DIM,
-                border:        `1px solid ${b === bucket ? '#3b82f6' : BORDER}`,
+                background:    b === bucket ? 'var(--color-primary-wash)' : 'transparent',
+                color:         b === bucket ? 'var(--color-text)' : TEXT_DIM,
+                border:        `1px solid ${b === bucket ? 'var(--color-primary)' : BORDER}`,
                 borderRadius:  '3px',
                 padding:       '1px 5px',
                 fontSize:      '9px',

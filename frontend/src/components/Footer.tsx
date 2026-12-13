@@ -46,7 +46,7 @@ export default function Footer() {
     <footer
       className="fixed bottom-0 left-0 right-0 z-50 flex items-center justify-between px-5 border-t border-border"
       style={{
-        backgroundColor: '#0d1320',
+        backgroundColor: 'var(--color-bg)',
         height: '32px',
       }}
     >
@@ -56,7 +56,7 @@ export default function Footer() {
       <span className="font-mono text-sm text-fg-muted">
         Msgs/s: <span className="text-fg-dim">{tradesPerSec}</span>
       </span>
-      <span className="text-sm" style={{ color: '#334155' }}>
+      <span className="text-sm" style={{ color: 'var(--color-text-muted)' }}>
         RamTraderBook Flow v1.0
       </span>
     </footer>

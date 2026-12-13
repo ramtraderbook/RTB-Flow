@@ -6,7 +6,7 @@ const QUALITY_CONFIG = {
   HIGH:         { color: '#22c55e', bg: '#052e16', label: 'Alta calidad' },
   MEDIUM:       { color: '#3b82f6', bg: '#1e3a5f', label: 'Análisis medio' },
   LOW:          { color: '#f59e0b', bg: '#451a03', label: 'Análisis preliminar' },
-  INSUFFICIENT: { color: '#475569', bg: '#0f172a', label: 'Acumulando datos...' },
+  INSUFFICIENT: { color: 'var(--color-text-secondary)', bg: 'var(--color-surface-2)', label: 'Acumulando datos...' },
 }
 
 function fmtPrice(val) {
@@ -69,9 +69,9 @@ export default function PersistentWallsTable() {
       </div>
 
       {!hasData ? (
-        <div className="px-4 py-4 text-xs text-center" style={{ color: '#334155' }}>
+        <div className="px-4 py-4 text-xs text-center" style={{ color: 'var(--color-text-muted)' }}>
           El análisis estará disponible en ~10 min.<br />
-          <span style={{ color: '#1e293b', fontSize: '10px' }}>30s × 20 snapshots mínimos necesarios</span>
+          <span style={{ color: 'var(--color-text-muted)', fontSize: '10px' }}>30s × 20 snapshots mínimos necesarios</span>
         </div>
       ) : (
         <div className="font-mono text-xs">
@@ -115,7 +115,7 @@ export default function PersistentWallsTable() {
           )}
 
           {nearAskPrice == null && nearBidPrice == null && (
-            <div className="px-3 py-2 text-xs" style={{ color: '#334155' }}>
+            <div className="px-3 py-2 text-xs" style={{ color: 'var(--color-text-muted)' }}>
               Sin niveles sostenidos en rango ±3%
             </div>
           )}
@@ -123,11 +123,11 @@ export default function PersistentWallsTable() {
           {/* Totales */}
           <div
             className="px-3 py-1 flex justify-between border-t border-border"
-            style={{ color: '#334155', fontSize: '10px' }}
+            style={{ color: 'var(--color-text-muted)', fontSize: '10px' }}
           >
-            <span>ASK persistentes: <span style={{ color: askCount > 0 ? '#f43f5e' : '#334155' }}>{askCount}</span></span>
-            <span>BID persistentes: <span style={{ color: bidCount > 0 ? '#22c55e' : '#334155' }}>{bidCount}</span></span>
-            <span style={{ color: '#1e293b' }}>ver /api/depth/persistent-walls</span>
+            <span>ASK persistentes: <span style={{ color: askCount > 0 ? '#f43f5e' : 'var(--color-text-muted)' }}>{askCount}</span></span>
+            <span>BID persistentes: <span style={{ color: bidCount > 0 ? '#22c55e' : 'var(--color-text-muted)' }}>{bidCount}</span></span>
+            <span style={{ color: 'var(--color-text-muted)' }}>ver /api/depth/persistent-walls</span>
           </div>
         </div>
       )}
@@ -139,7 +139,7 @@ function WallRow({ side, price, strength, persistence, dist, isNew }) {
   const isBid = side === 'BID'
   const sideColor = isBid ? '#22c55e' : '#f43f5e'
   const sideBg    = isBid ? '#052e16' : '#2d0a0a'
-  const distColor = dist == null ? '#475569' : dist >= 0 ? '#f43f5e' : '#22c55e'
+  const distColor = dist == null ? 'var(--color-text-muted)' : dist >= 0 ? '#f43f5e' : '#22c55e'
   const statusLabel = isNew ? 'NUEVO' : 'PERSIST.'
   const statusColor = isNew ? '#f59e0b' : '#94a3b8'
   // La lista es un RANKING de los niveles mas pesados y sostenidos, no el
@@ -155,7 +155,7 @@ function WallRow({ side, price, strength, persistence, dist, isNew }) {
       className="grid px-3 py-1"
       style={{
         gridTemplateColumns: '40px 90px 48px 64px 72px 70px',
-        borderBottom: '1px solid #0d1520',
+        borderBottom: '1px solid var(--color-border-row)',
         backgroundColor: sideBg + '33',
       }}
     >
@@ -165,13 +165,13 @@ function WallRow({ side, price, strength, persistence, dist, isNew }) {
       >
         {side}
       </span>
-      <span className="text-right pr-1" style={{ color: '#cbd5e1' }}>
+      <span className="text-right pr-1" style={{ color: 'var(--color-text-secondary)' }}>
         ${fmtPrice(price)}
       </span>
       <span className="text-right pr-1 text-fg-dim">
         {fmtStrength(strength)}
       </span>
-      <span className="text-right pr-1" style={{ color: '#64748b' }}>
+      <span className="text-right pr-1" style={{ color: 'var(--color-text-muted)' }}>
         {fmtPersist(persistence)}
       </span>
       <span className="text-right pr-1" style={{ color: distColor }}>

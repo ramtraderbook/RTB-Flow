@@ -12,12 +12,12 @@ const C = {
   yellow: '#f59e0b',
   teal: '#14b8a6',
   blue: '#38bdf8',
-  muted: '#475569',
-  text: '#e2e8f0',
-  label: '#cbd5e1',
-  dimLabel: '#94a3b8',
-  border: '#1e293b',
-  borderDark: '#0f172a',
+  muted: 'var(--color-text-muted)',
+  text: 'var(--color-text)',
+  label: 'var(--color-text-secondary)',
+  dimLabel: 'var(--color-text-secondary)',
+  border: 'var(--color-border)',
+  borderDark: 'var(--color-border-row)',
 }
 
 const HEARTBEAT_STALE_TIMEOUT = 60000
@@ -124,7 +124,7 @@ function pressureLabel(value) {
 function pressureColor(value) {
   if (value === 'BID_HEAVY') return C.green
   if (value === 'ASK_HEAVY') return C.red
-  return C.dimLabel
+  return '#94a3b8'
 }
 
 function obRatioColor(ratio) {
@@ -132,13 +132,13 @@ function obRatioColor(ratio) {
   const num = Number(ratio)
   if (num > 1) return C.green
   if (num < 1) return C.red
-  return C.dimLabel
+  return 'var(--color-neutral)' 
 }
 
 function whaleDominantColor(dominant) {
   if (dominant === 'BUY') return C.green
   if (dominant === 'SELL') return C.red
-  return C.dimLabel
+  return 'var(--color-neutral)' 
 }
 
 function whaleRegimeLabel(regime) {
@@ -192,7 +192,7 @@ function toneSigned(val) {
   const num = Number(val)
   if (num > 0) return C.green
   if (num < 0) return C.red
-  return C.dimLabel
+  return 'var(--color-neutral)'
 }
 
 export default function FootprintLiveTable() {
@@ -352,7 +352,7 @@ export default function FootprintLiveTable() {
           <div className="flex items-center gap-2">
             <div className="w-1 h-4 rounded" style={{ backgroundColor: C.yellow }} />
             <div>
-              <div className="text-sm font-bold tracking-widest" style={{ color: '#e5edf8' }}>ORDER FLOW SNAPSHOT</div>
+              <div className="text-sm font-bold tracking-widest" style={{ color: 'var(--color-text)' }}>ORDER FLOW SNAPSHOT</div>
               <div className="text-[9px] uppercase tracking-wider text-fg-dim">Footprint + contexto</div>
             </div>
           </div>
@@ -371,7 +371,7 @@ export default function FootprintLiveTable() {
 
         <div style={{ flex: 1 }}>
           {metricRows.map((metric, i) => {
-            const rowBg = i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent'
+            const rowBg = i % 2 === 1 ? 'var(--color-row-alt)' : 'transparent'
             return (
               <div key={metric.label} className="grid px-3 py-1.5 items-center font-mono" style={{ gridTemplateColumns: GRID_COLUMNS, backgroundColor: rowBg, borderBottom: `1px solid ${C.borderDark}`, opacity: nodeStale ? 0.55 : 1, transition: 'opacity 0.3s ease' }}>
                 <span style={{ color: typeof metric.color === 'function' ? C.label : metric.color, fontWeight: 800, fontSize: '10.5px' }}>{metric.label}</span>
@@ -391,7 +391,7 @@ export default function FootprintLiveTable() {
           <div
             className="px-3 py-1.5 flex items-center justify-between border-t border-b border-border"
             style={{
-              backgroundColor: 'rgba(56,189,248,0.06)',
+              backgroundColor: 'var(--color-surface-2)',
             }}
           >
             <span className="text-[9.5px] uppercase tracking-wider font-bold" style={{ color: C.blue }}>
@@ -413,7 +413,7 @@ export default function FootprintLiveTable() {
                   gridColumn: row.span === 2 ? 'span 2' : 'auto',
                   borderRight: row.span === 2 ? 'none' : (i % 2 === 0 ? `1px solid ${C.borderDark}` : 'none'),
                   borderBottom: i < globalRows.length - 1 ? `1px solid ${C.borderDark}` : 'none',
-                  backgroundColor: i % 3 === 0 ? 'rgba(30,41,59,0.22)' : 'transparent',
+                  backgroundColor: i % 3 === 0 ? 'var(--color-row-alt)' : 'transparent',
                 }}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -436,7 +436,7 @@ export default function FootprintLiveTable() {
                       <span className="text-[10px] font-bold" style={{ color: C.green }}>
                         Longs: {fmtPlainPct(row.longPct, 1)}
                       </span>
-                      <span className="text-[11px] font-bold" style={{ color: '#f8fafc' }}>
+                      <span className="text-[11px] font-bold" style={{ color: 'var(--color-text)' }}>
                         Ratio: {fmt(row.ratio, 3)}
                       </span>
                       <span className="text-[10px] font-bold" style={{ color: C.red }}>
@@ -462,7 +462,7 @@ export default function FootprintLiveTable() {
                       const color = hasPct ? whaleDominantColor(item.stats?.dominant) : C.dimLabel
                       const totalPct = clampPct(item.stats?.total_whale_pct)
                       return (
-                        <div key={item.label} className="rounded px-2 py-1.5" style={{ backgroundColor: 'rgba(15,23,42,0.58)', border: `1px solid ${C.borderDark}` }}>
+                        <div key={item.label} className="rounded px-2 py-1.5" style={{ backgroundColor: 'var(--color-panel-alt)', border: `1px solid ${C.borderDark}` }}>
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-[8.5px] uppercase tracking-wider font-semibold" style={{ color: C.dimLabel }}>{item.label}</span>
                             <span className="text-[8px] uppercase tracking-widest font-bold" style={{ color }}>{hasPct ? (item.stats?.dominant || 'NEUTRO') : 'SIN DATA'}</span>
@@ -480,7 +480,7 @@ export default function FootprintLiveTable() {
                 ) : row.items ? (
                   <div className="mt-1 grid grid-cols-3 gap-2">
                     {row.items.map((item) => (
-                      <div key={item.label} className="min-w-0 rounded px-1.5 py-1" style={{ backgroundColor: 'rgba(15,23,42,0.48)', border: `1px solid ${C.borderDark}` }}>
+                      <div key={item.label} className="min-w-0 rounded px-1.5 py-1" style={{ backgroundColor: 'var(--color-panel-alt)', border: `1px solid ${C.borderDark}` }}>
                         <div className="text-[8.5px] uppercase tracking-wider font-semibold" style={{ color: C.dimLabel }}>{item.label}</div>
                         {item.levels ? (
                           <div className="mt-0.5 grid gap-0.5">

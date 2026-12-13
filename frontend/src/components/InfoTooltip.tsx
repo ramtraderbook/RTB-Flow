@@ -38,15 +38,15 @@ export default function InfoTooltip({ label = '?', content, align = 'right' }: I
       onFocus={show}
       onBlur={() => setVisible(false)}
     >
-      <span style={{ borderBottom: '1px dashed #475569', paddingBottom: 1 }}>{label}</span>
+      <span style={{ borderBottom: '1px dashed var(--color-border-strong)', paddingBottom: 1 }}>{label}</span>
       {visible && createPortal(
         <div style={{
           position: 'absolute',
           top: coords.top,
           left: coords.left,
           zIndex: 99999,
-          backgroundColor: '#0f1b2d',
-          border: '1px solid #1e3a5f',
+          backgroundColor: 'var(--color-panel-alt)',
+          border: '1px solid var(--color-border)',
           borderRadius: 6,
           padding: '10px 12px',
           width: 310,

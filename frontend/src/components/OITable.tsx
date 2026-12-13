@@ -9,19 +9,19 @@ const RED = '#ef4444'
 const BLUE = '#3b82f6'
 const YELLOW = '#f59e0b'
 const GRAY = '#94a3b8'
-const BORDER = '#1e293b'
-const BG = '#111827'
-const BG_ALT = '#1a2332'
+const BORDER = 'var(--color-border)'
+const BG = 'var(--color-panel)'
+const BG_ALT = 'var(--color-panel-alt)' 
 
 const TOOLTIP_OPEN_INTEREST = (
   <div>
-    <div style={{ color: YELLOW, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       OPEN INTEREST — Contratos abiertos
     </div>
-    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Mide cuánto posicionamiento abierto existe en el mercado. No es dirección por sí solo: se interpreta con precio.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text-secondary)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: GREEN, fontWeight: 700 }}>OI sube + precio sube</span> = tendencia confirmada / nuevos longs.</div>
       <div><span style={{ color: RED, fontWeight: 700 }}>OI sube + precio baja</span> = presión short / riesgo de short squeeze.</div>
       <div><span style={{ color: YELLOW, fontWeight: 700 }}>OI baja + precio sube</span> = short covering; movimiento menos sostenible.</div>
@@ -197,7 +197,7 @@ export default function OITable() {
         {/* Section 1: OI Overview */}
         <div>
           <div className="flex items-baseline gap-3 mb-2">
-            <span className="text-base font-bold font-mono" style={{ color: '#e2e8f0' }}>
+            <span className="text-base font-bold font-mono" style={{ color: 'var(--color-text)' }}>
               {formatNumber(oi.value, 2)}
             </span>
             <span className="text-xs" style={{ color: GRAY }}>BTC</span>
@@ -270,7 +270,7 @@ export default function OITable() {
                 <tr
                   key={row.label}
                   style={{
-                    backgroundColor: i % 2 === 1 ? BG_ALT : 'transparent',
+                    backgroundColor: i % 2 === 1 ? 'var(--color-row-alt)' : 'transparent',
                     borderBottom: i < 6 ? `1px solid ${BORDER}` : 'none',
                   }}
                 >
@@ -285,7 +285,7 @@ export default function OITable() {
                     ) : row.value !== null && row.value !== undefined ? (
                       <span
                         className="font-semibold"
-                        style={{ color: row.isPct ? changeColor(row.value) : '#e2e8f0' }}
+                        style={{ color: row.isPct ? changeColor(row.value) : 'var(--color-text)' }}
                       >
                         {changePrefix(row.value)}{formatNumber(row.value, 2)}{row.suffix || ''}
                       </span>

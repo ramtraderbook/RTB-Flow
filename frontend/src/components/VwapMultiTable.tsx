@@ -42,20 +42,20 @@ const C = {
   red: '#ef4444',
   purple: '#a78bfa',
   yellow: '#f59e0b',
-  muted: '#475569',
-  text: '#cbd5e1',
-  label: '#94a3b8',
-  dimLabel: '#64748b',
-  border: '#1e293b',
-  borderDark: '#0f172a',
-  bgPanel: '#111827',
-  bgHeader: '#0d1117',
+  muted: 'var(--color-text-muted)',
+  text: 'var(--color-text-secondary)',
+  label: 'var(--color-text-secondary)',
+  dimLabel: 'var(--color-text-muted)',
+  border: 'var(--color-border)',
+  borderDark: 'var(--color-border-row)',
+  bgPanel: 'var(--color-panel)',
+  bgHeader: 'var(--color-panel-alt)',
   bgAlert: 'rgba(167, 139, 250, 0.15)',
 }
 
 const TOOLTIP_VWAP = (
   <div>
-    <div style={{ color: C.purple, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       VWAP — Precio promedio ponderado por volumen
     </div>
     <div style={{ color: C.label, marginBottom: 8, fontSize: '0.65rem' }}>
@@ -190,7 +190,7 @@ export default function VwapMultiTable() {
                   gridTemplateColumns: '70px 110px 70px 110px 1fr 1fr',
                   gap: '6px',
                   borderBottom: `1px solid ${C.borderDark}`,
-                  backgroundColor: i % 2 === 0 ? 'transparent' : 'rgba(15, 23, 42, 0.3)',
+                  backgroundColor: i % 2 === 0 ? 'transparent' : 'var(--color-row-alt)',
                 }}
               >
                 {/* Periodo */}
