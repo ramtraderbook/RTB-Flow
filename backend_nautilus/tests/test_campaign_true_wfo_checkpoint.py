@@ -203,6 +203,40 @@ def test_partial_evidence_recovers_without_redispatch(env, monkeypatch):
     assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
     assert artifact.read_bytes() == before and len(env[2].list_dispatches('c')) == count
     assert env[2].list_gate_results('d')[-1]['verdict'] == 'INCONCLUSIVE'
+    assert all(row['outcome'] == 'PASS' for row in env[2].list_dispatches('c'))
+
+
+def test_existing_inconclusive_receipt_does_not_backfill_historical_dispatches(env, monkeypatch):
+    store = env[2]
+    original = checkpoint.apply_gate_result
+    def historical_commit(store, gate, *, ts_ms):
+        assert gate.verdict.value == 'INCONCLUSIVE'
+        return store.record_gate_evidence_only(
+            campaign_id=gate.campaign_id, candidate_id=gate.candidate_id,
+            gate_id=gate.gate_id, verdict=gate.verdict.value,
+            artifact_path=gate.artifact_path, artifact_sha256=gate.artifact_sha256,
+            details_json=json.dumps(gate.to_plain_dict()), produced_at_ms=gate.produced_at_ms)
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', historical_commit)
+    assert run(env, WrapperRunner(incomplete_cribado=True), [])['status'] == 'BLOCKED'
+    before = [dict(row) for row in store.list_dispatches('c')]
+    receipts = [dict(row) for row in store.list_gate_results('d')]
+    assert before and all(row['outcome'] is None for row in before)
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    def no_dispatch(*args, **kwargs):
+        pytest.fail('must not dispatch')
+    result = run(env, no_dispatch, [])
+    assert result == {'status': 'BLOCKED', 'state': 'WFO_PASSED', 'error': 'true WFO: INCONCLUSIVE'}
+    assert [dict(row) for row in store.list_dispatches('c')] == before
+    assert [dict(row) for row in store.list_gate_results('d')] == receipts
+    artifact = Path(receipts[0]['artifact_path'])
+    evidence = json.loads(artifact.read_bytes())
+    evidence['folds'][0]['cribado']['p0000']['sha256'] = '0' * 64
+    artifact.write_text(json.dumps(evidence))
+    result = run(env, no_dispatch, [])
+    assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
+    assert 'evidence recovery failed' in result['error']
+    assert [dict(row) for row in store.list_dispatches('c')] == before
+    assert [dict(row) for row in store.list_gate_results('d')] == receipts
 
 
 def test_partial_legacy_keeps_forward_dispatch_seals_without_forward_results(env):
@@ -226,6 +260,7 @@ def test_mismatched_economics_is_engine_error(env):
     assert result['status'] == 'BLOCKED'
     assert env[2].get_candidate('d')['state'] == 'WFO_PASSED'
     assert env[2].list_gate_results('d')[-1]['verdict'] == 'ENGINE_ERROR'
+    assert all(row['outcome'] is None for row in env[2].list_dispatches('c'))
 
 
 def test_resume_preserves_completed_progress(env):
@@ -237,6 +272,41 @@ def test_resume_preserves_completed_progress(env):
     assert run(env, runner, released)['state'] == 'TRUE_WFO_PASSED'
     assert runner.children - before == 23  # one of the 24 child runs was reused
     assert released == [False, True]
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_outcomes_roll_back_with_gate_transaction(env, monkeypatch, partial):
+    store = env[2]
+    original = checkpoint.apply_gate_result
+    def inject(*args, **kwargs):
+        def fail(conn, result_id):
+            assert all(row['outcome'] == 'PASS' for row in store.list_dispatches('c'))
+            raise RuntimeError('injected after outcomes')
+        return original(*args, **kwargs, before_commit=fail)
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', inject)
+    with pytest.raises(RuntimeError, match='injected after outcomes'):
+        run(env, WrapperRunner(incomplete_cribado=partial), [])
+    assert all(row['outcome'] is None for row in store.list_dispatches('c'))
+    assert not store.list_gate_results('d')
+    assert store.get_candidate('d')['state'] == 'WFO_PASSED'
+
+
+def test_unmatched_and_recorded_dispatches_are_not_modified(env, monkeypatch):
+    store = env[2]
+    original = checkpoint.apply_gate_result
+    def inject(*args, **kwargs):
+        rows = store.list_dispatches('c')
+        store.record_dispatch_outcome(rows[0]['dispatch_id'], 'ENGINE_ERROR', 2)
+        extra = store.record_dispatch_started('c', 'd', 'true_wfo', 'replay', '{}', 'selection', 2)
+        store.record_dispatch_outcome(extra, 'not_started', 2)
+        store.record_dispatch_started('c', 'd', 'true_wfo', 'replay', '{}', 'selection', 2)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', inject)
+    assert run(env, WrapperRunner(), [])['status'] == 'ADVANCED'
+    rows = store.list_dispatches('c')
+    assert rows[0]['outcome'] == 'ENGINE_ERROR'
+    assert all(row['outcome'] == 'PASS' for row in rows[1:-2])
+    assert [row['outcome'] for row in rows[-2:]] == ['not_started', None]
 
 
 def test_failed_gate_commit_does_not_finalize_dispatches(env, monkeypatch):
@@ -262,14 +332,16 @@ def test_interrupted_terminal_evidence_recovers_without_dispatch(env, monkeypatc
         run(env, WrapperRunner(pnl=pnl), [])
     artifact = next((env[0] / 'results').rglob('true_wfo.json'))
     before = artifact.read_bytes()
-    count = len(env[2].list_dispatches('c'))
+    ids = {row['dispatch_id'] for row in env[2].list_dispatches('c')}
     monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
     def no_wrapper(*args, **kwargs):
         pytest.fail('must not dispatch wrapper')
     result = run(env, no_wrapper, [])
     assert result['status'] == 'ADVANCED' and result['state'] == expected
     assert artifact.read_bytes() == before
-    assert len(env[2].list_dispatches('c')) == count
+    rows = env[2].list_dispatches('c')
+    assert {row['dispatch_id'] for row in rows} == ids
+    assert all(row['outcome'] == 'PASS' for row in rows)
 
 
 @pytest.mark.parametrize('case', ['tamper', 'provenance', 'verdict', 'stripped'])
@@ -305,6 +377,7 @@ def test_interrupted_terminal_evidence_refuses_invalid_without_dispatch(env, mon
     assert 'evidence' in result['error'].lower()
     assert artifact.read_bytes() == before
     assert len(env[2].list_dispatches('c')) == count
+    assert all(row['outcome'] is None for row in env[2].list_dispatches('c'))
 
 
 def test_optimized_candidate_uses_frozen_pre_mint_grid(env):
