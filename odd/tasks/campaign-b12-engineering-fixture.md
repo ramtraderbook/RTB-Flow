@@ -30,6 +30,8 @@ Status: active
  4. Resolver la indisponibilidad de la revisión nativa RDD.
 el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana este perfecto funcionando al 100%!!!» «Sí, una verificación aislada (recomendado)» «Comparar los archivos con el commit base, probar persistencia y recuperación con SQLite temporal y detenerse si no hay veredicto.»
 
+- S15: «continua!!necesito tener el flujo campana operativo en su totalidad!!» «Correr OOS real de r4 (recomendado)» «Un Replay Nautilus fresco sobre la ventana reservada, registrado con --max-steps 1. Luego compruebo que el paso a paper queda rechazado por diseño. Sin órdenes.» «Campaña sintética hasta APPROVED_FOR_REAL (recomendado)» «Base aislada, evidencia simulada y gates reales hasta APPROVED_FOR_REAL. Sin procesos live, sin órdenes y mainnet sigue apagado.»
+
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
@@ -48,9 +50,11 @@ el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana e
 - T12 [done] Verify Performance backend separately. (S14) Backend `/performance` verification evidence in L49; route: parent checks; evidence commit: `20d40711`.
 - T13 [deferred] Native RDD review unavailability remains unresolved; no RDD operations for now. The native path has inherited ACLs and the elevated Windows PowerShell 5.1 could not perform the required non-elevated repair; no permissions changed (L49). Judgment Day is not an RDD receipt.
 - T14 [done] Complete backend reporting details for Scenarios and Latency. (S14) Functional backend checks and integration verified (L50–L51); commit: `9a4b476a`.
-- T15 [deferred] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14) Route: pending; commit: pending.
 - T16 [done] Fix Lab DB schema validation at startup with a read-only validator, never modifying the actual DB or T5. (S5, S6, S14) Risk item 3: shared contract. Functional backend checks verified (L51); separate commit: `92506ecb`. Native review remains unavailable.
 - T17 [done] Correct the single failing paper test fixture and verify the filtered synthetic regression suite within the verified backend scope; no frontend, live or OOS execution. (S5, S6, S14) Fixture commit `bd4b779b`, test-double repair in `111d5f2a`; integrated verification in L55.
+- T18 [pending] Run real r4 OOS once and confirm paper refusal by the engineering guard (S15) Risk: item 1 (consumes the single OOS look, irreversible).
+- T19 [pending] Synthetic end-to-end campaign through APPROVED_FOR_REAL with real gates, no live processes or orders (S15) Risk: item 2/3.
+- T15 [deferred] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14) Route: pending; commit: pending.
 
 ## Log
 
@@ -418,3 +422,13 @@ Job-11 integrated filtered synthetic suite: 2986 passed, 4 skipped, 8306 deselec
 Feature slice `111d5f2a`: 301 insertions / 23 deletions, atomic verification including the event test double. Feature slice `6761966f`: 58 insertions / 1 deletion, confirmed failures and contract. Seven files match verified `f8c41cde` byte-for-byte, with the additional test-only signature repair. T17's fixture is in `bd4b779b` and its test-double repair in `111d5f2a`. Preserve these slice boundaries. Before this tracker, the feature branch contained 20620 authored changed lines across 147 commits; no push.
 
 Historical archive `86bf234c` and the accepted policy remain unchanged: previous revisions are not valid on newer Replay code. T13 remains deferred and T15 pending. No actual OOS, paper, testnet, promotion or market executions, nor builds, were performed as part of this final verification.
+
+### L56 — Full campaign flow and bounded owner choices
+
+«continua!!necesito tener el flujo campana operativo en su totalidad!!»
+
+«Correr OOS real de r4 (recomendado)» «Un Replay Nautilus fresco sobre la ventana reservada, registrado con --max-steps 1. Luego compruebo que el paso a paper queda rechazado por diseño. Sin órdenes.»
+
+«Campaña sintética hasta APPROVED_FOR_REAL (recomendado)» «Base aislada, evidencia simulada y gates reales hasta APPROVED_FOR_REAL. Sin procesos live, sin órdenes y mainnet sigue apagado.»
+
+The six `b12_eng_*` triggers refuse `APPROVED_FOR_PAPER` and later states by design (S4). This supersedes the earlier no-OOS constraint only for r4's single real OOS look. No paper, testnet or mainnet execution and no orders are authorized. T18 and T19 are pending; T15 remains last.
