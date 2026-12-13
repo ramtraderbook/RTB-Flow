@@ -95,6 +95,7 @@ it('renders each live block in the En vivo tab', async () => {
   useGeneratorStore.setState({ loadStatus: vi.fn(), loadHistory: vi.fn(), loadLLMHistory: vi.fn() })
   render(<MemoryRouter initialEntries={['/?tab=live']}><GeneratorPage /></MemoryRouter>)
   expect(await screen.findByText('Rechazada')).toBeInTheDocument()
+  fireEvent.click(screen.getByText('Estado y guardas · mapa de nichos'))
   for (const name of ['Indicadores de la corrida', 'Embudo de iteraciones', 'Estado y guardas', 'Iteraciones', 'Razonamiento', 'Mapa de nichos']) {
     expect(await screen.findByRole('region', { name })).toBeVisible()
   }
@@ -106,6 +107,7 @@ it('composes the live blocks and puts the rejection reason with the stepper', as
   const header = await screen.findByTestId('milestone-stepper-block')
   expect(within(header).getByText('Rechazada')).toHaveClass('loss')
   expect(within(header).getByText(/sin candidatas en la lista corta/)).toBeInTheDocument()
+  fireEvent.click(screen.getByText('Estado y guardas · mapa de nichos'))
   for (const name of ['Indicadores de la corrida', 'Embudo de iteraciones', 'Estado y guardas', 'Iteraciones', 'Razonamiento', 'Mapa de nichos']) {
     expect(await screen.findByRole('region', { name })).toBeInTheDocument()
   }

@@ -14,7 +14,7 @@ it('lists all eligible iterations independently of top five and financial scores
   useGeneratorStore.setState({ ...initial, runId: 'classic-1', runType: 'llm', status: 'completed', llmIterations: [...iterations, { id: 10, run_id: 'other', iteration: 0, strategy_id: 999, passes_filters: 1, outcome: 'pass', strategy_name: 'Other run' }, { id: 11, run_id: 'classic-1', iteration: 7, strategy_id: null, passes_filters: 0, outcome: 'rejected', strategy_name: 'Draft' }], llmTopResults: iterations.slice(1).reverse(), loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
   vi.stubGlobal('fetch', vi.fn(async () => ok([])))
   render(<LLMResultsPanel section="results" />)
-  const names = () => within(screen.getByRole('table', { name: 'Estrategias' })).getAllByRole('row').slice(1).map(row => row.textContent)
+  const names = () => within(screen.getByRole('table', { name: 'Estrategias' })).getAllByRole('row').slice(2).map(row => row.textContent)
   expect(names()).toEqual(iterations.map(row => expect.stringContaining(row.strategy_name)))
   expect(screen.queryByText('Other run')).not.toBeInTheDocument()
   expect(screen.queryByText('Draft')).not.toBeInTheDocument()
@@ -48,6 +48,25 @@ it('keeps same-run milestone actions in ResultsTable', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Detalle de Alpha' }))
   expect(await screen.findByRole('button', { name: 'Validar con Replay completo' })).toBeEnabled()
   expect(screen.getByRole('button', { name: 'Guardar estrategia' })).toBeEnabled()
+})
+
+it('offers a results workspace with a searchable candidate list and iterations tab', async () => {
+  useGeneratorStore.setState({ ...initial, runId: 'classic-1', runType: 'llm', status: 'completed', llmIterations: [{ id: 1, run_id: 'classic-1', iteration: 1, strategy_id: 11, passes_filters: 1, outcome: 'pass', strategy_name: 'Alpha' }], loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok({})))
+  render(<LLMResultsPanel section="results" />)
+  expect(screen.getByRole('region', { name: 'Embudo de resultados' })).toBeVisible()
+  fireEvent.change(screen.getByLabelText('Buscar'), { target: { value: 'zzz' } })
+  expect(screen.getByText('Sin estrategias para estos filtros.')).toBeVisible()
+  fireEvent.click(screen.getByRole('tab', { name: 'Iteraciones' }))
+  expect(screen.getByRole('region', { name: 'Iteraciones de resultados' })).toBeVisible()
+})
+
+it('shows the quality report and niche archive together for the quality board', async () => {
+  useGeneratorStore.setState({ ...initial, runId: 'classic-q', runType: 'llm', status: 'completed', loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok({})))
+  render(<LLMResultsPanel section="quality" />)
+  expect(screen.getByRole('region', { name: 'Tablero de calidad' })).toBeVisible()
+  expect(screen.getByRole('region', { name: 'Mapa de nichos' })).toBeVisible()
 })
 
 it('keeps an orphaned historical milestone stopped', async () => {

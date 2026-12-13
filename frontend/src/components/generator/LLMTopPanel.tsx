@@ -6,7 +6,7 @@ import { fmtRatio } from '../../utils/metricFormat'
 
 const fmt = (v: any, d = 2) => v == null ? '—' : formatNumber(v, d)
 
-type Props = { topResults?: any[]; onSelectIteration?: any; milestoneStatus?: any; parentOwnsAlert?: boolean }
+type Props = { topResults?: any[]; onSelectIteration?: any; milestoneStatus?: any; parentOwnsAlert?: boolean; classicPreview?: boolean }
 
 export default function LLMTopPanel(props: Props) {
   const runId = useGeneratorStore((s) => s.runId)
@@ -14,9 +14,10 @@ export default function LLMTopPanel(props: Props) {
   return <RunTopPanel key={JSON.stringify([runId, runType])} {...props} />
 }
 
-function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwnsAlert = false }: Props) {
+function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwnsAlert = false, classicPreview = false }: Props) {
   const [selected, setSelected] = useState<{ id: number | string; runId: string | null } | null>(null)
   const [direction, setDirection] = useState('')
+  const [search, setSearch] = useState('')
   const [state, setState] = useState('')
   const [lookup, setLookup] = useState('')
   const [lookupId, setLookupId] = useState<string | null>(null)
@@ -76,7 +77,7 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
     const number = (v: any) => v === 'Infinity' && projected ? Infinity : typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
     const replayMetrics = object(rawMetrics) ? { ...rawMetrics, profit_factor: number(rawMetrics.profit_factor), profit_factor_haircut: number(rawMetrics.profit_factor_haircut) } : undefined
     return { item, index, badge, reason: projected ? item.replay_reason : status === 'REJECTED' ? receipt?.reason : undefined, replayMetrics }
-  }).filter(({ item, badge }) => (!direction || item.direction === direction) && (!state || badge === state))
+  }).filter(({ item, badge }) => (!direction || item.direction === direction) && (!state || badge === state) && String(item.strategy_name ?? '').toLowerCase().includes(search.toLowerCase()))
   if (!isMilestone) rows.sort((a, b) => {
     const iteration = (item: any) => {
       const value = item.iteration_number ?? item.iteration
@@ -86,16 +87,16 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
   })
   const selectedRow = selected?.runId === runId ? rows.find(({ item }) => item.strategy_id === selected.id) : undefined
   const select = (iter: any) => {
-    if (isMilestone && iter.strategy_id != null) setSelected(previous => previous?.runId === runId && previous.id === iter.strategy_id ? null : { id: iter.strategy_id, runId })
-    else onSelectIteration?.(iter)
+    if ((isMilestone || classicPreview) && iter.strategy_id != null) setSelected(previous => previous?.runId === runId && previous.id === iter.strategy_id ? null : { id: iter.strategy_id, runId })
+    if (!isMilestone) onSelectIteration?.(iter)
   }
   return <section className="gen-results-card">
     <h2>Estrategias</h2>
     <p>{isMilestone ? 'Orden de la lista corta' : `${candidates.length} candidatas con estrategia en iteraciones · Orden por iteración (no financiero)`}; Cribado solo prefiltra y no constituye aprobación financiera.</p>
     <div className="gen-results-filters"><label>Estado <select value={state} onChange={event => setState(event.target.value)}><option value="">Todos</option><option>Validada</option><option>Rechazada</option><option>Lista corta</option><option>Cribado aprox.</option></select></label>
-    <label>Dirección <select value={direction} onChange={event => setDirection(event.target.value)}><option value="">Todas</option><option>LONG</option><option>SHORT</option></select></label></div>
+    <label>Dirección <select value={direction} onChange={event => setDirection(event.target.value)}><option value="">Todas</option><option>LONG</option><option>SHORT</option></select></label><label>Buscar <input value={search} onChange={event => setSearch(event.target.value)} /></label></div>
     <div className="gen-results-scroll"><table aria-label="Estrategias" className="gen-results-table">
-      <thead><tr><th>Rango / estrategia</th><th>Dir.</th><th>Estado</th><th>PF aprox. (Cribado)</th><th>WR aprox. (Cribado)</th><th>Max DD aprox. (Cribado)</th><th>Trades aprox. (Cribado)</th><th>Fitness aprox. (Cribado)</th><th>PF Replay</th><th>Acciones</th></tr></thead>
+      <thead><tr><th colSpan={3}>Candidata</th><th colSpan={5}>Cribado aprox.</th><th colSpan={1}>Replay Nautilus</th><th>Acciones</th></tr><tr><th>Rango / estrategia</th><th>Dir.</th><th>Estado</th><th>PF aprox. (Cribado)</th><th>WR aprox. (Cribado)</th><th>Max DD aprox. (Cribado)</th><th>Trades aprox. (Cribado)</th><th>Fitness aprox. (Cribado)</th><th>PF Replay</th><th>Acciones</th></tr></thead>
       <tbody>{rows.map(({ item: iter, index, badge, reason }) => {
         const m = iter.metrics || {}
         return <tr key={iter.id || index} onClick={() => select(iter)}>
@@ -107,7 +108,7 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
       })}</tbody>
     </table></div>
     {rows.length === 0 && <div className="gen-results-empty">Sin estrategias para estos filtros.</div>}
-    {isMilestone && selectedRow && selected && <CandidateDetailPanel key={String(selected.id)} strategyId={selected.id} expectedRunId={runId} onBack={() => setSelected(null)}
+    {selectedRow && selected && <CandidateDetailPanel key={String(selected.id)} strategyId={selected.id} expectedRunId={runId} onBack={() => setSelected(null)}
       candidate={selectedRow.item} badge={selectedRow.badge} reason={selectedRow.reason} replayMetrics={selectedRow.replayMetrics}
       designWindow={milestoneStatus?.design_window} holdoutWindow={milestoneStatus?.holdout_window} />}
   </section>

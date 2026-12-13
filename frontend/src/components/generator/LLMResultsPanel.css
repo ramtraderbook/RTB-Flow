@@ -22,3 +22,15 @@
 .llm-live-ledger select, .llm-live-ledger button { min-height:28px; font-size:11px !important; }
 .llm-live-ledger th, .llm-live-ledger td, .llm-live-ledger label { font-size:11px !important; }
 @media (max-width: 1000px) { .llm-live-middle { grid-template-columns:1fr; } }
+.llm-results-funnel { display:flex; flex-wrap:wrap; gap:16px; padding:10px 12px; color:var(--color-text-secondary); background:var(--color-panel); border:1px solid var(--color-border-row); border-radius:var(--radius-panel); font-size:12px; }
+.llm-results-board { min-height:0; max-height:calc(100vh - 100px); overflow:auto; }
+.llm-results-board [role=tab] { min-height:28px; color:var(--color-text); background:var(--color-panel-alt); border:1px solid var(--color-border); border-radius:6px; padding:0 10px; }
+.llm-quality-board { display:grid; gap:12px; }
+.llm-page-quality-board { display:grid; grid-template-columns:minmax(0,2fr) minmax(280px,1fr); gap:12px; align-items:start; }
+.llm-page-quality-board > div { min-width:0; }
+.gen-theme .llm-results-board .gen-results-card:has(> .candidate-detail) { display:grid; grid-template-columns:minmax(0,1fr) minmax(300px, 30%); gap:10px; }
+.gen-theme .llm-results-board .gen-results-card:has(> .candidate-detail) > :is(h2,p,.gen-results-filters) { grid-column:1 / -1; }
+.gen-theme .llm-results-board .candidate-detail { grid-column:2; grid-row:4 / span 2; overflow:auto; max-height:60vh; }
+@media (max-width:1000px) { .llm-page-quality-board { grid-template-columns:1fr; } }
+
+

@@ -219,7 +219,7 @@ describe('shortlist actions', () => {
   it('shows classic rows as approximate screening', () => {
     useGeneratorStore.setState({ runType: 'llm', llmIterations: [{ ...candidate, id: 1, run_id: 'run-a', passes_filters: 1, outcome: 'pass' }] })
     render(<LLMTopPanel topResults={[]} />)
-    expect(within(screen.getByRole('table')).getByText('Cribado aprox.')).toBeInTheDocument()
+    expect(within(screen.getByRole('table')).getAllByText('Cribado aprox.')).toHaveLength(2)
   })
 
   it('orders classic candidates chronologically rather than by fitness', () => {
@@ -229,7 +229,7 @@ describe('shortlist actions', () => {
     ] })
     render(<LLMTopPanel topResults={[]} />)
     expect(screen.getByText(/Orden por iteración \(no financiero\)/)).toBeInTheDocument()
-    expect(screen.getAllByRole('row').slice(1).map(row => row.textContent)).toEqual([
+    expect(screen.getAllByRole('row').slice(2).map(row => row.textContent)).toEqual([
       expect.stringContaining('Earlier'), expect.stringContaining('Later'),
     ])
   })
@@ -268,7 +268,7 @@ describe('shortlist actions', () => {
     render(<LLMTopPanel topResults={rows} />)
     expect(screen.getByText(/Orden de la lista corta/)).toBeInTheDocument()
     expect(screen.getByRole('table', { name: /estrategias/i })).toBeInTheDocument()
-    expect(screen.getAllByRole('row').slice(1).map(row => row.textContent)).toEqual([
+    expect(screen.getAllByRole('row').slice(2).map(row => row.textContent)).toEqual([
       expect.stringContaining('Alpha'), expect.stringContaining('Beta'),
     ])
     fireEvent.change(screen.getByLabelText('Dirección'), { target: { value: 'SHORT' } })

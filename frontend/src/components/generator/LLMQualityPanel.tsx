@@ -135,7 +135,7 @@ function StatsLine({ label, stats, decimals }: { label: string; stats: Stats | u
 }
 
 /** Monta el panel sólo si el run lo tiene activado, sin pedir un /quality que daría 404. */
-export function QualityPanelGate({ runId }: { runId: string }) {
+export function QualityPanelGate({ runId, board = false }: { runId: string; board?: boolean }) {
   const [state, setState] = useState<{ runId: string; show: boolean } | null>(null)
   useEffect(() => {
     let active = true
@@ -147,10 +147,10 @@ export function QualityPanelGate({ runId }: { runId: string }) {
     return () => { active = false }
   }, [runId])
   if (!state || state.runId !== runId || !state.show) return null
-  return <LLMQualityPanel runId={runId} />
+  return <LLMQualityPanel runId={runId} board={board} />
 }
 
-export default function LLMQualityPanel({ runId }: { runId: string }) {
+export default function LLMQualityPanel({ runId, board = false }: { runId: string; board?: boolean }) {
   const [result, setResult] = useState<{ runId: string; report: QualityReport; stale: boolean } | null>(null)
   const url = `/api/generator/llm/runs/${encodeURIComponent(runId)}/quality`
 
@@ -198,7 +198,7 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
   const allAttempts = costLatency.all_attempts && typeof costLatency.all_attempts === 'object' ? costLatency.all_attempts : null
   const unknownCost = isNumber(allAttempts?.cost_unknown_attempts) && allAttempts.cost_unknown_attempts > 0 ? allAttempts.cost_unknown_attempts : 0
   return (
-    <details aria-label="Calidad del generador" className="gen-quality">
+    <details aria-label="Calidad del generador" className="gen-quality" open={board ? true : undefined}>
       {/* El aviso también va en el summary: un details cerrado no expone su contenido. */}
       <summary>Calidad del generador{result.stale ? ' (datos desactualizados)' : ''}</summary>
       {result.stale && <p role="status">No se pudo actualizar; se muestran los datos anteriores.</p>}
