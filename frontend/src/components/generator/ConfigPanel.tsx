@@ -9,6 +9,7 @@ import CompositionSection from './launch/CompositionSection'
 import WindowSection from './launch/WindowSection'
 import ModelBudgetSection from './launch/ModelBudgetSection'
 import AdvancedOptions from './launch/AdvancedOptions'
+import { changesFromDefault, formatChangeValue, groupChangeCount, changeCountLabel } from './launch/changeCounters'
 import UniverseSection from './launch/auto/UniverseSection'
 import MarketSection from './launch/auto/MarketSection'
 import ExitsSection from './launch/auto/ExitsSection'
@@ -29,7 +30,7 @@ const S: Record<string, any> = {
     color: '#e5e7eb',
   },
   title: { fontWeight: 'bold', color: '#f9fafb', fontSize: 13, marginBottom: 10 },
-  label: { color: '#6b7280', marginBottom: 3, fontSize: 11 },
+  label: { color: 'var(--secondary)', marginBottom: 3, fontSize: 11 },
   input: {
     background: '#0f172a',
     border: '1px solid #374151',
@@ -68,7 +69,7 @@ const S: Record<string, any> = {
     padding: '5px 14px',
     borderRadius: '4px 4px 0 0',
     background: active ? '#1e293b' : 'transparent',
-    color: active ? '#f9fafb' : '#6b7280',
+    color: active ? '#f9fafb' : 'var(--secondary)',
     fontFamily: 'monospace',
     fontSize: 11,
     fontWeight: active ? 'bold' : 'normal',
@@ -81,7 +82,7 @@ const S: Record<string, any> = {
     borderRadius: 4,
     border: `1px solid ${active ? (color || '#3b82f6') : '#374151'}`,
     background: active ? `${color || '#3b82f6'}22` : 'transparent',
-    color: active ? (color || '#93c5fd') : '#6b7280',
+    color: active ? (color || '#93c5fd') : 'var(--secondary)',
     fontFamily: 'monospace',
     fontSize: 10,
     cursor: 'pointer',
@@ -231,7 +232,7 @@ function SoundNotificationControl({ enabled, onChange }: { enabled?: any; onChan
           <div style={{ color: enabled ? '#4ade80' : '#9ca3af', fontSize: 11, fontWeight: 'bold', letterSpacing: '0.04em' }}>
             NOTIFICACION SONORA: {enabled ? 'ON' : 'OFF'}
           </div>
-          <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
+          <div style={{ color: 'var(--secondary)', fontSize: 10, marginTop: 2 }}>
             Aviso al terminar AUTO, MANUAL o LLM
           </div>
         </div>
@@ -441,7 +442,7 @@ function LLMConfigSection() {
     return cur.includes(name)
   }
 
-  const advanced = (group: string) => <AdvancedOptions group={group} llm={llm} setLLMConfig={setLLMConfig} config={config} setConfig={setConfig} S={S} handleModule={handleModule} ARCHETYPE_OPTIONS={ARCHETYPE_OPTIONS} archetypeIsActive={archetypeIsActive} handleArchetype={handleArchetype} exitRange={exitRange} exitConstraints={exitConstraints} setExitConstraints={setExitConstraints} setExitRangeValue={setExitRangeValue} applyRecommendedLLMDefaults={applyRecommendedLLMDefaults} SoundNotificationControl={SoundNotificationControl} LLM_MODULE_OPTIONS={LLM_MODULE_OPTIONS} />
+  const advanced = (group: string) => <AdvancedOptions count={changeCountLabel(groupChangeCount(config, group))} group={group} llm={llm} setLLMConfig={setLLMConfig} config={config} setConfig={setConfig} S={S} handleModule={handleModule} ARCHETYPE_OPTIONS={ARCHETYPE_OPTIONS} archetypeIsActive={archetypeIsActive} handleArchetype={handleArchetype} exitRange={exitRange} exitConstraints={exitConstraints} setExitConstraints={setExitConstraints} setExitRangeValue={setExitRangeValue} applyRecommendedLLMDefaults={applyRecommendedLLMDefaults} SoundNotificationControl={SoundNotificationControl} LLM_MODULE_OPTIONS={LLM_MODULE_OPTIONS} />
   return <>
     <section className="gen-board-left" aria-label="Nueva búsqueda">
       <h2>Nueva búsqueda</h2>
@@ -452,9 +453,9 @@ function LLMConfigSection() {
     <section className="gen-board-inspector" aria-label="Inspector de configuración">
       <h2>Inspector de configuración</h2>
       <div className="gen-board-columns">
-        <div><ModelBudgetSection llm={llm} setLLMConfig={setLLMConfig} llmLoadingProviders={llmLoadingProviders} llmLoadingModels={llmLoadingModels} llmProviders={llmProviders} modelsForProvider={modelsForProvider} S={S} />{advanced('memory')}{advanced('modules')}{advanced('activity')}</div>
+        <div><ModelBudgetSection llm={llm} setLLMConfig={setLLMConfig} llmLoadingProviders={llmLoadingProviders} llmLoadingModels={llmLoadingModels} llmProviders={llmProviders} modelsForProvider={modelsForProvider} S={S} count={changeCountLabel(groupChangeCount(config, 'model'))} />{advanced('memory')}{advanced('modules')}{advanced('activity')}</div>
         <div>{advanced('fitness')}{advanced('exits')}{advanced('capital')}</div>
-        <div>{advanced('loop')}<CompositionSection llm={llm} setLLMConfig={setLLMConfig} />{advanced('experimental')}</div>
+        <div>{advanced('loop')}<div><span className="gen-group-count">{changeCountLabel(groupChangeCount(config, 'composition'))}</span><CompositionSection llm={llm} setLLMConfig={setLLMConfig} /></div>{advanced('experimental')}</div>
       </div>
     </section>
   </>
@@ -467,6 +468,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
     useGeneratorStore()
   const startLLMRun = useGeneratorStore((s) => s.startLLMRun)
   const runType = useGeneratorStore((s) => s.runType)
+  const llmPreflight = useGeneratorStore((s) => s.llmPreflight)
 
   const [localTab, setLocalTab] = useState<'auto' | 'llm'>('auto')
   const activeTab = mode ?? localTab
@@ -554,7 +556,19 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
 
       </div><aside className="gen-launch-review" aria-label="Revisión previa">
       <h2>Revisión previa</h2>
-      {activeTab === 'llm' ? <LLMLaunchPreflight /> : <div><p>Fechas: {config.date_from} → {config.date_to}</p><p>Capital: {config.initial_capital} USDT</p><p>Modo: Cribado Nautilus · precise</p><p>Estrategias máximas: {c.max_strategies}</p><p>Caché y gates de fidelidad: sin verificación previa en AUTO.</p><p>Depth no está disponible en Cribado; requiere Replay fresco.</p></div>}
+      {activeTab === 'llm' ? <><LLMLaunchPreflight />
+        <section className="gen-rail-summary" aria-label="Resumen de lanzamiento">
+          <h3>Ventanas</h3>
+          {llmPreflight && <p>Ventanas de la última revisión; pueden no corresponder a la configuración actual.</p>}
+          <p>Rango solicitado: {config.date_from} → {config.date_to}</p>
+          <p>Diseño: {llmPreflight?.design_window ? `${llmPreflight.design_window.date_from} → ${llmPreflight.design_window.date_to}` : 'Se determina al revisar'}</p>
+          <p>Holdout · Replay: {llmPreflight?.holdout_window ? `${llmPreflight.holdout_window.date_from} → ${llmPreflight.holdout_window.date_to}` : 'Se determina al revisar'}</p>
+          <h3>Techo de presupuesto</h3><p>${formatChangeValue(config.llm.max_budget_usd)} USD</p>
+          <h3>Cambios respecto a los valores iniciales</h3>
+          <ul>{changesFromDefault(config).map(({ field, initial, current }) => <li key={field}>{field}: {formatChangeValue(initial)} → {formatChangeValue(current)}</li>)}</ul>
+          {changesFromDefault(config).length === 0 && <p>Sin cambios en la configuración.</p>}
+        </section>
+      </> : <div><p>Fechas: {config.date_from} → {config.date_to}</p><p>Capital: {config.initial_capital} USDT</p><p>Modo: Cribado Nautilus · precise</p><p>Estrategias máximas: {c.max_strategies}</p><p>Caché y gates de fidelidad: sin verificación previa en AUTO.</p><p>Depth no está disponible en Cribado; requiere Replay fresco.</p></div>}
       {!isRunning && loading && <p role="status" style={{ color: '#fbbf24', fontSize: 10 }}>Esperá a que termine la operación en curso.</p>}
       {!isRunning && activeTab === 'llm' && llmBriefMissing && <p style={{ color: '#fbbf24', fontSize: 10 }}>Completá el brief de estrategia para iniciar.</p>}
       {/* Botones Run / Pause / Stop */}

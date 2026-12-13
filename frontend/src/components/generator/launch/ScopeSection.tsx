@@ -37,7 +37,7 @@ export default function ScopeSection({ llm, setLLMConfig, S, handleTriggerTF, ha
                 <span style={{
                   color: llm.direction === d
                     ? (d === 'LONG' ? '#4ade80' : d === 'SHORT' ? '#f87171' : '#93c5fd')
-                    : '#6b7280',
+                    : 'var(--secondary)',
                   fontSize: 11,
                 }}>
                   {d}

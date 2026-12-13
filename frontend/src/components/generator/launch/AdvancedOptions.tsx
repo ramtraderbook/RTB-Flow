@@ -1,8 +1,8 @@
 import { supportsLLMCritic } from '../../../hooks/useGenerator'
 import { ScreeningGateControls } from '../LaunchReadiness'
 
-export default function AdvancedOptions({ group, llm, setLLMConfig, config, setConfig, S, handleModule, ARCHETYPE_OPTIONS, archetypeIsActive, handleArchetype, exitRange, exitConstraints, setExitConstraints, setExitRangeValue, applyRecommendedLLMDefaults, SoundNotificationControl, LLM_MODULE_OPTIONS }: any) {
-  return <section className="gen-board-group gen-advanced">
+export default function AdvancedOptions({ group, count, llm, setLLMConfig, config, setConfig, S, handleModule, ARCHETYPE_OPTIONS, archetypeIsActive, handleArchetype, exitRange, exitConstraints, setExitConstraints, setExitRangeValue, applyRecommendedLLMDefaults, SoundNotificationControl, LLM_MODULE_OPTIONS }: any) {
+  return <section className="gen-board-group gen-advanced"><span className="gen-group-count">{count}</span>
     {group === 'experimental' && <><h3>Funciones experimentales</h3>
         {llm.launch_lane !== 'classic' && <label style={S.checkRow}>
           <input type="checkbox" style={S.checkBox} checked={llm.features?.system_prompt_v2_v1 === true}
@@ -63,7 +63,7 @@ export default function AdvancedOptions({ group, llm, setLLMConfig, config, setC
             </button>
           ))}
         </div>
-        <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
+        <div style={{ color: 'var(--secondary)', fontSize: 10, marginTop: 2 }}>
           {Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
             ? `Round-robin restringido a ${llm.enabled_archetypes.length} arquetipo(s).`
             : 'Round-robin sobre todos los arquetipos canónicos (default).'}
@@ -89,7 +89,7 @@ export default function AdvancedOptions({ group, llm, setLLMConfig, config, setC
             <option value="lessons">Aprendizajes</option>
             <option value="both">Ganadoras + aprendizajes</option>
           </select>
-          <div style={{ color: '#6b7280', fontSize: 10, marginTop: 3 }}>
+          <div style={{ color: 'var(--secondary)', fontSize: 10, marginTop: 3 }}>
             {(llm.memory_mode ?? 'off') === 'off' && 'El LLM no recibe contexto de runs anteriores.'}
             {(llm.memory_mode ?? 'off') === 'winners' && `Inyecta hasta ${llm.memory_top_n ?? 5} ganadoras (mejores por PF) como referencia.`}
             {(llm.memory_mode ?? 'off') === 'lessons' && 'Inyecta aprendizajes agregados: arquetipos, triggers y exits con edge histórico.'}
@@ -126,7 +126,7 @@ export default function AdvancedOptions({ group, llm, setLLMConfig, config, setC
                 checked={llm.indicator_filters.modules.includes(value)}
                 onChange={() => handleModule(value)}
               />
-              <span style={{ color: llm.indicator_filters.modules.includes(value) ? '#e5e7eb' : '#6b7280' }}>
+              <span style={{ color: llm.indicator_filters.modules.includes(value) ? '#e5e7eb' : 'var(--secondary)' }}>
                 {label}
               </span>
             </label>
@@ -140,7 +140,7 @@ export default function AdvancedOptions({ group, llm, setLLMConfig, config, setC
     {group === 'fitness' && <><h3>Objetivos de fitness</h3>
       {/* Fitness targets */}
       <div style={S.section}>FITNESS TARGETS</div>
-      <div data-testid="fitness-targets-note" style={{ fontSize: 10, color: '#6b7280', lineHeight: 1.45, margin: '2px 0 8px' }}>
+      <div data-testid="fitness-targets-note" style={{ fontSize: 10, color: 'var(--secondary)', lineHeight: 1.45, margin: '2px 0 8px' }}>
         Tus filtros se aplican <b style={{ color: '#9ca3af' }}>dos veces</b>. 1) <b style={{ color: '#fbbf24' }}>Prefiltro en Cribado</b>:
         descartan candidatas sobre métricas aproximadas. 2) <b style={{ color: '#4ade80' }}>Aprobación en Replay completo</b>:
         se vuelven a aplicar sobre fills fieles; solo eso cuenta como aprobada. MIN TRADES en 0 = mínimo automático en el
@@ -222,7 +222,7 @@ export default function AdvancedOptions({ group, llm, setLLMConfig, config, setC
       {/* Exit constraints avanzados */}
       <div style={S.section}>SALIDAS AVANZADAS — LLM</div>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
-        <div style={{ color: '#6b7280', fontSize: 11, lineHeight: 1.5 }}>
+        <div style={{ color: 'var(--secondary)', fontSize: 11, lineHeight: 1.5 }}>
           Defaults permisivos para exploración: dan espacio al trade sin volver a TP basura ni cierres prematuros.
           <br />
           <span style={{ color: '#9ca3af' }}>max_hold</span> es el tiempo máximo en posición: si no toca SL/TP antes, se cierra por tiempo.
@@ -439,7 +439,7 @@ export default function AdvancedOptions({ group, llm, setLLMConfig, config, setC
             />
             <span style={{ ...S.label, marginBottom: 0 }}>OVERRIDE TEMPERATURA MANUAL</span>
           </label>
-          <div style={{ color: '#6b7280', fontSize: 10, marginLeft: 22, marginTop: -2 }}>
+          <div style={{ color: 'var(--secondary)', fontSize: 10, marginLeft: 22, marginTop: -2 }}>
             Default: temperatura adaptativa (proporcional al run).
             Exploración inicial 0.7 → refinamiento 0.3 → 0.8 si se estanca → 0.5 después del primer pass.
           </div>
