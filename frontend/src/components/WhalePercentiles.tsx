@@ -24,6 +24,12 @@ function dominantStyle(dominant) {
   return { color: '#475569', label: 'NEUTRO' }
 }
 
+function redOnAlternate(color, alternate) {
+  return alternate && color === '#ef4444'
+    ? { color: 'var(--color-text)', boxShadow: 'inset 2px 0 #ef4444' }
+    : { color }
+}
+
 function fmtPct(val) {
   if (val == null) return '—'
   return `P${Math.round(val)}`
@@ -42,13 +48,13 @@ function pctColor(val) {
 
 const TOOLTIP_VNT = (
   <div>
-    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       VNT — Ventana de lectura
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Cómo interpretar rápido la actividad whale por ventana:
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text-secondary)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>TOT alto + BUY ▲</span> = whales activos y presión compradora clara.</div>
       <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>TOT alto + SELL ▼</span> = whales activos y presión vendedora clara.</div>
       <div><span style={{ color: '#94a3b8', fontWeight: 700 }}>TOT alto + NEUTRO</span> = mucha actividad institucional, pero pelea; no asumir dirección.</div>
@@ -60,10 +66,10 @@ const TOOLTIP_VNT = (
 
 const TOOLTIP_PCT_B = (
   <div>
-    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       🐳 B — Percentil Whale BUY
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Posición del conteo actual de whales compradoras vs su propio historial
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -75,15 +81,15 @@ const TOOLTIP_PCT_B = (
           ['P ≥ 40', '#94a3b8', 'Normal. Sin señal relevante.'],
           ['P < 40',  '#475569', 'Bajo. Poca actividad compradora whale.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         Whale = órdenes ≥ 0.1 BTC. Percentil vs historial de snapshots de esa ventana.
       </div>
     </div>
@@ -92,10 +98,10 @@ const TOOLTIP_PCT_B = (
 
 const TOOLTIP_PCT_S = (
   <div>
-    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       🐳 S — Percentil Whale SELL
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Posición del conteo actual de whales vendedoras vs su propio historial
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -107,15 +113,15 @@ const TOOLTIP_PCT_S = (
           ['P ≥ 40', '#94a3b8', 'Normal. Sin señal relevante.'],
           ['P < 40',  '#475569', 'Bajo. Poca actividad vendedora whale.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         Comparar 🐳 B vs 🐳 S revela si la presión institucional es compradora o vendedora.
       </div>
     </div>
@@ -124,10 +130,10 @@ const TOOLTIP_PCT_S = (
 
 const TOOLTIP_TOT = (
   <div>
-    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       TOT — Percentil Total Whale
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Percentil del total whale (BUY + SELL). Determina el Régimen.
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -139,15 +145,15 @@ const TOOLTIP_TOT = (
           ['P ≥ 40', '#94a3b8', 'Normal.'],
           ['P < 40',  '#475569', 'Bajo. Sin presencia institucional.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         TOT alto + Sesgo NEUTRO = whales activos sin dirección. TOT alto + BUY/SELL = señal direccional fuerte.
       </div>
     </div>
@@ -156,10 +162,10 @@ const TOOLTIP_TOT = (
 
 const TOOLTIP_REGIME = (
   <div>
-    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       RÉGIMEN — Clasificación de actividad whale
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Derivado del percentil TOT (total whale BUY + SELL)
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -171,9 +177,9 @@ const TOOLTIP_REGIME = (
           ['NORMAL',    '#94a3b8', 'P ≥ 40 — Actividad dentro de lo esperado.'],
           ['BAJO',      '#475569', 'P < 40 — Poca presencia institucional.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
@@ -183,10 +189,10 @@ const TOOLTIP_REGIME = (
 
 const TOOLTIP_SESGO = (
   <div>
-    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       SESGO — Dirección dominante whale
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Compara volumen whale comprador vs vendedor en la ventana
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -196,15 +202,15 @@ const TOOLTIP_SESGO = (
           ['SELL ▼', '#ef4444', 'Vol SELL > Vol BUY × 1.3 — Presión vendedora dominante.'],
           ['NEUTRO', '#475569', 'Sin sesgo claro. Whales en ambas direcciones.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         Umbral 1.3× — un lado debe superar al otro por 30% para ser sesgo real.
       </div>
     </div>
@@ -238,19 +244,19 @@ function ColumnTooltip({ label, content, align = 'right' }) {
       onMouseEnter={show}
       onMouseLeave={() => setVisible(false)}
     >
-      <span style={{ borderBottom: '1px dashed #475569', paddingBottom: 1 }}>{label}</span>
+      <span style={{ borderBottom: '1px dashed var(--color-border-strong)', paddingBottom: 1 }}>{label}</span>
       {visible && createPortal(
         <div style={{
           position: 'absolute',
           top: coords.top,
           left: coords.left,
           zIndex: 99999,
-          backgroundColor: '#0f1b2d',
-          border: '1px solid #1e3a5f',
+          backgroundColor: 'var(--color-panel)',
+          border: '1px solid var(--color-border)',
           borderRadius: 6,
           padding: '10px 12px',
           width: 310,
-          boxShadow: '0 8px 32px rgba(0,0,0,0.8)',
+          boxShadow: '0 8px 32px var(--color-panel-alt)',
           pointerEvents: 'none',
           fontFamily: 'monospace',
           fontSize: '0.7rem',
@@ -286,16 +292,16 @@ export default function WhalePercentiles() {
       {/* Header */}
       <div
         className="px-3 py-2 flex items-center gap-2"
-        style={{ borderBottom: '2px solid #1e3a5f' }}
+        style={{ borderBottom: '2px solid var(--color-border)' }}
       >
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#f59e0b' }} />
+        <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
         <span className="text-fg-dim" style={{ fontSize: '11px', fontWeight: 700, letterSpacing: '0.08em' }}>
           ACTIVIDAD WHALE — PERCENTILES
         </span>
       </div>
 
       {!hasData ? (
-        <div className="px-3 py-3 text-center" style={{ color: '#334155', fontSize: '11px', fontStyle: 'italic' }}>
+        <div className="px-3 py-3 text-center" style={{ color: 'var(--color-text-muted)', fontSize: '11px', fontStyle: 'italic' }}>
           Acumulando historial (mín. 5 barras)...
         </div>
       ) : (
@@ -342,29 +348,29 @@ export default function WhalePercentiles() {
                   className="grid px-3 py-2 font-mono items-center"
                   style={{
                     gridTemplateColumns: '36px 1fr 1fr 1fr 80px 60px',
-                    backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
-                    borderBottom: '1px solid #0d1520',
+                    backgroundColor: i % 2 === 1 ? 'var(--color-row-alt)' : 'transparent',
+                    borderBottom: '1px solid var(--color-border-row)',
                     fontSize: '13px',
                   }}
                 >
                   <span style={{ color: tfColor(tf), fontWeight: 600, fontSize: '12px' }}>{TF_LABELS[tf]}</span>
 
-                  <span className="text-center" style={{ color: pctColor(stats.whale_buy_pct), fontWeight: 700 }}>
+                  <span className="text-center" style={{ ...redOnAlternate(pctColor(stats.whale_buy_pct), i % 2 === 1), fontWeight: 700 }}>
                     {fmtPct(stats.whale_buy_pct)}
                   </span>
 
-                  <span className="text-center" style={{ color: pctColor(stats.whale_sell_pct), fontWeight: 700 }}>
+                  <span className="text-center" style={{ ...redOnAlternate(pctColor(stats.whale_sell_pct), i % 2 === 1), fontWeight: 700 }}>
                     {fmtPct(stats.whale_sell_pct)}
                   </span>
 
-                  <span className="text-center" style={{ color: pctColor(totalPct), fontWeight: 700 }}>
+                  <span className="text-center" style={{ ...redOnAlternate(pctColor(totalPct), i % 2 === 1), fontWeight: 700 }}>
                     {fmtPct(totalPct)}
                   </span>
 
                   <div className="flex justify-center">
                     {stats.regime ? (
                       <span style={{
-                        color: regime.color,
+                        ...redOnAlternate(regime.color, i % 2 === 1),
                         backgroundColor: regime.bg,
                         borderRadius: '3px',
                         padding: '1px 5px',
@@ -374,11 +380,11 @@ export default function WhalePercentiles() {
                         {regime.label}
                       </span>
                     ) : (
-                      <span style={{ color: '#334155' }}>—</span>
+                      <span style={{ color: 'var(--color-text-muted)' }}>—</span>
                     )}
                   </div>
 
-                  <span className="text-center" style={{ color: dominant.color, fontWeight: 700, fontSize: '11px' }}>
+                  <span className="text-center" style={{ ...redOnAlternate(dominant.color, i % 2 === 1), fontWeight: 700, fontSize: '11px' }}>
                     {dominant.label}
                   </span>
                 </div>
@@ -393,9 +399,9 @@ export default function WhalePercentiles() {
                   return (
                     <div
                       className="px-3 pb-1.5 font-mono"
-                      style={{ fontSize: '10px', color: '#475569', borderBottom: '1px solid #0d1520' }}
+                      style={{ fontSize: '10px', color: 'var(--color-text-muted)', borderBottom: '1px solid var(--color-border-row)' }}
                     >
-                      <span style={{ color: '#334155' }}>{tf} →</span>{' '}
+                      <span style={{ color: 'var(--color-text-muted)' }}>{tf} →</span>{' '}
                       <span style={{ color: '#22c55e' }}>🐳{wB} ({formatNumber(vB, 1)} BTC)</span>
                       {' '}
                       <span style={{ color: '#ef4444' }}>🐳{wS} ({formatNumber(vS, 1)} BTC)</span>

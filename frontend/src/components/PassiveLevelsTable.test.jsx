@@ -22,6 +22,12 @@ describe('PassiveLevelsTable preset requests', () => {
     vi.restoreAllMocks()
   })
 
+  it('uses Neural selection chrome for the active preset', () => {
+    global.fetch = vi.fn(async () => ({ ok: false }))
+    render(<PassiveLevelsTable />)
+    expect(screen.getByRole('button', { name: 'MEDIUM' }).getAttribute('style')).toContain('var(--color-primary-wash)')
+  })
+
   it('issues one request for each intentional preset change', async () => {
     const requests = []
     global.fetch = vi.fn(async (url, init) => {

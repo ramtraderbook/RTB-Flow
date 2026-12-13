@@ -72,7 +72,7 @@ function fmtZscore(val) {
 }
 
 function zscoreColor(val) {
-  if (val == null) return '#475569'
+  if (val == null) return 'var(--color-text-muted)'
   if (val >= 2) return '#ef4444'
   if (val >= 1) return '#f59e0b'
   if (val <= -1) return '#3b82f6'
@@ -83,10 +83,10 @@ function zscoreColor(val) {
 
 const TOOLTIP_Z = (
   <div>
-    <div style={{ color: '#a78bfa', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       Z-SCORE — Desviaciones estándar del promedio
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Z = (Vol actual − Avg) / StdDev
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -99,15 +99,15 @@ const TOOLTIP_Z = (
           ['+1 a +2', '#f59e0b', 'Volumen alto. Señales con más peso.'],
           ['> +2.0', '#ef4444', 'Evento significativo. Revisar contexto.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #1e3a5f' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         Z solo mide magnitud, no dirección. Combiná con Delta y CVD para saber si el volumen es comprador o vendedor.
       </div>
     </div>
@@ -116,10 +116,10 @@ const TOOLTIP_Z = (
 
 const TOOLTIP_P = (
   <div>
-    <div style={{ color: '#a78bfa', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       PERCENTIL — Posición vs historia
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       P60 = el 60% de velas históricas tuvieron menos volumen que esta
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -130,15 +130,15 @@ const TOOLTIP_P = (
           ['P > 75',  '#f59e0b', 'Elevado. Participación real. Buenas condiciones.'],
           ['P > 90',  '#ef4444', 'Excepcional. Evento, liquidación o noticia macro.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #1e3a5f' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         El percentil es más honesto que el Z-score para volumen porque la distribución tiene cola derecha larga.
       </div>
     </div>
@@ -147,10 +147,10 @@ const TOOLTIP_P = (
 
 const TOOLTIP_TREND = (
   <div>
-    <div style={{ color: '#a78bfa', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       TREND — Dirección del volumen reciente
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Ratio = SMA corta / SMA larga del volumen en ese TF
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -162,15 +162,15 @@ const TOOLTIP_TREND = (
           ['⬇  DECLINING','#f59e0b', 'Ratio < 0.9 — Volumen bajando.'],
           ['⬇⬇ DRY',      '#ef4444', 'Ratio < 0.7 — Volumen secándose.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #1e3a5f' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         Trend mide momentum del volumen, no del precio. SURGE de volumen sin movimiento de precio = absorción.
       </div>
     </div>
@@ -179,10 +179,10 @@ const TOOLTIP_TREND = (
 
 const TOOLTIP_REGIME = (
   <div>
-    <div style={{ color: '#a78bfa', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       REGIME — Clasificación absoluta del volumen
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Derivado directo del percentil histórico (P)
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -194,15 +194,15 @@ const TOOLTIP_REGIME = (
           ['LOW',       '#3b82f6', 'P 10–24 — Participación baja. Señales débiles.'],
           ['DEAD',      '#64748b', 'P < 10 — Sin participación. No operar scalping.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #1e3a5f' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         Regime = lectura de estado. Trend = dirección. Podés tener DEAD con RISING si el volumen sube pero sigue siendo históricamente bajo.
       </div>
     </div>
@@ -236,7 +236,7 @@ function ColumnTooltip({ label, content, align = 'right' }) {
       onMouseEnter={show}
       onMouseLeave={() => setVisible(false)}
     >
-      <span style={{ borderBottom: '1px dashed #475569', paddingBottom: 1 }}>{label}</span>
+      <span style={{ borderBottom: '1px dashed var(--color-border-strong)', paddingBottom: 1 }}>{label}</span>
       {visible && createPortal(
         <div
           style={{
@@ -244,12 +244,12 @@ function ColumnTooltip({ label, content, align = 'right' }) {
             top: coords.top,
             left: coords.left,
             zIndex: 99999,
-            backgroundColor: '#0f1b2d',
-            border: '1px solid #1e3a5f',
+            backgroundColor: 'var(--color-panel)',
+            border: '1px solid var(--color-border)',
             borderRadius: 6,
             padding: '10px 12px',
             width: 310,
-            boxShadow: '0 8px 32px rgba(0,0,0,0.8)',
+            boxShadow: '0 8px 32px var(--color-panel-alt)',
             pointerEvents: 'none',
             fontFamily: 'monospace',
             fontSize: '0.7rem',
@@ -285,7 +285,7 @@ export default function VolumeAnalysisTable() {
       {/* Header */}
       <div className="px-4 py-2 flex items-center justify-between border-b border-border">
         <div className="flex items-center gap-2">
-          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#a78bfa' }} />
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
           <span className="text-sm font-semibold tracking-widest text-fg-dim">
             VOLUME ANALYSIS
           </span>
@@ -324,22 +324,22 @@ export default function VolumeAnalysisTable() {
             className="grid px-3 py-1 items-center"
             style={{
               gridTemplateColumns: '2.5fr 3fr 3fr 2fr 1.5fr 2fr 3fr',
-              borderBottom: '1px solid #0d1520',
+              borderBottom: '1px solid var(--color-border-row)',
               backgroundColor: unusual ? 'rgba(239,68,68,0.08)' : 'transparent',
             }}
           >
             <span style={{ color: tfColor(tf), fontWeight: 600 }}>
               {tf}
               {lookback && (
-                <span style={{ color: '#334155', fontSize: '0.6rem', marginLeft: '2px' }}>
+                <span style={{ color: 'var(--color-text-muted)', fontSize: '0.6rem', marginLeft: '2px' }}>
                   {lookback}
                 </span>
               )}
             </span>
-            <span className="text-right" style={{ color: unusual ? '#ef4444' : '#e2e8f0' }}>
+            <span className="text-right" style={{ color: unusual ? '#ef4444' : 'var(--color-text)' }}>
               {fmtVol(volume)}{unusual ? ' !' : ''}
             </span>
-            <span className="text-right" style={{ color: '#64748b' }}>{fmtVol(avg)}</span>
+            <span className="text-right" style={{ color: 'var(--color-text-muted)' }}>{fmtVol(avg)}</span>
             <span className="text-right" style={{ color: zscoreColor(zscore) }}>
               {fmtZscore(zscore)}
             </span>

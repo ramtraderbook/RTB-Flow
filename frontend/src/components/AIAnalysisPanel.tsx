@@ -72,7 +72,7 @@ const SECTION_COLOR = {
 // ── Componentes internos ──────────────────────────────────────────────────────
 
 function DirectionBadge({ direction }) {
-  if (!direction) return <span style={{ color: '#475569' }}>N/D</span>
+  if (!direction) return <span style={{ color: 'var(--color-text-muted)' }}>N/D</span>
   const cfg = {
     LARGOS: { bg: '#052e16', color: '#22c55e', icon: '▲', label: 'LARGOS' },
     CORTOS: { bg: '#2d0a0a', color: '#f43f5e', icon: '▼', label: 'CORTOS' },
@@ -107,9 +107,9 @@ function CopyButton({ text }) {
       onClick={handleCopy}
       className="text-xs px-2 py-0.5 rounded transition-colors"
       style={{
-        backgroundColor: copied ? '#052e16' : '#1e293b',
-        color: copied ? '#22c55e' : '#94a3b8',
-        border: '1px solid ' + (copied ? '#22c55e' : '#334155'),
+        backgroundColor: copied ? '#052e16' : 'var(--color-surface-3)',
+        color: copied ? '#22c55e' : 'var(--color-text-secondary)',
+        border: '1px solid ' + (copied ? '#22c55e' : 'var(--color-border-strong)'),
       }}
     >
       {copied ? '✓ Copiado' : '📋 Copiar'}
@@ -127,7 +127,7 @@ function renderInlineBold(text, keyPrefix) {
   return parts.map((part, i) => {
     if (part.startsWith('**') && part.endsWith('**')) {
       return (
-        <strong key={`${keyPrefix}-b${i}`} style={{ color: '#e2e8f0', fontWeight: 700 }}>
+        <strong key={`${keyPrefix}-b${i}`} style={{ color: 'var(--color-text)', fontWeight: 700 }}>
           {part.slice(2, -2)}
         </strong>
       )
@@ -148,7 +148,7 @@ function MarkdownLite({ text }) {
           const content = trimmed.replace(/^[-•]\s+/, '')
           return (
             <div key={`l${i}`} style={{ display: 'flex', gap: '6px', paddingLeft: '4px' }}>
-              <span style={{ color: '#3b82f6' }}>›</span>
+              <span style={{ color: 'var(--color-focus-ring)' }}>›</span>
               <span>{renderInlineBold(content, `l${i}`)}</span>
             </div>
           )
@@ -176,7 +176,7 @@ function Accordion({ title, children, defaultOpen = false, markdown = false }) {
         <div
           className="px-4 py-3 font-mono text-xs overflow-x-auto bg-panel-alt"
           style={{
-            color: '#cbd5e1',
+            color: 'var(--color-text-secondary)',
             lineHeight: '1.6',
             whiteSpace: markdown ? 'normal' : 'pre-wrap',
           }}
@@ -258,7 +258,7 @@ function TweetPanel({ tweets, parseWarnings }) {
   const activeWarning = tweetWarnings.find((w) => w.detail?.version === active)
 
   const getLengthColor = (key, length) => {
-    if (!length) return '#475569'
+    if (!length) return 'var(--color-text-muted)'
     const [min, max] = limits[key]
     if (length >= min && length <= max) return '#22c55e'
     return '#ef4444'
@@ -276,9 +276,9 @@ function TweetPanel({ tweets, parseWarnings }) {
               onClick={() => setActive(t.key)}
               className="px-3 py-1 rounded text-xs font-mono transition-colors relative"
               style={{
-                backgroundColor: active === t.key ? '#1e3a5f' : '#1e293b',
-                color: active === t.key ? '#3b82f6' : '#64748b',
-                border: '1px solid ' + (active === t.key ? '#3b82f6' : hasWarning ? '#ef444460' : '#334155'),
+                backgroundColor: active === t.key ? 'var(--color-primary-wash)' : 'var(--color-surface-3)',
+                color: active === t.key ? 'var(--color-focus-ring)' : 'var(--color-text-muted)',
+                border: '1px solid ' + (active === t.key ? 'var(--color-primary)' : hasWarning ? '#ef444460' : 'var(--color-border-strong)'),
               }}
             >
               {t.label}
@@ -301,9 +301,9 @@ function TweetPanel({ tweets, parseWarnings }) {
       {/* Tweet content */}
       <div
         className="rounded p-3 font-mono text-xs whitespace-pre-wrap"
-        style={{ backgroundColor: '#0d1117', border: '1px solid #1e3a5f', color: '#cbd5e1', lineHeight: '1.6', minHeight: '80px' }}
+        style={{ backgroundColor: 'var(--color-panel-alt)', border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)', lineHeight: '1.6', minHeight: '80px' }}
       >
-        {currentTweet || <span style={{ color: '#334155' }}>Sin contenido para esta versión.</span>}
+        {currentTweet || <span style={{ color: 'var(--color-text-muted)' }}>Sin contenido para esta versión.</span>}
       </div>
 
       {/* Footer */}
@@ -372,7 +372,7 @@ function ExecutiveSummary({ executive }) {
   return (
     <div
       className="rounded p-4 mb-4"
-      style={{ backgroundColor: '#0a0f1a', border: '1px solid #1e3a5f' }}
+      style={{ backgroundColor: 'var(--color-panel-alt)', border: '1px solid var(--color-border)' }}
     >
       {/* Señal */}
       <div className="mb-3">
@@ -407,7 +407,7 @@ function ExecRow({ label, value, children }: { label: any; value?: any; children
     <>
       <span className="py-0.5 font-semibold text-fg-muted">{label}</span>
       <span className="py-0.5 text-fg-dim">
-        {children || value || <span style={{ color: '#334155' }}>N/D</span>}
+        {children || value || <span style={{ color: 'var(--color-text-muted)' }}>N/D</span>}
       </span>
     </>
   )
@@ -442,9 +442,9 @@ function EvidenceChip({ block, onClick, lab, dataUiUrl }) {
         lineHeight: '1.4',
         backgroundColor: isClickable
           ? `${color}12`
-          : '#1e293b',
-        border: `1px solid ${isClickable ? color + '40' : '#334155'}`,
-        color: isClickable ? color : '#475569',
+          : 'var(--color-surface-3)',
+        border: `1px solid ${isClickable ? color + '40' : 'var(--color-border-strong)'}`,
+        color: isClickable ? color : 'var(--color-text-muted)',
         cursor: isClickable ? 'pointer' : 'default',
         transition: 'background-color 0.15s, border-color 0.15s',
         textAlign: 'left',
@@ -557,7 +557,7 @@ function EvidenceBlocks({ blocks, navigate }) {
           </span>
           <span
             className="text-xs font-mono px-2 py-0.5 rounded text-fg-muted border border-border"
-            style={{ backgroundColor: '#0f172a' }}
+            style={{ backgroundColor: 'var(--color-panel-alt)' }}
           >
             {sections} secciones
           </span>
@@ -594,10 +594,12 @@ function EvidenceBlocks({ blocks, navigate }) {
 
           {/* Footer info */}
           <div className="mt-3 pt-2 border-t border-border">
-            <p style={{ fontSize: '10px', color: '#334155', fontFamily: 'monospace' }}>
+            <p style={{ fontSize: '10px', color: 'var(--color-text-muted)', fontFamily: 'monospace' }}>
               {total} indicadores enviados a Claude en este análisis.
               Los no verificables ({total - verifiable}) están disponibles via{' '}
               <code className="text-fg-muted">GET /api/analysis/snapshot</code>.
+
+[671 more lines in file. Use offset=601 to continue.]
             </p>
           </div>
         </div>
@@ -651,13 +653,13 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
     return (
       <div className="flex flex-col items-center justify-center py-16 gap-3">
         <span style={{ fontSize: '40px' }}>🗂️</span>
-        <p className="text-sm text-center" style={{ color: '#334155', maxWidth: '280px' }}>
+        <p className="text-sm text-center" style={{ color: 'var(--color-text-muted)', maxWidth: '280px' }}>
           Sin análisis en el historial. Genera el primero con el botón <strong className="text-fg-muted">Generar Análisis</strong>.
         </p>
         <button
           onClick={onBack}
           className="mt-2 text-xs px-3 py-1.5 rounded"
-          style={{ backgroundColor: '#1e293b', color: '#64748b', border: '1px solid #334155' }}
+          style={{ backgroundColor: 'var(--color-surface-3)', color: 'var(--color-text-muted)', border: '1px solid var(--color-border-strong)' }}
         >
           ← Volver
         </button>
@@ -671,7 +673,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
         <span className="text-sm font-semibold text-fg-dim">
           🗂️ Historial de Análisis
         </span>
-        <span className="text-xs font-mono px-2 py-0.5 rounded text-fg-muted border border-border" style={{ backgroundColor: '#0f172a' }}>
+        <span className="text-xs font-mono px-2 py-0.5 rounded text-fg-muted border border-border" style={{ backgroundColor: 'var(--color-panel-alt)' }}>
           {history.length} / 10
         </span>
       </div>
@@ -706,12 +708,12 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
                     >
                       {cfg.label}
                     </span>
-                    {!isLast && <span style={{ color: '#1e293b', fontSize: '10px' }}>→</span>}
+                    {!isLast && <span style={{ color: 'var(--color-surface-3)', fontSize: '10px' }}>→</span>}
                   </div>
                 )
               })}
               {history.length > 5 && (
-                <span className="text-xs font-mono" style={{ color: '#334155' }}>+{history.length - 5} más</span>
+                <span className="text-xs font-mono" style={{ color: 'var(--color-text-muted)' }}>+{history.length - 5} más</span>
               )}
             </div>
           </div>
@@ -733,12 +735,12 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
             onClick={() => onLoad(idx)}
             className="w-full text-left rounded p-3 transition-colors bg-panel border border-border"
             onMouseEnter={(e) => {
-              e.currentTarget.style.backgroundColor = '#1a2332'
-              e.currentTarget.style.borderColor = '#3b82f650'
+              e.currentTarget.style.backgroundColor = 'var(--color-row-alt)'
+              e.currentTarget.style.borderColor = 'var(--color-primary)'
             }}
             onMouseLeave={(e) => {
-              e.currentTarget.style.backgroundColor = '#111827'
-              e.currentTarget.style.borderColor = '#1e293b'
+              e.currentTarget.style.backgroundColor = 'var(--color-panel)'
+              e.currentTarget.style.borderColor = 'var(--color-border)'
             }}
           >
             {/* Fila 1: timestamp + dirección + confianza */}
@@ -747,7 +749,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
                 #{idx + 1} · {fmtDateTime(item.generated_at)}
               </span>
               <div className="flex items-center gap-2">
-                <span className="text-xs font-mono px-1.5 rounded" style={{ backgroundColor: `${confColor}15`, color: confColor, border: `1px solid ${confColor}30` }}>
+                <span className="text-xs font-mono px-1.5 rounded" style={{ backgroundColor: `${confColor}15`, color: confColor === '#ef4444' ? 'var(--color-text)' : confColor, border: `1px solid ${confColor === '#ef4444' ? confColor : confColor + '30'}` }}>
                   {conf}
                 </span>
                 <DirectionDot direction={exec.direction} />
@@ -756,24 +758,24 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
 
             {/* Fila 2: señal / trade_signal */}
             {signalClean ? (
-              <p className="text-xs font-mono" style={{ color: '#64748b', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>
+              <p className="text-xs font-mono" style={{ color: 'var(--color-text-muted)', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>
                 {signal.startsWith('🔍') ? '🔍' : '⚠️'} {signalClean.length > 80 ? signalClean.slice(0, 78) + '…' : signalClean}
               </p>
             ) : (
-              <p className="text-xs" style={{ color: '#334155' }}>Sin señal</p>
+              <p className="text-xs" style={{ color: 'var(--color-text-muted)' }}>Sin señal</p>
             )}
 
             {/* Fila 3: sesgos */}
             {(exec.sesgo_corto || exec.sesgo_largo) && (
               <div className="flex gap-3 mt-1">
                 {exec.sesgo_corto && (
-                  <span className="text-xs font-mono" style={{ color: '#334155' }}>
-                    CP: <span style={{ color: '#64748b' }}>{exec.sesgo_corto.slice(0, 30)}{exec.sesgo_corto.length > 30 ? '…' : ''}</span>
+                  <span className="text-xs font-mono" style={{ color: 'var(--color-text-muted)' }}>
+                    CP: <span style={{ color: 'var(--color-text-muted)' }}>{exec.sesgo_corto.slice(0, 30)}{exec.sesgo_corto.length > 30 ? '…' : ''}</span>
                   </span>
                 )}
                 {exec.sesgo_largo && (
-                  <span className="text-xs font-mono" style={{ color: '#334155' }}>
-                    LP: <span style={{ color: '#64748b' }}>{exec.sesgo_largo.slice(0, 30)}{exec.sesgo_largo.length > 30 ? '…' : ''}</span>
+                  <span className="text-xs font-mono" style={{ color: 'var(--color-text-muted)' }}>
+                    LP: <span style={{ color: 'var(--color-text-muted)' }}>{exec.sesgo_largo.slice(0, 30)}{exec.sesgo_largo.length > 30 ? '…' : ''}</span>
                   </span>
                 )}
               </div>
@@ -782,11 +784,11 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
             {/* Fila 4: modelo + tokens + costo */}
             {usage.model && (
               <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                <span className="text-xs font-mono px-1.5 py-0.5 rounded" style={{ backgroundColor: '#0f172a', color: '#3b82f6', border: '1px solid #1e3a5f' }}>
+                <span className="text-xs font-mono px-1.5 py-0.5 rounded" style={{ backgroundColor: 'var(--color-panel-alt)', color: 'var(--color-focus-ring)', border: '1px solid var(--color-border)' }}>
                   {usage.model.replace('claude-', 'C-').replace('gemini-', 'G-').replace('gpt-', 'GPT-')}
                 </span>
                 {usage.input_tokens != null && (
-                  <span className="text-xs font-mono" style={{ color: '#334155' }}>
+                  <span className="text-xs font-mono" style={{ color: 'var(--color-text-muted)' }}>
                     ↑{usage.input_tokens.toLocaleString('es-AR')} ↓{(usage.output_tokens || 0).toLocaleString('es-AR')} tok
                   </span>
                 )}
@@ -796,7 +798,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
                   </span>
                 )}
                 {usage.latency_ms != null && (
-                  <span className="text-xs font-mono" style={{ color: '#1e3a5f' }}>
+                  <span className="text-xs font-mono" style={{ color: 'var(--color-text-muted)' }}>
                     {(usage.latency_ms / 1000).toFixed(1)}s
                   </span>
                 )}
@@ -883,15 +885,15 @@ export default function AIAnalysisPanel() {
   return (
     <div
       className="flex flex-col h-full overflow-y-auto text-fg"
-      style={{ backgroundColor: '#0a0e17' }}
+      style={{ backgroundColor: 'var(--color-bg)' }}
     >
       {/* ── HEADER ─────────────────────────────────────────────────────── */}
       <div
         className="flex items-center justify-between px-5 py-3 sticky top-0 z-10 border-b border-border"
-        style={{ backgroundColor: '#0d1320' }}
+        style={{ backgroundColor: 'var(--color-panel)' }}
       >
         <div className="flex items-center gap-3">
-          <div className="w-1.5 h-5 rounded" style={{ backgroundColor: '#3b82f6' }} />
+          <div className="w-1.5 h-5 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
           <span className="font-semibold tracking-widest text-sm text-fg-dim">
             🤖 AI ANALYSIS ENGINE
           </span>
@@ -919,9 +921,9 @@ export default function AIAnalysisPanel() {
             onClick={() => setView((v) => v === VIEWS.HISTORY ? VIEWS.CURRENT : VIEWS.HISTORY)}
             className="flex items-center gap-1 text-xs px-2.5 py-1 rounded transition-colors"
             style={{
-              backgroundColor: view === VIEWS.HISTORY ? '#1e3a5f' : '#1e293b',
-              color: view === VIEWS.HISTORY ? '#3b82f6' : '#64748b',
-              border: '1px solid ' + (view === VIEWS.HISTORY ? '#3b82f6' : '#334155'),
+              backgroundColor: view === VIEWS.HISTORY ? 'var(--color-primary-wash)' : 'var(--color-surface-3)',
+              color: view === VIEWS.HISTORY ? 'var(--color-focus-ring)' : 'var(--color-text-muted)',
+              border: '1px solid ' + (view === VIEWS.HISTORY ? 'var(--color-primary)' : 'var(--color-border-strong)'),
             }}
             title="Historial de análisis"
           >
@@ -936,7 +938,7 @@ export default function AIAnalysisPanel() {
       {/* ── READ-ONLY DISCLAIMER ──────────────────────────────────────── */}
       <div
         className="flex items-center gap-2 px-5 py-1.5"
-        style={{ backgroundColor: '#0a0f1a', borderBottom: '1px solid #1e293b20' }}
+        style={{ backgroundColor: 'var(--color-panel-alt)', borderBottom: '1px solid var(--color-border-row)' }}
       >
         <span className="text-fg-muted" style={{ fontSize: '10px', fontFamily: 'monospace' }}>
           Lectura personal · No automatiza señales ni ejecución
@@ -954,13 +956,13 @@ export default function AIAnalysisPanel() {
       )}
 
       {/* ── CONTROLES — siempre visibles (independiente de la vista) ────── */}
-      <div className="flex flex-col gap-3 px-5 pt-4 pb-2" style={{ borderTop: view === VIEWS.HISTORY ? '1px solid #1e293b' : 'none', marginTop: view === VIEWS.HISTORY ? 'auto' : '0' }}>
+      <div className="flex flex-col gap-3 px-5 pt-4 pb-2" style={{ borderTop: view === VIEWS.HISTORY ? '1px solid var(--color-border)' : 'none', marginTop: view === VIEWS.HISTORY ? 'auto' : '0' }}>
         <div>
           <div className="flex items-end justify-between mb-1">
             <label className="text-xs font-semibold text-fg-muted">
               Contexto adicional (opcional)
             </label>
-            <span className="text-xs font-mono" style={{ color: '#334155' }}>
+            <span className="text-xs font-mono" style={{ color: 'var(--color-text-muted)' }}>
               {userContext.length}/500
             </span>
           </div>
@@ -978,7 +980,7 @@ export default function AIAnalysisPanel() {
             <div className="flex gap-2 mt-2 items-end flex-wrap">
               {/* Modelo */}
               <div className="flex flex-col gap-1 flex-1" style={{ minWidth: '180px' }}>
-                <label className="text-xs" style={{ color: '#334155' }}>Modelo</label>
+                <label className="text-xs" style={{ color: 'var(--color-text-muted)' }}>Modelo</label>
                 <select
                   value={selectedModel || ''}
                   onChange={(e) => handleSelectModel(e.target.value)}
@@ -994,7 +996,7 @@ export default function AIAnalysisPanel() {
               {/* Temperatura — oculta para modelos de razonamiento que la descartan */}
               {models.find((m) => m.id === selectedModel)?.supports_temperature === false ? (
                 <div className="flex flex-col gap-1" style={{ minWidth: '120px' }}>
-                  <label className="text-xs" style={{ color: '#334155' }}>Temp</label>
+                  <label className="text-xs" style={{ color: 'var(--color-text-muted)' }}>Temp</label>
                   <span
                     className="text-xs font-mono text-fg-muted"
                     style={{ paddingTop: '4px' }}
@@ -1006,7 +1008,7 @@ export default function AIAnalysisPanel() {
               ) : (
                 <div className="flex flex-col gap-1" style={{ minWidth: '120px' }}>
                   <div className="flex items-center justify-between">
-                    <label className="text-xs" style={{ color: '#334155' }}>Temp</label>
+                    <label className="text-xs" style={{ color: 'var(--color-text-muted)' }}>Temp</label>
                     <span
                       className="text-xs font-mono text-fg-muted"
                       title={models.find((m) => m.id === selectedModel)?.temp_note || ''}
@@ -1024,7 +1026,7 @@ export default function AIAnalysisPanel() {
                     step="0.1"
                     value={selectedTemperature ?? 0.5}
                     onChange={(e) => setSelectedTemperature(parseFloat(e.target.value))}
-                    style={{ accentColor: '#3b82f6', width: '100%', cursor: 'pointer' }}
+                    style={{ accentColor: 'var(--color-primary)', width: '100%', cursor: 'pointer' }}
                     title={models.find((m) => m.id === selectedModel)?.temp_note || ''}
                   />
                 </div>
@@ -1047,11 +1049,11 @@ export default function AIAnalysisPanel() {
             const m = models.find((x) => x.id === selectedModel)
             if (!m) return null
             return (
-              <p className="mt-1 text-xs font-mono" style={{ color: '#334155' }}>
+              <p className="mt-1 text-xs font-mono" style={{ color: 'var(--color-text-muted)' }}>
                 ~${((m.input_cost * 3 + m.output_cost * 2) / 1000).toFixed(4)} USD estimado
                 · ctx {(m.context_window / 1000).toFixed(0)}K tokens
                 {m.temp_note ? (
-                  <span style={{ color: '#1e3a5f', marginLeft: '6px' }} title={m.temp_note}>ⓘ {m.temp_note.slice(0, 50)}{m.temp_note.length > 50 ? '…' : ''}</span>
+                  <span style={{ color: 'var(--color-text-muted)', marginLeft: '6px' }} title={m.temp_note}>ⓘ {m.temp_note.slice(0, 50)}{m.temp_note.length > 50 ? '…' : ''}</span>
                 ) : null}
               </p>
             )
@@ -1063,8 +1065,8 @@ export default function AIAnalysisPanel() {
               disabled={btnDisabled}
               className="flex items-center gap-2 px-4 py-2 rounded text-sm font-semibold transition-colors"
               style={{
-                backgroundColor: btnDisabled ? '#1e293b' : '#1d4ed8',
-                color: btnDisabled ? '#475569' : '#e2e8f0',
+                backgroundColor: btnDisabled ? 'var(--color-surface-3)' : 'var(--color-primary)',
+                color: btnDisabled ? 'var(--color-text-muted)' : 'var(--color-text)',
                 cursor: btnDisabled ? 'not-allowed' : 'pointer',
               }}
             >
@@ -1084,9 +1086,9 @@ export default function AIAnalysisPanel() {
                 ? 'Memoria activa: el modelo verá el resumen del análisis anterior'
                 : 'Memoria desactivada: cada análisis empieza desde cero'}
               style={{
-                backgroundColor: useMemory ? '#0a2a20' : '#1e293b',
-                color: useMemory ? '#34d399' : '#475569',
-                border: '1px solid ' + (useMemory ? '#34d39960' : '#334155'),
+                backgroundColor: useMemory ? 'var(--color-primary-wash)' : 'var(--color-surface-3)',
+                color: useMemory ? 'var(--color-focus-ring)' : 'var(--color-text-muted)',
+                border: '1px solid ' + (useMemory ? 'var(--color-primary)' : 'var(--color-border-strong)'),
               }}
             >
               {useMemory ? '🧠' : '🔲'} Memoria
@@ -1106,7 +1108,7 @@ export default function AIAnalysisPanel() {
               <button
                 onClick={clearAnalysis}
                 className="px-3 py-2 rounded text-xs transition-colors text-fg-muted"
-                style={{ backgroundColor: '#1e293b', border: '1px solid #334155' }}
+                style={{ backgroundColor: 'var(--color-surface-3)', border: '1px solid var(--color-border-strong)' }}
               >
                 Limpiar
               </button>
@@ -1123,7 +1125,7 @@ export default function AIAnalysisPanel() {
         {!analysis && !isLoading && !error && (
           <div className="flex flex-col items-center justify-center py-16 gap-3">
             <span style={{ fontSize: '48px' }}>📈</span>
-            <p className="text-sm text-center" style={{ color: '#334155', maxWidth: '300px' }}>
+            <p className="text-sm text-center" style={{ color: 'var(--color-text-muted)', maxWidth: '300px' }}>
               Sin análisis previo. Añade contexto opcional y haz clic en <strong className="text-fg-muted">Generar Análisis</strong>.
             </p>
           </div>
@@ -1138,7 +1140,7 @@ export default function AIAnalysisPanel() {
                 className="rounded h-12 bg-panel"
               />
             ))}
-            <p className="text-center text-xs" style={{ color: '#334155' }}>
+            <p className="text-center text-xs" style={{ color: 'var(--color-text-muted)' }}>
               Consultando a Claude... puede tardar 30-40 segundos
             </p>
           </div>
@@ -1160,7 +1162,7 @@ export default function AIAnalysisPanel() {
                 <button
                   onClick={() => loadHistoryItem(0)}
                   className="text-xs px-2 py-0.5 rounded"
-                  style={{ backgroundColor: '#1e293b', color: '#64748b', border: '1px solid #334155' }}
+                  style={{ backgroundColor: 'var(--color-surface-3)', color: 'var(--color-text-muted)', border: '1px solid var(--color-border-strong)' }}
                 >
                   Ver el más reciente
                 </button>
