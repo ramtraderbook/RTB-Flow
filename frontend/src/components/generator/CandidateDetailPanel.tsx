@@ -128,7 +128,7 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
       <section className="gen-detail-card" aria-label="Replay Nautilus (fresco)">
         <h3>Replay Nautilus (fresco)</h3>
         {candidate && <div className="gen-detail-evidence">
-          <div>PF Replay: <strong>{replayMetrics?.profit_factor == null ? 'Sin datos' : fmtRatio(replayMetrics.profit_factor)}</strong></div>
+          <div>PF Replay: <strong>{replayMetrics?.profit_factor == null ? '—' : fmtRatio(replayMetrics.profit_factor)}</strong></div>
           <div>Trades Replay: <strong>{candidate.replay_trades ?? 'Sin datos'}</strong></div>
           <div>PF ajustado por costes / haircut: <strong>{replayMetrics?.profit_factor_haircut == null ? 'Sin datos' : fmtRatio(replayMetrics.profit_factor_haircut)}</strong></div>
           <div>Ventana de diseño: {windowLabel(designWindow)}</div>
@@ -137,7 +137,7 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
         </div>}
         <ReplayApprovalPanel strategyId={validIdentity ? strategyId : null} runId={validIdentity ? detail.run_id : null} initialApproval={approval} />
       </section>
-      {risk ? <SearchRiskCard risk={risk} /> : <div>Riesgo de búsqueda: Sin datos.</div>}
+      {risk ? <SearchRiskCard risk={risk} /> : <div>Riesgo de búsqueda: sin evidencia disponible.</div>}
       </div>
       {showDetails && <div role="tabpanel" id="candidate-panel-2" aria-labelledby="candidate-tab-2" hidden={tab !== 2}><button type="button" onClick={() => navigator.clipboard.writeText(detail.yaml_content ?? '')} disabled={!detail.yaml_content}>Copiar</button> <button type="button" onClick={() => downloadYaml(strategyId, detail.strategy_name)}>Descargar YAML</button><pre>{detail.yaml_content || 'Sin datos'}</pre></div>}
       {research?.id === String(strategyId) && <section aria-label="Registro de investigación">
