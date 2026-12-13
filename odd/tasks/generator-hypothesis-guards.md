@@ -24,7 +24,12 @@ L4 modifica únicamente el Replay Fresh acotado mediante precalentamiento opt-in
 | T7a | S1 | writer: precalentamiento de 14 días en el Fresh acotado (L4) | `1e5154c3` |
 | T7b | S1, S4 | writer: warmup por clave y bloqueo previo de lo que necesite más de 21 días (L4) | `e2290896` |
 | T7c | S1, S4 | writer: preflight y admisión exigen OI también en los 14 días de precalentamiento (L5) | `81df3175` |
-| T8 | S1–S5 | verify independiente + regresión amplia | verificado (L7–L9); commit documental final pendiente |
+| T8 | S1–S5 | verify independiente + regresión amplia | verificado; tracker a10c6587 |
+| T9 | S1 | writer: recibo Fresh — checkpoints diarios del precalentamiento y señal exacta en el límite (JD-A-003, JD-B-006) | — |
+| T10 | S3 | writer: abstención en reparación semántica y respuestas truncadas (JD-A-006, JD-B-002) | — |
+| T11 | S2, S4 | writer: composición — espacios en patrones, prohibición total, prohibidos en salidas (JD-B-003, JD-A-007, JD-B-005) | — |
+| T12 | S2, S5 | writer frontend: diversidad visible en Milestone y patrones sin líneas vacías (JD-A-008, JD-B-007) | — |
+| T13 | S1–S5 | verify: Replay real 14+7 de #3405/#3387 y regresión final | — |
 
 ## Log
 
@@ -55,3 +60,5 @@ L4 modifica únicamente el Replay Fresh acotado mediante precalentamiento opt-in
 - **L8** (regresión): T5: 17 tests backend focalizados, 19 relacionados y 6 UI, incluyendo el POST final con mock real. Classic LONG sin preflight de composición y prompt idéntico a `f3a51a87`. Generator amplio job-1: 2.970 pass / 13 failed / 1 skip por `requests` ausente en el entorno Nautilus; job-2 con Python que incluye `requests`: 2.983 pass / 1 skip. Nautilus PR gate: `GATE_PASS`, 189 pass / 1 skip / 18 deselected; divergencia informativa 16,46%, no paridad live. Además, 47 focalizados y 25 CLI/recibo verificados por el coordinador.
 - **L9** (límites, estado previo a L10): sin tape de producción, build de aplicación, suite Nautilus completa, llamadas pagas ni deployment; ACL de RDD desconocida y sin cambios. Los commits locales de las unidades siguen pendientes. Esta actualización es sólo documentación: excepción test-first por no cambiar comportamiento; verificación estructural con `git diff --check HEAD -- odd/tasks/generator-hypothesis-guards.md`.
 - **L10** (cierre local, coordinador): las ocho unidades T2–T7c fueron committeadas y verificadas contra sus árboles; hashes en la tabla. T4 tiene 517 líneas de diff y T7a 706: ambas son unidades cohesivas que conservan tests y documentación junto al comportamiento. T1 es el diagnóstico de L3; T8 queda para el commit documental final, sin hash autorreferencial. Sin publicación.
+- **L11** (Judgment Day, coordinador): dos jueces ciegos sobre f3a51a87..7409c205. Ronda 1 corrigió 5 críticos (JD-A-001 recibo sin fills nativos, JD-A-002 fills/señales fuera del holdout, JD-A-004 `timeframe: null`, JD-A-005 stop anidado en `exit_config`, JD-B-001 abstención en Milestone descartaba candidatas) en `96a2312a`; ambos jueces 5/5 `verified`. Composición persistida contradictoria → HTTP 400 en `7409c205`. Verificación final sobre `96a2312a`: Nautilus amplio 1.924 aprobadas/21 omitidas, Vitest 1.549/1.549, Generator 2.986/1 omitida, gate PR `GATE_PASS` 189/1/18. Replay real sin precalentamiento reproduce el original: #3405 y #3387 0 señales, #3389 4 trades.
+- **L12** (pedido del owner, verbatim): «ok, continua!! solucionemos los problemas, para que el modulo generato quede 100% funcional+» ⇒ se corrigen también las 9 advertencias y sugerencias de Judgment Day (T9–T12). Decisión del coordinador derivada de L12 y de S2 («independientes de la obediencia del LLM»): las prohibiciones de composición pasan a cubrir también condiciones de salida y stops con indicador (JD-B-005), ampliando L2.
