@@ -27,6 +27,14 @@ La estimación realista de preflight usa la tarifa base del modelo primario y un
 
 Una regla requerida es efectiva si coincide con una condición requerida o si `min_required` supera la cantidad de opcionales que no coinciden con esa regla: así toda combinación válida incluye al menos una coincidencia. El control determinístico rechaza con capa `composition` después del parse y antes de Cribado, tanto en classic como milestone. El feedback identifica cada regla y hasta cinco claves compatibles ordenadas del catálogo expuesto en esa iteración; si la exposición está vacía usa el catálogo permitido del run. Si no encuentra claves informa «sin claves compatibles»; para patrones prohibidos lista las claves infractoras. No cambia los gates financieros ni concede aprobación.
 
+### Viabilidad de composición
+
+En Classic y Milestone, el preflight comprueba las reglas contra el catálogo efectivo del run, considerando módulos permitidos, exclusiones, cobertura histórica y compatibilidad Nautilus. Si una regla no tiene claves compatibles, responde `ready=false` y enumera los errores en `launch.config_errors`. La admisión y el reintento escalonado también comprueban la viabilidad y rechazan con HTTP 400 antes de persistir, lanzar procesos o llamar al proveedor. Los mensajes son:
+
+- `La regla required_modules: {module} no tiene claves permitidas en el catálogo efectivo`
+- `La regla required_indicator_patterns: {pattern} no coincide con claves del catálogo efectivo`
+- `La regla required_modules: {module} queda sin claves por forbidden_indicator_patterns: {patterns}`
+
 La validación de la API responde HTTP 422 para reglas mal formadas con estos mensajes (`{field}` identifica cualquiera de las tres listas):
 
 - `composition.{field} no admite valores vacíos`

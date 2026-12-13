@@ -3086,8 +3086,8 @@ def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exc
     return excluded
 
 
-def _preflight_prompt_tokens(body):
-    """Measure the worker's first prompt without creating a run or provider."""
+def _preflight_prompt_builder(body, lane=None, *, windows=None):
+    """Build the same effective catalog used by admission, without persistence."""
     from backend.generator.llm_designer.prompt_builder import PromptBuilder
     run = _build_llm_run_config(body, "llm_preflight")
     request = body.strategy_request
@@ -3110,9 +3110,32 @@ def _preflight_prompt_tokens(body):
     use_nautilus = request.execution_constraints.use_nautilus if request is not None else body.use_nautilus
     if not isinstance(getattr(_engine, "data_dir", None), (str, Path)):
         raise RuntimeError("Directorio de datos del catálogo no disponible")
+    if lane == 'milestone':
+        from datetime import date
+        from backend.generator.fresh_window import split_design_holdout_window
+        if windows is None:
+            design, holdout = split_design_holdout_window(date.fromisoformat(run.date_from), date.fromisoformat(run.date_to))
+            windows = {'design_window': {'date_from': design[0].isoformat(), 'date_to': design[1].isoformat()},
+                       'holdout_window': {'date_from': holdout[0].isoformat(), 'date_to': holdout[1].isoformat()}}
+        run.design_window = windows['design_window']
+        run.holdout_window = windows['holdout_window']
+        run.date_from, run.date_to = run.design_window['date_from'], run.design_window['date_to']
     _populate_runtime_catalog(run, _engine, use_nautilus)
-    prompt = PromptBuilder(run, _build_designer_config(body), use_nautilus=use_nautilus,
-                           strategy_intent=intent).build_request(1, [])
+    return PromptBuilder(run, _build_designer_config(body), use_nautilus=use_nautilus,
+                         strategy_intent=intent)
+
+
+def _composition_problems(run, builder):
+    from backend.generator.composition_viability import check_viability
+    from backend.generator.llm_designer.composition import CompositionRules
+    if run.composition is None:
+        return []
+    return check_viability(CompositionRules.from_dict(run.composition), builder._get_allowed_catalog())
+
+
+def _preflight_prompt_tokens(body):
+    """Measure the worker's first prompt without creating a run or provider."""
+    prompt = _preflight_prompt_builder(body).build_request(1, [])
     # All providers use the same local len(text) / 4 approximation.
     return max(1, (len(prompt.system_prompt) + sum(len(m.content) for m in prompt.messages)) // 4)
 
@@ -3318,6 +3341,12 @@ def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
         text = "; ".join(extra)
         cost["note"] += " " + text[0].upper() + text[1:] + "."
     launch = _preflight_launch_checks(body)
+    if body.run_config.composition is not None and not split_error:
+        try:
+            builder = _preflight_prompt_builder(body, lane, windows=windows if lane == 'milestone' else None)
+            launch['config_errors'].extend(p['message_es'] for p in _composition_problems(builder._run, builder))
+        except (ValueError, RuntimeError, TypeError, AttributeError) as exc:
+            launch['config_errors'].append(f'No se pudo comprobar la viabilidad de composición: {exc}')
     if split_error:
         launch["config_errors"].append(split_error)
     elif lane == 'milestone':
@@ -3663,6 +3692,27 @@ async def _start_llm_run_locked(
                 f"Detalle: {exc}"
             ),
         )
+
+    if run_config.composition is not None:
+        from backend.generator.llm_designer.prompt_builder import PromptBuilder
+        builder = PromptBuilder(run_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
+        problems = _composition_problems(run_config, builder)
+        if problems:
+            raise HTTPException(status_code=400, detail='; '.join(p['message_es'] for p in problems))
+
+    # A staged retry will launch the persisted configuration, not the new body.
+    # Check its rules against the newly constructed catalog before any DB write.
+    if supplied_request is not None and prior is not None:
+        persisted_composition = getattr(existing_config, 'composition', None)
+        if existing_config.status in ('staged', 'error') and isinstance(persisted_composition, dict):
+            from copy import copy
+            from backend.generator.llm_designer.prompt_builder import PromptBuilder
+            retry_config = copy(existing_config)
+            retry_config.catalog_snapshot = run_config.catalog_snapshot
+            builder = PromptBuilder(retry_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
+            problems = _composition_problems(retry_config, builder)
+            if problems:
+                raise HTTPException(status_code=400, detail='; '.join(p['message_es'] for p in problems))
 
     logger.info("[llm_run timing] catalog_snapshot build: %.1fs", time.perf_counter() - _t_catalog)
 
