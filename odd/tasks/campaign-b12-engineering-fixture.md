@@ -18,6 +18,8 @@ Status: active
 - S11: «esto lo ibas a hacer, ya que no tenemos una estrateiga comprobada que tenga rentabilidad, tu ibas a asumir una estrategia de papel que pase por las pruebas faltantes: Falta recorrer con datos reales sensibilidad, Monte Carlo,
  escenarios y latencia dentro de una misma campaña. También quedan pendientes dos verificaciones independientes.»
 
+- S12: «Aprobar y ejecutar el diagnóstico aislado» to «¿Aprobás registrar y ejecutar `b12-engfix-r4` / `b12-engfix-long-r4` con la propuesta `558f84bb…`, YAML `f9956cdc…` y parámetros `06fd8b29…`? Son 500 USDT simulados, 5×, tamaño fijo 150 USDT, SL 0,40 %, TP 0,54/0,55/0,56 %, DSR > 0,95 y los demás filtros de r3 sin cambios. Las dos verificaciones independientes pendientes siguen sin certificar.» «Base nueva no promocionable. Desde optimización hasta latencia si los filtros lo permiten, con productores externos. Sin OOS, paper ni órdenes.»
+
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
@@ -29,7 +31,7 @@ Status: active
 - T4 [done] Verify bounded presentation QA and document evidence. (S5, S6) Route: fixture QA; r2 commit `09f27caf`, r3 test tooling commit `a36324f5` (439 added lines); evidence and UI limitation in L24.
 - T8 [done] Report verified train rejection reason and observed versus required count when proven, with API/UI tests and docs, using a runtime separate from r3. (S5, S6, S10) Route: bounded worker and parent checks; commit: `d03ce852` on isolated branch `feat/campaign-b12-reasons`.
 - T9 [done] Prepare and precheck r4 real-history nonpromotable diagnostic under unchanged gates. (S1–S4, S10, S11) Route: bounded worker and parent checks; generator `745fdaab`, proposal helper `85cce4d5`; evidence in L27–L28.
-- T10 [pending] Run the real diagnostic only after owner approval of the exact new bindings in L27. (S5, S6, S11) Route: bounded worker and parent checks; commit: pending.
+- T10 [blocked] Run the real diagnostic under the approved bindings and limits in L27 and L29. (S5, S6, S11, S12) Paused awaiting migration session release before Monte Carlo; no D:. Route: bounded worker and parent checks; commit: pending.
 
 ## Log
 
@@ -215,3 +217,33 @@ Only proposed parameter changes versus r3: optimization/OAT axis `take_profit.va
 ### L28 — Standalone r4 precheck
 
 Job88 standalone 38-day native Replay completed in 17m51s, VALIDATED, with matching YAML hash. It produced 133 closed rows: 125 TP1 and 8 SL; each gross reconciled. The adapter accepted the rows; this is not an MC verdict. Counts in L27 were confirmed across 12 internal segments in one continuous Replay, not independent fold runs. The initial diagnostic used milliseconds; actual native `entry_time` is in nanoseconds, and the checking was corrected. No edge or campaign verdict is established.
+
+### L29 — Isolated r4 authorization
+
+«Aprobar y ejecutar el diagnóstico aislado» to «¿Aprobás registrar y ejecutar `b12-engfix-r4` / `b12-engfix-long-r4` con la propuesta `558f84bb…`, YAML `f9956cdc…` y parámetros `06fd8b29…`? Son 500 USDT simulados, 5×, tamaño fijo 150 USDT, SL 0,40 %, TP 0,54/0,55/0,56 %, DSR > 0,95 y los demás filtros de r3 sin cambios. Las dos verificaciones independientes pendientes siguen sin certificar.» «Base nueva no promocionable. Desde optimización hasta latencia si los filtros lo permiten, con productores externos. Sin OOS, paper ni órdenes.»
+
+### L30 — r4 registration, optimization and Cribado
+
+Job91 explicitly registered r4 in protected DB `b12-fixture-r4.db`; preflight and approval hashes matched exactly. Job92 COMPLETE PASS in 41m21s; five metrics hashes checked. Replay `p0000` had 133 trades, adjusted 401.06890294168005, with an exact native ledger match versus the independent run; `p0001` had 133 trades, adjusted 391.52626661168114. Winner `p0000`, no config switch. Engineering only, not promotion evidence.
+
+Job93 checked six individual transitions through `CRIBADO_PASSED`, `YAML_HASH_MATCH`, and Cribado integrity/link. Static and smoke were linked, not integrity reverified. Job94 dual Replay launched.
+
+Correction to L20–L23: the earlier reusable guard command referred to the r2 DB rather than r3. The actual `b12-fixture-r3.db` guard was successfully rechecked after r3 rejection; r4 uses a DB argument and verifies the exact filename.
+
+### L31 — r4 dual Replay and fixed WFO
+
+Job94 dual Replay PASS in 35m31s. Both models had 133 trades, 125 TP and 8 SL, with identical entries and all exit times and prices different. The native ledger matches the standalone run. The MC adapter accepted both; this is not an MC verdict.
+
+Job95 fixed WFO completed in 53m50s; both hashes, integrity/link and guard were verified. Both models had 3/3 positive validation windows with 18/31/32 trades: native 40.09/107.26/109.91 and legacy 29.63/104.21/102.09. Job96 true WFO launched.
+
+### L32 — r4 True WFO
+
+Job96 reached `TRUE_WFO_PASSED` in 45m03s. Both aggregates PASS; `p0000` was selected in each fold, achieving 25/15, 32/12 and 34/21 train/forward trades. DSR 0.9914868349273869, 48 returns, 15 trials. Fifteen Replay metrics hashes were verified; SQLite recorded 15 selection and 9 validation outcomes as PASS; guard and link OK. This is not independent T5 certification.
+
+The migration peer was notified before job97 sensitivity/OAT in the same C: environment. No sensitivity verdict yet.
+
+### L33 — r4 sensitivity and pause
+
+Job97 reached `SENSITIVITY_PASSED` in 1h03m. Integrity/link and sealed artifact hash were checked; guard and bindings OK. DSR 0.9999894480232207 with 18 trials from the ledger (> approved 0.95). OAT PASS at threshold 0.5: 2/2 robust neighbours, 0 invalid. `p0000`: 133 trades, 401.0689; TP .54: 133 trades, 391.5263; TP .56: 130 trades, 383.6761. Bootstrap PnL median 401.49, CI 356.36–438.89; what-if high fee 362.31, missed signal 378.26. Engineering only, not promotion evidence.
+
+No campaign subprocess remains. T10 is paused awaiting migration session release before Monte Carlo; no D:.
