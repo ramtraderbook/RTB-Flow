@@ -271,6 +271,37 @@ from backend_nautilus.api.fresh_run_artifacts import (  # noqa: E402
 self_bind_fresh_process_identity()
 
 
+def _native_fill_evidence(ledger) -> dict:
+    """Export every native fill, including end-of-data close fills."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    fills = []
+    for event in sorted(ledger.order_events, key=lambda event: int(event["ts_event"])):
+        direction = YAMLSignalStrategy._native_direction_from_side(event.get("order_side"))
+        if direction is None:
+            raise ValueError("native fill sin lado BUY/SELL")
+        fills.append({"ts_ms": int(event["ts_event"]) // 1_000_000,
+                      "side": "BUY" if direction == "LONG" else "SELL"})
+    return {"native_fills": fills, "native_fill_count": len(fills)}
+
+
+def _window_result_inputs(args, execution_mode: str, equity_curve: list) -> tuple[list, dict]:
+    """Select the measured equity window and its optional replay provenance."""
+    if args.signal_start is None:
+        return equity_curve, {}
+    start = _parse_date(args.signal_start)
+    start_ms = int(start.timestamp() * 1000)
+    threshold = start_ms * (1_000_000 if execution_mode == "nautilus_trade_fill" else 1)
+    return (
+        [point for point in equity_curve if point["timestamp"] >= threshold],
+        {
+            "signal_start": args.signal_start,
+            "preroll_from": args.date_from,
+            "preroll_days": (start - _parse_date(args.date_from)).days,
+        },
+    )
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments. Accepts optional argv for test injection."""
     parser = argparse.ArgumentParser(
@@ -313,6 +344,10 @@ NOTE: Must be run with .venv-nautilus Python:
     parser.add_argument(
         "--to", dest="date_to", required=False,
         help="End date YYYY-MM-DD (inclusive). Required unless --info is used.",
+    )
+    parser.add_argument(
+        "--signal-start", default=None, metavar="YYYY-MM-DD",
+        help="Start entries at 00:00 UTC on this date; earlier replay is warmup only.",
     )
     parser.add_argument(
         "--mode", choices=["precise"], default="precise",
@@ -539,7 +574,22 @@ NOTE: Must be run with .venv-nautilus Python:
              "compat: full canonical plan with advisory warnings.",
     )
 
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.signal_start is not None:
+        if args.use_nautilus_cache:
+            parser.error("--signal-start no es compatible con --use-nautilus-cache")
+        if args.execution_mode == "nautilus_l2_fill":
+            parser.error("--signal-start no es compatible con nautilus_l2_fill")
+        try:
+            dates = [datetime.strptime(value, "%Y-%m-%d").date() for value in
+                     (args.date_from, args.signal_start, args.date_to)]
+            if any(day.isoformat() != value for day, value in zip(
+                dates, (args.date_from, args.signal_start, args.date_to)
+            )) or not dates[0] < dates[1] <= dates[2]:
+                raise ValueError
+        except (ValueError, TypeError):
+            parser.error("--signal-start requiere fechas YYYY-MM-DD y --from < --signal-start <= --to")
+    return args
 
 
 def parse_args() -> argparse.Namespace:
@@ -2369,6 +2419,8 @@ def _run_compat_baseline_for_parity(args: argparse.Namespace) -> dict:
             "--output", tmp_dir,
             "--execution-mode", "compat_fixed_slippage",
         ]
+        if args.signal_start is not None:
+            cmd.extend(["--signal-start", args.signal_start])
         if args.max_ticks and args.max_ticks > 0:
             cmd.extend(["--max-ticks", str(args.max_ticks)])
         if args.use_catalog:
@@ -3300,6 +3352,8 @@ def main() -> None:
 
     for actor in actors:
         engine.add_actor(actor)
+    if args.signal_start is not None:
+        strat.set_signal_start_ms(int(_parse_date(args.signal_start).timestamp() * 1000))
     engine.add_strategy(strat)
 
     use_catalog = args.use_catalog
@@ -3613,6 +3667,7 @@ def main() -> None:
             _cae = d.get("capital_at_entry")
             self.capital_at_entry = _safe_float(_cae) if _cae is not None else None
 
+    all_equity, window_metadata = _window_result_inputs(args, config.execution_mode, all_equity)
     metrics_input_trades = [t for t in all_trades if t.get("status") != "OPEN"]
     if config.execution_mode == "nautilus_trade_fill":
         metrics = BacktestMetrics.calculate_from_event_ledger(
@@ -3637,6 +3692,7 @@ def main() -> None:
             initial_capital=args.capital,
             equity_curve=all_equity,
         )
+    metrics.update(window_metadata)
     if processed_days is not None:
         # Bounded smoke replays are never full-window evidence, even when the
         # limit happens to include every tick in a particular source day.
@@ -3823,6 +3879,8 @@ def main() -> None:
             closed_trades_for_metrics=len(metrics_input_trades),
             strategy=strat,
         )
+        if args.signal_start is not None:
+            metrics.update(_native_fill_evidence(strat._native_ledger))
     # F-3 / RA-A-001: compute the MTM-liquidation breach flag HERE — after
     # _annotate_native_execution_metrics populated max_drawdown_abs_mtm (F-2).
     # COARSE heuristic (RA-B-004): compares the intra-trade MTM $ dip against the

@@ -252,6 +252,7 @@ class YAMLSignalStrategy(Strategy):
     def __init__(self, config: YAMLSignalStrategyConfig) -> None:
         super().__init__()
         self._config = config
+        self._signal_start_ms: int | None = None
 
         # Output — all signals collected during replay.
         self.signals: List[Signal] = []
@@ -1197,6 +1198,10 @@ class YAMLSignalStrategy(Strategy):
             self._freshness_tracker.touch_agg_trade_with_gap_detection(now_ms)
         self._maybe_daily_reset(now_ms)
 
+    def set_signal_start_ms(self, ts_ms: int | None) -> None:
+        """Set the holdout boundary; the bar closing at it is pre-roll."""
+        self._signal_start_ms = ts_ms
+
     def on_bar(self, bar: Bar) -> None:
         """Handle bar closes.
 
@@ -1391,7 +1396,10 @@ class YAMLSignalStrategy(Strategy):
             # survives the bar reaches it. See design.md "Seam placement".
             self._check_liquidation(float(bar.low), float(bar.high))
 
-            if not self._liq_halt_fired_this_bar:
+            signal_start = getattr(self, "_signal_start_ms", None)
+            if not self._liq_halt_fired_this_bar and (
+                signal_start is None or bar.ts_event > signal_start * 1_000_000
+            ):
                 self._evaluate(now_ms)
             # else: Post-Halt Order Suppression — no new-entry evaluation on
             # the bar a liquidation halt just fired.
