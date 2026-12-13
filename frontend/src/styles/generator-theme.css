@@ -126,7 +126,7 @@
 .gen-board .gen-iso-date { display:block; font:11px monospace; color:var(--secondary); margin-top:2px; }
 .gen-board .gen-lane label { min-height:24px; margin:0 !important; }
 .gen-board .gen-lane > div { font-size:11px; line-height:1.3 !important; }
-.gen-theme .gen-board .gen-help summary { color:var(--secondary); font:11px system-ui,sans-serif; cursor:pointer; }
+.gen-theme .gen-board .gen-help summary { color:var(--secondary); font:11px system-ui,sans-serif; cursor:pointer; min-height:24px; box-sizing:border-box; padding:5px 0; }
 .gen-theme .gen-board .gen-board-columns { gap:12px; }
 .gen-theme .gen-board .gen-board-columns > div { gap:8px; }
 .gen-theme .gen-board .gen-board-columns fieldset { padding:4px 6px; margin:4px 0 !important; }

@@ -15,6 +15,12 @@ it('shows coverage and non-financial representatives with cell counts', async ()
   expect(screen.getByText(/12,5/)).toBeInTheDocument()
   expect(screen.getByTitle(/3 intentos.*2 elegibles/)).toBeInTheDocument()
   expect(screen.getByText(/no es aprobación/i)).toBeInTheDocument()
+  const scroller = screen.getByRole('table').closest('.neural-niche-scroll')!
+  expect(scroller).toHaveAttribute('role', 'region')
+  expect(scroller).toHaveAttribute('aria-label', 'Mapa de nichos')
+  expect(scroller).toHaveAttribute('tabindex', '0')
+  scroller.focus()
+  expect(scroller).toHaveFocus()
 })
 
 it('ignores a stale response after changing runs', async () => {

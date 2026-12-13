@@ -77,6 +77,14 @@ it('keeps an orphaned historical milestone stopped', async () => {
   await waitFor(() => expect(useGeneratorStore.getState().status).toBe('stopped'))
 })
 
+it.each([['GENERATING', 'En curso'], ['VALIDATED', 'Validada'], ['FUTURE_STATE', 'FUTURE_STATE']])('labels milestone state %s in the results summary', async (state, label) => {
+  useGeneratorStore.setState({ ...initial, runId: 'milestone-label', runType: 'milestone', status: 'completed' }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok({ state, shortlist: [] })))
+  render(<LLMResultsPanel section="results" />)
+  const summary = screen.getByRole('region', { name: 'Resumen de la corrida' })
+  expect(await within(summary).findByText(label)).toBeVisible()
+})
+
 it('shows backend milestone windows in live and results', async () => {
   useGeneratorStore.setState({ ...initial, runId: 'milestone-1', runType: 'milestone', status: 'completed' }, true)
   vi.stubGlobal('fetch', vi.fn(async () => ok({ state: 'VALIDATED', shortlist: [],

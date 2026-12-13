@@ -164,6 +164,15 @@ describe('LLMQualityPanel', () => {
     return screen.findByRole('textbox', { name: 'Run a comparar' })
   }
 
+  it('styles the standalone comparison input while preserving editing', async () => {
+    const { CompareRuns } = await import('./LLMQualityPanel')
+    render(<CompareRuns runId="run-1" url="/quality" />)
+    const input = screen.getByRole('textbox', { name: 'Run a comparar' })
+    expect(input).toHaveClass('neural-compare-input')
+    fireEvent.change(input, { target: { value: 'run-2' } })
+    expect(input).toHaveValue('run-2')
+  })
+
   it('compares with another run and shows the corpus verdict and generation differences', async () => {
     const comparison = {
       schema_version: 1,

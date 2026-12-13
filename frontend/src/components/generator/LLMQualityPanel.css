@@ -7,6 +7,8 @@
 .gen-quality p, .neural-quality-note { color: var(--color-text-secondary); }
 .gen-quality input, .gen-quality button { height: 28px; min-width: 0; color: var(--color-text); background: var(--color-panel-alt); border: 1px solid var(--color-border); border-radius: 6px; padding: 0 8px; font-size: 12px; }
 .gen-quality button { cursor: pointer; }
+.neural-compare-input { box-sizing: border-box; height: 28px; min-width: 0; color: var(--color-text); background: var(--color-panel-alt); border: 1px solid var(--color-border); border-radius: 6px; padding: 0 8px; font-size: 12px; }
+.neural-compare-input:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; }
 .gen-quality :focus-visible, .neural-niche :focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; }
 .neural-niche-scroll { overflow: auto; max-height: 330px; }
 .neural-niche-table { width: 100%; border-collapse: separate; border-spacing: 5px; font-size: 11px; }
