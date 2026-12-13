@@ -1,0 +1,17 @@
+'use strict';
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {validateOrigin, validateBundle, allowedAsset, safeDiagnostic, GATES} = require('./_playwright_campaign_r4.cjs');
+function fixture() {
+  const stages = GATES.map(gate_id => ({gate_id, present:true, verdict:'PASS', details:gate_id === 'scenarios' ? {accept_caution_opt_in:true} : gate_id === 'optimization' ? {winner:{point_id:'p0000'}} : {}}));
+  const report = {campaign_id:'b12-engfix-r4', candidate_id:'b12-engfix-long-r4', current_state:'LATENCY_PASSED', stages};
+  const run = {campaign_id:report.campaign_id,candidate_id:report.candidate_id,minted_yaml_sha256:'f9956cdc5f96fea78f608f13bce5e7fc9f5469cbebc24aa5116b8519ddd9e350'};
+  const transitions = [{from_state:'SCENARIOS_PASSED',to_state:'LATENCY_PASSED'}];
+  return {proof_class:'trusted-r4-snapshot-unavailable-funding',campaign_id:report.campaign_id,candidate_id:report.candidate_id,responses:Object.fromEntries(Object.entries({report,'run-report':run,transitions}).map(([k,v])=>[k,{status:200,body:JSON.stringify(v)}]))};
+}
+test('fixed origin only',()=>{assert.equal(validateOrigin('http://127.0.0.1:15249'),'http://127.0.0.1:15249'); for(const u of ['http://localhost:15249','http://127.0.0.1:5199','http://127.0.0.1:15249/path','http://127.0.0.1:15249/?x=1']) assert.throws(()=>validateOrigin(u));});
+test('accept valid bounded bundle',()=>assert.equal(validateBundle(fixture()).report.current_state,'LATENCY_PASSED'));
+test('refuse wrong identity, state, malformed and missing opt-in or pass',()=>{for(const mutate of [b=>b.campaign_id='wrong', b=>{const r=JSON.parse(b.responses.report.body);r.current_state='CANDIDATE_REJECTED';b.responses.report.body=JSON.stringify(r)}, b=>b.responses.report.body='{', b=>delete b.responses.transitions, b=>{const r=JSON.parse(b.responses.report.body);r.stages[10].details.accept_caution_opt_in=false;b.responses.report.body=JSON.stringify(r)},b=>{const r=JSON.parse(b.responses.report.body);r.stages[9].verdict='FAIL';b.responses.report.body=JSON.stringify(r)}]) {const b=fixture();mutate(b);assert.throws(()=>validateBundle(b));}});
+test('safe diagnostics never expose messages, paths or arbitrary codes',()=>{ const error=new Error('sensitive response 2026-01-01'); error.code='secret/path'; error.stack='Error: secret\n    at fn (C:/private/_playwright_campaign_r4.cjs:123:9)'; assert.deepEqual(safeDiagnostic('assertions',error),{phase:'assertions',name:'Error',code:'unknown',line:123}); });
+test('refuses arbitrary QA assets and encoded traversal',()=>{assert.equal(allowedAsset(new URL('http://127.0.0.1:15249/@fs/C:/results/b12-engineering-ui/r4/bundle.json')),false); assert.equal(allowedAsset(new URL('http://127.0.0.1:15249/src/%252e%252e/secret')),false);});
+test('only javascript in real optimized dependency directory is allowed',t=>{const fs=require('node:fs'),path=require('node:path'); const root=path.resolve(__dirname,'../..'); const deps=path.join(root,'results/b12-engineering-ui/r4/vite-cache/deps'); t.mock.method(fs,'realpathSync',p=>path.normalize(p)); t.mock.method(fs,'statSync',()=>({isFile:()=>true})); const url=p=>new URL('http://127.0.0.1:15249/@fs/'+p.replaceAll('\\','/')); assert.equal(allowedAsset(url(path.join(deps,'chunk.js'))),true); assert.equal(allowedAsset(url(path.join(deps,'chunk.json'))),false); assert.equal(allowedAsset(url(path.join(root,'results/b12-engineering-ui/r4/bundle.js'))),false);});
