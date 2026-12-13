@@ -200,7 +200,7 @@ const NotMeaningful = () => (
 function PnlCell({ value, degraded }: { value: number | undefined; degraded: boolean }) {
   if (degraded) {
     return (
-      <td style={{ ...td, color: 'var(--color-info)', opacity: 0.5 }}>
+      <td style={{ ...td, color: 'var(--color-text-muted)' }}>
         {formatPnl(value)}
         <NotMeaningful />
       </td>
@@ -213,7 +213,7 @@ function PnlCell({ value, degraded }: { value: number | undefined; degraded: boo
 function WinRateCell({ value, degraded }: { value: number | undefined; degraded: boolean }) {
   if (degraded) {
     return (
-      <td style={{ ...td, color: 'var(--color-info)', opacity: 0.5 }}>
+      <td style={{ ...td, color: 'var(--color-text-muted)' }}>
         {formatNumber(value, 1)}%
         <NotMeaningful />
       </td>

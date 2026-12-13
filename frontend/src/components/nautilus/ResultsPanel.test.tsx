@@ -43,6 +43,15 @@ describe('ResultsPanel — SCREENING', () => {
     expect(screen.getByText('compat_fixed_slippage').style.color).toBe('var(--color-info)')
   })
 
+  it('renders suppressed tiles with readable muted text and no reduced opacity', () => {
+    render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)
+    const tile = screen.getByText('PnL neto').parentElement as HTMLElement
+    expect(tile.children[1]).toHaveTextContent('+123,45 USDT')
+    expect((tile.children[1] as HTMLElement).style.color).toBe('var(--color-text-muted)')
+    expect(tile.style.opacity === '' || Number(tile.style.opacity) >= 1).toBe(true)
+    expect(screen.getAllByText('no significativo').length).toBeGreaterThan(0)
+  })
+
   it('suppresses the PnL tiles and shows the promote CTA', () => {
     const onPromote = vi.fn()
     render(<ResultsPanel result={makeResult('SCREENING')} onPromote={onPromote} />)
@@ -75,7 +84,7 @@ describe('ResultsPanel — VALIDATED', () => {
 // FIX-2: the BY EXIT REASON / BY MARKET MODE tables must NOT render Cribado PnL as
 // profitable-and-real. Their PnL and win-rate cells suppress when SCREENING.
 describe('ResultsPanel — SCREENING breakdown suppression', () => {
-  it('marks breakdown PnL/win cells as not meaningful and informational', () => {
+  it('marks breakdown PnL/win cells as not meaningful and readable', () => {
     render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)
 
     // Every suppressed breakdown cell carries the n/m marker (title="not meaningful").
@@ -83,10 +92,12 @@ describe('ResultsPanel — SCREENING breakdown suppression', () => {
     // 2 tables × 2 rows × (win% + total + avg) = 12 suppressed cells.
     expect(markers.length).toBe(12)
 
-    // A positive breakdown PnL (60) must not be colored positive/negative — its cell
-    // is informational. Grab a suppressed cell and assert its color token.
-    const cell = screen.getAllByText('n/m')[0].closest('td') as HTMLTableCellElement
-    expect(cell.style.color).toBe('var(--color-info)')
+    // Suppressed cells remain distinguishable without dimming their text or marker.
+    for (const marker of markers) {
+      const cell = marker.closest('td') as HTMLTableCellElement
+      expect(cell.style.color).toBe('var(--color-text-muted)')
+      expect(cell.style.opacity === '' || Number(cell.style.opacity) >= 1).toBe(true)
+    }
   })
 
   it('a VALIDATED breakdown keeps colored, non-suppressed cells', () => {

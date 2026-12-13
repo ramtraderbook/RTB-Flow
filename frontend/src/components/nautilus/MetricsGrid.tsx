@@ -56,14 +56,14 @@ function Tile({ spec, metrics, degraded }: { spec: TileSpec; metrics: Metrics; d
   const { text, positive } = formatValue(metrics[spec.key], spec)
 
   let color: string
-  if (suppressed) color = 'var(--color-info)'
+  if (suppressed) color = 'var(--color-text-muted)'
   else if (spec.fixedTone) color = spec.fixedTone
   else if (positive === true) color = 'var(--color-positive)'
   else if (positive === false) color = 'var(--color-negative)'
   else color = 'var(--color-text)'
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', opacity: suppressed ? 0.5 : 1 }}>
+    <div style={{ display: 'flex', flexDirection: 'column' }}>
       <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: 'var(--color-text-muted)', fontSize: 10 }}>
         {spec.label}
         <InfoTooltip content={<span>{spec.help}</span>} />
