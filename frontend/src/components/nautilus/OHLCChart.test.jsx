@@ -24,7 +24,10 @@ vi.mock('recharts', () => ({
   Line: () => null,
   XAxis: () => null,
   YAxis: () => null,
-  Tooltip: () => null,
+  Tooltip: ({ content }) => {
+    const Component = content.type
+    return <Component active payload={[{ payload: { ts_ms: 1700000000000, open: 50000, high: 50200, low: 49900, close: 50100, vwap: 50050 } }]} />
+  },
   ReferenceLine: () => null,
   CartesianGrid: () => null,
   Legend: () => null,
@@ -55,6 +58,14 @@ describe('OHLCChart', () => {
   it('renders the LineChart stub when bars are provided', () => {
     render(<OHLCChart bars={MOCK_BARS} indicators={{}} />)
     expect(screen.getByTestId('linechart')).toBeInTheDocument()
+  })
+
+  it('uses Neural tooltip chrome without changing price colors', () => {
+    render(<OHLCChart bars={MOCK_BARS} />)
+    const high = screen.getByText(/^H:/)
+    expect(high.parentElement.style.background).toBe('var(--color-panel-alt)')
+    expect(high.style.color).toBe('rgb(34, 197, 94)')
+    expect(screen.getByText(/^L:/).style.color).toBe('rgb(244, 63, 94)')
   })
 
   it('does not crash with empty indicators object', () => {

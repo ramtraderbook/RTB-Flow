@@ -47,6 +47,15 @@ describe('MonteCarloFanChart', () => {
     expect(screen.getByText(/0,0200/)).toBeInTheDocument()
   })
 
+  it('renders Neural grid and axis borders while preserving the data band and observed line', () => {
+    const { container } = render(<MonteCarloFanChart montecarlo={fullMontecarlo} />)
+    expect(container.querySelector('.recharts-cartesian-grid line')).toHaveAttribute('stroke', 'var(--color-border)')
+    expect(container.querySelector('.recharts-xAxis .recharts-cartesian-axis-line')).toHaveAttribute('stroke', 'var(--color-border)')
+    expect(container.querySelector('.recharts-yAxis .recharts-cartesian-axis-line')).toHaveAttribute('stroke', 'var(--color-border)')
+    expect(container.querySelector('.recharts-area-area[fill="#818cf8"]')).toBeInTheDocument()
+    expect(container.querySelector('.recharts-reference-line-line')).toHaveAttribute('stroke', '#22d3ee')
+  })
+
   it('renders the OBSERVED reference label', () => {
     render(<MonteCarloFanChart montecarlo={fullMontecarlo} />)
     expect(screen.getByText('OBSERVED')).toBeInTheDocument()

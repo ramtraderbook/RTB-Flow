@@ -24,7 +24,7 @@ export default function Sparkline({ data, width = 56, height = 16, color, stroke
   if (n < 2) {
     return (
       <svg width={width} height={height} aria-hidden="true">
-        <line x1="0" y1={height / 2} x2={width} y2={height / 2} stroke={FLAT} strokeWidth="1" strokeDasharray="2 2" opacity="0.5" />
+        <line x1="0" y1={height / 2} x2={width} y2={height / 2} stroke="var(--color-border-strong)" strokeWidth="1" strokeDasharray="2 2" opacity="0.5" />
       </svg>
     )
   }

@@ -11,7 +11,10 @@
  * A `0` baseline tick is always drawn (mfe/mae bps can straddle zero).
  */
 import { formatNumber } from '../../../utils/format'
-import { ACCENT, BORDER, MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY } from '../setupProbabilityTheme'
+import { BORDER, MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY } from '../setupProbabilityTheme'
+
+// Statistical marks are data, independent of the interactive chrome accent.
+const STAT_COLOR = '#a78bfa'
 
 export interface RangeStat {
   mean: number | null
@@ -93,7 +96,7 @@ export default function RangeStatBar({ stat, unit = '', label }: RangeStatBarPro
               y={4}
               width={Math.abs(bandHighPct - bandLowPct)}
               height={6}
-              fill={ACCENT}
+              fill={STAT_COLOR}
               opacity={0.18}
             />
           )}
@@ -132,7 +135,7 @@ export default function RangeStatBar({ stat, unit = '', label }: RangeStatBarPro
               marginLeft: -4,
               marginTop: -4,
               borderRadius: '50%',
-              background: ACCENT,
+              background: STAT_COLOR,
               display: 'block',
             }}
           />

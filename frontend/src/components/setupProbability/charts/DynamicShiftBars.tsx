@@ -96,8 +96,8 @@ export default function DynamicShiftBars({
           data-testid="dynamic-shift-arrow"
           style={{ fontSize: 10, fontWeight: 'bold', color, paddingLeft: 76, display: 'flex', alignItems: 'center', gap: 4 }}
         >
-          <span aria-hidden="true">{arrow}</span>
-          <span>{directionLabel}</span>
+          <span aria-hidden="true" style={direction === 'down' ? { color: NEGATIVE } : undefined}>{arrow}</span>
+          <span style={direction === 'down' ? { color: 'var(--color-text)' } : undefined}>{directionLabel}</span>
         </div>
       )}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

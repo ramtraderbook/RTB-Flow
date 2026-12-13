@@ -157,7 +157,7 @@ export default function EquityCurveChart({ equity, startingCapital }: EquityCurv
           y1={y(baseline)}
           x2={VB_W - M_RIGHT}
           y2={y(baseline)}
-          stroke="var(--color-neutral)"
+          stroke="var(--color-border-strong)"
           strokeWidth={1}
           strokeDasharray="4 3"
           vectorEffect="non-scaling-stroke"
@@ -196,7 +196,7 @@ export default function EquityCurveChart({ equity, startingCapital }: EquityCurv
               y1={M_TOP}
               x2={x(hoverIdx as number)}
               y2={M_TOP + PLOT_H}
-              stroke="var(--color-neutral)"
+              stroke="var(--color-border-strong)"
               strokeWidth={1}
               strokeDasharray="2 2"
               vectorEffect="non-scaling-stroke"

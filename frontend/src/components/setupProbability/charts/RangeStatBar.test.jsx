@@ -13,6 +13,8 @@ describe('RangeStatBar', () => {
     render(<RangeStatBar stat={{ mean: 12, std: 4, p50: 10, p90: 22 }} unit="bps" label="MFE" />)
 
     expect(screen.getByTestId('range-stat-bar-p50-mark')).toBeInTheDocument()
+    expect(screen.getByTestId('range-stat-bar-p50-mark').style.background).toBe('rgb(167, 139, 250)')
+    expect(screen.getByTestId('range-stat-bar-std-band')).toHaveAttribute('fill', '#a78bfa')
     expect(screen.getByTestId('range-stat-bar-p90-mark')).toBeInTheDocument()
     expect(screen.getByTestId('range-stat-bar-mean-mark')).toBeInTheDocument()
     expect(screen.getByText(/p50 10,00 bps/)).toBeInTheDocument()
