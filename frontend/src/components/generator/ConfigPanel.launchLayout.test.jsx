@@ -10,7 +10,12 @@ afterEach(() => { vi.restoreAllMocks(); useGeneratorStore.setState(initial, true
 
 describe('tablero LLM', () => {
   it('aprovecha la altura disponible en pantallas de al menos 2200px', () => {
-    expect(theme).toMatch(/@media\s*\(min-width:\s*2200px\)\s*\{[^}]*\.gen-board-root[^}]*display:\s*flex/)
+    const wideRules = [...theme.matchAll(/@media\s*\(min-width:\s*2200px\)\s*\{([\s\S]*?)\n\}/g)].map((match) => match[1]).join('\n')
+    expect(wideRules).toMatch(/\.gen-board:not\(\.gen-auto-board\)\s*\{[^}]*--launch-small:\s*13px;[^}]*--launch-medium:\s*14px;[^}]*--launch-large:\s*15px;[^}]*--launch-control:\s*34px;[^}]*--launch-gap:\s*10px/)
+    expect(wideRules).toMatch(/height:\s*var\(--launch-control\)/)
+    expect(wideRules).toMatch(/font-size:\s*var\(--launch-small\)/)
+    expect(wideRules).toMatch(/gap:\s*var\(--launch-gap\)/)
+    expect(wideRules).not.toMatch(/align-content:\s*(space-between|stretch)/)
   })
   it('cuenta los cambios del presupuesto y los resta al restaurar', () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({}) })))
