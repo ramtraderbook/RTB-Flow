@@ -565,7 +565,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
           {milestoneEnd.lastRejection && <> · último rechazo: {milestoneEnd.lastRejection}</>}
         </div>}
       </div></ProgressPanel>
-      <LiveKpis iterations={currentIterations} count={runType === 'milestone' ? (milestoneCount ?? runData.total_tested ?? runData.total_iterations ?? null) : (currentIterations.length ? iterCount : (runData.total_tested ?? runData.total_iterations ?? null))} passed={runType === 'milestone' ? (milestonePassed ?? runData.passed_count ?? runData.total_passed ?? null) : (currentIterations.length ? passedCount : (runData.passed_count ?? runData.total_passed ?? null))} max={runData.max_iterations ?? null} cost={runData.total_cost_usd} elapsed={shownElapsed} milestone={runType === 'milestone'} />
+      <LiveKpis iterations={currentIterations} count={runType === 'milestone' ? (milestoneCount ?? runData.total_tested ?? runData.total_iterations ?? null) : (currentIterations.length ? iterCount : (runData.total_tested ?? runData.total_iterations ?? null))} passed={runType === 'milestone' ? (milestonePassed ?? runData.passed_count ?? runData.total_passed ?? null) : (currentIterations.length ? passedCount : (runData.passed_count ?? runData.total_passed ?? null))} max={runData.max_iterations ?? null} cost={runData.total_cost_usd} elapsed={shownElapsed} milestone={runType === 'milestone'} runId={runId} lane={runType === 'milestone' ? 'Milestone' : 'Classic'} model={model ? `${provider ? `${provider} / ` : ''}${model}` : null} window={runStatus?.design_window && (runStatus.design_window.from ?? runStatus.design_window.date_from) && (runStatus.design_window.to ?? runStatus.design_window.date_to) ? `${runStatus.design_window.from ?? runStatus.design_window.date_from} → ${runStatus.design_window.to ?? runStatus.design_window.date_to}` : null} target={runData.target_passed ?? null} budget={runData.max_budget_usd ?? null} />
       {runType !== 'milestone' && <LLMProgressBars
         runStatus={runStatus}
         iterCount={iterCount}
@@ -575,6 +575,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
         elapsedSeconds={shownElapsed}
       />}
 
+      <section className="gen-live-card" aria-label="Actividad reciente"><h3>Actividad reciente</h3><p>Ilustrativo · requiere datos nuevos del backend</p></section>
       {(!section || section === 'live') && pollingAlert}
 
       <div className="gen-live-grid">

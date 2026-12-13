@@ -25,13 +25,14 @@ describe('LLMIterationsTable', () => {
     render(<LLMIterationsTable iterations={[
       { id: 1, run_id: 'r', iteration: 1, outcome: 'fail_llm', yaml_content: 'x', strategy_id: 1, total_trades: 2 },
       { id: 2, run_id: 'r', iteration: 2, outcome: 'fail_parse', yaml_content: 'x', strategy_id: 2, total_trades: 2 },
+      { id: 4, run_id: 'r', iteration: 4, outcome: 'fail_provider', yaml_content: 'x', strategy_id: 4, total_trades: 2 },
       { id: 3, run_id: 'r', iteration: 3, outcome: 'pass', yaml_content: 'x', strategy_id: 3, total_trades: 2 },
     ]} />)
     expect(screen.getByText('P&L aprox.')).toBeInTheDocument()
     expect(screen.getByText('PF aprox.')).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: 'YAML' })).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: 'Trades' })).toHaveLength(1)
-    expect(screen.getAllByRole('button', { name: 'Ver conversación' })).toHaveLength(3)
+    expect(screen.getAllByRole('button', { name: 'Ver conversación' })).toHaveLength(4)
   })
 
   it('shows the historical 404 state', async () => {

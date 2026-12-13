@@ -6,6 +6,19 @@ import LLMResultsPanel from '../LLMResultsPanel'
 import LiveKpis from './LiveKpis'
 import { useGeneratorStore } from '../../../hooks/useGenerator'
 
+it('shows received run identity and bounded progress without inventing missing limits', () => {
+  const props = { iterations: [], count: 2, passed: 1, max: 8, cost: 1, elapsed: 20, runId: 'run-1', lane: 'Classic', model: 'modelo', target: 4, budget: 5, window: '2026-01-01 → 2026-02-01' }
+  const { rerender } = render(<LiveKpis {...props} />)
+  expect(screen.getByText('run-1')).toBeInTheDocument()
+  expect(screen.getByText('2026-01-01 → 2026-02-01')).toBeInTheDocument()
+  expect(screen.getByText('25,0%')).toBeInTheDocument()
+  expect(screen.getByText('20,0%')).toBeInTheDocument()
+  expect(screen.getByRole('progressbar', { name: 'Iteraciones' })).toHaveAttribute('aria-valuenow', '25')
+  rerender(<LiveKpis {...props} max={null} budget={null} window={null} />)
+  expect(screen.queryByText('25,0%')).not.toBeInTheDocument()
+  expect(screen.getAllByText('Sin datos').length).toBeGreaterThan(0)
+})
+
 it('honors authoritative totals and falls back only when the total is missing', () => {
   const props = { iterations: [{ id: 1, cost_usd: 0.25 }, { id: 2, cost_usd: 0.5 }], count: 2, passed: 1, max: 5, elapsed: 0 }
   const { rerender } = render(<LiveKpis {...props} cost={null} />)

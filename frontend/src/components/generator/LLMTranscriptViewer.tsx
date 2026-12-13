@@ -33,14 +33,14 @@ export default function LLMTranscriptViewer({ runId, iteration, onClose }: { run
   }, [runId, iteration])
 
   return (
-    <div role="dialog" aria-label={`Conversación de la iteración ${iteration}`} style={{ position: 'fixed', inset: 0, zIndex: 100, background: 'rgba(0,0,0,0.75)', overflowY: 'auto', padding: '24px 16px' }}>
-      <div className="bg-panel" style={{ maxWidth: 1000, margin: 'auto', padding: 16, border: '1px solid #374151', borderRadius: 8, color: '#e5e7eb' }}>
+    <div role="dialog" aria-label={`Conversación de la iteración ${iteration}`} style={{ position: 'fixed', inset: 0, zIndex: 100, background: 'var(--color-panel-alt)', overflowY: 'auto', padding: '24px 16px' }}>
+      <div className="bg-panel" style={{ maxWidth: 1000, margin: 'auto', padding: 16, border: '1px solid var(--color-border)', borderRadius: 10, color: 'var(--color-text)', fontSize: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between' }}><strong>Conversación — iteración {iteration}</strong><button onClick={onClose}>Cerrar</button></div>
         {error && <p>{error}</p>}
         {!error && records === null && <p>Cargando conversación…</p>}
         {records?.length === 0 && <p>Sin llamadas para esta iteración.</p>}
         {records?.map((record, index) => (
-          <section key={index} style={{ borderTop: '1px solid #374151', padding: '12px 0' }}>
+          <section key={index} style={{ borderTop: '1px solid var(--color-border-row)', padding: '12px 0' }}>
             <div>Fase: {record.phase} · Intento: {record.attempt} · Modelo: {record.model}</div>
             <div>Tokens entrada: {formatNumber(record.tokens_in ?? 0, 0)} · salida: {formatNumber(record.tokens_out ?? 0, 0)} · Costo: ${formatNumber(record.cost ?? 0, 3)}</div>
             {record.messages?.map((message, i) => <div key={i}><strong>{message.role === 'user' ? 'Usuario' : message.role === 'assistant' ? 'Asistente' : message.role}</strong><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontFamily: 'monospace' }}>{message.content}</pre></div>)}

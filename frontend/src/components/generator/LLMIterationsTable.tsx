@@ -178,7 +178,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
             {sorted.map((iter, idx) => {
               const isExpanded = expandedId === iter.id
               const isPass = iter.outcome === 'pass'
-              const hasParsedStrategy = !['fail_llm', 'fail_parse'].includes(iter.outcome)
+              const hasParsedStrategy = !['fail_llm', 'fail_provider', 'fail_parse'].includes(iter.outcome)
               const isAlt = idx % 2 === 1
               const rowStyle = isPass
                 ? S.rowPass
