@@ -656,8 +656,6 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
       <strong>GENERADOR AUTO</strong><span>{runId}</span><StatusBadge status={status} localized />
       <span>Transcurrido: {fmtSeconds(elapsed)}</span>
       {active && <div className="auto-live-controls">
-        <button type="button" disabled title="Pausar no está disponible para AUTO">Pausar</button>
-        <button type="button" disabled title="Reanudar no está disponible para AUTO">Reanudar</button>
         <button type="button" onClick={stopRun}>Detener</button>
       </div>}
     </section>

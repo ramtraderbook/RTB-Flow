@@ -25,8 +25,13 @@ it.each([
 ])('preserves %s %s control availability', (type, status, pause, resume, stop) => {
   setup(type, status)
   render(<ProgressPanel />)
-  expect(screen.getByRole('button', { name: 'Pausar' }).hasAttribute('disabled')).toBe(pause)
-  expect(screen.getByRole('button', { name: 'Reanudar' }).hasAttribute('disabled')).toBe(resume)
+  if (type === 'auto') {
+    expect(screen.queryByRole('button', { name: 'Pausar' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reanudar' })).not.toBeInTheDocument()
+  } else {
+    expect(screen.getByRole('button', { name: 'Pausar' }).hasAttribute('disabled')).toBe(pause)
+    expect(screen.getByRole('button', { name: 'Reanudar' }).hasAttribute('disabled')).toBe(resume)
+  }
   expect(screen.getByRole('button', { name: 'Detener' }).hasAttribute('disabled')).toBe(stop)
 })
 
