@@ -138,11 +138,21 @@ it('translates in_progress in history, filters and comparison', () => {
     { run_id: 'done', run_type: 'auto', status: 'completed' },
   ] }, true)
   render(<RunHistory embedded />)
-  expect(within(screen.getByRole('button', { name: 'active' }).closest('tr')!).getByText('En curso')).toBeVisible()
-  expect(screen.getByRole('option', { name: 'En curso' })).toHaveValue('in_progress')
+  expect(within(screen.getByRole('button', { name: 'active' }).closest('tr')!).getByText('Generando')).toBeVisible()
+  expect(screen.getByRole('option', { name: 'Generando' })).toHaveValue('in_progress')
   fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar active' }))
   fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar done' }))
-  expect(within(screen.getByRole('region', { name: 'Comparación de runs' })).getByText('En curso')).toBeVisible()
+  expect(within(screen.getByRole('region', { name: 'Comparación de runs' })).getByText('Generando')).toBeVisible()
+})
+
+it('renders completed classic and unfinished milestone history honestly', () => {
+  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), llmHistory: [], runHistory: [
+    { run_id: 'unfinished', run_type: 'llm', status: 'completed', milestone_state: 'VALIDATING', active: false },
+    { run_id: 'classic-done', run_type: 'llm', status: 'completed', lane: 'classic' },
+  ] }, true)
+  render(<RunHistory embedded />)
+  expect(within(screen.getByRole('button', { name: 'unfinished' }).closest('tr')!).getByText('Validación sin terminar')).toBeVisible()
+  expect(within(screen.getByRole('button', { name: 'classic-done' }).closest('tr')!).getByText('Completada')).toBeVisible()
 })
 
 it('shows an empty history', () => {

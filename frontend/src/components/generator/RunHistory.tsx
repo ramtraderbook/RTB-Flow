@@ -3,6 +3,7 @@ import HelpPopover from './HelpPopover'
 import { fetchCapabilities } from '../../utils/runCapabilities'
 import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 
+import { resolveRunStatus } from './runStatus'
 import './RunHistory.css'
 
 const TYPE_BADGE_META: Record<string, any> = {
@@ -94,8 +95,8 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
   const selectedRows = compared.map(id => { const run = (runHistory || []).find(item => item.run_id === id); return run ? enriched(run) : (llmHistory || []).find(item => item.run_id === id) }).filter(Boolean)
   const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('es-AR') : '—'
   const type = (run: any) => run.run_type === 'milestone' || run.lane === 'milestone' ? 'LLM · milestone' : getTypeMeta(run).label
-  const statusLabel = (run: any) => ({ VALIDATED: 'Validada', COMPLETED_NO_VALIDATED_CANDIDATE: 'Sin candidata validada', FAILED: 'Rechazada', completed: 'Completada', started: 'En curso', in_progress: 'En curso', running: 'En curso', generating: 'En curso', backtesting: 'En curso', GENERATING: 'En curso', SHORTLISTED: 'En curso', VALIDATING: 'En curso', paused: 'Pausada', stopped: 'Detenida', error: 'Fallida', failed: 'Fallida' }[displayState(run)] || displayState(run) || '—')
-  const statusClass = (run: any) => ['VALIDATED', 'completed'].includes(run.milestone_state || run.status) ? 'success' : ['FAILED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'error', 'failed'].includes(run.milestone_state || run.status) ? 'loss' : 'neutral'
+  const statusLabel = (run: any) => resolveRunStatus(run).label
+  const statusClass = (run: any) => ({ positive: 'success', negative: 'loss', warning: 'loss', info: 'neutral', neutral: 'neutral' })[resolveRunStatus(run).tone]
   const fields: [string, (run: any) => string][] = [
     ['Tipo', type], ['Proveedor / modelo', run => [run.provider, run.model].filter(Boolean).join(' / ') || '—'],
     ['Inicio', run => fmtDate(run.created_at)], ['Fin', run => fmtDate(run.completed_at)],
@@ -168,7 +169,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
       {(embedded || open) && <>
         <div className="gen-history-controls">
           {['all', 'auto', 'llm'].map(value => <button key={value} aria-pressed={histTab === value} onClick={() => setHistTab(value)}>{value === 'all' ? 'Todos' : value.toUpperCase()}</button>)}
-          <label>Estado <select value={stateFilter} onChange={event => setStateFilter(event.target.value)}><option value="all">Todos</option>{Array.from(new Set(rows.map(displayState).filter(Boolean))).map((state: string) => <option key={state} value={state}>{statusLabel({ status: state })}</option>)}</select></label>
+          <label>Estado <select value={stateFilter} onChange={event => setStateFilter(event.target.value)}><option value="all">Todos</option>{Array.from(new Set(rows.map(displayState).filter(Boolean))).map((state: string) => <option key={state} value={state}>{statusLabel(rows.find(run => displayState(run) === state) ?? { status: state })}</option>)}</select></label>
           <label>Carril <select value={laneFilter} onChange={event => setLaneFilter(event.target.value)}><option value="all">Todos</option>{Array.from(new Set(rows.map(run => run.lane).filter(Boolean))).map((lane: string) => <option key={lane} value={lane}>{lane}</option>)}</select></label>
           <label>Buscar <input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="Run, modelo o carril" /></label>
           <button onClick={() => histTab === 'llm' ? useGeneratorStore.getState().loadLLMHistory() : loadHistory()}>Recargar</button>

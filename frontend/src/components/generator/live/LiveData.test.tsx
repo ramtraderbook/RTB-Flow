@@ -131,13 +131,15 @@ it('binds classic activity to the selected run and reports absent activity hones
   vi.stubGlobal('fetch', vi.fn(async () => ok([])))
   act(() => useStore.setState({ llmActivity: { run_id: 'old', iteration: 3, step: 'saving', detail: 'stale' } }))
   render(<LLMResultsPanel section="live" />)
-  expect(screen.getByText(/fase actual: Sin datos · requiere backend/)).toBeVisible()
+  expect(screen.getByText(/fase actual: Generando/)).toBeVisible()
+  expect(screen.getByText('PROGRESO LLM').closest('.gen-llm-progress')).toHaveTextContent('Sin datos · requiere backend')
   expect(screen.queryByText(/Iter 3 · saving/)).not.toBeInTheDocument()
   act(() => useStore.setState({ llmActivity: { run_id: 'current', iteration: 4, step: 'parsing', detail: 'actual' } }))
-  expect(screen.getByText(/fase actual: parsing YAML/)).toBeVisible()
+  expect(screen.getByText(/fase actual: Generando/)).toBeVisible()
   expect(screen.getByText(/Iter 4 · parsing YAML · actual/)).toBeVisible()
   act(() => useStore.setState({ llmActivity: { iteration: 5, step: 'saving' } }))
-  expect(screen.getByText(/fase actual: Sin datos · requiere backend/)).toBeVisible()
+  expect(screen.getByText(/fase actual: Generando/)).toBeVisible()
+  expect(screen.getByText('PROGRESO LLM').closest('.gen-llm-progress')).toHaveTextContent('Sin datos · requiere backend')
 })
 
 it('scopes classic progress to the selected historical run', () => {

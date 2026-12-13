@@ -89,12 +89,21 @@ it('keeps an orphaned historical milestone stopped', async () => {
   await waitFor(() => expect(useGeneratorStore.getState().status).toBe('stopped'))
 })
 
-it.each([['GENERATING', 'En curso'], ['VALIDATED', 'Validada'], ['FUTURE_STATE', 'FUTURE_STATE']])('labels milestone state %s in the results summary', async (state, label) => {
+it.each([['GENERATING', 'Detenida'], ['VALIDATED', 'Validada'], ['FUTURE_STATE', 'Desconocido']])('labels milestone state %s in the results summary', async (state, label) => {
   useGeneratorStore.setState({ ...initial, runId: 'milestone-label', runType: 'milestone', status: 'completed' }, true)
   vi.stubGlobal('fetch', vi.fn(async () => ok({ state, shortlist: [] })))
   render(<LLMResultsPanel section="results" />)
   const summary = screen.getByRole('region', { name: 'Resumen de la corrida' })
   expect(await within(summary).findByText(label)).toBeVisible()
+})
+
+it('shows unfinished validation consistently for a completed inactive milestone', async () => {
+  useGeneratorStore.setState({ ...initial, runId: 'old-validation', runType: 'milestone', status: 'stopped', llmHistory: [{ run_id: 'old-validation', status: 'completed', milestone_state: 'VALIDATING' }] }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok({ state: 'VALIDATING', shortlist: [] })))
+  render(<LLMResultsPanel />)
+  await waitFor(() => expect(screen.getByRole('region', { name: 'Estado de la corrida' })).toHaveTextContent('Validación sin terminar'))
+  expect(screen.getByTestId('milestone-stepper-block')).toHaveTextContent('Actividad · fase actual: Validación sin terminar')
+  expect(within(screen.getByRole('region', { name: 'Resumen de la corrida' })).getByText('Validación sin terminar')).toBeVisible()
 })
 
 it('shows backend milestone windows in live and results', async () => {
