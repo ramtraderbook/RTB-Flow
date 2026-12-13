@@ -535,8 +535,8 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
   const liveMax = runData.max_iterations ?? null
   const livePct = typeof liveCount === 'number' && typeof liveMax === 'number' && liveMax > 0 ? Math.max(0, Math.min(100, liveCount / liveMax * 100)) : null
   const active = ACTIVE_STATES.has(status) || status === 'paused'
-  const phase = runType === 'milestone' ? (runStatus?.state ?? 'Sin datos') : status === 'backtesting' || progress?.current_strategy ? 'Backtesting' : 'Diseñando'
   const statusLabel: Record<string, string> = { generating: 'En curso', backtesting: 'En curso', started: 'En curso', paused: 'Pausada', completed: 'Completada', stopped: 'Detenida', failed: 'Error', error: 'Error' }
+  const phase = runType === 'milestone' ? (runStatus?.state ?? 'Sin datos') : TERMINAL_STATES.has(status) ? statusLabel[status] : status === 'backtesting' || progress?.current_strategy ? 'Backtesting' : 'Diseñando'
 
   const pollingAlert = pollError && (
     <div role="alert" style={{ border: '1px solid #f59e0b', borderRadius: 6, padding: '6px 10px', color: '#f59e0b', fontSize: 11, fontFamily: 'monospace', display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -578,7 +578,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
           {runStatus?.design_window && <span>Diseño / Cribado: {runStatus.design_window.from ?? runStatus.design_window.date_from} → {runStatus.design_window.to ?? runStatus.design_window.date_to}</span>}
           {runStatus?.holdout_window && <span>Holdout / Replay: {runStatus.holdout_window.from ?? runStatus.holdout_window.date_from} → {runStatus.holdout_window.to ?? runStatus.holdout_window.date_to}</span>}
         </div>
-        {runType === 'milestone' ? <MilestoneStepper state={runStatus?.state} hasHoldout={Boolean(runStatus?.holdout_window)} /> : <ol className="gen-live-stepper" aria-label="Etapas de actividad"><li className={phase === 'Diseñando' ? 'active' : 'done'}>Diseñando</li><li className={phase === 'Backtesting' ? 'active' : undefined}>Backtesting</li><li>Evaluando</li></ol>}
+        {runType === 'milestone' ? <MilestoneStepper state={runStatus?.state} hasHoldout={Boolean(runStatus?.holdout_window)} /> : <ol className="gen-live-stepper" aria-label="Etapas de actividad"><li className={phase === 'Diseñando' ? 'active' : phase === 'Backtesting' ? 'done' : undefined}>Diseñando</li><li className={phase === 'Backtesting' ? 'active' : undefined}>Backtesting</li><li>Evaluando</li></ol>}
         {milestoneEnd && <div data-testid="milestone-end-reason">
           Motivo de fin: {milestoneEnd.reason ? milestoneReasonLabel(milestoneEnd.reason) : 'sin motivo informado'}
           {milestoneEnd.lastRejection && <> · último rechazo: {milestoneEnd.lastRejection}</>}
