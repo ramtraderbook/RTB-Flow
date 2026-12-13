@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import itertools
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 import json
 import sqlite3
 import time
@@ -673,16 +673,20 @@ class Database:
                 "signal_history": set("id timestamp strategy_name signal_type".split()) | set(SIGNAL_HISTORY_ADDED_COLUMNS),
                 "probability_books": set("id book_id study_id study_version symbol built_at data_range code_hash feature_hash min_n book_path created_at".split()) | set(PROBABILITY_BOOKS_ADDED_COLUMNS),
             }
-            # Stage runs are created lazily by StageRunStore, including on a
-            # Data database predating that table. Index DDL is not a table.
-            for ddl in CAMPAIGN_TABLES_DDL:
-                lines = ddl.strip().splitlines()
-                if not lines[0].startswith('CREATE TABLE IF NOT EXISTS '):
-                    continue
-                table = lines[0].split()[5]
-                if table == 'campaign_stage_runs':
-                    continue
-                required[table] = {line.strip().split()[0] for line in lines[1:-1]}
+            # Let SQLite interpret the trusted canonical DDL, including multiple
+            # columns per line and table constraints, in a private database.
+            with closing(sqlite3.connect(':memory:')) as canonical:
+                for ddl in CAMPAIGN_TABLES_DDL:
+                    canonical.execute(ddl)
+                tables = canonical.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
+                ).fetchall()
+                for (table,) in tables:
+                    # StageRunStore creates this table lazily on older Data DBs.
+                    if table != 'campaign_stage_runs':
+                        required[table] = {
+                            row[1] for row in canonical.execute(f'PRAGMA table_info("{table}")')
+                        }
             for table, added in CAMPAIGN_RECONCILE_TARGETS:
                 if table != 'campaign_stage_runs':
                     required[table].update(added)

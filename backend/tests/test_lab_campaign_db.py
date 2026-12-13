@@ -32,6 +32,36 @@ async def test_lab_connect_existing_accepts_data_schema_and_legacy_stage_schema(
         assert conn.execute("SELECT sql FROM sqlite_master WHERE name='campaign_stage_runs_active'").fetchone()[0].startswith('CREATE UNIQUE INDEX')
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('damage', 'expected'), [
+    ('second_column', 'campaign_optimization_promotions missing columns: campaign_id'),
+    ('additive_column', 'campaigns missing columns: evidence_profile'),
+    ('missing_table', 'campaign_optimization_promotions must be a table'),
+    ('view', 'campaign_optimization_promotions must be a table'),
+])
+async def test_lab_refuses_incomplete_schema_without_modifying_database(tmp_path, damage, expected):
+    db = tmp_path / 'data.db'
+    data = Database(str(db))
+    await data.connect()
+    await data.close()
+    with sqlite3.connect(db) as conn:
+        if damage == 'second_column':
+            conn.execute('ALTER TABLE campaign_optimization_promotions DROP COLUMN campaign_id')
+        elif damage == 'additive_column':
+            conn.execute('ALTER TABLE campaigns DROP COLUMN evidence_profile')
+        else:
+            conn.execute('DROP TABLE campaign_optimization_promotions')
+            if damage == 'view':
+                conn.execute('CREATE VIEW campaign_optimization_promotions AS SELECT 1 AS id')
+    before = db.read_bytes()
+    lab = Database(str(db))
+    with pytest.raises(RuntimeError) as exc:
+        await lab.connect_existing()
+    assert str(exc.value) == f'Lab database schema incomplete: {expected}; initialize with Data'
+    assert lab._conn is None
+    assert db.read_bytes() == before
+
+
 def test_lab_campaigns_use_explicit_shared_database(tmp_path, monkeypatch):
     db = tmp_path / 'shared.db'
     with CampaignStore(str(db)) as store:
