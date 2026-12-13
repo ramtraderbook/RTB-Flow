@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { expect, it } from 'vitest'
 import LLMFunnel from './LLMFunnel'
 
@@ -19,6 +19,8 @@ it('distinguishes bar extent from the percentage over the previous stage', () =>
     { stage: 'parse', entered: 8, rejected: 0 },
     { stage: 'validation', entered: 8, rejected: 0 },
   ] }} />)
+  expect(screen.getByText('Barra: % de la primera etapa')).toBeInTheDocument()
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Embudo de iteraciones' }))
   expect(screen.getByText('Barra: % de entradas de la primera etapa principal')).toBeInTheDocument()
   expect(screen.getByText('% sobre etapa anterior')).toBeInTheDocument()
   const row = screen.getByText('Validación').closest('tr')!
@@ -31,7 +33,10 @@ it('explains unavailable bases and preserves zero and negative handling', () => 
     { stage: 'parse', entered: 0, rejected: 0 },
     { stage: 'validation', entered: -2, rejected: 0 },
   ] }} />)
+  expect(screen.queryByText(/Base inicial ausente o ≤ 0: barra 0/)).not.toBeInTheDocument()
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Embudo de iteraciones' }))
   expect(screen.getByText(/Base inicial ausente o ≤ 0: barra 0/)).toBeInTheDocument()
+  expect(screen.getByRole('tooltip')).toHaveTextContent('Etapas principales: sin abstención. Base inicial ausente o ≤ 0: barra 0; entradas ausentes: barra 0; barra limitada a 0–100%. Primera etapa, abstención, entradas ausentes o base anterior ausente o ≤ 0: —.')
   expect(screen.getByText('Validación').closest('tr')).toHaveTextContent('—')
   expect(screen.getByText('Validación').closest('tr')!.querySelector('[data-funnel-bar]')).toHaveStyle({ width: '0%' })
   rerender(<LLMFunnel funnel={{ stages: [

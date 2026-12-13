@@ -1,3 +1,5 @@
+import HelpPopover from '../HelpPopover'
+
 const stages = ['Generando y Cribado', 'Lista corta', 'Validación fuera de muestra']
 
 export default function MilestoneStepper({ state, hasHoldout = false }: { state?: string; hasHoldout?: boolean }) {
@@ -10,5 +12,5 @@ export default function MilestoneStepper({ state, hasHoldout = false }: { state?
     {[...labels, terminal].map((label, index) => <li key={index}
       className={finished && index === 3 ? (state === 'VALIDATED' ? 'success' : 'loss') : index === current ? 'active' : index < current || (state === 'VALIDATED' && index < 3) ? 'done' : undefined}
       aria-current={index === current ? 'step' : undefined}>{label}</li>)}
-  </ol><p style={{ color: 'var(--color-text-secondary)', fontSize: 11 }}>Validada: Replay fresco acotado; no implica rentabilidad ni aprobación para operar.</p>{state === 'FAILED' && <p style={{ color: 'var(--color-text-secondary)', fontSize: 11 }}>Etapa de interrupción: Sin datos · requiere backend</p>}</>
+  </ol><p style={{ color: 'var(--color-text-secondary)', fontSize: 11 }}>Validada: no implica rentabilidad ni aprobación para operar.<HelpPopover label="Ayuda: Validada">Validada: Replay fresco acotado; no implica rentabilidad ni aprobación para operar.</HelpPopover></p>{state === 'FAILED' && <p style={{ color: 'var(--color-text-secondary)', fontSize: 11 }}>Etapa de interrupción: Sin datos · requiere backend</p>}</>
 }

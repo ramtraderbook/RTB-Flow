@@ -1,6 +1,7 @@
 import { Fragment as ReactFragment, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 import { getReplayValidationState, startReplayValidation, subscribeReplayValidation } from '../../utils/replayValidationStore'
+import HelpPopover from './HelpPopover'
 import LLMReasoningPanel from './LLMReasoningPanel'
 import ReplayApprovalPanel from './ReplayApprovalPanel'
 import SearchRiskCard from './SearchRiskCard'
@@ -104,7 +105,7 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
         <button type="button" onClick={() => downloadYaml(strategyId, detail.strategy_name)}>Descargar YAML</button>
         <button type="button" onClick={handleSave} disabled={rejected || !!replay.phase || saving}>Guardar estrategia</button>
         <button type="button" disabled={!!replay.phase} onClick={() => void startReplayValidation(strategyId, detail.run_id)}>{approval ? 'Validar de nuevo con Replay completo' : 'Validar con Replay completo'}</button>
-        <span>VALIDATED: Replay fresco acotado; no implica aprobación ni rentabilidad.</span>
+        <span>VALIDATED: no implica aprobación ni rentabilidad.<HelpPopover label="Ayuda: VALIDATED">VALIDATED: Replay fresco acotado; no implica aprobación ni rentabilidad.</HelpPopover></span>
       </header>}
       <div className={showDetails ? 'candidate-detail-grid' : undefined}>
       <aside className={showDetails ? 'candidate-detail-left' : undefined}>
@@ -137,7 +138,7 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
         </div>}
         <ReplayApprovalPanel strategyId={validIdentity ? strategyId : null} runId={validIdentity ? detail.run_id : null} initialApproval={approval} />
       </section>
-      {risk ? <SearchRiskCard risk={risk} /> : <div>Riesgo de búsqueda: sin evidencia disponible.</div>}
+      {risk ? <SearchRiskCard risk={risk} /> : <div><span>Riesgo de búsqueda: sin evidencia</span><HelpPopover label="Ayuda: Riesgo de búsqueda">Riesgo de búsqueda: sin evidencia disponible.</HelpPopover></div>}
       </div>
       {showDetails && <div role="tabpanel" id="candidate-panel-2" aria-labelledby="candidate-tab-2" hidden={tab !== 2}><button type="button" onClick={() => navigator.clipboard.writeText(detail.yaml_content ?? '')} disabled={!detail.yaml_content}>Copiar</button> <button type="button" onClick={() => downloadYaml(strategyId, detail.strategy_name)}>Descargar YAML</button><pre>{detail.yaml_content || 'Sin datos'}</pre></div>}
       {research?.id === String(strategyId) && <section aria-label="Registro de investigación">
@@ -172,7 +173,7 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
               ['PF ajustado por costes', null, replayMetrics?.profit_factor_haircut],
             ].map(([label, screening, bounded]) => <tr key={String(label)}><th>{label}</th><td>{screening == null ? 'Sin datos' : formatNumber(screening as number, 2)}</td><td>{bounded == null ? 'Sin datos' : formatNumber(bounded as number, 2)}</td><td>Sin datos</td></tr>)}</tbody>
           </table>
-          <div>Métricas del Cribado aproximadas; no constituyen aprobación financiera.</div>
+          <div>Cribado aprox. · no es aprobación financiera.<HelpPopover label="Ayuda: Métricas del Cribado">Métricas del Cribado aproximadas; no constituyen aprobación financiera.</HelpPopover></div>
         </section>
         <section className="gen-detail-card" aria-label="Curva de equity aprox. (Cribado)">
           <h3>Curva de equity · aprox. (Cribado)</h3>

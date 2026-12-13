@@ -24,6 +24,14 @@ describe('StrategyTradesPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /Recargar/ }))
     expect(state.reload).toHaveBeenCalled()
   })
+  it('explica el alcance de las estadísticas globales', () => {
+    render(<StrategyTradesPanel strategyId={1} />)
+    const full = 'Estadísticas globales de la estrategia — no reflejan el filtro activo'
+    expect(screen.queryByText(full)).not.toBeInTheDocument()
+    expect(screen.getByText('Estadísticas globales · no reflejan filtro activo')).toBeVisible()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Estadísticas globales' }))
+    expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+  })
   it('shows counts based on loaded trades, not global stats', () => {
     render(<StrategyTradesPanel strategyId={1} />)
     expect(screen.getByText('stop_loss 2')).toBeTruthy()

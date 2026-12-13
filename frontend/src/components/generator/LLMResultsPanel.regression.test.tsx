@@ -61,6 +61,18 @@ it('offers a results workspace with a searchable candidate list and iterations t
   expect(screen.getByRole('region', { name: 'Iteraciones de resultados' })).toBeVisible()
 })
 
+it('expone la explicación de iteraciones milestone en resultados', async () => {
+  useGeneratorStore.setState({ ...initial, runId: 'milestone-result', runType: 'milestone', status: 'completed' }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok({ state: 'VALIDATED', shortlist: [] })))
+  render(<LLMResultsPanel section="results" />)
+  fireEvent.click(screen.getByRole('tab', { name: 'Iteraciones' }))
+  const full = 'Este carril no lista iteraciones clásicas.'
+  expect(screen.queryByText(full)).not.toBeInTheDocument()
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Iteraciones clásicas en resultados' }))
+  expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+  await waitFor(() => expect(fetch).toHaveBeenCalled())
+})
+
 it('shows the quality report and niche archive together for the quality board', async () => {
   useGeneratorStore.setState({ ...initial, runId: 'classic-q', runType: 'llm', status: 'completed', loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
   vi.stubGlobal('fetch', vi.fn(async () => ok({})))

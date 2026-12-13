@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
+import HelpPopover from './HelpPopover'
 import { fetchCapabilities } from '../../utils/runCapabilities'
 import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 
@@ -186,7 +187,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
             <td><button onClick={event => { event.stopPropagation(); handleLoad(run) }}>Abrir</button> <button aria-label={confirmDeleteId === run.run_id ? `Confirmar eliminación ${run.run_id}` : `Eliminar corrida ${run.run_id}`} title={confirmDeleteId === run.run_id ? 'Confirmar eliminacion' : `Eliminar corrida ${run.run_id}`} onClick={event => handleDelete(event, run.run_id)}>{confirmDeleteId === run.run_id ? 'Confirmar' : 'Eliminar'}</button></td>
           </tr>)}
         </tbody></table></div>}
-        {showComparison && selectedRows.length >= 2 && <section aria-label="Comparación de runs"><h3>Comparación descriptiva</h3><p>Sin ranking ni ganador. Cribado es aproximado; Replay es evidencia separada.</p><p>Validada (clase) pasó Replay fresco acotado; no significa rentabilidad ni aprobación.</p><p>Ventana histórica y rechazos: <span className="gen-history-missing">Sin datos · requiere backend</span></p><button onClick={() => setShowComparison(false)}>Cerrar comparación</button><div className="gen-history-scroll"><table><thead><tr><th>Campo</th>{selectedRows.map(run => <th key={run.run_id}>{run.run_id}</th>)}</tr></thead><tbody>{fields.map(([label, value]) => <tr key={label}><th>{label}</th>{selectedRows.map(run => <td key={run.run_id}>{value(run)}</td>)}</tr>)}</tbody></table></div></section>}
+        {showComparison && selectedRows.length >= 2 && <section aria-label="Comparación de runs"><h3>Comparación descriptiva</h3><p>Sin ranking · Cribado aprox. · Replay separado<HelpPopover label="Ayuda: Comparación de runs">Sin ranking ni ganador. Cribado es aproximado; Replay es evidencia separada.</HelpPopover></p><p>Validada no significa rentabilidad ni aprobación.<HelpPopover label="Ayuda: Validada">Validada (clase) pasó Replay fresco acotado; no significa rentabilidad ni aprobación.</HelpPopover></p><p>Ventana y rechazos: <span className="gen-history-missing">Sin datos · requiere backend</span><HelpPopover label="Ayuda: Ventana histórica y rechazos">Ventana histórica y rechazos: Sin datos · requiere backend</HelpPopover></p><button onClick={() => setShowComparison(false)}>Cerrar comparación</button><div className="gen-history-scroll"><table><thead><tr><th>Campo</th>{selectedRows.map(run => <th key={run.run_id}>{run.run_id}</th>)}</tr></thead><tbody>{fields.map(([label, value]) => <tr key={label}><th>{label}</th>{selectedRows.map(run => <td key={run.run_id}>{value(run)}</td>)}</tr>)}</tbody></table></div></section>}
       </>}
     </section>
   )

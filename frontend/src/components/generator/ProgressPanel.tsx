@@ -3,6 +3,7 @@ import { useGeneratorStore } from '../../hooks/useGenerator'
 import { playGeneratorDoneSound } from '../../utils/generatorSound'
 import { formatNumber } from '../../utils/format'
 import './ProgressPanel.css'
+import HelpPopover from './HelpPopover'
 
 // ── Constantes de estado ──────────────────────────────────────────────────────
 
@@ -659,7 +660,7 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
       </div>}
     </section>
     <section className="auto-live-panel">
-      <div className="auto-live-title"><strong>Etapas de la búsqueda</strong><span>Estado inferido del progreso recibido</span><span>Último evento: Sin datos · requiere backend</span></div>
+      <div className="auto-live-title"><strong>Etapas de la búsqueda</strong><span>Estado inferido<HelpPopover label="Ayuda: Estado inferido">Estado inferido del progreso recibido</HelpPopover></span><span>Último evento: Sin datos · requiere backend</span></div>
       <div className="auto-live-hero">
         <div><span>Progreso · testeadas / generadas</span><div className="auto-live-count">{tested == null ? '—' : fmtNum(tested)} de {total == null ? '—' : fmtNum(total)} estrategias · {pct == null ? '—' : fmtNum(pct) + '%'}</div>
           <div className="auto-live-bar" role="progressbar" aria-label="Estrategias testeadas" aria-valuemin={0} aria-valuemax={total != null && total > 0 ? total : 1} aria-valuenow={pct == null ? undefined : Math.min(tested, total)}><div style={{ width: `${Math.min(100, Math.max(0, pct ?? 0))}%` }} /></div>
@@ -667,7 +668,7 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
           {active && p.estimated_remaining_seconds > 0 && <p>~{fmtSeconds(p.estimated_remaining_seconds)} restantes</p>}
           <div className="auto-live-breakdown"><div>Pasaron <strong>{passed == null ? '—' : fmtNum(passed)}</strong></div><div>Fallaron <strong>{failed == null ? '—' : fmtNum(failed)}</strong></div></div>
         </div>
-        <ol className="auto-live-track">{labels.map((label, index) => <li key={label} className={index === phase && active ? 'current' : ''}><span>{index + 1}</span><div><strong>{label}</strong><small>{index < phase ? 'Completada (inferida)' : index === phase && active ? 'En curso (inferida)' : 'Estado no disponible'} · Sin datos · requiere backend</small></div></li>)}</ol>
+        <ol className="auto-live-track">{labels.map((label, index) => <li key={label} className={index === phase && active ? 'current' : ''}><span>{index + 1}</span><div><strong>{label}</strong><small>{index < phase ? 'Completada · inferida' : index === phase && active ? 'En curso · inferida' : 'No disponible'} · Sin datos · requiere backend<HelpPopover label={`Ayuda: Estado de ${label}`}>{index < phase ? 'Completada (inferida)' : index === phase && active ? 'En curso (inferida)' : 'Estado no disponible'} · Sin datos · requiere backend</HelpPopover></small></div></li>)}</ol>
       </div>
       {p.error_message && <ErrorBox msg={p.error_message} />}
     </section>
@@ -677,7 +678,7 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
         {rows.length ? rows.map((row: any, i: number) => { const screening = row.result_class === 'SCREENING' || row.used_cache === true || row.used_cache === 1; const metric = (value: any, digits = 2) => screening ? fmt(value, digits) : '—'; return <tr key={row.strategy_id || i}><td>{row.strategy_name || '—'}</td><td>{row.direction || '—'}</td><td>{metric(row.profit_factor)}</td><td>{metric(row.win_rate, 1)}</td><td>{metric(row.max_drawdown_pct, 1)}</td><td>{metric(row.total_trades, 0)}</td><td>{metric(row.ret_dd_ratio)}</td><td>{metric(row.stagnation_pct, 1)}</td><td>{metric(row.fitness_score, 3)}</td></tr> }) : <tr><td colSpan={9} className="auto-live-empty">{active ? 'Los resultados se cargan al terminar la corrida' : 'Sin resultados disponibles'}</td></tr>}
       </tbody></table></div>
     </section>
-    <p className="auto-live-requires">Historial de eventos · heartbeat · duración de etapas: Sin datos · requiere backend</p>{children}
+    <p className="auto-live-requires">Historial de eventos: Sin datos · requiere backend<HelpPopover label="Ayuda: Historial de eventos">Historial de eventos · heartbeat · duración de etapas: Sin datos · requiere backend</HelpPopover></p>{children}
   </div>
 }
 

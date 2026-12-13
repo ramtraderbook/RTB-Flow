@@ -10,6 +10,7 @@ import { useGeneratorStore } from '../../hooks/useGenerator'
 import { tfColor } from '../../utils/colors'
 import { ReplayApprovalTable } from './ReplayApprovalPanel'
 import StrategyTradesPanel from './StrategyTradesPanel'
+import HelpPopover from './HelpPopover'
 
 // ── Utilidades ────────────────────────────────────────────────────────────────
 // Infinite-metric handling (fmtRatio / pfColor / isInfMetric) and the LIQUIDATED
@@ -152,7 +153,7 @@ function MetricsComparison({ strategy, approval }: { strategy: any; approval: an
         <th scope="row">{label}</th><td>{value(screening)}</td><td>{value(replay)}</td>
       </tr>)}</tbody>
     </table></div>
-    <p>Replay: valores observados en los filtros del veredicto; no implica rentabilidad.</p>
+    <p>Replay: no implica rentabilidad.<HelpPopover label="Ayuda: Comparación de métricas">Replay: valores observados en los filtros del veredicto; no implica rentabilidad.</HelpPopover></p>
   </section>
 }
 
@@ -426,7 +427,7 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500, s
         <button type="button" className="gen-results-detail" onClick={onClose} title="Cerrar" aria-label="Cerrar detalle">✕</button>
       </header>
 
-      {resultClass === 'VALIDATED' && <p className="auto-notice">VALIDATED indica un Replay fresco acotado; no implica aprobación ni rentabilidad.</p>}
+      {resultClass === 'VALIDATED' && <p className="auto-notice">VALIDATED: no implica aprobación ni rentabilidad.<HelpPopover label="Ayuda: VALIDATED">VALIDATED indica un Replay fresco acotado; no implica aprobación ni rentabilidad.</HelpPopover></p>}
 
       {/* SCREENING warning — PnL/WR are approximate on the cache path */}
       {isScreening && (
@@ -500,7 +501,7 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500, s
 
       <section className="gen-detail-card gen-auto-metrics auto-metrics" aria-label={isScreening ? 'Cribado (aproximado)' : 'Métricas'}>
         <SectionHeader title={isScreening ? 'Cribado (aproximado) · aprox. (Cribado)' : 'Métricas'} />
-        {isScreening && <p>Las métricas del Cribado son aproximadas y no constituyen aprobación financiera.</p>}
+        {isScreening && <p>Cribado aprox. · no es aprobación financiera.<HelpPopover label="Ayuda: Cribado aproximado">Las métricas del Cribado son aproximadas y no constituyen aprobación financiera.</HelpPopover></p>}
         <MetricsGrid s={strategy} fit={fit} />
       </section>
 

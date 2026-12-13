@@ -84,6 +84,16 @@ it('exposes keyboard-operable sort controls, state and a bounded table scroller'
   expect(container.querySelector('.gen-strategy-table')).toBeInTheDocument()
 })
 
+it('mantiene la etiqueta aproximada y expone la aclaración completa', () => {
+  useGeneratorStore.mockReturnValue(_store([_row()]))
+  render(<ResultsTable />)
+  const full = 'aprox. (Cribado) solo para filas SCREENING; confirmar con Replay Nautilus fresco'
+  expect(screen.queryByText(full)).not.toBeInTheDocument()
+  expect(screen.getByText('aprox. (Cribado) · solo SCREENING')).toBeVisible()
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Métricas aproximadas' }))
+  expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+})
+
 it('supports keyboard row selection and arrow navigation', () => {
   const store = _store([_row(), _row({ id: 2, strategy_name: 'strat_b' })])
   useGeneratorStore.mockReturnValue(store)

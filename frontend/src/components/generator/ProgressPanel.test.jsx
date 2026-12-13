@@ -110,6 +110,23 @@ describe('AUTO: presentación honesta', () => {
     expect(screen.getAllByText('Sin datos · requiere backend').length).toBeGreaterThan(0)
     expect(screen.getByText(/18 de 50 estrategias/)).toBeInTheDocument()
   })
+  it('expone las aclaraciones de progreso y telemetría mediante ayuda', () => {
+    setup('backtesting')
+    const cases = [
+      ['Ayuda: Estado inferido', 'Estado inferido del progreso recibido'],
+      ['Ayuda: Estado de Generando estrategias', 'Completada (inferida) · Sin datos · requiere backend'],
+      ['Ayuda: Estado de Backtesting', 'En curso (inferida) · Sin datos · requiere backend'],
+      ['Ayuda: Estado de Ranking / fitness', 'Estado no disponible · Sin datos · requiere backend'],
+      ['Ayuda: Historial de eventos', 'Historial de eventos · heartbeat · duración de etapas: Sin datos · requiere backend'],
+    ]
+    for (const [label, full] of cases) {
+      expect(screen.queryByText(full)).not.toBeInTheDocument()
+      const button = screen.getByRole('button', { name: label })
+      fireEvent.focus(button)
+      expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+      fireEvent.blur(button)
+    }
+  })
   it('no presenta métricas Replay como Cribado aproximado', () => {
     useGeneratorStore.setState({ selectedRunId: 'auto-1', allResults: [{ strategy_id: 'a', strategy_name: 'replay', result_class: 'VALIDATED', profit_factor: 8.76 }] })
     setup('completed')

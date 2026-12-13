@@ -199,6 +199,8 @@ describe('LLM rejection funnel and polling', () => {
     render(<LLMResultsPanel />)
     await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/generator/llm/milestones/m1'))
     expect(screen.queryByRole('checkbox', { name: 'Solo candidatas de Cribado' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Este carril no lista filas de iteraciones clásicas.')).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Iteraciones clásicas' }))
     expect(screen.getByText('Este carril no lista filas de iteraciones clásicas.')).toBeVisible()
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(fetcher.mock.calls.some(([url]) => String(url) === '/api/generator/llm/runs/m1/archive')).toBe(true)

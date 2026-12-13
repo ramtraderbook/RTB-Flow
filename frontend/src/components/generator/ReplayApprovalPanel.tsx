@@ -1,4 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react'
+import HelpPopover from './HelpPopover'
 import { formatNumber } from '../../utils/formatNumber'
 import { isInfMetric } from '../../utils/metricFormat'
 import {
@@ -146,9 +147,9 @@ export default function ReplayApprovalPanel({ strategyId, runId, initialApproval
       <div style={S.title}>Aprobación · Replay Nautilus de ventana completa</div>
       {!approval && (
         <div style={S.note}>
-          Esta estrategia es una <b style={{ color: C.warn }}>candidata</b>: pasó el Cribado, cuyas
+          <span>Candidata · Cribado aprox. · aprobación requiere Replay completo</span><HelpPopover label="Ayuda: Aprobación Replay">Esta estrategia es una <b style={{ color: C.warn }}>candidata</b>: pasó el Cribado, cuyas
           métricas son aproximadas. Solo queda <b>aprobada</b> si cumple tus filtros en un Replay
-          Nautilus de toda la ventana (fills fieles).
+          Nautilus de toda la ventana (fills fieles).</HelpPopover>
         </div>
       )}
       {approval && <ReplayApprovalTable approval={approval} />}

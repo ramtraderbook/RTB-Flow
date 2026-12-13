@@ -1,3 +1,4 @@
+import HelpPopover from './HelpPopover'
 import { formatNumber } from '../../utils/format'
 
 type MechanismDiversity = {
@@ -19,6 +20,6 @@ export default function MechanismDiversityBlock({ diversity, showCounts = false,
     <details open={compact ? undefined : true}><summary>Más detalles</summary><div>Entropía de mecanismos: {data.normalized_entropy === null ? '—' : isNumber(data.normalized_entropy) ? formatNumber(data.normalized_entropy, 2) : 'Sin datos'}</div>
     <div>Mecanismo dominante: {typeof dominant.direction === 'string' ? `${dominant.direction} · ${Array.isArray(dominant.families) ? dominant.families.join(', ') : ''}` : 'Sin datos'}{isNumber(data.dominant_share) ? ` · ${formatNumber(data.dominant_share * 100, 1)} %` : ''}</div>
     {showCounts && <><div>YAML parseados: {count(data.yaml_count)}</div><div>No parseables: {count(data.unparseable_count)}</div></>}
-    <p>Diversidad de propuestas, no evidencia financiera.</p></details>
+    <p>No es evidencia financiera.<HelpPopover label="Ayuda: Diversidad de mecanismos">Diversidad de propuestas, no evidencia financiera.</HelpPopover></p></details>
   </section>
 }

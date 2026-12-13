@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import CandidateDetailPanel from './CandidateDetailPanel'
+import HelpPopover from './HelpPopover'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
 import { fmtRatio } from '../../utils/metricFormat'
@@ -90,8 +91,8 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
     if (!isMilestone) onSelectIteration?.(iter)
   }
   return <section className="gen-results-card">
-    <h2>Estrategias</h2>
-    <p>{isMilestone ? 'Orden de la lista corta' : `${candidates.length} candidatas con estrategia en iteraciones · Orden por iteración (no financiero)`}; Cribado solo prefiltra y no constituye aprobación financiera.</p>
+    <h2>Estrategias <HelpPopover label="Ayuda: Orden de estrategias">{isMilestone ? 'Orden de la lista corta' : `${candidates.length} candidatas con estrategia en iteraciones · Orden por iteración (no financiero)`}; Cribado solo prefiltra y no constituye aprobación financiera.</HelpPopover></h2>
+    <p>{isMilestone ? 'Lista corta' : `${candidates.length} candidatas · orden por iteración (no financiero)`} · Cribado no es aprobación financiera.</p>
     <div className="gen-results-filters"><label>Estado <select value={state} onChange={event => setState(event.target.value)}><option value="">Todos</option><option>Validada</option><option>Rechazada</option><option>Lista corta</option><option>Cribado aprox.</option></select></label>
     <label>Dirección <select value={direction} onChange={event => setDirection(event.target.value)}><option value="">Todas</option><option>LONG</option><option>SHORT</option></select></label><label>Buscar <input value={search} onChange={event => setSearch(event.target.value)} /></label></div>
     <div className="gen-results-scroll"><table aria-label="Estrategias" className="gen-results-table">

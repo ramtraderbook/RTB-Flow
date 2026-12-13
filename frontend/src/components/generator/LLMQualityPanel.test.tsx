@@ -15,12 +15,30 @@ const report = (parsed: number) => ({
 describe('LLMQualityPanel', () => {
   it('shows proposal mechanism diversity without financial claims', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...report(1), mechanism_diversity: { distinct_mechanisms: 2, distinct_indicators: 3, normalized_entropy: 0.5, dominant_mechanism: { direction: 'LONG', families: ['orderflow_momentum'] }, dominant_share: 0.75 } }) }))
-    render(<LLMQualityPanel runId="r" />)
+    render(<LLMQualityPanel runId="r" board />)
     expect(await screen.findByText('Mecanismos distintos: 2')).toBeInTheDocument()
     expect(screen.getByText('Indicadores distintos: 3')).toBeInTheDocument()
     expect(screen.getByText('Entropía de mecanismos: 0,50')).toBeInTheDocument()
     expect(screen.getByText(/Mecanismo dominante: LONG/)).toHaveTextContent('75,0 %')
+    expect(screen.queryByText('Diversidad de propuestas, no evidencia financiera.')).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Diversidad de mecanismos' }))
     expect(screen.getByText(/Diversidad de propuestas, no evidencia financiera/)).toBeInTheDocument()
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Diversidad de propuestas, no evidencia financiera.')
+  })
+  it('expone las aclaraciones de calidad y datos ausentes', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => report(1) }))
+    render(<LLMQualityPanel runId="r" board />)
+    await screen.findByText('YAML parseado → 1')
+    for (const [label, full] of [
+      ['Ayuda: Calidad del generador', 'Evidencia descriptiva, no aprobación financiera. VALIDATED significa Replay Nautilus ejecutado, no rentabilidad.'],
+      ['Ayuda: Distribución por iteración', 'p95 y distribución por iteración: Sin datos · requiere backend'],
+    ]) {
+      expect(screen.queryByText(full)).not.toBeInTheDocument()
+      const button = screen.getByRole('button', { name: label })
+      fireEvent.focus(button)
+      expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+      fireEvent.blur(button)
+    }
   })
   it('refetches and ignores stale run responses', async () => {
     vi.useFakeTimers()
@@ -59,7 +77,7 @@ describe('LLMQualityPanel', () => {
       diversity: { distinct_thesis_fingerprints: 3, exact_duplicates: 1 },
       authority: { SCREENING: 4, VALIDATED: 2, UNKNOWN: 2, APPROVED: 1, REJECTED: 1, BINDING_UNVERIFIED: 3 },
     }) }))
-    const { container } = render(<LLMQualityPanel runId="run-1" />)
+    const { container } = render(<LLMQualityPanel runId="run-1" board />)
     expect(await screen.findByText(/No aplica/)).toBeInTheDocument()
     expect(screen.getAllByText(/—/).length).toBeGreaterThan(0)
     expect(screen.getByText(/1\.234,5000/)).toBeInTheDocument()
@@ -68,7 +86,11 @@ describe('LLMQualityPanel', () => {
     expect(screen.getByText('Aprobado por filtros con binding verificado: 1')).toBeInTheDocument()
     expect(screen.getByText('Rechazado por filtros: 1')).toBeInTheDocument()
     expect(screen.getByText('Binding no verificado / inválido: 3')).toBeInTheDocument()
+    expect(screen.queryByText(/SCREENING y Replay ejecutado no implican aprobación/)).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Autoridad' }))
     expect(screen.getByText(/SCREENING y Replay ejecutado no implican aprobación/)).toBeInTheDocument()
+    expect(screen.getByRole('tooltip')).toHaveTextContent('SCREENING y Replay ejecutado no implican aprobación ni rentabilidad. Los rechazos requieren binding verificado; los bindings no verificados corresponden a Replay ejecutados.')
+    fireEvent.blur(screen.getByRole('button', { name: 'Ayuda: Autoridad' }))
     expect(screen.getByText(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument()
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('a')).toHaveAttribute('href', '/api/generator/llm/runs/run-1/quality.md')
@@ -189,6 +211,11 @@ describe('LLMQualityPanel', () => {
     fireEvent.change(input, { target: { value: ' run 2/x ' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
     expect(await screen.findByText('Mismo corpus: comparable')).toBeInTheDocument()
+    const full = 'Comparación descriptiva, no financiera: no ordena ni aprueba estrategias.'
+    expect(screen.queryByText(full)).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Comparación descriptiva' }))
+    expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+    fireEvent.blur(screen.getByRole('button', { name: 'Ayuda: Comparación descriptiva' }))
     expect(screen.getByText('Comparado con: run-2')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith('/api/generator/llm/runs/run-1/quality/compare/run%202%2Fx')
     expect(screen.getByText('model: gpt-6.1-terra → gpt-6-luna')).toBeInTheDocument()

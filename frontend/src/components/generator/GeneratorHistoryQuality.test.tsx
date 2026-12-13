@@ -22,6 +22,7 @@ it('labels unavailable latency distributions as requiring backend data', async (
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }))
   render(<LLMQualityPanel runId="run" />)
   fireEvent.click(await screen.findByText('Calidad del generador'))
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Distribución por iteración' }))
   expect(screen.getByText(/p95 y distribución.*Sin datos · requiere backend/)).toBeVisible()
 })
 
@@ -58,7 +59,18 @@ it('offers history rather than requesting an archive when no LLM run is selected
 it('explains the milestone quality limitation', () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }))
   setup({ runId: 'milestone', selectedRunId: 'milestone', runType: 'milestone' }, 'quality')
-  expect(screen.getByText('Las métricas de calidad por iteración se calculan solo para el carril clásico').closest('section')).toHaveClass('llm-quality-notice')
+  expect(screen.getByText('Métricas por iteración: solo carril clásico').closest('section')).toHaveClass('llm-quality-notice')
+  const cases = [
+    ['Ayuda: Calidad de búsqueda', 'Corrida seleccionada: milestone · evidencia descriptiva, no financiera.'],
+    ['Ayuda: Carril milestone', 'Las métricas de calidad por iteración se calculan solo para el carril clásico'],
+  ]
+  for (const [label, full] of cases) {
+    expect(screen.queryByText(full)).not.toBeInTheDocument()
+    const trigger = screen.getByRole('button', { name: label })
+    fireEvent.focus(trigger)
+    expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+    fireEvent.blur(trigger)
+  }
   expect(screen.getByText('Reporte de calidad')).toBeInTheDocument()
   expect(screen.getByText('Reporte de calidad')).not.toBeVisible()
 })

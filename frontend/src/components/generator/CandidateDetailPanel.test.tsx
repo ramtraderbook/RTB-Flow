@@ -20,6 +20,11 @@ it('navigates the detail tabs by keyboard while keeping evidence visible', async
   render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} />)
   const summary = await screen.findByRole('tab', { name: 'Resumen' })
   expect(summary).toHaveAttribute('aria-selected', 'true')
+  const validatedHelp = screen.getByRole('button', { name: 'Ayuda: VALIDATED' })
+  expect(screen.queryByText('VALIDATED: Replay fresco acotado; no implica aprobación ni rentabilidad.')).not.toBeInTheDocument()
+  fireEvent.focus(validatedHelp)
+  expect(screen.getByRole('tooltip')).toHaveTextContent('VALIDATED: Replay fresco acotado; no implica aprobación ni rentabilidad.')
+  fireEvent.blur(validatedHelp)
   expect(screen.getByRole('table', { name: 'Comparación de métricas' })).toBeVisible()
   fireEvent.keyDown(summary, { key: 'ArrowRight' })
   expect(screen.getByRole('tab', { name: 'Aprobación y riesgo' })).toHaveFocus()
@@ -117,6 +122,18 @@ it('shows actual and legacy milestone windows in the Replay evidence', async () 
   view.rerender(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} candidate={{}} designWindow={{ date_from: '2026-01-01', date_to: '2026-01-31' }} />)
   expect(evidence).toHaveTextContent('Ventana de diseño: 2026-01-01 → 2026-01-31')
   expect(evidence).toHaveTextContent('Holdout: Sin datos')
+})
+
+it('expone la explicación cuando falta evidencia de riesgo', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => response(detail)))
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} />)
+  await screen.findByRole('button', { name: 'Guardar estrategia' })
+  fireEvent.click(screen.getByRole('tab', { name: 'Aprobación y riesgo' }))
+  const full = 'Riesgo de búsqueda: sin evidencia disponible.'
+  expect(screen.queryByText(full)).not.toBeInTheDocument()
+  expect(screen.getByText('Riesgo de búsqueda: sin evidencia')).toBeVisible()
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Riesgo de búsqueda' }))
+  expect(screen.getByRole('tooltip')).toHaveTextContent(full)
 })
 
 it('loads search risk for the selected candidate', async () => {

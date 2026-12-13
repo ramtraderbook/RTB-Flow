@@ -1,4 +1,5 @@
 import { formatNumber } from '../../utils/format'
+import HelpPopover from './HelpPopover'
 
 const STAGE_LABELS: Record<string, string> = {
   llm_response: 'Respuesta LLM', abstention: 'Abstención', parse: 'Parse YAML', validation: 'Validación',
@@ -27,8 +28,7 @@ export default function LLMFunnel({ funnel }: { funnel?: any }) {
     <section aria-label="Embudo de iteraciones" className="bg-panel"
       style={{ border: '1px solid var(--color-border-row)', borderRadius: 10, padding: '8px 12px', fontFamily: 'monospace', color: 'var(--color-text)' }}>
       <div style={{ color: 'var(--color-text-secondary)', fontSize: 11, marginBottom: 4 }}>
-        Embudo de iteraciones · <span>Barra: % de entradas de la primera etapa principal</span> · <span>% sobre etapa anterior</span>
-        <div>Etapas principales: sin abstención. Base inicial ausente o ≤ 0: barra 0; entradas ausentes: barra 0; barra limitada a 0–100%. Primera etapa, abstención, entradas ausentes o base anterior ausente o ≤ 0: —.</div>
+        Embudo de iteraciones <HelpPopover label="Ayuda: Embudo de iteraciones"><span>Barra: % de entradas de la primera etapa principal</span><div>Etapas principales: sin abstención. Base inicial ausente o ≤ 0: barra 0; entradas ausentes: barra 0; barra limitada a 0–100%. Primera etapa, abstención, entradas ausentes o base anterior ausente o ≤ 0: —.</div></HelpPopover> · <span>Barra: % de la primera etapa</span> · <span>% sobre etapa anterior</span>
       </div>
       <table style={{ borderCollapse: 'collapse' }}>
         <tbody>

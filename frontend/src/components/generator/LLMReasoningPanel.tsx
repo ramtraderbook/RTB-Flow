@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import CandidateDetailPanel from './CandidateDetailPanel'
+import HelpPopover from './HelpPopover'
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, ReferenceLine,
@@ -205,7 +206,7 @@ function CriticIssuesPanel({ issues }: { issues: any[] }) {
 function HypothesisPanel({ hypothesis }: { hypothesis?: any }) {
   const card = hypothesis?.card
   if (!card || typeof card !== 'object' || Array.isArray(card)) {
-    return <div style={S.empty}>Sin ficha de hipótesis (planner desactivado o run histórico)</div>
+    return <div style={S.empty}><span>Sin ficha de hipótesis</span><HelpPopover label="Ayuda: Ficha de hipótesis">Sin ficha de hipótesis (planner desactivado o run histórico)</HelpPopover></div>
   }
   const fields: [string, unknown][] = [
     ['Título', card.title], ['Mecanismo', card.mechanism], ['Condición de mercado', card.market_condition],
@@ -412,7 +413,7 @@ export default function LLMReasoningPanel({ iteration, screeningDetail = false, 
           )}
           <div className={screeningDetail ? 'gen-detail-card gen-screening-card' : undefined} aria-label={screeningDetail ? 'Cribado (aproximado)' : undefined} role={screeningDetail ? 'region' : undefined} style={S.section}>
             <SectionHeader title={screeningDetail ? 'Cribado (aproximado) · aprox. (Cribado)' : 'Métricas'} />
-            {screeningDetail && <p>Cribado es aproximado y no constituye aprobación financiera.</p>}
+            {screeningDetail && <p><span>Cribado aprox. · no es aprobación financiera.</span><HelpPopover label="Ayuda: Cribado aproximado">Cribado es aproximado y no constituye aprobación financiera.</HelpPopover></p>}
             <div style={S.metricGrid}>
               <MetricCard label="Net Profit" value={fmtUSD(m.net_profit)} color={pnlColor(m.net_profit)} />
               <MetricCard label="Profit Factor" value={fmtRatio(m.profit_factor)} color={pfColor(m.profit_factor)} />

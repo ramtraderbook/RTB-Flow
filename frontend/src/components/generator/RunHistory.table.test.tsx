@@ -29,7 +29,20 @@ it('filters runs, loads a row and compares selected runs without ranking', () =>
   fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar b' }))
   fireEvent.click(screen.getByRole('button', { name: 'Comparar (2/4)' }))
   const comparison = screen.getByRole('region', { name: 'Comparación de runs' })
-  expect(within(comparison).getByText('Sin ranking ni ganador. Cribado es aproximado; Replay es evidencia separada.')).toBeInTheDocument()
+  expect(screen.queryByText('Sin ranking ni ganador. Cribado es aproximado; Replay es evidencia separada.')).not.toBeInTheDocument()
+  fireEvent.focus(within(comparison).getByRole('button', { name: 'Ayuda: Comparación de runs' }))
+  expect(screen.getByText('Sin ranking ni ganador. Cribado es aproximado; Replay es evidencia separada.')).toBeInTheDocument()
+  fireEvent.blur(within(comparison).getByRole('button', { name: 'Ayuda: Comparación de runs' }))
+  for (const [label, full] of [
+    ['Ayuda: Validada', 'Validada (clase) pasó Replay fresco acotado; no significa rentabilidad ni aprobación.'],
+    ['Ayuda: Ventana histórica y rechazos', 'Ventana histórica y rechazos: Sin datos · requiere backend'],
+  ]) {
+    expect(screen.queryByText(full)).not.toBeInTheDocument()
+    const trigger = within(comparison).getByRole('button', { name: label })
+    fireEvent.focus(trigger)
+    expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+    fireEvent.blur(trigger)
+  }
   expect(within(comparison).getByText('Validadas (Replay)')).toBeInTheDocument()
 })
 
@@ -87,7 +100,9 @@ it('searches and filters lanes and opens an honest comparison as selection chang
   fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar b' }))
   const comparison = screen.getByRole('region', { name: 'Comparación de runs' })
   expect(within(comparison).getAllByText('Sin datos · requiere backend').length).toBeGreaterThan(0)
-  expect(within(comparison).getByText(/no significa rentabilidad ni aprobación/)).toBeVisible()
+  fireEvent.focus(within(comparison).getByRole('button', { name: 'Ayuda: Validada' }))
+  expect(screen.getByRole('tooltip')).toHaveTextContent(/no significa rentabilidad ni aprobación/)
+  fireEvent.blur(within(comparison).getByRole('button', { name: 'Ayuda: Validada' }))
   fireEvent.click(screen.getByRole('button', { name: 'Limpiar selección' }))
   expect(screen.queryByRole('region', { name: 'Comparación de runs' })).not.toBeInTheDocument()
 })

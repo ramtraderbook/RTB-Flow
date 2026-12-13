@@ -3,6 +3,7 @@ import { orderMilestoneResults, useGeneratorStore } from '../../hooks/useGenerat
 import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor, isLiquidated } from '../../utils/metricFormat'
 import { validateWithFreshReplay, failedReplayFilters } from '../../utils/freshReplayValidation'
+import HelpPopover from './HelpPopover'
 import DetailPanel from './DetailPanel'
 import CandidateDetailPanel from './CandidateDetailPanel'
 import StrategyTradesPanel from './StrategyTradesPanel'
@@ -505,7 +506,7 @@ export default function ResultsTable() {
 
       {hasResults && (
         <div className="gen-strategy-scroll" style={{ overflowX: 'auto' }}>
-          <p className="gen-strategy-note">aprox. (Cribado) solo para filas SCREENING; confirmar con Replay Nautilus fresco</p>
+          <p className="gen-strategy-note"><span>aprox. (Cribado) · solo SCREENING</span><HelpPopover label="Ayuda: Métricas aproximadas">aprox. (Cribado) solo para filas SCREENING; confirmar con Replay Nautilus fresco</HelpPopover> · confirmar con Replay fresco</p>
           <table className="gen-strategy-table auto-results-grid" style={S.table}>
             <thead>
               <tr className="auto-results-groups"><th colSpan={3}>Estrategia</th><th colSpan={7}>Cribado aprox.</th><th colSpan={8}>{sorted.some(s => !isScreening(s) && s.result_class !== 'VALIDATED') ? 'Replay Nautilus / otros resultados' : 'Replay Nautilus'}</th><th>Acciones</th></tr>

@@ -228,7 +228,10 @@ describe('shortlist actions', () => {
       { id: 2, run_id: 'run-a', strategy_id: 2, passes_filters: 1, outcome: 'pass', strategy_name: 'Earlier', iteration: 2, fitness_score: 1 },
     ] })
     render(<LLMTopPanel topResults={[]} />)
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Orden de estrategias' }))
     expect(screen.getByText(/Orden por iteración \(no financiero\)/)).toBeInTheDocument()
+    expect(screen.getByRole('tooltip')).toHaveTextContent('2 candidatas con estrategia en iteraciones · Orden por iteración (no financiero); Cribado solo prefiltra y no constituye aprobación financiera.')
+    fireEvent.blur(screen.getByRole('button', { name: 'Ayuda: Orden de estrategias' }))
     expect(screen.getAllByRole('row').slice(2).map(row => row.textContent)).toEqual([
       expect.stringContaining('Earlier'), expect.stringContaining('Later'),
     ])
@@ -266,7 +269,11 @@ describe('shortlist actions', () => {
       { strategy_id: 43, strategy_name: 'Beta', direction: 'SHORT', metrics: { profit_factor: 1.8 } },
     ]
     render(<LLMTopPanel topResults={rows} />)
+    expect(screen.queryByText(/Cribado solo prefiltra y no constituye aprobación financiera/)).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Orden de estrategias' }))
     expect(screen.getByText(/Orden de la lista corta/)).toBeInTheDocument()
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Orden de la lista corta; Cribado solo prefiltra y no constituye aprobación financiera.')
+    fireEvent.blur(screen.getByRole('button', { name: 'Ayuda: Orden de estrategias' }))
     expect(screen.getByRole('table', { name: /estrategias/i })).toBeInTheDocument()
     expect(screen.getAllByRole('row').slice(2).map(row => row.textContent)).toEqual([
       expect.stringContaining('Alpha'), expect.stringContaining('Beta'),
@@ -281,7 +288,11 @@ describe('shortlist actions', () => {
     vi.mocked(validateWithFreshReplay).mockImplementation(() => new Promise((resolve) => { finish = resolve }))
     render(<LLMTopPanel topResults={[candidate]} />)
     fireEvent.click(screen.getByRole('button', { name: /detalle.*Alpha/i }))
+    const metricsHelp = await screen.findByRole('button', { name: 'Ayuda: Métricas del Cribado' })
+    expect(screen.queryByText('Métricas del Cribado aproximadas; no constituyen aprobación financiera.')).not.toBeInTheDocument()
+    fireEvent.focus(metricsHelp)
     expect(await screen.findByText('Métricas del Cribado aproximadas; no constituyen aprobación financiera.')).toBeInTheDocument()
+    fireEvent.blur(metricsHelp)
     expect(fetch).toHaveBeenCalledWith('/api/generator/strategies/42')
     fireEvent.click(screen.getByRole('button', { name: 'Validar con Replay completo' }))
     expect(validateWithFreshReplay).toHaveBeenCalledWith(expect.objectContaining({ strategyId: 42, runId: 'run-a' }))
@@ -314,6 +325,7 @@ describe('shortlist actions', () => {
     await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/generator/strategies/42/save', { method: 'POST' }))
     await waitFor(() => expect(useGeneratorStore.getState().toast?.msg).toContain('strategy.yaml'))
     expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk') && !String(url).endsWith('/research'))).toHaveLength(2)
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Riesgo de búsqueda' }))
     expect(screen.getByText('Riesgo de búsqueda: sin evidencia disponible.')).toBeInTheDocument()
   })
 
@@ -329,6 +341,8 @@ describe('shortlist actions', () => {
     expect(await screen.findByText('RECHAZADA · Replay completo')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /guardar/i })).toBeDisabled()
     expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk') && !String(url).endsWith('/research'))).toHaveLength(1)
+    fireEvent.click(screen.getByRole('tab', { name: 'Aprobación y riesgo' }))
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Riesgo de búsqueda' }))
     expect(screen.getByText('Riesgo de búsqueda: sin evidencia disponible.')).toBeInTheDocument()
     view.unmount()
     unavailable = true

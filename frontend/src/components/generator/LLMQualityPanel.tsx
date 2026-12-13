@@ -1,3 +1,4 @@
+import HelpPopover from './HelpPopover'
 import { useEffect, useRef, useState } from 'react'
 import { formatNumber } from '../../utils/format'
 import { fetchCapabilities } from '../../utils/runCapabilities'
@@ -122,7 +123,7 @@ export function CompareRuns({ runId, url }: { runId: string; url: string }) {
             ? `${show(comparison.generation.system_prompt_identity.a)} → ${show(comparison.generation.system_prompt_identity.b)}`
             : comparison.generation?.prompt_template_version && comparison.generation.prompt_template_version !== 'unknown'
               ? comparison.generation.prompt_template_version : 'desconocida'}</div>
-          <p>Comparación descriptiva, no financiera: no ordena ni aprueba estrategias.</p>
+          <p>Comparación no financiera · no ordena ni aprueba.<HelpPopover label="Ayuda: Comparación descriptiva">Comparación descriptiva, no financiera: no ordena ni aprueba estrategias.</HelpPopover></p>
         </div>
       )}
     </form>
@@ -202,7 +203,7 @@ export default function LLMQualityPanel({ runId, board = false }: { runId: strin
       {/* El aviso también va en el summary: un details cerrado no expone su contenido. */}
       <summary>Calidad del generador{result.stale ? ' (datos desactualizados)' : ''}</summary>
       {result.stale && <p role="status">No se pudo actualizar; se muestran los datos anteriores.</p>}
-      <p className="neural-quality-note">Evidencia descriptiva, no aprobación financiera. VALIDATED significa Replay Nautilus ejecutado, no rentabilidad.</p>
+      <p className="neural-quality-note">No es aprobación financiera · VALIDATED no implica rentabilidad.<HelpPopover label="Ayuda: Calidad del generador">Evidencia descriptiva, no aprobación financiera. VALIDATED significa Replay Nautilus ejecutado, no rentabilidad.</HelpPopover></p>
       <div className="gen-quality-grid neural-quality-grid"><section className="gen-quality-card neural-funnel"><h4>Embudo</h4>
       {stages.map(([stage, label]) => <div key={stage} data-stage={stage}>{label} → {formatStage(funnel[stage])}</div>)}
       <div>Crítico no disponible: {formatStage(funnel.critic_unavailable)}</div>
@@ -211,7 +212,7 @@ export default function LLMQualityPanel({ runId, board = false }: { runId: strin
       </section><section className="gen-quality-card"><h4>Costo y latencia por candidato parseado (schema válido si aplica)</h4>
       <StatsLine label="Costo (USD)" stats={perCandidate.cost_usd} decimals={4} />
       <StatsLine label="Latencia (ms)" stats={perCandidate.latency_ms} decimals={0} />
-      <p>p95 y distribución por iteración: Sin datos · requiere backend</p>
+      <p>Distribución: Sin datos · requiere backend<HelpPopover label="Ayuda: Distribución por iteración">p95 y distribución por iteración: Sin datos · requiere backend</HelpPopover></p>
       {allAttempts && (
         <div>Gasto total (todos los intentos, incluidos fallidos): {unknownCost ? 'al menos ' : ''}{isNumber(allAttempts.total_cost_usd) ? formatNumber(allAttempts.total_cost_usd, 4) : NO_DATA} USD en {formatCount(allAttempts.attempts)} intentos{unknownCost ? ` (${formatCount(unknownCost)} sin costo registrado)` : ''}</div>
       )}
@@ -223,7 +224,7 @@ export default function LLMQualityPanel({ runId, board = false }: { runId: strin
       <div>Aprobado por filtros con binding verificado: {formatCount(authority.APPROVED)}</div>
       <div>Rechazado por filtros: {formatCount(authority.REJECTED)}</div>
       <div>Binding no verificado / inválido: {formatCount(authority.BINDING_UNVERIFIED)}</div>
-      <p>SCREENING y Replay ejecutado no implican aprobación ni rentabilidad. Los rechazos requieren binding verificado; los bindings no verificados corresponden a Replay ejecutados.</p>
+      <p>SCREENING y Replay no implican aprobación ni rentabilidad.<HelpPopover label="Ayuda: Autoridad">SCREENING y Replay ejecutado no implican aprobación ni rentabilidad. Los rechazos requieren binding verificado; los bindings no verificados corresponden a Replay ejecutados.</HelpPopover></p>
       </section></div>
       <a href={`${url}.md`} download>Descargar Markdown</a>
       <section className="gen-quality-card"><CompareRuns runId={runId} url={url} /></section>
