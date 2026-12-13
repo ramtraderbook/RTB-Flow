@@ -480,7 +480,22 @@ class PaperParityGate:
         *,
         session_snapshot_path: str,
         replay_results_dir: str,
+        verified_bytes: dict[str, bytes] | None = None,
     ) -> GateResult:
+        def read_json_artifact(path):
+            if verified_bytes is None:
+                return globals()['read_json_artifact'](path)
+            try:
+                value = json.loads(verified_bytes[Path(path).name])
+                return value if isinstance(value, dict) else None
+            except (KeyError, ValueError, UnicodeError):
+                return None
+
+        def sha256_file(path):
+            if verified_bytes is None:
+                return globals()['sha256_file'](path)
+            return hashlib.sha256(verified_bytes[Path(path).name]).hexdigest()
+
         replay_dir = Path(replay_results_dir)
         metrics_path = replay_dir / "metrics.json"
         trades_path = replay_dir / "trades.json"
@@ -571,7 +586,15 @@ class PaperParityGate:
         # upper bound is the start of the FOLLOWING day.
         replay_window_end_ms += 86_400_000
 
-        replay_trades = _read_json_array_artifact(trades_path)
+        if verified_bytes is None:
+            replay_trades = _read_json_array_artifact(trades_path)
+        else:
+            try:
+                replay_trades = json.loads(verified_bytes['trades.json'])
+                if not isinstance(replay_trades, list):
+                    replay_trades = None
+            except (KeyError, ValueError, UnicodeError):
+                replay_trades = None
         if replay_trades is None:
             return _paper_inconclusive_result(
                 gate_id=self.gate_id,
@@ -889,7 +912,8 @@ class TestnetEvidenceGate:
         self._min_sessions, self._max_age_days = min_sessions, max_age_days
 
     def evaluate(self, ctx: GateContext, *, evidence_path: str | None = None,
-                 sessions_root: str | None = None) -> GateResult:
+                 sessions_root: str | None = None, verified_manifest: bytes | None = None,
+                 verified_snapshots: dict[str, bytes] | None = None) -> GateResult:
         if self._min_sessions is None or self._max_age_days is None:
             raise GateContractNotDefined(
             f"campaign_id={ctx.campaign_id!r}: TESTNET_PASSED no tiene un "
@@ -901,7 +925,10 @@ class TestnetEvidenceGate:
             f"inventar un contrato no verificable contra codigo real (spec "
             f"'declared conservatively, not invented')"
             )
-        evidence = read_json_artifact(Path(evidence_path or ""))
+        if verified_manifest is None:
+            evidence = read_json_artifact(Path(evidence_path or ""))
+        else:
+            evidence = json.loads(verified_manifest)
         root = Path(sessions_root or "").resolve()
         accepted: set[str] = set()
         accepted_paths: set[str] = set()
@@ -915,12 +942,12 @@ class TestnetEvidenceGate:
                 continue
             relative = ref.get("snapshot_path")
             path = (root / relative).resolve() if isinstance(relative, str) else root
-            if root not in path.parents or not path.is_file():
+            if root not in path.parents or (verified_snapshots is None and not path.is_file()):
                 continue
             try:
-                raw = path.read_bytes()
+                raw = path.read_bytes() if verified_snapshots is None else verified_snapshots[str(path)]
                 snapshot = json.loads(raw)
-            except (OSError, json.JSONDecodeError):
+            except (OSError, KeyError, json.JSONDecodeError):
                 continue
             if hashlib.sha256(raw).hexdigest() != ref.get("snapshot_sha256"):
                 continue
@@ -957,7 +984,8 @@ class TestnetEvidenceGate:
         verdict = Verdict.PASS if len(accepted) >= self._min_sessions else Verdict.INCONCLUSIVE
         artifact = Path(evidence_path) if evidence_path else None
         return GateResult(self.gate_id, ctx.campaign_id, ctx.candidate_id, verdict,
-                          evidence_path, sha256_file(artifact) if artifact else None,
+                          evidence_path, (hashlib.sha256(verified_manifest).hexdigest() if verified_manifest is not None
+                                          else sha256_file(artifact) if artifact else None),
                            {"session_ids": sorted(accepted), "min_sessions": self._min_sessions,
                             "max_age_days": self._max_age_days,
                             "policy": {"min_sessions": self._min_sessions,

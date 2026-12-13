@@ -1229,21 +1229,58 @@ class CampaignDriver:
             return self._evaluate_latency(ctx, stage_inputs)
         if gate_id == "approved_for_paper":
             return self._evaluate_approved_for_paper(ctx, stage_inputs)
-        if gate_id == "paper":
-            return PaperParityGate().evaluate(
-                ctx,
-                session_snapshot_path=stage_inputs.paper_session_snapshot_path or "",
-                replay_results_dir=stage_inputs.paper_replay_results_dir or "",
-            )
-        if gate_id == "testnet":
-            return TestnetEvidenceGate(
-                min_sessions=stage_inputs.testnet_min_sessions,
-                max_age_days=stage_inputs.testnet_max_age_days,
-            ).evaluate(
-                ctx,
-                evidence_path=stage_inputs.candidate_evidence_path,
-                sessions_root=stage_inputs.sessions_root,
-            )
+        if gate_id in ("paper", "testnet"):
+            from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected, _json_file
+            evidence = EvidenceIngestStore(self._store._db_path)
+            testnet_gate = (TestnetEvidenceGate(min_sessions=stage_inputs.testnet_min_sessions,
+                                                max_age_days=stage_inputs.testnet_max_age_days)
+                            if gate_id == 'testnet' else None)
+
+            def verify_inputs():
+                if gate_id == "paper":
+                    snapshot, replay, verified = evidence.verified_paper_inputs(ctx.campaign_id, ctx.candidate_id, include_bytes=True)
+                    if (os.path.normcase(os.path.abspath(snapshot)) != os.path.normcase(os.path.abspath(stage_inputs.paper_session_snapshot_path or ""))
+                            or os.path.normcase(os.path.abspath(replay)) != os.path.normcase(os.path.abspath(stage_inputs.paper_replay_results_dir or ""))):
+                        raise EvidenceRejected('paper inputs do not match ingested evidence')
+                    return verified
+                if not stage_inputs.candidate_evidence_path or not stage_inputs.sessions_root:
+                    raise EvidenceRejected('testnet evidence missing')
+                raw, manifest = _json_file(stage_inputs.candidate_evidence_path, dict)
+                refs = manifest.get('sessions')
+                if not isinstance(refs, list):
+                    raise EvidenceRejected('invalid testnet evidence')
+                root = Path(stage_inputs.sessions_root).resolve()
+                snapshots = {}
+                for ref in refs:
+                    if not isinstance(ref, dict) or not isinstance(ref.get('snapshot_path'), str):
+                        raise EvidenceRejected('invalid testnet evidence reference')
+                    path = (root / ref['snapshot_path']).resolve()
+                    if root not in path.parents:
+                        raise EvidenceRejected('snapshot outside evidence root')
+                    snapshot_raw = evidence.verify_stored_snapshot(ctx.campaign_id, ctx.candidate_id, 'testnet', path,
+                                                                   expected_sha256=ref.get('snapshot_sha256'))
+                    snapshot = json.loads(snapshot_raw)
+                    if any(snapshot.get(k) != v or ref.get(k) != v for k, v in {
+                        'campaign_id': ctx.campaign_id, 'candidate_id': ctx.candidate_id,
+                        'strategy': ctx.strategy_name, 'strategy_yaml_sha256': ctx.minted_yaml_sha256,
+                    }.items()) or snapshot.get('session_id') != ref.get('session_id'):
+                        raise EvidenceRejected('snapshot identity mismatch')
+                    snapshots[str(path)] = snapshot_raw
+                return raw, snapshots
+
+            try:
+                verified = verify_inputs()
+                if gate_id == "paper":
+                    return PaperParityGate().evaluate(ctx, session_snapshot_path=stage_inputs.paper_session_snapshot_path,
+                                                      replay_results_dir=stage_inputs.paper_replay_results_dir,
+                                                      verified_bytes=verified)
+                manifest, snapshots = verified
+                return testnet_gate.evaluate(ctx, evidence_path=stage_inputs.candidate_evidence_path,
+                                             sessions_root=stage_inputs.sessions_root,
+                                             verified_manifest=manifest, verified_snapshots=snapshots)
+            except (EvidenceRejected, OSError, ValueError, TypeError, KeyError) as exc:
+                return GateResult(gate_id, ctx.campaign_id, ctx.candidate_id, Verdict.INCONCLUSIVE,
+                                  None, None, {'reason': f'unverified evidence: {exc}'}, ctx.now_ms)
         if gate_id == "approved_for_real":
             links = self._approval_evidence_links()
             error = self._verify_approval_artifacts()
