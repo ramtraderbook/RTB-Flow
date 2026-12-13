@@ -69,25 +69,32 @@
   --color-depth-channeling: #93c5fd;
 
   /* === UI chrome (structure, not data) — Style Guide §8 === */
-  --color-bg: #0a0e17;          /* app background        */
-  --color-panel: #111827;       /* panel background      */
-  --color-panel-alt: #0d1117;   /* secondary panel       */
-  --color-row-alt: #1a2332;     /* alternate row         */
-  --color-border: #1e293b;      /* default border        */
-  --color-border-row: #0d1520;  /* row border            */
-  --color-text: #e2e8f0;        /* primary text          */
-  --color-text-secondary: #94a3b8;
-  --color-text-muted: #475569;  /* muted / column headers */
+  --color-bg: #0B1026;          /* app background        */
+  --color-panel: #121A3A;       /* panel background      */
+  --color-panel-alt: #080C1D;   /* secondary panel       */
+  --color-row-alt: #18224A;     /* alternate row         */
+  --color-border: #263366;      /* default border        */
+  --color-border-row: #1A2450;  /* row border            */
+  --color-text: #F8F8FB;        /* primary text          */
+  --color-text-secondary: #B9C0DE;
+  --color-text-muted: #8E97C0;  /* muted / column headers */
 
   /* Alias de texto legibles para utilidades (text-fg / text-fg-dim / text-fg-muted) */
-  --color-fg: #e2e8f0;
-  --color-fg-dim: #94a3b8;
-  --color-fg-muted: #475569;
+  --color-fg: #F8F8FB;
+  --color-fg-dim: #B9C0DE;
+  --color-fg-muted: #8E97C0;
 
   /* Interactive chrome accents */
-  --color-scrollbar-thumb: #334155;
-  --color-scrollbar-thumb-hover: #475569;
-  --color-focus-ring: #3b82f6;
+  --color-scrollbar-thumb: #3A4A8C;
+  --color-scrollbar-thumb-hover: #4A5BA0;
+  --color-focus-ring: #A5B4FC;
+
+  --color-surface-3: #1F2B5C;
+  --color-border-strong: #3A4A8C;
+  --color-primary: #4F46E5;
+  --color-primary-hover: #6058F0;
+  --color-primary-wash: rgba(79,70,229,.18);
+  --radius-panel: 10px;
 
   /* === Typography — Style Guide §9 === */
   --font-sans: 'Inter', sans-serif;

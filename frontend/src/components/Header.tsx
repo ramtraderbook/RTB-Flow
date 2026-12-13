@@ -93,30 +93,32 @@ export default function Header() {
   return (
     <header
       className="fixed top-0 left-0 right-0 z-50 flex items-center justify-between px-5 py-2 border-b border-border h-[62px]"
-      style={{ backgroundColor: '#0d1320' }}
+      style={{ backgroundColor: 'var(--color-panel)' }}
     >
       {/* Logo + Nav */}
       <div className="flex min-w-[120px] flex-1 items-center gap-4 lg:min-w-[180px]">
         <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
-          <span className="font-semibold text-base tracking-wider" style={{ color: '#3b82f6' }}>
+          <span className="font-semibold text-base tracking-wider" style={{ color: 'var(--color-primary)' }}>
             RTB-Flow
           </span>
           <span className="hidden text-sm text-fg-muted lg:inline">v1.0</span>
         </div>
-        <nav aria-label="Principal" className="flex min-w-0 items-center overflow-x-auto whitespace-nowrap" style={{ borderLeft: '1px solid #1e293b', paddingLeft: '12px', gap: '4px' }}>
+        <nav aria-label="Principal" className="flex min-w-0 items-center overflow-x-auto whitespace-nowrap" style={{ borderLeft: '1px solid var(--color-border)', paddingLeft: '12px', gap: '4px' }}>
           {profile !== 'lab' && <NavLink
             to="/"
             end
             style={({ isActive }) => ({
-              color: isActive ? '#22d3ee' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(34,211,238,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(34,211,238,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -126,15 +128,17 @@ export default function Header() {
           <NavLink
             to="/analysis"
             style={({ isActive }) => ({
-              color: isActive ? '#f59e0b' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(245,158,11,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(245,158,11,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -143,15 +147,17 @@ export default function Header() {
           <NavLink
             to="/generator"
             style={({ isActive }) => ({
-              color: isActive ? '#22c55e' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(34,197,94,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(34,197,94,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -160,15 +166,17 @@ export default function Header() {
           <NavLink
             to="/indicator-cache"
             style={({ isActive }) => ({
-              color: isActive ? '#2dd4bf' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(45,212,191,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(45,212,191,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -178,15 +186,17 @@ export default function Header() {
             to="/nautilus"
             end
             style={({ isActive }) => ({
-              color: isActive ? '#818cf8' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(129,140,248,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(129,140,248,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -195,15 +205,17 @@ export default function Header() {
           <NavLink
             to="/nautilus/live"
             style={({ isActive }) => ({
-              color: isActive ? '#f97316' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(249,115,22,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(249,115,22,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -212,15 +224,17 @@ export default function Header() {
           <NavLink
             to="/nautilus/compare"
             style={({ isActive }) => ({
-              color: isActive ? '#f97316' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(249,115,22,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(249,115,22,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -229,15 +243,17 @@ export default function Header() {
           <NavLink
             to="/robustness"
             style={({ isActive }) => ({
-              color: isActive ? '#34d399' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(52,211,153,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(52,211,153,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -246,15 +262,17 @@ export default function Header() {
           <NavLink
             to="/setup-probability"
             style={({ isActive }) => ({
-              color: isActive ? '#a78bfa' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(167,139,250,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(167,139,250,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -263,15 +281,17 @@ export default function Header() {
           <NavLink
             to="/fleet"
             style={({ isActive }) => ({
-              color: isActive ? '#fb923c' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(251,146,60,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(251,146,60,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
@@ -280,15 +300,17 @@ export default function Header() {
           <NavLink
             to="/campaigns"
             style={({ isActive }) => ({
-              color: isActive ? '#f472b6' : '#6b7280',
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
               fontWeight: isActive ? '700' : '400',
               textDecoration: 'none',
               fontSize: '11px',
               letterSpacing: '0.08em',
               padding: '3px 8px',
               borderRadius: '4px',
-              background: isActive ? 'rgba(244,114,182,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(244,114,182,0.2)' : '1px solid transparent',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
               fontFamily: 'monospace',
             })}
           >
