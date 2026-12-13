@@ -18,6 +18,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -167,23 +168,17 @@ _engine: Any | None = None      # GeneratorEngine
 _storage: Any | None = None     # GeneratorStorage
 _ws_manager: Any | None = None  # ConnectionManager
 _milestone_coordinator: Any | None = None
+_coordinator_lock = threading.Lock()
 
 
 def set_generator_components(engine: Any, storage: Any, ws_manager: Any) -> None:
     """Inyecta engine, storage y ws_manager desde main.py."""
     global _engine, _storage, _ws_manager, _milestone_coordinator
-    _engine = engine
-    _storage = storage
-    _ws_manager = ws_manager
-    try:
-        from backend.generator.milestone_runtime import build_productive_coordinator
-
-        _milestone_coordinator = build_productive_coordinator(
-            storage, Path(__file__).resolve().parents[2]
-        )
-    except RuntimeError as exc:
+    with _coordinator_lock:
+        _engine = engine
+        _storage = storage
+        _ws_manager = ws_manager
         _milestone_coordinator = None
-        logger.warning("Screening milestone fresh validation unavailable: %s", exc)
 
 
 def resolve_generator_db_path() -> str:
@@ -226,7 +221,8 @@ async def cancel_generator_watcher() -> None:
 def clear_generator_components() -> None:
     """Release Lab's singleton references after its lifespan ends."""
     global _engine, _storage, _ws_manager, _milestone_coordinator
-    _engine = _storage = _ws_manager = _milestone_coordinator = None
+    with _coordinator_lock:
+        _engine = _storage = _ws_manager = _milestone_coordinator = None
 
 
 # Recovery retries every second. Lock contention with the generation worker is normal for
@@ -252,6 +248,9 @@ async def _handle_persistent_lock(run_id: str) -> None:
 
 
 async def run_milestone_recovery_pass(owner: str = "api-recovery") -> list[dict[str, Any]]:
+    async with _llm_start_lock:
+        if _milestone_coordinator is None and _storage is not None:
+            await asyncio.to_thread(_ensure_milestone_coordinator)
     if _milestone_coordinator is None or _storage is None:
         return []
     from backend.generator import milestone_runtime
@@ -2740,6 +2739,12 @@ async def fidelity_gates_status() -> dict:
     return await _fidelity_state()
 
 
+@router.post("/fidelity-gates")
+async def start_fidelity_gates() -> dict:
+    """Inicia o comparte la misma verificación usada para Replay."""
+    return await _fidelity_state(start=True)
+
+
 @router.post("/strategies/{strategy_id}/prepare-replay")
 async def prepare_candidate_replay(strategy_id: int) -> dict:
     """Actualiza gates si hace falta; el cliente espera ready antes del Replay."""
@@ -3262,7 +3267,8 @@ def _retired_claude_message(body: LLMRunBody) -> str | None:
 async def _llm_launch_preflight_route(body: LLMRunBody, lane: Literal['milestone', 'classic'] = 'milestone') -> dict:
     # The preflight also builds a prompt and checks cache coverage; keep all
     # of its synchronous IO off the event loop.
-    return await asyncio.to_thread(llm_launch_preflight, body, lane)
+    async with _llm_start_lock:
+        return await asyncio.to_thread(llm_launch_preflight, body, lane)
 
 
 def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
@@ -3377,7 +3383,9 @@ def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
         excluded_families = None
     launch_ready = (launch["milestone_configured"] and launch["engine_available"]
                     and launch["run_in_progress"] is None and not launch["config_errors"])
+    fidelity = _llm_fidelity_status(_FIDELITY_NOT_READY not in launch['config_errors'])
     return {"ready": cache["ready"] and configured and model_available and launch_ready,
+            "fidelity": fidelity,
             **windows,
             "cache": cache, "provider": {"configured": configured,
             "model_available": model_available, "model": model_id}, "cost": cost,
@@ -3406,6 +3414,44 @@ def _fidelity_gate_ready() -> bool:
         return False
 
 
+def _llm_fidelity_status(ready: bool) -> dict:
+    """Presentation only; the independent launch authority remains unchanged."""
+    if ready:
+        return {'status': 'ready', 'message_es': 'Verificación de fidelidad aprobada.'}
+    try:
+        from backend.generator.fidelity_refresh import request_status
+        state = request_status(str(_get_nautilus_venv_python()))
+    except Exception:
+        logger.exception('No se pudo consultar la verificación de fidelidad')
+        return {'status': 'failed', 'message_es': 'No se pudo consultar la verificación de fidelidad. Revisá el registro del servidor.'}
+    status = {'running': 'refreshing', 'failed': 'failed', 'interrupted': 'failed'}.get(state.get('status'), 'missing_or_stale')
+    messages = {'refreshing': 'Verificación de fidelidad en curso.',
+                'failed': 'La verificación de fidelidad falló o fue interrumpida. Revisá el registro del servidor.',
+                'missing_or_stale': 'Falta evidencia vigente de fidelidad.'}
+    return {'status': status, 'message_es': messages[status],
+            **({'started_at': state['started_at']} if state.get('started_at') else {})}
+
+
+def _ensure_milestone_coordinator() -> bool:
+    """Bind once after verified evidence exists, never during an active run."""
+    global _milestone_coordinator
+    with _coordinator_lock:
+        if _milestone_coordinator is not None:
+            return True
+        if _storage is None or _current_run_id is not None or not _fidelity_gate_ready():
+            return False
+        try:
+            from backend.generator.milestone_runtime import build_productive_coordinator
+            coordinator = build_productive_coordinator(_storage, Path(__file__).resolve().parents[2])
+            if not _fidelity_gate_ready():
+                return False
+            _milestone_coordinator = coordinator
+            return True
+        except Exception:
+            logger.exception('No se pudo inicializar la validación milestone con evidencia de fidelidad')
+            return False
+
+
 def _preflight_launch_checks(body: LLMRunBody) -> dict:
     """Same launch requirements as POST /llm/milestones, read-only (JD-B-106).
 
@@ -3430,10 +3476,15 @@ def _preflight_launch_checks(body: LLMRunBody) -> dict:
         config_errors = list(_build_llm_run_config(body, "llm_preflight").validate())
     except Exception as exc:  # same failure the launch reports as 400
         config_errors = [f"Configuración inválida: {exc}"]
-    if not _fidelity_gate_ready():
+    fidelity_ready = _fidelity_gate_ready()
+    if not fidelity_ready:
         config_errors.append(_FIDELITY_NOT_READY)
+    coordinator_message = None
+    if fidelity_ready and _milestone_coordinator is None and not _ensure_milestone_coordinator():
+        coordinator_message = 'No se pudo inicializar la validación milestone; revisá el registro del servidor.'
     return {
         "milestone_configured": _milestone_coordinator is not None,
+        **({"coordinator_message": coordinator_message} if coordinator_message else {}),
         "engine_available": engine_message is None,
         "engine_message": engine_message,
         "run_in_progress": running,
@@ -3516,15 +3567,17 @@ async def start_llm_run(body: LLMRunBody, request: Request = None) -> dict:
 async def start_screening_milestone(body: MilestoneRunBody, request: Request = None) -> dict:
     """Start the server-owned workflow whose terminal boundary is VALIDATED."""
 
-    if _milestone_coordinator is None:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Fresh validation is not configured; set RTB_FIDELITY_GATES_SUMMARY "
-                "to an existing fidelity summary before starting a milestone"
-            ),
-        )
     async with _llm_start_lock:
+        if _milestone_coordinator is None:
+            await asyncio.to_thread(_ensure_milestone_coordinator)
+        if _milestone_coordinator is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Fresh validation is not configured; set RTB_FIDELITY_GATES_SUMMARY "
+                    "to an existing fidelity summary before starting a milestone"
+                ),
+            )
         if not await asyncio.to_thread(_fidelity_gate_ready):
             raise HTTPException(status_code=400, detail=_FIDELITY_NOT_READY)
         return await _start_llm_run_locked(body, screening_milestone=True, http_request=request)

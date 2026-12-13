@@ -1,6 +1,8 @@
+import { useEffect, useState } from 'react'
 import { DEFAULT_CONFIG, useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
 import HelpPopover from './HelpPopover'
+import FidelityRefreshPanel from './FidelityRefreshPanel'
 
 const inputStyle = { background: '#0f172a', color: '#e2e8f0', border: '1px solid #1e293b', width: '100%', padding: 4 }
 
@@ -79,13 +81,17 @@ function EffectiveFitnessTargets({ targets, prefilterMinPf }: { targets: Record<
 }
 
 /** Read-only requirements check; normal launch always rechecks server readiness. */
-export function LLMLaunchPreflight() {
+export function LLMLaunchPreflight({ onFidelityStatusChange }: { onFidelityStatusChange?: (status: string) => void } = {}) {
   const report = useGeneratorStore((s) => s.llmPreflight)
   const check = useGeneratorStore((s) => s.preflightLLMRun)
   const loading = useGeneratorStore((s) => s.loading)
+  const [lastFidelity, setLastFidelity] = useState(report?.fidelity ?? null)
+  useEffect(() => { if (report?.fidelity) setLastFidelity(report.fidelity) }, [report?.fidelity])
+  const fidelity = report?.fidelity ?? lastFidelity
   const money = (value: number) => formatNumber(value, 4).replace(/(,\d{2}\d?)0$/, '$1').replace(/(,\d{2})0$/, '$1')
   return <section aria-label="Requisitos de lanzamiento LLM" style={{ border: '1px solid #1e293b', padding: 8, margin: '8px 0' }}>
     <button type="button" disabled={loading} onClick={() => check?.()}>Comprobar requisitos</button><HelpPopover label="Ayuda: Comprobar requisitos"><p>Sin llamadas al modelo ni consumo de tokens. Iniciar LLM vuelve a verificar cache, proveedor y modelo antes de crear el run.</p></HelpPopover>
+    {fidelity && <FidelityRefreshPanel fidelity={fidelity} onReady={check} onStatusChange={onFidelityStatusChange} />}
     {report && <div role="status">
       <p>Última comprobación: {report.ready ? 'requisitos disponibles' : 'no listo'}.</p>
       {report.design_window && report.holdout_window && <p>
@@ -96,6 +102,7 @@ export function LLMLaunchPreflight() {
         Modelo: {report.provider?.model_available ? report.provider.model : 'no disponible en catálogo'}.</p>
       {report.cache?.missing_dates?.length > 0 && <p>Fechas sin cache: {report.cache.missing_dates.join(', ')}</p>}
       {report.cache?.message && <p>{report.cache.message}</p>}
+      {report.launch?.coordinator_message && <p role="alert">{report.launch.coordinator_message}</p>}
       {Array.isArray(report.launch?.config_errors) && report.launch.config_errors.map((error: string, index: number) =>
         <p key={index} role="alert">{error}</p>)}
       {(['oi', 'liquidations'] as const).map((family) => {
