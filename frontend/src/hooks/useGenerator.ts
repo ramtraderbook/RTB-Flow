@@ -140,6 +140,7 @@ export const DEFAULT_CONFIG = {
     // so any lower value can be stricter than it looks.
     fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 0, max_consec_loss: 15, min_avg_pnl: 0, min_avg_pnl_enabled: false, max_stagnation: 100.0, min_payout: 0 },
     indicator_filters: { modules: ['general', 'orderflow', 'technical'], families: null as string[] | null, exclude: [] as string[] },
+    composition: { enabled: false, required_modules: [] as string[], required_indicator_patterns: [] as string[], forbidden_indicator_patterns: [] as string[] },
     // Default del owner (2026-11-18): DeepSeek V4.1 Flash vía OpenCode Zen.
     provider: 'opencode_zen',
     model: 'deepseek-v4.1-flash',
@@ -199,6 +200,11 @@ export function buildLLMRunBody(config: GeneratorConfig) {
       fitness_targets: llm.fitness_targets,
       screening_gates: config.screening_gates,
       indicator_filters: llm.indicator_filters,
+      ...(llm.composition?.enabled && (llm.composition.required_modules.length || llm.composition.required_indicator_patterns.length || llm.composition.forbidden_indicator_patterns.length) ? { composition: {
+        required_modules: llm.composition.required_modules,
+        required_indicator_patterns: llm.composition.required_indicator_patterns,
+        forbidden_indicator_patterns: llm.composition.forbidden_indicator_patterns,
+      } } : {}),
       use_memory: !!llm.use_memory,
       memory_top_n: llm.memory_top_n ?? 5,
       memory_mode: llm.memory_mode ?? 'off',

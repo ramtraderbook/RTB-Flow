@@ -116,6 +116,18 @@ it('requests classic preflight explicitly when classic is selected', async () =>
   expect(screen.queryByText(/Validación fuera de muestra/)).not.toBeInTheDocument()
 })
 
+it('announces composition viability errors once in the readiness status', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: false, cache: { ready: true }, provider: { configured: true, model_available: true },
+      cost: { max_budget_usd: 5 }, launch: { config_errors: ['composition: sin claves compatibles'] } } : {} })))
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  const diagnostic = await screen.findByText('composition: sin claves compatibles')
+  expect(diagnostic).toHaveAttribute('role', 'alert')
+  expect(diagnostic.closest('section')).toHaveAttribute('aria-label', 'Requisitos de lanzamiento LLM')
+})
+
 it('shows stale fidelity authority as a launch config error', async () => {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
     ? { ready: false, cache: { ready: true }, provider: { configured: true, model_available: true },

@@ -43,6 +43,10 @@ La validación de la API responde HTTP 422 para reglas mal formadas con estos me
 - `composition.forbidden_indicator_patterns contiene patrones también requeridos`
 - `composition.required_modules debe estar incluido en indicator_filters.modules`
 
+En Lanzar LLM, **Composición obligatoria (operador)** es opcional y está desactivada por defecto. Al activarla se eligen módulos y se escriben patrones, uno por línea; la validación local aparece junto a los controles y los errores de preflight también se anuncian en el estado de preparación.
+
+Para diversidad de mecanismos y precalentamiento del Replay acotado, ver [diversidad de mecanismos](GENERATOR_MECHANISM_DIVERSITY.md) y [Fresh pre-roll](GENERATOR_FRESH_PREROLL.md).
+
 ## Cobertura de OI y liquidaciones del catálogo LLM
 
 Antes de la admisión se comprueban los archivos OI y forceOrder de la ventana elegida, inclusive, más 20 días previos para OI (20 barras 1D de `backend_nautilus/indicators/orderflow/oi_signals.py:12`; el tracker requiere 7 días) y 30 días para liquidaciones (30 barras 1D, `backend_nautilus/indicators/orderflow/liquidations.py:17-29,47-49`). Esto no verifica el warmup efectivo del cache. Cualquier día sin datos excluye la familia (`oi_*`, `bar_stats_*_avg_oi_change` o `liq_*`) del catálogo; el snapshot registra un resumen de cantidad, primera y última fecha y hasta cinco rangos consecutivos, y la validación previa rechaza referencias a esa familia. La comprobación de requisitos muestra las exclusiones sin crear un run. Un día se considera cubierto con al menos una muestra legible: esto **no** garantiza continuidad intradía. Un día sin eventos forceOrder se considera faltante conservadoramente. Se leen los datos crudos actuales: un cache construido antes de un backfill puede seguir sin esos valores, aunque la cobertura actual sea completa.
