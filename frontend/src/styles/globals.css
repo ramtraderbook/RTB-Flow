@@ -32,6 +32,7 @@
   --color-negative: #ef4444; /* ventas, delta-, bajista         */
   --color-neutral: #94a3b8;  /* sin sesgo, FLAT                 */
   --color-warning: #f59e0b;  /* alerta, datos insuficientes     */
+  --color-info: #3b82f6;     /* estado informativo              */
 
   /* Intensity variants (backgrounds/bars only, never decision text) */
   --color-positive-bright: #4ade80;
@@ -72,7 +73,8 @@
   --color-bg: #0B1026;          /* app background        */
   --color-panel: #121A3A;       /* panel background      */
   --color-panel-alt: #080C1D;   /* secondary panel       */
-  --color-row-alt: #18224A;     /* alternate row         */
+  --color-surface-2: #18224A;   /* elevated surface      */
+  --color-row-alt: #0D1330;     /* alternate row         */
   --color-border: #263366;      /* default border        */
   --color-border-row: #1A2450;  /* row border            */
   --color-text: #F8F8FB;        /* primary text          */

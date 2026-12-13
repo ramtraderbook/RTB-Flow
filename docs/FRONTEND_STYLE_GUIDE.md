@@ -56,6 +56,10 @@ esmeralda   cyan/teal    azul      púrpura    naranja
 | Neutral | ⚪ Gris | `#94a3b8` | Sin sesgo claro, FLAT, NEUTRAL |
 | Advertencia / Alerta | 🟡 Amarillo | `#f59e0b` | Datos insuficientes, carga incompleta, taps activos, spikes |
 
+### Estado informativo
+
+`--color-info: #3b82f6` es un tono de datos para estados informativos, como badges de modo de ejecución Nautilus, plan/cache y tono info. Es distinto de `--color-focus-ring: #A5B4FC`, reservado al foco de interfaz.
+
 ### Variantes de intensidad (solo para fondos/barras, NO para texto de decisión)
 
 | Uso | Claro | Oscuro |
@@ -171,7 +175,8 @@ Chrome usa Neural en ambos perfiles, con fuente única en `frontend/src/styles/g
 | `--color-bg` | `#0B1026` |
 | `--color-panel` | `#121A3A` |
 | `--color-panel-alt` (inset) | `#080C1D` |
-| `--color-row-alt` | `#18224A` |
+| `--color-surface-2` (elevada) | `#18224A` |
+| `--color-row-alt` (fila cebra) | `#0D1330` |
 | `--color-surface-3` | `#1F2B5C` |
 | `--color-border-row` / `--color-border` / `--color-border-strong` | `#1A2450` / `#263366` / `#3A4A8C` |
 | `--color-text` / `--color-fg` | `#F8F8FB` |
@@ -185,18 +190,19 @@ Chrome usa Neural en ambos perfiles, con fuente única en `frontend/src/styles/g
 
 Texto normal requiere contraste ≥4,5:1 y texto grande ≥3:1. Ratios WCAG calculados para los tokens y colores de datos que muestra el header:
 
-| Texto | Bg `#0B1026` | Panel `#121A3A` | Row-alt `#18224A` | Surface-3 `#1F2B5C` | Inset `#080C1D` |
-|-------|-------------:|----------------:|------------------:|--------------------:|----------------:|
-| Primary `#F8F8FB` | 17,75 | 16,05 | 14,50 | 12,71 | 18,33 |
-| Secondary `#B9C0DE` | 10,44 | 9,44 | 8,53 | 7,48 | 10,79 |
-| Muted `#8E97C0` | 6,57 | 5,94 | 5,37 | 4,71 | 6,79 |
-| Positivo `#22c55e` | 8,26 | 7,47 | 6,74 | 5,91 | 8,53 |
-| Negativo `#ef4444` | 5,00 | 4,52 | 4,08 | 3,58 | 5,16 |
-| Funding negativo `#f43f5e` | 5,12 | 4,63 | 4,19 | 3,67 | 5,29 |
-| Warning `#f59e0b` | 8,76 | 7,92 | 7,16 | 6,27 | 9,05 |
-| Mark `#a78bfa` | 6,91 | 6,25 | 5,65 | 4,95 | 7,14 |
+| Texto | Bg `#0B1026` | Panel `#121A3A` | Row-alt `#0D1330` | Surface-2 `#18224A` | Surface-3 `#1F2B5C` | Inset `#080C1D` |
+|-------|-------------:|----------------:|------------------:|--------------------:|--------------------:|----------------:|
+| Primary `#F8F8FB` | 17,75 | 16,05 | 17,18 | 14,50 | 12,71 | 18,33 |
+| Secondary `#B9C0DE` | 10,44 | 9,44 | 10,11 | 8,53 | 7,48 | 10,79 |
+| Muted `#8E97C0` | 6,57 | 5,94 | 6,36 | 5,37 | 4,71 | 6,79 |
+| Positivo `#22c55e` | 8,26 | 7,47 | 7,99 | 6,74 | 5,91 | 8,53 |
+| Negativo `#ef4444` | 5,00 | 4,52 | 4,84 | 4,08 | 3,58 | 5,16 |
+| Funding negativo `#f43f5e` | 5,12 | 4,63 | 4,96 | 4,19 | 3,67 | 5,29 |
+| Warning `#f59e0b` | 8,76 | 7,92 | 8,48 | 7,16 | 6,27 | 9,05 |
+| Info `#3b82f6` | 5,11 | 4,62 | 4,95 | 4,18 | 3,66 | 5,28 |
+| Mark `#a78bfa` | 6,91 | 6,25 | 6,69 | 5,65 | 4,95 | 7,14 |
 
-Muted sobre surface-3 alcanza 4,71:1 y cumple para texto normal. Para texto pequeño rojo `#ef4444` sobre row-alt o surface-3, que no alcanza 4,5:1, conservar el tono como marcador rojo y usar texto normal legible; el color nunca es la única señal.
+Info no alcanza 4,5:1 para texto normal sobre surface-2 ni surface-3: usar texto legible y el tono info como marcador. Muted sobre surface-3 alcanza 4,71:1 y cumple para texto normal. El rojo de datos `#ef4444` cumple sobre panel, bg, inset y filas cebra. Para texto pequeño rojo sobre surface-2, surface-3 o filas con wash de selección/hover que no alcance 4,5:1, conservar el tono como marcador rojo y usar texto normal legible; el color nunca es la única señal.
 
 ---
 

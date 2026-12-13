@@ -17,7 +17,7 @@ Branch `feat/neural-theme` in worktree `D:/RTB-Flow/.worktrees/neural-theme`. So
 
 | ID | Specs | Unit | Route | Commit |
 |---|---|---|---|---|
-| T1 | S1 S3 S4 S6 | Token layer + shell: `styles/globals.css`, `styles/generator-theme.css` (alias to global tokens), `App.tsx`, `components/Header.tsx`, `components/layout/`, style-guide doc | writer | |
+| T1 | S1 S3 S4 S6 | Token layer + shell: `styles/globals.css`, `styles/generator-theme.css` (alias to global tokens), `App.tsx`, `components/Header.tsx`, `components/layout/`, style-guide doc | writer | bdd0741b (+ follow-ups: zebra/surface-2/info tokens, wordmark) |
 | T2 | S1–S4 S6 | Local themes and pages: `robustnessTheme.ts`, `setupProbabilityTheme.ts`, `campaignTheme.ts`, `CampaignReport.css`, `pages/*.tsx` chrome | writer | |
 | T3 | S1–S4 S6 | Trading A: `AIAnalysisPanel`, `WhalePercentiles`, `VolumeAnalysisTable`, `TradeActivityTable`, `PassiveLevelsTable` | writer | |
 | T4 | S1–S4 S6 | Trading B: `DomTable`, `SweepTable`, `DeltaEnhancedTable`, `ImbalanceTable`, `DepthSignalsPanel`, `TrappedTradersTable`, `AggressiveOrders`, `AbsorptionTable` | writer | |
@@ -31,4 +31,8 @@ Branch `feat/neural-theme` in worktree `D:/RTB-Flow/.worktrees/neural-theme`. So
 
 - **L1** (owner, verbatim): "toda la web!! ahorita solo el tema/paleta de colores? y luego nos dedicamos a auditar y mejorar todas las demas seccione que faltan? y asi nos concentarmos en terminar de pulir/mejorar/corrgir solo el frontend de generator llm? pues si ya deberiamos commitear, push merge, limpieza si ya terminamos el tema...? si auditaste con rtb-financial-ui-audit: y skill dai del juicio?"
 - **L2** Owner accepted the data-colour rule ("si acepto....") and chose audits on the real React.
+- **L4** Independent verifier on T1 (bdd0741b vs 5c7d5d88): data tokens byte-identical; focused tests 45/45 green in a clean checkout of bdd0741b. Findings: (a) several Nautilus badges used `--color-focus-ring` (old #3b82f6) as an INFO colour → new data token `--color-info #3b82f6`, those usages move to it (T6); (b) Header wordmark fell to 2,71:1 on indigo text → wordmark uses text tokens; (c) small red data text on row-alt (4,08:1) and selected rows.
+- **L5** Parent decision (S4, systemic): instead of per-cell red markers, `--color-row-alt` (zebra rows) becomes `#0D1330` (red ≈ 4,8:1) and the Neural elevated surface gets its own token `--color-surface-2 #18224A` (Generator `elevated` aliases it). Red-marker rule remains only for surface-2/surface-3 and selected/hover wash rows.
+- **L6** Parent decision (S3): muted/secondary text used for loading, empty and "no data" states, and chart grids/ticks, is chrome text and follows the new text tokens (old muted #475569 also failed contrast). Status/verdict/info colours are data.
+- **L7** Audit findings to resolve in T8: Fleet STOPPED/offline status grey `#64748b` ≈ 3,6:1 on the new panel; small red data text over data-tinted backgrounds in `VolumeAnalysisTable.tsx:328–339` and `TradeActivityTable.tsx:321–335` (pre-existing data rendering, contrast unmeasured); suppressed Nautilus metrics use 0.5 opacity with the info tone (`MetricsGrid.tsx`), contrast to measure.
 - **L3** Inventory (rg, non-test files under `frontend/src`): 2.277 lines with hex/rgb literals in 128 files; heaviest: `components/generator` 589 hex lines (out of scope per S7), `components/nautilus` 218, components root (Trading) ~1.100 across ~30 files, `Header.tsx` 49, `pages` 73. 59 literal lines in 13 test files. Many literals are data colours.
