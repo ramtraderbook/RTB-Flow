@@ -235,7 +235,7 @@ export default function CVDTable() {
                   >
                     <span>
                       Divergencia {divStrength === 'STRONG' ? 'fuerte' : 'débil'} — hace{' '}
-                      <span style={{ color: divStrength === 'STRONG' ? div.color : 'var(--color-text-muted)' }}>
+                      <span style={{ color: divStrength === 'STRONG' ? div.color : 'var(--color-neutral)' }}>
                         {divBarsAgo} barras
                       </span>
                     </span>
