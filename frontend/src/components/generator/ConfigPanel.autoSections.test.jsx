@@ -14,8 +14,13 @@ it.each([
 })
 it('filtros desplegables y notificación sonora', () => {
   show(); const filters = screen.getByRole('region', { name: 'Filtros de fitness' })
+  for (const name of ['Piso automático de operaciones', 'Mínimo automático por día', 'Máximo de operaciones por día', 'Tramos activos mínimos %', 'Piso PF del Cribado (solo experimentos)', 'PF mínimo AUTO', 'Drawdown máximo AUTO', 'Trades mínimos AUTO', 'Win rate mínimo AUTO', 'Pérdidas consecutivas máximas AUTO', 'Estancamiento máximo AUTO', 'Activar filtro de PnL promedio AUTO', 'PnL promedio mínimo AUTO', 'Taker fee AUTO', 'Maker fee AUTO']) {
+    expect(within(filters).getByLabelText(name)).toBeVisible()
+  }
   fireEvent.click(within(filters).getByRole('button', { name: /FILTROS DE FITNESS/ }))
-  expect(within(filters).getByLabelText('PF mínimo AUTO')).toBeInTheDocument()
+  expect(within(filters).queryByLabelText('PF mínimo AUTO')).not.toBeInTheDocument()
+  fireEvent.click(within(filters).getByRole('button', { name: /FILTROS DE FITNESS/ }))
+  expect(within(filters).getByLabelText('PF mínimo AUTO')).toBeVisible()
   expect(within(screen.getByRole('region', { name: 'Notificación sonora' })).getByRole('button', { name: 'PROBAR' })).toBeInTheDocument()
 })
 it('lista cambios AUTO y restablece los valores iniciales', () => {

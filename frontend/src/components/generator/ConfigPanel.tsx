@@ -474,7 +474,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
   const [localTab, setLocalTab] = useState<'auto' | 'llm'>('auto')
   const activeTab = mode ?? localTab
   const setActiveTab = (next: 'auto' | 'llm') => { setLocalTab(next); onModeChange?.(next) }
-  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [showAdvanced, setShowAdvanced] = useState(true)
   const [autoReviewed, setAutoReviewed] = useState(false)
 
   const c = config.combinator
