@@ -22,10 +22,18 @@ Status: active
 
 - S13: «Agregar la opción y aceptar CAUTION (recomendado)» «Agrego `--accept-scenarios-caution` a la CLI, con pruebas y docs, sin cambiar umbrales. Después registro Escenarios en r4 con tu aceptación explícita, que queda en el recibo, y corro Latencia real 0/30/80 ms. Sin OOS ni órdenes.»
 
+- S14: «continua!! resuelve:  ### Qué queda pendiente
+
+ 1. T5 — Persistencia y recuperación de despachos: continúa bloqueada, sin nuevos intentos autorizados.
+ 2. Completar la presentación detallada de Escenarios y Latencia.
+ 3. Verificar Performance por separado.
+ 4. Resolver la indisponibilidad de la revisión nativa RDD.
+el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana este perfecto funcionando al 100%!!!» «Sí, una verificación aislada (recomendado)» «Comparar los archivos con el commit base, probar persistencia y recuperación con SQLite temporal y detenerse si no hay veredicto.»
+
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
-- T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7) Risk items: 1 and 3. Route: dedicated fix; blocked on independent confirmation; commit: pending (separate commit).
+- T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7, S14) Risk items: 1 and 3. The single authorized independent isolated verification returned no S7 verdict (L49); no relaunch or proof. Commit: pending; no T5 commit.
 - T2 [done] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6, S9) Route: parent CLI; real r3 run stopped as required at terminal rejection (L23); r2 preserved at CRIBADO_PASSED.
 - T6 [done] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Commit: `216b4f00`, integrated as `013681f7`; recheck evidence in L17.
 - T7 [done] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Independent T7 review MET; commit: `2e3b5572` in `fix/campaign-blocking-run-lifecycle`, integrated as `cbafeb12`.
@@ -36,6 +44,11 @@ Status: active
 - T10 [done] Run the real diagnostic under the approved bindings and limits in L27 and L29. (S5, S6, S11, S12, S13) Scenarios PASS with explicit CAUTION acceptance; latency PASS (L43). Bounded offline presentation verified with limitations (L47). Route: bounded worker and parent checks; QA commit: `65edb319`.
 
 - T11 [done] Expose the existing operator scenarios CAUTION opt-in in the campaign CLI. (S13) Risk: item 2 (promotion gate opt-in). Route: bounded worker; commits: `f851a987` (test(nautilus): one-line test-double fix for test_on_stop_force_closes_native_open_position) and `6a39628f` (feat(campaign): --accept-scenarios-caution; 206 insertions / 1 deletion across `scripts/run_campaign.py`, `docs/STRATEGY_PROMOTION_WORKFLOW.md`, and new `backend_nautilus/tests/test_run_campaign_accept_caution_cli.py`).
+
+- T12 [done] Verify Performance backend separately. (S14) Backend `/performance` verification evidence in L49; route: parent checks; commit: pending.
+- T13 [blocked] Resolve native RDD review unavailability; the native path has inherited ACLs and the current elevated Windows PowerShell 5.1 cannot perform the required non-elevated repair. No permissions changed (L49). Route: pending; commit: pending.
+- T14 [investigating] Complete backend reporting details for Scenarios and Latency. (S14) Route: pending; commit: pending.
+- T15 [deferred] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14) Route: pending; commit: pending.
 
 ## Log
 
@@ -329,3 +342,27 @@ Superseding the pending presentation notes in L43–L46: parent job-4 Node Playw
 Monte Carlo shows both models PASS, 133 trades each and 1000 simulations; funding stress was not applied. The unavailable funding loader was presentation-only: `replay_identity` still hashes the whole funding file, so this is not proof of byte isolation. Scenarios show PASS and opt-in true; Latency shows PASS and age_days only. The API omits the original CAUTION, individual scenarios and 0/30/80 metrics. The latency sweep used `bar_close_heuristic`, not native. Performance, websockets and external fonts were deliberately blocked. `results/b12-engineering-ui/r4/campaign-r4.png` shows IS/transition panels only.
 
 QA tooling commit `65edb319` is a separate 365-line slice; immediately after it, 19,648 authored changed lines in 139 commits lay since `origin/master`. Preserve slice boundaries; no publish. This is neither promotion nor T5 proof; no OOS execution.
+
+### L48 — User request and isolated verification choice
+
+continua!! resuelve:  ### Qué queda pendiente
+
+ 1. T5 — Persistencia y recuperación de despachos: continúa bloqueada, sin nuevos intentos autorizados.
+ 2. Completar la presentación detallada de Escenarios y Latencia.
+ 3. Verificar Performance por separado.
+ 4. Resolver la indisponibilidad de la revisión nativa RDD.
+el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana este perfecto funcionando al 100%!!!
+
+«Sí, una verificación aislada (recomendado)» «Comparar los archivos con el commit base, probar persistencia y recuperación con SQLite temporal y detenerse si no hay veredicto.»
+
+Exactly one new independent isolated T5 verification is authorized for the current five changes, using file contents at `79fd6244` as baseline, not the mutable Git index. Stop if no verdict. T12–T15 track the remaining work; frontend is last after the workflow is verified. RDD requires non-elevated Windows PowerShell 5.1; the current session is elevated. No new OOS or production authorization; routes and commits remain pending.
+
+### L49 — Verification and backend Performance
+
+The single T5 verification `mxm0fro4-10-ousd` was marked completed but delivered only: 'Verification is still running. No S7 verdict yet.' T5 is blocked: no relaunch, no proof and no T5 commit.
+
+Backend `/performance` was verified separately: pytest on `test_campaign_performance.py`, `test_campaign_performance_hardening.py` and `test_campaign_jd4_performance.py` passed 91 tests with one Starlette deprecation warning. A minimal TestClient used the protected r4 snapshot with its hash unchanged, the r4 inventory guard, r2 `observe_reads` only, and `campaign_actions._RESULTS_ROOT` set to r4 results. GET `/performance` returned HTTP 200; no OOS verdict. Replay and WFO were PASS, with three WFO folds.
+
+The native-bracket `nautilus_trade_fill` run used 500 USDT and 5×. `snapshot_verified` rows: 133 (125 winners); equity points: 449; `total_pnl` 421.42742215168; `total_pnl_pct` 84.28548443033601; WR 93.98496240601504; last equity 921.42742215168; residual 5.68e-14. All entry and exit prices and quantities were positive, exits were at or after entries, and equity was ordered. This is separate from the legacy latency sweep and is not promotion evidence.
+
+T13 remains blocked: the native path has inherited ACLs; elevated Windows PowerShell 5.1 cannot run the required non-elevated repair. No permission changes were made. T14 is investigating; T15 remains deferred.
