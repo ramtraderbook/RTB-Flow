@@ -37,9 +37,11 @@ This control is not accepted for Cribado, L2, or Generator-associated full repla
 
 For declared pre-roll, Fresh verification binds `signal_start`, `preroll_from`
 and `preroll_days` into the receipt. It requires the complete ordered processed-day
-list from pre-roll through the sealed window, consistent chronological native fills,
-and no native fill or recorded entry signal before the sealed start. Metrics and
-checkpoints are content-bound; tampering is rejected. Legacy runs without pre-roll
+list and one ordered checkpoint per UTC day from pre-roll through the sealed
+window. Each pre-roll checkpoint must report zero observed trades. Native fills
+must be chronological and at or after the sealed start; entry observations must
+be strictly after it, matching the bar-close boundary. Metrics and checkpoints are
+content-bound; tampering is rejected. Legacy runs without pre-roll
 retain their existing receipt format.
 
 Pre-roll also requires historical inputs across the full replay range. Fresh Replay

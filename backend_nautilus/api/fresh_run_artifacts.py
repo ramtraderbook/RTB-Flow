@@ -682,7 +682,7 @@ def verify_fresh_artifacts(
                     raise ValueError("entry observation count")
                 for observation in observations:
                     if (not isinstance(observation, dict) or type(observation.get("timestamp_ms")) is not int
-                        or not boundary <= observation["timestamp_ms"] < end_boundary
+                        or not boundary < observation["timestamp_ms"] < end_boundary
                         or observation.get("side") not in ("LONG", "SHORT")):
                         raise ValueError("entry observation")
             except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
@@ -721,6 +721,8 @@ def verify_fresh_artifacts(
         if any(not isinstance(item, dict) for item in checkpoints):
             raise ArtifactVerificationError("invalid daily checkpoints")
         expected_start = preroll["preroll_from"] if preroll else expected_binding.get("date_from")
+        if preroll and len(checkpoints) != len(days):
+            raise ArtifactVerificationError("invalid Fresh preroll daily checkpoints")
         previous = None
         for index, checkpoint in enumerate(checkpoints):
             body = {key: value for key, value in checkpoint.items() if key != "checkpoint_sha256"}
@@ -732,6 +734,16 @@ def verify_fresh_artifacts(
                 or checkpoint.get("interval_from") != expected_start
             ):
                 raise ArtifactVerificationError("daily checkpoint hash chain mismatch")
+            if preroll:
+                expected_end = (date.fromisoformat(days[index]) + timedelta(days=1)).isoformat()
+                progress = checkpoint.get("progress")
+                if (checkpoint.get("interval_from") != days[index]
+                    or checkpoint.get("interval_to") != expected_end
+                    or (index < FRESH_PREROLL_DAYS and (
+                        not isinstance(progress, dict)
+                        or type(progress.get("observed_trade_count")) is not int
+                        or progress["observed_trade_count"] != 0))):
+                    raise ArtifactVerificationError("invalid Fresh preroll daily checkpoints")
             expected_start = checkpoint.get("interval_to")
             previous = checkpoint.get("checkpoint_sha256")
         if not checkpoints or expected_start != expected_binding.get("date_to"):

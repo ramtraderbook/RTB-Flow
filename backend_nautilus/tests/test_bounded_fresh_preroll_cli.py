@@ -60,7 +60,7 @@ def replay_fixture(tmp_path_factory):
     return root, strategies, days
 
 
-def run_replay(fixture, name, *extra):
+def run_replay(fixture, name, *extra, artifact_dir=None):
     root, strategies, _ = fixture
     output = root / name
     cmd = [sys.executable, '-B', str(ROOT / 'scripts/run_backtest_nautilus.py'),
@@ -68,9 +68,12 @@ def run_replay(fixture, name, *extra):
            '--from', '2026-03-01', '--to', '2026-03-21',
            '--data-dir', str(root / 'data'), '--output', str(output),
            '--no-funding-settlement', *extra]
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=180,
-                          env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1',
-                               'RTB_FIDELITY_GATES_SUMMARY': str(root / 'gate.json')})
+    env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1',
+           'RTB_FIDELITY_GATES_SUMMARY': str(root / 'gate.json')}
+    if artifact_dir is not None:
+        env.update(RTB_FRESH_ARTIFACT_DIR=str(artifact_dir),
+                   RTB_FRESH_GENERATION_ID='synthetic', RTB_FRESH_STARTED_AT_NS='1')
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=180, env=env)
     assert proc.returncode == 0, (proc.stdout[-10000:], proc.stderr[-10000:])
     return json.loads((output / 'metrics.json').read_text(encoding='utf-8'))
 
@@ -100,44 +103,38 @@ def test_native_boundary_and_no_flag(replay_fixture):
 
 def test_real_replay_receipt_rejects_early_fill(replay_fixture):
     from backend_nautilus.api.fresh_run_artifacts import (
-        ArtifactVerificationError, append_fresh_daily_checkpoint,
-        bind_fresh_process_identity, finalize_fresh_artifacts,
+        ArtifactVerificationError, finalize_fresh_artifacts,
         prepare_fresh_artifacts, verify_fresh_artifacts,
     )
     import hashlib
 
     root, _, days = replay_fixture
-    metrics = run_replay(replay_fixture, 'receipt_native', '--signal-start', '2026-03-15')
     early = run_replay(replay_fixture, 'receipt_control', '--signal-start', '2026-03-02')['native_fills'][0]
     assert early['ts_ms'] < START
-    assert metrics['result_class'] == 'VALIDATED'
     gate_hash = hashlib.sha256((root / 'gate.json').read_bytes()).hexdigest()
     binding = {'date_from': '2026-03-15', 'date_to': '2026-03-22',
                'window_semantics': 'exclusive_end', 'purpose': 'BOUNDED_EXECUTABILITY_FIDELITY',
                'selector': 'screening-signal-trailing-7d/v1', 'generation_id': 'synthetic',
                'fidelity_gate_sha256': gate_hash}
-    identity = {'pid': os.getpid(), 'started_at_ns': 1}
+    identity = {'pid': 0, 'started_at_ns': 1}
     run = prepare_fresh_artifacts(result_root=root, nautilus_run_id='naut_receipt',
                                   expected_binding=binding, yaml_content=YAML,
                                   argv=['runner', '--from', '2026-03-01', '--to', '2026-03-21',
                                         '--signal-start', '2026-03-15'], process_identity=identity)
     binding = json.loads((run / 'request.json').read_text(encoding='utf-8'))['expected_binding']
-    previous = None
-    for i, day in enumerate(days):
-        checkpoint = append_fresh_daily_checkpoint(
-            run, generation_id='synthetic', day_index=i, interval_from=day,
-            interval_to=(date.fromisoformat(day) + timedelta(days=1)).isoformat(),
-            progress={}, previous_sha256=previous)
-        previous = checkpoint['checkpoint_sha256']
-    bind_fresh_process_identity(run, **identity)
-    fidelity = {'status': 'passed', 'sha256': gate_hash}
-    finalize_fresh_artifacts(run, status='done', metrics=metrics, fidelity_gate=fidelity,
-                             process_identity=identity)
+    metrics = run_replay(replay_fixture, 'receipt_native', '--signal-start', '2026-03-15', artifact_dir=run)
+    assert metrics['result_class'] == 'VALIDATED'
+    checkpoints = json.loads((run / 'daily-checkpoints.json').read_text(encoding='utf-8'))
+    assert [(c['interval_from'], c['interval_to']) for c in checkpoints] == [
+        (day, (date.fromisoformat(day) + timedelta(days=1)).isoformat()) for day in days]
+    assert all(c['progress']['observed_trade_count'] == 0 for c in checkpoints[:14])
     receipt = verify_fresh_artifacts(run, binding)
     assert receipt['accepted'] is True
     assert receipt['preroll'] == {'signal_start': '2026-03-15', 'preroll_from': '2026-03-01', 'preroll_days': 14}
     metrics['native_fills'][0] = early
-    finalize_fresh_artifacts(run, status='done', metrics=metrics, fidelity_gate=fidelity,
+    identity = json.loads((run / 'run-manifest.json').read_text(encoding='utf-8'))['process_identity']
+    finalize_fresh_artifacts(run, status='done', metrics=metrics,
+                             fidelity_gate={'status': 'passed', 'sha256': gate_hash},
                              process_identity=identity)
     with pytest.raises(ArtifactVerificationError, match='invalid Fresh preroll evidence'):
         verify_fresh_artifacts(run, binding)

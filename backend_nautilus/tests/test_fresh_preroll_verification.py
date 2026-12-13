@@ -57,7 +57,7 @@ def test_preroll_constant_matches_dispatch():
     assert dispatch_days == FRESH_PREROLL_DAYS == 14
 
 
-def _completed_preroll(tmp_path, mutate=None):
+def _completed_preroll(tmp_path, mutate=None, checkpoint_mutate=None):
     from backend_nautilus.api.fresh_run_artifacts import (
         append_fresh_daily_checkpoint, bind_fresh_process_identity,
         finalize_fresh_artifacts, prepare_fresh_artifacts,
@@ -76,12 +76,15 @@ def _completed_preroll(tmp_path, mutate=None):
         process_identity={'pid': 1, 'started_at_ns': 2},
     )
     binding = json.loads((run / 'request.json').read_text())['expected_binding']
+    intervals = [(start + timedelta(days=i - 14), start + timedelta(days=i - 13),
+                  {'completed_day_count': i + 1, 'observed_trade_count': 0}) for i in range(21)]
+    if checkpoint_mutate:
+        checkpoint_mutate(intervals)
     previous = None
-    for i in range(21):
-        day = start + timedelta(days=i - 14)
+    for i, (day, end, progress) in enumerate(intervals):
         checkpoint = append_fresh_daily_checkpoint(
             run, generation_id='generation', day_index=i, interval_from=day.isoformat(),
-            interval_to=(day + timedelta(days=1)).isoformat(), progress={}, previous_sha256=previous,
+            interval_to=end.isoformat(), progress=progress, previous_sha256=previous,
         )
         previous = checkpoint['checkpoint_sha256']
     stamp = int(datetime(2026, 9, 22, tzinfo=timezone.utc).timestamp() * 1000)
@@ -92,7 +95,7 @@ def _completed_preroll(tmp_path, mutate=None):
         'processed_aggtrade_days_utc': [(start + timedelta(days=i)).isoformat() for i in range(-14, 7)],
         'native_fills': [{'ts_ms': stamp, 'side': 'BUY'}, {'ts_ms': stamp + 1, 'side': 'SELL'}],
         'native_fill_count': 2,
-        'entry_signal_observations': {'count': 1, 'observations': [{'timestamp_ms': stamp, 'side': 'LONG'}]},
+        'entry_signal_observations': {'count': 1, 'observations': [{'timestamp_ms': stamp + 1, 'side': 'LONG'}]},
     }
     if mutate:
         mutate(metrics, stamp)
@@ -101,6 +104,20 @@ def _completed_preroll(tmp_path, mutate=None):
         fidelity_gate={'status': 'passed', 'sha256': 'f' * 64},
         process_identity={'pid': 1, 'started_at_ns': 2})
     return run, binding
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda rows: rows.__setitem__(slice(None), [(rows[0][0], rows[-1][1], rows[0][2])]),
+    lambda rows: rows[0][2].update(observed_trade_count=1),
+    lambda rows: rows[13][2].update(observed_trade_count=1),
+    lambda rows: rows[0][2].pop('observed_trade_count'),
+    lambda rows: rows[0][2].update(observed_trade_count=False),
+])
+def test_preroll_rejects_rehashed_bad_checkpoints(tmp_path, mutate):
+    from backend_nautilus.api.fresh_run_artifacts import ArtifactVerificationError, verify_fresh_artifacts
+    run, binding = _completed_preroll(tmp_path, checkpoint_mutate=mutate)
+    with pytest.raises(ArtifactVerificationError):
+        verify_fresh_artifacts(run, binding)
 
 
 def test_preroll_missing_oi_experimental_result_is_rejected(tmp_path):
@@ -136,6 +153,7 @@ def test_preroll_receipt_binds_metadata(tmp_path):
     lambda m, t: m['native_fills'].reverse(),
     lambda m, t: m['native_fills'][0].update(side='LONG'),
     lambda m, t: m['entry_signal_observations']['observations'][0].update(timestamp_ms=t-1),
+    lambda m, t: m['entry_signal_observations']['observations'][0].update(timestamp_ms=t),
     lambda m, t: m.pop('entry_signal_observations'),
 ])
 def test_preroll_rejects_bad_evidence(tmp_path, mutate):
