@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
 import { orderMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor, isLiquidated } from '../../utils/metricFormat'
@@ -199,7 +199,6 @@ export default function ResultsTable() {
   // Detail panel state
   const [detailData, setDetailData] = useState(null)
   const [detailLoading, setDetailLoading] = useState(false)
-  const prevExpandedId = useRef(null)
 
   // PR3: promotion state (SCREENING fresh replay trigger)
   const [promotingId, setPromotingId] = useState(null)
@@ -214,32 +213,28 @@ export default function ResultsTable() {
   const rawData = showAllResults ? allResults : results
 
   useEffect(() => {
-    // Solo fetch cuando cambia el expandedId a un nuevo valor
+    let current = true
     if (expandedId == null) {
       setDetailData(null)
-      prevExpandedId.current = null
+      setDetailLoading(false)
       return
     }
-    if (expandedId === prevExpandedId.current) return
-    prevExpandedId.current = expandedId
-
-    // Buscar el strategy_id real en los datos
     const row = rawData.find((s, idx) => (s.id ?? idx) === expandedId)
     const stratId = row?.id
     if (!stratId) {
       setDetailData(null)
+      setDetailLoading(false)
       return
     }
-
     setDetailLoading(true)
     setDetailData(null)
     fetch(`/api/generator/strategies/${stratId}`)
       .then((r) => r.ok ? r.json() : null)
       .then((data) => {
-        setDetailData(data)
-        setDetailLoading(false)
+        if (current) { setDetailData(data?.id === stratId ? data : null); setDetailLoading(false) }
       })
-      .catch(() => setDetailLoading(false))
+      .catch(() => { if (current) setDetailLoading(false) })
+    return () => { current = false }
   }, [expandedId, rawData])
 
   // Ordenar
@@ -256,9 +251,20 @@ export default function ResultsTable() {
   const hasResults = sorted.length > 0
   const isRunning = status === 'generating' || status === 'backtesting'
 
+  const saveBlocked = (s: any) => {
+    if (!s) return true
+    let fitness = s.fitness_json
+    if (typeof fitness === 'string') { try { fitness = JSON.parse(fitness) } catch { fitness = null } }
+    let detailFitness = detailData?.id === s.id && expandedId === s.id ? detailData.fitness_json : null
+    if (typeof detailFitness === 'string') { try { detailFitness = JSON.parse(detailFitness) } catch { detailFitness = null } }
+    const detailApproval = detailData?.id === s.id && expandedId === s.id ? detailData.replay_approval : null
+    return savingId === s.id || (fitness?.replay_approval ?? s.replay_approval)?.verdict === 'REJECTED' || (detailFitness?.replay_approval ?? detailApproval)?.verdict === 'REJECTED' || promotingId != null || batchValidating
+  }
+
   // ── Handlers ────────────────────────────────────────────────────────────
 
   const handleSave = async (strategy) => {
+    if (saveBlocked(strategy)) return
     if (confirmSaveId === strategy.id) {
       setSavingId(strategy.id)
       setConfirmSaveId(null)
@@ -721,7 +727,7 @@ export default function ResultsTable() {
                            : 'var(--color-positive)'
                          )}
                          onClick={() => handleSave(s)}
-                         disabled={savingId === s.id || approval?.verdict === 'REJECTED' || promotingId != null || batchValidating}
+                         disabled={saveBlocked(s)}
                          title={approval?.verdict === 'REJECTED' ? 'Replay rechazado: no se puede guardar' : promotingId != null || batchValidating ? 'Replay en curso: no se puede guardar' : 'Guardar en produccion' }
                        >
                          {savingId === s.id ? '...'
@@ -801,7 +807,7 @@ export default function ResultsTable() {
     </div>
     {runType === 'auto' && <aside className="auto-results-preview" aria-label="Vista previa de estrategia">
       <h2>Vista previa de estrategia</h2>
-      {expandedId == null ? <p>Seleccioná una estrategia para ver su detalle.</p> : detailLoading ? <p>Cargando detalle...</p> : detailData ? <DetailPanel strategy={detailData} onClose={() => setExpanded(expandedId)} initialCapital={500} /> : <p>Error al cargar el detalle</p>}
+      {expandedId == null ? <p>Seleccioná una estrategia para ver su detalle.</p> : detailLoading ? <p>Cargando detalle...</p> : detailData?.id === expandedId ? <DetailPanel key={expandedId} strategy={detailData} onClose={() => setExpanded(expandedId)} initialCapital={500} saveBlocked={saveBlocked(rawData.find((s, idx) => (s.id ?? idx) === expandedId))} /> : <p>Error al cargar el detalle</p>}
     </aside>}
       {/* Modal: Operaciones cerradas por estrategia */}
       {tradesPanel && (

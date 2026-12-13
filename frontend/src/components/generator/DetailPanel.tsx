@@ -282,7 +282,7 @@ function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
 
 // ── Sección 4: YAML Preview ───────────────────────────────────────────────────
 
-function YamlPanel({ yaml, strategyId, strategyName, onClose }: { yaml?: any; strategyId?: any; strategyName?: any; onClose?: any }) {
+function YamlPanel({ yaml, strategyId, strategyName, onClose, saveBlocked }: { yaml?: any; strategyId?: any; strategyName?: any; onClose?: any; saveBlocked?: boolean }) {
   const [copied, setCopied] = useState(false)
   const [saving, setSaving] = useState(false)
   const [confirmSave, setConfirmSave] = useState(false)
@@ -297,6 +297,7 @@ function YamlPanel({ yaml, strategyId, strategyName, onClose }: { yaml?: any; st
   }
 
   const handleSave = async () => {
+    if (saving || saveBlocked) return
     if (confirmSave) {
       setSaving(true)
       setConfirmSave(false)
@@ -324,7 +325,7 @@ function YamlPanel({ yaml, strategyId, strategyName, onClose }: { yaml?: any; st
         <button
           style={btnStyle(confirmSave ? 'var(--color-warning-bright)' : saving ? 'var(--color-text-secondary)' : 'var(--color-positive-bright)')}
           onClick={handleSave}
-          disabled={saving}
+          disabled={saving || saveBlocked}
         >
           {saving ? '...' : confirmSave ? 'Confirmar Save' : 'Save en Prod'}
         </button>
@@ -386,7 +387,7 @@ function SectionHeader({ title }: { title?: any }) {
 
 // ── Componente principal ──────────────────────────────────────────────────────
 
-export default function DetailPanel({ strategy, onClose, initialCapital = 500 }: { strategy?: any; onClose?: any; initialCapital?: any }) {
+export default function DetailPanel({ strategy, onClose, initialCapital = 500, saveBlocked = false }: { strategy?: any; onClose?: any; initialCapital?: any; saveBlocked?: boolean }) {
   // strategy = respuesta de GET /api/generator/strategies/{id}
   // Campos clave:
   //   .equity_curve_json  → lista de puntos {timestamp, equity, peak, drawdown_pct, pnl_net}
@@ -529,6 +530,7 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
       <section className="gen-detail-card auto-yaml" aria-label="Estrategia YAML">
         <SectionHeader title="Estrategia YAML" />
         <YamlPanel
+          saveBlocked={saveBlocked}
           yaml={strategy?.yaml_content}
           strategyId={strategy?.id}
           strategyName={strategy?.strategy_name}

@@ -25,13 +25,14 @@ it('labels unavailable latency distributions as requiring backend data', async (
   expect(screen.getByText(/p95 y distribución.*Sin datos · requiere backend/)).toBeVisible()
 })
 
-it('reports coverage against the combinations actually displayed', async () => {
+it('reports only backend coverage without inventing a matrix coverage percentage', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ coverage_pct: 12.5, cells: [
     { niche: ['momentum', 'scalping', 'trend', 'long', 'fixed'], trials: 3, eligible: 2, representative: null },
     { niche: ['momentum', 'intraday', 'reversal', 'short', 'fixed'], trials: 1, eligible: 0, representative: null },
   ] }) }))
   render(<NicheArchive runId="run" />)
-  expect(await screen.findByText(/Cobertura: 50,0% · 2 de 4 combinaciones registradas/)).toBeVisible()
+  expect(await screen.findByText('Cobertura del backend: 12,5%')).toBeVisible()
+  expect(screen.queryByText(/Cobertura: 50,0%/)).not.toBeInTheDocument()
 })
 
 it('shows the history table and its quality action without expanding a legacy toggle', () => {
@@ -58,6 +59,8 @@ it('explains the milestone quality limitation', () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }))
   setup({ runId: 'milestone', selectedRunId: 'milestone', runType: 'milestone' }, 'quality')
   expect(screen.getByText('Las métricas de calidad por iteración se calculan solo para el carril clásico').closest('section')).toHaveClass('llm-quality-notice')
+  expect(screen.getByText('Reporte de calidad')).toBeInTheDocument()
+  expect(screen.getByText('Reporte de calidad')).not.toBeVisible()
 })
 
 it('keeps the selected quality report visible when the archive API fails', async () => {

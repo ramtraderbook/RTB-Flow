@@ -1,10 +1,12 @@
+import ProgressPanel from '../ProgressPanel'
 import { afterEach, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import GeneratorPage from '../../../pages/GeneratorPage'
 import { MemoryRouter } from 'react-router-dom'
 import LLMResultsPanel from '../LLMResultsPanel'
 import LiveKpis from './LiveKpis'
 import { useGeneratorStore } from '../../../hooks/useGenerator'
+import useStore from '../../../hooks/useStore'
 
 it('shows received run identity and bounded progress without inventing missing limits', () => {
   const props = { iterations: [], count: 2, passed: 1, max: 8, cost: 1, elapsed: 20, runId: 'run-1', lane: 'Classic', model: 'modelo', target: 4, budget: 5, window: '2026-01-01 → 2026-02-01' }
@@ -53,9 +55,10 @@ it('retains the legacy audit timeout fallback', () => {
 })
 
 const initial = useGeneratorStore.getState()
+const initialActivity = useStore.getState().llmActivity
 const ok = (data: unknown) => ({ ok: true, status: 200, json: async () => data }) as Response
 
-afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
+afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true); useStore.setState({ llmActivity: initialActivity }) })
 
 it('switches from classic to a completed milestone through history without leaking classic KPIs', async () => {
   const rows = Array.from({ length: 6 }, (_, id) => ({ id, run_id: 'classic', outcome: 'pass', cost_usd: 0.1, unpriced_repair_timeouts: id === 0 ? 1 : 0, llm_model: 'classic-model' }))
@@ -120,4 +123,54 @@ it('keeps active classic controls and live KPI values', () => {
   expect(screen.getByRole('button', { name: 'Pausar' })).toBeEnabled()
   expect(screen.queryByRole('button', { name: 'Reanudar' })).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Detener' })).toBeEnabled()
+})
+
+
+it('binds classic activity to the selected run and reports absent activity honestly', () => {
+  useGeneratorStore.setState({ ...initial, runId: 'current', runType: 'llm', status: 'generating', progress: {}, loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok([])))
+  act(() => useStore.setState({ llmActivity: { run_id: 'old', iteration: 3, step: 'saving', detail: 'stale' } }))
+  render(<LLMResultsPanel section="live" />)
+  expect(screen.getByText(/fase actual: Sin datos · requiere backend/)).toBeVisible()
+  expect(screen.queryByText(/Iter 3 · saving/)).not.toBeInTheDocument()
+  act(() => useStore.setState({ llmActivity: { run_id: 'current', iteration: 4, step: 'parsing', detail: 'actual' } }))
+  expect(screen.getByText(/fase actual: parsing YAML/)).toBeVisible()
+  expect(screen.getByText(/Iter 4 · parsing YAML · actual/)).toBeVisible()
+  act(() => useStore.setState({ llmActivity: { iteration: 5, step: 'saving' } }))
+  expect(screen.getByText(/fase actual: Sin datos · requiere backend/)).toBeVisible()
+})
+
+it('scopes classic progress to the selected historical run', () => {
+  useGeneratorStore.setState({ ...initial, runId: 'llm_old', selectedRunId: 'llm_old', runType: 'llm', status: 'error',
+    progress: { run_id: 'llm_old', error_message: 'old provider failed', current_strategy: 'old setup', estimated_remaining_seconds: 90 },
+    loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok([])))
+  render(<LLMResultsPanel section="live" />)
+  const telemetry = screen.getByRole('region', { name: 'Telemetría classic' })
+  expect(within(telemetry).getByText('old provider failed')).toBeVisible()
+  expect(within(telemetry).getByText('Estrategia actual: old setup')).toBeVisible()
+  expect(within(telemetry).getByText('Tiempo restante estimado: 1m 30s')).toBeVisible()
+  act(() => useGeneratorStore.getState().selectLLMRun('llm_history'))
+  expect(within(telemetry).queryByText('old provider failed')).not.toBeInTheDocument()
+  expect(within(telemetry).queryByText(/old setup|1m 30s/)).not.toBeInTheDocument()
+  expect(within(telemetry).getByText('Sin datos · requiere backend')).toBeVisible()
+  act(() => useGeneratorStore.setState({ progress: { error_message: 'unbound error' } }))
+  expect(within(telemetry).queryByText('unbound error')).not.toBeInTheDocument()
+})
+
+it('marks the classic backtesting stage active from same-run activity identity', () => {
+  useGeneratorStore.setState({ ...initial, runId: 'llm_current', selectedRunId: 'llm_current', runType: 'llm', status: 'backtesting', loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  useStore.setState({ llmActivity: { run_id: 'llm_current', step: 'backtesting', iteration: 2 } })
+  vi.stubGlobal('fetch', vi.fn(async () => ok([])))
+  render(<LLMResultsPanel section="live" />)
+  expect(within(screen.getByRole('list', { name: 'Etapas de actividad' })).getByText('Backtesting')).toHaveClass('active')
+})
+
+it('AUTO missing counts are unavailable but explicit zeros remain zero', () => {
+  useGeneratorStore.setState({ ...initial, runId: 'auto', runType: 'auto', status: 'generating', progress: {} }, true)
+  const { rerender } = render(<ProgressPanel />)
+  expect(screen.getByText(/— de — estrategias/)).toBeInTheDocument()
+  useGeneratorStore.setState({ progress: { tested: 0, total_strategies: 0, passed: 0, failed: 0 } })
+  rerender(<ProgressPanel />)
+  expect(screen.getByText(/0 de 0 estrategias/)).toBeInTheDocument()
 })

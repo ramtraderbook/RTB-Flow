@@ -637,11 +637,11 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
   const { stopRun, allResults, selectedRunId } = useGeneratorStore()
   const p = progress || {}
   const active = ACTIVE_STATES.has(status) || status === 'paused'
-  const total = p.total_strategies || 0
-  const tested = p.tested || 0
-  const passed = p.passed || 0
-  const failed = p.failed || 0
-  const pct = total > 0 ? Math.round(tested / total * 100) : 0
+  const total = p.total_strategies ?? null
+  const tested = p.tested ?? null
+  const passed = p.passed ?? null
+  const failed = p.failed ?? null
+  const pct = total != null && tested != null && total > 0 ? Math.round(tested / total * 100) : null
   const terminal = status === 'completed' || status === 'stopped'
   const rows = terminal && selectedRunId === runId ? allResults : []
   const phase = status === 'backtesting' || tested > 0 ? 1 : 0
@@ -661,11 +661,11 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
     <section className="auto-live-panel">
       <div className="auto-live-title"><strong>Etapas de la búsqueda</strong><span>Estado inferido del progreso recibido</span><span>Último evento: Sin datos · requiere backend</span></div>
       <div className="auto-live-hero">
-        <div><span>Progreso · testeadas / generadas</span><div className="auto-live-count">{fmtNum(tested)} de {fmtNum(total)} estrategias · {fmtNum(pct)}%</div>
-          <div className="auto-live-bar" role="progressbar" aria-label="Estrategias testeadas" aria-valuemin={0} aria-valuemax={total || 1} aria-valuenow={Math.min(tested, total || 1)}><div style={{ width: `${Math.min(100, Math.max(0, pct))}%` }} /></div>
-          <p>{active ? (p.current_strategy ? `Testeando: ${p.current_strategy}` : status === 'generating' && !total ? 'Generando combinaciones de estrategias...' : 'Preparando backtest...') : status === 'completed' ? `${passed} de ${total} estrategias pasaron los filtros` : status === 'stopped' ? 'Run detenido manualmente' : ''}</p>
+        <div><span>Progreso · testeadas / generadas</span><div className="auto-live-count">{tested == null ? '—' : fmtNum(tested)} de {total == null ? '—' : fmtNum(total)} estrategias · {pct == null ? '—' : fmtNum(pct) + '%'}</div>
+          <div className="auto-live-bar" role="progressbar" aria-label="Estrategias testeadas" aria-valuemin={0} aria-valuemax={total != null && total > 0 ? total : 1} aria-valuenow={pct == null ? undefined : Math.min(tested, total)}><div style={{ width: `${Math.min(100, Math.max(0, pct ?? 0))}%` }} /></div>
+          <p>{active ? (p.current_strategy ? `Testeando: ${p.current_strategy}` : status === 'generating' && !total ? 'Generando combinaciones de estrategias...' : 'Preparando backtest...') : status === 'completed' ? `${passed ?? '—'} de ${total ?? '—'} estrategias pasaron los filtros` : status === 'stopped' ? 'Run detenido manualmente' : ''}</p>
           {active && p.estimated_remaining_seconds > 0 && <p>~{fmtSeconds(p.estimated_remaining_seconds)} restantes</p>}
-          <div className="auto-live-breakdown"><div>Pasaron <strong>{fmtNum(passed)}</strong></div><div>Fallaron <strong>{fmtNum(failed)}</strong></div></div>
+          <div className="auto-live-breakdown"><div>Pasaron <strong>{passed == null ? '—' : fmtNum(passed)}</strong></div><div>Fallaron <strong>{failed == null ? '—' : fmtNum(failed)}</strong></div></div>
         </div>
         <ol className="auto-live-track">{labels.map((label, index) => <li key={label} className={index === phase && active ? 'current' : ''}><span>{index + 1}</span><div><strong>{label}</strong><small>{index < phase ? 'Completada (inferida)' : index === phase && active ? 'En curso (inferida)' : 'Estado no disponible'} · Sin datos · requiere backend</small></div></li>)}</ol>
       </div>

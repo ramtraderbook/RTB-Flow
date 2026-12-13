@@ -178,10 +178,8 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
 
   // Track activity timestamp
   useEffect(() => {
-    if (llmActivity) {
-      lastActivityTs.current = Date.now()
-      queueMicrotask(() => setStaleSecs(null))
-    }
+    lastActivityTs.current = llmActivity ? Date.now() : null
+    queueMicrotask(() => setStaleSecs(null))
   }, [llmActivity])
 
   // Stale timer — only when generating
@@ -275,7 +273,7 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
         {isGenerating && <Spinner />}
         {activityText
           ? <span style={S.activityValue}>{activityText}</span>
-          : <span style={{ color: '#4b5563' }}>—</span>
+          : <span style={{ color: 'var(--color-text-secondary)' }}>Sin datos · requiere backend</span>
         }
       </div>
 
@@ -299,10 +297,12 @@ export function LLMIterationsSection({ active = true, children }: SectionProps) 
 export function LLMQualitySection({ active = true, children }: SectionProps) { return <div hidden={!active}>{children}</div> }
 
 export default function LLMResultsPanel({ section, milestoneFunnel = false, hideQualityArchive = false }: { section?: 'live' | 'results' | 'quality'; milestoneFunnel?: boolean; hideQualityArchive?: boolean } = {}) {
-  const { runId, llmIterations, llmTopResults, llmHistory, loadLLMIterations, loadLLMTop, activeRunStartTs, stopRun, pauseRun, resumeRun, progress } = useGeneratorStore()
+  const { runId, selectedRunId, llmIterations, llmTopResults, llmHistory, loadLLMIterations, loadLLMTop, activeRunStartTs, stopRun, pauseRun, resumeRun, progress } = useGeneratorStore()
+  const currentProgress = runId && (progress?.run_id === runId || (!progress?.run_id && !selectedRunId)) ? progress : null
   const status = useGeneratorStore((s) => s.status)
   const runType = useGeneratorStore((s) => s.runType)
-  const llmActivity = useStore((s) => s.llmActivity)
+  const globalActivity = useStore((s) => s.llmActivity)
+  const llmActivity = runType === 'llm' && runId && globalActivity?.run_id === runId ? globalActivity : null
   const [statusSnapshot, setStatusSnapshot] = useState<{ runId: string; runType: string; data: any } | null>(null)
   const runStatus = statusSnapshot?.runId === runId && statusSnapshot?.runType === runType ? statusSnapshot.data : null
   const [onlyPassed, setOnlyPassed] = useState(false)
@@ -536,7 +536,8 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
   const livePct = typeof liveCount === 'number' && typeof liveMax === 'number' && liveMax > 0 ? Math.max(0, Math.min(100, liveCount / liveMax * 100)) : null
   const active = ACTIVE_STATES.has(status) || status === 'paused'
   const statusLabel: Record<string, string> = { generating: 'En curso', backtesting: 'En curso', started: 'En curso', in_progress: 'En curso', running: 'En curso', paused: 'Pausada', completed: 'Completada', stopped: 'Detenida', failed: 'Error', error: 'Error', GENERATING: 'En curso', SHORTLISTED: 'En curso', VALIDATING: 'En curso', VALIDATED: 'Validada', COMPLETED_NO_VALIDATED_CANDIDATE: 'Sin candidata validada', FAILED: 'Rechazada' }
-  const phase = runType === 'milestone' ? (runStatus?.state ?? 'Sin datos') : TERMINAL_STATES.has(status) ? statusLabel[status] : status === 'backtesting' || progress?.current_strategy ? 'Backtesting' : 'Diseñando'
+  const phase = runType === 'milestone' ? (runStatus?.state ?? 'Sin datos') : status === 'paused' || TERMINAL_STATES.has(status) ? (statusLabel[status] ?? status) : llmActivity?.step ? (STEP_LABELS[llmActivity.step] || llmActivity.step) : 'Sin datos · requiere backend'
+  const activityStep = status === 'paused' || TERMINAL_STATES.has(status) ? null : llmActivity?.step
 
   const pollingAlert = pollError && (
     <div role="alert" style={{ border: '1px solid #f59e0b', borderRadius: 6, padding: '6px 10px', color: '#f59e0b', fontSize: 11, fontFamily: 'monospace', display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -562,6 +563,12 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
       <LLMLiveSection active={!section || section === 'live'}>
       <div className="gen-live-stack">
       <div hidden><ProgressPanel terminalElapsedSeconds={completedElapsed} /></div>
+      {runType === 'llm' && <section aria-label="Telemetría classic">
+        {!currentProgress && <div>Sin datos · requiere backend</div>}
+        {currentProgress?.error_message && <div role="alert">{currentProgress.error_message}</div>}
+        {currentProgress?.current_strategy && <div>Estrategia actual: {currentProgress.current_strategy}</div>}
+        {currentProgress?.estimated_remaining_seconds != null && <div>Tiempo restante estimado: {fmtSeconds(currentProgress.estimated_remaining_seconds)}</div>}
+      </section>}
       <section className="llm-live-strip" aria-label="Estado de la corrida">
         <strong>{statusLabel[status] ?? status}</strong><span>{runId}</span><span>{runType === 'milestone' ? 'Milestone' : 'Classic'}</span><span>{phase}</span>
         <span>Iteraciones: {liveCount ?? '—'} / {liveMax ?? '—'}</span>
@@ -578,7 +585,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
           {runStatus?.design_window && <span>Diseño / Cribado: {runStatus.design_window.from ?? runStatus.design_window.date_from} → {runStatus.design_window.to ?? runStatus.design_window.date_to}</span>}
           {runStatus?.holdout_window && <span>Holdout / Replay: {runStatus.holdout_window.from ?? runStatus.holdout_window.date_from} → {runStatus.holdout_window.to ?? runStatus.holdout_window.date_to}</span>}
         </div>
-        {runType === 'milestone' ? <MilestoneStepper state={runStatus?.state} hasHoldout={Boolean(runStatus?.holdout_window)} /> : <ol className="gen-live-stepper" aria-label="Etapas de actividad"><li className={phase === 'Diseñando' ? 'active' : phase === 'Backtesting' ? 'done' : undefined}>Diseñando</li><li className={phase === 'Backtesting' ? 'active' : undefined}>Backtesting</li><li>Evaluando</li></ol>}
+        {runType === 'milestone' ? <MilestoneStepper state={runStatus?.state} hasHoldout={Boolean(runStatus?.holdout_window)} /> : <ol className="gen-live-stepper" aria-label="Etapas de actividad"><li className={['prompting', 'parsing', 'validating'].includes(activityStep) ? 'active' : activityStep === 'backtesting' ? 'done' : undefined}>Diseñando</li><li className={activityStep === 'backtesting' ? 'active' : undefined}>Backtesting</li><li className={activityStep === 'evaluating_fitness' ? 'active' : undefined}>Evaluando</li></ol>}
         {milestoneEnd && <div data-testid="milestone-end-reason">
           Motivo de fin: {milestoneEnd.reason ? milestoneReasonLabel(milestoneEnd.reason) : 'sin motivo informado'}
           {milestoneEnd.lastRejection && <> · último rechazo: {milestoneEnd.lastRejection}</>}
@@ -586,6 +593,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
       </div>
       <LiveKpis iterations={currentIterations} count={runType === 'milestone' ? (milestoneCount ?? runData.total_tested ?? runData.total_iterations ?? null) : (currentIterations.length ? iterCount : (runData.total_tested ?? runData.total_iterations ?? null))} passed={runType === 'milestone' ? (milestonePassed ?? runData.passed_count ?? runData.total_passed ?? null) : (currentIterations.length ? passedCount : (runData.passed_count ?? runData.total_passed ?? null))} max={runData.max_iterations ?? null} cost={runData.total_cost_usd} elapsed={shownElapsed} milestone={runType === 'milestone'} runId={runId} lane={runType === 'milestone' ? 'Milestone' : 'Classic'} model={model ? `${provider ? `${provider} / ` : ''}${model}` : null} window={runStatus?.design_window && (runStatus.design_window.from ?? runStatus.design_window.date_from) && (runStatus.design_window.to ?? runStatus.design_window.date_to) ? `${runStatus.design_window.from ?? runStatus.design_window.date_from} → ${runStatus.design_window.to ?? runStatus.design_window.date_to}` : null} target={runData.target_passed ?? null} budget={runData.max_budget_usd ?? null} />
       {runType !== 'milestone' && <LLMProgressBars
+        key={runId}
         runStatus={runStatus}
         iterCount={iterCount}
         passedCount={passedCount}
@@ -626,7 +634,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
           {runType === 'milestone' && runStatus?.mechanism_diversity && <MechanismDiversityBlock diversity={runStatus.mechanism_diversity} showCounts compact />}
           <div role="tablist" aria-label="Vista de resultados"><button role="tab" aria-selected={resultsTab === 'candidates'} onClick={() => setResultsTab('candidates')}>Candidatas {runType === 'milestone' ? (Array.isArray(runStatus?.shortlist) ? llmTopResults.length : '—') : (llmIterationsError || currentIterations.some(i => i.outcome === 'pass' && i.strategy_id == null) ? '—' : currentIterations.filter(i => i.passes_filters === 1 && i.outcome === 'pass' && i.strategy_id != null).length)}</button><button role="tab" aria-label="Iteraciones" aria-selected={resultsTab === 'iterations'} onClick={() => setResultsTab('iterations')}>Iteraciones {liveCount ?? '—'}</button></div>
           <div hidden={resultsTab !== 'candidates'}><LLMTopPanel topResults={llmTopResults} onSelectIteration={handleSelectIteration} milestoneStatus={runStatus} parentOwnsAlert classicPreview /></div>
-          {resultsTab === 'iterations' && <section aria-label="Iteraciones de resultados">{runType === 'milestone' ? <p>Este carril no lista iteraciones clásicas.</p> : <LLMIterationsTable iterations={currentIterations} />}</section>}{runType !== 'milestone' && selectedIteration && <section aria-label="Detalle de iteración"><LLMReasoningPanel iteration={selectedIteration} /></section>}
+          {resultsTab === 'iterations' && <section className="llm-results-internal-scroll" tabIndex={0} aria-label="Iteraciones de resultados">{runType === 'milestone' ? <p>Este carril no lista iteraciones clásicas.</p> : <LLMIterationsTable iterations={currentIterations} />}</section>}{runType !== 'milestone' && selectedIteration && <section className="llm-results-internal-scroll" tabIndex={0} aria-label="Detalle de iteración"><LLMReasoningPanel iteration={selectedIteration} /></section>}
         </div></div></div></LLMResultsSection>
     </div>
   )

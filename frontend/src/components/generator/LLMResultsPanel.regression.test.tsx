@@ -113,3 +113,22 @@ it('shows and toggles classic iteration detail on the results tab', async () => 
   fireEvent.click(button)
   expect(screen.queryByRole('region', { name: 'Detalle de iteración' })).not.toBeInTheDocument()
 })
+
+
+it('blocks rejected AUTO preview save', async () => {
+  const row = { id: 42, strategy_name: 'Rejected', replay_approval: { verdict: 'REJECTED' } }
+  useGeneratorStore.setState({ ...initial, runType: 'auto', runId: 'r', selectedRunId: 'r', expandedId: 42, results: [row], allResults: [row] }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok({ ...row, yaml_content: 'name: test' })))
+  render(<ResultsTable />)
+  expect(await screen.findByRole('button', { name: 'Save en Prod' })).toBeDisabled()
+})
+
+
+it('shows classic backend error and scrollable iterations', () => {
+  useGeneratorStore.setState({ ...initial, runId: 'classic', runType: 'llm', status: 'error', progress: { error_message: 'backend failure' }, loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok({})))
+  render(<LLMResultsPanel />)
+  expect(within(screen.getByRole('region', { name: 'Telemetría classic' })).getByText('backend failure')).toBeVisible()
+  fireEvent.click(screen.getByRole('tab', { name: 'Iteraciones' }))
+  expect(screen.getByRole('region', { name: 'Iteraciones de resultados' })).toHaveAttribute('tabindex', '0')
+})

@@ -18,9 +18,9 @@ export default function ResultsSummary({ mode, status, run, funnel }: Props) {
       : data.state === 'COMPLETED_NO_VALIDATED_CANDIDATE' ? 'Sin candidata validada'
       : 'Resultado de la corrida'
     : mode === 'auto' && status === 'completed' ? 'Corrida AUTO finalizada' : 'Resultado de la corrida'
-  const iterations = mode === 'auto' ? data.tested : funnel?.attempts ?? data.total_tested ?? data.total_iterations
-  const max = mode === 'auto' ? data.total_strategies : data.max_iterations
-  const candidates = mode === 'auto' ? data.passed : funnel?.candidates ?? data.passed_count
+  const iterations = mode === 'auto' ? data.tested ?? data.total_tested : funnel?.attempts ?? data.total_tested ?? data.total_iterations
+  const max = mode === 'auto' ? data.total_strategies ?? data.total_generated : data.max_iterations
+  const candidates = mode === 'auto' ? data.passed ?? data.total_passed : funnel?.candidates ?? data.passed_count
   const shortlist = Array.isArray(data.shortlist) ? data.shortlist.length : null
   const validated = data.state === 'VALIDATED' ? 1 : data.state === 'COMPLETED_NO_VALIDATED_CANDIDATE' ? 0 : null
   const elapsed = terminalElapsed(data) ?? (typeof data.elapsed_seconds === 'number' ? data.elapsed_seconds : null)
