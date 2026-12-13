@@ -390,6 +390,16 @@ baseline:
   code `5`, not a REJECT verdict — stricter than Step 2b's
   continue-and-mark).
 
+**Campaign CLI:** `scripts/run_campaign.py run --accept-scenarios-caution` is an
+explicit operator opt-in for a fresh, content-bound CAUTION receipt. The flag must
+be spelled in full; abbreviations are rejected. The gate
+records the choice in `details.accept_caution_opt_in`; it never changes the
+50 % floor or 80 % ROBUST threshold. Without the flag the opt-in is false.
+Advancing from `SCENARIOS_PASSED` to latency does not re-evaluate scenarios,
+so repetition is not needed for that step. Later `approved_for_paper` does
+re-evaluate scenarios: repeat the flag on that invocation if accepting CAUTION,
+and provide the applicable scenarios results root. This is not live arming.
+
 **Blocker:**
 - A **sign flip** under fee-shock or slippage-×5 — the edge is a cost-regime
   mirage. Do not promote.
