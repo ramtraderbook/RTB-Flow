@@ -52,6 +52,15 @@ function validateBundle(b) {
   assert.ok(Array.isArray(transitions) && transitions.some(t=>t.from_state==='SCENARIOS_PASSED' && t.to_state==='LATENCY_PASSED'));
   return {report,run,transitions,stages,responses:b.responses};
 }
+function validateStress(s) {
+  assert.equal(s.scenarios.gate_verdict,'PASS'); assert.equal(s.scenarios.receipt_verdict,'CAUTION'); assert.equal(s.scenarios.accept_caution_opt_in,true);
+  for (const [name,rounded] of [['fee_shock',8524],['slippage_5x',7970]]) {
+    const rows=s.scenarios.rows.filter(row=>row.name===name); assert.equal(rows.length,1); assert.equal(Math.round(rows[0].retention_ratio*10000),rounded);
+  }
+  assert.equal(s.latency.gate_verdict,'PASS'); assert.equal(s.latency.exit_model,'bar_close_heuristic'); assert.equal(s.latency.judged_tier_ms,80);
+  assert.deepEqual(s.latency.cells.map(c=>c.latency_ms),[0,30,80]); assert.ok(s.latency.cells.every(c=>c.total_trades===133));
+  return s;
+}
 function allowedAsset(url) {
   let decoded; try { decoded=decodeURIComponent(url.pathname); } catch { return false; }
   if (decoded.includes('%') || decoded.includes('\\') || decoded.split('/').includes('..')) return false;
@@ -80,6 +89,8 @@ async function exercise(browser, origin, data) {
       const endpoint=u.pathname.startsWith(PREFIX) ? u.pathname.slice(PREFIX.length) : '';
       if (req.method()==='GET' && local && !u.search && ENDPOINTS.includes(endpoint)) {
         served.add(endpoint); const e=data.responses[endpoint]; await route.fulfill({status:e.status,contentType:'application/json',body:e.body});
+      } else if (req.method()==='GET' && local && !u.search && endpoint==='stress-details') {
+        served.add(endpoint); await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data.stress)});
       } else if (req.method()==='GET' && local && !u.search && endpoint==='performance') {
         blocked.add('performance'); await route.abort();
       } else if (req.method()==='GET' && local && allowedAsset(u)) {
@@ -113,7 +124,18 @@ async function exercise(browser, origin, data) {
     const rows=history.locator('details').filter({has:page.getByText('Trazabilidad: transiciones',{exact:true})}).locator('tbody tr');
     await expect(rows).toHaveCount(data.transitions.length);
     for (let i=0;i<data.transitions.length;i++) for(const [col,key] of [[0,'id'],[1,'from_state'],[2,'to_state'],[6,'gate_result_id']]) await expect(rows.nth(i).locator('td').nth(col)).toHaveText(data.transitions[i][key]==null?'—':String(data.transitions[i][key]));
-    assert.deepEqual([...served].sort(),[...ENDPOINTS].sort()); assert.ok(blocked.has('performance')); assert.deepEqual(unexpected,[]); assert.deepEqual(errors,[]);
+    const scenarios=page.locator('#report-scenarios'), latency=page.locator('#report-latency');
+    await expect(scenarios).toContainText('CAUTION'); await expect(latency).toContainText('bar_close_heuristic');
+    phase='screenshot'; await scenarios.scrollIntoViewIfNeeded();
+    const a=await scenarios.boundingBox(), b=await latency.boundingBox(), scroll=await page.evaluate(()=>({x:window.scrollX,y:window.scrollY}));
+    assert.ok(a && b); await page.screenshot({path:path.join(QA,'campaign-r4-stress.png'),clip:{x:Math.min(a.x,b.x)+scroll.x,y:a.y+scroll.y,width:Math.max(a.x+a.width,b.x+b.width)-Math.min(a.x,b.x),height:b.y+b.height-a.y}});
+    phase='assertions';
+    await expect(scenarios).toContainText('Veredicto del gate: PASS'); await expect(scenarios).toContainText('Veredicto del recibo: CAUTION');
+    await expect(scenarios).toContainText('Aceptación explícita de CAUTION: Sí');
+    for (const [name,value] of [['fee_shock','85,24%'],['slippage_5x','79,70%']]) await expect(scenarios.locator('tbody tr').filter({hasText:name})).toContainText(value);
+    await expect(latency).toContainText('Modelo de salida: bar_close_heuristic'); await expect(latency).toContainText('Nivel evaluado: 80 ms');
+    for (const [i,tier] of [0,30,80].entries()) { const cells=latency.locator('tbody tr').nth(i).locator('td'); await expect(cells.nth(0)).toHaveText(String(tier)); await expect(cells.nth(2)).toHaveText('133'); }
+    assert.deepEqual([...served].sort(),[...ENDPOINTS,'stress-details'].sort()); assert.ok(blocked.has('performance')); assert.deepEqual(unexpected,[]); assert.deepEqual(errors,[]);
     console.log(JSON.stringify({visible_gates:observations,blocked:[...blocked]}));
   } finally {
     try { if(page) await page.screenshot({path:path.join(QA,'campaign-r4.png'),fullPage:true}); } finally { await context.close(); }
@@ -123,6 +145,7 @@ async function main(args) {
   assert.equal(args.length,4); assert.equal(args[0],'--bundle'); assert.equal(args[2],'--base-url');
   const origin=validateOrigin(args[3]); assert.equal(path.resolve(args[1]),BUNDLE);
   const data=validateBundle(JSON.parse(fs.readFileSync(BUNDLE,'utf8')));
+  data.stress=validateStress(JSON.parse(fs.readFileSync(path.join(QA,'stress-details.json'),'utf8')));
   assert.ok(process.env.CHROMIUM_PATH,'CHROMIUM_PATH required');
   phase='imports';
   const frontendRequire=createRequire(path.join(FRONTEND,'package.json'));
@@ -144,5 +167,5 @@ async function main(args) {
     console.log('r4 offline dossier QA: PASS; unavailable-funding presentation');
   } finally { try { if(browser) await browser.close(); } finally { if(server) await server.close(); } }
 }
-module.exports={GATES,validateOrigin,validateBundle,allowedAsset,safeDiagnostic};
+module.exports={GATES,validateOrigin,validateBundle,validateStress,allowedAsset,safeDiagnostic};
 if(require.main===module) main(process.argv.slice(2)).catch(error=>{console.error('r4 offline dossier QA: FAIL',JSON.stringify(safeDiagnostic(phase,error)));process.exitCode=1;});

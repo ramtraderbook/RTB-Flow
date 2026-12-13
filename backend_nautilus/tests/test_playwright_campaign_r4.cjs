@@ -1,7 +1,7 @@
 'use strict';
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {validateOrigin, validateBundle, allowedAsset, safeDiagnostic, GATES} = require('./_playwright_campaign_r4.cjs');
+const {validateOrigin, validateBundle, validateStress, allowedAsset, safeDiagnostic, GATES} = require('./_playwright_campaign_r4.cjs');
 function fixture() {
   const stages = GATES.map(gate_id => ({gate_id, present:true, verdict:'PASS', details:gate_id === 'scenarios' ? {accept_caution_opt_in:true} : gate_id === 'optimization' ? {winner:{point_id:'p0000'}} : {}}));
   const report = {campaign_id:'b12-engfix-r4', candidate_id:'b12-engfix-long-r4', current_state:'LATENCY_PASSED', stages};
@@ -9,6 +9,8 @@ function fixture() {
   const transitions = [{from_state:'SCENARIOS_PASSED',to_state:'LATENCY_PASSED'}];
   return {proof_class:'trusted-r4-snapshot-unavailable-funding',campaign_id:report.campaign_id,candidate_id:report.candidate_id,responses:Object.fromEntries(Object.entries({report,'run-report':run,transitions}).map(([k,v])=>[k,{status:200,body:JSON.stringify(v)}]))};
 }
+function stress() { return {scenarios:{gate_verdict:'PASS',receipt_verdict:'CAUTION',accept_caution_opt_in:true,rows:[{name:'fee_shock',retention_ratio:0.8524},{name:'slippage_5x',retention_ratio:0.797}]},latency:{gate_verdict:'PASS',exit_model:'bar_close_heuristic',judged_tier_ms:80,cells:[0,30,80].map(latency_ms=>({latency_ms,total_trades:133}))}}; }
+test('validates stress evidence and rejects tampering',()=>{ validateStress(stress()); for(const mutate of [s=>s.scenarios.receipt_verdict='PASS',s=>s.scenarios.accept_caution_opt_in=false,s=>s.scenarios.rows[0].retention_ratio=0,s=>s.latency.cells[1].latency_ms=31,s=>s.latency.cells[0].total_trades=0,s=>s.latency.exit_model='native_bracket',s=>s.latency.judged_tier_ms=30]) {const s=stress(); mutate(s); assert.throws(()=>validateStress(s));} });
 test('fixed origin only',()=>{assert.equal(validateOrigin('http://127.0.0.1:15249'),'http://127.0.0.1:15249'); for(const u of ['http://localhost:15249','http://127.0.0.1:5199','http://127.0.0.1:15249/path','http://127.0.0.1:15249/?x=1']) assert.throws(()=>validateOrigin(u));});
 test('accept valid bounded bundle',()=>assert.equal(validateBundle(fixture()).report.current_state,'LATENCY_PASSED'));
 test('refuse wrong identity, state, malformed and missing opt-in or pass',()=>{for(const mutate of [b=>b.campaign_id='wrong', b=>{const r=JSON.parse(b.responses.report.body);r.current_state='CANDIDATE_REJECTED';b.responses.report.body=JSON.stringify(r)}, b=>b.responses.report.body='{', b=>delete b.responses.transitions, b=>{const r=JSON.parse(b.responses.report.body);r.stages[10].details.accept_caution_opt_in=false;b.responses.report.body=JSON.stringify(r)},b=>{const r=JSON.parse(b.responses.report.body);r.stages[9].verdict='FAIL';b.responses.report.body=JSON.stringify(r)}]) {const b=fixture();mutate(b);assert.throws(()=>validateBundle(b));}});
