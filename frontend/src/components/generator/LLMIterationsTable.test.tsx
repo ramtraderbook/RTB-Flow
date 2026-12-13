@@ -21,6 +21,19 @@ describe('LLMIterationsTable', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/generator/llm/runs/llm_test/transcript?iteration=2', expect.anything())
   })
 
+  it('labels screening metrics approximate and withholds YAML and trades for LLM and parse failures', () => {
+    render(<LLMIterationsTable iterations={[
+      { id: 1, run_id: 'r', iteration: 1, outcome: 'fail_llm', yaml_content: 'x', strategy_id: 1, total_trades: 2 },
+      { id: 2, run_id: 'r', iteration: 2, outcome: 'fail_parse', yaml_content: 'x', strategy_id: 2, total_trades: 2 },
+      { id: 3, run_id: 'r', iteration: 3, outcome: 'pass', yaml_content: 'x', strategy_id: 3, total_trades: 2 },
+    ]} />)
+    expect(screen.getByText('P&L aprox.')).toBeInTheDocument()
+    expect(screen.getByText('PF aprox.')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'YAML' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: 'Trades' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: 'Ver conversación' })).toHaveLength(3)
+  })
+
   it('shows the historical 404 state', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }))
     render(<LLMIterationsTable iterations={[{ id: 1, run_id: 'llm_old', iteration: 1, outcome: 'fail_parse' }]} />)

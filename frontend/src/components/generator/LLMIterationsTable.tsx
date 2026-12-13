@@ -121,13 +121,13 @@ const COLUMNS = [
   { key: 'iteration_number', label: '#',          width: 30 },
   { key: 'outcome',          label: 'OUTCOME',    width: 95 },
   { key: 'strategy_name',    label: 'NOMBRE',     width: 160 },
-  { key: 'net_profit',       label: 'NET P&L',    width: 80 },
-  { key: 'profit_factor',    label: 'PF',         width: 50 },
-  { key: 'win_rate',         label: 'WR%',        width: 50 },
-  { key: 'max_drawdown_pct', label: 'DD%',        width: 50 },
-  { key: 'total_trades',     label: 'TRADES',     width: 50 },
-  { key: 'stagnation_pct',   label: 'STAG%',      width: 60 },
-  { key: 'fitness_score',    label: 'FITNESS',    width: 60 },
+  { key: 'net_profit',       label: 'P&L aprox.',    width: 80 },
+  { key: 'profit_factor',    label: 'PF aprox.',         width: 50 },
+  { key: 'win_rate',         label: 'WR% aprox.',        width: 50 },
+  { key: 'max_drawdown_pct', label: 'DD% aprox.',        width: 50 },
+  { key: 'total_trades',     label: 'TRADES aprox.',     width: 50 },
+  { key: 'stagnation_pct',   label: 'STAG% aprox.',      width: 60 },
+  { key: 'fitness_score',    label: 'FITNESS aprox.',    width: 60 },
   { key: 'cost_usd',         label: 'COST$',      width: 60 },
   { key: 'latency_ms',       label: 'LATENCY',    width: 60 },
   { key: 'tokens',           label: 'TOKENS',      width: 60 },
@@ -178,6 +178,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
             {sorted.map((iter, idx) => {
               const isExpanded = expandedId === iter.id
               const isPass = iter.outcome === 'pass'
+              const hasParsedStrategy = !['fail_llm', 'fail_parse'].includes(iter.outcome)
               const isAlt = idx % 2 === 1
               const rowStyle = isPass
                 ? S.rowPass
@@ -305,12 +306,12 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
                    {/* Actions */}
                    <td style={S.tdActions} onClick={(e) => e.stopPropagation()}>
                      {iter.run_id && <button style={S.dlBtn} onClick={() => setTranscript({ runId: iter.run_id, iteration: iterNum })}>Ver conversación</button>}
-                     {iter.yaml_content && (
+                     {hasParsedStrategy && iter.yaml_content && (
                        <button style={S.dlBtn} onClick={() => downloadYaml(iter)} title="Descargar YAML">
                          YAML
                        </button>
                      )}
-                     {iter.strategy_id && (iter.total_trades ?? 0) > 0 && (
+                     {hasParsedStrategy && iter.strategy_id && (iter.total_trades ?? 0) > 0 && (
                        <button
                          style={{ ...S.dlBtn, color: '#a78bfa', marginLeft: 3 }}
                          onClick={() => setTradesPanel({ id: iter.strategy_id, name: iter.strategy_name })}
