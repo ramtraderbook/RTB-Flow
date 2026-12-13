@@ -94,7 +94,7 @@ describe('AUTO: comportamiento existente', () => {
     setup('generating', { current_strategy: '' })
     expect(screen.queryByText(/Testeando:/)).not.toBeInTheDocument()
   })
-  it.each([['completed', 'COMPLETADO'], ['stopped', 'DETENIDO'], ['error', 'ERROR']])('muestra estado %s', (status, label) => {
+  it.each([['completed', 'Completada'], ['stopped', 'Detenida'], ['error', 'Fallida']])('muestra estado %s', (status, label) => {
     setup(status, status === 'error' ? { error_message: 'Error de prueba' } : {})
     expect(screen.getByText(label)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Detener' })).not.toBeInTheDocument()

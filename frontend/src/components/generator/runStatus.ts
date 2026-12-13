@@ -39,6 +39,6 @@ export function resolveRunStatus(run: Input): Result {
   if (milestone && inactive) return { label: 'Detenida', tone: 'warning' }
   if (status === 'completed') return { label: 'Completada', tone: 'positive' }
   if (status === 'stopped' || status === 'cancelled') return { label: 'Detenida', tone: 'warning' }
-  if (milestone || ['started', 'in_progress', 'running', 'generating', 'backtesting'].includes(status ?? '') || run.active === true) return inactive ? { label: 'Detenida', tone: 'warning' } : { label: 'Generando', tone: 'info' }
+  if (milestone || ['started', 'pending', 'in_progress', 'running', 'generating', 'backtesting'].includes(status ?? '') || run.active === true) return inactive ? { label: 'Detenida', tone: 'warning' } : { label: 'Generando', tone: 'info' }
   return { label: 'Desconocido', tone: 'neutral' }
 }

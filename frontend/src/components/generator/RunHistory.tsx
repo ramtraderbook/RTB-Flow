@@ -12,8 +12,8 @@ const TYPE_BADGE_META: Record<string, any> = {
 
 function getTypeMeta(run: any) {
   if (run.run_type === 'llm') return TYPE_BADGE_META.llm
+  if (run.run_type === 'auto' || run.mode === 'auto' || run.launch_mode === 'auto' || run.run_type === 'combinator') return TYPE_BADGE_META.auto
   if (run.run_type === 'manual' || run.mode === 'manual') return TYPE_BADGE_META.manual
-  if (run.run_type === 'auto' || run.run_type === 'combinator') return TYPE_BADGE_META.auto
   return TYPE_BADGE_META.unknown
 }
 
@@ -91,11 +91,11 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
   const enriched = (run: any) => ({ ...run, ...((llmHistory || []).find(item => item.run_id === run.run_id) || {}) })
   const rows: any[] = histTab === 'llm' ? (llmHistory || []) : (runHistory || []).map(enriched)
   const displayState = (run: any) => run.milestone_state || run.state || run.status
-  const visibleRows = rows.filter(run => (histTab !== 'auto' || ['auto', 'combinator'].includes(run.run_type)) && (stateFilter === 'all' || displayState(run) === stateFilter) && (laneFilter === 'all' || run.lane === laneFilter) && [run.run_id, run.model, run.lane].some(v => String(v || '').toLowerCase().includes(search.toLowerCase())))
+  const visibleRows = rows.filter(run => (histTab !== 'auto' || getTypeMeta(run) === TYPE_BADGE_META.auto) && (stateFilter === 'all' || displayState(run) === stateFilter) && (laneFilter === 'all' || run.lane === laneFilter) && [run.run_id, run.model, run.lane].some(v => String(v || '').toLowerCase().includes(search.toLowerCase())))
   const selectedRows = compared.map(id => { const run = (runHistory || []).find(item => item.run_id === id); return run ? enriched(run) : (llmHistory || []).find(item => item.run_id === id) }).filter(Boolean)
   const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('es-AR') : '—'
   const type = (run: any) => run.run_type === 'milestone' || run.lane === 'milestone' ? 'LLM · milestone' : getTypeMeta(run).label
-  const resolved = (run: any) => resolveRunStatus({ ...run, active: run.run_id === runId && ['started', 'generating', 'backtesting', 'paused', 'running'].includes(status) })
+  const resolved = (run: any) => resolveRunStatus({ ...run, active: run.run_id === runId && ['started', 'pending', 'in_progress', 'generating', 'backtesting', 'paused', 'running'].includes(status) })
   const statusLabel = (run: any) => resolved(run).label
   const statusClass = (run: any) => ({ positive: 'success', negative: 'loss', warning: 'loss', info: 'neutral', neutral: 'neutral' })[resolved(run).tone]
   const fields: [string, (run: any) => string][] = [
@@ -110,8 +110,8 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
 
   const handleLoad = async (run) => {
     const token = ++selection.current
-    const busy = () => ['started', 'generating', 'backtesting', 'paused', 'running'].includes(useGeneratorStore.getState().status)
-    const isLegacyRun = run.run_type === 'combinator' || run.run_type === 'auto' || run.run_type === 'manual'
+    const busy = () => ['started', 'pending', 'in_progress', 'generating', 'backtesting', 'paused', 'running'].includes(useGeneratorStore.getState().status)
+    const isLegacyRun = getTypeMeta(run) === TYPE_BADGE_META.auto || getTypeMeta(run) === TYPE_BADGE_META.manual
     if (busy()) {
       // Como antes: ver resultados AUTO/MANUAL sin reemplazar la identidad del run activo.
       if (isLegacyRun) { await loadRun(run.run_id); return }
@@ -146,7 +146,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
         if (token === selection.current) useGeneratorStore.setState({ error: `No se pudo verificar el tipo de run: ${err.message}` })
       }
     } else if (isLegacyRun) {
-      useGeneratorStore.setState({ runType: run.mode === 'manual' || run.run_type === 'manual' ? 'manual' : 'auto', runId: run.run_id })
+      useGeneratorStore.setState({ runType: getTypeMeta(run) === TYPE_BADGE_META.auto ? 'auto' : 'manual', runId: run.run_id, status: run.status || 'idle', progress: { ...run, total_strategies: run.total_generated ?? null, tested: run.total_tested, passed: run.total_passed, failed: run.total_failed }, activeRunStartTs: null })
       await loadRun(run.run_id)
     } else {
       useGeneratorStore.setState({ error: 'Tipo de run desconocido; no se puede seleccionar.' })
@@ -180,7 +180,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
         {visibleRows.length === 0 ? <p className="gen-results-empty">{histTab === 'llm' && stateFilter === 'all' ? 'Sin runs LLM registrados' : 'Sin runs registrados aun'}</p> : <div className="gen-history-scroll"><table aria-label="Corridas"><thead><tr>{['Sel.', 'Run', 'Modo', 'Carril', 'Modelo', 'Estado', 'Iteraciones', 'Etapas · T / C / G / V', 'Validadas', 'Costo', 'Duración', 'Fecha UTC', 'Acciones'].map(label => <th key={label}>{label}</th>)}</tr></thead><tbody>
           {visibleRows.map(run => <tr key={run.run_id} aria-selected={run.run_id === selectedRunId} onClick={() => handleLoad(run)}>
             <td><input type="checkbox" aria-label={`Comparar ${run.run_id}`} checked={compared.includes(run.run_id)} disabled={!compared.includes(run.run_id) && compared.length >= 4} onClick={event => event.stopPropagation()} onChange={event => { const checked = event.target.checked; setShowComparison(true); setCompared(ids => checked ? [...ids, run.run_id] : ids.filter(id => id !== run.run_id)) }} /></td>
-            <td><button className="gen-history-link" onClick={event => { event.stopPropagation(); handleLoad(run) }}>{run.run_id}</button>{run.run_type === 'llm' && run.iters_passed != null && run.iters_total != null && <small>{number(run.iters_passed)}/{number(run.iters_total)} candidatas de Cribado · aprox.</small>}{run.run_type !== 'llm' && <small>Modo: {run.mode?.toUpperCase() || '—'} | {number(run.total_passed)}/{number(run.total_tested)} pasaron · aprox.</small>}</td>
+            <td><button className="gen-history-link" onClick={event => { event.stopPropagation(); handleLoad(run) }}>{run.run_id}</button>{run.run_type === 'llm' && run.iters_passed != null && run.iters_total != null && <small>{number(run.iters_passed)}/{number(run.iters_total)} candidatas de Cribado · aprox.</small>}{run.run_type !== 'llm' && <small>Modo: {getTypeMeta(run).label} | {number(run.total_passed)}/{number(run.total_tested)} pasaron · aprox.</small>}</td>
             <td>{type(run)}</td><td>{run.lane || '—'}</td><td>{[run.provider, run.model].filter(Boolean).join(' / ') || '—'}</td>
             <td><span title={run.terminal_reason ? milestoneReasonLabel(run.terminal_reason) : undefined} className={`gen-history-status-${statusClass(run)}`}>{statusLabel(run)}</span></td>
             <td>{fields[5][1](run)}</td>
