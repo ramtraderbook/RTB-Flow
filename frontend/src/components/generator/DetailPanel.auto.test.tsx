@@ -63,6 +63,13 @@ it('compares approximate screening against observed Replay checks without invent
   expect(trades).toHaveTextContent('Sin datos · requiere backend')
 })
 
+it('marks undefined no-trade metrics in the detail panel while retaining fitness and trades', () => {
+  render(<DetailPanel auto strategy={{ ...strategy, total_trades: 0, profit_factor: 0, win_rate: 0, max_drawdown_pct: 0, ret_dd_ratio: 0, stagnation_pct: 100, fitness_score: 0 }} />)
+  const screening = screen.getByRole('region', { name: 'Cribado (aproximado)' })
+  expect(within(screening).getAllByTitle('sin trades')).toHaveLength(5)
+  expect(screening).toHaveTextContent('0,000')
+})
+
 it('shows missing backend data for absent equity, exits and YAML', () => {
   render(<DetailPanel strategy={{ ...strategy, yaml_content: null }} />)
   for (const name of ['Equity Curve', 'Exit Reasons', 'Estrategia YAML']) {

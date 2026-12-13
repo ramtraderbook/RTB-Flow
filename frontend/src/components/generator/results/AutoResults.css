@@ -15,8 +15,11 @@
 .auto-results-master .gen-strategy-scroll { flex:1; min-height:0; overflow:auto; }
 .auto-results-grid { min-width:1600px; font-variant-numeric:tabular-nums; }
 .auto-results-grid th,.auto-results-grid td { white-space:nowrap; }
-.gen-theme .gen-auto-results-table .auto-results-grid { font-size:11px !important; }
-.gen-theme .gen-auto-results-table .auto-results-grid :is(th,td) { padding:5px 8px !important; }
+.gen-theme .gen-auto-results-table .auto-results-grid { font-size:13px !important; font-family:system-ui,sans-serif; }
+.gen-theme .gen-auto-results-table .auto-results-grid :is(th,td) { padding:10px 12px !important; }
+.auto-results-grid :is(th,td).gen-results-sticky-identity { position:sticky; left:0; z-index:1; background:var(--color-panel); box-shadow:1px 0 var(--color-border-row); }
+.auto-results-grid thead th.gen-results-sticky-identity { z-index:3; background:var(--color-surface-2); }
+.auto-results-grid tr:hover td.gen-results-sticky-identity, .auto-results-grid tr.auto-results-selected td.gen-results-sticky-identity { background:var(--color-surface-3); }
 .auto-results-grid thead th { position:sticky; top:0; z-index:2; background:var(--color-surface-2); color:var(--color-text-secondary); }
 .auto-results-grid thead tr:nth-child(2) th { top:29px; }
 .auto-results-grid tbody td:nth-child(n+4):not(:nth-child(11)):not(:last-child), .auto-results-grid thead tr:nth-child(2) th:nth-child(n+4):not(:nth-child(11)):not(:last-child) { text-align:right; font-variant-numeric:tabular-nums; }

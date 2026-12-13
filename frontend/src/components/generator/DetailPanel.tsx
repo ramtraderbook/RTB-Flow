@@ -93,28 +93,30 @@ function MetricCard({ label, value, color }: { label?: any; value?: any; color?:
 
 // ── Sección 1: Métricas ───────────────────────────────────────────────────────
 
-function MetricsGrid({ s, fit }: { s: any; fit?: any }) {
+function MetricsGrid({ s, fit, auto }: { s: any; fit?: any; auto?: boolean }) {
+  const noTrades = !!auto && (s.total_trades == null || s.total_trades === 0)
+  const noTradeValue = (value: any) => noTrades ? <span title="sin trades" aria-label="sin trades">—</span> : value
   const rows = [
     [
       { label: 'Net Profit',      value: `$${fmt(s.net_profit)}`,              color: pnlColor(s.net_profit) },
-      { label: 'Profit Factor',   value: fmtRatio(s.profit_factor),            color: tokenPfColor(s.profit_factor) },
-      { label: 'Win Rate',        value: fmtPct(s.win_rate),                   color: wrColor(s.win_rate) },
-      { label: 'Max Drawdown',    value: `${fmt(s.max_drawdown_pct, 1)}%`,     color: ddColor(s.max_drawdown_pct) },
+      { label: 'Profit Factor',   value: noTradeValue(fmtRatio(s.profit_factor)),            color: tokenPfColor(s.profit_factor) },
+      { label: 'Win Rate',        value: noTradeValue(fmtPct(s.win_rate)),                   color: wrColor(s.win_rate) },
+      { label: 'Max Drawdown',    value: noTradeValue(auto ? fmtPct(s.max_drawdown_pct) : `${fmt(s.max_drawdown_pct, 1)}%`),     color: ddColor(s.max_drawdown_pct) },
     ],
     [
-      { label: 'Ret / DD',        value: fmt(s.ret_dd_ratio),                  color: (s.ret_dd_ratio || 0) > 0 ? 'var(--color-focus-ring)' : 'var(--color-text-secondary)' },
+      { label: 'Ret / DD',        value: noTradeValue(fmt(s.ret_dd_ratio)),                  color: (s.ret_dd_ratio || 0) > 0 ? 'var(--color-focus-ring)' : 'var(--color-text-secondary)' },
       { label: 'Sharpe',          value: fmt(fit?.sharpe),                     color: sharpeColor(fit?.sharpe) },
       { label: 'Sortino',         value: fmtRatio(fit?.sortino),               color: isInfMetric(fit?.sortino) ? (fit?.sortino < 0 ? 'var(--color-negative-bright)' : 'var(--color-positive-bright)') : sharpeColor(fit?.sortino) },
       { label: 'Stability (R²)',  value: fmt(fit?.stability, 3),               color: (fit?.stability || 0) > 0.7 ? 'var(--color-positive-bright)' : 'var(--color-warning-bright)' },
     ],
     [
-      { label: 'Trades',          value: s.total_trades ?? '—',                color: (s.total_trades || 0) >= 30 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
+      { label: 'Trades',          value: s.total_trades ?? (auto ? 0 : '—'),                color: (s.total_trades || 0) >= 30 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
       { label: 'Avg Trade',       value: `$${fmt(fit?.avg_trade_pnl)}`,        color: pnlColor(fit?.avg_trade_pnl) },
       { label: 'Avg Duration',    value: fit?.avg_duration_minutes ? `${fmt(fit.avg_duration_minutes, 0)}m` : '—', color: 'var(--color-text)' },
       { label: 'Payout Ratio',    value: fmt(fit?.payout_ratio),               color: 'var(--color-text)' },
     ],
     [
-      { label: 'Stagnation',      value: fmtPct(s.stagnation_pct),             color: (s.stagnation_pct || 0) < 30 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
+      { label: 'Stagnation',      value: noTradeValue(fmtPct(s.stagnation_pct)),             color: (s.stagnation_pct || 0) < 30 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
       { label: 'Max Consec Loss', value: fit?.max_consecutive_losses ?? '—',   color: (fit?.max_consecutive_losses || 0) <= 5 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
       { label: 'Period (days)',   value: fit?.period_days ?? '—',              color: 'var(--color-text)' },
       { label: 'Fitness Score',   value: fmt(s.fitness_score, 3),              color: fitColor(s.fitness_score) },
@@ -134,7 +136,7 @@ function MetricsGrid({ s, fit }: { s: any; fit?: any }) {
   )
 }
 
-function MetricsComparison({ strategy, approval }: { strategy: any; approval: any }) {
+function MetricsComparison({ strategy, approval, auto }: { strategy: any; approval: any; auto?: boolean }) {
   const checks = Array.isArray(approval.checks) ? approval.checks : []
   const observed = (filter: string) => checks.find((check: any) => check.filter === filter)?.observed
   const rows = [
@@ -145,12 +147,14 @@ function MetricsComparison({ strategy, approval }: { strategy: any; approval: an
     ['Beneficio neto', strategy?.net_profit, null],
   ]
   const value = (v: any) => v == null ? 'Sin datos · requiere backend' : fmtRatio(v)
+  const noScreeningTrades = !!auto && (strategy?.total_trades == null || strategy.total_trades === 0)
+  const noReplayTrades = !!auto && observed('min_trades') === 0
   return <section className="gen-detail-card auto-comparison" aria-label="Comparación">
     <SectionHeader title="Comparación de métricas" />
     <div className="auto-table-scroll"><table aria-label="Comparación de métricas">
       <thead><tr><th>Indicador</th><th>Cribado aprox.</th><th>Replay Nautilus</th></tr></thead>
       <tbody>{rows.map(([label, screening, replay]) => <tr key={label}>
-        <th scope="row">{label}</th><td>{value(screening)}</td><td>{value(replay)}</td>
+        <th scope="row">{label}</th><td>{noScreeningTrades && ['Profit factor', 'Win rate', 'Drawdown máximo'].includes(label) ? <span title="sin trades">—</span> : value(screening)}</td><td>{noReplayTrades && ['Profit factor', 'Win rate', 'Drawdown máximo'].includes(label) ? <span title="sin trades">—</span> : value(replay)}</td>
       </tr>)}</tbody>
     </table></div>
     <p>Replay: no implica rentabilidad.<HelpPopover label="Ayuda: Comparación de métricas">Replay: valores observados en los filtros del veredicto; no implica rentabilidad.</HelpPopover></p>
@@ -388,7 +392,7 @@ function SectionHeader({ title }: { title?: any }) {
 
 // ── Componente principal ──────────────────────────────────────────────────────
 
-export default function DetailPanel({ strategy, onClose, initialCapital = 500, saveBlocked = false }: { strategy?: any; onClose?: any; initialCapital?: any; saveBlocked?: boolean }) {
+export default function DetailPanel({ strategy, onClose, initialCapital = 500, saveBlocked = false, auto = false }: { strategy?: any; onClose?: any; initialCapital?: any; saveBlocked?: boolean; auto?: boolean }) {
   // strategy = respuesta de GET /api/generator/strategies/{id}
   // Campos clave:
   //   .equity_curve_json  → lista de puntos {timestamp, equity, peak, drawdown_pct, pnl_net}
@@ -502,10 +506,10 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500, s
       <section className="gen-detail-card gen-auto-metrics auto-metrics" aria-label={isScreening ? 'Cribado (aproximado)' : 'Métricas'}>
         <SectionHeader title={isScreening ? 'Cribado (aproximado) · aprox. (Cribado)' : 'Métricas'} />
         {isScreening && <p>Cribado aprox. · no es aprobación financiera.<HelpPopover label="Ayuda: Cribado aproximado">Las métricas del Cribado son aproximadas y no constituyen aprobación financiera.</HelpPopover></p>}
-        <MetricsGrid s={strategy} fit={fit} />
+        <MetricsGrid s={strategy} fit={fit} auto={auto} />
       </section>
 
-      {isScreening && hasApproval && <MetricsComparison strategy={strategy} approval={approval} />}
+      {isScreening && hasApproval && <MetricsComparison strategy={strategy} approval={approval} auto={auto} />}
 
       {(hasApproval || replayRunId) && <section className="gen-detail-card auto-replay" aria-label="Replay Nautilus (fresco)">
         <SectionHeader title="Replay Nautilus (fresco)" />

@@ -507,13 +507,14 @@ export default function ResultsTable() {
       {hasResults && (
         <div className="gen-strategy-scroll" style={{ overflowX: 'auto' }}>
           <p className="gen-strategy-note"><span>aprox. (Cribado) · solo SCREENING</span><HelpPopover label="Ayuda: Métricas aproximadas">aprox. (Cribado) solo para filas SCREENING; confirmar con Replay Nautilus fresco</HelpPopover> · confirmar con Replay fresco</p>
-          <table className="gen-strategy-table auto-results-grid" style={S.table}>
+          <table className="gen-strategy-table gen-results-table auto-results-grid" style={S.table}>
             <thead>
               <tr className="auto-results-groups"><th colSpan={3}>Estrategia</th><th colSpan={7}>Cribado aprox.</th><th colSpan={8}>{sorted.some(s => !isScreening(s) && s.result_class !== 'VALIDATED') ? 'Replay Nautilus / otros resultados' : 'Replay Nautilus'}</th><th>Acciones</th></tr>
               <tr>
                 {COLUMNS.map((col) => (
                   <th
                     key={col.key}
+                    className={col.key === 'strategy_name' ? 'gen-results-sticky-identity' : col.key === 'actions' ? 'gen-results-sticky-actions' : undefined}
                     style={{ width: col.width }}
                     aria-sort={col.sortable ? (sortKey === col.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none') : undefined}
                   >
@@ -529,6 +530,7 @@ export default function ResultsTable() {
                 const showCandidate = runType === 'milestone' && s.id != null && candidateDetailId === s.id
                 const isExpanded = expandedId === (s.id ?? idx)
                 const rowId = s.id ?? idx
+                const noTrades = runType === 'auto' && (s.total_trades == null || s.total_trades === 0)
                 const partialEval = isEvalNotClean(s)
                 const screeningMuted = !partialEval && isScreening(s)
                 let fitness: any = s.fitness_json
@@ -582,7 +584,7 @@ export default function ResultsTable() {
                     </td>
 
                     {/* Nombre */}
-                    <td style={{ ...S.td, maxWidth: 180 }}>
+                    <td className="gen-results-sticky-identity" style={{ ...S.td, maxWidth: 180 }}>
                       <span title={s.strategy_name} style={{
                         color: s.passes_filters === 1 ? 'var(--color-text)' : 'var(--color-text-muted)',
                         display: 'block',
@@ -662,34 +664,30 @@ export default function ResultsTable() {
                       </span>
                     </td>
 
-                    {/* PF */}
-                    <td style={metricCell(pfColor(s.profit_factor))} title={metricTitle}>
-                      {isScreening(s) ? fmtRatio(s.profit_factor) : '—'}
+                    {/* PF, WR and drawdown are undefined without trades. */}
+                    <td style={metricCell(pfColor(s.profit_factor))} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                      {isScreening(s) && !noTrades ? fmtRatio(s.profit_factor) : '—'}
                     </td>
-
-                    {/* WR% */}
-                    <td style={metricCell(wrColor(s.win_rate))} title={metricTitle}>
-                      {isScreening(s) ? fmtPct(s.win_rate) : '—'}
+                    <td style={metricCell(wrColor(s.win_rate))} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                      {isScreening(s) && !noTrades ? fmtPct(s.win_rate) : '—'}
                     </td>
-
-                    {/* MaxDD% */}
-                    <td style={metricCell(ddColor(s.max_drawdown_pct))} title={metricTitle}>
-                      {isScreening(s) ? fmtPct(s.max_drawdown_pct) : '—'}
+                    <td style={metricCell(ddColor(s.max_drawdown_pct))} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                      {isScreening(s) && !noTrades ? fmtPct(s.max_drawdown_pct) : '—'}
                     </td>
 
                     {/* Trades */}
                     <td style={{ ...S.td, color: (s.total_trades || 0) >= 30 ? 'var(--color-text)' : 'var(--color-warning)' }}>
-                      {isScreening(s) ? (s.total_trades ?? '—') : '—'}
+                      {isScreening(s) ? (s.total_trades ?? (noTrades ? 0 : '—')) : '—'}
                     </td>
 
                     {/* Ret/DD */}
-                    <td style={metricCell((s.ret_dd_ratio || 0) > 0 ? 'var(--color-text-secondary)' : 'var(--color-text-muted)')} title={metricTitle}>
-                      {isScreening(s) ? `${s.ret_dd_ratio > 0 ? '+' : ''}${fmt(s.ret_dd_ratio)}` : '—'}
+                    <td style={metricCell((s.ret_dd_ratio || 0) > 0 ? 'var(--color-text-secondary)' : 'var(--color-text-muted)')} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                      {isScreening(s) && !noTrades ? `${s.ret_dd_ratio > 0 ? '+' : ''}${fmt(s.ret_dd_ratio)}` : '—'}
                     </td>
 
                     {/* Stag% */}
-                    <td style={metricCell((s.stagnation_pct || 0) < 30 ? 'var(--color-text)' : 'var(--color-warning)')} title={metricTitle}>
-                      {isScreening(s) ? fmtPct(s.stagnation_pct) : '—'}
+                    <td style={metricCell((s.stagnation_pct || 0) < 30 ? 'var(--color-text)' : 'var(--color-warning)')} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                      {isScreening(s) && !noTrades ? fmtPct(s.stagnation_pct) : '—'}
                     </td>
 
                     {/* Fitness */}
@@ -698,15 +696,15 @@ export default function ResultsTable() {
                     </td>
 
                     <td style={S.td} title={reasons || 'Sin detalle de filtros'}>{verdict}</td>
-                    <td style={metricCell(pfColor(s.profit_factor))}>{!isScreening(s) ? fmtRatio(s.profit_factor) : '—'}</td>
-                    <td style={metricCell(wrColor(s.win_rate))}>{!isScreening(s) ? fmtPct(s.win_rate) : '—'}</td>
-                    <td style={metricCell(ddColor(s.max_drawdown_pct))}>{!isScreening(s) ? fmtPct(s.max_drawdown_pct) : '—'}</td>
-                    <td style={S.td}>{!isScreening(s) ? (s.total_trades ?? '—') : '—'}</td>
-                    <td style={S.td}>{!isScreening(s) ? `${s.ret_dd_ratio > 0 ? '+' : ''}${fmt(s.ret_dd_ratio)}` : '—'}</td>
-                    <td style={S.td}>{!isScreening(s) ? fmtPct(s.stagnation_pct) : '—'}</td>
+                    <td style={metricCell(pfColor(s.profit_factor))} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? fmtRatio(s.profit_factor) : '—'}</td>
+                    <td style={metricCell(wrColor(s.win_rate))} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? fmtPct(s.win_rate) : '—'}</td>
+                    <td style={metricCell(ddColor(s.max_drawdown_pct))} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? fmtPct(s.max_drawdown_pct) : '—'}</td>
+                    <td style={S.td}>{!isScreening(s) ? (s.total_trades ?? (noTrades ? 0 : '—')) : '—'}</td>
+                    <td style={S.td} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? `${s.ret_dd_ratio > 0 ? '+' : ''}${fmt(s.ret_dd_ratio)}` : '—'}</td>
+                    <td style={S.td} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? fmtPct(s.stagnation_pct) : '—'}</td>
                     <td style={S.td}>{!isScreening(s) ? fmt(s.fitness_score, 3) : '—'}</td>
                     {/* Acciones */}
-                    <td className="auto-results-actions" style={{ ...S.td, width: 130 }} onClick={(e) => e.stopPropagation()}>
+                    <td className="auto-results-actions gen-results-sticky-actions" style={{ ...S.td, width: 130 }} onClick={(e) => e.stopPropagation()}>
                       <button
                         style={S.btn('var(--color-text-muted)')}
                         onClick={() => setExpanded(rowId)}
@@ -808,7 +806,7 @@ export default function ResultsTable() {
     </div>
     {runType === 'auto' && <aside className="auto-results-preview" aria-label="Vista previa de estrategia">
       <h2>Vista previa de estrategia</h2>
-      {expandedId == null ? <p>Seleccioná una estrategia para ver su detalle.</p> : detailLoading ? <p>Cargando detalle...</p> : detailData?.id === expandedId ? <DetailPanel key={expandedId} strategy={detailData} onClose={() => setExpanded(expandedId)} initialCapital={500} saveBlocked={saveBlocked(rawData.find((s, idx) => (s.id ?? idx) === expandedId))} /> : <p>Error al cargar el detalle</p>}
+      {expandedId == null ? <p>Seleccioná una estrategia para ver su detalle.</p> : detailLoading ? <p>Cargando detalle...</p> : detailData?.id === expandedId ? <DetailPanel auto key={expandedId} strategy={detailData} onClose={() => setExpanded(expandedId)} initialCapital={500} saveBlocked={saveBlocked(rawData.find((s, idx) => (s.id ?? idx) === expandedId))} /> : <p>Error al cargar el detalle</p>}
     </aside>}
       {/* Modal: Operaciones cerradas por estrategia */}
       {tradesPanel && (
