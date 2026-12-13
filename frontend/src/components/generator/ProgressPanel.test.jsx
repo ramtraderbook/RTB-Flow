@@ -11,6 +11,75 @@ function setup(status, progress = {}) {
   render(<ProgressPanel />)
   return stopRun
 }
+function setupShared(runType, status, progress = {}) {
+  const actions = { stopRun: vi.fn(), pauseRun: vi.fn(), resumeRun: vi.fn() }
+  useGeneratorStore.setState({ runType, status, runId: 'shared-1', ...actions, progress: progress === null ? null : { total_strategies: 10, tested: 3, passed: 2, failed: 1, ...progress } })
+  render(<ProgressPanel terminalElapsedSeconds={65} />)
+  return actions
+}
+describe('MANUAL y LLM: caracterización', () => {
+  it.each([
+    ['', 'Cargando aggTrades desde disco...'],
+    ['calentando', 'Calentando indicadores y contexto...'],
+    ['testing abc', 'Backtesting: testing abc'],
+  ])('manual activo: fase %s', (strategy, message) => {
+    const actions = setupShared('manual', 'generating', { current_strategy: strategy })
+    expect(screen.getByText('BACKTEST MANUAL')).toBeInTheDocument()
+    expect(screen.getByText(message)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Pausar' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Reanudar' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Detener' }))
+    expect(actions.stopRun).toHaveBeenCalledOnce()
+  })
+  it.each([['completed', 'Backtest completado — resultados listos'], ['stopped', 'Run detenido manualmente'], ['error', 'error manual']])('manual %s', (status, message) => {
+    setupShared('manual', status, { error_message: status === 'error' ? message : '' })
+    expect(screen.getByText(message)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Detener' })).not.toBeInTheDocument()
+    expect(screen.getByText('Transcurrido: 1m 5s')).toBeInTheDocument()
+  })
+  it('LLM genera, muestra tiempo restante y permite pausar o detener', () => {
+    const actions = setupShared('llm', 'generating', { estimated_remaining_seconds: 65 })
+    expect(screen.getByText('Generando estrategia con LLM...')).toBeInTheDocument()
+    expect(screen.getByText('~1m 5s restantes')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Pausar' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Detener' }))
+    expect(actions.pauseRun).toHaveBeenCalledOnce()
+    expect(actions.stopRun).toHaveBeenCalledOnce()
+    expect(screen.getByRole('button', { name: 'Reanudar' })).toBeDisabled()
+  })
+  it('LLM backtesting muestra iteración', () => {
+    setupShared('llm', 'backtesting', { current_strategy: 'ejemplo' })
+    expect(screen.getByText('Iteración: ejemplo')).toBeInTheDocument()
+    expect(screen.getByText('Backtesting')).toBeInTheDocument()
+  })
+  it('LLM pausado permite reanudar', () => {
+    const actions = setupShared('llm', 'paused')
+    expect(screen.getByRole('button', { name: 'Pausar' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Reanudar' }))
+    expect(actions.resumeRun).toHaveBeenCalledOnce()
+  })
+  it.each([
+    ['completed', {}, 'Run LLM completado — 2 estrategias pasaron'],
+    ['completed', { stop_reason: 'repeated_abstention' }, 'Detenido por abstenciones consecutivas'],
+    ['completed', { terminal_reason: 'repeated_abstention' }, 'Detenido por abstenciones consecutivas'],
+    ['error', { error_message: 'error llm' }, 'error llm'],
+  ])('LLM terminal %s', (status, progress, message) => {
+    setupShared('llm', status, progress)
+    expect(screen.getByText(message)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Detener' })).not.toBeInTheDocument()
+  })
+  it('con tipo desconocido conserva el progreso AUTO de respaldo', () => {
+    setupShared(null, 'backtesting', { current_strategy: 'fallback' })
+    expect(screen.getByText('GENERADOR')).toBeInTheDocument()
+    expect(screen.getByText('Testeando: fallback')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Pausar' })).toBeDisabled()
+  })
+  it('LLM detenido sin progreso muestra aviso', () => {
+    setupShared('llm', 'stopped', null)
+    expect(screen.getByText('Run LLM en curso — ver detalles en el panel de iteraciones')).toBeInTheDocument()
+    expect(screen.getByText('DETENIDO')).toBeInTheDocument()
+  })
+})
 describe('AUTO: comportamiento existente', () => {
   it('muestra progreso y permite detener, pero no pausar ni reanudar', () => {
     const stop = setup('backtesting', { current_strategy: 'estrategia_18' })

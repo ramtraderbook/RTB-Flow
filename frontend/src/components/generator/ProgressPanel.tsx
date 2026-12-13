@@ -10,27 +10,27 @@ const ACTIVE_STATES = new Set(['started', 'generating', 'backtesting'])
 const ALERT_STATES = new Set(['completed', 'failed', 'error'])
 
 const STATUS_COLOR = {
-  started:     '#93c5fd',
-  generating:  '#93c5fd',
-  backtesting: '#a78bfa',
-  paused:      '#fbbf24',
-  completed:   '#4ade80',
-  stopped:     '#fbbf24',
-  failed:      '#f87171',
-  error:       '#f87171',
-  idle:        '#6b7280',
+  started:     'var(--color-text-secondary)',
+  generating:  'var(--color-text-secondary)',
+  backtesting: 'var(--color-info)',
+  paused:      'var(--color-warning)',
+  completed:   'var(--color-positive)',
+  stopped:     'var(--color-warning)',
+  failed:      'var(--color-negative)',
+  error:       'var(--color-negative)',
+  idle:        'var(--color-neutral)',
 }
 
 const STATUS_BG = {
-  started:     '#1e3a5f',
-  generating:  '#1e3a5f',
-  backtesting: '#1e1b4b',
-  paused:      '#431407',
-  completed:   '#052e16',
-  stopped:     '#431407',
-  failed:      '#450a0a',
-  error:       '#450a0a',
-  idle:        '#1f2937',
+  started:     'var(--color-panel-alt)',
+  generating:  'var(--color-panel-alt)',
+  backtesting: 'var(--color-panel-alt)',
+  paused:      'var(--color-panel-alt)',
+  completed:   'var(--color-panel-alt)',
+  stopped:     'var(--color-panel-alt)',
+  failed:      'var(--color-panel-alt)',
+  error:       'var(--color-panel-alt)',
+  idle:        'var(--color-panel-alt)',
 }
 
 const STATUS_LABEL = {
@@ -114,10 +114,10 @@ function detectManualPhase(status, currentStrategy) {
 // ── Subcomponentes compartidos ────────────────────────────────────────────────
 
 // Barra shimmer animada (indeterminada)
-function ShimmerBar({ color = '#3b82f6', speed = '1.5s', height = 10 }) {
+function ShimmerBar({ color = 'var(--color-info)', speed = '1.5s', height = 10 }) {
   return (
     <div style={{
-      background: '#1a2234',
+      background: 'var(--color-panel-alt)',
       borderRadius: 4,
       height,
       overflow: 'hidden',
@@ -129,7 +129,7 @@ function ShimmerBar({ color = '#3b82f6', speed = '1.5s', height = 10 }) {
         top: 0, left: 0,
         height: '100%',
         width: '45%',
-        background: `linear-gradient(90deg, transparent 0%, ${color}99 35%, ${color} 50%, ${color}99 65%, transparent 100%)`,
+        background: `linear-gradient(90deg, transparent 0%, color-mix(in srgb, ${color} 60%, transparent) 35%, ${color} 50%, color-mix(in srgb, ${color} 60%, transparent) 65%, transparent 100%)`,
         animation: `rtb-shimmer ${speed} ease-in-out infinite`,
       }} />
     </div>
@@ -139,7 +139,7 @@ function ShimmerBar({ color = '#3b82f6', speed = '1.5s', height = 10 }) {
 // Barra determinada
 function ProgressBar({ pct, color, height = 10, label = '' }) {
   return (
-    <div style={{ background: '#1a2234', borderRadius: 4, height, overflow: 'hidden', marginBottom: 10, position: 'relative' }}>
+    <div style={{ background: 'var(--color-panel-alt)', borderRadius: 4, height, overflow: 'hidden', marginBottom: 10, position: 'relative' }}>
       <div style={{
         height: '100%',
         width: `${Math.min(Math.max(pct, 0), 100)}%`,
@@ -154,11 +154,11 @@ function ProgressBar({ pct, color, height = 10, label = '' }) {
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          color: '#021c0b',
+          color: 'var(--color-panel-alt)',
           fontSize: 10,
           fontWeight: 900,
           letterSpacing: '0.18em',
-          textShadow: '0 1px 0 #86efac, 0 0 6px #bbf7d0',
+          textShadow: '0 1px 0 var(--color-text), 0 0 6px var(--color-text)',
           pointerEvents: 'none',
         }}>
           {label}
@@ -169,13 +169,13 @@ function ProgressBar({ pct, color, height = 10, label = '' }) {
 }
 
 // Cronómetro grande HH:MM:SS
-function BigClock({ elapsed, color = '#22c55e', dim = false }) {
+function BigClock({ elapsed, color = 'var(--color-positive)', dim = false }) {
   const h  = Math.floor(elapsed / 3600)
   const m  = Math.floor((elapsed % 3600) / 60)
   const s  = elapsed % 60
   const mm = String(m).padStart(2, '0')
   const ss = String(s).padStart(2, '0')
-  const colon = { color: dim ? '#374151' : '#4b5563', fontSize: 26, margin: '0 1px' }
+  const colon = { color: dim ? 'var(--color-neutral)' : 'var(--color-text-secondary)', fontSize: 26, margin: '0 1px' }
 
   return (
     <div style={{
@@ -183,7 +183,7 @@ function BigClock({ elapsed, color = '#22c55e', dim = false }) {
       fontSize: 38,
       fontWeight: 'bold',
       letterSpacing: '0.04em',
-      color: dim ? '#4b5563' : color,
+      color: dim ? 'var(--color-text-secondary)' : color,
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'center',
@@ -220,8 +220,8 @@ function StatusBadge({ status }) {
       fontSize: 10,
       fontWeight: 'bold',
       letterSpacing: '0.08em',
-      background: STATUS_BG[status] || '#1f2937',
-      color: STATUS_COLOR[status] || '#6b7280',
+      background: STATUS_BG[status] || 'var(--color-panel-alt)',
+      color: STATUS_COLOR[status] || 'var(--color-neutral)',
     }}>
       {STATUS_LABEL[status] || status.toUpperCase()}
     </div>
@@ -234,14 +234,14 @@ function StatsRow({ items }) {
     <div className="gen-auto-kpis" style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
       {items.map(({ val, label, color }) => (
         <div key={label} style={{
-          background: '#0d1526',
+          background: 'var(--color-surface-2)',
           borderRadius: 4,
           padding: '5px 8px',
           textAlign: 'center',
           flex: 1,
         }}>
-          <div style={{ color: color || '#e5e7eb', fontWeight: 'bold', fontSize: 16 }}>{val}</div>
-          <div style={{ color: '#4b5563', fontSize: 9, marginTop: 2, letterSpacing: '0.04em' }}>{label}</div>
+          <div style={{ color: color || 'var(--color-text)', fontWeight: 'bold', fontSize: 16 }}>{val}</div>
+          <div style={{ color: 'var(--color-text-secondary)', fontSize: 9, marginTop: 2, letterSpacing: '0.04em' }}>{label}</div>
         </div>
       ))}
     </div>
@@ -262,11 +262,11 @@ function PhaseTracker({ phases, active }) {
         const isDone   = i < activeIdx
         const isCur    = i === activeIdx && !doneAll
 
-        const circleColor = isDone || doneAll ? '#22c55e' : isCur ? '#34d399' : '#374151'
-        const circleBg    = isDone || doneAll ? '#052e16' : isCur ? '#064e3b' : '#111827'
-        const textColor   = isDone || doneAll ? '#4ade80' : isCur ? '#d1fae5' : '#4b5563'
+        const circleColor = isDone || doneAll ? 'var(--color-positive)' : isCur ? 'var(--color-info)' : 'var(--color-neutral)'
+        const circleBg    = isDone || doneAll ? 'var(--color-panel-alt)' : isCur ? 'var(--color-surface-2)' : 'var(--color-panel-alt)'
+        const textColor   = isDone || doneAll ? 'var(--color-positive)' : isCur ? 'var(--color-text)' : 'var(--color-text-secondary)'
         const lineColor   = (isDone || doneAll) && i < phases.length - 1
-          ? '#22c55e' : '#1f2937'
+          ? 'var(--color-positive)' : 'var(--color-panel-alt)'
 
         return (
           <div key={p.id} style={{ display: 'flex', alignItems: 'center', flex: 1 }}>
@@ -323,15 +323,15 @@ function RunPanel({ title, status, runId, runType, elapsed, children }) {
   const isError     = status === 'error'
   const isStopped   = status === 'stopped'
 
-  const ledColor = isCompleted ? '#22c55e'
-    : isError ? '#ef4444'
-    : isStopped ? '#f59e0b'
-    : '#34d399'
+  const ledColor = isCompleted ? 'var(--color-positive)'
+    : isError ? 'var(--color-negative)'
+    : isStopped ? 'var(--color-warning)'
+    : 'var(--color-info)'
 
-  const borderColor = isCompleted ? '#22c55e33'
-    : isError ? '#ef444433'
-    : isStopped ? '#f59e0b33'
-    : '#34d39922'
+  const borderColor = isCompleted ? 'var(--color-positive)'
+    : isError ? 'var(--color-negative)'
+    : isStopped ? 'var(--color-warning)'
+    : 'var(--color-info)'
 
   return (
     <div className="gen-live-card gen-live-header">
@@ -341,7 +341,7 @@ function RunPanel({ title, status, runId, runType, elapsed, children }) {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <Led color={ledColor} pulse={isActive} />
-          <span style={{ fontWeight: 'bold', color: '#f9fafb', fontSize: 12, letterSpacing: '0.07em' }}>
+          <span style={{ fontWeight: 'bold', color: 'var(--color-text)', fontSize: 12, letterSpacing: '0.07em' }}>
             {title}
           </span>
         </div>
@@ -394,24 +394,24 @@ function ManualPanel({ status, progress, elapsed }) {
   }[phase] : null
 
   // Color de la barra según estado final
-  const barColor = status === 'completed' ? '#22c55e'
-    : status === 'error'   ? '#ef4444'
-    : status === 'stopped' ? '#f59e0b'
-    : '#22c55e'
+  const barColor = status === 'completed' ? 'var(--color-positive)'
+    : status === 'error'   ? 'var(--color-negative)'
+    : status === 'stopped' ? 'var(--color-warning)'
+    : 'var(--color-positive)'
 
   return (
     <>
       {/* Cronómetro */}
       <div style={{ textAlign: 'center', marginBottom: 12 }}>
-        <BigClock elapsed={elapsed} color="#22c55e" dim={!isActive && status !== 'completed'} />
-        <div style={{ fontSize: 9, color: '#374151', marginTop: 2, letterSpacing: '0.06em' }}>
+        <BigClock elapsed={elapsed} color="var(--color-positive)" dim={!isActive && status !== 'completed'} />
+        <div style={{ fontSize: 9, color: 'var(--color-neutral)', marginTop: 2, letterSpacing: '0.06em' }}>
           TIEMPO TRANSCURRIDO
         </div>
       </div>
 
       {/* Barra */}
       {isActive
-        ? <ShimmerBar color="#22c55e" speed="1.4s" height={12} />
+        ? <ShimmerBar color="var(--color-positive)" speed="1.4s" height={12} />
         : <ProgressBar pct={pct} color={barColor} height={12} label={status === 'completed' ? 'DONE' : ''} />
       }
 
@@ -421,8 +421,8 @@ function ManualPanel({ status, progress, elapsed }) {
       {/* Mensaje de actividad — solo mientras corre */}
       {activityMsg && (
         <div style={{
-          background: '#0a1628',
-          border: '1px solid #1a2a40',
+          background: 'var(--color-panel-alt)',
+          border: '1px solid var(--color-border)',
           borderRadius: 6,
           padding: '7px 12px',
           marginBottom: 10,
@@ -434,11 +434,11 @@ function ManualPanel({ status, progress, elapsed }) {
           <div style={{
             width: 5, height: 5,
             borderRadius: '50%',
-            background: '#34d399',
+            background: 'var(--color-info)',
             flexShrink: 0,
             animation: 'rtb-blink 0.9s ease-in-out infinite',
           }} />
-          <div style={{ color: '#a7f3d0', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <div style={{ color: 'var(--color-text)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {activityMsg}
           </div>
         </div>
@@ -447,8 +447,8 @@ function ManualPanel({ status, progress, elapsed }) {
       {/* Banner "Resultados listos" — solo cuando completed */}
       {status === 'completed' && (
         <div style={{
-          background: '#052e16',
-          border: '1px solid #22c55e55',
+          background: 'var(--color-panel-alt)',
+          border: '1px solid var(--color-positive)',
           borderRadius: 6,
           padding: '8px 14px',
           marginBottom: 10,
@@ -458,12 +458,12 @@ function ManualPanel({ status, progress, elapsed }) {
           animation: 'rtb-appear 0.3s ease',
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ color: '#22c55e', fontSize: 14 }}>✓</span>
-            <span style={{ color: '#4ade80', fontSize: 11, fontWeight: 'bold' }}>
+            <span style={{ color: 'var(--color-positive)', fontSize: 14 }}>✓</span>
+            <span style={{ color: 'var(--color-positive)', fontSize: 11, fontWeight: 'bold' }}>
               Backtest completado — resultados listos
             </span>
           </div>
-          <span style={{ color: '#166534', fontSize: 10 }}>
+          <span style={{ color: 'var(--color-text-secondary)', fontSize: 10 }}>
             {fmtSeconds(elapsed)}
           </span>
         </div>
@@ -472,12 +472,12 @@ function ManualPanel({ status, progress, elapsed }) {
       {/* Banner "Detenido" */}
       {status === 'stopped' && (
         <div style={{
-          background: '#431407',
-          border: '1px solid #f59e0b55',
+          background: 'var(--color-panel-alt)',
+          border: '1px solid var(--color-warning)',
           borderRadius: 6,
           padding: '7px 12px',
           marginBottom: 10,
-          color: '#fbbf24',
+          color: 'var(--color-warning)',
           fontSize: 11,
           animation: 'rtb-appear 0.2s ease',
         }}>
@@ -487,10 +487,10 @@ function ManualPanel({ status, progress, elapsed }) {
 
       {/* Métricas */}
       <StatsRow items={[
-        { val: fmtNum(total),  label: 'TOTAL',     color: '#93c5fd' },
-        { val: fmtNum(tested), label: 'TESTEADAS', color: '#a78bfa' },
-        { val: fmtNum(passed), label: 'PASARON',   color: '#4ade80' },
-        { val: fmtNum(failed), label: 'FALLARON',  color: '#6b7280' },
+        { val: fmtNum(total),  label: 'TOTAL',     color: 'var(--color-text-secondary)' },
+        { val: fmtNum(tested), label: 'TESTEADAS', color: 'var(--color-neutral)' },
+        { val: fmtNum(passed), label: 'PASARON',   color: 'var(--color-positive)' },
+        { val: fmtNum(failed), label: 'FALLARON',  color: 'var(--color-neutral)' },
       ]} />
 
       {/* Error */}
@@ -530,10 +530,10 @@ function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any
   const remaining = p.estimated_remaining_seconds || 0
   const pct       = total > 0 ? Math.round((tested / total) * 100) : (status === 'completed' ? 100 : 0)
 
-  const barColor = status === 'completed' ? '#22c55e'
-    : status === 'error'   ? '#ef4444'
-    : status === 'stopped' ? '#f59e0b'
-    : '#3b82f6'
+  const barColor = status === 'completed' ? 'var(--color-positive)'
+    : status === 'error'   ? 'var(--color-negative)'
+    : status === 'stopped' ? 'var(--color-warning)'
+    : 'var(--color-info)'
 
   // Mensaje descriptivo
   const currentName = p.current_strategy || ''
@@ -549,25 +549,25 @@ function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any
     <>
       {/* Cronómetro + % en la misma fila */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-        <BigClock elapsed={elapsed} color="#3b82f6" dim={!isActive && status !== 'completed'} />
+        <BigClock elapsed={elapsed} color="var(--color-info)" dim={!isActive && status !== 'completed'} />
         {total > 0 && (
           <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: 28, fontWeight: 'bold', color: '#60a5fa', fontFamily: 'JetBrains Mono, monospace' }}>
+            <div style={{ fontSize: 28, fontWeight: 'bold', color: 'var(--color-text)', fontFamily: 'JetBrains Mono, monospace' }}>
               {pct}%
             </div>
-            <div style={{ fontSize: 9, color: '#374151', letterSpacing: '0.05em' }}>PROGRESO</div>
+            <div style={{ fontSize: 9, color: 'var(--color-neutral)', letterSpacing: '0.05em' }}>PROGRESO</div>
           </div>
         )}
       </div>
 
       {/* Barra */}
       {isActive && total === 0
-        ? <ShimmerBar color="#3b82f6" speed="1.6s" height={10} />
+        ? <ShimmerBar color="var(--color-info)" speed="1.6s" height={10} />
         : <ProgressBar pct={pct} color={barColor} height={10} label={status === 'completed' ? 'DONE' : ''} />
       }
 
       {/* Info debajo de la barra */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#4b5563', marginBottom: 10 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--color-text-secondary)', marginBottom: 10 }}>
         <span>{tested}/{total} estrategias</span>
         {remaining > 0 && isActive && <span>~{fmtSeconds(remaining)} restantes</span>}
       </div>
@@ -578,8 +578,8 @@ function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any
       {/* Mensaje de actividad */}
       {activityMsg && (
         <div style={{
-          background: '#0a1628',
-          border: '1px solid #1a2a40',
+          background: 'var(--color-panel-alt)',
+          border: '1px solid var(--color-border)',
           borderRadius: 6,
           padding: '7px 12px',
           marginBottom: 10,
@@ -590,11 +590,11 @@ function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any
           <div style={{
             width: 5, height: 5,
             borderRadius: '50%',
-            background: '#60a5fa',
+            background: 'var(--color-text)',
             flexShrink: 0,
             animation: 'rtb-blink 0.9s ease-in-out infinite',
           }} />
-          <div style={{ color: '#93c5fd', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <div style={{ color: 'var(--color-text-secondary)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {activityMsg}
           </div>
         </div>
@@ -603,27 +603,27 @@ function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any
       {/* Banner completado */}
       {status === 'completed' && (
         <div style={{
-          background: '#052e16', border: '1px solid #22c55e55', borderRadius: 6,
+          background: 'var(--color-panel-alt)', border: '1px solid var(--color-positive)', borderRadius: 6,
           padding: '8px 14px', marginBottom: 10,
           display: 'flex', alignItems: 'center', justifyContent: 'space-between',
           animation: 'rtb-appear 0.3s ease',
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ color: '#22c55e', fontSize: 14 }}>✓</span>
-            <span style={{ color: '#4ade80', fontSize: 11, fontWeight: 'bold' }}>
+            <span style={{ color: 'var(--color-positive)', fontSize: 14 }}>✓</span>
+            <span style={{ color: 'var(--color-positive)', fontSize: 11, fontWeight: 'bold' }}>
               {passed} de {total} estrategias pasaron los filtros
             </span>
           </div>
-          <span style={{ color: '#166534', fontSize: 10 }}>{fmtSeconds(elapsed)}</span>
+          <span style={{ color: 'var(--color-text-secondary)', fontSize: 10 }}>{fmtSeconds(elapsed)}</span>
         </div>
       )}
 
       {/* Stats */}
       <StatsRow items={[
-        { val: fmtNum(total),  label: 'GENERADAS', color: '#93c5fd' },
-        { val: fmtNum(tested), label: 'TESTEADAS', color: '#a78bfa' },
-        { val: fmtNum(passed), label: 'PASARON',   color: '#4ade80' },
-        { val: fmtNum(failed), label: 'FALLARON',  color: '#6b7280' },
+        { val: fmtNum(total),  label: 'GENERADAS', color: 'var(--color-text-secondary)' },
+        { val: fmtNum(tested), label: 'TESTEADAS', color: 'var(--color-neutral)' },
+        { val: fmtNum(passed), label: 'PASARON',   color: 'var(--color-positive)' },
+        { val: fmtNum(failed), label: 'FALLARON',  color: 'var(--color-neutral)' },
       ]} />
 
       {/* Error */}
@@ -709,10 +709,10 @@ function LLMPanel({ status, progress, elapsed }) {
     : (status === 'backtesting' || currentName) ? 'backtest'
     : 'prompt'
 
-  const barColor = status === 'completed' ? '#22c55e'
-    : status === 'error'   ? '#ef4444'
-    : status === 'stopped' ? '#f59e0b'
-    : '#a78bfa'
+  const barColor = status === 'completed' ? 'var(--color-positive)'
+    : status === 'error'   ? 'var(--color-negative)'
+    : status === 'stopped' ? 'var(--color-warning)'
+    : 'var(--color-info)'
 
   const activityMsg = isActive
     ? (currentName ? `Iteración: ${currentName}` : 'Generando estrategia con LLM...')
@@ -722,23 +722,23 @@ function LLMPanel({ status, progress, elapsed }) {
     <>
       {/* Cronómetro + iteraciones */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-        <BigClock elapsed={elapsed} color="#a78bfa" dim={!isActive && status !== 'completed'} />
+        <BigClock elapsed={elapsed} color="var(--color-info)" dim={!isActive && status !== 'completed'} />
         <div style={{ textAlign: 'right' }}>
-          <div style={{ fontSize: 22, fontWeight: 'bold', color: '#c4b5fd', fontFamily: 'JetBrains Mono, monospace' }}>
-            {tested}<span style={{ color: '#4b5563', fontSize: 14 }}>/{total || '?'}</span>
+          <div style={{ fontSize: 22, fontWeight: 'bold', color: 'var(--color-text)', fontFamily: 'JetBrains Mono, monospace' }}>
+            {tested}<span style={{ color: 'var(--color-text-secondary)', fontSize: 14 }}>/{total || '?'}</span>
           </div>
-          <div style={{ fontSize: 9, color: '#374151', letterSpacing: '0.05em' }}>ITERACIONES</div>
+          <div style={{ fontSize: 9, color: 'var(--color-neutral)', letterSpacing: '0.05em' }}>ITERACIONES</div>
         </div>
       </div>
 
       {/* Barra */}
       {isActive && total === 0
-        ? <ShimmerBar color="#a78bfa" speed="1.6s" height={10} />
+        ? <ShimmerBar color="var(--color-info)" speed="1.6s" height={10} />
         : <ProgressBar pct={pct} color={barColor} height={10} label={status === 'completed' ? 'DONE' : ''} />
       }
 
       {remaining > 0 && isActive && (
-        <div style={{ fontSize: 10, color: '#4b5563', marginBottom: 8, textAlign: 'right' }}>
+        <div style={{ fontSize: 10, color: 'var(--color-text-secondary)', marginBottom: 8, textAlign: 'right' }}>
           ~{fmtSeconds(remaining)} restantes
         </div>
       )}
@@ -749,8 +749,8 @@ function LLMPanel({ status, progress, elapsed }) {
       {/* Mensaje de actividad */}
       {activityMsg && (
         <div style={{
-          background: '#0f0a1e',
-          border: '1px solid #2d1f4a',
+          background: 'var(--color-panel-alt)',
+          border: '1px solid var(--color-border)',
           borderRadius: 6,
           padding: '7px 12px',
           marginBottom: 10,
@@ -761,11 +761,11 @@ function LLMPanel({ status, progress, elapsed }) {
           <div style={{
             width: 5, height: 5,
             borderRadius: '50%',
-            background: '#a78bfa',
+            background: 'var(--color-info)',
             flexShrink: 0,
             animation: 'rtb-blink 0.9s ease-in-out infinite',
           }} />
-          <div style={{ color: '#c4b5fd', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <div style={{ color: 'var(--color-text)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {activityMsg}
           </div>
         </div>
@@ -774,33 +774,33 @@ function LLMPanel({ status, progress, elapsed }) {
       {/* Banner completado LLM */}
       {status === 'completed' && (
         <div style={{
-          background: '#0f0a1e', border: '1px solid #a78bfa44', borderRadius: 6,
+          background: 'var(--color-panel-alt)', border: '1px solid var(--color-border-strong)', borderRadius: 6,
           padding: '8px 14px', marginBottom: 10,
           display: 'flex', alignItems: 'center', justifyContent: 'space-between',
           animation: 'rtb-appear 0.3s ease',
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ color: '#a78bfa', fontSize: 14 }}>✓</span>
-            <span style={{ color: '#c4b5fd', fontSize: 11, fontWeight: 'bold' }}>
+            <span style={{ color: 'var(--color-info)', fontSize: 14 }}>✓</span>
+            <span style={{ color: 'var(--color-text)', fontSize: 11, fontWeight: 'bold' }}>
               {p.stop_reason === 'repeated_abstention' || p.terminal_reason === 'repeated_abstention'
                 ? 'Detenido por abstenciones consecutivas'
                 : `Run LLM completado — ${passed} estrategias pasaron`}
             </span>
           </div>
-          <span style={{ color: '#4b3a6a', fontSize: 10 }}>{fmtSeconds(elapsed)}</span>
+          <span style={{ color: 'var(--color-text-secondary)', fontSize: 10 }}>{fmtSeconds(elapsed)}</span>
         </div>
       )}
 
       {/* Stats LLM */}
       <StatsRow items={[
-        { val: fmtNum(total),  label: 'ITERS',    color: '#93c5fd' },
-        { val: fmtNum(tested), label: 'TESTEADAS', color: '#a78bfa' },
-        { val: fmtNum(passed), label: 'PASARON',   color: '#4ade80' },
-        { val: fmtNum(failed), label: 'FALLARON',  color: '#6b7280' },
+        { val: fmtNum(total),  label: 'ITERS',    color: 'var(--color-text-secondary)' },
+        { val: fmtNum(tested), label: 'TESTEADAS', color: 'var(--color-neutral)' },
+        { val: fmtNum(passed), label: 'PASARON',   color: 'var(--color-positive)' },
+        { val: fmtNum(failed), label: 'FALLARON',  color: 'var(--color-neutral)' },
       ]} />
 
       {!isActive && !progress && (
-        <div style={{ fontSize: 10, color: '#4b5563', marginTop: 2 }}>
+        <div style={{ fontSize: 10, color: 'var(--color-text-secondary)', marginTop: 2 }}>
           Run LLM en curso — ver detalles en el panel de iteraciones
         </div>
       )}
@@ -815,11 +815,11 @@ function LLMPanel({ status, progress, elapsed }) {
 function ErrorBox({ msg }) {
   return (
     <div style={{
-      background: '#450a0a',
-      border: '1px solid #ef4444',
+      background: 'var(--color-panel-alt)',
+      border: '1px solid var(--color-negative)',
       borderRadius: 4,
       padding: '5px 10px',
-      color: '#fca5a5',
+      color: 'var(--color-negative)',
       fontSize: 11,
       marginTop: 6,
     }}>
