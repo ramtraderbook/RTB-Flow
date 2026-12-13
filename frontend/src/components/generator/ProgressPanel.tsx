@@ -731,7 +731,9 @@ function LLMPanel({ status, progress, elapsed }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ color: '#a78bfa', fontSize: 14 }}>✓</span>
             <span style={{ color: '#c4b5fd', fontSize: 11, fontWeight: 'bold' }}>
-              Run LLM completado — {passed} estrategias pasaron
+              {p.stop_reason === 'repeated_abstention' || p.terminal_reason === 'repeated_abstention'
+                ? 'Detenido por abstenciones consecutivas'
+                : `Run LLM completado — ${passed} estrategias pasaron`}
             </span>
           </div>
           <span style={{ color: '#4b3a6a', fontSize: 10 }}>{fmtSeconds(elapsed)}</span>

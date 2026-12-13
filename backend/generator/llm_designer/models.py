@@ -31,6 +31,7 @@ class StopReason(str, Enum):
     STOPPED             = "stopped"             # stop() llamado externamente
     ERROR               = "error"              # Error fatal no recuperable
     PROVIDER_UNAVAILABLE = "provider_unavailable"  # Provider LLM inaccesible N veces consecutivas
+    REPEATED_ABSTENTION = "repeated_abstention"
 
 
 class IterationOutcome(str, Enum):

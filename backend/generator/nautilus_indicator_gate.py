@@ -156,13 +156,16 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
     """Yield (module, indicator) pairs from all condition blocks in a strategy dict."""
     refs: list[tuple[str, str]] = []
 
-    def _add(block: dict) -> None:
+    def _add(block: dict, *, literal: bool = False) -> None:
         mod = (block.get("module") or "").strip()
-        ind = (block.get("indicator") or "").strip()
-        raw_tf = block.get("timeframe")
-        tf = "" if raw_tf is None or isinstance(raw_tf, (list, dict)) else str(raw_tf).strip()
-        if ind and tf and not ind.lower().endswith("_" + tf.lower()):
-            ind = f"{ind}_{tf}"
+        ind = block.get("indicator") or ""
+        if not isinstance(ind, str):
+            ind = ""
+        if not literal:
+            ind = ind.split(".", 1)[0]
+            tf = block.get("timeframe")
+            if ind and tf:
+                ind = f"{ind}_{tf}"
         if mod or ind:
             refs.append((mod, ind))
 
@@ -188,18 +191,25 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
     # name-based, así que un exit con indicador muerto sin module ya no bypassea.
     sl = yaml_dict.get("stop_loss")
     if isinstance(sl, dict) and (sl.get("module") or sl.get("indicator")):
-        _add(sl)
+        _add(sl, literal=True)
+
+    exit_config = yaml_dict.get("exit_config")
+    if isinstance(exit_config, dict):
+        for key in ("stop_loss", "take_profit", "take_profit_2"):
+            nested = exit_config.get(key)
+            if isinstance(nested, dict) and (nested.get("module") or nested.get("indicator")):
+                _add(nested, literal=True)
 
     # take_profit / take_profit_2 (single dicts, rarely have module+indicator but check anyway)
     for tp_key in ("take_profit", "take_profit_2"):
         tp = yaml_dict.get(tp_key)
         if isinstance(tp, dict) and (tp.get("module") or tp.get("indicator")):
-            _add(tp)
+            _add(tp, literal=True)
 
     return refs
 
 
-def find_unsupported_nautilus_indicators(yaml_content: str) -> list[str]:
+def find_unsupported_nautilus_indicators(yaml_content: str, max_warmup_days: float | None = None) -> list[str]:
     """Parse strategy YAML and return "module.indicator" strings unsupported by Nautilus Cribado.
 
     Returns an empty list when all referenced indicators are supported.
@@ -223,14 +233,18 @@ def find_unsupported_nautilus_indicators(yaml_content: str) -> list[str]:
 
     seen: set[str] = set()
     for module, indicator in _iter_condition_refs(yaml_dict):
-        if _is_unsupported(module, indicator):
+        days = None
+        if max_warmup_days is not None:
+            from backend.generator.indicator_warmup import required_warmup_days
+            days = required_warmup_days(indicator)
+        if _is_unsupported(module, indicator) or (days is not None and days > max_warmup_days):
             key = f"{module}.{indicator}" if indicator else module
             seen.add(key)
 
     return sorted(seen)
 
 
-def build_unsupported_error_message(unsupported: list[str]) -> str:
+def build_unsupported_error_message(unsupported: list[str], max_warmup_days: float | None = None) -> str:
     """Build a human-readable error message for unsupported Nautilus screening indicators.
 
     Args:
@@ -239,6 +253,16 @@ def build_unsupported_error_message(unsupported: list[str]) -> str:
     Returns:
         Multi-line message naming the offenders and explaining the fix.
     """
+    if max_warmup_days is not None:
+        from backend.generator.indicator_warmup import required_warmup_days
+        details = []
+        for item in unsupported:
+            key = item.split('.', 1)[-1]
+            days = required_warmup_days(key)
+            if days is not None and days > max_warmup_days:
+                details.append(f"{key} requiere {days:g} días; hay {max_warmup_days:g} días disponibles.")
+        if details:
+            return "\n".join(details) + "\n" + build_unsupported_error_message(unsupported)
     indicator_lines = "\n".join(f"  - {s}" for s in unsupported)
     return (
         "This strategy references indicators not supported by Nautilus Cribado (screening cache):\n"

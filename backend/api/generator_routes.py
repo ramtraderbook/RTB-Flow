@@ -621,6 +621,32 @@ class _StrictLLMBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CompositionBody(_StrictLLMBody):
+    required_modules: list[str] = Field(default_factory=list)
+    required_indicator_patterns: list[str] = Field(default_factory=list)
+    forbidden_indicator_patterns: list[str] = Field(default_factory=list)
+
+    @field_validator("required_modules", "required_indicator_patterns", "forbidden_indicator_patterns")
+    @classmethod
+    def _validate_list(cls, values, info):
+        values = [value.strip() for value in values]
+        if any(not value for value in values):
+            raise ValueError(f"composition.{info.field_name} no admite valores vacíos")
+        if len(set(values)) != len(values):
+            raise ValueError(f"composition.{info.field_name} no admite duplicados")
+        if info.field_name == "required_modules":
+            from backend.generator.strategy_intent import IndicatorModule
+            if set(values) - {item.value for item in IndicatorModule}:
+                raise ValueError("composition.required_modules contiene módulos desconocidos")
+        return values
+
+    @model_validator(mode="after")
+    def _check_overlap(self):
+        if set(self.required_indicator_patterns) & set(self.forbidden_indicator_patterns):
+            raise ValueError("composition.forbidden_indicator_patterns contiene patrones también requeridos")
+        return self
+
+
 class LLMRunConfigBody(_StrictLLMBody):
     """Configuración del run LLM (qué backtest hacer, qué datos usar)."""
     direction: str = "BOTH"
@@ -638,6 +664,7 @@ class LLMRunConfigBody(_StrictLLMBody):
     fitness_targets: dict = {}
     screening_gates: ScreeningGatesBody = Field(default_factory=ScreeningGatesBody)
     indicator_filters: dict = {}
+    composition: CompositionBody | None = None
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
@@ -656,6 +683,9 @@ class LLMRunConfigBody(_StrictLLMBody):
 
     @model_validator(mode="after")
     def _check_activity_window(self):
+        modules = self.indicator_filters.get("modules")
+        if self.composition is not None and modules and set(self.composition.required_modules) - set(modules):
+            raise ValueError("composition.required_modules debe estar incluido en indicator_filters.modules")
         _validate_activity_window(self.date_from, self.date_to, self.screening_gates,
                                   int(self.fitness_targets.get("min_trades", 10)))
         return self
@@ -903,6 +933,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         fitness_targets=dict(rc.fitness_targets),
         screening_gates=rc.screening_gates.model_dump(exclude_unset=True, exclude_none=True),
         indicator_filters={'modules': ['general', 'orderflow', 'technical'], **dict(rc.indicator_filters)},
+        composition=rc.composition.model_dump() if rc.composition is not None else None,
         slippage_pct=rc.slippage_pct,
         taker_fee=rc.taker_fee,
         maker_fee=rc.maker_fee,
@@ -3056,8 +3087,8 @@ def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exc
     return excluded
 
 
-def _preflight_prompt_tokens(body):
-    """Measure the worker's first prompt without creating a run or provider."""
+def _preflight_prompt_builder(body, lane=None, *, windows=None):
+    """Build the same effective catalog used by admission, without persistence."""
     from backend.generator.llm_designer.prompt_builder import PromptBuilder
     run = _build_llm_run_config(body, "llm_preflight")
     request = body.strategy_request
@@ -3080,9 +3111,36 @@ def _preflight_prompt_tokens(body):
     use_nautilus = request.execution_constraints.use_nautilus if request is not None else body.use_nautilus
     if not isinstance(getattr(_engine, "data_dir", None), (str, Path)):
         raise RuntimeError("Directorio de datos del catálogo no disponible")
+    if lane == 'milestone':
+        from datetime import date
+        from backend.generator.fresh_window import split_design_holdout_window
+        if windows is None:
+            design, holdout = split_design_holdout_window(date.fromisoformat(run.date_from), date.fromisoformat(run.date_to))
+            windows = {'design_window': {'date_from': design[0].isoformat(), 'date_to': design[1].isoformat()},
+                       'holdout_window': {'date_from': holdout[0].isoformat(), 'date_to': holdout[1].isoformat()}}
+        run.design_window = windows['design_window']
+        run.holdout_window = windows['holdout_window']
+        run.date_from, run.date_to = run.design_window['date_from'], run.design_window['date_to']
     _populate_runtime_catalog(run, _engine, use_nautilus)
-    prompt = PromptBuilder(run, _build_designer_config(body), use_nautilus=use_nautilus,
-                           strategy_intent=intent).build_request(1, [])
+    return PromptBuilder(run, _build_designer_config(body), use_nautilus=use_nautilus,
+                         strategy_intent=intent)
+
+
+def _composition_problems(run, builder):
+    from backend.generator.composition_viability import check_viability
+    from backend.generator.llm_designer.composition import CompositionRules
+    if run.composition is None:
+        return []
+    try:
+        rules = CompositionRules.from_dict(run.composition)
+    except ValueError as exc:
+        return [{'message_es': str(exc)}]
+    return check_viability(rules, builder._get_allowed_catalog())
+
+
+def _preflight_prompt_tokens(body):
+    """Measure the worker's first prompt without creating a run or provider."""
+    prompt = _preflight_prompt_builder(body).build_request(1, [])
     # All providers use the same local len(text) / 4 approximation.
     return max(1, (len(prompt.system_prompt) + sum(len(m.content) for m in prompt.messages)) // 4)
 
@@ -3166,12 +3224,18 @@ def _holdout_oi_error(holdout: dict) -> str | None:
     """Comprueba nombres de archivos en la misma raíz que usa Replay."""
     from backend_nautilus.api import backtest_routes
     from backend_nautilus.backtest.data_coverage import historical_feed_coverage
+    from backend_nautilus.api.fresh_run_artifacts import FRESH_PREROLL_DAYS
+    from datetime import timedelta
 
     data_dir = backtest_routes._PROJECT_ROOT / backtest_routes._DATA_DIR
-    coverage = historical_feed_coverage(data_dir, "btcusdt", holdout["date_from"], holdout["date_to"])
+    start = date.fromisoformat(holdout["date_from"]) - timedelta(days=FRESH_PREROLL_DAYS)
+    coverage = historical_feed_coverage(data_dir, "btcusdt", start.isoformat(), holdout["date_to"])
     missing = coverage["feeds"]["oi_history"]["missing_dates"]
     if missing:
-        return "Faltan archivos OI del holdout para Replay: " + ", ".join(missing)
+        return "Faltan archivos OI del precalentamiento o holdout para Replay: " + ", ".join(sorted(missing))
+    missing = coverage["feeds"]["aggTrades"]["missing_dates"]
+    if missing:
+        return "Faltan archivos aggTrades del precalentamiento o holdout para Replay: " + ", ".join(sorted(missing))
     return None
 
 
@@ -3285,6 +3349,12 @@ def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
         text = "; ".join(extra)
         cost["note"] += " " + text[0].upper() + text[1:] + "."
     launch = _preflight_launch_checks(body)
+    if body.run_config.composition is not None and not split_error:
+        try:
+            builder = _preflight_prompt_builder(body, lane, windows=windows if lane == 'milestone' else None)
+            launch['config_errors'].extend(p['message_es'] for p in _composition_problems(builder._run, builder))
+        except (ValueError, RuntimeError, TypeError, AttributeError) as exc:
+            launch['config_errors'].append(f'No se pudo comprobar la viabilidad de composición: {exc}')
     if split_error:
         launch["config_errors"].append(split_error)
     elif lane == 'milestone':
@@ -3631,6 +3701,27 @@ async def _start_llm_run_locked(
             ),
         )
 
+    if run_config.composition is not None:
+        from backend.generator.llm_designer.prompt_builder import PromptBuilder
+        builder = PromptBuilder(run_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
+        problems = _composition_problems(run_config, builder)
+        if problems:
+            raise HTTPException(status_code=400, detail='; '.join(p['message_es'] for p in problems))
+
+    # A staged retry will launch the persisted configuration, not the new body.
+    # Check its rules against the newly constructed catalog before any DB write.
+    if supplied_request is not None and prior is not None:
+        persisted_composition = getattr(existing_config, 'composition', None)
+        if existing_config.status in ('staged', 'error') and isinstance(persisted_composition, dict):
+            from copy import copy
+            from backend.generator.llm_designer.prompt_builder import PromptBuilder
+            retry_config = copy(existing_config)
+            retry_config.catalog_snapshot = run_config.catalog_snapshot
+            builder = PromptBuilder(retry_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
+            problems = _composition_problems(retry_config, builder)
+            if problems:
+                raise HTTPException(status_code=400, detail='; '.join(p['message_es'] for p in problems))
+
     logger.info("[llm_run timing] catalog_snapshot build: %.1fs", time.perf_counter() - _t_catalog)
 
     async def admission_guard():
@@ -3931,6 +4022,8 @@ def _total_iteration_cost(iterations: list[dict]) -> float | None:
 
 @router.get("/llm/milestones/{run_id}")
 async def get_screening_milestone(run_id: str) -> dict:
+    from backend.generator.mechanism_diversity import measure_mechanism_diversity
+
     storage = _get_storage()
     milestone = await storage.get_milestone(run_id)
     if milestone is None:
@@ -4078,6 +4171,7 @@ async def get_screening_milestone(run_id: str) -> dict:
         "model": designer.get("model"),
         "max_iterations": max_iterations,
         "total_cost_usd": _total_iteration_cost(iterations),
+        "mechanism_diversity": measure_mechanism_diversity(iterations),
         "shortlist": projected_shortlist,
         "attempts": attempts,
         "candidate": candidate,
@@ -4159,6 +4253,17 @@ async def stop_llm_run(run_id: str) -> dict:
     return {"status": "stop_requested", "run_id": run_id}
 
 
+async def _ensure_resumable_composition(storage, run_id: str) -> None:
+    from backend.generator.llm_designer.composition import CompositionRules
+
+    run = await storage.get_llm_run_config(run_id)
+    if run is not None and run.composition is not None:
+        try:
+            CompositionRules.from_dict(run.composition)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 async def _recovered_control(run_id: str, action: str) -> dict | None:
     if _current_run_id is not None:
         return None
@@ -4171,6 +4276,7 @@ async def _recovered_control(run_id: str, action: str) -> dict | None:
             if action == 'pause':
                 await storage.request_llm_pause(run_id)
                 return {'status': 'pause_requested', 'run_id': run_id}
+            await _ensure_resumable_composition(storage, run_id)
             await storage.request_llm_resume(run_id)
             return {'status': 'resumed', 'run_id': run_id}
     return None
@@ -4234,6 +4340,7 @@ async def resume_llm_run(run_id: str) -> dict:
 
     # Señalizar vía DB (para el worker subprocess)
     storage = _get_storage()
+    await _ensure_resumable_composition(storage, run_id)
     try:
         await storage.request_llm_resume(run_id)
     except Exception as exc:

@@ -10,14 +10,32 @@ from backend.api import generator_routes as routes
 from backend_nautilus.api import backtest_routes
 
 
+def test_missing_preroll_aggtrades_blocks_admission(tmp_path, monkeypatch):
+    monkeypatch.setattr(backtest_routes, '_DATA_DIR', tmp_path)
+    oi = tmp_path / 'btcusdt' / 'oi_history'
+    oi.mkdir(parents=True)
+    for i in range(21):
+        (oi / f'{(date(2026, 3, 11) + timedelta(days=i)).isoformat()}.parquet').touch()
+    folder = tmp_path / 'btcusdt' / 'aggTrades'
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in range(1, 21):
+        (folder / f'{(date(2026, 3, 11) + timedelta(days=i)).isoformat()}.parquet').touch()
+    error = routes._holdout_oi_error({'date_from': '2026-03-25', 'date_to': '2026-03-31'})
+    assert error and 'aggTrades' in error and '2026-03-11' in error
+
+
 @pytest.mark.parametrize('missing', [1, 7, 0])
 def test_preflight_holdout_oi_coverage(tmp_path, monkeypatch, missing):
     monkeypatch.setattr(backtest_routes, '_DATA_DIR', tmp_path)
     folder = tmp_path / 'btcusdt' / 'oi_history'
     folder.mkdir(parents=True)
-    days = [(date(2026, 3, 25) + timedelta(days=i)).isoformat() for i in range(7)]
+    days = [(date(2026, 3, 11) + timedelta(days=i)).isoformat() for i in range(21)]
     for day in days[missing:]:
         (folder / f'{day}.parquet').touch()
+    trades = tmp_path / 'btcusdt' / 'aggTrades'
+    trades.mkdir(parents=True)
+    for day in days:
+        (trades / f'{day}.parquet').touch()
     app = FastAPI()
     app.include_router(routes.router)
     body = {'strategy_brief': 'scalping', 'run_config': {'date_from': '2026-03-01', 'date_to': '2026-03-31'}}
@@ -50,9 +68,12 @@ def test_relative_root_uses_replay_cwd_for_preflight_and_admission(tmp_path, mon
     monkeypatch.setattr(backtest_routes, '_DATA_DIR', Path('relative-data'))
     folder = (repo if files_in_repo else lab) / 'relative-data' / 'btcusdt' / 'oi_history'
     folder.mkdir(parents=True)
-    days = [(date(2026, 3, 25) + timedelta(days=i)).isoformat() for i in range(7)]
+    days = [(date(2026, 3, 11) + timedelta(days=i)).isoformat() for i in range(21)]
+    trades = folder.parent / 'aggTrades'
+    trades.mkdir(parents=True)
     for day in days:
         (folder / f'{day}.parquet').touch()
+        (trades / f'{day}.parquet').touch()
     storage = MagicMock()
     storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     storage.get_running_batch_run = AsyncMock(return_value=None)
@@ -75,7 +96,7 @@ def test_relative_root_uses_replay_cwd_for_preflight_and_admission(tmp_path, mon
         preflight = client.post('/api/generator/llm/preflight', json=body)
         assert preflight.status_code == 200
         errors = preflight.json()['launch']['config_errors']
-        expected = 'Faltan archivos OI del holdout para Replay: ' + ', '.join(days)
+        expected = 'Faltan archivos OI del precalentamiento o holdout para Replay: ' + ', '.join(days)
         assert errors == ([] if files_in_repo else [expected])
         if not files_in_repo:
             response = client.post('/api/generator/llm/milestones', json=body)
@@ -89,9 +110,12 @@ def test_admission_rechecks_after_preflight(tmp_path, monkeypatch):
     monkeypatch.setattr(backtest_routes, '_DATA_DIR', tmp_path)
     folder = tmp_path / 'btcusdt' / 'oi_history'
     folder.mkdir(parents=True)
-    days = [(date(2026, 3, 25) + timedelta(days=i)).isoformat() for i in range(7)]
+    days = [(date(2026, 3, 11) + timedelta(days=i)).isoformat() for i in range(21)]
+    trades = folder.parent / 'aggTrades'
+    trades.mkdir(parents=True)
     for day in days:
         (folder / f'{day}.parquet').touch()
+        (trades / f'{day}.parquet').touch()
     storage = MagicMock()
     storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     storage.get_running_batch_run = AsyncMock(return_value=None)
@@ -119,9 +143,56 @@ def test_admission_rechecks_after_preflight(tmp_path, monkeypatch):
         monkeypatch.setattr(Path, 'is_file', lambda path: False if path == missing_path else original_is_file(path))
         response = client.post('/api/generator/llm/milestones', json=body)
     assert response.status_code == 400
-    assert response.json()['detail'] == f'Faltan archivos OI del holdout para Replay: {days[0]}'
+    assert response.json()['detail'] == f'Faltan archivos OI del precalentamiento o holdout para Replay: {days[0]}'
     storage.admit_screening_milestone.assert_not_awaited()
     spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_complete_window_admission_persists_and_spawns(tmp_path, monkeypatch):
+    import asyncio
+    import httpx
+    from backend.tests.generator.holdout_oi_test_helpers import seed_holdout_oi
+
+    seed_holdout_oi(monkeypatch, tmp_path, '2026-03-31')
+    storage = MagicMock()
+    storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
+    storage.get_running_batch_run = AsyncMock(return_value=None)
+    storage.admit_screening_milestone = AsyncMock(side_effect=lambda run, intent, runtime: (run.run_id, intent.request_id, True))
+    storage.record_worker_launch = AsyncMock()
+    storage._db._path = str(tmp_path / 'unused.db')
+    process = MagicMock(pid=1234)
+    process.poll.return_value = None
+    spawn = MagicMock(return_value=process)
+    for key, value in {'_storage': storage, '_engine': MagicMock(data_dir=str(tmp_path)),
+                       '_ws_manager': None, '_current_run_id': None, '_current_process': None,
+                       '_current_task': None, '_llm_start_lock': asyncio.Lock(),
+                       '_milestone_coordinator': MagicMock()}.items():
+        monkeypatch.setattr(routes, key, value)
+    monkeypatch.setattr(routes, '_fidelity_gate_ready', lambda: True)
+    monkeypatch.setattr(routes, '_get_nautilus_venv_python', lambda: 'python')
+    monkeypatch.setattr(routes, '_ensure_nautilus_cache_coverage_or_400', lambda *args, **kwargs: None)
+    monkeypatch.setattr(routes, '_populate_runtime_catalog', lambda *args, **kwargs: {})
+    monkeypatch.setattr(routes, '_resolve_llm_logs_root', lambda: str(tmp_path))
+    monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+    async def watcher(*args):
+        await asyncio.Event().wait()
+    monkeypatch.setattr(routes, 'wait_for_generator_worker', watcher)
+    app = FastAPI()
+    app.include_router(routes.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        response = await client.post('/api/generator/llm/milestones', json={
+            'strategy_brief': 'scalping',
+            'run_config': {'date_from': '2026-03-01', 'date_to': '2026-03-31'},
+        })
+    if routes._current_task is not None:
+        routes._current_task.cancel()
+        await asyncio.gather(routes._current_task, return_exceptions=True)
+    assert response.status_code == 200, response.text
+    assert response.json()['status'] == 'started'
+    storage.admit_screening_milestone.assert_awaited_once()
+    assert storage.admit_screening_milestone.await_args.args[0].run_id == response.json()['run_id']
+    spawn.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -173,7 +244,7 @@ async def test_retry_holdout_boundaries(tmp_path, monkeypatch, case):
         await asyncio.gather(routes._current_task, return_exceptions=True)
     if case == 'staged_missing':
         assert response.status_code == 400, response.text
-        assert all(f'2026-03-{day:02d}' in response.json()['detail'] for day in range(25, 32))
+        assert response.json()['detail'] == 'Faltan archivos OI del precalentamiento o holdout para Replay: ' + ', '.join(f'2026-03-{day:02d}' for day in range(11, 32))
         storage.prepare_request_run_retry.assert_not_awaited()
         storage.merge_run_config_json.assert_not_awaited()
         storage.record_worker_launch.assert_not_awaited()
