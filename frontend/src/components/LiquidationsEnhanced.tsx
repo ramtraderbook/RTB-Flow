@@ -12,18 +12,18 @@ const RED = '#ef4444'
 const BLUE = '#3b82f6'
 const YELLOW = '#f59e0b'
 const GRAY = '#94a3b8'
-const BORDER = '#1e293b'
-const BG_ALT = '#1a2332'
+const BORDER = 'var(--color-border)'
+const BG_ALT = 'var(--color-row-alt)'
 
 const TOOLTIP_LIQUIDATIONS_OF = (
   <div>
-    <div style={{ color: RED, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       LIQUIDATIONS (OF) — Liquidaciones agregadas por TF
     </div>
-    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Resume liquidaciones por ventana y las clasifica según dominancia, severidad y contexto.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text-secondary)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: RED, fontWeight: 700 }}>LONGS</span> dominan = longs liquidados; presión vendedora.</div>
       <div><span style={{ color: GREEN, fontWeight: 700 }}>SHORTS</span> dominan = shorts liquidados; presión compradora.</div>
       <div><span style={{ color: YELLOW, fontWeight: 700 }}>HIGH/EXTREME</span> = evento fuera de lo normal.</div>
@@ -38,7 +38,7 @@ function Badge({ label, color, bg }) {
   return (
     <span
       className="inline-flex items-center rounded px-2 py-0.5 text-[10px] font-semibold tracking-wide"
-      style={{ color, backgroundColor: bg || `${color}20` }}
+      style={{ color, backgroundColor: color === RED ? '#080c1d' : bg || `${color}20` }}
     >
       {label}
     </span>
@@ -176,7 +176,7 @@ export default function LiquidationsEnhanced() {
         {cascadeActive && latestWindow && (
           <div className="rounded p-3" style={{ backgroundColor: '#ef444415', border: `1px solid ${RED}40` }}>
             <div className="flex items-center gap-2 mb-1">
-              <span className="text-sm font-semibold" style={{ color: RED }}>CASCADE</span>
+              <span className="text-sm font-semibold" style={{ color: RED, backgroundColor: '#080c1d' }}>CASCADE</span>
               <Badge label={cascadeDirection || '—'} color={RED} bg="#ef444420" />
             </div>
             <div className="text-xs" style={{ color: GRAY }}>
@@ -233,7 +233,7 @@ export default function LiquidationsEnhanced() {
                   </div>
                   <div>
                     <div>Value</div>
-                    <div className="font-semibold" style={{ color: '#e2e8f0' }}>{formatUSD(row.totalValue || 0)}</div>
+                    <div className="font-semibold" style={{ color: 'var(--color-text)' }}>{formatUSD(row.totalValue || 0)}</div>
                   </div>
                 </div>
 

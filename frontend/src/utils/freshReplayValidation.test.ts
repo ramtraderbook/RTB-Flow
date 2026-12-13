@@ -79,6 +79,12 @@ describe('validateWithFreshReplay', () => {
     expect(promote?.body).toEqual({ nautilus_run_id: 'fresh_1' })
   })
 
+  it('launches the requested full window rather than the milestone design slice', async () => {
+    const calls = installFetch({ run: { date_from: '2026-03-01', date_to: '2026-03-24', full_replay_window: { date_from: '2026-03-01', date_to: '2026-03-31' } } })
+    await validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })
+    expect(calls.find(c => c.url.endsWith('/api/nautilus/backtest/run'))?.body.date_to).toBe('2026-03-31')
+  })
+
   it('waits for integrated gates before launching or promoting', async () => {
     const calls = installFetch({ preflight: { ok: true, json: async () => ({ ready: true, fidelity_refresh: true }) }, gateStart: { status: 'running' } })
     const phases: string[] = []

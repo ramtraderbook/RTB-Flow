@@ -67,7 +67,7 @@ function Stat({ label, value, color }: { label: any; value: any; color?: any }) 
   return (
     <div style={S.stat}>
       <span style={S.statLabel}>{label}</span>
-      <span style={{ ...S.statValue, color: color || '#e2e8f0' }}>{value}</span>
+      <span style={{ ...S.statValue, color: color || 'var(--color-text)' }}>{value}</span>
     </div>
   )
 }
@@ -91,26 +91,26 @@ const S: Record<string, CSSProperties> = {
   },
   card: {
     flex: '1 1 220px',
-    background: '#0d1320',
-    border: '1px solid #1e293b',
+    background: 'var(--color-panel-alt)',
+    border: '1px solid var(--color-border)',
     borderRadius: 6,
     padding: '10px 12px',
   },
   cardTitle: { fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', marginBottom: 8 },
   cardBody: { display: 'flex', gap: 16 },
   stat: { display: 'flex', flexDirection: 'column', gap: 2 },
-  statLabel: { fontSize: 9, color: '#64748b', letterSpacing: '0.05em' },
+  statLabel: { fontSize: 9, color: 'var(--color-text-muted)', letterSpacing: '0.05em' },
   statValue: { fontSize: 14, fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
   matchCard: {
     flex: '1 1 260px',
-    background: '#0d1320',
-    border: '1px solid #1e293b',
+    background: 'var(--color-panel-alt)',
+    border: '1px solid var(--color-border)',
     borderRadius: 6,
     padding: '10px 12px',
   },
-  matchLabel: { fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: '#6b7280', marginBottom: 8 },
+  matchLabel: { fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: 'var(--color-text-muted)', marginBottom: 8 },
   matchRow: { display: 'flex', gap: 16 },
   matchStat: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 },
   matchValue: { fontSize: 16, fontWeight: 700, fontVariantNumeric: 'tabular-nums' },
-  matchLabelSmall: { fontSize: 9, color: '#64748b' },
+  matchLabelSmall: { fontSize: 9, color: 'var(--color-text-muted)' },
 }

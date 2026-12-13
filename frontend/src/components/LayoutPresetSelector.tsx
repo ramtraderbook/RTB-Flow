@@ -89,10 +89,10 @@ export default function LayoutPresetSelector() {
                     fontFamily: 'monospace',
                     fontSize: '0.68rem',
                     padding: '3px 8px',
-                    background: isActive ? 'var(--color-tf-1h-bg)' : 'transparent',
-                    border: `1px solid ${isActive ? 'var(--color-tf-1h)' : 'var(--color-border)'}`,
+                    background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+                    border: `1px solid ${isActive ? 'var(--color-primary)' : 'var(--color-border)'}`,
                     borderRadius: 3,
-                    color: isActive ? 'var(--color-tf-1h)' : 'var(--color-text-secondary)',
+                    color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
                     cursor: 'pointer',
                   }}
                 >

@@ -16,13 +16,13 @@ const ABSORPTION_TABLE_PREFIXES = ['absorption_']
 
 const TOOLTIP_ABSORPTION = (
   <div>
-    <div style={{ color: '#fb923c', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       ABSORCIÓN — Agresión que no logra desplazar precio
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Mide cuando entran compras/ventas agresivas pero el precio no avanza: alguien las está absorbiendo.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: '#22c55e', fontWeight: 700 }}>Compra</span> = compras absorbidas; posible techo si no avanza.</div>
       <div><span style={{ color: '#ef4444', fontWeight: 700 }}>Venta</span> = ventas absorbidas; posible piso si no rompe.</div>
       <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>Cluster</span> = absorción persistente/agrupada; mayor relevancia.</div>
@@ -39,11 +39,11 @@ function fmtPercentile(val) {
 }
 
 function percentileColor(val) {
-  if (val == null) return '#475569'
+  if (val == null) return 'var(--color-text-muted)'
   if (val >= 90) return '#ef4444'    // top 10% — señal fuerte
   if (val >= 75) return '#f59e0b'    // top 25% — señal básica (umbral absorción)
   if (val >= 50) return '#94a3b8'    // mitad superior — normal
-  return '#475569'                   // mitad inferior — sin interés
+  return '#94a3b8'                   // mitad inferior — sin interés
 }
 
 function streakBadge(count, side) {
@@ -110,7 +110,7 @@ export default function AbsorptionTable() {
       {/* Header */}
       <div className="px-4 py-2 flex items-center justify-between border-b border-border">
         <div className="flex items-center gap-2">
-          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#fb923c' }} />
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
           <span className="text-sm font-semibold tracking-widest text-fg-dim">
             ABSORCIÓN
           </span>
@@ -160,8 +160,8 @@ export default function AbsorptionTable() {
                 gridTemplateColumns: '38px 52px 1fr 1fr 72px 60px',
                 backgroundColor: (buyCluster || sellCluster)
                   ? 'rgba(245,158,11,0.04)'
-                  : i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
-                borderBottom: '1px solid #0d1520',
+                  : i % 2 === 1 ? 'var(--color-row-alt)' : 'transparent',
+                borderBottom: '1px solid var(--color-border-row)',
                 fontSize: '11px',
                 transition: 'background-color 0.12s ease, box-shadow 0.12s ease',
                 ...tfHighlight(tf === hoveredTf, tf),
@@ -204,7 +204,7 @@ export default function AbsorptionTable() {
                     )}
                   </span>
                 ) : (
-                  <span style={{ color: '#475569' }}>—</span>
+                  <span style={{ color: 'var(--color-text-muted)' }}>—</span>
                 )}
               </div>
 
@@ -237,7 +237,7 @@ export default function AbsorptionTable() {
                     )}
                   </span>
                 ) : (
-                  <span style={{ color: '#475569' }}>—</span>
+                  <span style={{ color: 'var(--color-text-muted)' }}>—</span>
                 )}
               </div>
 
@@ -262,7 +262,7 @@ export default function AbsorptionTable() {
                     )}
                   </span>
                 ) : (
-                  <span style={{ color: '#475569' }}>—</span>
+                  <span style={{ color: 'var(--color-text-muted)' }}>—</span>
                 )}
               </div>
 

@@ -47,7 +47,7 @@ export default function VwapTable() {
                 key={tf}
                 className="border-b border-border"
                 style={{
-                  backgroundColor: i % 2 === 1 ? '#1a2332' : 'transparent',
+                  backgroundColor: i % 2 === 1 ? 'var(--color-row-alt)' : 'transparent',
                 }}
               >
                 <td className="px-4 py-2 font-semibold text-fg-dim">
@@ -56,7 +56,7 @@ export default function VwapTable() {
                 <td className="px-4 py-2" style={{ color: '#a78bfa' }}>
                   {vwap > 0 ? formatNumber(vwap, 2) : '—'}
                 </td>
-                <td className="px-4 py-2 text-[#e2e8f0]">
+                <td className="px-4 py-2 text-fg">
                   {price > 0 ? formatNumber(price, 2) : '—'}
                 </td>
                 <td className={`px-4 py-2 font-semibold ${devColor}`}>

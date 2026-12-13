@@ -28,9 +28,10 @@ def test_configuration_parity(payload):
     app.include_router(routes.router)
     with patch.object(routes, "_ensure_nautilus_cache_coverage_or_400"), \
          patch.object(routes, "_get_nautilus_venv_python", return_value="python"), \
+         patch.object(routes, "_fidelity_gate_ready", return_value=True), \
          patch("backend.llm.factory.list_available_providers", return_value=[]), \
          TestClient(app) as client:
-        response = client.post("/api/generator/llm/preflight", json=payload)
+        response = client.post("/api/generator/llm/preflight?lane=classic", json=payload)
     if response.status_code == 422:
         messages = [item["msg"] for item in response.json()["detail"]]
     else:
@@ -46,6 +47,36 @@ def test_configuration_parity(payload):
     assert all(set(error) == {"field", "message"} for error in errors)
 
 
+@pytest.mark.parametrize("end,too_short", [("2026-01-20", True), ("2026-01-21", False)])
+def test_preflight_lane_default_and_design_window_boundary(end, too_short):
+    payload = {**BASE, "run_config": {**BASE["run_config"],
+               "date_from": "2026-01-01", "date_to": end}}
+    app = FastAPI()
+    app.include_router(routes.router)
+    with patch.object(routes, "_ensure_nautilus_cache_coverage_or_400"), \
+         patch.object(routes, "_get_nautilus_venv_python", return_value="python"), \
+         patch.object(routes, "_fidelity_gate_ready", return_value=True), \
+         patch("backend.llm.factory.list_available_providers", return_value=[]), \
+         TestClient(app) as client:
+        default = client.post("/api/generator/llm/preflight", json=payload)
+        milestone = client.post("/api/generator/llm/preflight?lane=milestone", json=payload)
+        classic = client.post("/api/generator/llm/preflight?lane=classic", json=payload)
+    assert default.status_code == milestone.status_code == classic.status_code == 200
+    assert default.json() == milestone.json()
+    milestone_data, classic_data = milestone.json(), classic.json()
+    error = "La ventana de diseño debe contener al menos 14 días"
+    assert (error in milestone_data["launch"]["config_errors"]) is too_short
+    assert error not in classic_data["launch"]["config_errors"]
+    assert "design_window" not in classic_data
+    assert "holdout_window" not in classic_data
+    if too_short:
+        assert "design_window" not in milestone_data
+        assert "holdout_window" not in milestone_data
+    else:
+        assert milestone_data["design_window"] == {"date_from": "2026-01-01", "date_to": "2026-01-14"}
+        assert milestone_data["holdout_window"] == {"date_from": "2026-01-15", "date_to": "2026-01-21"}
+
+
 @pytest.mark.parametrize("payload", [
     BASE,
     {},
@@ -54,10 +85,13 @@ def test_configuration_parity(payload):
     {**BASE, "run_config": {**BASE["run_config"], "date_from": "2026-03-10", "date_to": "2026-01-01"}},
 ])
 def test_milestone_http_admission_parity(payload):
-    from fastapi import HTTPException
+    from fastapi import HTTPException, Request
 
-    async def admission(body, *, screening_milestone):
+    async def admission(body, *, screening_milestone, http_request):
         assert screening_milestone
+        assert isinstance(http_request, Request)
+        assert http_request.method == "POST"
+        assert http_request.url.path == "/api/generator/llm/milestones"
         try:
             _, config = routes._build_milestone_request(body, "llm_preflight")
             routes._build_designer_config(body)
@@ -71,6 +105,7 @@ def test_milestone_http_admission_parity(payload):
     app = FastAPI()
     app.include_router(routes.router)
     with patch.object(routes, "_milestone_coordinator", object()), \
+         patch.object(routes, "_fidelity_gate_ready", return_value=True), \
          patch.object(routes, "_start_llm_run_locked", admission), TestClient(app) as client:
         response = client.post("/api/generator/llm/milestones", json=payload)
     _, errors = normalize_launch_payload(payload)

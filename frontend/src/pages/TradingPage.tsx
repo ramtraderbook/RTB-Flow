@@ -179,10 +179,10 @@ function TableVisibilityPicker({ visible, setVisible }) {
           fontFamily: 'monospace',
           fontSize: '0.72rem',
           padding: '4px 10px',
-          background: '#0f1b2d',
-          border: '1px solid #1e3a5f',
+          background: 'var(--color-panel)',
+          border: '1px solid var(--color-border)',
           borderRadius: 4,
-          color: '#cbd5e1',
+          color: 'var(--color-text-secondary)',
           cursor: 'pointer',
           userSelect: 'none',
         }}
@@ -199,14 +199,14 @@ function TableVisibilityPicker({ visible, setVisible }) {
             width: 280,
             maxHeight: 460,
             overflowY: 'auto',
-            background: '#0f1b2d',
-            border: '1px solid #1e3a5f',
+            background: 'var(--color-panel)',
+            border: '1px solid var(--color-border)',
             borderRadius: 6,
             boxShadow: '0 8px 32px rgba(0,0,0,0.8)',
             padding: 10,
             fontFamily: 'monospace',
             fontSize: '0.72rem',
-            color: '#cbd5e1',
+            color: 'var(--color-text-secondary)',
           }}
         >
           <div style={{ display: 'flex', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
@@ -216,7 +216,7 @@ function TableVisibilityPicker({ visible, setVisible }) {
           </div>
           {Object.entries(grouped).map(([group, items]) => (
             <div key={group} style={{ marginBottom: 8 }}>
-              <div style={{ color: '#64748b', fontSize: '0.65rem', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 4 }}>{group}</div>
+              <div style={{ color: 'var(--color-text-muted)', fontSize: '0.65rem', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 4 }}>{group}</div>
               {items.map(t => (
                 <label key={t.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 2px', cursor: 'pointer' }}>
                   <input type="checkbox" checked={!!visible[t.id]} onChange={() => toggle(t.id)} />
@@ -235,9 +235,9 @@ const pickerBtn = {
   fontFamily: 'monospace',
   fontSize: '0.68rem',
   padding: '3px 8px',
-  border: '1px solid #334155',
+  border: '1px solid var(--color-border-strong)',
   borderRadius: 3,
-  color: '#cbd5e1',
+  color: 'var(--color-text-secondary)',
   cursor: 'pointer',
 }
 
@@ -378,7 +378,7 @@ function focusColumn(n) {
   const el = document.querySelector(`[data-col="${n}"]`) as HTMLElement | null
   if (!el) return
   el.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
-  el.style.outline = '2px solid #3b82f6'
+  el.style.outline = '2px solid var(--color-focus-ring)'
   el.style.outlineOffset = '-2px'
   el.style.transition = 'outline 0.3s ease'
   setTimeout(() => {
@@ -802,7 +802,7 @@ export default function TradingPage() {
       }
 
       // Highlight breve del panel destino (funciona para cualquier panel).
-      el.style.outline = '2px solid #3b82f6'
+      el.style.outline = '2px solid var(--color-focus-ring)'
       el.style.outlineOffset = '2px'
       el.style.borderRadius = '4px'
       el.style.transition = 'outline 0.3s ease'

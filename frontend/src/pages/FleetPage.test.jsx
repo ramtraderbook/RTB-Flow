@@ -68,6 +68,13 @@ describe('FleetPage', () => {
     vi.restoreAllMocks()
   })
 
+  it('uses Neural chrome tokens for the heading and node card', () => {
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [RUNNING_NODE] }))
+    render(<FleetPage />)
+    expect(screen.getByText('FLEET CONTROL').getAttribute('style')).toContain('var(--color-text)')
+    expect(screen.getByTestId('fleet-node-row').getAttribute('style')).toContain('var(--color-border)')
+  })
+
   it('shows a loading message while isLoading is true', () => {
     vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ isLoading: true }))
     render(<FleetPage />)
@@ -108,7 +115,7 @@ describe('FleetPage', () => {
     expect(screen.queryByText('SUPERVISOR UNKNOWN')).not.toBeInTheDocument()
     expect(screen.queryByText(/error polling fleet state/i)).not.toBeInTheDocument()
     expect(screen.getByText(`SUPERVISOR ${status.toUpperCase()}`)).toHaveStyle({
-      color: status === 'online' ? '#22c55e' : '#64748b',
+      color: status === 'online' ? '#22c55e' : '#94a3b8',
     })
   })
 
@@ -127,7 +134,8 @@ describe('FleetPage', () => {
     expect(screen.getByText('absorption_fade')).toBeInTheDocument()
     expect(screen.getByText('squeeze_breakout')).toBeInTheDocument()
     expect(screen.getByText('RUNNING')).toBeInTheDocument()
-    expect(screen.getByText('STOPPED')).toBeInTheDocument()
+    // L8: STOPPED is a readable neutral status, not an old chrome grey.
+    expect(screen.getByText('STOPPED')).toHaveStyle({ color: '#94a3b8' })
     expect(screen.getByText('HALTED')).toBeInTheDocument()
   })
 

@@ -25,7 +25,7 @@ python scripts\supervisor.py log --lines 100
 python scripts\supervisor.py stop
 ```
 
-Iniciar primero `scripts\start_indicator_node.cmd`. Para reiniciar Data, detener y volver a lanzar `scripts\start_data_split.cmd`; planificar el corte de captura. El supervisor arranca la UI Data una vez; no la reinicia automáticamente si cae. Estado y log de la UI: `status` y `logs/frontend.log`.
+`scripts\start_data_split.cmd` inicia automáticamente el nodo de indicadores (`scripts\start_indicator_node.cmd`) si aún no está corriendo. Para reiniciar Data, detener y volver a lanzar `scripts\start_data_split.cmd`; planificar el corte de captura. El supervisor arranca la UI Data una vez; no la reinicia automáticamente si cae. Estado y log de la UI: `status` y `logs/frontend.log`.
 
 ## Lab y Lab UI
 
@@ -52,13 +52,13 @@ scripts\start_indicator_node.cmd
 .venv-nautilus\Scripts\python.exe scripts\indicator_node_supervisor.py stop
 ```
 
-El supervisor inicia el nodo con estado cálido; al comienzo del día UTC puede tardar varios minutos y la duración crece durante el día (se observaron ~36 minutos al final del día el 2026-12-09). Si falla repetidamente, queda detenido y `status` indica el motivo; revisar `logs/indicator_node/node.log`. Nunca activa `--cold-start`: ese flag es una opción manual explícita del launcher `scripts/run_indicator_node.py` y no reproduce el estado cálido. La salud está en `http://127.0.0.1:8002/health`; una respuesta HTTP sola no prueba frescura. El nodo es independiente de la captura de Data.
+`scripts\start_data_split.cmd` arranca el nodo automáticamente si no está corriendo; usar `scripts\start_indicator_node.cmd` directamente para reinicios o mantenimiento independiente. El supervisor inicia el nodo con estado cálido; al comienzo del día UTC puede tardar varios minutos y la duración crece durante el día (se observaron ~36 minutos al final del día el 2026-12-09). Si falla repetidamente, queda detenido y `status` indica el motivo; revisar `logs/indicator_node/node.log`. Nunca activa `--cold-start`: ese flag es una opción manual explícita del launcher `scripts/run_indicator_node.py` y no reproduce el estado cálido. La salud está en `http://127.0.0.1:8002/health`; una respuesta HTTP sola no prueba frescura. El nodo es independiente de la captura de Data.
 
 El launcher usa los 27 slots Rust por defecto, respeta `RTB_NATIVE_ENGINE` y permite rollback con `RTB_INDICATOR_NODE_ENGINE=python`. El monitor vigila el nodo por defecto: revisa estado, tape, edad del último trade y feeds; `--indicator-node-stale-seconds` ajusta el umbral (15 s por defecto). Para desactivar esa comprobación usar `--no-expect-indicator-node` o `RTB_MONITOR_INDICATOR_NODE=0`; `--expect-indicator-node` vuelve a activarla. La alerta usa el mecanismo existente de incidentes.
 
 ## Fuente de indicadores de Data
 
-`RTB_DATA_INDICATOR_SOURCE` solo acepta `node`; legacy y shadow fueron retirados (#337). Iniciar el nodo antes de Data. Si falta o está stale, los valores son `None`, sin fallback; consultar `indicator_source` en `/api/analysis/snapshot`. El tag de recuperación es `archive/data-legacy-3x-before-removal`, no un rollback por variable.
+`RTB_DATA_INDICATOR_SOURCE` solo acepta `node`; legacy y shadow fueron retirados (#337). `scripts\start_data_split.cmd` inicia el nodo automáticamente si no está corriendo (`scripts\start_indicator_node.cmd` queda para reinicios o mantenimiento independiente). Si falta o está stale, los valores son `None`, sin fallback; consultar `indicator_source` en `/api/analysis/snapshot`. El tag de recuperación es `archive/data-legacy-3x-before-removal`, no un rollback por variable.
 
 El nodo usa tape propio en `data/btcusdt/aggTrades_tape`, IDs contiguos, relleno REST de gaps y barras por tick; recibe funding, net positions, liquidaciones y OI. El checkpoint en `data/indicator_node_state` se inicializa con 60 días mediante `scripts/indicator_node_warm_state.py`; el mantenimiento diario descarga aggTrades de Data Vision, extiende el checkpoint y compara el tape.
 

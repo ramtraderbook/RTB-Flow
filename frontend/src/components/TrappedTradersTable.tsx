@@ -18,10 +18,10 @@ const TOOLTIP_TRAPPED = (
     <div style={{ color: '#8b5cf6', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       TRADERS ATRAPADOS — Posiciones en pérdida
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Detecta zonas donde compradores o vendedores quedaron mal posicionados y pueden salir forzados.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: '#22c55e', fontWeight: 700 }}>LONGS atrapados</span> = compradores bajo presión; si pierden soporte pueden vender.</div>
       <div><span style={{ color: '#ef4444', fontWeight: 700 }}>SHORTS atrapados</span> = vendedores bajo presión; si rompe arriba pueden cubrir.</div>
       <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>STRONG/EXTREME</span> = mayor riesgo de squeeze o flush.</div>
@@ -54,7 +54,7 @@ function fmtPctBadge(val) {
   if (val >= 90) { bg = '#7f1d1d'; color = '#fca5a5' }
   else if (val >= 75) { bg = '#78350f'; color = '#fcd34d' }
   else if (val >= 50) { bg = '#164e63'; color = '#67e8f9' }
-  else { bg = '#1e293b'; color = '#94a3b8' }
+  else { bg = 'var(--color-surface-2)'; color = 'var(--color-neutral)' }
   return (
     <span
       className="inline-flex items-center justify-center rounded px-1.5 py-0.5 text-[10px] font-semibold font-mono"
@@ -70,8 +70,8 @@ function severityBadge(severity) {
   const map = {
     EXTREME: { bg: '#7f1d1d', color: '#fca5a5', border: '#ef4444' },
     STRONG:  { bg: '#78350f', color: '#fcd34d', border: '#f59e0b' },
-    NORMAL:  { bg: '#1e293b', color: '#94a3b8', border: '#334155' },
-    WEAK:    { bg: '#111827', color: '#475569', border: '#1e293b' },
+    NORMAL:  { bg: 'var(--color-surface-2)', color: 'var(--color-neutral)', border: 'var(--color-border)' },
+    WEAK:    { bg: 'var(--color-panel)', color: 'var(--color-text-muted)', border: 'var(--color-border-row)' },
   }
   const s = map[severity] || map.NORMAL
   return (
@@ -109,7 +109,7 @@ function dominantBadge(dominant) {
   return (
     <span
       className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
-      style={{ backgroundColor: '#1e293b', color: '#64748b', border: '1px solid #334155' }}
+      style={{ backgroundColor: 'var(--color-surface-2)', color: 'var(--color-neutral)', border: '1px solid var(--color-border)' }}
     >
       BALANCED
     </span>
@@ -125,7 +125,7 @@ function ZoneList({ zones, side }) {
 
   if (sorted.length === 0) {
     return (
-      <div className="px-3 py-2 text-xs" style={{ color: '#475569' }}>Sin zonas</div>
+      <div className="px-3 py-2 text-xs" style={{ color: 'var(--color-text-muted)' }}>Sin zonas</div>
     )
   }
 
@@ -135,15 +135,15 @@ function ZoneList({ zones, side }) {
         <div
           key={i}
           className="grid px-3 py-1"
-          style={{ gridTemplateColumns: '90px 65px 55px 55px', borderBottom: '1px solid #0d1520' }}
+          style={{ gridTemplateColumns: '90px 65px 55px 55px', borderBottom: '1px solid var(--color-border-row)' }}
         >
           <span className="font-mono text-xs" style={{ color: accent }}>
             {fmtPrice(zone.level)}
           </span>
-          <span className="text-right pr-2 font-mono text-xs" style={{ color: '#94a3b8' }}>
+          <span className="text-right pr-2 font-mono text-xs" style={{ color: 'var(--color-text-secondary)' }}>
             {fmtBTC(zone.buy_vol + zone.sell_vol)}
           </span>
-          <span className="text-right pr-2 text-xs" style={{ color: '#64748b' }}>
+          <span className="text-right pr-2 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
             {zone.bars_ago != null ? `${zone.bars_ago}b` : '—'}
           </span>
           <span className="text-right text-xs font-semibold" style={{ color: '#ef4444' }}>
@@ -190,7 +190,7 @@ export default function TrappedTradersTable() {
     >
       {/* Header */}
       <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0 border-b border-border">
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#8b5cf6' }} />
+        <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
         <span className="text-sm font-semibold tracking-widest text-fg-dim">
           TRADERS ATRAPADOS
         </span>
@@ -209,7 +209,7 @@ export default function TrappedTradersTable() {
             className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold transition-colors"
             style={{
               backgroundColor: activeTF === tf ? tfColor(tf) + '22' : 'transparent',
-              color: activeTF === tf ? tfColor(tf) : '#475569',
+              color: activeTF === tf ? tfColor(tf) : 'var(--color-text-muted)',
               border: activeTF === tf ? `1px solid ${tfColor(tf)}55` : '1px solid transparent',
               // TF linking: si otra tabla resalta este TF, marcar el botón (sin pisar el activo).
               ...(hoveredTf === tf && activeTF !== tf
@@ -254,13 +254,13 @@ export default function TrappedTradersTable() {
 
             {/* Severity */}
             <div className="flex items-center gap-2">
-              <span className="text-[10px]" style={{ color: '#64748b' }}>Severidad</span>
+              <span className="text-[10px]" style={{ color: 'var(--color-text-muted)' }}>Severidad</span>
               {severityBadge(severity)}
             </div>
 
             {/* Dominant */}
             <div className="flex items-center gap-2">
-              <span className="text-[10px]" style={{ color: '#64748b' }}>Presión</span>
+              <span className="text-[10px]" style={{ color: 'var(--color-text-muted)' }}>Presión</span>
               {dominantBadge(dominant)}
             </div>
           </div>
@@ -300,7 +300,7 @@ export default function TrappedTradersTable() {
           {/* Max loss footer */}
           {maxLossPct > 0 && (
             <div className="px-3 py-1.5 flex items-center justify-between border-t border-border">
-              <span className="text-[10px]" style={{ color: '#64748b' }}>Pérdida máx.</span>
+              <span className="text-[10px]" style={{ color: 'var(--color-text-muted)' }}>Pérdida máx.</span>
               <span className="font-mono text-xs font-bold" style={{ color: '#ef4444' }}>
                 {fmtPct(maxLossPct)}
               </span>

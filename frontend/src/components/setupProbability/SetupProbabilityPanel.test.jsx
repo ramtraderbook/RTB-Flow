@@ -97,6 +97,18 @@ describe('SetupProbabilityPanel', () => {
     expect(footer).toHaveTextContent('read-only research tool')
   })
 
+  it('uses the chrome accent for the active tab when switching', async () => {
+    render(<SetupProbabilityPanel />)
+    const scenario = screen.getByRole('tab', { name: 'Scenario Board' })
+    const explorer = screen.getByRole('tab', { name: 'Study Explorer' })
+    expect(scenario.style.background).toBe('var(--color-primary)')
+    expect(scenario.style.border).toContain('var(--color-primary)')
+    await userEvent.click(explorer)
+    expect(explorer.style.background).toBe('var(--color-primary)')
+    expect(explorer.style.border).toContain('var(--color-primary)')
+    expect(scenario.style.background).toBe('var(--color-panel-alt)')
+  })
+
   it('falls back to the hardcoded Spanish disclaimer when the server does not provide one', async () => {
     global.fetch = _mockFetch({
       '/api/research/live/scenarios': {

@@ -11,9 +11,9 @@ const YELLOW = '#f59e0b'
 const ORANGE = '#fb923c'
 const PURPLE = '#a78bfa'
 const GRAY = '#94a3b8'
-const GRAY_DIM = '#475569'
-const BORDER = '#1e293b'
-const BG_ROW = '#0d1520'
+const GRAY_DIM = 'var(--color-text-muted)'
+const BORDER = 'var(--color-border)'
+const BG_ROW = 'var(--color-border-row)' 
 
 const PERIODS = [
   { key: 'daily', label: 'Hoy' },
@@ -26,13 +26,13 @@ const PERIODS = [
 
 const TOOLTIP_PRICE_LEVELS = (
   <div>
-    <div style={{ color: YELLOW, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       PRICE LEVELS — Soportes/resistencias por período
     </div>
-    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Resume máximos/mínimos relevantes y qué tan cerca está el precio actual de cada zona.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text-secondary)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: GREEN, fontWeight: 700 }}>Max</span> = resistencia del período actual.</div>
       <div><span style={{ color: RED, fontWeight: 700 }}>Min</span> = soporte del período actual.</div>
       <div><span style={{ color: ORANGE, fontWeight: 700 }}>Dist</span> = distancia porcentual desde el precio actual al nivel.</div>
@@ -231,7 +231,7 @@ export default function PriceLevelsTable() {
                   borderBottom: `1px solid ${BG_ROW}`,
                 }}
               >
-                <span style={{ color: '#64748b' }}>{label}</span>
+                <span style={{ color: 'var(--color-text-muted)' }}>{label}</span>
                 <span className="text-right pr-1" style={{ color: atHigh ? YELLOW : GREEN }}>
                   {fmt(high)}
                 </span>
@@ -254,12 +254,12 @@ export default function PriceLevelsTable() {
                   style={{
                     gridTemplateColumns: '3fr 3.5fr 1.5fr 3.5fr 1.5fr 2.5fr',
                     borderBottom: `1px solid ${BG_ROW}`,
-                    backgroundColor: '#080c12',
+                    backgroundColor: 'var(--color-panel-alt)',
                   }}
                 >
-                  <span className="text-[10px]" style={{ color: '#374151' }}>prev</span>
+                  <span className="text-[10px]" style={{ color: 'var(--color-text-muted)' }}>prev</span>
                   <span className="text-right pr-1 flex items-center justify-end gap-1">
-                    <span className="text-[10px]" style={{ color: '#374151' }}>
+                    <span className="text-[10px]" style={{ color: 'var(--color-text-muted)' }}>
                       {prevH > 0 ? fmt(prevH) : '—'}
                     </span>
                     {hasHighSignal && (
@@ -272,7 +272,7 @@ export default function PriceLevelsTable() {
                   </span>
                   <span />
                   <span className="text-right pr-1 flex items-center justify-end gap-1">
-                    <span className="text-[10px]" style={{ color: '#374151' }}>
+                    <span className="text-[10px]" style={{ color: 'var(--color-text-muted)' }}>
                       {prevL > 0 ? fmt(prevL) : '—'}
                     </span>
                     {hasLowSignal && (

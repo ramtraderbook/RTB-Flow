@@ -30,7 +30,7 @@ const styles = {
     marginBottom: 10,
   },
   onboard: {
-    background: 'rgba(148,163,184,0.05)',
+    background: 'var(--color-panel-alt)',
     border: `1px solid ${BORDER}`,
     borderRadius: 4,
     padding: '8px 10px',
@@ -45,7 +45,7 @@ const styles = {
     background: active ? ACCENT : INPUT_BG,
     border: '1px solid ' + (active ? ACCENT : BORDER),
     borderRadius: 4,
-    color: active ? '#1c0a12' : TEXT_SECONDARY,
+    color: active ? 'var(--color-text)' : TEXT_SECONDARY,
     fontSize: 11,
     fontWeight: 'bold' as const,
     padding: '5px 10px',

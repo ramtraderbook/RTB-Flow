@@ -21,8 +21,10 @@ logger = logging.getLogger(__name__)
 # El selector comparte los modelos Zen vigentes del Generador. Las etiquetas
 # existentes y las recomendaciones de temperatura siguen siendo propias de Analysis.
 _ANALYSIS_LABELS = {
-    "claude-sonnet-5": "Claude Sonnet 5",
-    "claude-opus-4-8": "Claude Opus 4.8",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5",
+    "claude-opus-5-5": "Claude Opus 5.5",
+    "claude-fable-5-2": "Claude Fable 5.2",
+    "claude-haiku-5-5": "Claude Haiku 5.5",
     "gpt-5.6-sol": "GPT 5.6 Sol",
     "gpt-5.6-terra": "GPT 5.6 Terra",
     "gemini-3.1-pro": "Gemini 3.1 Pro",
@@ -31,7 +33,7 @@ _ANALYSIS_LABELS = {
     "glm-5.2": "GLM 5.2",
 }
 _ANALYSIS_TEMP_OVERRIDES = {"gemini-3.5-flash": 0.6, "deepseek-v4-pro": 0.6, "glm-5.2": 0.6}
-_ANALYSIS_DEFAULT = "claude-sonnet-5"
+_ANALYSIS_DEFAULT = "claude-sonnet-5-5"
 _ZEN_PROVIDER = "opencode_zen"
 
 

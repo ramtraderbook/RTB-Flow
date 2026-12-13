@@ -108,6 +108,27 @@ describe('DomTable — persistencia de group preset', () => {
   })
 })
 
+describe('DomTable — Neural chrome', () => {
+  it('highlights the current price row with focus borders while preserving data colours', () => {
+    seedNonEmpty()
+    render(<DomTable />)
+    const price = screen.getByText('50.000,00')
+    const row = price.parentElement
+    expect(row.getAttribute('style')).toContain('border-top: 2px solid var(--color-focus-ring)')
+    expect(row.getAttribute('style')).toContain('border-bottom: 2px solid var(--color-focus-ring)')
+    expect(row.getAttribute('style')).toContain('var(--color-surface-3)')
+    expect(price).toHaveStyle({ color: '#f59e0b' })
+    expect(screen.getByText('BID')).toHaveStyle({ color: '#3b82f6' })
+    expect(screen.getByText('ASK')).toHaveStyle({ color: '#f43f5e' })
+  })
+
+  it('uses the primary wash for the selected grouping control', () => {
+    seedNonEmpty()
+    render(<DomTable />)
+    expect(screen.getByText('10').getAttribute('style')).toContain('var(--color-primary-wash)')
+  })
+})
+
 describe('DomTable — follow-price toggle', () => {
   it('persiste el estado del toggle en localStorage', () => {
     seedNonEmpty()

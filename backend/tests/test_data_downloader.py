@@ -178,3 +178,78 @@ def test_validate_parquet_rejects_non_kline_columns(tmp_path) -> None:
 
     klines_cols = ["open_time", "close_time", "open", "high", "low", "close", "volume"]
     assert not DataDownloader._validate_parquet(str(path), klines_cols)
+
+
+# ── download_agg_trades deterministic same-ms tie-breaking ──────────────────
+
+
+def test_download_agg_trades_same_millisecond_burst_sorted_by_agg_trade_id(tmp_path) -> None:
+    """Same-millisecond trade bursts are deterministically tie-broken by agg_trade_id."""
+    import asyncio
+    import io
+    import zipfile
+
+    day = "2026-03-10"
+    base_ts = int(pd.Timestamp(day, tz="UTC").timestamp() * 1000)
+    burst_ts = base_ts + 5000
+
+    # Mix out-of-order timestamps and a 40-trade same-millisecond burst (including scrambled IDs).
+    burst_ids = list(range(1020, 1041)) + list(range(1001, 1020))[::-1]
+    csv_rows = [
+        {
+            "agg_trade_id": 1041,
+            "price": 51041.0,
+            "quantity": 0.05,
+            "first_trade_id": 2041,
+            "last_trade_id": 2041,
+            "transact_time": base_ts + 86399000,
+            "is_buyer_maker": True,
+        },
+        {
+            "agg_trade_id": 1000,
+            "price": 51000.0,
+            "quantity": 0.01,
+            "first_trade_id": 2000,
+            "last_trade_id": 2000,
+            "transact_time": base_ts + 1000,
+            "is_buyer_maker": False,
+        },
+    ]
+    for tid in burst_ids:
+        csv_rows.append({
+            "agg_trade_id": tid,
+            "price": 50000.0 + tid,
+            "quantity": 0.02,
+            "first_trade_id": 1000 + tid,
+            "last_trade_id": 1000 + tid,
+            "transact_time": burst_ts,
+            "is_buyer_maker": bool(tid % 2),
+        })
+
+    csv_buf = io.StringIO()
+    pd.DataFrame(csv_rows).to_csv(csv_buf, index=False)
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"BTCUSDT-aggTrades-{day}.csv", csv_buf.getvalue())
+
+    fake_response = mock.Mock()
+    fake_response.status_code = 200
+    fake_response.content = zip_buf.getvalue()
+    fake_response.raise_for_status = mock.Mock()
+
+    async def fake_get(self_client, url, *args, **kwargs):
+        return fake_response
+
+    downloader = DataDownloader(data_dir=str(tmp_path), symbol="BTCUSDT")
+    with mock.patch("backend.backtest.data_downloader.httpx.AsyncClient.get", new=fake_get):
+        summary = asyncio.run(downloader.download_agg_trades(day, day))
+
+    assert summary == {"days_downloaded": 1, "days_skipped": 0, "total_trades": 42}
+    out_parquet = tmp_path / "btcusdt" / "aggTrades" / f"{day}.parquet"
+    persisted = pd.read_parquet(out_parquet)
+    assert persisted["agg_trade_id"].tolist() == list(range(1000, 1042))
+    assert persisted["timestamp"].is_monotonic_increasing
+    burst_slice = persisted[persisted["timestamp"] == burst_ts]
+    assert len(burst_slice) == 40
+    assert burst_slice["agg_trade_id"].tolist() == list(range(1001, 1041))
+    assert burst_slice["price"].tolist() == [50000.0 + tid for tid in range(1001, 1041)]

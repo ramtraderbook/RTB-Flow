@@ -3,10 +3,10 @@ import PassiveLevelsTable from './PassiveLevelsTable'
 import OrderBookChangesTable from './OrderBookChangesTable'
 import LiquidityHeatmap from './LiquidityHeatmap'
 
-const TEXT_DIM    = '#94a3b8'
-const ACTIVE_BG   = '#1e3a5f'
-const ACTIVE_FG   = '#60a5fa'
-const ACTIVE_BORD = '#3b82f6'
+const TEXT_DIM    = 'var(--color-text-secondary)'
+const ACTIVE_BG   = 'var(--color-primary-wash)'
+const ACTIVE_FG   = 'var(--color-text)'
+const ACTIVE_BORD = 'var(--color-primary)'
 
 const LS_TAB_KEY = 'rtbflow_dom_panel_tab'  // 'levels' | 'changes' | 'heatmap'
 

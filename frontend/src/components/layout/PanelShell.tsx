@@ -279,7 +279,7 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
             height: 6,
             flexShrink: 0,
             cursor: 'ns-resize',
-            background: (resizeHover || liveHeight !== null) ? 'var(--color-focus-ring)' : 'var(--color-border)',
+            background: (resizeHover || liveHeight !== null) ? 'var(--color-border-strong)' : 'var(--color-border)',
             touchAction: 'none',
           }}
         />

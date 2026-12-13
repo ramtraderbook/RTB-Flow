@@ -1,7 +1,7 @@
 // ── Outcome metadata ──────────────────────────────────────────────────────────
 
 const OUTCOME_META: Record<string, any> = {
-  pass:          { bg: '#0a2a20', border: '#22c55e', fg: '#22c55e', label: 'PASS', title: 'Estrategia aprobada: pasó backtest y filtros de fitness.' },
+  pass:          { bg: '#0a2a20', border: '#22c55e', fg: '#22c55e', label: 'PASS', title: 'Pasó Cribado aproximado; no implica aprobación ni rentabilidad.' },
   fail_fitness:  { bg: '#2a1f0a', border: '#fbbf24', fg: '#fbbf24', label: 'FAIL FIT', title: 'Backtest ejecutó, pero no pasó filtros de fitness: PF, WR, trades, DD, etc.' },
   near_miss:     { bg: '#1a2a1a', border: '#86efac', fg: '#86efac', label: 'NEAR MISS', title: 'Casi pasa: falló pocos filtros de fitness. Vale la pena revisar.' },
   fail_backtest: { bg: '#2a0a0a', border: '#f87171', fg: '#f87171', label: 'FAIL BT', title: 'Falló la ejecución del backtest: datos, loader, replay o error runtime.' },
@@ -92,7 +92,7 @@ export default function LLMOutcomeBadge({ outcome, iter }: { outcome?: any; iter
         display: 'inline-block',
         padding: '2px 7px',
         borderRadius: 3,
-        fontSize: 10,
+        fontSize: 11,
         fontWeight: 'bold',
         letterSpacing: '0.04em',
         background: meta.bg,
@@ -105,7 +105,7 @@ export default function LLMOutcomeBadge({ outcome, iter }: { outcome?: any; iter
       </span>
       {nearMiss && failures.length > 0 && (
         <span style={{
-          fontSize: 9,
+          fontSize: 11,
           color: '#86efac',
           fontFamily: 'monospace',
           opacity: 0.8,

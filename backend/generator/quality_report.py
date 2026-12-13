@@ -7,6 +7,7 @@ import re
 from numbers import Real
 
 from backend.generator.rejection_funnel import build_rejection_funnel
+from backend.generator.mechanism_diversity import measure_mechanism_diversity
 
 
 def _object(value):
@@ -124,6 +125,7 @@ def build_quality_report(run: dict, iterations: list[dict], research_records: li
                 **{key: _stats(finished, key) for key in ('cost_usd', 'latency_ms')}},
         },
         'diversity': {'distinct_thesis_fingerprints': len(fingerprints), 'exact_duplicates': sum(r.get('outcome') == 'duplicate' for r in iterations)},
+        'mechanism_diversity': measure_mechanism_diversity(iterations),
         'authority': authority,
     })
 

@@ -50,11 +50,13 @@ from backend.generator.llm_designer.models import (
 )
 from backend.generator.llm_designer.hypothesis import Issue, card_sha256, fingerprint_card
 from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
-from backend.generator.llm_designer.prompt_builder import PromptBuilder
+from backend.generator.llm_designer.prompt_builder import PromptBuilder, planned_niche_direction
 from backend.generator.llm_designer.response_parser import ResponseParser
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
 from backend.llm.base import LLMProvider
+from backend.llm.budget_guard import BudgetGuard, BudgetReservationExhausted
+from backend.llm.retry import current_budget_guard, budget_unpriced_attempt_observer, budget_billed_retry_observer, budget_settlement_observer
 from backend.llm.factory import get_provider
 from backend.signals.strategy_validator import (
     validate_strategy_dict,
@@ -76,8 +78,37 @@ logger = logging.getLogger(__name__)
 # Caracteres de la respuesta cruda del LLM que se conservan cuando no se pudo
 # parsear: sin esto un fail_parse deja pagada una respuesta que nadie puede leer.
 PARSE_FAILURE_EXCERPT_CHARS = 2000
+MAX_CONSECUTIVE_ABSTENTIONS = 2
+ABSTENTION_FEEDBACK = (
+    "Abstaining is not accepted. Propose the closest falsifiable strategy that satisfies "
+    "the operator question using only ALLOWED INDICATORS; do not silently substitute the thesis."
+)
 
 # ─── Helpers internos ─────────────────────────────────────────────────────────
+
+
+def _request_attempt_cost(provider: LLMProvider, request: Any) -> float:
+    """Estimate one attempt using its effective messages and highest known tariff."""
+    from backend.llm.catalog import get_model_info
+    from backend.llm.cost_tracker import calculate_cost, maximum_attempt_cost
+    from backend.llm.exceptions import LLMConfigError
+
+    model_name = request.model or provider.default_model
+    model = get_model_info(provider.provider_name, model_name)
+    # UTF-8 bytes bound text token counts; reserve extra for message framing.
+    messages = request.messages
+    input_tokens = sum(len(message.content.encode('utf-8')) + 256 for message in messages) + 256
+    if request.system_prompt:
+        input_tokens += len(request.system_prompt.encode('utf-8')) + 256
+    cost = maximum_attempt_cost([model], request.max_tokens, input_tokens=input_tokens)
+    if cost is None:
+        raise LLMConfigError('Cannot estimate LLM attempt cost')
+    settlement_cost = calculate_cost(model_name, input_tokens, request.max_tokens)
+    return max(cost, settlement_cost)
+
+
+class BudgetCheckpointError(RuntimeError):
+    """A settled LLM charge could not be durably checkpointed."""
 
 
 class _DuplicateOutcome(str, Enum):
@@ -397,6 +428,36 @@ class StrategyIterator:
 
     def _validate_strategy(self, yaml_dict: dict, *, retry: bool = False) -> list[str]:
         """Valida con las fuentes actuales, conservando el fallback de cada etapa."""
+        excluded = self._run.catalog_snapshot.get("excluded_families", {})
+        errors = []
+
+        def check_refs(node):
+            if isinstance(node, dict):
+                name = node.get("indicator")
+                if isinstance(name, str):
+                    from backend.backtest.indicator_availability import generator_feed_family_matches
+                    for family in excluded:
+                        if generator_feed_family_matches(family, name):
+                            details = excluded[family]
+                            from backend.backtest.indicator_availability import summarize_missing_days
+                            summary = (summarize_missing_days(details['missing_days'])
+                                       if 'missing_days' in details else details)
+                            ranges = ', '.join(a if a == b else f'{a}–{b}' for a, b in summary.get('ranges', []))
+                            if summary.get('ranges_truncated'):
+                                ranges += ', …'
+                            days = (f"{summary.get('missing_count', 0)} ({summary.get('first_missing')}–"
+                                    f"{summary.get('last_missing')}; {ranges})")
+                            errors.append(f"Indicador {name}: familia {family} excluida; días sin datos: {days}. {details.get('reason', '')}")
+                for value in node.values():
+                    check_refs(value)
+            elif isinstance(node, list):
+                for value in node:
+                    check_refs(value)
+
+        if excluded:
+            check_refs(yaml_dict)
+        if errors:
+            return errors
         allowed_modules = list(self._run.indicator_filters.get("modules", ["general", "orderflow"]))
         registry = getattr(self, "_indicator_registry", None)
         if registry is not None:
@@ -493,6 +554,20 @@ class StrategyIterator:
         run_id = self._run.run_id
         max_iter = self._run.max_iterations
         start_time = time.time()
+        from backend.generator.llm_designer.diversity import catalog_version
+        version = catalog_version(self._prompt_builder._get_allowed_catalog(), self._prompt_builder._semantic_lookup)
+        self._prompt_builder._cross_run_niche_counts = {}
+        if version:
+            try:
+                self._prompt_builder._cross_run_niche_counts = await self._storage.get_prior_niche_counts(run_id, version)
+            except Exception:
+                logger.warning('[StrategyIterator] Cross-run niche counts unavailable; using this run only', exc_info=True)
+        try:
+            from backend.generator.llm_designer.transcript import prune_transcripts
+            logs_root = os.environ.get('RTB_LLM_LOGS_ROOT', os.path.join(os.getcwd(), 'logs'))
+            await asyncio.to_thread(prune_transcripts, logs_root)
+        except Exception:
+            logger.warning('[StrategyIterator] LLM transcript retention unavailable', exc_info=True)
 
         summary = LoopSummary(
             run_id=run_id,
@@ -579,9 +654,68 @@ class StrategyIterator:
         resume_started = vars(self._storage).get('_classic_resume_loop_started')
         if not callable(resume_started):
             resume_started = None
+        if not exploration_enabled:
+            from backend.generator.llm_designer.exploration_checkpoint import restore_totals, include_inflight_totals
+            import inspect
+            getter = getattr(self._storage, 'get_run_iterations', None)
+            pending = getter(run_id) if callable(getter) else None
+            loaded = await pending if inspect.isawaitable(pending) else None
+            rows = loaded if isinstance(loaded, list) else []
+            if rows:
+                restored_totals = include_inflight_totals(run_id, rows, restore_totals(run_id, rows))
+                summary.total_cost_usd = restored_totals['cost_usd']
+                self._total_cost = summary.total_cost_usd
         loop_entered = False
+        self._active_budget_result = None
+        self._active_budget_planner = None
+        def accounted_total():
+            active = self._active_budget_result
+            planner = self._active_budget_planner
+            planned = getattr(planner, '_active_result', None)
+            return (self._total_cost + (active.cost_usd if active is not None else 0.0)
+                    + (planned.cost_usd if planned is not None else 0.0))
+        def charge_unpriced(amount, exc):
+            if self._active_budget_result is not None:
+                self._active_budget_result.cost_usd += amount
+        def charge_billed(usage):
+            active = self._active_budget_result
+            if active is not None:
+                active.prompt_tokens += usage.prompt_tokens
+                active.completion_tokens += usage.completion_tokens
+                active.cost_usd += usage.estimated_cost_usd
+        settled_by_iteration = {}
+        async def persist_settlement(amount, usage):
+            active = self._active_budget_result
+            if active is None:
+                return
+            number = active.iteration
+            ledger = settled_by_iteration.setdefault(number, [0.0, 0, 0])
+            ledger[0] += amount
+            if usage is not None:
+                ledger[1] += usage.prompt_tokens
+                ledger[2] += usage.completion_tokens
+            try:
+                await self._storage.save_rejected_strategy(
+                    run_id=run_id, iteration_number=number, strategy_name=f'iter_{number}',
+                    raw_yaml='', rejection_layer='', rejection_details=None, outcome='backtesting',
+                    cost_usd=ledger[0], tokens_in=ledger[1], tokens_out=ledger[2], latency_ms=0,
+                    audit_blob=self._iteration_audit_blob(active), raise_on_error=True,
+                )
+            except Exception as exc:
+                if usage is not None:
+                    active.cost_usd += amount
+                    active.prompt_tokens += usage.prompt_tokens
+                    active.completion_tokens += usage.completion_tokens
+                raise BudgetCheckpointError(f'budget checkpoint failed: {exc}; charged ${amount:.6f}') from exc
+        settlement_token = budget_settlement_observer.set(persist_settlement)
+        guard_token = current_budget_guard.set((BudgetGuard(self._cfg.max_budget_usd, accounted_total), _request_attempt_cost))
+        observer_token = budget_unpriced_attempt_observer.set(charge_unpriced)
+        billed_observer_token = budget_billed_retry_observer.set(charge_billed)
         try:
             start_iteration = 1
+            if not exploration_enabled and restored_totals is not None:
+                start_iteration = restored_totals['iterations'] + 1
+                summary.total_iterations = restored_totals['iterations']
             if exploration_enabled:
                 # Las filas se deduplican por iteración (el JOIN de estrategias puede repetirlas).
                 iterations_without_exploration_progress, seen_exploration_fingerprints = restore_progress(run_id, rows)
@@ -606,9 +740,36 @@ class StrategyIterator:
             if resume_started is not None:
                 resume_started()
             loop_entered = True
-            for iteration in range(start_iteration, max_iter + 1):
+            # Reuse the checkpoint selector: terminal rows from this run only,
+            # deduplicated in iteration order despite the storage join.
+            from backend.generator.llm_designer.exploration_checkpoint import final_rows
+            previous_by_iteration = dict(final_rows(run_id, rows))
+            consecutive_abstentions = 0
+            for row in reversed(list(previous_by_iteration.values())):
+                if row.get('rejection_layer') != 'abstention':
+                    break
+                consecutive_abstentions += 1
+                details = row.get('rejection_details')
+                if isinstance(details, str):
+                    try:
+                        import json
+                        details = json.loads(details)
+                    except (TypeError, ValueError):
+                        details = None
+                if isinstance(details, dict) and details.get('abstention_after_non_abstaining_response') is True:
+                    break
+            # Classic retries retain the requested number of new attempts while
+            # assigning fresh iteration numbers to avoid overwriting paid history.
+            end_iteration = max_iter
+            if not exploration_enabled and start_iteration > 1:
+                end_iteration = start_iteration + max_iter - 1
+            for iteration in range(start_iteration, end_iteration + 1):
 
                 # Una racha restaurada no concede una llamada extra al provider.
+                if consecutive_abstentions >= MAX_CONSECUTIVE_ABSTENTIONS:
+                    summary.stop_reason = StopReason.REPEATED_ABSTENTION
+                    break
+                self._abstention_feedback = consecutive_abstentions > 0
                 if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS:
                     summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
                     break
@@ -655,6 +816,7 @@ class StrategyIterator:
 
                 # ── Ejecutar iteración ────────────────────────────────────────────
                 logger.info("[StrategyIterator] Iteración %d/%d", iteration, max_iter)
+                self._rejection_history = list(previous_by_iteration.values()) + summary.iterations
                 iter_result = await self._run_iteration(
                     iteration=iteration,
                     last_result=last_result,
@@ -683,6 +845,7 @@ class StrategyIterator:
                 summary.total_completion_tokens += iter_result.completion_tokens
                 summary.total_latency_ms += iter_result.latency_ms
                 self._total_cost = summary.total_cost_usd
+                self._active_budget_result = None
 
                 if exploration_enabled and getattr(iter_result, '_operator_stopped', False):
                     # El costo ya se contabilizó; una parada no consume fallos ni paciencia.
@@ -700,6 +863,10 @@ class StrategyIterator:
                     summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
                     break
 
+                consecutive_abstentions = (1 if getattr(iter_result, '_repair_abstention', False)
+                                           else consecutive_abstentions + 1
+                                           if getattr(iter_result, 'rejection_layer', '') == 'abstention'
+                                           else 0)
                 consecutive_failures = next_consecutive_failures(consecutive_failures, iter_result)
                 if iter_result.passed:
                     summary.passed_count += 1
@@ -805,6 +972,9 @@ class StrategyIterator:
                     logger.warning("[StrategyIterator] No se pudo actualizar run stats: %s", exc)
 
                 last_result = iter_result
+                if consecutive_abstentions >= MAX_CONSECUTIVE_ABSTENTIONS:
+                    summary.stop_reason = StopReason.REPEATED_ABSTENTION
+                    break
 
                 # ── Log progreso ──────────────────────────────────────────────────
                 status = "PASS" if iter_result.passed else iter_result.outcome.value
@@ -817,12 +987,29 @@ class StrategyIterator:
 
             else:
                 # Una racha restaurada en la última iteración conserva su causa.
-                summary.stop_reason = (StopReason.PROVIDER_UNAVAILABLE
+                summary.stop_reason = (StopReason.REPEATED_ABSTENTION
+                                       if consecutive_abstentions >= MAX_CONSECUTIVE_ABSTENTIONS
+                                       else StopReason.PROVIDER_UNAVAILABLE
                                        if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS
                                        else StopReason.MAX_ITERATIONS)
                 summary.total_iterations = max_iter
 
+        except BudgetReservationExhausted:
+            if self._active_budget_result is not None:
+                active = self._active_budget_result
+                summary.total_cost_usd += active.cost_usd
+                summary.total_prompt_tokens += active.prompt_tokens
+                summary.total_completion_tokens += active.completion_tokens
+                if active.cost_usd or getattr(active, '_unpriced_repair_timeouts', 0):
+                    active.outcome = IterationOutcome.SKIPPED
+                    active.error_msg = 'budget_reservation_exhausted'
+                    await self._persist_iteration(active, active.iteration)
+                    summary.iterations.append(active)
+                    summary.total_iterations = active.iteration
+            summary.stop_reason = StopReason.BUDGET_RESERVATION_EXHAUSTED
         except Exception as exc:
+            if isinstance(exc, BudgetCheckpointError) and self._active_budget_result is not None:
+                self._total_cost += self._active_budget_result.cost_usd
             logger.exception(
                 "[StrategyIterator] Loop LLM abortado por excepción no manejada en run %s",
                 run_id,
@@ -845,6 +1032,12 @@ class StrategyIterator:
                 )
             raise
         finally:
+            budget_settlement_observer.reset(settlement_token)
+            budget_billed_retry_observer.reset(billed_observer_token)
+            budget_unpriced_attempt_observer.reset(observer_token)
+            current_budget_guard.reset(guard_token)
+            self._active_budget_result = None
+            self._active_budget_planner = None
             # Also flush the last completed iteration on early exit or cancellation.
             if resume_started is None or loop_entered:
                 try:
@@ -860,9 +1053,9 @@ class StrategyIterator:
         # Marcar run como completado en storage
         stop_reason_met = summary.stop_reason in (
             StopReason.TARGET_REACHED, StopReason.MAX_ITERATIONS,
-            StopReason.BUDGET_EXCEEDED, StopReason.PATIENCE_REACHED,
+            StopReason.BUDGET_EXCEEDED, StopReason.BUDGET_RESERVATION_EXHAUSTED, StopReason.PATIENCE_REACHED,
             StopReason.MAX_FAILURES, StopReason.STOPPED,
-            StopReason.PROVIDER_UNAVAILABLE,
+            StopReason.PROVIDER_UNAVAILABLE, StopReason.REPEATED_ABSTENTION,
         )
         if stop_reason_met:
             try:
@@ -872,6 +1065,8 @@ class StrategyIterator:
                     best_fitness=summary.best_fitness,
                     passed_count=summary.passed_count,
                     failed_count=summary.failed_count,
+                    **({'stop_reason': summary.stop_reason.value}
+                       if summary.stop_reason == StopReason.REPEATED_ABSTENTION else {}),
                 )
             except Exception as exc:
                 logger.warning("[StrategyIterator] No se pudo marcar run como completado: %s", exc)
@@ -1159,6 +1354,7 @@ class StrategyIterator:
                 "min_trades": _ff.min_trades,
                 "financial_prefilter": True,
             },
+            "llm_capture_evidence_v1": True,
             "generated_strategies": [
                 {"name": strategy_name, "yaml": yaml_content_local}
             ],
@@ -1280,14 +1476,17 @@ class StrategyIterator:
                 )
 
             # Extraer equity_curve_json del fitness_row si existe
-            if fitness_row:
+            if (fitness_row and fitness_row.get("run_id") == micro_id
+                    and fitness_row.get("strategy_name") == strategy_name):
                 try:
                     _eq_raw = fitness_row.get("equity_curve_json") or "[]"
                     equity_curve = json.loads(_eq_raw) if isinstance(_eq_raw, str) else []
                 except Exception:
                     equity_curve = []
 
-            return {}, equity_curve, None, fitness_row
+            from backend.generator.llm_screening_evidence import extract_evidence
+            evidence = extract_evidence(fitness_row, micro_id, strategy_name)
+            return evidence, equity_curve, None, fitness_row
         finally:
             # Cleanup garantizado del micro-run en cualquier salida (cascada a
             # generator_strategies). Idempotente: si ya no existe, es no-op.
@@ -1400,11 +1599,61 @@ class StrategyIterator:
         logger.warning("[StrategyIterator] Zen credit exhaustion: switched to openai/gpt-6.1-sol at iteration %d", iteration)
         return True
 
+    async def _transcribed_generate(self, provider, request, iteration, phase):
+        """Record each outer provider call without affecting its result or accounting."""
+        from dataclasses import asdict
+        import hashlib
+        from backend.generator.llm_designer import transcript
+
+        try:
+            response = await provider.generate(request)
+        except Exception as exc:
+            response, error = None, exc
+        else:
+            error = None
+        try:
+            attempts = getattr(self, '_transcript_attempts', None)
+            if attempts is None:
+                self._transcript_attempts = attempts = {}
+            key = (iteration, phase)
+            attempts[key] = attempts.get(key, 0) + 1
+            serialized = json.dumps(asdict(request), ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+            system = request.system_prompt or ''
+            usage = getattr(response if error is None else error, 'usage', None)
+            record = {
+                'iteration': iteration, 'phase': phase, 'attempt': attempts[key],
+                'provider': getattr(response, 'provider', None) or provider.provider_name,
+                'model': getattr(response, 'model', None) or request.model or provider.default_model,
+                'system_prompt_sha256': hashlib.sha256(system.encode('utf-8')).hexdigest(),
+                'request_sha256': hashlib.sha256(serialized.encode('utf-8')).hexdigest(),
+                'messages': transcript.variable_messages(request.messages, system, [
+                    ('## ALLOWED INDICATORS', '## Cómo usar los indicadores — REGLA ÚNICA'),
+                ]),
+                'response': getattr(response, 'content', None),
+                'tokens_in': getattr(usage, 'prompt_tokens', 0),
+                'tokens_out': getattr(usage, 'completion_tokens', 0),
+                'cost': getattr(usage, 'estimated_cost_usd', 0.0),
+                'outcome': 'error' if error else 'success',
+                'error_class': type(error).__name__ if error else None,
+            }
+            timestamp = getattr(response, 'timestamp', None)
+            if timestamp is not None:
+                record['timestamp'] = str(timestamp)
+            root = os.environ.get('RTB_LLM_LOGS_ROOT', os.path.join(os.getcwd(), 'logs'))
+            await asyncio.to_thread(transcript.append_transcript, root, self._run.run_id, record)
+        except Exception:
+            logger.warning('[StrategyIterator] Could not record LLM transcript', exc_info=True)
+        if error is not None:
+            raise error
+        return response
+
     async def _generate_with_credit_fallback(self, request, iteration, current_cost=0.0, provider=None, phase='designer'):
         """Retry the same request once after a run-wide credit switch."""
         from backend.llm.base import LLMUsage
         try:
-            return await (provider or self._provider).generate(request)
+            return await self._transcribed_generate(provider or self._provider, request, iteration, phase)
+        except (BudgetReservationExhausted, BudgetCheckpointError):
+            raise
         except Exception as exc:
             usage = getattr(exc, 'usage', None)
             billed = usage.estimated_cost_usd if isinstance(usage, LLMUsage) else 0.0
@@ -1412,9 +1661,13 @@ class StrategyIterator:
                 raise
             if not await self._switch_credit_provider(exc, iteration, phase):
                 raise
+            billed_observer = budget_billed_retry_observer.get()
+            if isinstance(usage, LLMUsage) and billed_observer is not None:
+                billed_observer(usage)
+                usage = None  # Already included in the active iteration; do not merge again.
             request.model = self._cfg.model
             try:
-                response = await self._provider.generate(request)
+                response = await self._transcribed_generate(self._provider, request, iteration, phase)
             except Exception as retry_error:
                 if isinstance(usage, LLMUsage):
                     retry_usage = getattr(retry_error, 'usage', None)
@@ -1441,6 +1694,7 @@ class StrategyIterator:
         """Ejecuta una iteración completa: LLM → parse → validate → backtest → fitness → persist."""
 
         result = IterationResult(iteration=iteration, outcome=IterationOutcome.FAIL_PARSE)
+        self._active_budget_result = result
         t0 = time.time()
         run_id = self._run.run_id
 
@@ -1453,16 +1707,43 @@ class StrategyIterator:
             if self._hypothesis_planner is None:
                 self._hypothesis_planner = HypothesisPlanner(self._provider)
             planner = self._hypothesis_planner
-            planner.generate_request = lambda request, cost: self._generate_with_credit_fallback(request, iteration, cost, planner.provider, phase='planner')
             # Respect the remaining run budget, including retries inside the planner.
             planner.max_budget_usd = max(0.0, self._cfg.max_budget_usd - self._total_cost)
-            allowed = {entry['name'] for entries in self._prompt_builder._get_allowed_catalog().values() for entry in entries}
+            archetypes = [self._prompt_builder.prepare_iteration(iteration, last_result, getattr(self, '_rejection_history', None))]
+            self._prompt_builder.select_catalog(getattr(self, '_rejection_history', None))
+            niche_instruction = self._prompt_builder.select_niche(getattr(self, '_rejection_history', None))
+            result._niche = self._prompt_builder.current_niche
+            result._niche_coverage = dict(self._prompt_builder.current_niche_coverage)
+            result._catalog_version = self._prompt_builder.current_catalog_version
+            result._niche_universe_size = self._prompt_builder.current_niche_universe_size
+            async def generate_planner_request(request, cost):
+                messages = list(request.messages)
+                if messages:
+                    messages[-1] = replace(messages[-1], content=messages[-1].content + '\n' + niche_instruction)
+                return await self._generate_with_credit_fallback(replace(request, messages=messages), iteration, cost, planner.provider, phase='planner')
+            planner.generate_request = generate_planner_request
+            allowed = set(self._prompt_builder.current_catalog_exposure)
             catalog = {name: value for name, value in self._get_semantic_catalog().items() if name in allowed}
-            archetypes = [self._prompt_builder.prepare_iteration(iteration, last_result)]
-            planned = await planner.plan_brief(
-                {'direction': self._run.direction, 'archetypes': archetypes, 'strategy_brief': self._run.strategy_brief},
-                self._strategy_intent, catalog, self._prior_hypotheses,
-            )
+            from backend.generator.llm_designer.archetypes import filter_catalog_for_archetype
+            planner_catalog = filter_catalog_for_archetype(catalog, archetypes[0])
+            result._catalog_exposure = [name for name, entry in planner_catalog.items() if planner._supported(name, entry)]
+            self._active_budget_planner = planner
+            planned_direction = self._both_planned_direction()
+            try:
+                planned = await planner.plan_brief(
+                    {'direction': planned_direction or self._run.direction, 'archetypes': archetypes,
+                     'strategy_brief': self._run.strategy_brief},
+                    self._strategy_intent, catalog, self._prior_hypotheses,
+                )
+            except BudgetReservationExhausted:
+                planned = getattr(planner, '_active_result', None)
+                if planned is not None:
+                    result.prompt_tokens += planned.prompt_tokens
+                    result.completion_tokens += planned.completion_tokens
+                    result.cost_usd += planned.cost_usd
+                raise
+            finally:
+                self._active_budget_planner = None
             result.prompt_tokens += planned.prompt_tokens
             result.completion_tokens += planned.completion_tokens
             result.cost_usd += planned.cost_usd
@@ -1510,6 +1791,21 @@ class StrategyIterator:
                     await self._persist_rejected(result, iteration, 'hypothesis_planner', result.error_msg, planner_details)
                 return result
             planned.card = bind_provenance(planned.card)
+            if planned_direction is not None and planned.card.direction != planned_direction:
+                result._planner_failure = True
+                result._planner_issue_messages = ['Direction is not allowed by the run']
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = 'hypothesis_planner: Direction is not allowed by the run'
+                result.latency_ms = (time.time() - t0) * 1000
+                await self._persist_iteration(result, iteration)
+                await self._persist_rejected(
+                    result, iteration, 'hypothesis_planner', result.error_msg,
+                    {'issues': [{'code': 'direction', 'severity': 'error', 'field': 'direction',
+                                 'message': 'Direction is not allowed by the run'}],
+                     'retry_count': planned.retry_count,
+                     'rejected_card': planned.card.model_dump(mode='json')},
+                )
+                return result
             result._hypothesis_card = {
                 'schema_version': 1, 'card': planned.card.model_dump(mode='json'),
                 'card_sha256': card_sha256(planned.card), 'fingerprint': fingerprint_card(planned.card, catalog),
@@ -1524,20 +1820,28 @@ class StrategyIterator:
                 return result
             hypothesis_kwargs['hypothesis_context'] = planner.serialize_card_for_strategy_prompt(planned.card)
             hypothesis_kwargs['archetype_prepared'] = True
-            hypothesis_kwargs['hypothesis_direction'] = planned.card.direction
+            hypothesis_kwargs['niche_already_selected'] = planned_direction is not None
+            if planned_direction is None:
+                hypothesis_kwargs['hypothesis_direction'] = planned.card.direction
         embedded_snapshot = None
         if (self._cfg.features.hypothesis_planner_v1 and self._cfg.planner_mode == 'embedded'
                 and self._cfg.features.structured_strategy_draft_v1):
             # M2.6 embedded: sin llamada previa; la ficha llega en la respuesta tipada y se
             # valida con el mismo snapshot que usa el planner separado.
-            allowed = {entry['name'] for entries in self._prompt_builder._get_allowed_catalog().values() for entry in entries}
+            rejection_history = getattr(self, '_rejection_history', None)
+            archetype = self._prompt_builder.prepare_iteration(iteration, last_result, rejection_history)
+            self._prompt_builder.select_catalog(rejection_history)
+            self._prompt_builder.select_niche(rejection_history)
+            planned_direction = self._both_planned_direction()
+            allowed = set(self._prompt_builder.current_catalog_exposure)
             embedded_snapshot = {
-                'direction': self._run.direction,
-                'archetypes': [self._prompt_builder.prepare_iteration(iteration, last_result)],
+                'direction': planned_direction or self._run.direction,
+                'archetypes': [archetype],
                 'filtered_catalog': {name: value for name, value in self._get_semantic_catalog().items() if name in allowed},
                 'prior_fingerprints': list(self._prior_hypotheses), 'strategy_intent': self._strategy_intent,
             }
             hypothesis_kwargs['archetype_prepared'] = True
+            hypothesis_kwargs['niche_already_selected'] = planned_direction is not None
             if self._hypothesis_planner is None:
                 self._hypothesis_planner = HypothesisPlanner(self._provider)
             hypothesis_kwargs['hypothesis_context'] = self._hypothesis_planner.embedded_card_rules(embedded_snapshot)
@@ -1550,12 +1854,22 @@ class StrategyIterator:
             required_fingerprints=self._required_fingerprints,
             stall_signal=self._active_stall_signal,
             last_directions=list(self._direction_history),
+            previous_results=getattr(self, '_rejection_history', None),
             **hypothesis_kwargs,
         )
+        result._catalog_exposure = list(self._prompt_builder.current_catalog_exposure)
+        result._catalog_coverage = dict(self._prompt_builder.current_catalog_coverage)
+        result._catalog_version = self._prompt_builder.current_catalog_version
+        result._niche_universe_size = self._prompt_builder.current_niche_universe_size
+        result._niche = self._prompt_builder.current_niche
+        result._niche_coverage = dict(self._prompt_builder.current_niche_coverage)
         history_user_msg = request.messages[-1] if request.messages else None
         structured_adapter = self._structured_adapter()
         if structured_adapter is not None:
-            request = self._structured_request(request, structured_adapter)
+            request = self._structured_request(request, self._prompt_catalog_adapter(structured_adapter))
+
+        if getattr(self, '_abstention_feedback', False) and request.messages:
+            request.messages[-1].content += '\n\n' + ABSTENTION_FEEDBACK
 
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
         # del request, que es el prompt iterate construido para esta iter).
@@ -1609,6 +1923,8 @@ class StrategyIterator:
         t_llm_start = time.time()
         try:
             response = await self._generate_with_credit_fallback(request, iteration, result.cost_usd)
+        except (BudgetReservationExhausted, BudgetCheckpointError):
+            raise
         except Exception as exc:
             from backend.llm.exceptions import (
                 LLMConfigError, LLMAPIError, LLMTimeoutError, LLMConnectionError,
@@ -1739,6 +2055,17 @@ class StrategyIterator:
             )
             return result
 
+        if response.content.strip() in ('', '---'):
+            result.outcome = IterationOutcome.FAIL_PARSE
+            result.yaml_raw = response.content
+            result.error_msg = ABSTENTION_FEEDBACK
+            if structured_adapter is not None:
+                parsed = structured_adapter.to_parse_result(response.content)
+                self._record_structured_draft(result, response.content, parsed)
+                result.error_msg = 'parse_error: ' + ABSTENTION_FEEDBACK
+            await self._persist_rejected(result, iteration, 'abstention', result.error_msg)
+            return result
+
         # Añadir el prompt del usuario al historial
         # (el último mensaje USER del request, que es el nuevo turno)
         user_msg = history_user_msg
@@ -1854,6 +2181,8 @@ class StrategyIterator:
             from backend.generator.nautilus_indicator_gate import _iter_condition_refs
             actual = {name for _, name in _iter_condition_refs(yaml_dict) if name}
             result._hypothesis_warnings = sorted(actual - set(hypothesis['card']['indicator_requirements']))
+        if await self._reject_planned_niche_direction(result, iteration, yaml_dict):
+            return result
 
         # Fix 3 — Registrar dirección de esta iter para el guard de diversidad
         try:
@@ -2006,6 +2335,24 @@ class StrategyIterator:
         if structured_audit is not None:
             structured_audit['metrics']['semantic_success'] = True
 
+        if self._run.composition is not None:
+            from backend.generator.llm_designer.composition import (
+                CompositionRules, evaluate_composition, render_feedback_es,
+            )
+            violations = evaluate_composition(yaml_dict, CompositionRules.from_dict(self._run.composition))
+            if violations:
+                feedback = render_feedback_es(
+                    violations, self._prompt_builder._get_allowed_catalog(),
+                    self._prompt_builder.current_catalog_exposure,
+                )
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = feedback
+                result.filter_failures = [feedback]
+                await self._persist_iteration(result, iteration)
+                await self._persist_rejected(result, iteration, 'composition', feedback,
+                                             {'violations': violations})
+                return result
+
         # ── 5b2. Re-enforce exit policy ──────────────────────────────────────
         # El retry semántico puede REEMPLAZAR yaml_dict por un YAML recién generado
         # por el LLM, que no pasó por el chequeo de 5a2. Sin este segundo pase, esa
@@ -2041,6 +2388,35 @@ class StrategyIterator:
             sort_keys=False,
             width=120,
         )
+
+        # Evaluate the final YAML after retries; neither niche nor novelty uses validation outcomes.
+        from backend.generator.llm_designer.diversity import compare_ideas, complexity_errors
+        semantic_catalog = self._get_semantic_catalog()
+        complexity = complexity_errors(yaml_dict, semantic_catalog)
+        if complexity:
+            result.outcome = IterationOutcome.FAIL_VALIDATE
+            result.filter_failures = complexity
+            result.error_msg = ' '.join(complexity)
+            await self._persist_iteration(result, iteration)
+            await self._persist_rejected(result, iteration, 'complexity', result.error_msg, {'errors': complexity})
+            return result
+        exact, similarity, previous_iteration = compare_ideas(
+            yaml_dict, getattr(self, '_rejection_history', None) or [], semantic_catalog)
+        result._novelty = {'score': similarity if previous_iteration is not None else None,
+                           'reason': 'exact' if exact else ('similar' if similarity >= 0.8 else
+                                     ('distinct' if previous_iteration is not None else 'no_previous_idea')),
+                           'previous_iteration': previous_iteration}
+        if exact:
+            result.outcome = IterationOutcome.FAIL_VALIDATE
+            result.error_msg = f'idea repetida de la iteración {previous_iteration}: proponé una tesis distinta'
+            result.filter_failures = [result.error_msg]
+            await self._persist_iteration(result, iteration)
+            await self._persist_rejected(result, iteration, 'novelty', result.error_msg,
+                                         {'previous_iteration': previous_iteration, 'similarity': similarity})
+            return result
+        if similarity >= 0.8:
+            result._novelty_warning = (f'Advertencia: idea similar a la iteración {previous_iteration} '
+                                       f'(similitud {similarity:.2f}); proponé una tesis distinta.')
 
         # Validate the final YAML after semantic retries and policy coercion, before dedupe or Cribado.
         exit_bounds_errors = validate_generated_exit_bounds(yaml_dict, self._run.exit_constraints)
@@ -2106,6 +2482,9 @@ class StrategyIterator:
         # docs/generator_evals/M6_INVARIANT_MAP.md). Errores bloquean antes del
         # Cribado; warnings/info quedan en el audit. Nunca afirma rentabilidad.
         if getattr(getattr(self._cfg, 'features', None), 'hypothesis_critic_v1', False):
+            # Un retry semántico puede cambiar el lado: rechazar antes del crítico pago.
+            if await self._reject_card_or_niche_direction(result, iteration, yaml_dict):
+                return result
             # El sizing es run-owned; inspeccionarlo antes del Cribado para ligar
             # findings al mismo YAML que será evaluado y persistido.
             yaml_dict = _apply_position_size_override(yaml_dict, self._run)
@@ -2124,9 +2503,13 @@ class StrategyIterator:
             yaml_dict, allow_unicode=True, default_flow_style=False,
             sort_keys=False, width=120,
         )
-        _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate)
+        _warmup = {}
+        if getattr(self._run, "holdout_window", None) is not None:
+            from backend.generator.indicator_warmup import MAX_BOUNDED_FRESH_WARMUP_DAYS
+            _warmup["max_warmup_days"] = MAX_BOUNDED_FRESH_WARMUP_DAYS
+        _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate, **_warmup)
         if _unsupported_cribado:
-            _gate_msg = build_unsupported_error_message(_unsupported_cribado)
+            _gate_msg = build_unsupported_error_message(_unsupported_cribado, **_warmup)
             logger.warning(
                 "[StrategyIterator] Nautilus Cribado gate rejected iter=%d — "
                 "unsupported indicators: %s",
@@ -2174,6 +2557,10 @@ class StrategyIterator:
                 )
             return result
 
+        # Dirección final, después del retry semántico y antes del éxito de dry-run o del Cribado.
+        if await self._reject_card_or_niche_direction(result, iteration, yaml_dict):
+            return result
+
         # ── 4b. Dry-run: ahora sí saltar el backtest pesado ──────────────────
         if _dry_run_active:
             result.outcome = IterationOutcome.SKIPPED
@@ -2217,20 +2604,18 @@ class StrategyIterator:
             f"nautilus {self._run.date_from} → {self._run.date_to}",
         )
 
-        # Persistencia temprana
+        # Persist the paid request with the provisional row before starting Cribado.
+        # The terminal write replaces this row, so each iteration is counted once.
         try:
-            await self._storage.upsert_llm_iteration_early(
-                run_id=run_id,
-                iteration_number=iteration,
-                outcome="backtesting",
-                strategy_name=result.strategy_name,
-                yaml_content=result.yaml_content,
+            await self._storage.save_rejected_strategy(
+                run_id=run_id, iteration_number=iteration,
+                strategy_name=result.strategy_name, raw_yaml=result.yaml_content,
+                rejection_layer='', rejection_details=None, outcome='backtesting',
+                cost_usd=result.cost_usd, tokens_in=result.prompt_tokens,
+                tokens_out=result.completion_tokens, latency_ms=result.latency_ms,
             )
-        except Exception as _early_exc:
-            logger.warning(
-                "[StrategyIterator] No se pudo persistir fila temprana iter=%d (nautilus): %s",
-                iteration, _early_exc,
-            )
+        except Exception as exc:
+            logger.warning("[StrategyIterator] No se pudo persistir fila temprana iter=%d: %s", iteration, exc)
 
         hypothesis_card = getattr(result, '_hypothesis_card', None)
         if hypothesis_card is not None:
@@ -2244,7 +2629,7 @@ class StrategyIterator:
             result._hypothesis_warnings = sorted(actual - set(hypothesis_card['card']['indicator_requirements']))
             self._prior_hypotheses.append(hypothesis_card['fingerprint'])
         try:
-            _metrics_n, equity_curve_n, bt_error_n, fitness_row_n = (
+            _evidence_n, equity_curve_n, bt_error_n, fitness_row_n = (
                 await self._eval_via_nautilus_subprocess(
                     yaml_dict_local=yaml_dict_local_n,
                     strategy_name=result.strategy_name,
@@ -2298,6 +2683,8 @@ class StrategyIterator:
 
         metrics_n, fitness_result_n = self._fitness_row_to_iteration_result(fitness_row_n)
         result.backtest_metrics = _summarize_metrics_for_feedback(metrics_n)
+        # Keep approximate metrics private to the rejection classifier, not LLM feedback.
+        result._rejection_metrics = metrics_n
         await self._emit_activity(run_id, iteration, "evaluating_fitness",
                                   result.strategy_name or "")
         result.fitness_score = fitness_result_n.fitness_score
@@ -2312,7 +2699,8 @@ class StrategyIterator:
             iteration_number=iteration,
             metrics=metrics_n,
             equity_curve=equity_curve_n,
-            trades=[],
+            trades=_evidence_n.get("trades", []),
+            exit_breakdown=_evidence_n.get("by_exit_reason"),
             fitness_result=fitness_result_n,
         )
         return result
@@ -2816,30 +3204,32 @@ class StrategyIterator:
             retry_history_user = retry_request.messages[-1]
             retry_adapter = self._structured_adapter()
             if retry_adapter is not None:
-                retry_request = self._structured_request(retry_request, retry_adapter)
+                retry_request = self._structured_request(retry_request, self._prompt_catalog_adapter(retry_adapter))
 
             from backend.llm.base import LLMUsage
             from backend.llm.exceptions import LLMTimeoutError
             from backend.llm.retry import retry_timeout_observer
 
-            unpriced_timeout = False
+            unpriced_timeouts = 0
 
             def observe_timeout():
-                nonlocal unpriced_timeout
-                unpriced_timeout = True
+                nonlocal unpriced_timeouts
+                unpriced_timeouts += 1
 
             observer_token = retry_timeout_observer.set(observe_timeout)
             try:
                 try:
                     retry_response = await self._generate_with_credit_fallback(retry_request, iteration, result.cost_usd, phase='repair')
                 except (LLMTimeoutError, TimeoutError) as exc:
-                    if not isinstance(getattr(exc, 'usage', None), LLMUsage):
+                    if not isinstance(getattr(exc, 'usage', None), LLMUsage) and not unpriced_timeouts:
                         observe_timeout()
                     raise
                 finally:
                     retry_timeout_observer.reset(observer_token)
-                    if unpriced_timeout:
-                        result._unpriced_repair_timeouts = getattr(result, '_unpriced_repair_timeouts', 0) + 1
+                    if unpriced_timeouts:
+                        result._unpriced_repair_timeouts = getattr(result, '_unpriced_repair_timeouts', 0) + unpriced_timeouts
+            except (BudgetReservationExhausted, BudgetCheckpointError):
+                raise
             except Exception as exc:
 
                 billed_usage = getattr(exc, "usage", None)
@@ -2874,6 +3264,46 @@ class StrategyIterator:
             result.cost_usd = (result.cost_usd or 0.0) + (retry_response.usage.estimated_cost_usd or 0.0)
             result.prompt_tokens = (result.prompt_tokens or 0) + (retry_response.usage.prompt_tokens or 0)
             result.completion_tokens = (result.completion_tokens or 0) + (retry_response.usage.completion_tokens or 0)
+
+            # Una reparación vacía también es una respuesta paga de abstención,
+            # salvo que el provider indique agotamiento del presupuesto de tokens.
+            retry_finish = getattr(retry_response, 'finish_reason', None) or ''
+            retry_truncated = (
+                ((getattr(self._cfg, 'max_tokens', 0) or 0) > 0
+                 and (retry_response.usage.completion_tokens or 0) >= self._cfg.max_tokens)
+                or (isinstance(retry_finish, str) and retry_finish.lower() in ('length', 'max_tokens'))
+            )
+            if retry_truncated:
+                retry_tokens = retry_response.usage.completion_tokens or 0
+                max_tokens = getattr(self._cfg, 'max_tokens', 0) or 0
+                message = (f"Respuesta LLM probablemente truncada: completion_tokens={retry_tokens} "
+                           f">= max_tokens={max_tokens} (finish_reason={retry_finish!r}). "
+                           "Generar YAML más corto — sin razonamiento largo, sin comentarios, solo YAML.")
+                result.outcome = IterationOutcome.FAIL_PARSE
+                result.yaml_raw = (retry_response.content or '')[:500]
+                result.error_msg = message
+                if retry_adapter is not None:
+                    from types import SimpleNamespace
+                    self._record_structured_draft(result, retry_response.content, SimpleNamespace(
+                        success=False, structured_failure_class='truncated', structured_draft=None, yaml_raw=''),
+                        repair_attempts=attempt + 1)
+                await self._persist_iteration(result, iteration)
+                await self._persist_rejected(result, iteration, 'parse', message,
+                    {'truncated': True, 'completion_tokens': retry_tokens,
+                     'max_tokens': max_tokens, 'finish_reason': retry_finish})
+                return yaml_dict, result, True
+            if retry_response.content.strip() in ('', '---'):
+                result._repair_abstention = True
+                result.outcome = IterationOutcome.FAIL_PARSE
+                result.yaml_raw = retry_response.content
+                result.error_msg = ABSTENTION_FEEDBACK
+                if retry_adapter is not None:
+                    parsed = retry_adapter.to_parse_result(retry_response.content)
+                    self._record_structured_draft(result, retry_response.content, parsed,
+                                                  repair_attempts=attempt + 1)
+                    result.error_msg = 'parse_error: ' + ABSTENTION_FEEDBACK
+                await self._persist_rejected(result, iteration, 'abstention', result.error_msg)
+                return yaml_dict, result, True
 
             # Parsear nueva respuesta
             if retry_adapter is not None:
@@ -3004,6 +3434,7 @@ class StrategyIterator:
             rejection_details:  Resumen humano del rechazo.
             rejection_payload:  Payload estructurado opcional (RA01 dict, lista de errores, etc.).
         """
+        result.rejection_layer = rejection_layer
         import json as _json
 
         # Construir el objeto JSON estructurado para rejection_details
@@ -3012,6 +3443,9 @@ class StrategyIterator:
             "summary": rejection_details or "",
             "payload": rejection_payload,
         }
+        if rejection_layer == 'abstention' and getattr(result, '_repair_abstention', False):
+            # La generación anterior de esta misma iteración ya reinició la racha.
+            details_obj['abstention_after_non_abstaining_response'] = True
         try:
             details_json = _json.dumps(details_obj, default=str)
         except Exception:
@@ -3231,7 +3665,18 @@ class StrategyIterator:
         structured = getattr(result, '_structured_draft_audit', None)
         critic = getattr(result, '_critic_issues', None)
         unpriced_timeouts = getattr(result, '_unpriced_repair_timeouts', 0)
-        if card is None and structured is None and critic is None and not unpriced_timeouts:
+        exposure = getattr(result, '_catalog_exposure', None)
+        niche = getattr(result, '_niche', None)
+        novelty_warning = getattr(result, '_novelty_warning', None)
+        coverage = getattr(result, '_catalog_coverage', None)
+        niche_coverage = getattr(result, '_niche_coverage', None)
+        novelty = getattr(result, '_novelty', None)
+        version = getattr(result, '_catalog_version', None)
+        universe_size = getattr(result, '_niche_universe_size', None)
+        planner_failure = getattr(result, '_planner_failure', False)
+        if planner_failure:
+            raw = raw or '{}'
+        if not planner_failure and card is None and structured is None and critic is None and not unpriced_timeouts and exposure is None and niche is None and novelty_warning is None and coverage is None and niche_coverage is None and novelty is None and version is None and universe_size is None:
             return raw
         try:
             audit = json.loads(raw)
@@ -3241,6 +3686,24 @@ class StrategyIterator:
             audit = {'audit_raw': raw}
         if structured is not None:
             audit = json.loads(StrategyIterator._safe_draft_audit(json.dumps(audit, ensure_ascii=False)))
+        if planner_failure:
+            audit['planner_failure_v1'] = True
+        if exposure is not None:
+            audit['catalog_exposure_v1'] = exposure
+        if niche is not None:
+            audit['niche_v1'] = niche
+        if version is not None:
+            audit['catalog_version_v1'] = version
+        if universe_size is not None:
+            audit['niche_universe_size_v1'] = universe_size
+        if novelty_warning:
+            audit['novelty_warning_v1'] = novelty_warning
+        if coverage is not None:
+            audit['catalog_coverage_v1'] = coverage
+        if niche_coverage is not None:
+            audit['niche_coverage_v1'] = niche_coverage
+        if novelty is not None:
+            audit['novelty_v1'] = novelty
         if unpriced_timeouts:
             audit['unpriced_repair_timeouts'] = unpriced_timeouts
         if card is not None:
@@ -3294,6 +3757,43 @@ class StrategyIterator:
         strip = lambda data: {k: v for k, v in data.items() if k != 'provenance'}
         return strip(card.model_dump(mode='json')) == strip(bound['card'])
 
+    def _both_planned_direction(self) -> str | None:
+        """Dirección de un nicho nuevo de 5 celdas en un run BOTH; None si no aplica."""
+        if str(getattr(self._run, 'direction', '') or '').upper().strip() != 'BOTH':
+            return None
+        return planned_niche_direction(getattr(self._prompt_builder, 'current_niche', None))
+
+    async def _reject_planned_niche_direction(self, result: IterationResult, iteration: int,
+                                              yaml_dict: dict) -> bool:
+        """Rechaza un YAML de otro lado antes del Cribado. No reescribe la dirección."""
+        planned = self._both_planned_direction()
+        if planned is None:
+            return False
+        if str(yaml_dict.get('direction', '')).strip().upper() == planned:
+            return False
+        result.outcome = IterationOutcome.FAIL_VALIDATE
+        result.error_msg = 'hypothesis_direction_mismatch'
+        await self._persist_rejected(result, iteration, 'hypothesis_direction_mismatch', result.error_msg)
+        return True
+
+    async def _reject_card_or_niche_direction(self, result: IterationResult, iteration: int,
+                                              yaml_dict: dict) -> bool:
+        """Antes de dry-run, sólo un BOTH con nicho de 5 celdas bloquea otro lado.
+
+        LONG/SHORT fijos y BOTH sin nicho conservan el chequeo de ficha posterior
+        al dry-run: un dry-run no rechaza un desajuste introducido por la reparación.
+        """
+        if self._both_planned_direction() is None:
+            return False
+        hypothesis = getattr(result, '_hypothesis_card', None)
+        if isinstance(hypothesis, dict) and isinstance(hypothesis.get('card'), dict):
+            if str(yaml_dict.get('direction', '')).strip().upper() != hypothesis['card'].get('direction'):
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = 'hypothesis_direction_mismatch'
+                await self._persist_rejected(result, iteration, 'hypothesis_direction_mismatch', result.error_msg)
+                return True
+        return await self._reject_planned_niche_direction(result, iteration, yaml_dict)
+
     async def _bind_embedded_card(self, result: IterationResult, parse_result: Any, snapshot: dict,
                                   iteration: int, t0: float) -> bool:
         """planner_mode=embedded: valida la ficha de la misma respuesta; True si rechazó.
@@ -3306,6 +3806,10 @@ class StrategyIterator:
             self._hypothesis_planner = HypothesisPlanner(self._provider)
         issues = (self._hypothesis_planner.validate_card(card, snapshot) if card is not None else
                   [Issue(code='card_missing', severity='error', field='hypothesis_card', message='Embedded card missing')])
+        planned = self._both_planned_direction()
+        if card is not None and planned is not None and card.direction != planned:
+            issues = list(issues) + [Issue(code='direction', severity='error', field='direction',
+                                           message='Direction is not allowed by the run')]
         errors = [issue for issue in issues if issue.severity == 'error']
         if card is not None:
             # La procedencia la fija el run, nunca el modelo — también en fichas rechazadas.
@@ -3382,9 +3886,18 @@ class StrategyIterator:
         t0 = time.time()
         usage, issues = None, None
         try:
-            critic = LLMCritic(self._provider, model=self._cfg.model, max_tokens=max(64, min(1500, int(self._cfg.max_tokens))))
+            owner = self
+            provider = self._provider
+            class CriticProvider:
+                def __getattr__(self, name):
+                    return getattr(provider, name)
+
+                async def generate(self, request):
+                    return await owner._transcribed_generate(provider, request, iteration, 'critic')
+
+            critic = LLMCritic(CriticProvider(), model=self._cfg.model, max_tokens=max(64, min(1500, int(self._cfg.max_tokens))))
             issues, usage = await critic.inspect(stored_card.get('card') if isinstance(stored_card, dict) else None, strategy)
-        except LLMConfigError:
+        except (LLMConfigError, BudgetReservationExhausted, BudgetCheckpointError):
             raise
         except Exception as exc:  # incluye LLMCriticError; su uso facturado se cobra igual
             usage = getattr(exc, 'usage', None)
@@ -3501,6 +4014,13 @@ class StrategyIterator:
             self._structured_adapter_instance = adapter
         return adapter
 
+    def _prompt_catalog_adapter(self, adapter: Any) -> Any:
+        """Use the displayed slice in instructions, without narrowing validation."""
+        from backend.generator.llm_designer.structured_adapter import GeneratorStructuredAdapter
+        compact = {module: [entry['name'] for entry in entries]
+                   for module, entries in self._prompt_builder._active_catalog.items()}
+        return GeneratorStructuredAdapter(compact, embedded=adapter.embedded)
+
     @staticmethod
     def _structured_request(request: Any, adapter: Any) -> Any:
         """Texto sin prefill de proveedor; el contrato exige JSON en el mensaje USER."""
@@ -3595,6 +4115,7 @@ class StrategyIterator:
         equity_curve: list | None = None,
         trades: list | None = None,
         fitness_result: Any = None,
+        exit_breakdown: dict | None = None,
     ) -> None:
         """Persiste la iteración en storage. Silencia errores para no interrumpir el loop."""
         try:
@@ -3603,6 +4124,7 @@ class StrategyIterator:
                 "metrics": metrics or {},
                 "equity_curve": equity_curve or [],
                 "trades": trades or [],
+                "exit_breakdown": exit_breakdown,
                 "outcome": result.outcome.value,
                 "error": result.error_msg,
                 "cross_run_note": getattr(result, "cross_run_note", ""),

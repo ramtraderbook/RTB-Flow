@@ -222,7 +222,7 @@ const MONO = 'var(--font-mono)'
 
 const SEV_COLOR: Record<Severity, string> = {
   ok: 'var(--color-positive)',
-  info: 'var(--color-focus-ring)',
+  info: 'var(--color-info)',
   warn: 'var(--color-warning)',
   danger: 'var(--color-negative)',
 }
@@ -297,7 +297,7 @@ function Callout({
       ? 'var(--color-negative)'
       : tone === 'warn'
         ? 'var(--color-warning)'
-        : 'var(--color-focus-ring)'
+        : 'var(--color-info)'
   return (
     <div
       style={{
@@ -396,7 +396,7 @@ function NumberField({
   const help = FIELD_HELP[helpKey]
   const dead = inactive && !inactive.active
   return (
-    <div style={{ opacity: dead ? 0.45 : 1 }}>
+    <div>
       <div style={labelStyle}>
         <span>{help.title}</span>
         <InfoTooltip
@@ -418,7 +418,7 @@ function NumberField({
         placeholder={placeholder}
         disabled={disabled || dead}
         onChange={(e) => onChange(e.target.value)}
-        style={inputStyle}
+        style={{ ...inputStyle, opacity: dead ? 0.45 : 1 }}
       />
       {dead && inactive?.reason && (
         <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 3, lineHeight: 1.4 }}>

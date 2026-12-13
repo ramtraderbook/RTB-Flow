@@ -13,6 +13,33 @@ const report = (parsed: number) => ({
 })
 
 describe('LLMQualityPanel', () => {
+  it('shows proposal mechanism diversity without financial claims', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...report(1), mechanism_diversity: { distinct_mechanisms: 2, distinct_indicators: 3, normalized_entropy: 0.5, dominant_mechanism: { direction: 'LONG', families: ['orderflow_momentum'] }, dominant_share: 0.75 } }) }))
+    render(<LLMQualityPanel runId="r" board />)
+    expect(await screen.findByText('Mecanismos distintos: 2')).toBeInTheDocument()
+    expect(screen.getByText('Indicadores distintos: 3')).toBeInTheDocument()
+    expect(screen.getByText('Entropía de mecanismos: 0,50')).toBeInTheDocument()
+    expect(screen.getByText(/Mecanismo dominante: LONG/)).toHaveTextContent('75,0 %')
+    expect(screen.queryByText('Diversidad de propuestas, no evidencia financiera.')).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Diversidad de mecanismos' }))
+    expect(screen.getByText(/Diversidad de propuestas, no evidencia financiera/)).toBeInTheDocument()
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Diversidad de propuestas, no evidencia financiera.')
+  })
+  it('expone las aclaraciones de calidad y datos ausentes', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => report(1) }))
+    render(<LLMQualityPanel runId="r" board />)
+    await screen.findByText('YAML parseado → 1')
+    for (const [label, full] of [
+      ['Ayuda: Calidad del generador', 'Evidencia descriptiva, no aprobación financiera. VALIDATED significa Replay Nautilus ejecutado, no rentabilidad.'],
+      ['Ayuda: Distribución por iteración', 'p95 y distribución por iteración: Sin datos · requiere backend'],
+    ]) {
+      expect(screen.queryByText(full)).not.toBeInTheDocument()
+      const button = screen.getByRole('button', { name: label })
+      fireEvent.focus(button)
+      expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+      fireEvent.blur(button)
+    }
+  })
   it('refetches and ignores stale run responses', async () => {
     vi.useFakeTimers()
     let resolveOld!: (value: unknown) => void
@@ -50,7 +77,7 @@ describe('LLMQualityPanel', () => {
       diversity: { distinct_thesis_fingerprints: 3, exact_duplicates: 1 },
       authority: { SCREENING: 4, VALIDATED: 2, UNKNOWN: 2, APPROVED: 1, REJECTED: 1, BINDING_UNVERIFIED: 3 },
     }) }))
-    const { container } = render(<LLMQualityPanel runId="run-1" />)
+    const { container } = render(<LLMQualityPanel runId="run-1" board />)
     expect(await screen.findByText(/No aplica/)).toBeInTheDocument()
     expect(screen.getAllByText(/—/).length).toBeGreaterThan(0)
     expect(screen.getByText(/1\.234,5000/)).toBeInTheDocument()
@@ -59,7 +86,11 @@ describe('LLMQualityPanel', () => {
     expect(screen.getByText('Aprobado por filtros con binding verificado: 1')).toBeInTheDocument()
     expect(screen.getByText('Rechazado por filtros: 1')).toBeInTheDocument()
     expect(screen.getByText('Binding no verificado / inválido: 3')).toBeInTheDocument()
+    expect(screen.queryByText(/SCREENING y Replay ejecutado no implican aprobación/)).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Autoridad' }))
     expect(screen.getByText(/SCREENING y Replay ejecutado no implican aprobación/)).toBeInTheDocument()
+    expect(screen.getByRole('tooltip')).toHaveTextContent('SCREENING y Replay ejecutado no implican aprobación ni rentabilidad. Los rechazos requieren binding verificado; los bindings no verificados corresponden a Replay ejecutados.')
+    fireEvent.blur(screen.getByRole('button', { name: 'Ayuda: Autoridad' }))
     expect(screen.getByText(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument()
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('a')).toHaveAttribute('href', '/api/generator/llm/runs/run-1/quality.md')
@@ -148,6 +179,22 @@ describe('LLMQualityPanel', () => {
     expect(await screen.findByText(/al menos 0,7500 USD en 5 intentos \(3 sin costo registrado\)/)).toBeInTheDocument()
   })
 
+  // Text queries can see content inside a closed <details>; open it before interacting.
+  const openCompare = async (parsed: number) => {
+    await screen.findByText(`YAML parseado → ${parsed}`)
+    fireEvent.click(screen.getByText('Calidad del generador'))
+    return screen.findByRole('textbox', { name: 'Run a comparar' })
+  }
+
+  it('styles the standalone comparison input while preserving editing', async () => {
+    const { CompareRuns } = await import('./LLMQualityPanel')
+    render(<CompareRuns runId="run-1" url="/quality" />)
+    const input = screen.getByRole('textbox', { name: 'Run a comparar' })
+    expect(input).toHaveClass('neural-compare-input')
+    fireEvent.change(input, { target: { value: 'run-2' } })
+    expect(input).toHaveValue('run-2')
+  })
+
   it('compares with another run and shows the corpus verdict and generation differences', async () => {
     const comparison = {
       schema_version: 1,
@@ -160,10 +207,15 @@ describe('LLMQualityPanel', () => {
       : { ok: true, status: 200, json: async () => report(2) }))
     vi.stubGlobal('fetch', fetchMock)
     render(<LLMQualityPanel runId="run-1" />)
-    await screen.findByText('YAML parseado → 2')
-    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: ' run 2/x ' } })
+    const input = await openCompare(2)
+    fireEvent.change(input, { target: { value: ' run 2/x ' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
     expect(await screen.findByText('Mismo corpus: comparable')).toBeInTheDocument()
+    const full = 'Comparación descriptiva, no financiera: no ordena ni aprueba estrategias.'
+    expect(screen.queryByText(full)).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Comparación descriptiva' }))
+    expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+    fireEvent.blur(screen.getByRole('button', { name: 'Ayuda: Comparación descriptiva' }))
     expect(screen.getByText('Comparado con: run-2')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith('/api/generator/llm/runs/run-1/quality/compare/run%202%2Fx')
     expect(screen.getByText('model: gpt-6.1-terra → gpt-6-luna')).toBeInTheDocument()
@@ -175,8 +227,8 @@ describe('LLMQualityPanel', () => {
     const comparison = { a: { report: report(1) }, b: { report: report(1) }, corpus: { comparable: true }, generation: { system_prompt_identity: { a: 'v1', b: 'v2', equal: false } } }
     vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve({ ok: true, json: async () => url.includes('/compare/') ? comparison : report(1) })))
     render(<LLMQualityPanel runId="run-1" />)
-    await screen.findByText('YAML parseado → 1')
-    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-2' } })
+    const input = await openCompare(1)
+    fireEvent.change(input, { target: { value: 'run-2' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
     expect(await screen.findByText('Versión de plantilla de prompt: v1 → v2')).toBeInTheDocument()
   })
@@ -187,8 +239,8 @@ describe('LLMQualityPanel', () => {
       : { ok: true, status: 200, json: async () => report(2) }))
     vi.stubGlobal('fetch', fetchMock)
     render(<LLMQualityPanel runId="run-1" />)
-    await screen.findByText('YAML parseado → 2')
-    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-9' } })
+    const input = await openCompare(2)
+    fireEvent.change(input, { target: { value: 'run-9' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('No se puede comparar: el otro run no existe o no tiene el reporte de calidad activado.')
     expect(screen.getByText('YAML parseado → 2')).toBeInTheDocument()
@@ -203,8 +255,8 @@ describe('LLMQualityPanel', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     render(<LLMQualityPanel runId="run-1" />)
-    await screen.findByText('YAML parseado → 2')
-    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-1' } })
+    const input = await openCompare(2)
+    fireEvent.change(input, { target: { value: 'run-1' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
     // Generous timeouts: the full suite runs under heavy parallel load.
     expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toHaveTextContent('Elegí un run distinto del actual.')
@@ -226,8 +278,7 @@ describe('LLMQualityPanel', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     render(<LLMQualityPanel runId="run-1" />)
-    await screen.findByText('YAML parseado → 2')
-    const input = screen.getByLabelText('Run a comparar')
+    const input = await openCompare(2)
     fireEvent.change(input, { target: { value: 'slow' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
     fireEvent.change(input, { target: { value: 'fast' } })
@@ -302,8 +353,8 @@ describe('LLMQualityPanel', () => {
     vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve(url.includes('/compare/')
       ? { ok: true, status: 200, json: async () => comparison } : { ok: true, status: 200, json: async () => report(2) })))
     render(<LLMQualityPanel runId="run-1" />)
-    await screen.findByText('YAML parseado → 2')
-    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-2' } })
+    const input = await openCompare(2)
+    fireEvent.change(input, { target: { value: 'run-2' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
     expect(await screen.findByText(/Catálogo orderflow: 577 compartidos, 1 sólo en este run, 0 sólo en el otro/)).toBeInTheDocument()
     expect(screen.getByText(/zone_live_5m/)).toBeInTheDocument()
@@ -319,8 +370,8 @@ describe('LLMQualityPanel', () => {
     vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve(url.includes('/compare/')
       ? { ok: true, status: 200, json: async () => comparison } : { ok: true, status: 200, json: async () => report(2) })))
     render(<LLMQualityPanel runId="run-1" />)
-    await screen.findByText('YAML parseado → 2')
-    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-2' } })
+    const input = await openCompare(2)
+    fireEvent.change(input, { target: { value: 'run-2' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
     expect(await screen.findByText(/Mismo corpus salvo deriva del catálogo en vivo \(claves dinámicas: 1,7 % de indicadores y 12 tipos inferidos del valor actual\)/)).toBeInTheDocument()
     expect(screen.getByText('YAML parseado: 2 → 4')).toBeInTheDocument()

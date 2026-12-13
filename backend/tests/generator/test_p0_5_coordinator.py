@@ -114,6 +114,161 @@ async def test_missing_ledger_advances_each_rank_under_recovery_guard(prepared_s
     assert len(await storage.get_validation_attempts('milestone_run')) == 2
 
 
+@pytest.mark.asyncio
+async def test_milestone_admission_persists_design_worker_window(prepared_storage, monkeypatch, tmp_path):
+    from backend.tests.generator.holdout_oi_test_helpers import seed_holdout_oi
+    seed_holdout_oi(monkeypatch, tmp_path / 'holdout', '2026-10-12')
+    from unittest.mock import AsyncMock, MagicMock
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from backend.api import generator_routes as routes
+
+    storage, _, _ = prepared_storage
+    app = FastAPI()
+    app.include_router(routes.router)
+    monkeypatch.setattr(routes, '_storage', storage)
+    monkeypatch.setattr(routes, '_engine', MagicMock())
+    monkeypatch.setattr(routes, '_milestone_coordinator', object())
+    monkeypatch.setattr(routes, '_fidelity_gate_ready', lambda: True)
+    monkeypatch.setattr(routes, '_current_run_id', None)
+    monkeypatch.setattr(routes, '_current_process', None)
+    monkeypatch.setattr(routes, '_guard_unresolved_classic', AsyncMock())
+    monkeypatch.setattr(routes, '_get_nautilus_venv_python', lambda: 'python')
+    coverage = MagicMock()
+    monkeypatch.setattr(routes, '_ensure_nautilus_cache_coverage_or_400', coverage)
+    def populate(config, *args, **kwargs):
+        config.catalog_snapshot['allowed_catalog'] = {'orderflow': []}
+        return {}
+    monkeypatch.setattr(routes, '_populate_runtime_catalog', populate)
+    monkeypatch.setattr(routes, '_resolve_llm_logs_root', lambda: str(tmp_path))
+    process = MagicMock(pid=12345)
+    process.poll.return_value = None
+    monkeypatch.setattr(routes.subprocess, 'Popen', lambda *a, **k: process)
+    monkeypatch.setattr(routes, 'wait_for_generator_worker', AsyncMock(return_value=0))
+    monkeypatch.setattr(routes, 'run_milestone_recovery_pass', AsyncMock())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        response = await client.post('/api/generator/llm/milestones', json={
+            'strategy_brief': 'scalp', 'run_config': {
+                'date_from': '2026-09-02', 'date_to': '2026-10-12'}})
+    assert response.status_code == 200, response.text
+    run_id = response.json()['run_id']
+    config = await storage.get_llm_run_config(run_id)
+    persisted = await storage.get_run_config_dict(run_id)
+    assert (config.date_from, config.date_to) == ('2026-09-02', '2026-10-05')
+    assert persisted['design_window'] == {'date_from': '2026-09-02', 'date_to': '2026-10-05'}
+    assert persisted['holdout_window'] == {'date_from': '2026-10-06', 'date_to': '2026-10-12'}
+    intent = await storage.get_strategy_intent(run_id)
+    assert intent.date_window.date_to.isoformat() == '2026-10-12'
+    coverage.assert_called_once_with('2026-09-02', '2026-10-05', imbalance_warmup_days=0)
+    from backend.generator.llm_designer.prompt_builder import PromptBuilder
+    designer = routes._build_designer_config(routes.MilestoneRunBody(
+        strategy_brief='scalp', generator_features={'system_prompt_v2_v1': True}))
+    prompt = PromptBuilder(config, designer, strategy_intent=intent).build_request(1, [])
+    model_text = prompt.system_prompt + ''.join(message.content for message in prompt.messages)
+    assert 'Screening window 34 days' in model_text
+    assert '2026-10-05' in model_text
+    assert '2026-10-06' not in model_text and '2026-10-12' not in model_text
+    # The worker reconstructs this same config from the stored row.
+    raw = await storage.get_run_detail(run_id)
+    worker_config = LLMRunConfig.from_db_row(raw)
+    assert (worker_config.date_from, worker_config.date_to) == ('2026-09-02', '2026-10-05')
+    from types import SimpleNamespace
+    from backend.generator.llm_designer.iterator import StrategyIterator
+    staged = AsyncMock(side_effect=RuntimeError('capture batch config before spawn'))
+    iterator = StrategyIterator.__new__(StrategyIterator)
+    iterator._run = worker_config
+    iterator._storage = SimpleNamespace(save_manual_run_config=staged)
+    _, _, staging_error, _ = await iterator._eval_via_nautilus_subprocess(
+        {'name': 'candidate'}, 'candidate', 1, str(tmp_path))
+    assert 'capture batch config' in staging_error
+    batch = json.loads(staged.await_args.kwargs['config_json'])
+    assert (batch['date_from'], batch['date_to']) == ('2026-09-02', '2026-10-05')
+    monkeypatch.setattr(routes, '_current_run_id', run_id)
+    monkeypatch.setattr(routes, '_current_process', process)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        status = (await client.get(f'/api/generator/llm/runs/{run_id}/status')).json()
+        assert status['design_window'] == persisted['design_window']
+        assert status['holdout_window'] == persisted['holdout_window']
+        monkeypatch.setattr(routes, '_current_run_id', 'milestone_run')
+        legacy = (await client.get('/api/generator/llm/runs/milestone_run/status')).json()
+        assert 'design_window' not in legacy and 'holdout_window' not in legacy
+
+    from datetime import date, timedelta
+    from backend.generator.fresh_window import select_fixed_holdout_window
+    from backend_nautilus.api.fresh_run_artifacts import append_fresh_daily_checkpoint, ArtifactVerificationError
+    yaml_content = 'name: test\ndirection: LONG\n'
+    holdout = persisted['holdout_window']
+    sealed = select_fixed_holdout_window(ledger={'observations': [{'timestamp_ms': 1791158400000}]},
+        holdout=holdout, coverage_start=date(2026, 10, 6), coverage_exclusive_end=date(2026, 10, 13))
+    binding = {'yaml_sha256': canonical_yaml_sha256(yaml_content), 'date_from': sealed['date_from'],
+        'date_to': sealed['date_to'], 'window_semantics': 'exclusive_end',
+        'purpose': 'BOUNDED_EXECUTABILITY_FIDELITY', 'selector': sealed['selector'],
+        'holdout_window': holdout, 'sealed_window': sealed,
+        'sealed_binding_sha256': sealed['sealed_window_sha256'], 'generation_id': 'freshgen_test',
+        'fidelity_gate_sha256': 'f' * 64}
+    directory = prepare_fresh_artifacts(result_root=tmp_path / 'artifacts', nautilus_run_id='naut_holdout',
+        expected_binding=binding, yaml_content=yaml_content, argv=['python', 'replay'],
+        process_identity={'pid': 1, 'started_at_ns': 2})
+    previous = None
+    for index in range(7):
+        start = date(2026, 10, 6) + timedelta(days=index)
+        checkpoint = append_fresh_daily_checkpoint(directory, generation_id='freshgen_test', day_index=index,
+            interval_from=start.isoformat(), interval_to=(start + timedelta(days=1)).isoformat(),
+            progress={'trades': 1}, previous_sha256=previous)
+        previous = checkpoint['checkpoint_sha256']
+    bind_fresh_process_identity(directory, pid=1, started_at_ns=2)
+    def finalize(date_from, date_to):
+        finalize_fresh_artifacts(directory, status='done', metrics={'result_class': 'VALIDATED',
+            'execution_mode': 'nautilus_trade_fill', 'total_trades': 1,
+            'profit_factor': 1.03, 'profit_factor_haircut': 0.99,
+            'date_from': date_from, 'date_to': date_to},
+            fidelity_gate={'sha256': 'f' * 64, 'status': 'passed'},
+            process_identity={'pid': 1, 'started_at_ns': 2})
+    finalize('2026-10-06', '2026-10-12')
+    verified = verify_fresh_artifacts(directory, binding)
+    assert verified['accepted'] is True
+    assert verified['metrics']['profit_factor_haircut'] == 0.99
+    with pytest.raises(ArtifactVerificationError, match='expected binding mismatch'):
+        verify_fresh_artifacts(directory, {**binding, 'date_from': '2026-10-05'})
+    finalize('2026-10-05', '2026-10-11')
+    with pytest.raises(ArtifactVerificationError, match='metrics date window'):
+        verify_fresh_artifacts(directory, binding)
+
+
+def test_productive_preflight_uses_admitted_holdout(monkeypatch, tmp_path):
+    from backend.generator import milestone_runtime
+    from backend_nautilus.data import price_evidence
+    from backend_nautilus.execution import economics
+
+    run = _run('new_run')
+    run.date_from, run.date_to = '2026-09-02', '2026-10-12'
+    intent = StrategyIntent.seal(assemble_strategy_request(
+        run_id=run.run_id, strategy_brief=run.strategy_brief, run_config=run))
+    monkeypatch.setattr(milestone_runtime, 'fidelity_summary_sha256', lambda _: 'a' * 64)
+    observed = {}
+    def evidence(*args, **kwargs):
+        observed.update(kwargs)
+        return {'date_from': '2026-10-06', 'date_to': '2026-10-13',
+                'min_price': '100000', 'max_price': '110000'}
+    monkeypatch.setattr(price_evidence, 'build_price_evidence', evidence)
+    monkeypatch.setattr(price_evidence, 'verify_price_evidence', lambda *a, **k: None)
+    monkeypatch.setattr(economics, 'check_executable_order_interval', lambda **k: {'accepted': True})
+    monkeypatch.setattr(economics, 'verify_executable_order_receipt', lambda *a: None)
+    row = {'yaml_sha256': 'x', 'yaml_content': 'name: s',
+           'evidence': {'signal_ledger': {'strategy_yaml_sha256': 'x',
+               'observations': [{'timestamp_ms': 1791158400000}]}}}
+    config = {'design_window': {'date_from': '2026-09-02', 'date_to': '2026-10-05'},
+              'holdout_window': {'date_from': '2026-10-06', 'date_to': '2026-10-12'}}
+    coordinator = milestone_runtime.build_productive_coordinator(None, tmp_path)
+    result = coordinator._bounded_preflight(row, intent, config)
+    assert (result['sealed_window']['date_from'], result['sealed_window']['date_to']) == ('2026-10-06', '2026-10-13')
+    assert observed['date_from'].isoformat() == '2026-10-06'
+    assert observed['date_to'].isoformat() == '2026-10-13'
+    row['evidence']['signal_ledger']['observations'] = [{'timestamp_ms': 1791244800000}]
+    with pytest.raises(ValueError, match='design'):
+        coordinator._bounded_preflight(row, intent, config)
+
+
 def _productive_preflight(milestone_runtime, storage, root, yaml_content=None):
     coordinator = milestone_runtime.build_productive_coordinator(storage, root)
     preflight = coordinator._bounded_preflight
@@ -408,7 +563,7 @@ async def test_first_valid_receipt_commits_one_candidate_and_stops(prepared_stor
     async def launcher(binding, yaml_content):
         return {"nautilus_run_id": "naut_done_1", "artifact_dir": str(tmp_path / "done")}
 
-    receipt = {"accepted": True, "result_class": "VALIDATED", "receipt_sha256": "a" * 64}
+    receipt = {"accepted": True, "result_class": "VALIDATED", "receipt_sha256": "a" * 64, "metrics": {"profit_factor": 1.2, "total_trades": 100}}
     coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: receipt)
     await coordinator.tick("milestone_run")
     await coordinator.tick("milestone_run")
@@ -558,7 +713,7 @@ async def test_bounded_verifier_checkpoints_are_persisted_before_generation_comp
     def verifier(*_):
         first = checkpoint(0, "2026-01-01", "2026-01-02", None)
         second = checkpoint(1, "2026-01-02", "2026-01-03", first["checkpoint_sha256"])
-        return {"accepted": True, "result_class": "VALIDATED", "checkpoint_count": 2, "checkpoints": [first, second], "receipt_sha256": "r" * 64}
+        return {"accepted": True, "result_class": "VALIDATED", "checkpoint_count": 2, "checkpoints": [first, second], "receipt_sha256": "r" * 64, "metrics": {"profit_factor": 1.2, "total_trades": 100}}
 
     coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=verifier, bounded_profile=True, bounded_preflight=bounded)
     await coordinator.tick("milestone_run")
@@ -833,7 +988,7 @@ async def test_live_pending_reconcile(prepared_storage):
     def verifier(*_):
         nonlocal verifier_calls
         verifier_calls += 1
-        return {"accepted": True, "result_class": "VALIDATED", "receipt_sha256": "r" * 64}
+        return {"accepted": True, "result_class": "VALIDATED", "receipt_sha256": "r" * 64, "metrics": {"profit_factor": 1.2, "total_trades": 100}}
 
     recovered = MilestoneCoordinator(
         storage, launcher=launcher, verifier=verifier, recovery=live_recovery
@@ -883,7 +1038,7 @@ async def test_late_terminal_fresh_artifacts_are_reconciled_without_relaunch(
     finalize_fresh_artifacts(
         run_dir,
         status="done",
-        metrics={"result_class": "VALIDATED"},
+        metrics={"result_class": "VALIDATED", "profit_factor": 1.2, "total_trades": 100},
         fidelity_gate={
             "sha256": attempt["expected_binding"]["fidelity_gate_sha256"],
             "status": "passed",
@@ -902,6 +1057,267 @@ async def test_late_terminal_fresh_artifacts_are_reconciled_without_relaunch(
     assert state["state"] == "VALIDATED"
     assert launches == 1
     assert (await storage.get_active_validation_attempt("milestone_run")) is None
+
+
+def test_stale_fidelity_preflight_reports_config_error(monkeypatch):
+    from backend.api import generator_routes as routes
+    from backend.generator.models import LLMRunConfig
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(routes, "_get_nautilus_venv_python", lambda: "python")
+    monkeypatch.setattr(routes, "_fidelity_gate_ready", lambda: False, raising=False)
+    monkeypatch.setattr(routes, "_milestone_coordinator", MagicMock())
+    monkeypatch.setattr(LLMRunConfig, "validate", lambda self: [])
+    body = routes.LLMRunBody(strategy_brief="Order-flow scalping", run_config={"date_from": "2026-03-01", "date_to": "2026-03-10"})
+    result = routes._preflight_launch_checks(body)
+    assert "Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py" in result["config_errors"]
+
+
+@pytest.mark.asyncio
+async def test_stale_fidelity_public_preflight_is_not_ready(monkeypatch):
+    from backend.api import generator_routes as routes
+    from backend.generator.models import LLMRunConfig
+    from backend.llm import factory
+    monkeypatch.setattr(routes, "_get_nautilus_venv_python", lambda: "python")
+    monkeypatch.setattr(routes, "_fidelity_gate_ready", lambda: False)
+    monkeypatch.setattr(routes, "_ensure_nautilus_cache_coverage_or_400", lambda *a, **k: None)
+    monkeypatch.setattr(routes, "_milestone_coordinator", object())
+    monkeypatch.setattr(routes, "_engine", None)
+    monkeypatch.setattr(LLMRunConfig, "validate", lambda self: [])
+    monkeypatch.setattr(factory, "list_available_providers", lambda: [{"provider": "opencode_zen", "configured": True}])
+    body = routes.LLMRunBody(strategy_brief="Order-flow scalping", run_config={"date_from": "2026-03-01", "date_to": "2026-03-10"}, designer={"provider": "opencode_zen", "model": "gpt-6.1-sol"})
+    result = await routes._llm_launch_preflight_route(body)
+    assert result["ready"] is False
+    assert "Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py" in result["launch"]["config_errors"]
+
+
+@pytest.mark.asyncio
+async def test_retry_validated_after_restart_commits_once(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    launches = 0
+    async def launcher(_binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {"nautilus_run_id": f"naut_{launches}", "artifact_dir": str(tmp_path / str(launches))}
+    def interrupted(_attempt):
+        raise FreshDispatchOrphaned("process died")
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, recovery=interrupted)
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    receipt = {"accepted": True, "result_class": "VALIDATED", "receipt_sha256": "a" * 64, "metrics": {"profit_factor": 1.2, "total_trades": 100}}
+    restarted = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: receipt)
+    await restarted.tick("milestone_run")
+    state = await restarted.tick("milestone_run")
+    candidate = await storage.get_validated_candidate("milestone_run")
+    assert state["state"] == "VALIDATED" and candidate is not None
+    assert (await restarted.tick("milestone_run"))["validated_candidate_id"] == candidate["candidate_id"]
+    assert launches == 2
+    assert len([a for a in await storage.get_validation_attempts("milestone_run") if a["status"] == "ACCEPTED"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_fidelity_launch_rejected_before_admission(monkeypatch):
+    from backend.api import generator_routes as routes
+    from fastapi import HTTPException
+    monkeypatch.setattr(routes, "_milestone_coordinator", object())
+    monkeypatch.setattr(routes, "_fidelity_gate_ready", lambda: False)
+    with pytest.raises(HTTPException) as exc:
+        await routes.start_screening_milestone(routes.MilestoneRunBody(strategy_brief="Order-flow scalping"))
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warning", ["gate_summary_stale: expired", ""])
+async def test_stale_fidelity_completion_stops_without_relaunch(prepared_storage, warning):
+    storage, _, tmp_path = prepared_storage
+    launches = 0
+
+    async def launcher(_binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {"nautilus_run_id": "naut_stale", "artifact_dir": str(tmp_path / "fresh" / "naut_stale")}
+
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=verify_fresh_artifacts)
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    attempt = await storage.get_active_validation_attempt("milestone_run")
+    run_dir = prepare_fresh_artifacts(
+        result_root=tmp_path / "fresh", nautilus_run_id=attempt["nautilus_run_id"],
+        expected_binding=attempt["expected_binding"],
+        yaml_content=(await storage.get_shortlist("milestone_run"))[0]["yaml_content"],
+        argv=["nautilus", "fresh"], process_identity={"pid": 8123, "started_at_ns": 4567},
+    )
+    bind_fresh_process_identity(run_dir, pid=8123, started_at_ns=4567)
+    finalize_fresh_artifacts(
+        run_dir, status="done", metrics={"result_class": "EXPERIMENTAL", "gate_status": "untested",
+            "gate_metadata": {"gate_status": "untested", "warning": warning}},
+        fidelity_gate={"sha256": attempt["expected_binding"]["fidelity_gate_sha256"], "status": "passed"},
+        process_identity={"pid": 8123, "started_at_ns": 4567},
+    )
+    state = await coordinator.tick("milestone_run")
+    assert state["state"] in {"FAILED", "BLOCKED"}
+    assert state["terminal_reason"] == "fidelity_gates_stale"
+    assert state["next_rank"] == 1
+    assert await storage.get_validated_candidate("milestone_run") is None
+    await coordinator.tick("milestone_run")
+    assert launches == 1
+
+
+@pytest.mark.asyncio
+async def test_orphan_retries_are_bounded_across_coordinator_restart(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    launches = 0
+
+    async def launcher(_binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {"nautilus_run_id": f"naut_{launches}", "artifact_dir": str(tmp_path / str(launches))}
+
+    def orphaned(_attempt):
+        raise FreshDispatchOrphaned("process died")
+
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, recovery=orphaned)
+    await coordinator.tick("milestone_run")
+    for _ in range(3):
+        await coordinator.tick("milestone_run")
+        coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, recovery=orphaned)
+        state = await coordinator.tick("milestone_run")
+    assert state["state"] in {"FAILED", "BLOCKED"}
+    assert state["terminal_reason"] == "validation_retries_exhausted"
+    assert state["next_rank"] == 1
+    assert await storage.get_validated_candidate("milestone_run") is None
+    await coordinator.tick("milestone_run")
+    assert launches == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pf,haircut,trades,expected_reason', [
+    (0.17, None, 13, 'fresh_replay_below_targets: PF 0.17 < 1.00'),
+    (1.20, None, 4, 'fresh_replay_below_targets: trades 4 < 5'),
+    (1.00, None, 5, None),
+    (1.03, 0.99, 24, 'fresh_replay_below_targets: PF 0.99 < 1.00'),
+])
+async def test_fresh_replay_targets_control_milestone(prepared_storage, monkeypatch, pf, haircut, trades, expected_reason):
+    storage, _, tmp_path = prepared_storage
+    original = storage.get_llm_run_config
+    async def config(run_id):
+        run = await original(run_id)
+        run.date_from, run.date_to = '2026-01-01', '2026-02-10'
+        run.fitness_targets = {'min_pf': 1.0, 'min_trades': 10}
+        return run
+    monkeypatch.setattr(storage, 'get_llm_run_config', config)
+    launches = []
+    async def launcher(binding, _yaml):
+        launches.append(binding['strategy_id'])
+        return {'nautilus_run_id': f'naut_{len(launches)}', 'artifact_dir': str(tmp_path / str(len(launches)))}
+    receipt = {'accepted': True, 'result_class': 'VALIDATED', 'receipt_sha256': 'a' * 64,
+               'metrics': {'profit_factor': pf, 'total_trades': trades}}
+    if haircut is not None:
+        receipt['metrics']['profit_factor_haircut'] = haircut
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: receipt)
+    await coordinator.tick('milestone_run')
+    await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    attempts = await storage.get_validation_attempts('milestone_run')
+    if expected_reason:
+        assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 2
+        assert attempts[0]['status'] == 'REJECTED'
+        assert attempts[0]['receipt']['reason'] == expected_reason
+        assert await storage.get_validated_candidate('milestone_run') is None
+        await coordinator.tick('milestone_run')
+        assert len(launches) == 2 and launches[0] != launches[1]
+    else:
+        assert state['state'] == 'VALIDATED'
+        assert attempts[0]['status'] == 'ACCEPTED'
+        assert await storage.get_validated_candidate('milestone_run') is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('configured,trades,expected', [(0, 4, 5), (60, 10, 11), (60, 11, None)])
+async def test_fresh_activity_floor_scales_run_target(prepared_storage, monkeypatch, configured, trades, expected):
+    storage, _, tmp_path = prepared_storage
+    original = storage.get_llm_run_config
+    async def config(run_id):
+        run = await original(run_id)
+        run.date_from, run.date_to = '2026-01-01', '2026-02-10'
+        run.fitness_targets = {'min_trades': configured}
+        return run
+    monkeypatch.setattr(storage, 'get_llm_run_config', config)
+    async def launcher(*_):
+        return {'nautilus_run_id': 'naut_floor', 'artifact_dir': str(tmp_path / 'floor')}
+    receipt = {'accepted': True, 'result_class': 'VALIDATED', 'receipt_sha256': 'a' * 64,
+               'metrics': {'profit_factor': 1.0, 'total_trades': trades}}
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: receipt)
+    await coordinator.tick('milestone_run')
+    await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    if expected is None:
+        assert state['state'] == 'VALIDATED'
+    else:
+        assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 2
+        attempt, = await storage.get_validation_attempts('milestone_run')
+        assert attempt['receipt']['reason'] == f'fresh_replay_below_targets: trades {trades} < {expected}'
+        assert attempt['receipt']['verified_receipt'] == receipt
+
+
+@pytest.mark.asyncio
+async def test_low_pf_explicit_rejection_still_advances_rank(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    async def launcher(_binding, _yaml):
+        return {'nautilus_run_id': 'naut_low_pf', 'artifact_dir': str(tmp_path / 'low-pf')}
+    receipt = {'accepted': False, 'result_class': 'EXPERIMENTAL', 'profit_factor': 0.17}
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: receipt)
+    await coordinator.tick('milestone_run')
+    await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    attempt, = await storage.get_validation_attempts('milestone_run')
+    assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 2
+    assert attempt['status'] == 'REJECTED' and attempt['receipt'] == receipt
+    assert await storage.get_validated_candidate('milestone_run') is None
+
+
+@pytest.mark.asyncio
+async def test_unrelated_dispatch_http_conflict_still_rejects(prepared_storage, monkeypatch):
+    from fastapi import HTTPException
+    from backend.generator import milestone_runtime
+    storage, _, _ = prepared_storage
+    async def conflict(*_args, **_kwargs):
+        raise HTTPException(status_code=409, detail='Fresh dispatch identity conflict')
+    monkeypatch.setattr(milestone_runtime, 'run_backtest', conflict)
+    coordinator = MilestoneCoordinator(storage, launcher=milestone_runtime.launch_fresh, verifier=None)
+    await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    attempt, = await storage.get_validation_attempts('milestone_run')
+    assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 2
+    assert attempt['status'] == 'REJECTED'
+
+
+@pytest.mark.asyncio
+async def test_dispatch_orphan_is_a_bounded_durable_retry(prepared_storage, monkeypatch):
+    from backend.generator.milestone_runtime import launch_fresh
+    from backend_nautilus.api import backtest_routes as api, fresh_run_artifacts as art
+
+    storage, _, _ = prepared_storage
+    def orphan(*args, **kwargs):
+        raise art.FreshDispatchOrphaned('dead child')
+    monkeypatch.setattr(art, 'recover_fresh_dispatch', orphan)
+    monkeypatch.setattr(api, '_check_data_available', lambda *args: ['day'])
+    monkeypatch.setattr(api, '_validate_yaml_content_static', lambda *args: {'valid': True, 'strategy_name': 'test'})
+    coordinator = MilestoneCoordinator(storage, launcher=launch_fresh, verifier=None)
+    await coordinator.tick('milestone_run')
+    for number in range(1, 4):
+        state = await coordinator.tick('milestone_run')
+        attempts = await storage.get_validation_attempts('milestone_run')
+        assert len(attempts) == number
+        assert attempts[-1]['status'] == 'INTERRUPTED'
+        assert attempts[-1]['receipt'] == {'interrupted': True, 'message': 'dead child'}
+        assert state['next_rank'] == 1
+        assert state['state'] == ('FAILED' if number == 3 else 'SHORTLISTED')
+        coordinator = MilestoneCoordinator(storage, launcher=launch_fresh, verifier=None)
+    assert state['terminal_reason'] == 'validation_retries_exhausted'
+    assert await storage.get_validated_candidate('milestone_run') is None
 
 
 @pytest.mark.asyncio

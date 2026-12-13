@@ -29,7 +29,7 @@ const TF_STYLES = {
   '4h':  { text: '#a78bfa', bg: '#2d1f4a' },
   '1D':  { text: '#fb923c', bg: '#3a2015' },
 }
-const TF_FALLBACK = { text: '#9ca3af', bg: '#1f2937' }
+const TF_FALLBACK = { text: 'var(--color-text-secondary)', bg: 'var(--color-surface-2)' }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -116,7 +116,7 @@ export default function SignalsHistoryPanel() {
         {/* Badge total no filtrado */}
         <span
           className="ml-2 text-xs font-bold rounded-full px-2 py-0.5"
-          style={{ backgroundColor: '#1e3a5f', color: '#93c5fd' }}
+          style={{ backgroundColor: 'var(--color-primary-wash)', color: 'var(--color-text)' }}
         >
           {signals.length}
         </span>
@@ -167,14 +167,14 @@ export default function SignalsHistoryPanel() {
           className="grid text-xs flex-shrink-0 border-b border-border"
           style={{
             gridTemplateColumns: ROW_GRID,
-            backgroundColor: '#0a0e17',
+            backgroundColor: 'var(--color-bg)',
           }}
         >
-          <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: '#4b5563' }}>HORA</span>
-          <span className="px-1 py-1.5 text-center font-semibold tracking-wider" style={{ color: '#4b5563' }} title="NIVEL">N</span>
-          <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: '#4b5563' }}>INDICADOR</span>
-          <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: '#4b5563' }}>SEÑAL</span>
-          <span className="px-2 py-1.5 text-center font-semibold tracking-wider" style={{ color: '#4b5563' }}>TF</span>
+          <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: 'var(--color-text-muted)' }}>HORA</span>
+          <span className="px-1 py-1.5 text-center font-semibold tracking-wider" style={{ color: 'var(--color-text-muted)' }} title="NIVEL">N</span>
+          <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: 'var(--color-text-muted)' }}>INDICADOR</span>
+          <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: 'var(--color-text-muted)' }}>SEÑAL</span>
+          <span className="px-2 py-1.5 text-center font-semibold tracking-wider" style={{ color: 'var(--color-text-muted)' }}>TF</span>
         </div>
       )}
 
@@ -187,7 +187,7 @@ export default function SignalsHistoryPanel() {
         {visible.length === 0 ? (
           <div
             className="flex items-center justify-center py-8 text-xs"
-            style={{ color: '#4b5563', fontFamily: 'Inter, sans-serif' }}
+            style={{ color: 'var(--color-text-muted)', fontFamily: 'Inter, sans-serif' }}
           >
             Sin señales para mostrar
           </div>
@@ -216,11 +216,11 @@ export default function SignalsHistoryPanel() {
                     transform: `translateY(${vi.start}px)`,
                     gridTemplateColumns: ROW_GRID,
                     borderLeft: `4px solid ${ls.border}`,
-                    borderBottom: '1px solid #0f1623',
+                    borderBottom: '1px solid var(--color-border-row)',
                     backgroundColor: 'transparent',
                   }}
                   onMouseEnter={(e) => {
-                    e.currentTarget.style.backgroundColor = '#1f2937'
+                    e.currentTarget.style.backgroundColor = 'var(--color-surface-3)' 
                   }}
                   onMouseLeave={(e) => {
                     e.currentTarget.style.backgroundColor = 'transparent'
@@ -229,7 +229,7 @@ export default function SignalsHistoryPanel() {
                   {/* HORA */}
                   <span
                     className="px-2 py-1.5 font-mono"
-                    style={{ color: '#9ca3af', whiteSpace: 'nowrap' }}
+                    style={{ color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}
                   >
                     {fmtTime(sig.ts)}
                   </span>
@@ -251,7 +251,7 @@ export default function SignalsHistoryPanel() {
                   <span
                     className="px-2 py-1.5 font-medium"
                     style={{
-                      color: '#e5e7eb',
+                      color: 'var(--color-text)',
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
@@ -264,7 +264,7 @@ export default function SignalsHistoryPanel() {
                   <span
                     className="px-2 py-1.5"
                     style={{
-                      color: '#9ca3af',
+                      color: 'var(--color-text-secondary)',
                       whiteSpace: 'normal',
                       wordBreak: 'break-word',
                     }}
@@ -287,7 +287,7 @@ export default function SignalsHistoryPanel() {
       <div
         className="px-4 py-1.5 flex-shrink-0 text-[11px] flex items-center justify-between border-t border-border"
         style={{
-          color: '#4b5563',
+          color: 'var(--color-text-muted)',
         }}
       >
         <span>Mostrando {visible.length} de {signals.length}</span>

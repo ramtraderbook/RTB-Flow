@@ -63,7 +63,7 @@ function Tile({ spec, metrics, degraded }: { spec: TileSpec; metrics: Metrics; d
   else color = 'var(--color-text)'
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', opacity: suppressed ? 0.5 : 1 }}>
+    <div style={{ display: 'flex', flexDirection: 'column' }}>
       <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: 'var(--color-text-muted)', fontSize: 10 }}>
         {spec.label}
         <InfoTooltip content={<span>{spec.help}</span>} />

@@ -31,14 +31,14 @@ interface ControlBarProps {
 }
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   borderRadius: 6,
   padding: '10px 14px',
 }
 
 const INPUT = {
-  background: '#0a0f1a',
-  border: '1px solid #334155',
+  background: 'var(--color-bg)',
+  border: '1px solid var(--color-border-strong)',
   borderRadius: 4,
   fontFamily: 'monospace',
   fontSize: 12,
@@ -194,8 +194,8 @@ export default function ControlBar({ state, mode, sessionId = null, token = null
         title={isReconciliationRefused ? 'Clear the refusal diagnostic first — starting a new session will erase the arm-refusal record' : undefined}
         style={{
           ...BTN_BASE,
-          background: startDisabled ? '#1e293b' : '#14532d',
-          color: startDisabled ? '#475569' : '#4ade80',
+          background: startDisabled ? 'var(--color-surface-2)' : '#14532d',
+          color: startDisabled ? 'var(--color-text-muted)' : '#4ade80',
           cursor: startDisabled ? 'not-allowed' : 'pointer',
         }}
       >
@@ -208,8 +208,8 @@ export default function ControlBar({ state, mode, sessionId = null, token = null
         disabled={stopDisabled}
         style={{
           ...BTN_BASE,
-          background: stopDisabled ? '#1e293b' : '#7f1d1d',
-          color: stopDisabled ? '#475569' : '#f87171',
+          background: stopDisabled ? 'var(--color-surface-2)' : '#7f1d1d',
+          color: stopDisabled ? 'var(--color-text-muted)' : '#f87171',
           cursor: stopDisabled ? 'not-allowed' : 'pointer',
         }}
       >

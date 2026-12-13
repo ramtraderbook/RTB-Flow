@@ -48,6 +48,30 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
 
 Output is saved to `results/nautilus_<timestamp>_<strategy>/`.
 
+### Pre-roll before a measured replay window
+
+For a fresh Replay, `--signal-start YYYY-MM-DD` sets the holdout boundary
+at 00:00 UTC. The 5m bar closing exactly at that boundary belongs to pre-roll
+and cannot trigger an entry; the first eligible bar closes after it. The compat
+parity subprocess receives the same boundary. `--from` must be earlier and `--signal-start` must be
+no later than `--to`. Earlier days are replayed to warm indicators without new
+entries; equity used for metrics is restricted to the measured window. The
+result includes `signal_start`, `preroll_from` and `preroll_days`, while
+`processed_aggtrade_days_utc` still includes all processed days. Without the
+option, existing behavior is unchanged. The option is rejected with
+`--use-nautilus-cache` and with experimental `nautilus_l2_fill`.
+For native `nautilus_trade_fill` runs with this option, `metrics.json` also
+contains `native_fills`, a chronological array of `{"ts_ms": int, "side":
+"BUY" | "SELL"}`, and `native_fill_count`, equal to `native_fills_count`.
+It includes every ledger fill, including synthetic end-of-data close fills.
+The ledger does not record an order role, so no `order_role` is inferred.
+These fields are omitted without `--signal-start` to preserve existing output.
+
+```bash
+python scripts/run_backtest_nautilus.py --strategy momentum_long \
+    --from 2026-03-01 --signal-start 2026-03-15 --to 2026-03-21
+```
+
 ### Run independent replays in parallel
 
 Use this for a shortlist of strategies sharing a date range. It can reduce the

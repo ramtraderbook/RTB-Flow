@@ -239,6 +239,28 @@ def test_export_refuses_repo_code_dirs_and_file_output(tmp_path, monkeypatch, ca
     assert capsys.readouterr().err == 'ERROR: Output path is not a directory\n'
 
 
+def test_preflight_cli_sends_lane_for_classic_and_preserves_milestone(tmp_path, monkeypatch, capsys):
+    import pytest
+    import sys
+    payload = {'strategy_brief': 'Scalp order flow', 'run_config': {'indicator_filters': {'modules': ['general', 'orderflow']}, 'date_from': '2026-01-01', 'date_to': '2026-01-31'}}
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps(payload), encoding='utf-8')
+    calls = []
+    def post(url, **kwargs):
+        calls.append((url, kwargs))
+        return _Resp(payload={'ready': url.endswith('?lane=classic')})
+    monkeypatch.setattr(cli.requests, 'post', post)
+    for mode, code, suffix in [('classic', 0, '?lane=classic'), ('milestone', 1, '')]:
+        monkeypatch.setattr(sys, 'argv', ['llm_generator', 'preflight', '--config', str(config), '--api', 'http://example/', '--mode', mode])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == code
+        out = capsys.readouterr()
+        assert out.err == ''
+        assert json.loads(out.out) == {'preflight_version': 1, 'ok': code == 0, 'errors': [], 'readiness': {'ready': code == 0}}
+        assert calls[-1] == ('http://example/api/generator/llm/preflight' + suffix, {'json': payload, 'timeout': 30})
+
+
 def test_preflight_api_not_ready_blocks(tmp_path, monkeypatch, capsys):
     payload = {'strategy_brief': 'Scalp order flow', 'run_config': {'indicator_filters': {'modules': ['general', 'orderflow']}, 'date_from': '2026-01-01', 'date_to': '2026-01-31'}}
     config = tmp_path / 'ok.json'

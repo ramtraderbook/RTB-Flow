@@ -222,3 +222,137 @@ def test_bad_day_rejected(days, tmp_path, monkeypatch, failure):
     with pytest.raises(ValueError, match='2026-03-11'):
         extend(days, out)
     assert not (out / 'warm_2026-03-11.ckpt').exists()
+
+
+def test_save_and_prune_ordering_and_orphan_manifest_recovery(tmp_path, monkeypatch):
+    from backend_nautilus.live import warm_checkpoint as wc
+
+    identity = {'code_hash': 'hash', 'native_slots': [], 'native_binary_sha256': None}
+    monkeypatch.setattr(wc, '_identity', lambda: identity)
+
+    real_atomic = wc._atomic
+    atomic_calls = []
+    def spy_atomic(path, content):
+        json_exists_before = path.with_suffix('.json').is_file()
+        real_atomic(path, content)
+        atomic_calls.append((path.name, json_exists_before))
+
+    monkeypatch.setattr(wc, '_atomic', spy_atomic)
+    wc._save(
+        tmp_path, '2026-01-01', {'day': '2026-01-01'},
+        dict(identity, symbol='BTCUSDT', start_day='2026-01-01', end_day='2026-01-01'),
+    )
+    # _save publishes .json first and .ckpt second (with .json already present when .ckpt is written).
+    assert atomic_calls == [
+        ('warm_2026-01-01.json', False),
+        ('warm_2026-01-01.ckpt', True),
+    ]
+
+    # Simulate hard termination mid-save of 2026-01-02 right after .json is published.
+    def interrupted_atomic(path, content):
+        if path.suffix == '.ckpt':
+            raise RuntimeError('simulated mid-save kill')
+        real_atomic(path, content)
+
+    monkeypatch.setattr(wc, '_atomic', interrupted_atomic)
+    with pytest.raises(RuntimeError, match='simulated mid-save kill'):
+        wc._save(
+            tmp_path, '2026-01-02', {'day': '2026-01-02', 'stale': True},
+            dict(identity, symbol='BTCUSDT', start_day='2026-01-01', end_day='2026-01-02'),
+        )
+    assert (tmp_path / 'warm_2026-01-02.json').is_file()
+    assert not (tmp_path / 'warm_2026-01-02.ckpt').exists()
+
+    # Orphan newer warm_2026-01-02.json is ignored by load_latest(), which returns 2026-01-01.
+    loaded_payload, loaded_manifest = wc.load_latest(tmp_path, identity)
+    assert loaded_payload == {'day': '2026-01-01'}
+    assert loaded_manifest['end_day'] == '2026-01-01'
+
+    # Later extend/save overwrites orphan warm_2026-01-02.json cleanly and prunes .ckpt before .json.
+    monkeypatch.setattr(wc, '_atomic', real_atomic)
+    monkeypatch.setattr(
+        wc, '_run',
+        lambda data, out, start, end, *args: wc._save(
+            out, str(end), {'day': str(end), 'recovered': True},
+            dict(identity, symbol='BTCUSDT', start_day='2026-01-01', end_day=str(end)),
+        ),
+    )
+
+    real_unlink = Path.unlink
+    unlink_events = []
+    def spy_unlink(self, *args, **kwargs):
+        if self.parent == tmp_path and self.name.startswith('warm_'):
+            json_present = self.with_suffix('.json').is_file()
+            ckpt_present = self.with_suffix('.ckpt').is_file()
+            unlink_events.append((self.name, ckpt_present, json_present))
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', spy_unlink)
+    retention = wc.extend(tmp_path, tmp_path, keep=1)
+    assert retention == {'retained': ['2026-01-02'], 'removed': ['2026-01-01']}
+    assert unlink_events == [
+        ('warm_2026-01-01.ckpt', True, True),
+        ('warm_2026-01-01.json', False, True),
+    ]
+    recovered_payload, recovered_manifest = wc.load_latest(tmp_path, identity)
+    assert recovered_payload == {'day': '2026-01-02', 'recovered': True}
+    assert recovered_manifest['end_day'] == '2026-01-02'
+
+
+def test_day_same_millisecond_burst_and_genuine_inversion_rejected(tmp_path):
+    from backend_nautilus.live.warm_checkpoint import _day
+
+    day = '2026-03-10'
+    folder = tmp_path / 'btcusdt' / 'aggTrades'
+    folder.mkdir(parents=True)
+    target = folder / f'{day}.parquet'
+    start = int(pd.Timestamp(day, tz='UTC').value // 1000000)
+    end = start + 86400000
+
+    # Same-millisecond burst written with scrambled agg_trade_id order on disk.
+    burst_ids_scrambled = [14, 11, 16, 10, 15, 12, 13]
+    rows = [
+        {
+            'agg_trade_id': tid,
+            'timestamp': start + 1000,
+            'price': 50000.0 + tid,
+            'quantity': 0.01,
+            'is_buyer_maker': False,
+        }
+        for tid in burst_ids_scrambled
+    ]
+    rows.append({
+        'agg_trade_id': 17,
+        'timestamp': end - 1000,
+        'price': 50017.0,
+        'quantity': 0.01,
+        'is_buyer_maker': True,
+    })
+    pd.DataFrame(rows).to_parquet(target, index=False)
+
+    frame, info = _day(tmp_path, 'BTCUSDT', day, previous=9)
+    assert frame['agg_trade_id'].tolist() == list(range(10, 18))
+    assert frame['price'].tolist() == [50000.0 + tid for tid in range(10, 18)]
+    assert info['size'] == target.stat().st_size
+
+    # Genuine timestamp/ID inversion (id=15 has strictly smaller timestamp than id=14) still fails.
+    inverted_mid = pd.DataFrame([
+        {'agg_trade_id': 10, 'timestamp': start + 1000, 'price': 50010.0, 'quantity': 0.01, 'is_buyer_maker': False},
+        {'agg_trade_id': 11, 'timestamp': start + 999, 'price': 50011.0, 'quantity': 0.01, 'is_buyer_maker': False},
+        {'agg_trade_id': 12, 'timestamp': end - 1000, 'price': 50012.0, 'quantity': 0.01, 'is_buyer_maker': True},
+    ])
+    inverted_mid.to_parquet(target, index=False)
+    with pytest.raises(ValueError, match='expected first id 10, actual 11'):
+        _day(tmp_path, 'BTCUSDT', day, previous=9)
+    with pytest.raises(ValueError, match='expected id 12, actual 10'):
+        _day(tmp_path, 'BTCUSDT', day, previous=None)
+
+    inverted_interior = pd.DataFrame([
+        {'agg_trade_id': 10, 'timestamp': start + 500, 'price': 50010.0, 'quantity': 0.01, 'is_buyer_maker': False},
+        {'agg_trade_id': 11, 'timestamp': start + 1000, 'price': 50011.0, 'quantity': 0.01, 'is_buyer_maker': False},
+        {'agg_trade_id': 12, 'timestamp': start + 999, 'price': 50012.0, 'quantity': 0.01, 'is_buyer_maker': False},
+        {'agg_trade_id': 13, 'timestamp': end - 1000, 'price': 50013.0, 'quantity': 0.01, 'is_buyer_maker': True},
+    ])
+    inverted_interior.to_parquet(target, index=False)
+    with pytest.raises(ValueError, match='expected id 11, actual 12'):
+        _day(tmp_path, 'BTCUSDT', day, previous=9)

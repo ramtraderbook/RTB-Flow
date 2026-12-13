@@ -1,5 +1,7 @@
 # LLM Generator — RTB-Flow v1.0
 
+Las nuevas iteraciones LLM capturan equity y, cuando están disponibles y vinculados al micro-run, trades cerrados y desglose de salidas de Cribado. Son diagnósticos aproximados, no evidencia de edge ni sustituto de Replay Nautilus fresco; datos ausentes o inválidos no se reconstruyen. Si algún trade opcional está abierto o tiene campos requeridos o diagnósticos inválidos, se omite la lista de trades, sin impedir la persistencia del resultado de la iteración. El historial y el detalle recuperan del YAML disponible la dirección de `fail_backtest`, incluso si falló antes de Cribado.
+
 Sistema de generación autónoma de estrategias de trading usando LLMs. El LLM Designer es el tercer
 modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML directo).
 
@@ -16,6 +18,44 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 ## Modo de la interfaz
 
 En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `precise` para los nuevos runs. La admisión API también normaliza `fast` a `precise` para nuevos requests; el selector legacy Fast/Precise no está disponible en la interfaz. Los runs históricos conservan su configuración persistida: al reanudar un run histórico `fast`, mantiene el modo sellado `fast` y la respuesta informa ese modo; no se convierte silenciosamente. Para iniciar LLM se requiere un brief no vacío; AUTO necesita General u Order Flow, no ambos individualmente.
+
+La estimación realista de preflight usa la tarifa base del modelo primario y una curva orientativa calibrada con tokens agregados de cuatro runs milestone de producción. Para classic usa además las transcripciones del 2026-12-10: K1 (`llm_46b6ccca41ee`, planner separado) registró 8.056 tokens de entrada y 2.054 de salida por planner y 3 repairs en 6 iteraciones; se presupuesta 0,5 repair por iteración al costo aproximado del designer. K2 (`llm_5e6dbecf21c1`, planner embedded) no tuvo repairs ni llamadas critic en 4 iteraciones; se usa un proxy de 0,25 repair por iteración y un overhead constante de 15.000 tokens de entrada para el designer embedded frente al milestone. El critic LLM, solo cuando está habilitado, se estima como una llamada pequeña por iteración, aunque puede no ejecutarse. Son proxies de muestras pequeñas, no garantías: la estimación no es un límite de gasto; el peor caso y la reserva de ejecución se calculan aparte.
+
+## Composición obligatoria
+
+`composition` es una configuración opcional del operador: `required_modules` y `required_indicator_patterns` exigen cada regla; `forbidden_indicator_patterns` prohíbe coincidencias en condiciones requeridas, opcionales y de salida, y en stop loss y take profit con indicador, incluso dentro de `exit_config`. Los espacios circundantes de cada entrada se eliminan antes de validar duplicados. Los patrones distinguen mayúsculas y se comparan con la clave resuelta: en condiciones ordinarias, `indicator` más `_{timeframe}` cuando hay timeframe; en stop loss y take profit, `indicator` literal, sin añadir timeframe, como lo usa el runtime. El gate de Cribado y warmup aplica la misma distinción. Cuando está presente, el primer prompt y los de iteración incluyen un bloque separado del brief no confiable con las reglas y el significado de un opcional efectivamente obligatorio. Sin composición, el prompt no cambia.
+
+Una regla requerida es efectiva si coincide con una condición requerida o si `min_required` supera la cantidad de opcionales que no coinciden con esa regla: así toda combinación válida incluye al menos una coincidencia. El control determinístico rechaza con capa `composition` después del parse y antes de Cribado, tanto en classic como milestone. El feedback identifica cada regla y hasta cinco claves compatibles ordenadas del catálogo expuesto en esa iteración; si la exposición está vacía usa el catálogo permitido del run. Si no encuentra claves informa «sin claves compatibles»; para patrones prohibidos lista las claves infractoras. No cambia los gates financieros ni concede aprobación.
+
+### Viabilidad de composición
+
+En Classic y Milestone, el preflight comprueba las reglas contra el catálogo efectivo del run, considerando módulos permitidos, exclusiones, cobertura histórica y compatibilidad Nautilus. Si una regla no tiene claves compatibles, responde `ready=false` y enumera los errores en `launch.config_errors`. La admisión y el reintento escalonado también comprueban la viabilidad y rechazan con HTTP 400 antes de persistir, lanzar procesos o llamar al proveedor. Los mensajes son:
+
+- `El patrón {pattern} figura como requerido y prohibido` (configuración persistida contradictoria; también rechaza reanudar con HTTP 400)
+- `La regla required_modules: {module} no tiene claves permitidas en el catálogo efectivo`
+- `La regla required_indicator_patterns: {pattern} no coincide con claves del catálogo efectivo`
+- `La regla required_modules: {module} queda sin claves por forbidden_indicator_patterns: {patterns}`
+- `El catálogo efectivo queda sin claves por forbidden_indicator_patterns: {patterns}`
+
+La validación de la API responde HTTP 422 para reglas mal formadas con estos mensajes (`{field}` identifica cualquiera de las tres listas):
+
+- `composition.{field} no admite valores vacíos`
+- `composition.{field} no admite duplicados`
+- `composition.required_modules contiene módulos desconocidos`
+- `composition.forbidden_indicator_patterns contiene patrones también requeridos`
+- `composition.required_modules debe estar incluido en indicator_filters.modules`
+
+En Lanzar LLM, **Composición obligatoria (operador)** es opcional y está desactivada por defecto. Al activarla se eligen módulos y se escriben patrones, uno por línea; la validación local aparece junto a los controles y los errores de preflight también se anuncian en el estado de preparación.
+
+Para diversidad de mecanismos y precalentamiento del Replay acotado, ver [diversidad de mecanismos](GENERATOR_MECHANISM_DIVERSITY.md) y [Fresh pre-roll](GENERATOR_FRESH_PREROLL.md).
+
+## Cobertura de OI y liquidaciones del catálogo LLM
+
+Antes de la admisión se comprueban los archivos OI y forceOrder de la ventana elegida, inclusive, más 20 días previos para OI (20 barras 1D de `backend_nautilus/indicators/orderflow/oi_signals.py:12`; el tracker requiere 7 días) y 30 días para liquidaciones (30 barras 1D, `backend_nautilus/indicators/orderflow/liquidations.py:17-29,47-49`). Esto no verifica el warmup efectivo del cache. Cualquier día sin datos excluye la familia (`oi_*`, `bar_stats_*_avg_oi_change` o `liq_*`) del catálogo; el snapshot registra un resumen de cantidad, primera y última fecha y hasta cinco rangos consecutivos, y la validación previa rechaza referencias a esa familia. La comprobación de requisitos muestra las exclusiones sin crear un run. Un día se considera cubierto con al menos una muestra legible: esto **no** garantiza continuidad intradía. Un día sin eventos forceOrder se considera faltante conservadoramente. Se leen los datos crudos actuales: un cache construido antes de un backfill puede seguir sin esos valores, aunque la cobertura actual sea completa.
+
+La admisión idempotente reconstruye el catálogo: si cambió la cobertura y con ella el catálogo o sus exclusiones, el reintento devuelve HTTP 409 por cambio de configuración ejecutable; no modifica el run anterior. El preflight es una lectura de ese momento, no una reserva de datos ni garantía de cobertura futura.
+
+En los lanzamientos HTTP classic y milestone, si el servidor observa `http.disconnect` en la comprobación previa a la admisión durable, responde HTTP 499 con `detail: "Client disconnected before admission"` y no inicia ese lanzamiento. En un reintento de una reserva existente también comprueba la desconexión antes de prepararla para reanudar; la reserva previa no desaparece. La comprobación no es atómica con la aceptación durable: un timeout del cliente no garantiza que el servidor haya observado la desconexión a tiempo ni que no se haya aceptado el run. Consultá el estado antes de reintentar.
 
 ## Autoridad de passed/passed_count/best_fitness/fitness_score/result_class
 
@@ -38,7 +78,9 @@ En `POST /api/generator/llm/runs`, el campo opcional de nivel superior `generato
 
 Con tiers ON, `validation.replay_receipt_ref` es la referencia no vacía que liga una entrada a un recibo de Replay; `VALIDATED` sin ella se trata como `UNKNOWN`. La presencia de la referencia no verifica por sí sola el recibo ni concede robustez. Las pistas exploratorias se ordenan por fecha descendente y nombre, sin ranking financiero. Un rechazo explícito del gate de actividad consume paciencia exploratoria; un prefiltro financiero aproximado, evidencia ambigua o `gate_unavailable` permanece `unknown`.
 
-**Structured strategy draft (M3):** con `generator_features.structured_strategy_draft_v1=true` el request de estrategia (y sus reintentos semánticos) se envía en modo texto (`ResponseFormat.TEXT`, sin prefill) con una instrucción final de sistema que reemplaza solo el formato YAML por JSON y el último mensaje USER recibe el schema de `StrategyDraftV1` más las claves de indicadores permitidas del run (catálogo compacto, solo nombres). La respuesta se valida con `GeneratorStructuredAdapter`: solo se quita una cerca ```` ```json ```` envolvente; nunca se normalizan indicadores, umbrales, dirección, condiciones, sizing ni exits. JSON inválido, vacío, truncado o un rechazo → `FAIL_PARSE` (`parse_error: …`, capa `parse`); JSON que viola el schema → `FAIL_VALIDATE` (`schema_error: <campo>: <mensaje>`, capa `schema`). Un draft válido se compila de forma pura a YAML canónico (`draft_to_existing_yaml_dict` + `dump_canonical_yaml`) y sigue el mismo camino de validación semántica/Cribado; `position_size` se sigue inyectando en el único punto existente. El audit existente (`llm_audit_json`) guarda `structured_draft` con respuesta cruda y draft (máx. 32 KB por campo, marcador `[truncated]`), `yaml_raw_sha256` y métricas técnicas `parse_success`, `schema_success`, `semantic_success`, `repair_attempts` — no son métricas financieras. El contrato se agrega solo al último mensaje de cada request, no al historial; los indicadores fuera del catálogo del run se rechazan. El audit guarda intentos y `final_yaml_raw_sha256`; redacta patrones comunes de credenciales y limita el audit del draft a 16 claves de 2 KB cada una (redacción best-effort, no detector universal). El código devuelto por el modelo nunca se ejecuta. OFF: `ResponseParser` y el request YAML quedan idénticos.
+**Structured strategy draft (M3):** con `generator_features.structured_strategy_draft_v1=true` el request de estrategia (y sus reintentos semánticos) se envía en modo texto (`ResponseFormat.TEXT`, sin prefill) con una instrucción final de sistema que reemplaza solo el formato YAML por JSON y el último mensaje USER recibe el schema de `StrategyDraftV1` más las claves de indicadores permitidas del run (catálogo compacto, solo nombres). La respuesta se valida con `GeneratorStructuredAdapter`: solo se quita una cerca ```` ```json ```` envolvente; nunca se normalizan indicadores, umbrales, dirección, condiciones, sizing ni exits. JSON inválido, truncado o un rechazo → `FAIL_PARSE` (`parse_error: …`, capa `parse`); respuesta vacía o exactamente `---` → capa `abstention`; JSON que viola el schema → `FAIL_VALIDATE` (`schema_error: <campo>: <mensaje>`, capa `schema`). Un draft válido se compila de forma pura a YAML canónico (`draft_to_existing_yaml_dict` + `dump_canonical_yaml`) y sigue el mismo camino de validación semántica/Cribado; `position_size` se sigue inyectando en el único punto existente. El audit existente (`llm_audit_json`) guarda `structured_draft` con respuesta cruda y draft (máx. 32 KB por campo, marcador `[truncated]`), `yaml_raw_sha256` y métricas técnicas `parse_success`, `schema_success`, `semantic_success`, `repair_attempts` — no son métricas financieras. El contrato se agrega solo al último mensaje de cada request, no al historial; los indicadores fuera del catálogo del run se rechazan. El audit guarda intentos y `final_yaml_raw_sha256`; redacta patrones comunes de credenciales y limita el audit del draft a 16 claves de 2 KB cada una (redacción best-effort, no detector universal). El código devuelto por el modelo nunca se ejecuta. OFF: `ResponseParser` y el request YAML quedan idénticos.
+
+Si una reparación semántica deja una dirección incompatible con la ficha o el nicho direccional aplicable, el gate la rechaza antes de invocar el crítico consultivo pago cuando el crítico está habilitado.
 
 **Crítico LLM consultivo (M6.3):** con `hypothesis_critic_v1` y `designer.critic_mode="llm"` (default `deterministic`; sin el flag o con un proveedor distinto de `openai` o `anthropic` directo, HTTP 422; Anthropic recibe una instrucción JSON y el crítico valida la respuesta, sin garantía de formato por el proveedor; el flujo milestone lo rechaza), después del crítico determinístico, sólo si éste no bloqueó y si el gate de Cribado no va a rechazar la estrategia por indicadores no soportados, una llamada al modelo del run (`max_tokens` = el del run, tope 1500) agrega hallazgos como warnings (`source: "llm"`): nunca bloquea, aprueba ni puntúa; sus tokens, costo y latencia cuentan en la iteración y el presupuesto, y el audit guarda `llm_critic` (versión de plantilla, modelo, tokens, costo, latencia, estado). Cualquier falla o presupuesto agotado deja `critic_unavailable` con `source: "llm"`, que no cuenta como crítico no disponible en el reporte de calidad; un error de configuración del proveedor aborta el run como en el resto del loop. La comparación de runs lista `critic_mode` entre las diferencias de generación. Sólo integra los códigos compartidos con el determinístico (`incompatible_conditions`, `invalidation_conflict`, `mechanism_restatement`, `rare_without_context`, `lookahead_wording`); `thesis_strategy_mismatch` queda fuera por ruidoso. Se adoptó por el benchmark `docs/generator_evals/LLM_CRITIC_BENCHMARK.md` (códigos compartidos: recall 0,50 → 1,00 con la misma precisión 0,83).
 
@@ -79,7 +121,7 @@ Se compararon prompt, carril y modelo con `scripts/generator_ab.py` sobre los mi
 - **Carril:** milestone genera más candidatas y más diversidad que classic+V3, a menos de la mitad del costo.
 - **Prompt:** v2 iguala a v1 y copia menos el ejemplo de exits.
 - **Modelo:** DeepSeek V4.1 Flash es el más eficiente por candidata; Claude Opus 5.5 y GLM 5.3 (con `max_tokens` 32768) son los que más candidatas generan; Claude Haiku 5.5 es el más flojo.
-- **Validación milestone:** hasta `b6786619` ninguna candidata milestone podía llegar al Replay (el recibo de señales no traía `ledger_sha256`). Ahora el recibo se liga al YAML canónico de la candidata, y un rechazo determinístico del preflight descarta esa candidata y pasa a la siguiente. `VALIDATED` en milestone significa "pasó el Replay Nautilus fresco acotado y el chequeo de fidelidad", **no rentable**: uno de los dos validados del experimento cerró con PnL negativo.
+- **Validación milestone:** hasta `b6786619` ninguna candidata milestone podía llegar al Replay (el recibo de señales no traía `ledger_sha256`). El recibo se liga al YAML canónico; un rechazo descarta esa candidata y pasa a la siguiente. `VALIDATED` en milestone exige pasar el Replay Nautilus fresco acotado y fidelidad **y** los mínimos efectivos de PF y actividad descritos abajo. No implica robustez ni aprobación para operar.
 
 Compatibilidad de proveedores confirmada en vivo: Claude 5.5 directo no acepta `temperature` (el catálogo la omite con `supports_temperature: false`) y devuelve bloques de razonamiento antes del texto (el adaptador toma solo los bloques `text`, y si no hay texto conserva el costo facturado). GLM 5.3 en Zen necesita `max_tokens` grande porque razona más de 8192 tokens.
 
@@ -123,6 +165,8 @@ Fase C usa el checker existente y distingue validado, rechazado, obsoleto/no vin
 
 Las solicitudes públicas de milestone generan una identidad nueva por lanzamiento: repetir el mismo body después de terminar el run crea otro milestone, no un replay idempotente. Este comportamiento es previo a la recuperación del worker clásico.
 
+**Fidelidad y recuperación milestone (incidente 10–11 dic 2026):** dos runs relanzaron indefinidamente Replay terminado porque la autoridad de gates había caducado y el resultado era `EXPERIMENTAL`. El preflight y el lanzamiento milestone ahora exigen gates vigentes y probados; si no, informan `Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py`. Si un Replay completo encuentra autoridad stale/untested, el milestone termina `FAILED` con `terminal_reason=fidelity_gates_stale`: conserva la candidata y su rank, sin aprobarla ni rechazarla. El operador debe refrescar los gates y lanzar un milestone nuevo. Interrupciones transitorias conservan el rank y se reintentan; tras tres interrupciones persistidas para ese rank, incluso con reinicios de Lab, termina `FAILED` con `validation_retries_exhausted`. `VALIDATED` sigue requiriendo un receipt aceptado.
+
 ### Resolución manual de un worker clásico interrumpido
 
 Un owner `unknown` permanece visible y bloquea nuevos runs; no se resuelve automáticamente. Antes de usar `POST /api/generator/llm/runs/{id}/resolve-interrupted`, el operador debe comprobar los procesos, logs y estado del worker, incluso uno que todavía esté arrancando: una identidad o lease ausente no demuestra que no exista un proceso. El endpoint rechaza con 409 un lease vivo o worker local y nunca lanza otro proceso. Si el probe no indica `alive`, registra `interrupted` mediante actualización condicional; repetirlo en un run terminal conserva su estado. No usarlo si hay dudas de que el worker siga ejecutándose.
@@ -141,14 +185,85 @@ polling cada 4s. Los eventos `llm_activity` llegan por WebSocket para actualizac
 
 ## Pipeline v2 — Semántico con Arquetipos
 
-La diferencia principal respecto a v1 es que el LLM ya no recibe el catálogo completo (~743 indicadores)
-para elegir libremente. En cambio:
+1. **Se selecciona un arquetipo** (round-robin o fijo por config): define la tesis operativa. Los prompts de iteración muestran el arquetipo activo y sus slots obligatorios de RA01, incluso tras una rotación.
+2. Para runs nuevos los módulos por defecto son `general`, `orderflow` y `technical`;
+   una selección explícita del operador prevalece. El gate de Cribado y las exclusiones
+   por cobertura de datos siguen siendo autoritativos: depth SCREENING-only y familias
+   OI/liquidaciones sin cobertura no se ofrecen.
+3. Cada iteración muestra hasta 250 claves elegibles por módulo, priorizando las menos
+   expuestas y conservando los ejemplos requeridos y candidatos para las familias requeridas
+   del arquetipo. Los empates son determinísticos por run. La línea de cobertura informa
+   claves, familias semánticas y porcentaje acumulado; no es evidencia financiera.
+   Las claves mostradas se registran en `llm_audit_json.catalog_exposure_v1` para
+   reconstruir los conteos al reanudar; filas históricas sin ese registro son desconocidas.
+4. El prompt apunta a un nicho viable de familia y horizonte del arquetipo, tesis
+   direccional y estilo de salida (parcial o total, sujeto a las restricciones del
+   operador). Se elige el menos usado con desempate determinístico por run y se guarda
+   en `llm_audit_json.niche_v1` para reanudar; no usa resultados de validación.
+   En un run `direction=BOTH`, un nicho nuevo de 5 celdas fija una sola dirección
+   antes del planner. Esa dirección se mantiene en el planner, la ficha, el prompt
+   renderizado, el YAML, la reparación semántica y el `niche_v1` persistido, también
+   al rotar arquetipo o catálogo y al reanudar. No se realinea el nicho a una ficha
+   del lado opuesto. Sólo en ese nicho, una ficha o un YAML de otro lado se rechaza
+   como fallo de validación antes del Cribado y antes de un dry-run exitoso; no se
+   reescribe la dirección ni se tocan los gates financieros. LONG y SHORT fijos, y
+   un BOTH sin nicho viable, no usan ese rechazo previo: un dry-run sigue pudiendo
+   persistir SKIPPED aunque la reparación semántica cambie el lado, y el desajuste
+   ficha/YAML se sigue rechazando después, en el camino de Cribado, para todos los
+   carriles. El sorteo y el mandato que alterna la última dirección emitida siguen
+   sólo si no hay nicho viable (semántica legacy, LONG/SHORT al azar). Sin nicho
+   viable, una dirección de ficha de hipótesis sigue mandando el prompt de esa solicitud.
+5. El YAML final tiene un presupuesto de hasta 4 condiciones requeridas, 4 familias
+   distintas y 6 opcionales. Familias sin clasificación semántica se cuentan por
+   indicador base conservadoramente. La novedad compara los nombres base requeridos
+   elegidos (no las claves ofrecidas en el prompt) mediante Jaccard, con solapamiento
+   de familia/horizonte: coincidencia exacta se rechaza con capa `novelty`, similitud
+   ≥ 0,8 avisa en el siguiente feedback. Por debajo de 0,8 no avisa. No ordena por
+   PnL ni WR de Cribado. Las opcionales no entran en la comparación.
 
-1. **Se selecciona un arquetipo** (round-robin o fijo por config): define la tesis operativa.
-2. **El catálogo se filtra** al subset de indicadores compatibles con ese arquetipo.
-3. **El LLM genera dentro de ese espacio reducido**, con reglas explícitas de compatibilidad.
-4. **El validador semántico rechaza** lo que queda fuera: mezclas de horizonte, redundancias,
-   triggers usados como filtros, etc.
+Cuando el catálogo renderizado incluye tanto `technical` como `orderflow`, el mensaje
+alterna orientación exploratoria: considera condiciones requeridas complementarias solo
+si la tesis, el arquetipo, sus familias obligatorias, los roles y las reglas semánticas
+lo permiten; un mono-trigger permanece solo y puede acompañarse de confirmación técnica
+opcional compatible. En otros turnos invita a explorar otra familia técnica expuesta.
+No es una cuota ni garantiza combinaciones válidas o edge: la exposición se mide por
+claves ofrecidas y el uso real se observa separadamente en los YAML generados.
+
+Límites vigentes de diversidad (no son aprobación ni ranking). Cada iteración ofrece
+hasta 250 claves por módulo: es exposición ofrecida, no lo que el modelo elige.
+Medición offline de este checkout sobre el catálogo efectivo por defecto
+(`general`/`orderflow`/`technical`, gate de Cribado, ventana sin liquidaciones):
+173 + 428 + 123 = 724 claves elegibles. `orderflow` no cabe en una iteración (250 de
+428); en 2 iteraciones la unión ofrecida cubre las 724 y, dentro de cada módulo, los
+conteos difieren como máximo en 1. Un fixture sintético de la misma forma (260/100/40)
+reproduce esa cobertura ofrecida y distingue un elegido de 4 nombres, que no es el
+slice ofrecido. Celdas históricas de 4 componentes no tienen dirección y no fijan el
+YAML. Un nicho nuevo de 5 celdas en `direction=BOTH` sí fija el lado: si el YAML o la
+ficha no coinciden, la iteración se rechaza antes del Cribado.
+6. El validador semántico mantiene sus reglas: mezclas de horizonte, redundancias,
+   triggers usados como filtros, etc. La rotación no modifica la identidad de una
+   solicitud explícita ni utiliza resultados de validación fuera de muestra. Cuando
+   falta cobertura OI o liquidaciones, el mensaje de usuario v2 advierte que se ignoren
+   los ejemplos de esas familias sin modificar la identidad del prompt de sistema.
+
+### Mapa de nichos
+
+`GET /api/generator/llm/runs/{run_id}/archive` reconstruye el mapa desde las filas
+persistidas, sin una tabla ni migración nueva. Cada celda cuenta intentos y elegibles;
+la representante es la **primera** candidata `SCREENING` cuyo gate de actividad y
+prefiltro financiero registraron `candidate`, con evidencia limpia y elegible. No se
+ordena por PF, PnL ni ninguna métrica financiera. Los resultados Fresh Replay se
+presentan únicamente como outcomes separados y nunca influyen en la selección.
+El porcentaje es celdas visitadas sobre el universo viable persistido; si el universo
+falta o difiere entre filas históricas se muestra como desconocido. Las iteraciones
+exponen `niche`, `catalog_coverage` (porcentaje de claves antes/después),
+`niche_coverage` (porcentaje de celdas antes/después) y `novelty` cuando hay auditoría. El panel Lab «Mapa de nichos» es informativo, no aprobación.
+
+La selección de nuevos nichos también cuenta intentos de runs finalizados antes del
+inicio del run actual, sólo si la identidad SHA-256 del catálogo efectivo y su
+metadata semántica coincide. Usa exclusivamente conteos, nunca PF ni Replay; si la
+identidad o la auditoría histórica faltan, se omiten. El porcentaje de Cribado y sus
+métricas son aproximados y no validan ni promueven una estrategia.
 
 ### Arquetipos implementados (`backend/generator/llm_designer/archetypes.py`)
 
@@ -176,6 +291,8 @@ encima del subset.
 ---
 
 ## Loop Autónomo — `StrategyIterator`
+
+Una respuesta cuyo texto, sin espacios de borde, está vacío o es exactamente `---` es una abstención, tanto en generación como en reparación semántica. Las respuestas truncadas por límite de tokens no son abstenciones: siguen el tratamiento de parse con feedback para acortar el YAML y reinician la racha. Se registra con `outcome=fail_parse` por compatibilidad y capa `abstention` separada en el embudo, sin ejecutar Cribado. El siguiente prompt pide una estrategia falsable que responda la pregunta del operador con los indicadores permitidos, sin sustituir silenciosamente la tesis. Tras dos abstenciones consecutivas el run termina con `stop_reason=repeated_abstention`; la racha se conserva al reanudar y un resultado distinto la reinicia. El costo ya facturado permanece registrado. En Milestone, si hay al menos dos YAML distintos, se continúa con la shortlist y Fresh Replay; si no, termina `COMPLETED_NO_VALIDATED_CANDIDATE` con `terminal_reason=repeated_abstention`. El `stop_reason` del run conserva `repeated_abstention` en ambos casos. Otros errores de parse conservan su tratamiento anterior.
 
 Por cada iteración:
 
@@ -217,6 +334,10 @@ Por cada iteración:
 > deja en cero. La propuesta de quitar filtros económicos de la selección actual
 > quedó retirada por diagnóstico inicial incorrecto, no como tarea pendiente.
 > Ver [corrección del hallazgo y evidencia](SCREENING_SELECTION_AUDIT.md).
+
+### Calidad de hipótesis compartida
+
+En Classic y Milestone, el prompt inicial y los siguientes orientan al modelo a conservar la pregunta explícita del operador como dato no confiable; ante intención abierta, a explorar mecanismos propios distintos y falsables. Piden condiciones alcanzables, confirmación independiente compatible y expectativa neta positiva después de costos, sin sustituir silenciosamente la pregunta por proxies. La novedad y el feedback se interpretan dentro de esa pregunta cuando existe. Es orientación, no garantía de adopción ni de edge; no modifica validadores, filtros, presupuesto ni aprobación.
 
 ### Límite de confianza del strategy brief
 
@@ -538,6 +659,14 @@ class DesignerConfig:
 
 ---
 
+## Transcripciones LLM
+
+Cada llamada externa del diseñador, planner, reparación o crítico guarda una línea JSON comprimida en `logs/llm_transcripts/<run_id>.jsonl.gz`, fuera de la base de datos. `RTB_LLM_LOGS_ROOT` cambia la raíz de `logs`. La línea incluye mensajes variables, respuesta, fase, intento, modelo, tokens, costo, resultado y hashes de la solicitud y del system prompt; no duplica el system prompt ni el bloque del catálogo. Cada campo de texto se limita a 64 KiB con un marcador de truncado. Se esperan aproximadamente 3–5 KB comprimidos por iteración, no es un límite garantizado.
+
+Al iniciar una corrida se conservan todas las transcripciones de los últimos 90 días y las 200 más recientes, el conjunto mayor. La limpieza y la escritura son fail-soft y usan un thread. Lab permite abrir **Ver conversación** por iteración; la API ofrece `GET /api/generator/llm/runs/{run_id}/transcript?iteration=N`. Se guarda una línea por llamada externa a `generate`, no por cada reintento interno del proveedor.
+
+No se almacenan automáticamente claves API ni headers. Los mensajes y respuestas pueden contener información sensible que el usuario o el modelo incluyan en su texto: proteger el directorio de logs y no introducir secretos en los briefs.
+
 ## Endpoints REST
 
 Prefijo: `/api/generator`
@@ -726,7 +855,7 @@ class LLMProvider(ABC):
 
 | Provider | `provider_name` | Modelos disponibles |
 |----------|-----------------|---------------------|
-| `AnthropicProvider` | `"anthropic"` | claude-sonnet-4-6 (default del provider), claude-sonnet-4-5, claude-opus-4-5, claude-haiku-4-5; familia Claude 5 agregada el 2026-11-12: claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
+| `AnthropicProvider` | `"anthropic"` | claude-sonnet-5-5 (default del provider), claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
 | `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen; agregados el 2026-11-12: gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna, claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
 | `OpenAIProvider` | `"openai"` | API directa de OpenAI (Responses API), agregado el 2026-11-16: gpt-6.1-sol (default del provider), gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-6-luna |
 
@@ -786,18 +915,18 @@ providers:
   anthropic:
     display_name: "Anthropic"
     api_key_env: "ANTHROPIC_API_KEY"
-    default_model: "claude-sonnet-4-6"
+    default_model: "claude-sonnet-5-5"
     models:
-      - id: "claude-sonnet-4-6"
+      - id: "claude-sonnet-5-5"
         family: "claude"
-        context_window: 200000
-        input_price_per_1m: 3.00    # USD por 1M tokens de entrada
-        output_price_per_1m: 15.00  # USD por 1M tokens de salida
-      - id: "claude-haiku-4-5"
+        context_window: 1000000
+        input_price_per_1m: 2.00    # USD por 1M tokens de entrada
+        output_price_per_1m: 10.00   # USD por 1M tokens de salida
+      - id: "claude-haiku-5-5"
         family: "claude"
-        context_window: 200000
-        input_price_per_1m: 0.80
-        output_price_per_1m: 4.00
+        context_window: 1000000
+        input_price_per_1m: 0.10
+        output_price_per_1m: 0.50
   opencode_zen:
     display_name: "OpenCode Zen"
     api_key_env: "OPENCODE_ZEN_API_KEY"
@@ -843,6 +972,8 @@ python scripts/llm_generator.py results --run-id $RUN_ID
 
 **Comandos M8 (`preflight`, `launch`, `export`):** `preflight` y `launch` usan por defecto `--mode milestone`, el modelo y endpoint `/api/generator/llm/milestones` de la web. Para el flujo classic elegir `--mode classic` en ambos comandos: usa `/api/generator/llm/runs` y permite `generator_features`. Milestone rechaza ese campo y `planner_mode=separate`; exige screening productivo. `preflight` imprime `{"preflight_version":1,"ok":…,"errors":[{"field","message"}]}` con paridad de configuración solamente; con `--api` consulta además `/llm/preflight`, cuya readiness usa el modelo classic e informa `milestone_configured`; si la readiness responde `ready=false` (caché, proveedor) el reporte queda `ok=false` y el exit es 1, igual que la web bloquea. Exit: 0 ok, 1 configuración/readiness/rechazo HTTP de la API (se imprime el `detail` del servidor), 2 error de uso/archivo/red. Un `--config` con BOM UTF-8 (PowerShell) se acepta. `launch` rechaza (exit 1, imprime el reporte) si la configuración falla y si no hace POST al endpoint elegido e imprime el `run_id`; el servidor aplica los gates runtime, incluido el coordinator milestone. No existe un motor CLI paralelo. `export` baja los bytes exactos de `/strategies/{id}/yaml` y el manifest de `/research/export-manifest`, verifica que `sha256(yaml) == yaml_raw_sha256` y escribe `strategy_<id>.yaml` + `strategy_<id>.manifest.json` de forma atómica (temporales + link, sin pisar archivos; ante falla no deja nada). Solo exporta candidatas con `fresh_replay.approval=APPROVED` (si no, exit 1 sin escribir nada); si el binding no es `VERIFIED` exporta pero avisa por stderr (`WARNING: Replay approval is not bound to these YAML bytes`). Rechaza (exit 1) `--output` dentro de `data/`, `backend/`, `backend_nautilus/`, `frontend/`, `scripts/` del repo o de `NAUTILUS_CACHE_DIR` — incluidos alias de Windows (`\\?\`, `\\localhost\C$`) y junctions, comparando identidad de archivo —, una ruta que es archivo y archivos existentes; manifest 404 (flag `research_record_v1` OFF en el run) o 409 (binding inválido) → exit 1. Nunca importa ni ejecuta Campaigns: importar la estrategia sigue siendo una acción manual del owner. `submit` sigue retirado (exit 2). El flag `unified_cli_v1` del plan (§9.1) queda declarado, en `false` y sin efecto: los comandos M8 son aditivos y no cambian ningún comando previo (diferencial byte-idéntico), así que no hay comportamiento OFF que proteger; la web tampoco lo ofrece. Si un cambio futuro alterara un comando existente, ese cambio debe quedar detrás de este flag.
 
+**Cobertura del CLI:** `start-run --data-dir <directorio>` (default `data`) usa la misma cobertura con warmup que la API para excluir familias OI y liquidaciones del catálogo impreso y guardado. `auto-run --resume` conserva las exclusiones del snapshot; si el snapshot anterior no tiene `excluded_families`, conserva el comportamiento previo sin exclusión por cobertura. La presencia de datos no certifica continuidad intradía ni el estado de construcción del cache.
+
 **Reanudar un run classic (`auto-run --resume`):** retoma un run classic terminal (`completed`, `stopped`, `error`, `failed`, `interrupted`) con su configuración de designer persistida —proveedor, modelo, presupuesto, límites y features— por el mismo motor (`GeneratorEngine.run_llm`) que usa el worker de la API; los flags de designer de la línea de comando se ignoran. Requiere `exploration_progress_v1` persistido ON (sin checkpoints no hay reconstrucción). Rechaza con exit 1, sin llamar al proveedor ni modificar el run: milestone, runs con `request_id` (su procedencia sólo la verifica el worker), motor legacy (`use_nautilus=false`), runs activos o con worker asociado, iteraciones sin terminar y totales persistidos no finitos o negativos. Antes del claim se validan las filas y totales sin escribir. El claim `terminal → in_progress` es atómico y posee un nonce y lease OS exclusivo reconocido por la recuperación de workers; otro resume y `resolve-interrupted` contra el lease vivo se rechazan. Una falla antes del loop restaura el estado terminal y sus timestamps originales; si el loop arrancó pero no finalizó, queda `interrupted`. Al finalizar se libera solo la identidad propia. Si el CLI muere abruptamente, verificar procesos y logs antes de usar `POST /api/generator/llm/runs/{id}/resolve-interrupted`; luego la reconciliación clásica limpia el lease terminal verificado (por ejemplo, al pasar por la admisión de un nuevo run). Una iteración que quedó a medias (por ejemplo `backtesting` tras un crash durante el Cribado) impide reanudar salvo que el operador agregue `--discard-unfinished`: antes del claim valida outcomes y totales como si ya fueran terminales; outcomes desconocidos o NULL se rechazan. Si hay filas huérfanas requiere `--unrecorded-cost USD`: cota finita positiva por iteración provista por el operador (por ejemplo desde el dashboard del proveedor). Se imputa el máximo entre esa cota y el máximo histórico registrado, si existe. `--unrecorded-cost` sin `--discard-unfinished` se rechaza. Con el run en propiedad, las filas planificadas pasan a `fail_backtest`/`interrupted`, con el costo imputado y su fuente marcados en `rejection_details` y contado en el presupuesto; cuentan como fallo sin evidencia de exploración. El operador debe asegurar que la cota cubra el gasto real; el programa no puede verificarlo. Si el loop no arranca, restaura filas y snapshot del run; si arranca, el descarte persiste. `--discard-unfinished` sin `--resume` sale con exit 1. También rechaza runs con `backtest_mode='full'` (retirado). Al terminar registra su propio `stop_reason` y el estado `completed`/`stopped`, como el worker. El claim limpia `stop_requested`/`pause_requested` viejos (se restauran si el resume falla antes del loop) y un watcher sondea esos flags cada 5 s: los botones Stop/Pausa de la web controlan el resume del CLI igual que un run del worker (además de Ctrl+C). Con `exploration_progress_v1` ON, un Stop que llega durante una evaluación de Cribado cierra esa iteración como `skipped` (capa `stopped`) con su costo LLM conocido, sin generar una estrategia guardable ni consumir fallos/paciencia; el run termina `stopped` y se reanuda sin `--discard-unfinished`. OFF no cambia. Restaura paciencia de exploración, rachas de fallos y de errores del proveedor, costo, tokens y mejor fitness. Detalle: `docs/generator_evals/RESUME_AND_CRITIC_BINDING.md`. Sin `--resume`, `auto-run` no cambia.
 
 ### Exit codes
@@ -884,11 +1015,29 @@ Defaults actuales recomendados para runs cortos de validación:
 | `leverage` | `1` |
 | `sizing_mode` | `fixed_usd` |
 | `fixed_usd_amount` | `100` |
-| `tp1_range` | `[2.0, 3.5]` |
-| `max_hold_range` | `[7200, 28800]` |
-| `tp1_close_range` | `[100, 100]` |
+| `sl_range` | `[1.0, 1.5]` |
+| `tp1_range` | `[1.5, 3.0]` |
+| `tp2_range` | `[2.5, 5.0]` |
+| `trailing_types` | `[breakeven, structure]` |
+| `max_hold_range` | `[7200, 43200]` |
+| `tp1_close_range` | `[50, 100]` |
 | `context_invalidation` | `deny` |
 | `exit_on_exhaustion` | `deny` |
+
+La web envía explícitamente estos defaults de salida. Las solicitudes API/CLI que
+omiten `exit_constraints` conservan los defaults anteriores: SL `[0.3, 1.5]`, TP1
+`[2.0, 3.5]`, TP2 `[3.0, 5.0]`, trailing `breakeven`, hold `[7200, 28800]` y
+cierre TP1 `[100, 100]`. Los valores explícitos y las restricciones guardadas no se
+reemplazan; así se conserva la identidad de admisión de solicitudes anteriores.
+
+El prompt v2 resume hasta las últimas ocho iteraciones con salidas reconocibles:
+stop porcentual, TP1 en R, cierre parcial, trailing y hold en segundos; muestra
+los valores reales, no intervalos que puedan exceder las restricciones. Pide variar respecto de las últimas dos iteraciones,
+siempre dentro de `exit_constraints`; si la anterior pasó los filtros de actividad y
+prefiltro financiero de Cribado en la ventana de diseño, permite refinar esa salida.
+No usa resultados de Replay fresco ni del holdout. Si las últimas tres salidas tienen
+el mismo estilo, agrega un aviso al feedback, sin rechazar la estrategia. Iteraciones
+sin YAML de salida reconocible no se inventan ni se comparan.
 
 ### `useGenerator.js` (store Zustand)
 
@@ -958,6 +1107,14 @@ Ejemplo: `min_payout: 1.5` exige que las estrategias ganen al menos 1.5× lo que
 
 ## Gate de actividad y prefiltro financiero del Cribado
 
+El prompt v2 comunica el mínimo de actividad de la ventana y resume los rechazos
+anteriores del run para orientar la próxima tesis. Estas adiciones son contenido de
+los mensajes de usuario: no modifican la identidad ni el hash del system prompt.
+Esto apunta a rechazos por
+actividad o validación (49 de 146 iteraciones auditadas, aproximadamente un tercio).
+Los 97 casos con suficientes trades y PF<1 reflejan falta de edge en el Cribado
+aproximado: ni el prompt ni una validación previa corrigen esa falta de edge.
+
 Una estrategia que sobrevive al Cribado es una **candidata**, nunca una aprobada: la
 aprobación sale del Replay Nautilus. Para ser candidata tiene que ser elegible
 (YAML válido, indicadores soportados, evaluación limpia, cobertura de cache) **y**
@@ -996,6 +1153,14 @@ Decisión del owner (2026-11-12): los filtros financieros que el operador config
 descartan** en el Cribado, tal como los puso, para decidir qué candidatas se ganan
 un Replay Nautilus completo.
 
+Para experimentos únicamente, el owner eligió un piso PF separado y optativo
+`screening_gates.prefilter_min_pf` (mayor que 0 y hasta 1); si se omite, el
+comportamiento por defecto no cambia. Solo permite que casi-candidatas lleguen al
+Replay: no aprueba ni ordena, y la aprobación sigue exigiendo el PF mínimo de
+fitness en el Replay fresco. En la evidencia de
+[`odd/tasks/screening-pf-floor.md`](../odd/tasks/screening-pf-floor.md), X3 pasó de
+0,92 en Cribado a 1,00 en Replay y X5 de 0,76 a 0,92.
+
 - **Es aproximado.** Las métricas del Cribado deciden exits al cierre de vela 5m.
   El error contra Replay no está medido: el prefiltro puede descartar estrategias
   que en Replay cumplirían, y dejar pasar otras que no.
@@ -1023,10 +1188,19 @@ un Replay Nautilus completo.
   aproximadas)*, y aclara que solo un fresh Replay Nautilus confirma PnL. Una que
   falla se reporta como *descartada por el prefiltro financiero aproximado*. Las
   métricas y el fitness score del prompt se etiquetan como aproximados del Cribado.
-- **El Replay acotado del milestone no es una aprobación de rendimiento:** valida con
-  una ventana de 7 días (`BOUNDED_EXECUTABILITY_FIDELITY`: comprueba ejecución con
-  fills fieles). La aprobación por filtros se hace sobre un Replay de ventana
-  completa (siguiente sección).
+- **Separación temporal de nuevos milestones:** los últimos 7 días inclusivos del rango solicitado se reservan para Replay; el diseño y Cribado terminan el día anterior y deben conservar al menos 14 días. `POST /api/generator/llm/preflight` comprueba la cobertura y actividad del diseño y devuelve `design_window` y `holdout_window`; un rango demasiado corto produce un error de configuración y no queda listo. Para classic, el frontend, el preflight CLI con `--mode classic` y los brazos classic del A/B usan `?lane=classic` (sin separación ni requisito OI de holdout); milestone usa el preflight por defecto. El status del run expone ambas ventanas solo cuando están persistidas. El request y su identidad siguen vinculados al rango solicitado; la configuración persistida del worker contiene la ventana de diseño y ambas ventanas derivadas. El prompt recibe únicamente la ventana de diseño. Runs almacenados sin `holdout_window` conservan el selector histórico de 7 días que termina en la última señal de Cribado; no se reinterpretan. El carril classic no cambia: queda pendiente decidir si su aprobación Replay también debe exigir holdout.
+- **Cobertura OI del holdout:** el preflight y la admisión de milestones exigen un archivo diario OI para cada uno de los 7 días reservados, en la misma raíz de datos que Replay; informan las fechas faltantes antes de lanzar. Antes de reintentar, elegí un holdout con cobertura o restaurá los días faltantes desde un archivo existente y confiable. El endpoint `openInterestHist` de Binance solo ofrece aproximadamente los últimos 30 días; el OI anterior generalmente no se puede descargar. El chequeo solo verifica presencia de archivos, no contenido ni calidad, y no garantiza `VALIDATED`. La ausencia de liquidaciones por sí sola no bloquea esta admisión; classic no cambia.
+- **Proyección de Replay:** para recibos vinculados, el status comprueba la identidad disponible del run y candidata, el YAML canónico y los digests del binding y del recibo que cubre las métricas. Si no coinciden, o el YAML persistido está mal formado, oculta las métricas Replay de esa candidata sin bloquear las demás. Los recibos históricos sin binding conservan su compatibilidad. Un digest verifica consistencia, no autenticidad ni firma criptográfica; no sustituye los gates de aprobación.
+- **Replay acotado del milestone:** `VALIDATED` exige un Replay fresco de 7 días
+  (`BOUNDED_EXECUTABILITY_FIDELITY`) con fidelidad aprobada, PF ≥ `fitness_targets.min_pf`
+  efectivo (default 1,0) y suficientes trades. El mínimo automático es el mismo de
+  Cribado para 7 días: `max(min_trades_floor, ceil(min_trades_per_day × 7))`
+  (defaults 5 y 0,15). Si `min_trades` efectivo es positivo, el mínimo es el máximo
+  entre ese automático y `ceil(min_trades × 7 / días_inclusivos_de_Cribado)`; con 0
+  se usa solo el automático. Ejemplo: 10 trades en 41 días → `max(piso automático,
+  ceil(10 × 7 / 41)=2)` = 5 con defaults. Si no alcanza, se registra el motivo y se
+  prueba el siguiente rank; si se agota la lista, termina sin candidata validada.
+  Esto no sustituye la aprobación por filtros sobre Replay de ventana completa.
 
 ### Aprobación por Replay de ventana completa
 
@@ -1260,10 +1434,12 @@ El valor de `memory_mode` se transmite end-to-end:
 
 ### Presupuesto
 
+El límite por run aplica un corte previo sobre el costo contabilizado localmente: antes de cada intento del designer, planner, reparación y crítico, incluidos los reintentos, se reserva el costo estimado de la solicitud (entrada más `max_tokens`, con la tarifa máxima conocida del catálogo). Si la reserva cruzaría `max_budget_usd`, no se envía la llamada y el run termina con `budget_reservation_exhausted`. Un intento fallido sin uso reportado se contabiliza por su reserva. Los tokens de entrada son estimaciones, no una garantía de factura: diferencias de tokenización, uso o precios reales, tarifas superiores desconocidas y cargos externos al run quedan fuera; un cargo reportado mayor que la reserva puede superar el límite.
+
 Con `claude-haiku-4-5`, el costo por iteración ronda `$0.005–$0.015` con catálogo filtrado.
 Un run de 25 iteraciones cuesta aproximadamente `$0.12–$0.38`.
 
-Con `claude-sonnet-4-5`, el costo sube ~10x: `$0.05–$0.15` por iteración. Reservar para
+Históricamente, con `claude-sonnet-4-5` (retirado del catálogo), el costo subía ~10x: `$0.05–$0.15` por iteración. Reservar para
 estrategias difíciles donde haiku no converge.
 
 ### dry_run
@@ -1490,7 +1666,7 @@ Si se detecta truncamiento:
 **Acción recomendada si ocurre frecuentemente:**
 - Reducir `max_tokens` no es la solución — empeora el truncamiento
 - Aumentar `max_tokens` en `DesignerConfig` (default 8192)
-- Usar un modelo con mayor ventana de contexto (ej: `claude-sonnet-4-6` vs haiku)
+- Usar un modelo con mayor ventana de contexto (ej: `claude-sonnet-5-5` vs haiku)
 - El `PromptBuilder` ya instruye al LLM a emitir YAML compacto; el feedback de truncamiento
   refuerza esa instrucción en el próximo turno
 
@@ -1639,9 +1815,13 @@ cambiar los enums cerrados de `family`/`horizon` sin actualizar `archetypes.py`.
 
 ### Launch preflight and activity controls
 
-`POST /api/generator/llm/preflight` accepts the same body as an LLM launch and returns `ready`, `cache`, `provider`, and `cost`. It makes no model/health-check call and creates no run. Cache readiness reuses the content-loading coverage contract, not filename estimates; absent/stale days appear in `cache.missing_dates`. Provider readiness means a configured key and a non-deprecated catalog entry, not successful authentication or gateway availability.
+`POST /api/generator/llm/preflight` accepts the same body as an LLM launch and returns `ready`, `cache`, `provider`, and `cost`. It makes no model/health-check call and creates no run. Cache readiness reuses the content-loading coverage contract, not filename estimates; absent/stale days appear in `cache.missing_dates`. Provider readiness means a configured key and a non-deprecated catalog entry, not successful authentication or gateway availability. Launch admission also performs its content check off the event loop while holding the admission lock; a long check can delay another launch, but not unrelated async requests. A rejected check does not start a worker or advance a staged retry.
 
-The web exposes **Comprobar requisitos** and always rechecks before **Iniciar LLM**. Nonready, HTTP errors and unreadable preflight responses stop the launch without clearing previous iteration rows. The designer default is 8192 output tokens; an explicit value overrides it. The displayed cost is an output-only plan (`iterations × (max_tokens + critic tokens) × catalog output price / 1,000,000`); the optional LLM critic adds up to 1500 tokens per iteration, while a separate planner, input history, retries and pricing tiers are excluded. The iterator checks accumulated reported spend, not a max-token reservation; `total_estimate_available=false`: neither this number nor the configured budget is a guaranteed total spending cap.
+The web exposes **Comprobar requisitos** and always rechecks before **Iniciar LLM**. Nonready, HTTP errors and unreadable preflight responses stop the launch without clearing previous iteration rows. The designer default is 8192 output tokens; an explicit value overrides it. The primary `realistic_estimate_usd` uses the locally approximated first prompt and adds 5,000 input tokens per elapsed iteration, capped at `max_context_turns` and the configured context budget. Output proxies are 500 tokens for GPT, 2,600 for Claude, and 4,200 for other families, capped by `max_tokens`; enabled planner and critic calls are added separately. The curve is calibrated against aggregate `llm_iterations` token totals from runs llm_6641cef22b1a, llm_d00f7703f52c, llm_0c34558bf89c and llm_96322d4d6b06. Those totals include any repairs: the growth and output figures are proxies, not separately measured feedback or repair rates, and no separate repair multiplier is applied. These four runs are a small sample, not a bound; actual usage, especially other models and configurations, can differ. If the runtime catalog cannot be built, this estimate and its warning are unavailable rather than guessed. `cap_below_bound` compares the cap with this estimate.
+
+The secondary `worst_case_usd` (also retained as `upper_bound_usd`, with its existing `breakdown`) uses the full context window less output, provider retries, configured repairs, planner attempts and critic. A configured Zen-to-OpenAI fallback uses the more expensive model-specific call and includes one extra call for the credit switch. Both estimates use known maximum catalog tiers, otherwise base rates with `tier_pricing_known=false`. The theoretical worst case is informational, not the warning threshold. `output_only_upper_usd` and its note remain for compatibility; `total_estimate_available=false` preserves the old field contract.
+
+The runtime per-attempt reservation described in § Presupuesto is the actual local stop: it refuses a call if its reserved worst case would exceed the cap. Neither figure nor the reservation guarantees the provider invoice: token estimates, unreported charges, price changes and unknown higher tiers can differ from local accounting.
 
 AUTO and LLM requests accept optional `screening_gates`: `min_trades_floor` (default 5), `min_trades_per_day` (0.15), `max_trades_per_day` (30), and `min_active_bucket_pct` (0.30, fraction). The web displays the last field as a percentage. Controls are under **ACTIVIDAD EN CRIBADO** (AUTO advanced filters and LLM configuration). MIN TRADES > 0 still overrides the automatic minimum. Omitted gate controls preserve previous defaults and old stored-run compatibility. Web LLM requests now default to `response_format="yaml_strategy"`, matching the generator prompt; backend/CLI format defaults and supported alternatives are unchanged.
 

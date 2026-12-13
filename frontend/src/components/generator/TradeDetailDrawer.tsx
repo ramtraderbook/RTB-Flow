@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import useStrategyEquityCurve from '../../hooks/useStrategyEquityCurve'
 import EquityCurveChart from './EquityCurveChart'
 import {
@@ -10,15 +10,15 @@ import {
 } from '../../utils/formatNumber'
 
 const C = {
-  border: '#1e293b',
-  text: '#e2e8f0',
-  muted: '#94a3b8',
-  dim: '#475569',
-  green: '#22c55e',
-  red: '#ef4444',
-  yellow: '#f59e0b',
-  purple: '#a855f7',
-  cyan: '#22d3ee',
+  border: 'var(--color-border)',
+  text: 'var(--color-text)',
+  muted: 'var(--color-text-secondary)',
+  dim: 'var(--color-text-secondary)',
+  green: 'var(--color-positive)',
+  red: 'var(--color-negative)',
+  yellow: 'var(--color-warning)',
+  purple: 'var(--color-mode-transition)',
+  cyan: 'var(--color-focus-ring)',
 }
 
 const pnlColor = (v) => v == null ? C.muted : v > 0 ? C.green : v < 0 ? C.red : C.muted
@@ -38,6 +38,12 @@ const exitReasonColor = (r = '') => {
   return C.purple
 }
 
+function utc(value) {
+  if (value == null || value === '') return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '—' : `${date.toISOString().slice(0, 19).replace('T', ' ')} UTC`
+}
+
 function money(value, { sign = false, negative = false } = {}) {
   if (value == null || isNaN(value)) return '—'
   const n = negative ? -Math.abs(Number(value)) : Number(value)
@@ -49,11 +55,11 @@ function Badge({ children, color }) {
   return (
     <span style={{
       color,
-      background: `${color}18`,
-      border: `1px solid ${color}44`,
+      background: 'var(--color-surface-2)',
+      border: '1px solid var(--color-border)',
       borderRadius: 4,
       padding: '2px 6px',
-      fontSize: 10,
+      fontSize: 11,
       fontWeight: 700,
       whiteSpace: 'nowrap',
     }}>
@@ -65,7 +71,7 @@ function Badge({ children, color }) {
 function Section({ title, children }) {
   return (
     <section className="bg-panel-alt border border-border" style={{ borderRadius: 6, padding: 10 }}>
-      <div className="text-fg-muted" style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.08em', marginBottom: 8 }}>
+      <div className="text-fg-muted" style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', marginBottom: 8 }}>
         {title}
       </div>
       {children}
@@ -92,7 +98,7 @@ function ExcursionBar({ label, value, color, scaleMax, negative = false }) {
         <span className="text-fg-dim">{label}</span>
         <span style={{ color }}>{money(value, { sign: !negative })}</span>
       </div>
-      <div className="border border-border" style={{ height: 8, background: '#020617', borderRadius: 999, overflow: 'hidden' }}>
+      <div className="border border-border" style={{ height: 8, background: 'var(--color-panel-alt)', borderRadius: 999, overflow: 'hidden' }}>
         <div style={{ height: '100%', width: `${width}%`, background: color, opacity: 0.9 }} />
       </div>
     </div>
@@ -102,14 +108,26 @@ function ExcursionBar({ label, value, color, scaleMax, negative = false }) {
 export default function TradeDetailDrawer({ trade, strategyId, onClose }) {
   const { curve, loading, error } = useStrategyEquityCurve(strategyId)
 
+  const dialogRef = useRef<HTMLElement>(null)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const closeCallback = useRef(onClose)
+  closeCallback.current = onClose
   useEffect(() => {
     if (!trade) return undefined
-    const onKey = (event) => {
-      if (event.key === 'Escape') onClose?.()
+    const previous = document.activeElement as HTMLElement | null
+    closeRef.current?.focus()
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); closeCallback.current?.(); return }
+      if (event.key !== 'Tab') return
+      const items = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])') || [])
+      if (!items.length) { event.preventDefault(); return }
+      const first = items[0], last = items[items.length - 1]
+      if (event.shiftKey && (document.activeElement === first || !dialogRef.current?.contains(document.activeElement))) { event.preventDefault(); last.focus() }
+      else if (!event.shiftKey && (document.activeElement === last || !dialogRef.current?.contains(document.activeElement))) { event.preventDefault(); first.focus() }
     }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [trade, onClose])
+    return () => { window.removeEventListener('keydown', onKey); if (previous?.isConnected) previous.focus() }
+  }, [!!trade])
 
   if (!trade) return null
 
@@ -146,10 +164,10 @@ export default function TradeDetailDrawer({ trade, strategyId, onClose }) {
       >
         <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
           <div>
-            <div className="text-fg" style={{ fontSize: 14, fontWeight: 800 }}>Trade #{trade.trade_idx}</div>
-            <div className="text-fg-muted" style={{ fontSize: 10 }}>ID {trade.trade_id ?? trade.id}</div>
+            <div id="trade-drawer-title" className="text-fg" style={{ fontSize: 14, fontWeight: 800 }}>Trade #{trade.trade_idx}</div>
+            <div className="text-fg-muted" style={{ fontSize: 11 }}>ID {trade.trade_id ?? trade.id}</div>
           </div>
-          <button onClick={onClose} className="border border-border text-fg-dim" style={{ background: 'transparent', borderRadius: 4, padding: '4px 8px', cursor: 'pointer' }}>✕</button>
+          <button ref={closeRef} type="button" aria-label="Cerrar" onClick={onClose} className="border border-border text-fg-dim" style={{ background: 'transparent', borderRadius: 4, height: 28, padding: '0 8px', cursor: 'pointer' }}>✕</button>
         </header>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -164,16 +182,16 @@ export default function TradeDetailDrawer({ trade, strategyId, onClose }) {
           </Section>
 
           <Section title="Precios y tiempos">
-            <Field label="Entry" value={`${formatTimestamp(trade.entry_time)}  ${formatPrice(trade.entry_price)}`} color={C.cyan} />
-            <Field label="Exit" value={`${formatTimestamp(trade.exit_time)}  ${formatPrice(trade.exit_price)}`} color="#a5b4fc" />
+            <Field label="Entry" value={`${utc(trade.entry_time)}  ${formatPrice(trade.entry_price)}`} color={C.cyan} />
+            <Field label="Exit" value={`${utc(trade.exit_time)}  ${formatPrice(trade.exit_price)}`} color={C.text} />
             <Field label="Duración" value={formatDuration(trade.duration_seconds)} />
           </Section>
 
           <Section title="PnL">
             <Field label="Gross" value={money(trade.pnl_gross, { sign: true })} color={C.muted} />
-            <Field label="Entry fee" value={money(trade.entry_fee, { negative: true })} color="#fca5a5" />
-            <Field label="Exit fee" value={money(trade.exit_fee, { negative: true })} color="#fca5a5" />
-            <Field label="Total fees" value={money(trade.fees, { negative: true })} color="#fca5a5" />
+            <Field label="Entry fee" value={money(trade.entry_fee, { negative: true })} color={C.text} />
+            <Field label="Exit fee" value={money(trade.exit_fee, { negative: true })} color={C.text} />
+            <Field label="Total fees" value={money(trade.fees, { negative: true })} color={C.text} />
             <div className="bg-border" style={{ height: 1, margin: '6px 0' }} />
             <Field label="PnL Net" value={`${money(trade.pnl_net, { sign: true })}  (${formatPct(trade.pnl_pct)})`} color={pnlColor(trade.pnl_net)} strong />
           </Section>
@@ -201,7 +219,7 @@ export default function TradeDetailDrawer({ trade, strategyId, onClose }) {
 
           <Section title="Equity curve">
             {loading && <div style={{ color: C.dim, padding: 12 }}>Cargando equity curve...</div>}
-            {error && <div style={{ color: '#fca5a5', padding: 12 }}>{error}</div>}
+            {error && <div style={{ color: 'var(--color-text)', padding: 12 }}>{error}</div>}
             {!loading && !error && (
               <EquityCurveChart
                 curve={curve}

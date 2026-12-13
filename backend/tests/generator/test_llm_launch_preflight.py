@@ -26,16 +26,75 @@ def call_preflight(*, configured=True, cache_error=None, model='gpt-6.1-sol', co
     with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400', side_effect=cache_error) as coverage, \
             patch.object(routes, '_milestone_coordinator', MagicMock() if coordinator else None), \
             patch.object(routes, '_get_nautilus_venv_python', side_effect=venv_error, return_value='python'), \
+            patch.object(routes, '_fidelity_gate_ready', return_value=True), \
             patch.object(LLMRunConfig, 'validate', return_value=list(config_errors or [])), \
             patch('backend.llm.factory.list_available_providers', return_value=[
                 dict(provider='opencode_zen', configured=configured)]), \
             TestClient(app) as client:
         payload = {**BODY, 'designer': {**BODY['designer'], 'model': model}}
-        response = client.post('/api/generator/llm/preflight', json=payload)
+        response = client.post('/api/generator/llm/preflight?lane=classic', json=payload)
         coverage.assert_called_once_with('2026-03-01', '2026-03-10', imbalance_warmup_days=0)
     assert not storage.mock_calls
     assert not engine.mock_calls
     return response
+
+
+def test_milestone_preflight_checks_only_design_and_reports_windows(monkeypatch):
+    app = FastAPI()
+    app.include_router(routes.router)
+    engine = MagicMock()
+    engine.data_dir = 'data'
+    routes.set_generator_components(engine, MagicMock(), ws_manager=None)
+    estimate_windows = []
+    def estimate(body, *args):
+        estimate_windows.append((body.run_config.date_from, body.run_config.date_to))
+        return {}
+    with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400') as coverage, \
+            patch.object(routes, '_preflight_cost_bound', side_effect=estimate), \
+            patch.object(routes, '_milestone_coordinator', MagicMock()), \
+            patch.object(routes, '_get_nautilus_venv_python', return_value='python'), \
+            patch.object(routes, '_fidelity_gate_ready', return_value=True), \
+            patch.object(routes, '_feed_exclusions', return_value={}) as exclusions, \
+            patch('backend.llm.factory.list_available_providers', return_value=[dict(provider='opencode_zen', configured=True)]), \
+            TestClient(app) as client:
+        payload = {**BODY, 'run_config': {**BODY['run_config'], 'date_from': '2026-09-02', 'date_to': '2026-10-12'}}
+        response = client.post('/api/generator/llm/preflight', json=payload)
+    assert response.status_code == 200
+    result = response.json()
+    assert result['design_window'] == {'date_from': '2026-09-02', 'date_to': '2026-10-05'}
+    assert result['holdout_window'] == {'date_from': '2026-10-06', 'date_to': '2026-10-12'}
+    coverage.assert_called_once_with('2026-09-02', '2026-10-05', imbalance_warmup_days=0)
+    exclusions.assert_called_once_with('data', '2026-09-02', '2026-10-05')
+    assert estimate_windows == [('2026-09-02', '2026-10-05')]
+
+
+def test_milestone_preflight_activity_check_uses_design_days():
+    app = FastAPI()
+    app.include_router(routes.router)
+    payload = {**BODY, 'run_config': {**BODY['run_config'], 'date_from': '2026-01-01', 'date_to': '2026-01-21',
+        'fitness_targets': {'min_trades': 20}, 'screening_gates': {'max_trades_per_day': 1}}}
+    with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400') as coverage, \
+            patch.object(routes, '_fidelity_gate_ready', return_value=True), \
+            patch.object(routes, '_get_nautilus_venv_python', return_value='python'), \
+            patch('backend.llm.factory.list_available_providers', return_value=[]), TestClient(app) as client:
+        result = client.post('/api/generator/llm/preflight', json=payload).json()
+    assert not result['ready']
+    assert any('activity minimum 20 exceeds maximum 14' in error for error in result['launch']['config_errors'])
+    coverage.assert_not_called()
+
+
+def test_milestone_preflight_short_design_reports_config_error():
+    app = FastAPI()
+    app.include_router(routes.router)
+    with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400') as coverage, \
+            patch.object(routes, '_fidelity_gate_ready', return_value=True), \
+            patch.object(routes, '_get_nautilus_venv_python', return_value='python'), \
+            patch('backend.llm.factory.list_available_providers', return_value=[]), TestClient(app) as client:
+        response = client.post('/api/generator/llm/preflight', json=BODY)
+    assert response.status_code == 200
+    assert response.json()['ready'] is False
+    assert any('14' in e for e in response.json()['launch']['config_errors'])
+    coverage.assert_not_called()
 
 
 def test_preflight_ready_is_content_checked_and_cost_is_not_a_total_quote():
@@ -130,10 +189,11 @@ def _preflight_payload(payload):
     with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400'), \
             patch.object(routes, '_milestone_coordinator', MagicMock()), \
             patch.object(routes, '_get_nautilus_venv_python', return_value='python'), \
+            patch.object(routes, '_fidelity_gate_ready', return_value=True), \
             patch.object(LLMRunConfig, 'validate', return_value=[]), \
             patch('backend.llm.factory.list_available_providers', return_value=[dict(provider='openai', configured=True)]), \
             TestClient(app) as client:
-        return client.post('/api/generator/llm/preflight', json=payload).json()['cost']
+        return client.post('/api/generator/llm/preflight?lane=classic', json=payload).json()['cost']
 
 
 def test_preflight_upper_output_cost_includes_the_llm_critic_call():

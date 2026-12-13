@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -150,6 +151,7 @@ def _save_results(
     run_id: str,
     fitness_results: list,
     elapsed_seconds: float,
+    llm_capture: dict | None = None,
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()  # wall-clock-ok: DB run-status timestamp, not a decision/indicator value
     total_passed = sum(1 for r in fitness_results if r.passes_filters)
@@ -157,6 +159,9 @@ def _save_results(
 
     for r in fitness_results:
         fitness_d = r.to_dict()
+        capture = (llm_capture or {}).get(r.strategy_name)
+        if capture is not None:
+            fitness_d["_llm_evidence_v1"] = capture["evidence"]
         screening_evidence = getattr(r, "screening_evidence", None)
         if screening_evidence is not None:
             fitness_d["screening_evidence"] = screening_evidence
@@ -203,7 +208,7 @@ def _save_results(
                 1 if r.passes_filters else 0,
                 json.dumps(r.filter_failures),
                 json.dumps(fitness_d, default=str),
-                json.dumps(r.equity_curve),
+                json.dumps(capture["equity_curve"] if capture is not None else r.equity_curve),
                 now,
                 r.result_class,  # usually "SCREENING", but UNRELIABLE/INVALID
                                   # survive into the DB unchanged (JD-A-005 —
@@ -372,10 +377,29 @@ def _build_financial_prefilter(config: dict, result) -> dict | None:
     if non_finite:
         return {"verdict": "rejected", "approximate": True, "failures": non_finite}
     passed = getattr(result, "passes_filters", False) is True
+    failures = list(getattr(result, "filter_failures", None) or [])
+    floor = gates.get("prefilter_min_pf")
+    if floor is not None:
+        pf = getattr(result, "profit_factor", None)
+        if (isinstance(floor, bool) or not isinstance(floor, (int, float))
+                or not math.isfinite(floor) or not 0 < floor <= 1
+                or isinstance(pf, bool) or not isinstance(pf, (int, float))
+                or math.isnan(pf)):
+            return {"verdict": "rejected", "approximate": True,
+                    "failures": ["invalid_prefilter_min_pf_or_profit_factor"]}
+        # Only the evaluator's PF comparison is replaced; retain every other
+        # filter failure and never rescue an unexplained evaluator rejection.
+        unexplained_rejection = not passed and not failures
+        number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+        failures = [failure for failure in failures
+                    if not re.fullmatch(rf"PF {number} < {number}", failure)]
+        if pf < floor:
+            failures.append(f"PF {pf:.2f} < {floor}")
+        passed = not failures and not unexplained_rejection
     return {
         "verdict": "candidate" if passed else "rejected",
         "approximate": True,
-        "failures": [] if passed else list(getattr(result, "filter_failures", None) or []),
+        "failures": [] if passed else failures,
     }
 
 
@@ -820,6 +844,14 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
         evaluator = FitnessEvaluator(filters=_build_fitness_filters(config))
         period_days = _count_period_days(date_from, date_to)
         fitness_results = []
+        llm_capture = {}
+        capture_enabled = (
+            config.get("llm_capture_evidence_v1") is True
+            and re.fullmatch(r".+__iter[0-9]+", run_id) is not None
+            and len(generated_strategies) == 1
+            and len(batch_result) == 1
+            and next(iter(batch_result), None) == generated_strategies[0].get("name")
+        )
 
         for strat_name, (trades, metrics, strategy_obj) in batch_result.items():
             metrics = _adapt_metrics(metrics)
@@ -847,6 +879,22 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
                 backtest_mode="precise",
                 period_days=period_days,
             )
+            if capture_enabled:
+                evidence = {"run_id": run_id, "strategy_name": strat_name,
+                            "by_exit_reason": metrics.get("by_exit_reason")}
+                try:
+                    rows = [dict(t) if isinstance(t, dict) else t.to_dict() for t in trades]
+                    rows = [row for row in rows if row.get("status") != "OPEN"]
+                    if all(isinstance(row, dict) and all(
+                        isinstance(row.get(key), (int, float))
+                        and not isinstance(row.get(key), bool)
+                        and math.isfinite(row[key])
+                        for key in ("entry_fee", "exit_fee")
+                    ) for row in rows):
+                        evidence["trades"] = rows
+                except (TypeError, AttributeError, ValueError, OverflowError):
+                    logger.warning("LLM trade evidence unavailable for %s", strat_name)
+                llm_capture[strat_name] = {"evidence": evidence, "equity_curve": equity_curve}
             # Inviolable: every Nautilus result is at most SCREENING (never
             # VALIDATED/promoted from Cribado PnL/WR). But do NOT clobber a
             # more severe classification the evaluator already assigned —
@@ -889,7 +937,10 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
         elapsed = time.monotonic() - t0  # wall-clock-ok: outer subprocess elapsed-time telemetry, not a decision/indicator value
 
         # ── 6. Persist to DB ──────────────────────────────────────────────────
-        _save_results(conn, run_id, fitness_results, elapsed)
+        if llm_capture:
+            _save_results(conn, run_id, fitness_results, elapsed, llm_capture)
+        else:
+            _save_results(conn, run_id, fitness_results, elapsed)
 
         logger.info(
             "NautilusBatchWorker completed — run_id=%s strategies=%d elapsed=%.1fs",

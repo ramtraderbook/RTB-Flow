@@ -12,7 +12,7 @@ import { formatNumber } from '../../utils/format'
 
 const MAX_DISPLAY = 50
 
-const LABEL = { color: '#64748b', fontSize: 10, fontFamily: 'monospace', letterSpacing: '0.06em' }
+const LABEL = { color: 'var(--color-text-muted)', fontSize: 10, fontFamily: 'monospace', letterSpacing: '0.06em' }
 
 function fmtTs(ms) {
   if (!ms) return '—'

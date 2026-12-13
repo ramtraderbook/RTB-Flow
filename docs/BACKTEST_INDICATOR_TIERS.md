@@ -8,6 +8,8 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ---
 
+La cobertura LLM lee datos crudos actuales; un cache construido antes de un backfill puede seguir sin esos valores (ver [LLM Generator](LLM_GENERATOR.md)).
+
 ## La regla en una línea
 
 > **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados con trust tier SCREENING-only, no promoción; `refreshing_*` ahora selecciona un actor raw separado, no el cálculo bucketed. `layering_*` → portado vía el nuevo feed L2 crudo (piloto, SCREENING-only, ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`). Cribado no tiene feed depth y rechaza fail-closed cualquier estrategia depth antes de cargar cache: su ejecución requiere fresh Replay Nautilus. Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement/Refreshing → Replay SCREENING con claves explícitas, no live ni promoción. lthttf_* y la validación empírica/live operativa → deuda pendiente.**
@@ -42,6 +44,7 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 - Aggressive burst detected
 - Naked VPOC nearest (count, distance, bars)
 - OI signals (squeeze, divergence)
+- Generator LLM excluye `oi_*` y `liq_*` si falta cualquier día de la ventana o de los 20 días previos de OI / 30 de liquidaciones; una muestra por día no garantiza continuidad ni warmup efectivo (fuentes y límites en [cobertura](LLM_GENERATOR.md#cobertura-de-oi-y-liquidaciones-del-catálogo-llm)).
 - Liquidations (`liq_*`) cuando hay forceOrder histórico grabado; sin data publica `None` y no dispara condiciones.
 - VPIN (`vpin_*`) desde aggTrades: bucket fijo de 50 BTC, ventana 50 buckets, percentil/gate de toxicidad; durante warmup publica `None`. Catalog-discoverable en `backend/llm/semantic_catalog.yaml` (family `orderflow_event`). Gate de entrada de ejemplo (fail-closed en warmup, cero código nuevo del evaluador) en `backend/signals/strategies/vpin_toxicity_gate_scalp_long.yaml`.
 - Flow EMA (`flow_ema_5m`/`_15m`/`_1h`/`_4h`/`_1D`) desde `FlowEmaActor`: EMA de `delta_{tf}` al cierre de barra (seed = primer valor, sin warmup SMA), mismo período por TF que `DELTA_ACCUM_BARS_BY_TF` (5m=96, 15m=64, 1h=24, 4h=42, 1D=30). Sin reset diario — indicador de smoothing/tendencia continuo. Catalog-discoverable en `backend/llm/semantic_catalog.yaml` (family `orderflow_momentum`, mismo family que `delta_{tf}`).

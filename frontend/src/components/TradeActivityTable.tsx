@@ -18,7 +18,7 @@ function regimeColor(regime) {
     case 'ACTIVE': return '#f59e0b'
     case 'NORMAL': return '#94a3b8'
     case 'QUIET': return '#3b82f6'
-    case 'DEAD': return '#475569'
+    case 'DEAD': return '#94a3b8'
     default: return '#94a3b8'
   }
 }
@@ -35,8 +35,8 @@ function divColor(div) {
   switch (div) {
     case 'WHALE': return '#f59e0b'   // yellow - institutional
     case 'RETAIL': return '#ef4444'  // red - noise
-    case 'NEUTRAL': return '#475569'
-    default: return '#475569'
+    case 'NEUTRAL': return '#94a3b8'
+    default: return '#94a3b8'
   }
 }
 
@@ -81,10 +81,10 @@ function fmtNum(val) {
 
 const TOOLTIP_P = (
   <div>
-    <div style={{ color: '#06b6d4', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       PERCENTIL — Posición vs historia de trades
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       P60 = el 60% de velas históricas tuvieron menos trades que esta
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -95,15 +95,15 @@ const TOOLTIP_P = (
           ['P > 75',  '#f59e0b', 'Elevado. Mucha actividad. Mayor liquidez.'],
           ['P > 90',  '#ef4444', 'Excepcional. Evento o noticia macro.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #0e4a6a' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         Trades mide cantidad de operaciones, no tamaño. Combiná con Signal para detectar si son whale o retail.
       </div>
     </div>
@@ -112,10 +112,10 @@ const TOOLTIP_P = (
 
 const TOOLTIP_TREND = (
   <div>
-    <div style={{ color: '#06b6d4', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       TREND — Dirección de la actividad reciente
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Ratio = SMA6 / SMA24 del conteo de trades en ese TF
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -127,15 +127,15 @@ const TOOLTIP_TREND = (
           ['⬇  DECLINING', '#f59e0b', 'Ratio < 0.8 — Actividad bajando.'],
           ['⬇⬇ DRY',       '#ef4444', 'Ratio < 0.5 — Escasez de operaciones.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #0e4a6a' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         Los ratios de Trend en trades usan ventanas más cortas que Volume para mayor sensibilidad al flujo de órdenes.
       </div>
     </div>
@@ -144,10 +144,10 @@ const TOOLTIP_TREND = (
 
 const TOOLTIP_REGIME = (
   <div>
-    <div style={{ color: '#06b6d4', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       REGIME — Clasificación absoluta de actividad
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Derivado del percentil de trades (P)
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -157,17 +157,17 @@ const TOOLTIP_REGIME = (
           ['ACTIVE', '#f59e0b', 'P ≥ 75 — Alta actividad. Buenas condiciones.'],
           ['NORMAL', '#cbd5e1', 'P 25–74 — Actividad dentro de lo esperado.'],
           ['QUIET',  '#3b82f6', 'P 10–24 — Actividad baja. Señales menos fiables.'],
-          ['DEAD',   '#64748b', 'P < 10 — Sin actividad. No operar scalping.'],
+          ['DEAD',   '#94a3b8', 'P < 10 — Sin actividad. No operar scalping.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #0e4a6a' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         Diferencia clave con Volume: aquí FRENZY puede ser retail ruidoso. Confirmá con Signal.
       </div>
     </div>
@@ -176,10 +176,10 @@ const TOOLTIP_REGIME = (
 
 const TOOLTIP_SIGNAL = (
   <div>
-    <div style={{ color: '#06b6d4', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       SIGNAL — Divergencia volumen vs trades
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Compara el percentil de volumen con el percentil de trades
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -187,17 +187,17 @@ const TOOLTIP_SIGNAL = (
         {[
           ['WHALE',   '#f59e0b', 'Vol P≥75 pero Trades P<50 — Pocos trades, tamaño grande. Institucional.'],
           ['RETAIL',  '#ef4444', 'Trades P≥75 pero Vol P<50 — Muchos trades pequeños. Ruido retail.'],
-          ['NEUTRAL', '#475569', 'Sin divergencia significativa.'],
+          ['NEUTRAL', '#94a3b8', 'Sin divergencia significativa.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #0e4a6a' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         WHALE = manos fuertes moviendo tamaño. RETAIL = muchas órdenes chicas, probable noise sin dirección clara.
       </div>
     </div>
@@ -231,19 +231,19 @@ function ColumnTooltip({ label, content, align = 'right' }) {
       onMouseEnter={show}
       onMouseLeave={() => setVisible(false)}
     >
-      <span style={{ borderBottom: '1px dashed #475569', paddingBottom: 1 }}>{label}</span>
+      <span style={{ borderBottom: '1px dashed var(--color-border-strong)', paddingBottom: 1 }}>{label}</span>
       {visible && createPortal(
         <div style={{
           position: 'absolute',
           top: coords.top,
           left: coords.left,
           zIndex: 99999,
-          backgroundColor: '#0f1b2d',
-          border: '1px solid #1e3a5f',
+          backgroundColor: 'var(--color-panel)',
+          border: '1px solid var(--color-border)',
           borderRadius: 6,
           padding: '10px 12px',
           width: 310,
-          boxShadow: '0 8px 32px rgba(0,0,0,0.8)',
+          boxShadow: '0 8px 32px var(--color-panel-alt)',
           pointerEvents: 'none',
           fontFamily: 'monospace',
           fontSize: '0.7rem',
@@ -278,7 +278,7 @@ export default function TradeActivityTable() {
     <div className="rounded bg-panel-alt border border-border" style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       {/* Header */}
       <div className="px-4 py-2 flex items-center gap-2 border-b border-border">
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#06b6d4' }} />
+        <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
         <span className="text-sm font-semibold tracking-widest text-fg-dim">
           TRADE ACTIVITY
         </span>
@@ -316,7 +316,7 @@ export default function TradeActivityTable() {
             className="grid px-3 py-1 items-center"
             style={{
               gridTemplateColumns: '2.5fr 2.5fr 2.5fr 1.5fr 2fr 3fr 3fr',
-              borderBottom: '1px solid #0d1520',
+              borderBottom: '1px solid var(--color-border-row)',
               backgroundColor: divergence === 'WHALE'
                 ? 'rgba(245,158,11,0.06)'
                 : unusual
@@ -327,15 +327,15 @@ export default function TradeActivityTable() {
             <span style={{ color: tfColor(tf), fontWeight: 600 }}>
               {tf}
               {lookback && (
-                <span style={{ color: '#334155', fontSize: '0.6rem', marginLeft: '2px' }}>
+                <span style={{ color: 'var(--color-text-muted)', fontSize: '0.6rem', marginLeft: '2px' }}>
                   {lookback}
                 </span>
               )}
             </span>
-            <span className="text-right" style={{ color: unusual ? '#ef4444' : '#e2e8f0' }}>
+            <span className="text-right" style={{ color: unusual ? '#ef4444' : 'var(--color-text)' }}>
               {fmtNum(trades)}{unusual ? ' !' : ''}
             </span>
-            <span className="text-right" style={{ color: '#64748b' }}>{fmtNum(avg)}</span>
+            <span className="text-right" style={{ color: 'var(--color-text-muted)' }}>{fmtNum(avg)}</span>
             <span className="text-right" style={{ color: '#94a3b8' }}>
               {percentile != null ? `P${Math.round(percentile)}` : '—'}
             </span>

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import inspect
+import math
 import time
+from datetime import date
 from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
+from backend.generator.fitness import effective_llm_fitness_targets
+from backend.generator.screening_gates import ScreeningGateConfig, activity_trade_bounds
 from backend.generator.screening_priority import rank_screening_candidates
 from backend.generator.strategy_intent import canonical_economics_binding
 
@@ -43,6 +47,7 @@ class MilestoneCoordinator:
         launcher: Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] | None,
         verifier: Callable[[str, dict[str, Any]], Any] | None,
         fidelity_gate_sha256: str = "0" * 64,
+        fidelity_gate_sha256_provider: Callable[[], str] | None = None,
         planner_mode: str = "strict",
         bounded_profile: bool = False,
         bounded_preflight: Callable[[dict[str, Any], Any], Any] | None = None,
@@ -54,6 +59,7 @@ class MilestoneCoordinator:
         self._launcher = launcher
         self._verifier = verifier
         self._fidelity_gate_sha256 = fidelity_gate_sha256
+        self._fidelity_gate_sha256_provider = fidelity_gate_sha256_provider
         self._planner_mode = planner_mode
         self._bounded_profile = bounded_profile
         self._bounded_preflight = bounded_preflight
@@ -78,6 +84,11 @@ class MilestoneCoordinator:
                 self._launcher(attempt["expected_binding"], yaml_content)
             )
         except Exception as exc:  # noqa: BLE001 - external launch must fail closed durably
+            if type(exc).__name__ in {"FreshReplayInterrupted", "FreshDispatchOrphaned"}:
+                await self._storage.interrupt_validation_attempt(
+                    attempt, {"interrupted": True, "message": str(exc)}
+                )
+                return (await self._storage.get_milestone(run_id)) or {}
             await self._storage.reject_validation_attempt(
                 attempt,
                 {"accepted": False, "error": type(exc).__name__, "message": str(exc)},
@@ -111,9 +122,9 @@ class MilestoneCoordinator:
                 )
                 return (await self._storage.get_milestone(run_id)) or {}
             if await self._storage.count_distinct_canonical_screening_yamls(run_id) < 2:
-                await self._storage.mark_milestone_exhausted(
-                    run_id, "insufficient_distinct_canonical_yamls"
-                )
+                reason = ("repeated_abstention" if getattr(run_config, "stop_reason", None) == "repeated_abstention"
+                          else "insufficient_distinct_canonical_yamls")
+                await self._storage.mark_milestone_exhausted(run_id, reason)
                 return (await self._storage.get_milestone(run_id)) or {}
             candidates = await self._storage.list_screening_candidates(run_id)
             ranked = rank_screening_candidates(candidates)
@@ -139,14 +150,22 @@ class MilestoneCoordinator:
                 "cache_mode": "none",
                 "execution_mode": "nautilus_trade_fill",
                 "planner_mode": self._planner_mode,
-                "fidelity_gate_sha256": self._fidelity_gate_sha256,
+                "fidelity_gate_sha256": (self._fidelity_gate_sha256_provider()
+                                         if self._fidelity_gate_sha256_provider
+                                         else self._fidelity_gate_sha256),
             }
             if self._bounded_profile:
                 if self._bounded_preflight is None:
                     raise RuntimeError("bounded Fresh preflight is unavailable")
                 retry_key = (run_id, next_rank)
                 try:
-                    bounded = await _resolve(self._bounded_preflight(row, intent))
+                    run_config = await self._storage.get_llm_run_config(run_id)
+                    if run_config.holdout_window is not None:
+                        windows = {"design_window": run_config.design_window,
+                                   "holdout_window": run_config.holdout_window}
+                        bounded = await _resolve(self._bounded_preflight(row, intent, windows))
+                    else:
+                        bounded = await _resolve(self._bounded_preflight(row, intent))
                 except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
                     await self._storage.reject_bounded_preflight(
                         run_id, row, binding,
@@ -172,6 +191,8 @@ class MilestoneCoordinator:
                     return (await self._storage.get_milestone(run_id)) or {}
                 self._preflight_failures.pop(retry_key, None)
                 window = bounded["sealed_window"]
+                if run_config.holdout_window is not None:
+                    binding["holdout_window"] = run_config.holdout_window
                 binding.update({
                     "date_from": window["date_from"], "date_to": window["date_to"],
                     "window_semantics": "exclusive_end", "purpose": "BOUNDED_EXECUTABILITY_FIDELITY",
@@ -242,6 +263,11 @@ class MilestoneCoordinator:
             except (FileNotFoundError, NotADirectoryError):
                 return response
             except Exception as exc:  # noqa: BLE001 - verifier ports fail closed by class
+                if type(exc).__name__ == "FreshFidelityAuthorityUnavailable":
+                    await self._storage.interrupt_validation_attempt(
+                        attempt, {"interrupted": True, "terminal_reason": "fidelity_gates_stale", "message": str(exc)}
+                    )
+                    return (await self._storage.get_milestone(run_id)) or {}
                 if type(exc).__name__ in {"FreshReplayInterrupted", "FreshDispatchOrphaned"}:
                     await self._storage.interrupt_validation_attempt(
                         attempt, {"interrupted": True, "message": str(exc)}
@@ -271,6 +297,37 @@ class MilestoneCoordinator:
                     )
                     return (await self._storage.get_milestone(run_id)) or {}
                 await self._storage.reject_validation_attempt(attempt, dict(receipt))
+                return (await self._storage.get_milestone(run_id)) or {}
+            run_config = await self._storage.get_llm_run_config(run_id)
+            targets = effective_llm_fitness_targets(run_config.fitness_targets)
+            gates = run_config.screening_gates or {}
+            gate_config = ScreeningGateConfig(**{
+                key: value for key, value in gates.items()
+                if key in ScreeningGateConfig.__dataclass_fields__ and key != "min_trades_override"
+            })
+            automatic_minimum, _ = activity_trade_bounds(7, gate_config)
+            screening_days = (date.fromisoformat(run_config.date_to) - date.fromisoformat(run_config.date_from)).days + 1
+            if screening_days < 1:
+                raise ValueError("invalid screening window")
+            minimum = max(automatic_minimum, math.ceil(targets["min_trades"] * 7 / screening_days))
+            metrics = receipt.get("metrics") or {}
+            pf = metrics.get("profit_factor_haircut", metrics.get("profit_factor"))
+            if pf == "Infinity":
+                pf = float("inf")
+            trades = metrics.get("total_trades")
+            if (isinstance(pf, bool) or not isinstance(pf, (int, float)) or math.isnan(pf)
+                    or pf < 0 or isinstance(trades, bool) or not isinstance(trades, int) or trades < 0):
+                reason = "fresh_replay_below_targets: missing or invalid PF/trades"
+            elif pf < targets["min_pf"]:
+                reason = f"fresh_replay_below_targets: PF {pf:.2f} < {targets['min_pf']:.2f}"
+            elif trades < minimum:
+                reason = f"fresh_replay_below_targets: trades {trades} < {minimum}"
+            else:
+                reason = None
+            if reason:
+                await self._storage.reject_validation_attempt(attempt, {
+                    "accepted": False, "reason": reason, "verified_receipt": receipt,
+                })
                 return (await self._storage.get_milestone(run_id)) or {}
             generation_id = attempt["expected_binding"].get("generation_id")
             if generation_id:

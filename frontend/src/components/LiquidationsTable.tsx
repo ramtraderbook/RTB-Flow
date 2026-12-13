@@ -10,17 +10,17 @@ const RED = '#ef4444'
 const YELLOW = '#f59e0b'
 const BLUE = '#3b82f6'
 const GRAY = '#94a3b8'
-const BG_ALT = '#1a2332'
+const BG_ALT = 'var(--color-row-alt)'
 
 const TOOLTIP_RAW_LIQUIDATIONS = (
   <div>
-    <div style={{ color: RED, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       RAW LIQUIDATIONS — Tape crudo
     </div>
-    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Lista eventos individuales de liquidación. Sirve para ver shock inmediato, no para decidir dirección aislada.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text-secondary)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: RED, fontWeight: 700 }}>LONG LIQ</span> = longs forzados a cerrar; venta agresiva.</div>
       <div><span style={{ color: GREEN, fontWeight: 700 }}>SHORT LIQ</span> = shorts forzados a cerrar; compra agresiva.</div>
       <div><span style={{ color: BLUE, fontWeight: 700 }}>LIVE TAPE</span> = baseline maduro; lectura más confiable.</div>
@@ -147,13 +147,13 @@ export default function LiquidationsTable() {
                     transform: `translateY(${vi.start}px)`,
                     gridTemplateColumns: '64px 84px 74px 74px 92px 94px 74px',
                     backgroundColor: i % 2 === 1 ? BG_ALT : 'transparent',
-                    borderBottom: `1px solid #131e2e`,
+                    borderBottom: '1px solid var(--color-border-row)',
                   }}
                 >
-                  <span style={{ color: GRAY }}>{formatTimeMs(liq.timestamp)}</span>
-                  <span className="text-right" style={{ color: '#e2e8f0' }}>{formatNumber(liq.price, 2)}</span>
-                  <span className="text-right" style={{ color: '#e2e8f0' }}>{formatNumber(liq.quantity, 4)}</span>
-                  <span className="text-right" style={{ color: '#e2e8f0' }}>{formatUSD(liq.value_usd || (liq.price || 0) * (liq.quantity || 0))}</span>
+                  <span style={{ color: 'var(--color-text-secondary)' }}>{formatTimeMs(liq.timestamp)}</span>
+                  <span className="text-right" style={{ color: 'var(--color-text)' }}>{formatNumber(liq.price, 2)}</span>
+                  <span className="text-right" style={{ color: 'var(--color-text)' }}>{formatNumber(liq.quantity, 4)}</span>
+                  <span className="text-right" style={{ color: 'var(--color-text)' }}>{formatUSD(liq.value_usd || (liq.price || 0) * (liq.quantity || 0))}</span>
                   <div className="flex justify-center">
                     <Badge label={sideLabel} color={sideColor} bg={sideBg} />
                   </div>

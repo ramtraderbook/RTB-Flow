@@ -9,18 +9,18 @@ const RED = '#ef4444'
 const BLUE = '#3b82f6'
 const YELLOW = '#f59e0b'
 const GRAY = '#94a3b8'
-const BORDER = '#1e293b'
-const BG_ALT = '#1a2332'
+const BORDER = 'var(--color-border)'
+const BG_ALT = 'var(--color-panel-alt)' 
 
 const TOOLTIP_TOP_TRADERS = (
   <div>
-    <div style={{ color: BLUE, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       TOP TRADERS L/S — Posicionamiento whale
     </div>
-    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Mide el sesgo long/short de cuentas grandes. No es señal de entrada sola: se lee con precio, OI y order flow.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text-secondary)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: GREEN, fontWeight: 700 }}>Longs &gt; Shorts</span> = whales más cargados al alza.</div>
       <div><span style={{ color: RED, fontWeight: 700 }}>Shorts &gt; Longs</span> = whales más cargados a la baja.</div>
       <div><span style={{ color: BLUE, fontWeight: 700 }}>Ratio L/S</span> resume relación long/short.</div>
@@ -144,7 +144,7 @@ export default function NetPositionTable() {
         <div>
           <div className="flex justify-between items-baseline mb-1">
             <span className="text-xs font-semibold" style={{ color: GREEN }}>Longs: {longPct != null ? `${formatNumber(longPct, 1)}%` : '—'}</span>
-            <span className="text-sm font-bold font-mono text-white">Ratio: {ratio != null ? formatNumber(ratio, 3) : '—'}</span>
+            <span className="text-sm font-bold font-mono" style={{ color: 'var(--color-text)' }}>Ratio: {ratio != null ? formatNumber(ratio, 3) : '—'}</span>
             <span className="text-xs font-semibold" style={{ color: RED }}>Shorts: {shortPct != null ? `${formatNumber(shortPct, 1)}%` : '—'}</span>
           </div>
 

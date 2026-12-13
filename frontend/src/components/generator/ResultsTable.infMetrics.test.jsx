@@ -9,7 +9,7 @@
  * B3: a row whose metrics carry liquidated=true shows a distinct LIQUIDATED badge.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import ResultsTable from './ResultsTable'
 
 vi.mock('../../hooks/useGenerator', () => ({
@@ -67,6 +67,56 @@ beforeEach(() => {
   useGeneratorStore.mockReset()
 })
 
+it('exposes keyboard-operable sort controls, state and a bounded table scroller', () => {
+  const store = _store([_row()])
+  useGeneratorStore.mockReturnValue(store)
+  const { container } = render(<ResultsTable />)
+  const button = screen.getByRole('button', { name: 'PF' })
+  expect(button.closest('th')).toHaveAttribute('aria-sort', 'none')
+  expect(screen.getByRole('button', { name: /FITNESS/ }).closest('th')).toHaveAttribute('aria-sort', 'descending')
+  button.focus()
+  expect(button).toHaveFocus()
+  fireEvent.click(button)
+  expect(store.setSort).toHaveBeenCalledWith('profit_factor')
+  expect(screen.getByText(/aprox\. \(Cribado\)/)).toBeVisible()
+  expect(screen.getByRole('button', { name: 'WR%' })).toBeVisible()
+  expect(container.querySelector('.gen-strategy-scroll')).toHaveStyle({ overflowX: 'auto' })
+  expect(container.querySelector('.gen-strategy-table')).toBeInTheDocument()
+})
+
+it('mantiene la etiqueta aproximada y expone la aclaración completa', () => {
+  useGeneratorStore.mockReturnValue(_store([_row()]))
+  render(<ResultsTable />)
+  const full = 'aprox. (Cribado) solo para filas SCREENING; confirmar con Replay Nautilus fresco'
+  expect(screen.queryByText(full)).not.toBeInTheDocument()
+  expect(screen.getByText('aprox. (Cribado) · solo SCREENING')).toBeVisible()
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Métricas aproximadas' }))
+  expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+})
+
+it('supports keyboard row selection and arrow navigation', () => {
+  const store = _store([_row(), _row({ id: 2, strategy_name: 'strat_b' })])
+  useGeneratorStore.mockReturnValue(store)
+  render(<ResultsTable />)
+  const row = screen.getByText('strat_a').closest('tr')
+  expect(row).toHaveAttribute('tabindex', '0')
+  fireEvent.keyDown(row, { key: 'Enter' })
+  expect(store.setExpanded).toHaveBeenCalledWith(1)
+  fireEvent.keyDown(row, { key: 'ArrowDown' })
+  expect(store.setExpanded).toHaveBeenCalledWith(2)
+  expect(screen.getByText('strat_b').closest('tr')).toHaveFocus()
+})
+
+it('separates screening and replay evidence and shows the recorded verdict', () => {
+  useGeneratorStore.mockReturnValue(_store([_row({ result_class: 'SCREENING', fitness_json: JSON.stringify({ replay_approval: { verdict: 'REJECTED', checks: [{ filter: 'min_pf', observed: 0.7, required: 1, comparison: '>=', passed: false }] } }) })]))
+  render(<ResultsTable />)
+  expect(screen.getByText('Cribado aprox.')).toBeInTheDocument()
+  expect(screen.getByText('Replay Nautilus')).toBeInTheDocument()
+  expect(screen.getByText('RECHAZADA')).toHaveAttribute('title', expect.stringContaining('min_pf'))
+  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  expect(screen.getByText('+1,20')).toBeInTheDocument()
+})
+
 describe('FIX B1 — infinite profit_factor renders ∞ green', () => {
   it('renders the API sentinel PF as ∞ in top-tier green, not red', () => {
     useGeneratorStore.mockReturnValue(_store([_row({ profit_factor: 1e12 })]))
@@ -96,7 +146,7 @@ describe('FIX B2 — SCREENING metric cells are muted', () => {
 
     // 1.8 would be full-saturation green on a VALIDATED row; SCREENING mutes it.
     const cell = screen.getByText('1,80')
-    expect(cell.style.color).toBe(GREY)
+    expect(cell.style.color).toBe('var(--color-text-muted)')
     expect(cell.style.color).not.toBe(GREEN)
   })
 })

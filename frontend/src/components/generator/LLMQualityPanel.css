@@ -1,0 +1,18 @@
+.gen-quality, .neural-niche { color: var(--color-text); font-size: 12px; min-width: 0; }
+.gen-quality .neural-quality-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.gen-quality .neural-quality-grid .gen-quality-card, .neural-niche { background: var(--color-panel); border: 1px solid var(--color-border-row); border-radius: 10px; padding: 12px; min-width: 0; }
+.gen-quality .neural-funnel { grid-column: span 2; }
+.gen-quality h4 { margin: 0 0 8px; font-size: 13px; }
+.gen-quality p, .neural-niche { line-height: 1.4; }
+.gen-quality p, .neural-quality-note { color: var(--color-text-secondary); }
+.gen-quality input, .gen-quality button { height: 28px; min-width: 0; color: var(--color-text); background: var(--color-panel-alt); border: 1px solid var(--color-border); border-radius: 6px; padding: 0 8px; font-size: 12px; }
+.gen-quality button { cursor: pointer; }
+.neural-compare-input { box-sizing: border-box; height: 28px; min-width: 0; color: var(--color-text); background: var(--color-panel-alt); border: 1px solid var(--color-border); border-radius: 6px; padding: 0 8px; font-size: 12px; }
+.neural-compare-input:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; }
+.gen-quality :focus-visible, .neural-niche :focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; }
+.neural-niche-scroll { overflow: auto; max-height: 330px; }
+.neural-niche-table { width: 100%; border-collapse: separate; border-spacing: 5px; font-size: 11px; }
+.neural-niche-table th { color: var(--color-text-secondary); text-align: left; font-weight: 500; }
+.neural-niche-table td { min-width: 120px; padding: 8px; text-align: center; background: var(--color-panel-alt); border: 1px solid var(--color-border); border-radius: 4px; }
+.neural-niche-table td strong { font-size: 14px; font-family: var(--font-mono); }
+@media (max-width: 1500px) { .gen-quality .neural-quality-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

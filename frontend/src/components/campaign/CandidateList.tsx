@@ -58,14 +58,14 @@ const styles = {
     background: bg,
     width: 'fit-content',
   }),
-  guardWarning: { color: NEGATIVE, fontWeight: 'bold' as const, marginLeft: 4 },
+  guardWarning: (active: boolean) => ({ color: active ? TEXT_PRIMARY : NEGATIVE, fontWeight: 'bold' as const, marginLeft: 4 }),
 }
 
 /** `candidate.yaml_path` is a server-provided string rendered verbatim —
  * routed through `redactReservedWindowKeys` before rendering, same
  * defense-in-depth as every other server-provided payload in this feature
  * (Judgment Day round 2 finding B). */
-function GuardedYamlPath({ path }: { path: string }) {
+function GuardedYamlPath({ path, active }: { path: string; active: boolean }) {
   const { value, redacted } = redactReservedWindowKeys(path)
   return (
     <>
@@ -74,9 +74,9 @@ function GuardedYamlPath({ path }: { path: string }) {
         <span
           role="alert"
           title="Se ocultó una clave reservada de la ventana OOS embebida en esta ruta — nunca debería aparecer aquí; repórtelo como un bug."
-          style={styles.guardWarning}
+          style={styles.guardWarning(active)}
         >
-          ⚠
+          ⚠{active && <span aria-hidden="true" style={{ color: NEGATIVE }}>●</span>}
         </span>
       )}
     </>
@@ -123,7 +123,7 @@ export default function CandidateList({
                 </div>
                 {candidate.yaml_path !== null && (
                   <span style={styles.meta}>
-                    <GuardedYamlPath path={candidate.yaml_path} />
+                    <GuardedYamlPath path={candidate.yaml_path} active={candidate.candidate_id === selectedCandidateId} />
                   </span>
                 )}
                 <span style={styles.meta}>

@@ -19,6 +19,21 @@ afterEach(() => {
 })
 
 describe('Header layout', () => {
+  it('uses readable text tokens for the wordmark and version', () => {
+    render(<MemoryRouter><Header /></MemoryRouter>)
+    expect(screen.getByText('RTB-Flow')).toHaveStyle({ color: 'var(--color-text)' })
+    expect(screen.getByText('v1.0')).toHaveStyle({ color: 'var(--color-text-secondary)' })
+  })
+
+  it('uses Neural chrome for active and inactive navigation', () => {
+    render(<MemoryRouter initialEntries={['/analysis']}><Header /></MemoryRouter>)
+    const active = screen.getByRole('link', { name: 'AI' })
+    const inactive = screen.getByRole('link', { name: 'GEN' })
+    expect(active.style.getPropertyValue('--nav-border-color')).toBe('var(--color-primary)')
+    expect(inactive.style.getPropertyValue('--nav-border-color')).toBe('transparent')
+    expect(active).toHaveStyle({ color: 'var(--color-text)', background: 'var(--color-primary-wash)' })
+    expect(inactive).toHaveStyle({ color: 'var(--color-text-secondary)' })
+  })
   it('hides the Trading controls in Lab even with dockable mode saved', () => {
     vi.stubEnv('VITE_APP_PROFILE', 'lab')
     useUiStore.setState({ workspaceMode: 'dockable' })

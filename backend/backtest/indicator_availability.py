@@ -18,6 +18,127 @@ Uso:
 from __future__ import annotations
 
 
+# BarStatsActor publishes these OI-dependent values and a 4h history
+# containing per-bar oi_change; OITrackerActor and OISignalsActor use oi_*.
+_OI_DERIVED_KEYS = frozenset({
+    "bar_stats_5m_avg_oi_change", "bar_stats_15m_avg_oi_change",
+    "bar_stats_1h_avg_oi_change", "bar_stats_4h_avg_oi_change",
+    "bar_stats_1d_avg_oi_change", "bar_stats_4h_history",
+})
+
+
+def generator_feed_family_matches(family: str, key: str) -> bool:
+    """Indica si una key publicada depende de la familia de datos."""
+    key = key.lower()
+    if family == "oi":
+        return key.startswith("oi_") or key in _OI_DERIVED_KEYS
+    if family == "liquidations":
+        return key.startswith("liq_")
+    return False
+
+
+def summarize_missing_days(days: list[str]) -> dict:
+    """Resumen estable y acotado de días faltantes consecutivos."""
+    from datetime import date, timedelta
+
+    ordered = sorted(set(days))
+    ranges = []
+    for day in ordered:
+        if ranges and date.fromisoformat(day) == date.fromisoformat(ranges[-1][1]) + timedelta(days=1):
+            ranges[-1][1] = day
+        else:
+            ranges.append([day, day])
+    return {"missing_count": len(ordered), "first_missing": ordered[0] if ordered else None,
+            "last_missing": ordered[-1] if ordered else None, "ranges": ranges[:5],
+            "ranges_truncated": len(ranges) > 5}
+
+
+def generator_feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
+    """Exclusiones conservadoras compartidas entre rutas y CLI."""
+    from datetime import date, timedelta
+
+    start, end = date.fromisoformat(date_from), date.fromisoformat(date_to)
+    if start > end:
+        raise ValueError("date_from must be on or before date_to")
+    # OISignalDetector retains 20 bars, including 1D (oi_signals.py:12;
+    # base_accumulator_actor.py:28-34); OITracker seeds 7d (oi_tracker_actor.py:181).
+    # LiquidationCalculator retains 30 daily bars (liquidations.py:17-29,47-49).
+    lookbacks = {"oi": 20, "liquidations": 30}
+    coverage = {}
+    for days in set(lookbacks.values()):
+        start_day = (start - timedelta(days=days)).isoformat()
+        values = generator_feed_coverage(data_dir, start_day, date_to)
+        coverage.update({family: values[family] for family, length in lookbacks.items() if length == days})
+    return {
+        family: {**summarize_missing_days(value["missing_days"]),
+                 "reason": "Faltan datos para estos días; elegí una ventana con cobertura completa o incorporá los datos grabados."}
+        for family, value in coverage.items() if value["missing_days"]
+    }
+
+
+def generator_feed_coverage(data_dir, date_from: str, date_to: str, symbol: str = "btcusdt") -> dict:
+    """Días con al menos una muestra legible; no certifica continuidad intradía.
+
+    Usa los mismos lectores que los actores Nautilus. Un día sin eventos de
+    liquidación no puede distinguirse de una interrupción de captura: se
+    considera faltante conservadoramente.
+    """
+    from datetime import date, datetime, timedelta, timezone
+    import math
+    import pandas as pd
+
+    from backend_nautilus.backtest.data_loader import DataLoader
+    from pathlib import Path
+
+    start, end = date.fromisoformat(date_from), date.fromisoformat(date_to)
+    if start > end:
+        raise ValueError("date_from must be on or before date_to")
+    days = [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)]
+    # OILookup accepts both column spellings and snaps timestamps to 5m. Read
+    # each daily file separately so one corrupt file cannot poison the scan.
+    oi_days = set()
+    oi_dir = Path(data_dir) / symbol.lower() / "oi_history"
+    for day in days:
+        path = oi_dir / f"{day}.parquet"
+        if not path.is_file():
+            continue
+        try:
+            frame = pd.read_parquet(path)
+            column = next(c for c in ("sum_open_interest", "sumOpenInterest") if c in frame.columns)
+            day_ms = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp() * 1000)
+            records = [(int(row.timestamp) // 300_000 * 300_000, float(getattr(row, column)))
+                       for row in frame.itertuples(index=False)]
+            # Invalid timestamps invalidate the file, rather than silently
+            # treating a partially corrupt recording as complete coverage.
+            if any(not day_ms <= ts < day_ms + 86_400_000 for ts, _ in records):
+                continue
+            if any(math.isfinite(value) and value > 0 for _, value in records):
+                oi_days.add(day)
+        except Exception:
+            continue
+    liq_days = set()
+    loader = DataLoader(str(data_dir))
+    for day, frame in loader.iter_liquidations_by_day(date_from, date_to, symbol):
+        if frame.empty or not {"timestamp", "price", "quantity", "side"}.issubset(frame.columns):
+            continue
+        start_ms = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp() * 1000)
+        timestamps = frame["timestamp"]
+        try:
+            price = pd.to_numeric(frame["price"], errors="coerce")
+            quantity = pd.to_numeric(frame["quantity"], errors="coerce")
+            valid = ((timestamps >= start_ms) & (timestamps < start_ms + 86_400_000)
+                     & price.map(math.isfinite) & quantity.map(math.isfinite))
+            if valid.any():
+                liq_days.add(day)
+        except (TypeError, ValueError):
+            continue
+    return {
+        family: {"covered_days": [day for day in days if day in present],
+                 "missing_days": [day for day in days if day not in present]}
+        for family, present in (("oi", oi_days), ("liquidations", liq_days))
+    }
+
+
 # ─── Familias trade-only (sin proceso trade-by-trade → nunca se computan) ─────
 #
 # Por qué cada familia es trade-only:

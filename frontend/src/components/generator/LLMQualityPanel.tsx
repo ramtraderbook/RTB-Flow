@@ -1,6 +1,9 @@
+import HelpPopover from './HelpPopover'
 import { useEffect, useRef, useState } from 'react'
 import { formatNumber } from '../../utils/format'
 import { fetchCapabilities } from '../../utils/runCapabilities'
+import MechanismDiversityBlock from './MechanismDiversityBlock'
+import './LLMQualityPanel.css'
 
 type Stats = { mean: number | null; p50: number | null; p90: number | null }
 type AllAttempts = { attempts?: number; cost_unknown_attempts?: number; total_cost_usd?: number; cost_usd?: Stats; latency_ms?: Stats }
@@ -9,6 +12,7 @@ type QualityReport = {
   rejections?: { by_rejection_layer?: Record<string, unknown> }
   cost_latency?: { per_parsed_candidate?: { cost_usd?: Stats; latency_ms?: Stats }; all_attempts?: AllAttempts }
   diversity?: { distinct_thesis_fingerprints?: unknown; exact_duplicates?: unknown }
+  mechanism_diversity?: { distinct_mechanisms?: unknown; distinct_indicators?: unknown; normalized_entropy?: unknown; dominant_mechanism?: { direction?: unknown; families?: unknown }; dominant_share?: unknown }
   authority?: Record<string, unknown>
 }
 
@@ -62,7 +66,7 @@ const compareError = (status: number | null) => {
   return 'No se pudo comparar (error del servidor o de red). Reintentá.'
 }
 
-function CompareRuns({ runId, url }: { runId: string; url: string }) {
+export function CompareRuns({ runId, url }: { runId: string; url: string }) {
   const [other, setOther] = useState('')
   const [state, setState] = useState<{ runId: string; target: string; comparison?: Comparison; error?: string; pending?: boolean } | null>(null)
   const sequence = useRef(0)
@@ -96,7 +100,7 @@ function CompareRuns({ runId, url }: { runId: string; url: string }) {
   return (
     <form onSubmit={submit}>
       <h4>Comparar con otro run</h4>
-      <label>Run a comparar <input value={other} onChange={event => onChange(event.target.value)} /></label>
+      <label>Run a comparar <input className="neural-compare-input" value={other} onChange={event => onChange(event.target.value)} /></label>
       <button type="submit" disabled={Boolean(current?.pending)}>Comparar</button>
       {current?.pending && <p role="status">Comparando…</p>}
       {current?.error && <p role="alert">{current.error}</p>}
@@ -119,7 +123,7 @@ function CompareRuns({ runId, url }: { runId: string; url: string }) {
             ? `${show(comparison.generation.system_prompt_identity.a)} → ${show(comparison.generation.system_prompt_identity.b)}`
             : comparison.generation?.prompt_template_version && comparison.generation.prompt_template_version !== 'unknown'
               ? comparison.generation.prompt_template_version : 'desconocida'}</div>
-          <p>Comparación descriptiva, no financiera: no ordena ni aprueba estrategias.</p>
+          <p>Comparación no financiera · no ordena ni aprueba.<HelpPopover label="Ayuda: Comparación descriptiva">Comparación descriptiva, no financiera: no ordena ni aprueba estrategias.</HelpPopover></p>
         </div>
       )}
     </form>
@@ -132,7 +136,7 @@ function StatsLine({ label, stats, decimals }: { label: string; stats: Stats | u
 }
 
 /** Monta el panel sólo si el run lo tiene activado, sin pedir un /quality que daría 404. */
-export function QualityPanelGate({ runId }: { runId: string }) {
+export function QualityPanelGate({ runId, board = false }: { runId: string; board?: boolean }) {
   const [state, setState] = useState<{ runId: string; show: boolean } | null>(null)
   useEffect(() => {
     let active = true
@@ -144,10 +148,10 @@ export function QualityPanelGate({ runId }: { runId: string }) {
     return () => { active = false }
   }, [runId])
   if (!state || state.runId !== runId || !state.show) return null
-  return <LLMQualityPanel runId={runId} />
+  return <LLMQualityPanel runId={runId} board={board} />
 }
 
-export default function LLMQualityPanel({ runId }: { runId: string }) {
+export default function LLMQualityPanel({ runId, board = false }: { runId: string; board?: boolean }) {
   const [result, setResult] = useState<{ runId: string; report: QualityReport; stale: boolean } | null>(null)
   const url = `/api/generator/llm/runs/${encodeURIComponent(runId)}/quality`
 
@@ -195,32 +199,35 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
   const allAttempts = costLatency.all_attempts && typeof costLatency.all_attempts === 'object' ? costLatency.all_attempts : null
   const unknownCost = isNumber(allAttempts?.cost_unknown_attempts) && allAttempts.cost_unknown_attempts > 0 ? allAttempts.cost_unknown_attempts : 0
   return (
-    <details aria-label="Calidad del generador" style={{ border: '1px solid #1e293b', borderRadius: 6, padding: 12, color: '#e2e8f0', background: '#0d1117' }}>
+    <details aria-label="Calidad del generador" className="gen-quality" open={board ? true : undefined}>
       {/* El aviso también va en el summary: un details cerrado no expone su contenido. */}
       <summary>Calidad del generador{result.stale ? ' (datos desactualizados)' : ''}</summary>
       {result.stale && <p role="status">No se pudo actualizar; se muestran los datos anteriores.</p>}
-      <h4>Embudo</h4>
+      <p className="neural-quality-note">No es aprobación financiera · VALIDATED no implica rentabilidad.<HelpPopover label="Ayuda: Calidad del generador">Evidencia descriptiva, no aprobación financiera. VALIDATED significa Replay Nautilus ejecutado, no rentabilidad.</HelpPopover></p>
+      <div className="gen-quality-grid neural-quality-grid"><section className="gen-quality-card neural-funnel"><h4>Embudo</h4>
       {stages.map(([stage, label]) => <div key={stage} data-stage={stage}>{label} → {formatStage(funnel[stage])}</div>)}
       <div>Crítico no disponible: {formatStage(funnel.critic_unavailable)}</div>
-      <h4>Rechazos por capa</h4>
+      </section><section className="gen-quality-card"><h4>Rechazos por capa</h4>
       {layers ? Object.entries(layers).map(([layer, count]) => <div key={layer}>{layer}: {formatCount(count)}</div>) : <div>{NO_DATA}</div>}
-      <h4>Costo y latencia por candidato parseado (schema válido si aplica)</h4>
+      </section><section className="gen-quality-card"><h4>Costo y latencia por candidato parseado (schema válido si aplica)</h4>
       <StatsLine label="Costo (USD)" stats={perCandidate.cost_usd} decimals={4} />
       <StatsLine label="Latencia (ms)" stats={perCandidate.latency_ms} decimals={0} />
+      <p>Distribución: Sin datos · requiere backend<HelpPopover label="Ayuda: Distribución por iteración">p95 y distribución por iteración: Sin datos · requiere backend</HelpPopover></p>
       {allAttempts && (
         <div>Gasto total (todos los intentos, incluidos fallidos): {unknownCost ? 'al menos ' : ''}{isNumber(allAttempts.total_cost_usd) ? formatNumber(allAttempts.total_cost_usd, 4) : NO_DATA} USD en {formatCount(allAttempts.attempts)} intentos{unknownCost ? ` (${formatCount(unknownCost)} sin costo registrado)` : ''}</div>
       )}
-      <h4>Diversidad de tesis</h4>
+      </section><section className="gen-quality-card"><h4>Diversidad de tesis</h4>
       <div>Fingerprints distintos: {formatCount(diversity.distinct_thesis_fingerprints)} · Duplicados exactos: {formatCount(diversity.exact_duplicates)}</div>
-      <h4>Autoridad</h4>
+      </section><MechanismDiversityBlock diversity={report.mechanism_diversity} /><section className="gen-quality-card"><h4>Autoridad</h4>
       <div>SCREENING: {formatCount(authority.SCREENING)} · UNKNOWN: {formatCount(authority.UNKNOWN)}</div>
       <div>Replay ejecutado (VALIDATED): {formatCount(authority.VALIDATED)}</div>
       <div>Aprobado por filtros con binding verificado: {formatCount(authority.APPROVED)}</div>
       <div>Rechazado por filtros: {formatCount(authority.REJECTED)}</div>
       <div>Binding no verificado / inválido: {formatCount(authority.BINDING_UNVERIFIED)}</div>
-      <p>SCREENING y Replay ejecutado no implican aprobación. Los rechazos requieren binding verificado; los bindings no verificados corresponden a Replay ejecutados.</p>
+      <p>SCREENING y Replay no implican aprobación ni rentabilidad.<HelpPopover label="Ayuda: Autoridad">SCREENING y Replay ejecutado no implican aprobación ni rentabilidad. Los rechazos requieren binding verificado; los bindings no verificados corresponden a Replay ejecutados.</HelpPopover></p>
+      </section></div>
       <a href={`${url}.md`} download>Descargar Markdown</a>
-      <CompareRuns runId={runId} url={url} />
+      <section className="gen-quality-card"><CompareRuns runId={runId} url={url} /></section>
     </details>
   )
 }

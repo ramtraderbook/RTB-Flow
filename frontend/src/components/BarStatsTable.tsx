@@ -36,7 +36,7 @@ export default function BarStatsTable() {
   return (
     <div className="rounded bg-panel-alt border border-border">
       <div className="px-4 py-2 flex items-center gap-2 border-b border-border">
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#818cf8' }} />
+        <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
         <span className="text-sm font-semibold tracking-widest text-fg-dim">Bar Statistics</span>
       </div>
 
@@ -50,14 +50,14 @@ export default function BarStatsTable() {
         </div>
         {rows.map(({ tf, current }) => {
           const delta = current.delta
-          const deltaColor = delta == null ? '#475569' : delta >= 0 ? '#22c55e' : '#f43f5e'
+          const deltaColor = delta == null ? 'var(--color-text-muted)' : delta >= 0 ? '#22c55e' : '#f43f5e'
           return (
-            <div key={tf} className="grid px-3 py-1" style={{ gridTemplateColumns: '40px 1fr 1fr 1fr 60px', borderBottom: '1px solid #0d1520' }}>
+            <div key={tf} className="grid px-3 py-1" style={{ gridTemplateColumns: '40px 1fr 1fr 1fr 60px', borderBottom: '1px solid var(--color-border-row)' }}>
               <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
               <span className="text-right pr-2" style={{ color: deltaColor }}>{fmtDelta(delta)}</span>
               <span className="text-right pr-2" style={{ color: '#3b82f6' }}>{fmtVol(current.buy_volume)}</span>
               <span className="text-right pr-2" style={{ color: '#f43f5e' }}>{fmtVol(current.sell_volume)}</span>
-              <span className="text-right text-fg-dim">{current.range_pct != null ? `${formatNumber(current.range_pct, 2)}%` : '—'}</span>
+              <span className="text-right" style={{ color: 'var(--color-neutral)' }}>{current.range_pct != null ? `${formatNumber(current.range_pct, 2)}%` : '—'}</span>
             </div>
           )
         })}
@@ -65,8 +65,8 @@ export default function BarStatsTable() {
 
       {/* Footer: promedios 24 barras del 1D */}
       <div className="px-3 py-1 text-xs flex gap-4 border-t border-border text-fg-muted">
-        <span>Avg Delta 24 barras (1D): <span className="text-fg-dim">{fmtDelta(general['bar_stats_1D_avg_delta'])}</span></span>
-        <span>Avg Vol: <span className="text-fg-dim">{fmtVol(general['bar_stats_1D_avg_volume'])}</span></span>
+        <span>Avg Delta 24 barras (1D): <span style={{ color: 'var(--color-neutral)' }}>{fmtDelta(general['bar_stats_1D_avg_delta'])}</span></span>
+        <span>Avg Vol: <span style={{ color: 'var(--color-neutral)' }}>{fmtVol(general['bar_stats_1D_avg_volume'])}</span></span>
       </div>
     </div>
   )

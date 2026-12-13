@@ -203,6 +203,18 @@ def _insert_transition(
     con.close()
 
 
+def test_oos_gate_rejects_replay_with_suppressed_prefix(tmp_path):
+    payload = {'strategy': 'momentum_long', 'date_from': _OOS_FROM, 'date_to': _OOS_TO,
+               'result_class': 'VALIDATED', 'strategy_yaml_sha256': _LIBRARY_SHA,
+               'signal_start': '2026-05-15', 'preroll_from': _OOS_FROM, 'preroll_days': 14}
+    (tmp_path / 'metrics.json').write_text(json.dumps(payload), encoding='utf-8')
+    ctx = GateContext(campaign_id='campaign', candidate_id='candidate', strategy_name='momentum_long',
+                      results_root=str(tmp_path), now_ms=2000, minted_yaml_sha256=_LIBRARY_SHA)
+    result = OosGate(None).evaluate(ctx, results_dir=str(tmp_path),
+                                    expected_oos_from=_OOS_FROM, expected_oos_to=_OOS_TO)
+    assert result.verdict != Verdict.PASS
+
+
 def _seed_real_oos_gate_row(
     db_path: str, tmp_path, store: CampaignStore, *,
     campaign_id: str, candidate_id: str, yaml_sha256: str,

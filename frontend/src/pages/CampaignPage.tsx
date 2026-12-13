@@ -31,7 +31,7 @@ export class CampaignErrorBoundary extends Component<any, any> {
           style={{
             border: '1px solid #7f1d1d',
             borderRadius: 8,
-            color: '#e5e7eb',
+            color: 'var(--color-text)',
             fontFamily: 'monospace',
             fontSize: 12,
             padding: 16,
@@ -40,7 +40,7 @@ export class CampaignErrorBoundary extends Component<any, any> {
           <div style={{ color: '#f87171', fontWeight: 'bold', marginBottom: 8 }}>
             El panel de gobierno de campañas falló al renderizar.
           </div>
-          <div style={{ color: '#9ca3af', marginBottom: 10 }}>
+          <div style={{ color: 'var(--color-text-secondary)', marginBottom: 10 }}>
             No se pudo confirmar el estado de las acciones. Recargue la
             página y verifique el backend. Revise la consola del navegador para ver el stack trace capturado.
           </div>

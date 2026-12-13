@@ -28,13 +28,13 @@ import useAccountStatus from '../../hooks/useAccountStatus'
 import { formatUSD } from '../../utils/format'
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   border: '1px solid var(--color-border)',
   borderRadius: 6,
   padding: '12px 14px',
 }
 
-const LABEL = { color: '#64748b', fontSize: 11, fontFamily: 'monospace', letterSpacing: '0.06em' }
+const LABEL = { color: 'var(--color-text-muted)', fontSize: 11, fontFamily: 'monospace', letterSpacing: '0.06em' }
 const VALUE = { color: 'var(--color-fg)', fontSize: 13, fontFamily: 'monospace', fontWeight: 600 }
 
 function fmtAgo(ts: number | null | undefined): string {
@@ -120,8 +120,8 @@ export default function AccountStatusPanel({ sessionId = null }: AccountStatusPa
                 fontSize: 9,
                 fontWeight: 700,
                 letterSpacing: '0.05em',
-                background: source === 'venue' ? '#052e1b' : source === 'internal_ledger' ? '#422006' : '#1e293b',
-                color: source === 'venue' ? '#4ade80' : source === 'internal_ledger' ? '#f59e0b' : '#64748b',
+                background: source === 'venue' ? '#052e1b' : source === 'internal_ledger' ? '#422006' : 'var(--color-surface-2)',
+                color: source === 'venue' ? '#4ade80' : source === 'internal_ledger' ? '#f59e0b' : '#94a3b8',
                 border: `1px solid ${source === 'venue' ? '#14532d' : source === 'internal_ledger' ? '#78350f' : '#334155'}`,
               }}
             >

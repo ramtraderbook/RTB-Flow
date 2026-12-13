@@ -22,7 +22,7 @@ from backend.llm.factory import list_available_models
 from backend.llm.opencode_zen_provider import OpenCodeZenProvider
 
 # Modelos que RECHAZAN temperature (deben quedar sin el campo en el body).
-NO_TEMP_MODELS = ["claude-sonnet-5", "claude-opus-4-8", "gpt-5.6-sol", "gpt-5.6-terra"]
+NO_TEMP_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5", "gpt-5.6-sol", "gpt-5.6-terra"]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -92,8 +92,8 @@ def test_default_builders_send_temperature(provider):
 
 @pytest.mark.parametrize(("configured", "default"), [
     ("gpt-6.1-sol", "gpt-6.1-sol"),
-    ("claude-sonnet-4-6", "claude-sonnet-5"),
-    ("", "claude-sonnet-5"),
+    ("claude-sonnet-4-6", "claude-sonnet-5-5"),
+    ("", "claude-sonnet-5-5"),
 ])
 def test_analysis_endpoint_lists_the_active_generator_zen_models(monkeypatch, configured, default):
     monkeypatch.setattr(settings, "ai_analysis_default_model", configured)

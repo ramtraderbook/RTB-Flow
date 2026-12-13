@@ -7,6 +7,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 import ResultsPanel from './ResultsPanel'
+import analysisSource from '../AIAnalysisPanel.tsx?raw'
 import type { RunResult } from './nautilusApi'
 import type { ResultClass } from './nautilusDoctrine'
 
@@ -38,6 +39,21 @@ function makeResult(resultClass: ResultClass): RunResult {
 }
 
 describe('ResultsPanel — SCREENING', () => {
+  it('uses the informational data colour for compat execution', () => {
+    render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)
+    expect(screen.getByText('compat_fixed_slippage').style.color).toBe('var(--color-info)')
+  })
+
+  it('renders suppressed tiles with neutral text and no reduced opacity', () => {
+    render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)
+    const tile = screen.getByText('PnL neto').parentElement as HTMLElement
+    expect(tile.children[1]).toHaveTextContent('+123,45 USDT')
+    expect((tile.children[1] as HTMLElement).style.color).toBe('var(--color-neutral)')
+    expect((tile.children[1] as HTMLElement).style.opacity).toBe('')
+    expect(tile.style.opacity === '' || Number(tile.style.opacity) >= 1).toBe(true)
+    expect(screen.getAllByText('no significativo').length).toBeGreaterThan(0)
+  })
+
   it('suppresses the PnL tiles and shows the promote CTA', () => {
     const onPromote = vi.fn()
     render(<ResultsPanel result={makeResult('SCREENING')} onPromote={onPromote} />)
@@ -78,10 +94,12 @@ describe('ResultsPanel — SCREENING breakdown suppression', () => {
     // 2 tables × 2 rows × (win% + total + avg) = 12 suppressed cells.
     expect(markers.length).toBe(12)
 
-    // A positive breakdown PnL (60) must not be colored positive/negative — its cell
-    // is neutral. Grab the cell holding the +60 value and assert its color token.
-    const cell = screen.getAllByText('n/m')[0].closest('td') as HTMLTableCellElement
-    expect(cell.style.color).toContain('neutral')
+    // Suppressed cells remain distinguishable without dimming their text or marker.
+    for (const marker of markers) {
+      const cell = marker.closest('td') as HTMLTableCellElement
+      expect(cell.style.color).toBe('var(--color-neutral)')
+      expect(cell.style.opacity === '' || Number(cell.style.opacity) >= 1).toBe(true)
+    }
   })
 
   it('a VALIDATED breakdown keeps colored, non-suppressed cells', () => {
@@ -167,4 +185,12 @@ describe('ResultsPanel — L2 experimental audit', () => {
     expect(screen.getByText(/no es evidencia de mercado capturado ni FIFO de exchange/)).toBeInTheDocument()
     expect(screen.queryByText('Aplicar preset Validación')).toBeNull()
   })
+})
+
+// The analysis evidence footer must not expose file-reader output as JSX copy.
+it('keeps the analysis evidence footer free of tool-output artifacts', () => {
+  const footer = analysisSource.match(/<p[^>]*>[^<]*\{total\} indicadores enviados[\s\S]*?<\/p>/)?.[0]
+  expect(footer).toBeDefined()
+  expect(footer).toContain('GET /api/analysis/snapshot')
+  expect(footer).not.toContain('more lines in file')
 })

@@ -1,322 +1,58 @@
-/**
- * VirtualizedTradesTable — Tabla virtualizada de trades de una estrategia.
- *
- * Props:
- *   trades          — array de TradeRow
- *   total           — total de trades (para el footer)
- *   loading         — boolean
- *   hasMore         — boolean
- *   sort            — { field, order }
- *   setSort         — (key) => void
- *   loadMore        — () => void
- *   onSelectTrade   — opcional (trade) => void
- */
-
-import { useRef, useEffect, useCallback } from 'react'
+import { useRef, useEffect, useCallback, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { formatPrice, formatPnl, formatPct, formatTimestamp, formatDuration } from '../../utils/formatNumber'
-import { formatNumber } from '../../utils/formatNumber'
+import { formatNumber, formatPrice, formatPnl, formatPct, formatDuration } from '../../utils/formatNumber'
 
-// ── Helpers ────────────────────────────────────────────────────────────────────
-
-const dirColor = (d: any) => d === 'LONG' ? '#22c55e' : d === 'SHORT' ? '#ef4444' : '#94a3b8'
-const pnlColor = (v: any) => v == null ? '#94a3b8' : v > 0 ? '#22c55e' : v < 0 ? '#ef4444' : '#94a3b8'
-const reasonColor = (r: any) => {
-  if (!r) return '#94a3b8'
-  if (r.includes('take_profit')) return '#22c55e'
-  if (r.includes('stop') || r.includes('loss')) return '#ef4444'
-  if (r.includes('trail')) return '#22d3ee'
-  if (r.includes('context') || r.includes('exhaustion') || r.includes('max_hold')) return '#f59e0b'
-  if (r.includes('breakeven')) return '#94a3b8'
-  return '#a78bfa'
-}
-// ── Columnas ──────────────────────────────────────────────────────────────────
-
-const COLUMNS = [
-  { key: 'trade_idx',         label: '#',          sortable: true,  width: 42,  align: 'center' },
-  { key: 'direction',         label: 'DIR',        sortable: false, width: 46,  align: 'center' },
-  { key: 'entry_time',        label: 'ENTRADA',    sortable: true,  width: 140, align: 'left' },
-  { key: 'entry_price',       label: 'ENTRY $',    sortable: false, width: 90,  align: 'right' },
-  { key: 'exit_time',         label: 'SALIDA',     sortable: true,  width: 140, align: 'left' },
-  { key: 'exit_price',        label: 'EXIT $',     sortable: false, width: 90,  align: 'right' },
-  { key: 'duration_seconds',  label: 'DUR',        sortable: true,  width: 70,  align: 'right' },
-  { key: 'pnl_net',           label: 'PnL NETO',   sortable: true,  width: 90,  align: 'right' },
-  { key: 'pnl_pct',           label: 'PnL %',      sortable: true,  width: 72,  align: 'right' },
-  { key: 'exit_reason',       label: 'RAZÓN SALIDA', sortable: false, width: 110, align: 'left' },
+const baseColumns = [
+  { key:'trade_idx', label:'#', sortable:true, width:48 },
+  { key:'entry_time', label:'Entrada UTC', sortable:true, width:150 },
+  { key:'exit_time', label:'Salida UTC', sortable:true, width:150 },
+  { key:'direction', label:'DIR', width:55 },
+  { key:'entry_price', label:'Entry $', width:100, numeric:true },
+  { key:'exit_price', label:'Exit $', width:100, numeric:true },
+  { key:'pnl_net', label:'PnL neto', sortable:true, width:100, numeric:true },
+  { key:'pnl_pct', label:'PnL %', sortable:true, width:85, numeric:true },
+  { key:'exit_reason', label:'Razón salida', width:140 },
+  { key:'duration_seconds', label:'Duración', sortable:true, width:105, numeric:true },
 ]
-
-const ROW_H = 36
-const OVERSCAN = 10
-
-// ── Estilos ───────────────────────────────────────────────────────────────────
-
-const GRID_TEMPLATE = COLUMNS.map((c) => `${c.width}px`).join(' ')
-const MIN_WIDTH = COLUMNS.reduce((sum, c) => sum + c.width, 0)
-
-const S: Record<string, any> = {
-  container: {
-    position: 'relative',
-    width: '100%',
-  },
-  scrollBox: {
-    height: 600,
-    overflowY: 'auto',
-    overflowX: 'auto',
-    position: 'relative',
-  },
-  inner: {
-    minWidth: MIN_WIDTH,
-    fontFamily: 'monospace',
-    fontSize: 11,
-  },
-  headerRow: {
-    display: 'grid',
-    gridTemplateColumns: GRID_TEMPLATE,
-    position: 'sticky',
-    top: 0,
-    zIndex: 10,
-    background: '#0f172a',
-  },
-  th: (active, sortable, align) => ({
-    padding: '5px 6px',
-    textAlign: align,
-    color: active ? '#93c5fd' : '#6b7280',
-    fontWeight: active ? 'bold' : 'normal',
-    cursor: sortable ? 'pointer' : 'default',
-    userSelect: 'none',
-    whiteSpace: 'nowrap',
-    fontSize: 10,
-  }),
-  tBody: (totalH) => ({
-    height: totalH,
-    position: 'relative',
-  }),
-  row: (isOdd, clickable) => ({
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    height: ROW_H,
-    display: 'grid',
-    gridTemplateColumns: GRID_TEMPLATE,
-    background: isOdd ? '#0d1117' : 'transparent',
-    borderBottom: '1px solid #1e293b22',
-    cursor: clickable ? 'pointer' : 'default',
-  }),
-  td: (align = 'left') => ({
-    padding: '4px 6px',
-    color: '#e5e7eb',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: align === 'right' ? 'flex-end' : align === 'center' ? 'center' : 'flex-start',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    fontSize: 11,
-  }),
-  emptyMsg: {
-    padding: '32px 0',
-    textAlign: 'center',
-    color: '#4b5563',
-    fontFamily: 'monospace',
-    fontSize: 12,
-  },
-  loader: {
-    padding: '8px 0',
-    textAlign: 'center',
-    color: '#4b5563',
-    fontFamily: 'monospace',
-    fontSize: 11,
-  },
-  chevron: (active) => ({
-    display: 'inline-block',
-    marginLeft: 3,
-    color: active ? '#93c5fd' : '#4b5563',
-    fontSize: 9,
-  }),
+const rowHeight = 28
+function utc(value: any) {
+  if (value == null || value === '') return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '—' : `${date.toISOString().slice(0, 19).replace('T', ' ')}`
 }
-
-// ── Formateo de celda por columna ─────────────────────────────────────────────
-
-function renderCell(col: any, trade: any) {
-  switch (col.key) {
-    case 'trade_idx':
-      return <span style={{ color: '#4b5563' }}>{trade.trade_idx ?? '—'}</span>
-    case 'direction':
-      return (
-        <span style={{
-          color: dirColor(trade.direction),
-          fontWeight: 'bold',
-          fontSize: 10,
-          background: `${dirColor(trade.direction)}18`,
-          padding: '1px 4px',
-          borderRadius: 3,
-        }}>
-          {trade.direction || '—'}
-        </span>
-      )
-    case 'entry_time':
-      return <span style={{ color: '#93c5fd' }}>{formatTimestamp(trade.entry_time)}</span>
-    case 'entry_price':
-      return <span style={{ fontVariantNumeric: 'tabular-nums' }}>{formatPrice(trade.entry_price)}</span>
-    case 'exit_time':
-      return <span style={{ color: '#a5b4fc' }}>{formatTimestamp(trade.exit_time)}</span>
-    case 'exit_price':
-      return <span style={{ fontVariantNumeric: 'tabular-nums' }}>{formatPrice(trade.exit_price)}</span>
-    case 'duration_seconds':
-      return <span>{formatDuration(trade.duration_seconds)}</span>
-    case 'pnl_net':
-      return (
-        <span style={{ color: pnlColor(trade.pnl_net), fontVariantNumeric: 'tabular-nums' }}>
-          {formatPnl(trade.pnl_net)}
-        </span>
-      )
-    case 'pnl_pct':
-      return (
-        <span style={{ color: pnlColor(trade.pnl_pct), fontVariantNumeric: 'tabular-nums' }}>
-          {formatPct(trade.pnl_pct)}
-        </span>
-      )
-    case 'exit_reason':
-      return (
-        <span
-          style={{
-            color: reasonColor(trade.exit_reason),
-            background: `${reasonColor(trade.exit_reason)}18`,
-            borderRadius: 3,
-            padding: '1px 4px',
-            fontSize: 10,
-          }}
-          title={trade.exit_reason}
-        >
-          {trade.exit_reason || '—'}
-        </span>
-      )
-    default:
-      return '—'
+function cell(key: string, trade: any) {
+  switch (key) {
+    case 'entry_time': case 'exit_time': return utc(trade[key])
+    case 'entry_price': case 'exit_price': return formatPrice(trade[key])
+    case 'pnl_net': return formatPnl(trade[key])
+    case 'pnl_pct': return formatPct(trade[key])
+    case 'duration_seconds': return formatDuration(trade[key])
+    case 'quantity': return formatNumber(trade[key], 4)
+    default: return trade[key] ?? '—'
   }
 }
-
-// ── Componente ────────────────────────────────────────────────────────────────
-
-interface VirtualizedTradesTableProps {
-  trades: any[]
-  total?: any
-  loading?: any
-  hasMore?: any
-  sort: any
-  setSort: any
-  loadMore: any
-  onSelectTrade?: any
-}
-
-export default function VirtualizedTradesTable({
-  trades,
-  total,
-  loading,
-  hasMore,
-  sort,
-  setSort,
-  loadMore,
-  onSelectTrade,
-}: VirtualizedTradesTableProps) {
-  const parentRef = useRef<any>(null)
-  const sentinelRef = useRef<any>(null)
-
-  const rowVirtualizer = useVirtualizer({
-    count: trades.length,
-    getScrollElement: () => parentRef.current,
-    estimateSize: () => ROW_H,
-    overscan: OVERSCAN,
-  })
-
-  // IntersectionObserver sentinel → loadMore
-  const loadMoreStable = useCallback(() => {
-    if (hasMore && !loading) loadMore()
-  }, [hasMore, loading, loadMore])
-
+export default function VirtualizedTradesTable({ trades, total, loading, hasMore, sort, setSort, loadMore, onSelectTrade }: {trades:any[]; total?:any; loading?:any; hasMore?:any; sort:any; setSort:any; loadMore:any; onSelectTrade?:any}) {
+  const parentRef = useRef<HTMLDivElement>(null)
+  const sentinelRef = useRef<HTMLDivElement>(null)
+  const [selected, setSelected] = useState<any>(null)
+  const columns = trades.some(t => t.quantity != null) ? [...baseColumns, {key:'quantity',label:'Cantidad',width:100,numeric:true}] : baseColumns
+  const grid = columns.map(c => `${c.width}px`).join(' ')
+  const virtualizer = useVirtualizer({count:trades.length, getScrollElement:() => parentRef.current, estimateSize:() => rowHeight, overscan:10})
+  const loadMoreStable = useCallback(() => { if (hasMore && !loading) loadMore() }, [hasMore, loading, loadMore])
   useEffect(() => {
     const sentinel = sentinelRef.current
     if (!sentinel) return
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0].isIntersecting) loadMoreStable()
-      },
-      { root: parentRef.current, threshold: 0.1 }
-    )
+    const observer = new IntersectionObserver(entries => { if (entries[0].isIntersecting) loadMoreStable() }, {root:parentRef.current, threshold:0.1})
     observer.observe(sentinel)
     return () => observer.disconnect()
   }, [loadMoreStable])
-
-  if (!loading && trades.length === 0) {
-    return <div style={S.emptyMsg}>No hay trades para los filtros seleccionados.</div>
-  }
-
-  const totalSize = rowVirtualizer.getTotalSize()
-  const virtualItems = rowVirtualizer.getVirtualItems()
-
-  return (
-    <div style={S.container}>
-      <div ref={parentRef} style={S.scrollBox}>
-        <div style={S.inner}>
-          {/* Header row (sticky) — single grid */}
-          <div className="border-b border-border" style={S.headerRow}>
-            {COLUMNS.map((col) => {
-              const isActive = sort.field === col.key
-              return (
-                <div
-                  key={col.key}
-                  style={S.th(isActive, col.sortable, col.align)}
-                  onClick={col.sortable ? () => setSort(col.key) : undefined}
-                >
-                  {col.label}
-                  {col.sortable && (
-                    <span style={S.chevron(isActive)}>
-                      {isActive ? (sort.order === 'asc' ? ' ▲' : ' ▼') : ' ⇅'}
-                    </span>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-
-          {/* Body — virtualized rows, same grid template as header */}
-          <div style={S.tBody(totalSize)}>
-            {virtualItems.map((virtualRow) => {
-              const trade = trades[virtualRow.index]
-              if (!trade) return null
-              return (
-                <div
-                  key={trade.id ?? virtualRow.index}
-                  style={{
-                    ...S.row(virtualRow.index % 2 === 1, !!onSelectTrade),
-                    top: virtualRow.start,
-                  }}
-                  onClick={onSelectTrade ? () => onSelectTrade(trade) : undefined}
-                >
-                  {COLUMNS.map((col) => (
-                    <div key={col.key} style={S.td(col.align)}>
-                      {renderCell(col, trade)}
-                    </div>
-                  ))}
-                </div>
-              )
-            })}
-          </div>
-
-          {/* Sentinel para IntersectionObserver */}
-          {hasMore && (
-            <div ref={sentinelRef} style={S.loader}>
-              {loading ? 'Cargando más trades...' : ''}
-            </div>
-          )}
-
-          {!hasMore && trades.length > 0 && (
-            <div style={S.loader}>
-              {formatNumber(trades.length, 0)} de {formatNumber(total, 0)} trades
-            </div>
-          )}
-        </div>
-      </div>
+  if (!loading && !trades.length) return <div style={{padding:24, color:'var(--color-text-secondary)'}}>No hay trades para los filtros seleccionados.</div>
+  return <div ref={parentRef} style={{height:350, maxHeight:'50vh', overflow:'auto', position:'relative', fontSize:11, fontFamily:'monospace', fontVariantNumeric:'tabular-nums'}}>
+    <div role="table" aria-label="Operaciones cerradas" style={{minWidth:columns.reduce((n,c)=>n+c.width,0)}}>
+      <div role="row" style={{display:'grid', gridTemplateColumns:grid, position:'sticky',top:0,zIndex:1,background:'var(--color-surface-2)',borderBottom:'1px solid var(--color-border)'}}>{columns.map(col => <div role="columnheader" key={col.key} aria-sort={col.sortable ? (sort.field === col.key ? (sort.order === 'asc' ? 'ascending' : 'descending') : 'none') : undefined} style={{padding:'5px 6px',textAlign:col.numeric?'right':'left', color:'var(--color-text-secondary)'}}>{col.sortable ? <button type="button" onClick={() => setSort(col.key)} style={{background:'none',border:0,color:'inherit',font:'inherit',cursor:'pointer'}}>{col.label} {sort.field === col.key ? (sort.order === 'asc' ? '▲' : '▼') : '↕'}</button> : col.label}</div>)}</div>
+      <div style={{height:virtualizer.getTotalSize(),position:'relative'}}>{virtualizer.getVirtualItems().map(row => { const trade=trades[row.index]; if (!trade) return null; const key=trade.id ?? row.index; return <div role="row" key={key} tabIndex={onSelectTrade ? 0 : undefined} aria-label={`Abrir operación ${trade.trade_idx ?? row.index + 1}`} onClick={() => {setSelected(key); onSelectTrade?.(trade)}} onKeyDown={e => {if(onSelectTrade && (e.key === 'Enter' || e.key === ' ')) {e.preventDefault(); setSelected(key); onSelectTrade(trade)}}} style={{position:'absolute',top:row.start,left:0,right:0,height:rowHeight,display:'grid',gridTemplateColumns:grid,background:selected === key ? 'var(--color-surface-3)' : row.index % 2 ? 'var(--color-row-alt)' : 'var(--color-panel)',borderBottom:'1px solid var(--color-border-row)',cursor:onSelectTrade?'pointer':'default'}}>{columns.map(col => {const value=trade[col.key]; const pnl=col.key === 'pnl_net' || col.key === 'pnl_pct'; return <div role="cell" key={col.key} style={{padding:'4px 6px',textAlign:col.numeric?'right':'left',whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis',color:pnl && value > 0 ? 'var(--color-positive)' : 'var(--color-text)',boxShadow:pnl && value < 0 ? 'inset 3px 0 var(--color-negative)' : undefined,background:pnl && value < 0 ? 'var(--color-surface-2)' : undefined}}>{cell(col.key,trade)}</div>})}</div> })}</div>
+      {hasMore && <div ref={sentinelRef} style={{padding:8,color:'var(--color-text-secondary)'}}>{loading ? 'Cargando más trades...' : ''}</div>}
+      {!hasMore && trades.length > 0 && <div style={{padding:8,color:'var(--color-text-secondary)'}}>{formatNumber(trades.length,0)} de {formatNumber(total,0)} trades</div>}
     </div>
-  )
+  </div>
 }

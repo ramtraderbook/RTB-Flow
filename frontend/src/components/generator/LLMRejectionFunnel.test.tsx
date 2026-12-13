@@ -4,6 +4,15 @@ import LLMResultsPanel from './LLMResultsPanel'
 import LLMIterationsTable from './LLMIterationsTable'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
+const captureCost = vi.hoisted(() => vi.fn())
+vi.mock('./live/LiveKpis', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./live/LiveKpis')>()
+  return { ...actual, default: (props: Parameters<typeof actual.default>[0]) => {
+    captureCost(props.cost)
+    return actual.default(props)
+  } }
+})
+
 const initial = useGeneratorStore.getState()
 const ok = (data: unknown) => ({ ok: true, status: 200, json: async () => data }) as Response
 const funnel = {
@@ -23,6 +32,22 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
 describe('LLM rejection funnel and polling', () => {
+  it.each([
+    [{}, {}, undefined],
+    [{ total_cost_usd: 2 }, {}, 2],
+    [{ total_cost_usd: 2 }, { total_cost_usd: null }, null],
+    [{ total_cost_usd: 2 }, { total_cost_usd: 0 }, 0],
+    [{ total_cost_usd: null }, {}, null],
+  ])('projects the authoritative total cost from history and status', async (history, statusDto, expected) => {
+    captureCost.mockClear()
+    useGeneratorStore.setState({ llmHistory: [{ run_id: 'r1', ...history }] })
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ok(url.endsWith('/status')
+      ? { status: 'completed', model: 'cost-test-model', ...statusDto } : url.endsWith('/funnel') ? funnel : [])))
+    render(<LLMResultsPanel section="live" />)
+    await screen.findAllByText(/cost-test-model/)
+    expect(captureCost).toHaveBeenLastCalledWith(expected)
+  })
+
   it('labels screening counts and the filter as Cribado candidates', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => ok(url.endsWith('/status')
       ? { status: 'completed', target_passed: 3, passed_count: 1 }
@@ -93,6 +118,30 @@ describe('LLM rejection funnel and polling', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
   })
 
+  it('shows one iterations alert in each active view and retries it', async () => {
+    let failing = true
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes('/iterations') && failing) return ({ ok: false, status: 500, json: async () => ({}) }) as Response
+      return ok(url.endsWith('/funnel') ? funnel : url.endsWith('/status') ? { status: 'completed' } : [])
+    }))
+    const view = render(<LLMResultsPanel section="live" />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('iteraciones (HTTP 500)')
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    view.rerender(<LLMResultsPanel section="results" />)
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    expect(screen.getByRole('alert')).toHaveTextContent('iteraciones (HTTP 500)')
+    expect(screen.getByText('No se pudieron cargar las iteraciones; cantidad de candidatas no disponible.')).toBeVisible()
+    expect(view.container.querySelectorAll('[role="alert"]')).toHaveLength(1)
+    expect(screen.getByRole('alert')).toContainElement(screen.getByRole('button', { name: 'Reintentar' }))
+    view.rerender(<LLMResultsPanel />)
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    expect(view.container.querySelectorAll('[role="alert"]')).toHaveLength(1)
+    expect(screen.getByText('No se pudieron cargar las iteraciones; cantidad de candidatas no disponible.')).toBeVisible()
+    failing = false
+    fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+  })
+
   it('retries a failed unfiltered iterations fetch and clears the alert on success', async () => {
     let calls = 0
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
@@ -143,15 +192,19 @@ describe('LLM rejection funnel and polling', () => {
     expect(screen.queryByRole('region', { name: 'Embudo de iteraciones' })).not.toBeInTheDocument()
   })
 
-  it('never calls classic run endpoints for a milestone run, even after filtering', async () => {
+  it('never calls classic run endpoints for a milestone run without a classic ledger', async () => {
     useGeneratorStore.setState({ runId: 'm1', runType: 'milestone' })
     const fetcher = vi.fn(async (_url: string) => ok({ state: 'VALIDATED', shortlist: [] }))
     vi.stubGlobal('fetch', fetcher)
     render(<LLMResultsPanel />)
     await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/generator/llm/milestones/m1'))
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Solo candidatas de Cribado' }))
+    expect(screen.queryByRole('checkbox', { name: 'Solo candidatas de Cribado' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Este carril no lista filas de iteraciones clásicas.')).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Iteraciones clásicas' }))
+    expect(screen.getByText('Este carril no lista filas de iteraciones clásicas.')).toBeVisible()
     await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(fetcher.mock.calls.some(([url]) => String(url).includes('/llm/runs/'))).toBe(false)
+    expect(fetcher.mock.calls.some(([url]) => String(url) === '/api/generator/llm/runs/m1/archive')).toBe(true)
+    expect(fetcher.mock.calls.some(([url]) => String(url).includes('/llm/runs/') && String(url) !== '/api/generator/llm/runs/m1/archive')).toBe(false)
   })
 
   it('clears the previous history funnel and ignores its late response', async () => {

@@ -33,7 +33,7 @@ const MONO = 'var(--font-mono)'
 
 const SEV_COLOR: Record<Severity, string> = {
   ok: 'var(--color-positive)',
-  info: 'var(--color-focus-ring)',
+  info: 'var(--color-info)',
   warn: 'var(--color-warning)',
   danger: 'var(--color-negative)',
 }
@@ -90,7 +90,7 @@ function Callout({ tone, children }: { tone: 'warn' | 'danger' | 'info'; childre
       ? 'var(--color-negative)'
       : tone === 'warn'
         ? 'var(--color-warning)'
-        : 'var(--color-focus-ring)'
+        : 'var(--color-info)'
   return (
     <div
       style={{
@@ -113,7 +113,7 @@ const execTone = (mode: string | undefined): string =>
   mode === 'nautilus_trade_fill'
     ? 'var(--color-positive)'
     : mode === 'compat_fixed_slippage'
-      ? 'var(--color-focus-ring)'
+      ? 'var(--color-info)'
       : 'var(--color-negative)'
 
 const unavailable = (value: unknown): string => {
@@ -200,7 +200,7 @@ const NotMeaningful = () => (
 function PnlCell({ value, degraded }: { value: number | undefined; degraded: boolean }) {
   if (degraded) {
     return (
-      <td style={{ ...td, color: 'var(--color-neutral)', opacity: 0.5 }}>
+      <td style={{ ...td, color: 'var(--color-neutral)' }}>
         {formatPnl(value)}
         <NotMeaningful />
       </td>
@@ -213,7 +213,7 @@ function PnlCell({ value, degraded }: { value: number | undefined; degraded: boo
 function WinRateCell({ value, degraded }: { value: number | undefined; degraded: boolean }) {
   if (degraded) {
     return (
-      <td style={{ ...td, color: 'var(--color-neutral)', opacity: 0.5 }}>
+      <td style={{ ...td, color: 'var(--color-neutral)' }}>
         {formatNumber(value, 1)}%
         <NotMeaningful />
       </td>
@@ -270,7 +270,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
         {resultClass && <Badge tone={CLASS_TONE[resultClass] || 'var(--color-neutral)'}>{resultClass}</Badge>}
         {validationStatus && (
           <Badge
-            tone={validationStatus === 'VALIDATED' ? 'var(--color-focus-ring)' : 'var(--color-warning)'}
+            tone={validationStatus === 'VALIDATED' ? 'var(--color-info)' : 'var(--color-warning)'}
             title="Si el plan de indicadores estuvo completo (sin indicadores aproximados). Esto es sobre el PLAN, no sobre el nivel de confianza del resultado — para eso leé la clase de resultado."
           >
             {`PLAN: ${validationStatus === 'VALIDATED' ? 'COMPLETO' : validationStatus}`}
@@ -278,7 +278,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
         )}
         {cacheBadge && (
           <Badge
-            tone="var(--color-focus-ring)"
+            tone="var(--color-info)"
             title={cacheStats ? JSON.stringify(cacheStats, null, 2) : undefined}
           >
             {cacheBadge}

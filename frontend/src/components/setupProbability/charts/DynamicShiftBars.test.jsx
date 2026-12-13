@@ -22,6 +22,9 @@ describe('DynamicShiftBars', () => {
     render(<DynamicShiftBars uncondPHat={0.6} uncondN={200} condPHat={0.3} condN={80} condStatus="OK" />)
 
     expect(screen.getByTestId('dynamic-shift-arrow')).toHaveTextContent('baja')
+    expect(screen.getByText('▼').style.color).toBe('rgb(239, 68, 68)')
+    expect(screen.getByText('baja')).toHaveStyle({ color: '#ef4444' })
+    expect(screen.getByTestId('dynamic-shift-arrow').style.backgroundColor).toBe('rgb(8, 12, 29)')
   })
 
   it('renders an honest "datos insuficientes" (never "sin cambio") when the conditional cell is INSUFFICIENT_DATA', () => {

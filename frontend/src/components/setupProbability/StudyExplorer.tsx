@@ -95,7 +95,7 @@ const styles = {
     whiteSpace: 'nowrap' as const,
     position: 'sticky' as const,
     top: 0,
-    background: '#111827',
+    background: 'var(--color-panel)',
   },
   td: {
     color: TEXT_PRIMARY,
@@ -106,7 +106,7 @@ const styles = {
   },
   rowAlt: { background: ROW_ALT },
   rowClickable: { cursor: 'pointer' },
-  rowSelected: { outline: '1px solid #a78bfa' },
+  rowSelected: { outline: '1px solid var(--color-focus-ring)' },
   empty: { color: TEXT_MUTED, fontSize: 11, padding: 12 },
   actionable: {
     border: `1px dashed ${BORDER}`,

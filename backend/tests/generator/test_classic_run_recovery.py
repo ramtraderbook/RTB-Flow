@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
+from backend.tests.generator.holdout_oi_test_helpers import seed_holdout_oi
 from backend.api import generator_routes as routes
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
@@ -517,6 +518,7 @@ def mock_launch_dependencies(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, 'build_allowed_catalog_from_registry', lambda **kw: {})
     monkeypatch.setattr(routes, '_resolve_llm_logs_root', lambda: str(tmp_path))
     monkeypatch.setattr(routes, '_milestone_coordinator', MagicMock())
+    monkeypatch.setattr(routes, '_fidelity_gate_ready', lambda: True)
     monkeypatch.setattr(routes, 'run_milestone_recovery_pass', AsyncMock(return_value=[]))
     proc = MagicMock(pid=1234)
     proc.wait.return_value = 0
@@ -571,6 +573,8 @@ async def test_dead_owner_does_not_block_new_auto(context, monkeypatch, tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize('endpoint,run_type', [('llm/runs', 'llm'), ('llm/milestones', 'milestone')])
 async def test_healthy_llm_and_milestone_public_starts(context, monkeypatch, tmp_path, endpoint, run_type):
+    if run_type == 'milestone':
+        seed_holdout_oi(monkeypatch, tmp_path / 'holdout', '2026-03-10')
     client, storage = context
     await storage._db._conn.execute("UPDATE generator_runs SET status='completed' WHERE run_id='llm_old'")
     await storage._db._conn.commit()

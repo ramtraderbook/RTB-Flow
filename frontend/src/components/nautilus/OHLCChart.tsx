@@ -29,13 +29,13 @@ function CustomTooltip({ active, payload, label: _label }: { active?: any; paylo
   if (!d) return null
   return (
     <div className="border border-border" style={{
-      background: '#0d1320',
+      background: 'var(--color-panel-alt)',
       borderRadius: 6,
       padding: '8px 12px',
       fontFamily: 'monospace',
       fontSize: 11,
     }}>
-      <div style={{ color: '#64748b', marginBottom: 4 }}>{fmtAxisTime(d.ts_ms)}</div>
+      <div style={{ color: 'var(--color-text-muted)', marginBottom: 4 }}>{fmtAxisTime(d.ts_ms)}</div>
       <div className="text-fg">O: ${formatNumber(d.open, 2)}</div>
       <div style={{ color: '#22c55e' }}>H: ${formatNumber(d.high, 2)}</div>
       <div style={{ color: '#f43f5e' }}>L: ${formatNumber(d.low, 2)}</div>

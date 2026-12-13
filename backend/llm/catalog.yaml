@@ -28,34 +28,9 @@ providers:
     base_url: "https://api.anthropic.com"
     api_key_env: "ANTHROPIC_API_KEY"
     auth_type: "x-api-key"
-    default_model: "claude-sonnet-4-6"
+    default_model: "claude-sonnet-5-5"
     notes: "Direct Anthropic API. Official SDK."
     models:
-      - id: "claude-sonnet-4-6"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 3.00
-        output_price_per_1m: 15.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        notes: "Default model for RTB-Flow AI and LLM generator."
-      - id: "claude-sonnet-4-5"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 3.00
-        output_price_per_1m: 15.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-      - id: "claude-opus-4-5"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 15.00
-        output_price_per_1m: 75.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-      - id: "claude-haiku-4-5"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 0.80
-        output_price_per_1m: 4.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
       # --- Claude 5 family (2026-11-12) ---
       - id: "claude-sonnet-5-5"
         family: "claude"
@@ -88,7 +63,8 @@ providers:
         output_price_per_1m: 0.50
         supports_temperature: false
         capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        notes: "Claude Haiku 5.5. Precio base; mas caro en prompts largos. Added 2026-11-12 from Anthropic's model overview; NOT yet called live from this app (temperature/prefill behavior unverified)."
+        pricing_max: {input_price_per_1m: 0.50, output_price_per_1m: 2.50}
+        notes: "Claude Haiku 5.5: max output 128000 tokens; base pricing through 100K input tokens, higher tier above 100K. Sources checked 2026-12-10: https://platform.claude.com/docs/en/models/haiku-5-5/overview and https://platform.claude.com/docs/en/about-claude/pricing."
 
   # ============================================================
   # OpenCode Zen -- AI Gateway (4 endpoints, 4 formatos)
@@ -116,6 +92,7 @@ providers:
         output_price_per_1m: 10.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 15}
         notes: "GPT 6.1 Sol via Zen. El default del LLM Generator es deepseek-v4.1-flash en opencode_zen. Precio <=272K tokens de entrada (>272K: 4/15). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-6-astra"
         family: "gpt"
@@ -124,6 +101,7 @@ providers:
         output_price_per_1m: 50.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 20, output_price_per_1m: 75}
         notes: "GPT 6 Astra (flagship) via Zen. Precio <=272K (>272K: 20/75). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-6-sol"
         family: "gpt"
@@ -132,6 +110,7 @@ providers:
         output_price_per_1m: 10.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 15}
         notes: "GPT 6 Sol via Zen. Precio <=272K (>272K: 4/15). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-6-luna"
         family: "gpt"
@@ -140,6 +119,7 @@ providers:
         output_price_per_1m: 0.50
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 0.20, output_price_per_1m: 0.75}
         notes: "GPT 6 Luna (economico) via Zen. Precio <=272K (>272K: 0.20/0.75). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-5.6-sol"
         family: "gpt"
@@ -301,83 +281,8 @@ providers:
         output_price_per_1m: 0.50
         capabilities: ["chat", "json_mode", "vision", "tool_use"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 0.50, output_price_per_1m: 2.50}
         notes: "Claude Haiku 5.5 via Zen. Precio <=100K tokens (>100K: 0.50/2.50). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
-      - id: "claude-sonnet-5"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 3.00
-        output_price_per_1m: 15.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        supports_temperature: false
-        notes: "Claude Sonnet 5 via Zen. Default del modulo AI Analysis. Enabled 2026-07-17. Rechaza temperature (400). Pricing estimado."
-      - id: "claude-opus-4-8"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 5.00
-        output_price_per_1m: 25.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        supports_temperature: false
-        notes: "Claude Opus 4.8 via Zen (Zen pricing ~$5/$25). Enabled 2026-07-17. Rechaza temperature (400). Pricing estimado."
-      - id: "claude-opus-4-7"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 5.00
-        output_price_per_1m: 25.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-      - id: "claude-opus-4-6"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 5.00
-        output_price_per_1m: 25.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-      - id: "claude-opus-4-5"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 5.00
-        output_price_per_1m: 25.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        notes: "Zen pricing differs from direct Anthropic ($15/$75 direct vs $5/$25 via Zen)."
-      - id: "claude-opus-4-1"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 15.00
-        output_price_per_1m: 75.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-      - id: "claude-sonnet-4-6"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 3.00
-        output_price_per_1m: 15.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        deprecated: true  # Zen 401 "Model is disabled" (verificado 2026-07-17). El de anthropic sigue vivo.
-      - id: "claude-sonnet-4-5"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 3.00
-        output_price_per_1m: 15.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        notes: "Extended context >200K priced at $6/$22.50. Implement as single model at base pricing."
-      - id: "claude-sonnet-4"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 3.00
-        output_price_per_1m: 15.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-      - id: "claude-haiku-4-5"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 1.00
-        output_price_per_1m: 5.00
-        capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        deprecated: true  # Zen 401 "Model is disabled" (verificado 2026-07-17). El de anthropic sigue vivo.
-      - id: "claude-3-5-haiku"
-        family: "claude"
-        context_window: 200000
-        input_price_per_1m: 0.80
-        output_price_per_1m: 4.00
-        capabilities: ["chat"]
-        notes: "Used internally by OpenCode for session titles. Low cost."
-
       # --- Gemini family (endpoint: /models/{id}, formato Google) ---
       - id: "gemini-3.5-flash"
         family: "gemini"
@@ -392,6 +297,7 @@ providers:
         input_price_per_1m: 2.00
         output_price_per_1m: 12.00
         capabilities: ["chat", "json_mode", "vision"]
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 18}
         notes: "Extended context >200K priced at $4/$18. Implement as single model at base pricing."
       - id: "gemini-3-flash"
         family: "gemini"

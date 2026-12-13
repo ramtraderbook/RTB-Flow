@@ -34,7 +34,7 @@ const styles = {
     width: 'fit-content',
   }),
   disclaimer: {
-    color: '#6b7280',
+    color: 'var(--color-text-muted)',
     fontSize: 9,
     fontStyle: 'italic' as const,
   },

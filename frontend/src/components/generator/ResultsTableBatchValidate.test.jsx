@@ -6,7 +6,7 @@
  * flow, and reports a summary. Backend gate behavior is mocked at fetch level.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import ResultsTable from './ResultsTable'
 
 vi.mock('../../hooks/useGenerator', () => ({
@@ -82,6 +82,48 @@ describe('Batch top-N validation (ResultsTable)', () => {
     vi.spyOn(window, 'alert').mockImplementation(() => {})
   })
 
+  it('keeps the selected preview and both save gates bound to the latest detail response', async () => {
+    const mod = await import('../../hooks/useGenerator')
+    const store = _store([_row(11, 'alpha', 0.9), _row(22, 'beta', 0.7)], vi.fn())
+    const pending = {}
+    vi.spyOn(globalThis, 'fetch').mockImplementation(url => new Promise(resolve => { pending[String(url).split('/').pop()] = resolve }))
+    mod.useGeneratorStore.mockReturnValue(store)
+    const view = render(<ResultsTable />)
+    const select = id => { store.expandedId = id; view.rerender(<ResultsTable />) }
+    select(11)
+    select(22)
+    await act(async () => pending['22']({ ok: true, json: async () => ({ id: 22, strategy_name: 'beta', yaml_content: 'name: beta', fitness_json: { replay_approval: { verdict: 'REJECTED' } } }) }))
+    await act(async () => pending['11']({ ok: true, json: async () => ({ id: 11, strategy_name: 'alpha', yaml_content: 'name: alpha' }) }))
+    const preview = screen.getByRole('complementary', { name: 'Vista previa de estrategia' })
+    expect(within(preview).getByText('name: beta')).toBeInTheDocument()
+    expect(within(preview).getByRole('button', { name: 'Save en Prod' })).toBeDisabled()
+    const row = screen.getByTitle('beta').closest('tr')
+    expect(within(row).getByRole('button', { name: 'Save' })).toBeDisabled()
+    fireEvent.click(within(preview).getByRole('button', { name: 'Save en Prod' }))
+    fireEvent.click(within(row).getByRole('button', { name: 'Save' }))
+    expect(store.saveStrategy).not.toHaveBeenCalled()
+  })
+
+  it.each(['single', 'batch'])('blocks row and preview save during %s Replay', async (mode) => {
+    const mod = await import('../../hooks/useGenerator')
+    const store = _store([_row(11, 'alpha', 0.9)], vi.fn())
+    store.expandedId = 11
+    mod.useGeneratorStore.mockReturnValue(store)
+    vi.spyOn(globalThis, 'fetch').mockImplementation(url => String(url).endsWith('/strategies/11')
+      ? Promise.resolve({ ok: true, json: async () => ({ id: 11, strategy_name: 'alpha', yaml_content: 'name: alpha' }) })
+      : new Promise(() => {}))
+    render(<ResultsTable />)
+    const preview = screen.getByRole('complementary', { name: 'Vista previa de estrategia' })
+    await within(preview).findByText('name: alpha')
+    const row = screen.getByTitle('alpha').closest('tr')
+    expect(within(row).getByRole('button', { name: 'Save' })).toBeEnabled()
+    expect(within(preview).getByRole('button', { name: 'Save en Prod' })).toBeEnabled()
+    fireEvent.click(mode === 'single' ? within(row).getByRole('button', { name: 'Validate fresh' }) : screen.getByRole('button', { name: 'Validate finalists' }))
+    expect(within(row).getByRole('button', { name: 'Save' })).toBeDisabled()
+    expect(within(preview).getByRole('button', { name: 'Save en Prod' })).toBeDisabled()
+    expect(store.saveStrategy).not.toHaveBeenCalled()
+  })
+
   it('shows the batch control only when SCREENING rows + a run are present', async () => {
     const mod = await import('../../hooks/useGenerator')
     mod.useGeneratorStore.mockReturnValue(_store([_row(1, 's1', 0.8, 'LEGACY')], vi.fn()))
@@ -106,7 +148,7 @@ describe('Batch top-N validation (ResultsTable)', () => {
     const row = screen.getByTestId('batch-validate-row')
     expect(row).toBeInTheDocument()
 
-    fireEvent.click(screen.getByText('Validar finalistas'))
+    fireEvent.click(screen.getByRole('button', { name: 'Validate finalists' }))
 
     // All 3 SCREENING rows promoted (sequential), then a single run reload.
     await waitFor(() => {

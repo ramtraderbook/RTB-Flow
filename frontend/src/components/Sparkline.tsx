@@ -8,7 +8,7 @@
 
 const UP = '#22c55e'
 const DOWN = '#ef4444'
-const FLAT = '#475569'
+const FLAT = '#94a3b8'
 
 interface SparklineProps {
   data?: number[]
@@ -24,7 +24,7 @@ export default function Sparkline({ data, width = 56, height = 16, color, stroke
   if (n < 2) {
     return (
       <svg width={width} height={height} aria-hidden="true">
-        <line x1="0" y1={height / 2} x2={width} y2={height / 2} stroke={FLAT} strokeWidth="1" strokeDasharray="2 2" opacity="0.5" />
+        <line x1="0" y1={height / 2} x2={width} y2={height / 2} stroke="var(--color-border-strong)" strokeWidth="1" strokeDasharray="2 2" opacity="0.5" />
       </svg>
     )
   }

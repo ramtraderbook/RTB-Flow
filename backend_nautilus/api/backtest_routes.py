@@ -865,6 +865,7 @@ class RunBody(BaseModel):
     yaml_content: Optional[str] = None
     date_from: str
     date_to: str
+    signal_start: Optional[str] = None
     capital: float = 500.0
     leverage: int = 5
     slippage_pct: float = 0.01
@@ -957,6 +958,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     """
     is_l2 = body.execution_mode == "nautilus_l2_fill"
     tracking_context = None
+    if body.signal_start is not None and (is_l2 or body.cache_mode != "none" or body.generator_association is not None):
+        raise HTTPException(status_code=422, detail="signal_start solo está disponible para Fresh Replay sin asociación de Generator")
     if body.generator_association is not None:
         association = body.generator_association
         if set(association) != {"strategy_id", "generator_run_id"} or type(association.get("strategy_id")) is not int or not isinstance(association.get("generator_run_id"), str):
@@ -966,6 +969,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         if not row or row.get("run_id") != association["generator_run_id"]:
             raise HTTPException(status_code=409, detail="generator association mismatch")
         config = await storage.get_run_config_dict(association["generator_run_id"])
+        from backend.api.generator_routes import _full_replay_window
+        full_from, full_to = _full_replay_window(config)
         from backend.generator.replay_approval import ReplayApprovalError, run_economics
         try:
             economics, _ = run_economics(config)
@@ -975,7 +980,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             raise HTTPException(status_code=409, detail="generator replay economics mismatch")
         fingerprint = yaml_identity_fingerprint(body.yaml_content or "")
         if (not fingerprint or fingerprint != yaml_identity_fingerprint(row.get("yaml_content") or "")
-                or body.date_from != config.get("date_from") or body.date_to != config.get("date_to")
+                or body.date_from != full_from or body.date_to != full_to
                 or body.capital != (config.get("initial_capital") if config.get("initial_capital") is not None else 500)
                 or body.leverage != (config.get("leverage") if config.get("leverage") is not None else 5)
                 or body.execution_mode != "nautilus_trade_fill" or body.cache_mode != "none"
@@ -1001,6 +1006,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             validate_fresh_launch_binding(
                 body.expected_binding,
                 date_from=body.date_from, date_to=body.date_to,
+                signal_start=body.signal_start,
                 capital=body.capital, leverage=body.leverage,
                 slippage_pct=body.slippage_pct, fees_pct=body.fees_pct,
                 maker_fees_pct=body.maker_fees_pct, cache_mode=body.cache_mode,
@@ -1016,6 +1022,11 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         raise HTTPException(status_code=400, detail="date_from/date_to must be YYYY-MM-DD")
     if dt_from > dt_to:
         raise HTTPException(status_code=400, detail="date_from must be <= date_to")
+    if body.signal_start is not None:
+        dt_signal = _parse_date(body.signal_start)
+        if (re.fullmatch(r"\d{4}-\d{2}-\d{2}", body.signal_start) is None
+                or dt_signal is None or not dt_from < dt_signal <= dt_to):
+            raise HTTPException(status_code=422, detail="signal_start debe ser YYYY-MM-DD y cumplir date_from < signal_start <= date_to")
 
     # Validate numeric params.
     # NaN/±Infinity survive plain `< 0 or > MAX` comparisons (every comparison with
@@ -1352,6 +1363,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 "--output", str(run.out_dir),
                 "--progress",
             ]
+            if body.signal_start is not None:
+                cmd.extend(["--signal-start", body.signal_start])
             if body.max_ticks is not None:
                 cmd.extend(["--max-ticks", str(body.max_ticks)])
             if resolved_cache_mode == "nautilus_native":
@@ -1591,6 +1604,8 @@ async def get_replay_association(run_id: str, strategy_id: int, generator_run_id
         storage = _get_generator_storage()
         row = await storage.get_strategy_by_id(strategy_id)
         config = await storage.get_run_config_dict(generator_run_id)
+        from backend.api.generator_routes import _full_replay_window
+        full_from, full_to = _full_replay_window(config)
         from backend.generator.replay_approval import ReplayApprovalError, run_economics
         try:
             economics, _ = run_economics(config)
@@ -1600,8 +1615,8 @@ async def get_replay_association(run_id: str, strategy_id: int, generator_run_id
             raise HTTPException(status_code=409, detail="generator replay economics mismatch")
         if (not row or row.get("run_id") != generator_run_id
                 or yaml_identity_fingerprint(row.get("yaml_content") or "") != context.get("yaml_fingerprint")
-                or config.get("date_from") != context.get("date_from")
-                or config.get("date_to") != context.get("date_to")
+                or full_from != context.get("date_from")
+                or full_to != context.get("date_to")
                 or (config.get("initial_capital") if config.get("initial_capital") is not None else 500) != context.get("capital")
                 or (config.get("leverage") if config.get("leverage") is not None else 5) != context.get("leverage")
                 or context.get("execution_mode") != "nautilus_trade_fill" or context.get("cache_mode") != "none"):
@@ -1682,48 +1697,46 @@ def yaml_identity_fingerprint(yaml_text: str) -> Optional[str]:
 
 
 def get_run_replay_evidence(run_id: str) -> Optional[dict]:
-    """Return the raw metrics, equity curve and trades of a finished run.
+    """Return one verified receipt snapshot for the Generator approval gate.
 
-    Used by the Generator's replay-approval step, which re-applies the
-    operator's filters on a fresh Replay. Files are read RAW from disk (not
-    through ``_load_result``): ``_json_safe`` strips non-finite floats, and an
-    infinite profit factor (no losing trades) is a legitimate value there.
-    Returns None when the run is unknown, not done, or its metrics are missing
-    or unreadable, so the caller fails closed.
+    Raw verified buffers are parsed here and never returned. Unlike _json_safe,
+    JSON parsing preserves legitimate infinite profit factors. Invalid or
+    unavailable evidence returns None, so the caller fails closed.
     """
     try:
-        run = _lookup_run(run_id)
-    except (ValueError, OSError):
+        from backend_nautilus.api import replay_tracking
+        record = replay_tracking.load(_tracking_root(), run_id, materialize=True)
+        if not record or record['status'] != 'done' or record['context'].get('fresh_binding_only'):
+            return None
+        artifacts = record['artifact_bytes']
+        yaml_name = f"{record.get('artifact_key', record['strategy'])}.yaml"
+        if yaml_identity_fingerprint(artifacts[yaml_name].decode('utf-8')) != record['context'].get('yaml_fingerprint'):
+            return None
+        metrics = json.loads(artifacts['metrics.json'])
+        equity_curve = json.loads(artifacts['equity.json'])
+        trades = json.loads(artifacts['trades.json'])
+    except (ValueError, OSError, KeyError, TypeError, UnicodeError):
         return None
-    if run is None or run.status != "done" or run.out_dir is None:
-        return None
-    try:
-        with open(run.out_dir / "metrics.json", "r", encoding="utf-8") as fh:
-            metrics = json.load(fh)
-        with open(run.out_dir / "equity.json", "r", encoding="utf-8") as fh:
-            equity_curve = json.load(fh)
-        trades: list = []
-        trades_path = run.out_dir / "trades.json"
-        if trades_path.exists():
-            with open(trades_path, "r", encoding="utf-8") as fh:
-                trades = json.load(fh)
-    except Exception:
-        return None
-    if not isinstance(metrics, dict) or not isinstance(equity_curve, list):
+    if not isinstance(metrics, dict) or not isinstance(equity_curve, list) or not isinstance(trades, list):
         return None
     return {
+        "run_id": record['run_id'],
+        "strategy": record['strategy'],
+        "artifact_key": record.get('artifact_key', record['strategy']),
+        "status": record['status'],
+        "context": record['context'],
+        "result_class": metrics.get('result_class'),
         "metrics": metrics,
         "equity_curve": equity_curve,
-        "trades": trades if isinstance(trades, list) else [],
+        "trades": trades,
     }
 
 
 def get_run_validation_state(run_id: str) -> Optional[dict]:
     """Return the validation-relevant state of a run, or None if not found.
 
-    Used by the promotion gate (backend/api/generator_routes.py) to verify a
-    fresh replay run genuinely validated before recording promotion lineage.
-    Reads result_class from metrics.json on disk (same as GET /result) rather
+    Used for diagnostics only, not as promotion authority. Reads result_class
+    from metrics.json on disk (same as GET /result) rather
     than caching it on the in-memory run object, since result_class is only
     written to disk after the backtest subprocess finishes.
 

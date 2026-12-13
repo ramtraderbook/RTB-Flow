@@ -30,14 +30,67 @@ def create(root):
     return context, output
 
 
-def test_milestone_launch_records_input_observation(tmp_path, monkeypatch):
+def test_completed_tracking_returns_verified_artifact_buffers_once(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    _, output = create(tmp_path)
+    tracking.finish(tmp_path / 'tracking', 'naut_fixture', 'done')
+    original = Path.read_bytes
+    reads = {}
+
+    def observed(path):
+        data = original(path)
+        if path.parent == output:
+            reads[path.name] = reads.get(path.name, 0) + 1
+        return data
+
+    monkeypatch.setattr(Path, 'read_bytes', observed)
+    record = tracking.load(tmp_path / 'tracking', 'naut_fixture', materialize=True)
+    assert reads == {name: 1 for name in ('metrics.json', 'equity.json', 'trades.json', 'example.yaml')}
+    assert json.loads(record['artifact_bytes']['metrics.json']) == {'result_class': 'VALIDATED'}
+    assert json.loads(record['artifact_bytes']['equity.json']) == []
+    assert json.loads(record['artifact_bytes']['trades.json']) == []
+    assert record['artifact_bytes']['example.yaml'].replace(b'\r\n', b'\n') == b'name: example\n'
+    assert tracking.load(tmp_path / 'tracking', 'naut_fixture')['artifact_bytes'] == {}
+
+
+def test_replay_evidence_uses_only_verified_buffers(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    context, output = create(tmp_path)
+    tracking.finish(tmp_path / 'tracking', 'naut_fixture', 'done')
+    monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', tmp_path / 'tracking')
+    monkeypatch.setattr(routes, '_RUNS', {})
+    original = Path.read_bytes
+    reads = {}
+
+    def observed(path):
+        data = original(path)
+        if path.parent == output:
+            reads[path.name] = reads.get(path.name, 0) + 1
+        return data
+
+    monkeypatch.setattr(Path, 'read_bytes', observed)
+    evidence = routes.get_run_replay_evidence('naut_fixture')
+    assert evidence == {'run_id': 'naut_fixture', 'strategy': 'example', 'artifact_key': 'example',
+                        'status': 'done', 'context': context, 'result_class': 'VALIDATED',
+                        'metrics': {'result_class': 'VALIDATED'}, 'equity_curve': [], 'trades': []}
+    assert reads == {name: 1 for name in ('metrics.json', 'equity.json', 'trades.json', 'example.yaml')}
+
+
+@pytest.mark.parametrize('complete_preroll', [False, True])
+def test_milestone_launch_records_input_observation(tmp_path, monkeypatch, complete_preroll):
+    from datetime import date, timedelta
     from backend.generator import milestone_runtime
     from backend_nautilus.api.fresh_run_artifacts import canonical_fresh_economics
     import pyarrow as pa
     import pyarrow.parquet as pq
     oi = tmp_path / 'data' / 'btcusdt' / 'oi_history'
     oi.mkdir(parents=True)
-    pq.write_table(pa.table({'timestamp': [1767225600000], 'sum_open_interest': [1.0]}), oi / '2026-01-01.parquet')
+    for offset in range(15 if complete_preroll else 1):
+        day = date(2026, 1, 1) - timedelta(days=offset)
+        stamp = 1767225600000 - offset * 86400000
+        pq.write_table(pa.table({'timestamp': [stamp], 'sum_open_interest': [1.0]}), oi / f'{day}.parquet')
     monkeypatch.setattr(routes, '_DATA_DIR', tmp_path / 'data')
     monkeypatch.setattr(routes, '_RESULTS_DIR', tmp_path)
     monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', tmp_path / 'tracking')
@@ -54,11 +107,12 @@ def test_milestone_launch_records_input_observation(tmp_path, monkeypatch):
     launched = asyncio.run(milestone_runtime.launch_fresh(binding, 'name: example\n'))
     run_id = launched['nautilus_run_id']
     status = asyncio.run(routes.get_run_status(run_id, Response()))
-    assert status['input_availability']['oi']['status'] == 'verified'
+    expected_oi = 'verified' if complete_preroll else 'partial'
+    assert status['input_availability']['oi']['status'] == expected_oi
     assert status['input_availability']['date_to'] == '2026-01-01'
     routes._RUNS.clear()
     status = asyncio.run(routes.get_run_status(run_id, Response()))
-    assert status['input_availability']['oi']['status'] == 'verified'
+    assert status['input_availability']['oi']['status'] == expected_oi
     assert routes.get_run_validation_state(run_id) is None
     output = tmp_path / json.loads((tmp_path / 'tracking' / run_id / 'launch.json').read_text())['output']
     for filename, data in [('metrics.json', '{"result_class":"VALIDATED"}'), ('equity.json', '[]'), ('trades.json', '[]')]:

@@ -239,6 +239,8 @@ class LLMRunConfig:
     backtest_mode: str = "fast"
     date_from: str = ""
     date_to: str = ""
+    design_window: dict[str, str] | None = None
+    holdout_window: dict[str, str] | None = None
     max_iterations: int = 25
 
     # Capital
@@ -251,6 +253,7 @@ class LLMRunConfig:
     exit_constraints: dict[str, Any] = field(default_factory=default_llm_exit_constraints)
     fitness_targets: dict[str, Any] = field(default_factory=dict)
     indicator_filters: dict[str, Any] = field(default_factory=dict)
+    composition: dict[str, list[str]] | None = None
 
     # Snapshot / state
     catalog_snapshot: dict[str, Any] = field(default_factory=dict)
@@ -439,6 +442,8 @@ class LLMRunConfig:
             "backtest_mode": self.backtest_mode,
             "date_from": self.date_from,
             "date_to": self.date_to,
+            **({"design_window": self.design_window, "holdout_window": self.holdout_window}
+               if self.holdout_window is not None else {}),
             "max_iterations": self.max_iterations,
             "initial_capital": self.initial_capital,
             "leverage": self.leverage,
@@ -448,6 +453,7 @@ class LLMRunConfig:
             "fitness_targets": self.fitness_targets,
             **({"screening_gates": self.screening_gates} if self.screening_gates else {}),
             "indicator_filters": self.indicator_filters,
+            **({"composition": self.composition} if self.composition is not None else {}),
             "catalog_snapshot": self.catalog_snapshot,
             "status": self.status,
             "best_fitness": self.best_fitness,
@@ -504,6 +510,8 @@ class LLMRunConfig:
             backtest_mode=_field("backtest_mode", "fast"),
             date_from=_field("date_from", ""),
             date_to=_field("date_to", ""),
+            design_window=payload.get("design_window"),
+            holdout_window=payload.get("holdout_window"),
             max_iterations=int(_field("max_iterations", 25) or 25),
             initial_capital=float(_field("initial_capital", 10000.0) or 10000.0),
             leverage=int(_field("leverage", 10) or 10),
@@ -513,6 +521,7 @@ class LLMRunConfig:
             fitness_targets=_json_field("fitness_targets", payload.get("fitness_targets", {})),
             screening_gates=_json_field("screening_gates", payload.get("screening_gates", {})),
             indicator_filters=_json_field("indicator_filters", payload.get("indicator_filters", {})),
+            composition=payload.get("composition"),
             catalog_snapshot=_json_field("catalog_snapshot", payload.get("catalog_snapshot", {})),
             status=_field("status", "in_progress"),
             best_fitness=float(_field("best_fitness", 0.0) or 0.0),

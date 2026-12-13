@@ -49,8 +49,12 @@ describe('ReplayApprovalPanel', () => {
   beforeEach(() => { localStorage.clear(); vi.mocked(validateWithFreshReplay).mockReset(); resetReplayValidations() })
   it('explains that a Cribado candidate is not approved yet', () => {
     render(<ReplayApprovalPanel strategyId={7} runId="run_1" />)
+    expect(screen.getByText('Candidata · Cribado aprox. · aprobación requiere Replay completo')).toBeVisible()
+    expect(screen.queryByText(/métricas son aproximadas/)).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Aprobación Replay' }))
     expect(screen.getByText(/candidata/)).toBeInTheDocument()
     expect(screen.getByText(/métricas son aproximadas/)).toBeInTheDocument()
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Esta estrategia es una candidata: pasó el Cribado, cuyas métricas son aproximadas. Solo queda aprobada si cumple tus filtros en un Replay Nautilus de toda la ventana (fills fieles).')
     expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeEnabled()
   })
   it('visibly reports denied browser storage without launching', async () => {
@@ -166,6 +170,7 @@ describe('ReplayApprovalPanel across unmounts', () => {
     first.unmount()
     render(<ReplayApprovalPanel strategyId={8} runId="run_1" />)
     expect(screen.queryByText('RECHAZADA · Replay completo')).not.toBeInTheDocument()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Aprobación Replay' }))
     expect(screen.getByText(/candidata/)).toBeInTheDocument()
   })
   it('shows an association failure on reload without launching', async () => {

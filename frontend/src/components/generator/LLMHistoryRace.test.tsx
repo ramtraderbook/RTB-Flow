@@ -112,9 +112,11 @@ it.each([
       { status: 'INTERRUPTED', receipt: { reason: 'interrupted' } },
     ],
   })))
-  render(<LLMResultsPanel />)
-  expect(await screen.findByText(new RegExp(label, 'i'))).toBeInTheDocument()
-  expect(screen.getByText(/bounded_preflight_rejected/i)).toBeInTheDocument()
+  render(<LLMResultsPanel section="live" />)
+  const terminal = await screen.findByTestId('milestone-end-reason')
+  expect(terminal).toBeVisible()
+  expect(terminal).toHaveTextContent(new RegExp(label, 'i'))
+  expect(terminal).toHaveTextContent(/bounded_preflight_rejected/i)
   expect(screen.queryByText(/old_reason/i)).not.toBeInTheDocument()
 })
 

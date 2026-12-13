@@ -20,13 +20,13 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 import yaml
 
 from backend.signals.semantic_validator import (
@@ -508,6 +508,14 @@ class ScreeningGatesBody(BaseModel):
     min_trades_per_day: float = Field(default=0.15, ge=0, allow_inf_nan=False)
     max_trades_per_day: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     min_active_bucket_pct: float = Field(default=0.30, ge=0, le=1, allow_inf_nan=False)
+    prefilter_min_pf: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def _serialize_gates(self, handler):
+        data = handler(self)
+        if self.prefilter_min_pf is None:
+            data.pop("prefilter_min_pf", None)
+        return data
 
 
 def _validate_activity_window(date_from: str, date_to: str, gates: ScreeningGatesBody, minimum: int) -> None:
@@ -520,7 +528,7 @@ def _validate_activity_window(date_from: str, date_to: str, gates: ScreeningGate
         return  # existing date validation remains authoritative
     if days < 1:
         return
-    config = ScreeningGateConfig(**gates.model_dump(), min_trades_override=minimum)
+    config = ScreeningGateConfig(**gates.model_dump(exclude={"prefilter_min_pf"}), min_trades_override=minimum)
     low, high = activity_trade_bounds(days, config)
     if low > high:
         raise ValueError(f'activity minimum {low} exceeds maximum {high} for {days} days')
@@ -613,6 +621,32 @@ class _StrictLLMBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CompositionBody(_StrictLLMBody):
+    required_modules: list[str] = Field(default_factory=list)
+    required_indicator_patterns: list[str] = Field(default_factory=list)
+    forbidden_indicator_patterns: list[str] = Field(default_factory=list)
+
+    @field_validator("required_modules", "required_indicator_patterns", "forbidden_indicator_patterns")
+    @classmethod
+    def _validate_list(cls, values, info):
+        values = [value.strip() for value in values]
+        if any(not value for value in values):
+            raise ValueError(f"composition.{info.field_name} no admite valores vacíos")
+        if len(set(values)) != len(values):
+            raise ValueError(f"composition.{info.field_name} no admite duplicados")
+        if info.field_name == "required_modules":
+            from backend.generator.strategy_intent import IndicatorModule
+            if set(values) - {item.value for item in IndicatorModule}:
+                raise ValueError("composition.required_modules contiene módulos desconocidos")
+        return values
+
+    @model_validator(mode="after")
+    def _check_overlap(self):
+        if set(self.required_indicator_patterns) & set(self.forbidden_indicator_patterns):
+            raise ValueError("composition.forbidden_indicator_patterns contiene patrones también requeridos")
+        return self
+
+
 class LLMRunConfigBody(_StrictLLMBody):
     """Configuración del run LLM (qué backtest hacer, qué datos usar)."""
     direction: str = "BOTH"
@@ -630,6 +664,7 @@ class LLMRunConfigBody(_StrictLLMBody):
     fitness_targets: dict = {}
     screening_gates: ScreeningGatesBody = Field(default_factory=ScreeningGatesBody)
     indicator_filters: dict = {}
+    composition: CompositionBody | None = None
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
@@ -648,6 +683,9 @@ class LLMRunConfigBody(_StrictLLMBody):
 
     @model_validator(mode="after")
     def _check_activity_window(self):
+        modules = self.indicator_filters.get("modules")
+        if self.composition is not None and modules and set(self.composition.required_modules) - set(modules):
+            raise ValueError("composition.required_modules debe estar incluido en indicator_filters.modules")
         _validate_activity_window(self.date_from, self.date_to, self.screening_gates,
                                   int(self.fitness_targets.get("min_trades", 10)))
         return self
@@ -893,8 +931,9 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         sizing_params=dict(rc.sizing_params),
         exit_constraints=dict(rc.exit_constraints),
         fitness_targets=dict(rc.fitness_targets),
-        screening_gates=rc.screening_gates.model_dump(exclude_unset=True),
-        indicator_filters=dict(rc.indicator_filters),
+        screening_gates=rc.screening_gates.model_dump(exclude_unset=True, exclude_none=True),
+        indicator_filters={'modules': ['general', 'orderflow', 'technical'], **dict(rc.indicator_filters)},
+        composition=rc.composition.model_dump() if rc.composition is not None else None,
         slippage_pct=rc.slippage_pct,
         taker_fee=rc.taker_fee,
         maker_fee=rc.maker_fee,
@@ -1485,7 +1524,7 @@ async def _start_run_locked(body: RunBody) -> dict:
         # financial_prefilter: the operator's financial filters reject on the
         # APPROXIMATE Cribado metrics only to pick who earns a full Replay.
         "screening_gates": {
-            **body.screening_gates.model_dump(exclude_unset=True),
+            **body.screening_gates.model_dump(exclude_unset=True, exclude_none=True),
             "enabled": True,
             "min_trades": body.min_trades,
             "financial_prefilter": True,
@@ -2105,6 +2144,37 @@ async def list_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
     return await storage.get_runs(limit=limit)
 
 
+def _full_replay_window(config: dict) -> tuple:
+    """Resolve a complete, internally consistent inclusive Replay window."""
+    from datetime import date, timedelta
+
+    start, end = config.get("date_from"), config.get("date_to")
+    design, holdout = config.get("design_window"), config.get("holdout_window")
+    if design is None and holdout is None:
+        return start, end
+    if design is None and isinstance(holdout, dict) and not holdout.get("date_to"):
+        return start, None
+    try:
+        if design is not None or holdout is not None:
+            if not isinstance(holdout, dict) or (design is not None and not isinstance(design, dict)):
+                return None, None
+            design_start = date.fromisoformat(start)
+            design_end = date.fromisoformat(end)
+            holdout_start = date.fromisoformat(holdout["date_from"])
+            holdout_end = date.fromisoformat(holdout["date_to"])
+            if ((design is not None and (start != design.get("date_from") or end != design.get("date_to")))
+                    or design_start > design_end or holdout_start != design_end + timedelta(days=1)
+                    or holdout_start > holdout_end):
+                return None, None
+            end = holdout["date_to"]
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        if first > last or first.isoformat() != start or last.isoformat() != end:
+            return None, None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, None
+    return start, end
+
+
 @router.get("/runs/{run_id}")
 async def get_run(run_id: str) -> dict:
     """Detalle de un run con lista de estrategias (sin equity curves)."""
@@ -2112,6 +2182,9 @@ async def get_run(run_id: str) -> dict:
     run = await storage.get_run_detail(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+    config = await storage.get_run_config_dict(run_id)
+    full_from, full_to = _full_replay_window(config)
+    run["full_replay_window"] = {"date_from": full_from, "date_to": full_to}
     # JD-R5 follow-up: the detail payload embeds a strategies list carrying raw
     # profit_factor / fitness_json (with real inf for a zero-loss strategy). Sanitize
     # them like the other endpoints so no consumer of this route hits the inf->null bug.
@@ -2208,12 +2281,13 @@ async def _research_record_for(storage: Any, row: dict, config: dict, iterations
     fitness = fitness if isinstance(fitness, dict) else {}
     receipt = fitness.get('replay_approval')
     replay = {}
+    full_from, full_to = _full_replay_window(config)
     if (isinstance(receipt, dict) and receipt.get('source') == 'fresh_replay'
             and receipt.get('nautilus_run_id')
             and receipt.get('nautilus_run_id') == fitness.get('promoted_to_nautilus_run_id')
-            and config.get('date_from') and config.get('date_to')
-            and receipt.get('date_from') == config['date_from']
-            and receipt.get('date_to') == config['date_to']):
+            and full_from and full_to
+            and receipt.get('date_from') == full_from
+            and receipt.get('date_to') == full_to):
         replay = {'result_class': 'VALIDATED', 'approval': receipt.get('verdict'),
                   'raw_yaml_sha256': receipt.get('raw_yaml_sha256'),
                   'nautilus_run_id': receipt.get('nautilus_run_id'),
@@ -2611,7 +2685,7 @@ async def replay_approval_preflight(strategy_id: int) -> dict:
     if row is None:
         raise HTTPException(status_code=404, detail=f"Estrategia {strategy_id} no encontrada")
     config = await storage.get_run_config_dict(row.get("run_id") or "")
-    date_from, date_to = config.get("date_from"), config.get("date_to")
+    date_from, date_to = _full_replay_window(config)
     result: dict = {"strategy_id": strategy_id, "date_from": date_from, "date_to": date_to}
     if not date_from or not date_to:
         return {**result, "ready": False, "reason": "no_date_window"}
@@ -2695,7 +2769,7 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     ambiguity (run not found, engine unavailable, fields missing).
     """
     try:
-        from backend_nautilus.api.backtest_routes import get_run_validation_state
+        from backend_nautilus.api.backtest_routes import get_run_validation_state, get_run_replay_evidence
     except ImportError:
         raise HTTPException(
             status_code=422,
@@ -2711,7 +2785,19 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
             },
         )
 
-    state = get_run_validation_state(body.nautilus_run_id)
+    evidence = get_run_replay_evidence(body.nautilus_run_id)
+    if evidence:
+        state = {**evidence['context'], 'status': evidence['status'],
+                 'result_class': evidence['result_class']}
+    else:
+        # Diagnostic state may explain a missing or running run, but never authorizes.
+        diagnostic = get_run_validation_state(body.nautilus_run_id)
+        if diagnostic is not None and diagnostic.get('status') == 'done':
+            raise HTTPException(status_code=422, detail={
+                'error': 'REPLAY_APPROVAL_UNAVAILABLE',
+                'message': 'Verified Replay evidence unavailable; nothing was recorded.',
+            })
+        state = diagnostic
     if state is None:
         raise HTTPException(
             status_code=422,
@@ -2772,6 +2858,14 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
             status_code=500,
             detail=f"Cannot verify promotion identity for strategy {strategy_id}: {exc}",
         )
+    if (strat_row is None or evidence.get('run_id') != body.nautilus_run_id
+            or type(state.get('strategy_id')) is not int
+            or state.get('strategy_id') != strategy_id
+            or state.get('generator_run_id') != strat_row.get('run_id')):
+        raise HTTPException(status_code=422, detail={
+            'error': 'PROMOTION_IDENTITY_MISMATCH',
+            'message': 'Replay association does not match the saved strategy and its owner.',
+        })
     row_fp = None
     if strat_row is not None:
         from backend_nautilus.api.backtest_routes import yaml_identity_fingerprint
@@ -2807,8 +2901,7 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     run_from = state.get("date_from")
     run_to = state.get("date_to")
     screen_cfg = await storage.get_run_config_dict(strat_row.get("run_id") or "") if strat_row else {}
-    screen_from = screen_cfg.get("date_from")
-    screen_to = screen_cfg.get("date_to")
+    screen_from, screen_to = _full_replay_window(screen_cfg)
     if not run_from or not run_to or not screen_from or not screen_to or \
             run_from != screen_from or run_to != screen_to:
         raise HTTPException(
@@ -2873,13 +2966,19 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     operator_filters = operator_filters_from_run_config(screen_cfg)
     if operator_filters is None:
         raise _approval_unavailable("the owning run stored no operator filters")
+    metrics = evidence.get("metrics")
+    if (not isinstance(metrics, dict) or metrics.get("date_from") != run_from
+            or metrics.get("date_to") != run_to):
+        raise _approval_unavailable("Replay artifact window missing or mismatched")
     try:
-        from backend_nautilus.api.backtest_routes import get_run_replay_evidence
-        evidence = get_run_replay_evidence(body.nautilus_run_id)
-    except Exception as exc:  # noqa: BLE001 - unreadable evidence fails closed
-        raise _approval_unavailable(f"Replay evidence unreadable ({type(exc).__name__})")
-    if not evidence:
-        raise _approval_unavailable("Replay metrics/equity are not available")
+        start, end = date.fromisoformat(run_from), date.fromisoformat(run_to)
+        days = metrics.get("processed_aggtrade_days_utc")
+        if (start.isoformat() != run_from or end.isoformat() != run_to or end < start
+                or not isinstance(days, list) or len(days) != (end - start).days + 1
+                or any(day != (start + timedelta(days=i)).isoformat() for i, day in enumerate(days))):
+            raise _approval_unavailable("Replay processed aggTrade days do not cover the full window")
+    except (ValueError, TypeError, OverflowError):
+        raise _approval_unavailable("Replay processed aggTrade days do not cover the full window")
     try:
         approval = _replay_approval(
             evidence.get("metrics"),
@@ -2959,26 +3058,262 @@ async def get_catalog() -> list[dict]:
 
 # ── Endpoints LLM (proveedores, modelos, health-check) ───────────────────────
 
+def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exclusions=False, fixed_exclusions=None):
+    """Build the exact admission snapshot, also used to measure preflight prompts."""
+    if run_config.catalog_snapshot.get("allowed_catalog"):
+        return run_config.catalog_snapshot.get("excluded_families", {})
+    excluded = (fixed_exclusions if fixed_exclusions is not None else
+                {} if legacy_no_exclusions else
+                _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to))
+    allowed_modules = list(run_config.indicator_filters.get("modules", ["general", "orderflow", "technical"]))
+    runtime_registry = getattr(engine, "_indicator_registry", None)
+    if runtime_registry is None:
+        raise RuntimeError("El backend principal no tiene IndicatorRegistry inicializado; no se puede construir el catalog_snapshot para el worker subprocess.")
+    allowed_catalog = build_allowed_catalog_from_registry(
+        registry=runtime_registry, modules=allowed_modules, backtest_mode=run_config.backtest_mode,
+        use_nautilus=use_nautilus, has_liquidation_data="liquidations" not in excluded,
+    )
+    from backend.backtest.indicator_availability import generator_feed_family_matches
+    allowed_catalog = {mod: [ind for ind in indicators if not any(generator_feed_family_matches(family, ind["name"]) for family in excluded)]
+                       for mod, indicators in allowed_catalog.items()}
+    if not legacy_no_exclusions:
+        run_config.catalog_snapshot["excluded_families"] = excluded
+    run_config.catalog_snapshot["allowed_catalog"] = {
+        mod: [{key: ind[key] for key in ("name", "module", "type", "description")} for ind in indicators]
+        for mod, indicators in allowed_catalog.items()
+    }
+    run_config.catalog_snapshot["allowed_modules"] = allowed_modules
+    run_config.catalog_snapshot["backtest_mode"] = run_config.backtest_mode
+    return excluded
+
+
+def _preflight_prompt_builder(body, lane=None, *, windows=None):
+    """Build the same effective catalog used by admission, without persistence."""
+    from backend.generator.llm_designer.prompt_builder import PromptBuilder
+    run = _build_llm_run_config(body, "llm_preflight")
+    request = body.strategy_request
+    intent = None
+    if request is not None:
+        intent = StrategyIntent.seal(request)
+        run.direction = request.direction.value
+        run.trigger_timeframes = [value.value for value in request.trigger_timeframes]
+        run.context_timeframes = [value.value for value in request.context_timeframes]
+        run.date_from = request.date_window.date_from.isoformat()
+        run.date_to = request.date_window.date_to.isoformat()
+        run.initial_capital = request.economics.initial_capital
+        run.leverage = request.economics.leverage
+        run.slippage_pct = request.economics.slippage_pct
+        run.taker_fee = request.economics.taker_fee
+        run.maker_fee = request.economics.maker_fee
+        run.backtest_mode = request.execution_constraints.backtest_mode
+        run.max_iterations = request.execution_constraints.max_iterations
+        run.indicator_filters["modules"] = [value.value for value in request.allowed_modules]
+    use_nautilus = request.execution_constraints.use_nautilus if request is not None else body.use_nautilus
+    if not isinstance(getattr(_engine, "data_dir", None), (str, Path)):
+        raise RuntimeError("Directorio de datos del catálogo no disponible")
+    if lane == 'milestone':
+        from datetime import date
+        from backend.generator.fresh_window import split_design_holdout_window
+        if windows is None:
+            design, holdout = split_design_holdout_window(date.fromisoformat(run.date_from), date.fromisoformat(run.date_to))
+            windows = {'design_window': {'date_from': design[0].isoformat(), 'date_to': design[1].isoformat()},
+                       'holdout_window': {'date_from': holdout[0].isoformat(), 'date_to': holdout[1].isoformat()}}
+        run.design_window = windows['design_window']
+        run.holdout_window = windows['holdout_window']
+        run.date_from, run.date_to = run.design_window['date_from'], run.design_window['date_to']
+    _populate_runtime_catalog(run, _engine, use_nautilus)
+    return PromptBuilder(run, _build_designer_config(body), use_nautilus=use_nautilus,
+                         strategy_intent=intent)
+
+
+def _composition_problems(run, builder):
+    from backend.generator.composition_viability import check_viability
+    from backend.generator.llm_designer.composition import CompositionRules
+    if run.composition is None:
+        return []
+    try:
+        rules = CompositionRules.from_dict(run.composition)
+    except ValueError as exc:
+        return [{'message_es': str(exc)}]
+    return check_viability(rules, builder._get_allowed_catalog())
+
+
+def _preflight_prompt_tokens(body):
+    """Measure the worker's first prompt without creating a run or provider."""
+    prompt = _preflight_prompt_builder(body).build_request(1, [])
+    # All providers use the same local len(text) / 4 approximation.
+    return max(1, (len(prompt.system_prompt) + sum(len(m.content) for m in prompt.messages)) // 4)
+
+
+def _preflight_cost_bound(body, model, fallback_model=None):
+    """Estima el gasto local máximo bajo las ventanas y tarifas del catálogo."""
+    from inspect import signature
+    from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
+    from backend.llm.base import LLMRequest
+    from backend.llm.cost_tracker import maximum_attempt_cost
+    from backend.llm.retry import with_retry
+
+    unavailable = {"upper_bound_usd": None, "worst_case_usd": None, "realistic_estimate_usd": None, "breakdown": None, "cap_below_bound": None,
+                   "message": "No se puede estimar el límite con el modelo o los tokens indicados."}
+    iterations = (body.strategy_request.execution_constraints.max_iterations
+                  if body.strategy_request is not None else body.run_config.max_iterations)
+    if model is None or body.designer.max_tokens <= 0 or iterations <= 0:
+        return unavailable
+    models = [model] + ([fallback_model] if fallback_model is not None else [])
+    attempts = signature(with_retry).parameters['max_retries'].default
+    planner_calls = 1 + signature(HypothesisPlanner).parameters['max_retries'].default
+    planner_tokens = LLMRequest.__dataclass_fields__['max_tokens'].default
+    repair_calls = _build_designer_config(body).semantic_repair_attempts
+    critic_tokens = max(64, min(1500, body.designer.max_tokens))
+
+    def call_cost(output):
+        cost = maximum_attempt_cost(models, output)
+        return None if cost is None else attempts * cost
+
+    designer_cost = call_cost(body.designer.max_tokens)
+    planner_cost = call_cost(planner_tokens) if body.designer.planner_mode == 'separate' else 0
+    critic_cost = call_cost(critic_tokens) if body.designer.critic_mode == 'llm' else 0
+    if any(value is None for value in (designer_cost, planner_cost, critic_cost)):
+        return unavailable
+    breakdown = {'designer': iterations * designer_cost,
+                 'planner': iterations * planner_calls * planner_cost,
+                 'repair': iterations * max(0, repair_calls) * designer_cost,
+                 'critic': iterations * critic_cost}
+    # The credit switch can repeat one logical request after a billable failed call.
+    if fallback_model is not None:
+        breakdown['fallback_switch'] = max(designer_cost, planner_cost, critic_cost)
+    total = sum(breakdown.values())
+    realistic = None
+    try:
+        prompt_tokens = _preflight_prompt_tokens(body)
+        cfg = _build_designer_config(body)
+        # Aggregate per-iteration usage includes repairs: these are proxies, not
+        # separate measurements of history, feedback or the repair rate.
+        output_mean = {'gpt': 500, 'claude': 2600}.get(model.family, 4200)
+        output = min(body.designer.max_tokens, output_mean)
+        history_budget = max(0, int(model.context_window * cfg.context_window_budget) - prompt_tokens)
+        def base_cost(inp, out):
+            return (inp * model.input_price_per_1m + out * model.output_price_per_1m) / 1_000_000
+        classic = body.generator_features is not None
+        embedded_overhead = 15000 if body.designer.planner_mode == 'embedded' else 0
+        designer = sum(base_cost(prompt_tokens + embedded_overhead + min(history_budget, 5000 * min(i, max(0, cfg.max_context_turns))), output)
+                       for i in range(iterations))
+        # Milestone's aggregate curve already includes repairs. K1 saw 0.5
+        # repairs/iteration; K2 saw none, so embedded uses a blended proxy.
+        repair_rate = 0.25 if body.designer.planner_mode == 'embedded' else 0.5
+        repair = repair_rate * designer if classic and repair_calls > 0 else 0
+        planner = base_cost(8056, 2054) if planner_cost else 0
+        critic = base_cost(4000, min(critic_tokens, 500)) if critic_cost else 0
+        realistic = designer + repair + iterations * (planner + critic)
+    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning("No se pudo estimar el prompt de preflight: %s", exc)
+    below = None if realistic is None else body.designer.max_budget_usd < realistic
+    return {'upper_bound_usd': total, 'worst_case_usd': total, 'realistic_estimate_usd': realistic,
+            'breakdown': breakdown, 'cap_below_bound': below,
+            'message': ('El presupuesto configurado es inferior a la estimación realista.' if below else ''),
+            'tier_pricing_known': all(m.tier_pricing_known for m in models)}
+
+
+def _feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
+    """Exclusiones conservadoras compartidas entre preflight y admisión."""
+    from backend.backtest.indicator_availability import generator_feed_exclusions
+    return generator_feed_exclusions(data_dir, date_from, date_to)
+
+
+def _holdout_oi_error(holdout: dict) -> str | None:
+    """Comprueba nombres de archivos en la misma raíz que usa Replay."""
+    from backend_nautilus.api import backtest_routes
+    from backend_nautilus.backtest.data_coverage import historical_feed_coverage
+    from backend_nautilus.api.fresh_run_artifacts import FRESH_PREROLL_DAYS
+    from datetime import timedelta
+
+    data_dir = backtest_routes._PROJECT_ROOT / backtest_routes._DATA_DIR
+    start = date.fromisoformat(holdout["date_from"]) - timedelta(days=FRESH_PREROLL_DAYS)
+    coverage = historical_feed_coverage(data_dir, "btcusdt", start.isoformat(), holdout["date_to"])
+    missing = coverage["feeds"]["oi_history"]["missing_dates"]
+    if missing:
+        return "Faltan archivos OI del precalentamiento o holdout para Replay: " + ", ".join(sorted(missing))
+    missing = coverage["feeds"]["aggTrades"]["missing_dates"]
+    if missing:
+        return "Faltan archivos aggTrades del precalentamiento o holdout para Replay: " + ", ".join(sorted(missing))
+    return None
+
+
+def _ensure_holdout_oi_or_400(holdout: dict) -> None:
+    message = _holdout_oi_error(holdout)
+    if message:
+        raise HTTPException(status_code=400, detail=message)
+
+
+def _retired_claude_message(body: LLMRunBody) -> str | None:
+    from backend.llm.catalog import get_provider_info
+
+    model = body.designer.model
+    if body.designer.provider not in ("anthropic", "opencode_zen") or not model or not model.startswith("claude-"):
+        return None
+    models = get_provider_info(body.designer.provider).models
+    if model in models and not models[model].deprecated:
+        return None
+    current = sorted(key for key, info in models.items() if key.startswith("claude-") and not info.deprecated)
+    return f"Modelo Claude '{model}' no disponible. Modelos actuales: {', '.join(current)}"
+
+
 @router.post("/llm/preflight")
-def llm_launch_preflight(body: LLMRunBody) -> dict:
+async def _llm_launch_preflight_route(body: LLMRunBody, lane: Literal['milestone', 'classic'] = 'milestone') -> dict:
+    # The preflight also builds a prompt and checks cache coverage; keep all
+    # of its synchronous IO off the event loop.
+    return await asyncio.to_thread(llm_launch_preflight, body, lane)
+
+
+def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
     """Comprueba requisitos sin escribir DB ni hacer llamadas al proveedor."""
     from backend.generator.fitness import effective_llm_fitness_targets
     from backend.llm.catalog import load_catalog
     from backend.llm.factory import list_available_providers
 
-    cache = {"ready": True, "coverage_method": "content_check", "missing_dates": []}
-    try:
-        _ensure_nautilus_cache_coverage_or_400(
-            body.run_config.date_from, body.run_config.date_to,
-            imbalance_warmup_days=body.run_config.imbalance_warmup_days,
-        )
-    except HTTPException as exc:
-        detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
-        cache.update(detail)
-        cache["ready"] = False
+    windows = {}
+    split_error = None
+    if lane == 'milestone':
+        from datetime import date
+        from backend.generator.fresh_window import split_design_holdout_window
+        try:
+            request_window = body.strategy_request.date_window if body.strategy_request else body.run_config
+            design, holdout = split_design_holdout_window(
+                date.fromisoformat(str(request_window.date_from)), date.fromisoformat(str(request_window.date_to)))
+            windows = {
+                'design_window': {'date_from': design[0].isoformat(), 'date_to': design[1].isoformat()},
+                'holdout_window': {'date_from': holdout[0].isoformat(), 'date_to': holdout[1].isoformat()},
+            }
+            body = body.model_copy(deep=True)
+            body.run_config.date_from, body.run_config.date_to = design[0].isoformat(), design[1].isoformat()
+            if body.strategy_request is not None:
+                request = body.strategy_request
+                body.strategy_request = request.model_copy(update={'date_window': request.date_window.model_copy(
+                    update={'date_from': design[0], 'date_to': design[1]})})
+            _validate_activity_window(body.run_config.date_from, body.run_config.date_to,
+                                      body.run_config.screening_gates,
+                                      int(body.run_config.fitness_targets.get('min_trades', 10)))
+        except ValueError as exc:
+            split_error = str(exc)
+    cache = {"ready": split_error is None, "coverage_method": "content_check", "missing_dates": []}
+    if split_error is None:
+        try:
+            _ensure_nautilus_cache_coverage_or_400(
+                body.run_config.date_from, body.run_config.date_to,
+                imbalance_warmup_days=body.run_config.imbalance_warmup_days,
+            )
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+            cache.update(detail)
+            cache["ready"] = False
     catalog = load_catalog()
     provider = catalog.get(body.designer.provider)
-    model_id = body.designer.model or (provider.default_model if provider else None)
+    if body.designer.model or provider is None:
+        model_id = body.designer.model
+    else:
+        from backend.config import settings
+        from backend.llm.factory import _default_model_for
+        model_id = _default_model_for(body.designer.provider, settings)
     model = provider.models.get(model_id) if provider else None
     available_providers = list_available_providers()
     configured = any(p["provider"] == body.designer.provider and p["configured"]
@@ -2992,11 +3327,17 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         "currency": "USD", "max_budget_usd": body.designer.max_budget_usd,
         "total_estimate_available": False,
         "output_only_upper_usd": (
-            body.run_config.max_iterations * (body.designer.max_tokens + critic_tokens)
+            (body.strategy_request.execution_constraints.max_iterations if body.strategy_request is not None
+             else body.run_config.max_iterations) * (body.designer.max_tokens + critic_tokens)
             * model.output_price_per_1m / 1_000_000 if model_available else None
         ),
         "note": "Output tokens only, excluding variable input, retries and price tiers; not a total quote or guaranteed cap.",
     }
+    fallback_model = (catalog.get('openai').models.get('gpt-6.1-sol')
+                      if body.designer.provider == 'opencode_zen'
+                      and body.designer.provider_fallback == 'openai' and fallback_configured
+                      and catalog.get('openai') else None)
+    cost.update(_preflight_cost_bound(body, model if model_available else None, fallback_model))
     # Modos que agregan llamadas por iteración: el crítico LLM (tope conocido) se suma;
     # el planner separate se declara porque su tope de salida no es del designer.
     extra = []
@@ -3008,15 +3349,61 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         text = "; ".join(extra)
         cost["note"] += " " + text[0].upper() + text[1:] + "."
     launch = _preflight_launch_checks(body)
+    if body.run_config.composition is not None and not split_error:
+        try:
+            builder = _preflight_prompt_builder(body, lane, windows=windows if lane == 'milestone' else None)
+            launch['config_errors'].extend(p['message_es'] for p in _composition_problems(builder._run, builder))
+        except (ValueError, RuntimeError, TypeError, AttributeError) as exc:
+            launch['config_errors'].append(f'No se pudo comprobar la viabilidad de composición: {exc}')
+    if split_error:
+        launch["config_errors"].append(split_error)
+    elif lane == 'milestone':
+        holdout_error = _holdout_oi_error(windows['holdout_window'])
+        if holdout_error:
+            launch["config_errors"].append(holdout_error)
+    retired_message = _retired_claude_message(body)
+    if retired_message:
+        launch["config_errors"].append(retired_message)
+    date_from, date_to = body.run_config.date_from, body.run_config.date_to
+    if body.strategy_request is not None:
+        date_from = body.strategy_request.date_window.date_from.isoformat()
+        date_to = body.strategy_request.date_window.date_to.isoformat()
+    try:
+        data_dir = getattr(_engine, "data_dir", None)
+        excluded_families = (_feed_exclusions(data_dir, date_from, date_to)
+                             if isinstance(data_dir, (str, Path)) else None)
+    except ValueError:
+        # Invalid dates are already reported by launch config validation.
+        excluded_families = None
     launch_ready = (launch["milestone_configured"] and launch["engine_available"]
                     and launch["run_in_progress"] is None and not launch["config_errors"])
     return {"ready": cache["ready"] and configured and model_available and launch_ready,
+            **windows,
             "cache": cache, "provider": {"configured": configured,
             "model_available": model_available, "model": model_id}, "cost": cost,
-            "launch": launch,
+            "launch": launch, "excluded_families": excluded_families,
             "provider_fallback": {"mode": body.designer.provider_fallback,
                                   "target": "openai/gpt-6.1-sol", "configured": fallback_configured},
-            "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets)}
+            "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets),
+            **({"prefilter_min_pf": body.run_config.screening_gates.prefilter_min_pf}
+               if body.run_config.screening_gates.prefilter_min_pf is not None else {})}
+
+
+_FIDELITY_NOT_READY = "Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py"
+
+
+def _fidelity_gate_ready() -> bool:
+    """Use the Replay environment and its canonical read-only authority checker."""
+    try:
+        python = _get_nautilus_venv_python()
+        summary = os.environ.get("RTB_FIDELITY_GATES_SUMMARY", str(_PROJECT_ROOT / "fidelity_gates_summary.json"))
+        result = subprocess.run(
+            [str(python), "-B", "-c", "import json,sys; from pathlib import Path; from backend.generator.fidelity_refresh import check_evidence; print(json.dumps(check_evidence(Path(sys.argv[1]))))", summary],
+            cwd=str(_PROJECT_ROOT), capture_output=True, text=True, timeout=30,
+        )
+        return result.returncode == 0 and json.loads(result.stdout).get("gate_status") == "passed"
+    except (OSError, ValueError, subprocess.SubprocessError, HTTPException):
+        return False
 
 
 def _preflight_launch_checks(body: LLMRunBody) -> dict:
@@ -3043,6 +3430,8 @@ def _preflight_launch_checks(body: LLMRunBody) -> dict:
         config_errors = list(_build_llm_run_config(body, "llm_preflight").validate())
     except Exception as exc:  # same failure the launch reports as 400
         config_errors = [f"Configuración inválida: {exc}"]
+    if not _fidelity_gate_ready():
+        config_errors.append(_FIDELITY_NOT_READY)
     return {
         "milestone_configured": _milestone_coordinator is not None,
         "engine_available": engine_message is None,
@@ -3118,13 +3507,13 @@ async def llm_cost_report() -> dict:
 # ── Endpoints LLM — runs autónomos ───────────────────────────────────────────
 
 @router.post("/llm/runs")
-async def start_llm_run(body: LLMRunBody) -> dict:
+async def start_llm_run(body: LLMRunBody, request: Request = None) -> dict:
     async with _llm_start_lock:
-        return await _start_llm_run_locked(body)
+        return await _start_llm_run_locked(body, http_request=request)
 
 
 @router.post("/llm/milestones")
-async def start_screening_milestone(body: MilestoneRunBody) -> dict:
+async def start_screening_milestone(body: MilestoneRunBody, request: Request = None) -> dict:
     """Start the server-owned workflow whose terminal boundary is VALIDATED."""
 
     if _milestone_coordinator is None:
@@ -3136,11 +3525,13 @@ async def start_screening_milestone(body: MilestoneRunBody) -> dict:
             ),
         )
     async with _llm_start_lock:
-        return await _start_llm_run_locked(body, screening_milestone=True)
+        if not await asyncio.to_thread(_fidelity_gate_ready):
+            raise HTTPException(status_code=400, detail=_FIDELITY_NOT_READY)
+        return await _start_llm_run_locked(body, screening_milestone=True, http_request=request)
 
 
 async def _start_llm_run_locked(
-    body: LLMRunBody | MilestoneRunBody, *, screening_milestone: bool = False
+    body: LLMRunBody | MilestoneRunBody, *, screening_milestone: bool = False, http_request: Request | None = None
 ) -> dict:
     """Inicia un run LLM autónomo en un subprocess separado.
 
@@ -3150,6 +3541,10 @@ async def _start_llm_run_locked(
     WebSocket progress no disponible en modo subprocess.
     """
     global _current_run_id, _current_task, _current_process
+
+    retired_message = _retired_claude_message(body)
+    if retired_message:
+        raise HTTPException(status_code=400, detail=retired_message)
 
     from backend.generator.storage import StrategyIntentConflictError
     storage = _get_storage()
@@ -3240,6 +3635,27 @@ async def _start_llm_run_locked(
         run_config.status = "staged" if request.mode == "staged" else "in_progress"
         body.use_nautilus = request.execution_constraints.use_nautilus
 
+    if screening_milestone:
+        from datetime import date
+        from backend.generator.fresh_window import split_design_holdout_window
+        try:
+            design, holdout = split_design_holdout_window(
+                date.fromisoformat(run_config.date_from), date.fromisoformat(run_config.date_to))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        run_config.design_window = {"date_from": design[0].isoformat(), "date_to": design[1].isoformat()}
+        run_config.holdout_window = {"date_from": holdout[0].isoformat(), "date_to": holdout[1].isoformat()}
+        if supplied_request is None or prior is None:
+            await asyncio.to_thread(_ensure_holdout_oi_or_400, run_config.holdout_window)
+        run_config.date_from = run_config.design_window["date_from"]
+        run_config.date_to = run_config.design_window["date_to"]
+        try:
+            _validate_activity_window(run_config.date_from, run_config.date_to,
+                                      body.run_config.screening_gates,
+                                      int(body.run_config.fitness_targets.get("min_trades", 10)))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # Inyectar target_passed en fitness_targets para persistencia
     if run_config.fitness_targets is None:
         run_config.fitness_targets = {}
@@ -3249,8 +3665,9 @@ async def _start_llm_run_locked(
     # venv isolation from backend_nautilus is mandatory.
     if intent is None or intent.mode == "automatic":
         _get_nautilus_venv_python()
-        # Same cache-coverage preflight as AUTO/MANUAL: fail loud before spawn.
-        _ensure_nautilus_cache_coverage_or_400(
+        # Content loading can take minutes; retain the admission lock while it runs off-loop.
+        await asyncio.to_thread(
+            _ensure_nautilus_cache_coverage_or_400,
             run_config.date_from,
             run_config.date_to,
             imbalance_warmup_days=run_config.imbalance_warmup_days,
@@ -3266,34 +3683,14 @@ async def _start_llm_run_locked(
     # así que debe arrancar con el snapshot ya embebido en DB.
     _t_catalog = time.perf_counter()
     try:
-        if not run_config.catalog_snapshot.get("allowed_catalog"):
-            allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
-            runtime_registry = getattr(engine, "_indicator_registry", None)
-            if runtime_registry is None:
-                raise RuntimeError(
-                    "El backend principal no tiene IndicatorRegistry inicializado; "
-                    "no se puede construir el catalog_snapshot para el worker subprocess."
-                )
-            allowed_catalog = build_allowed_catalog_from_registry(
-                registry=runtime_registry,
-                modules=allowed_modules,
-                backtest_mode=run_config.backtest_mode,
-                use_nautilus=body.use_nautilus,
-            )
-            run_config.catalog_snapshot["allowed_catalog"] = {
-                mod: [
-                    {
-                        "name": ind["name"],
-                        "module": ind["module"],
-                        "type": ind["type"],
-                        "description": ind["description"],
-                    }
-                    for ind in indicators
-                ]
-                for mod, indicators in allowed_catalog.items()
-            }
-            run_config.catalog_snapshot["allowed_modules"] = allowed_modules
-            run_config.catalog_snapshot["backtest_mode"] = run_config.backtest_mode
+        legacy_no_exclusions = False
+        if supplied_request is not None and prior is not None:
+            existing_config = await storage.get_llm_run_config(prior[0])
+            snapshot = getattr(existing_config, 'catalog_snapshot', None)
+            legacy_no_exclusions = isinstance(snapshot, dict) and 'excluded_families' not in snapshot
+        excluded = await asyncio.to_thread(_populate_runtime_catalog, run_config, engine, body.use_nautilus,
+                                           legacy_no_exclusions=legacy_no_exclusions)
+        from backend.backtest.indicator_availability import generator_feed_family_matches
     except Exception as exc:
         logger.error("No se pudo construir catalog_snapshot runtime para LLM run: %s", exc)
         raise HTTPException(
@@ -3304,7 +3701,42 @@ async def _start_llm_run_locked(
             ),
         )
 
+    if run_config.composition is not None:
+        from backend.generator.llm_designer.prompt_builder import PromptBuilder
+        builder = PromptBuilder(run_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
+        problems = _composition_problems(run_config, builder)
+        if problems:
+            raise HTTPException(status_code=400, detail='; '.join(p['message_es'] for p in problems))
+
+    # A staged retry will launch the persisted configuration, not the new body.
+    # Check its rules against the newly constructed catalog before any DB write.
+    if supplied_request is not None and prior is not None:
+        persisted_composition = getattr(existing_config, 'composition', None)
+        if existing_config.status in ('staged', 'error') and isinstance(persisted_composition, dict):
+            from copy import copy
+            from backend.generator.llm_designer.prompt_builder import PromptBuilder
+            retry_config = copy(existing_config)
+            retry_config.catalog_snapshot = run_config.catalog_snapshot
+            builder = PromptBuilder(retry_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
+            problems = _composition_problems(retry_config, builder)
+            if problems:
+                raise HTTPException(status_code=400, detail='; '.join(p['message_es'] for p in problems))
+
     logger.info("[llm_run timing] catalog_snapshot build: %.1fs", time.perf_counter() - _t_catalog)
+
+    async def admission_guard():
+        if http_request is not None and await http_request.is_disconnected():
+            raise HTTPException(status_code=499, detail="Client disconnected before admission")
+
+    await admission_guard()
+
+    async def guarded_admission(method, *args, **kwargs):
+        from backend.generator.storage import admission_guard_context
+        token = admission_guard_context.set(admission_guard)
+        try:
+            return await method(*args, **kwargs)
+        finally:
+            admission_guard_context.reset(token)
 
     # Persistir el run en DB — incluye config_json con designer embebido
     from backend.generator.fitness import effective_llm_fitness_targets
@@ -3347,7 +3779,8 @@ async def _start_llm_run_locked(
             )
             admission_kwargs = {}
             if legacy_request is not None and prior is not None:
-                # The historical mode also selected a different catalog.
+                # Rebuild the historical mode as well, including current
+                # coverage exclusions, so admission detects catalog drift.
                 from copy import deepcopy
                 legacy_config = deepcopy(run_config)
                 legacy_config.backtest_mode = "fast"
@@ -3355,16 +3788,17 @@ async def _start_llm_run_locked(
                     registry=getattr(engine, "_indicator_registry", None),
                     modules=list(legacy_config.indicator_filters.get("modules", ["orderflow", "general"])),
                     backtest_mode="fast", use_nautilus=body.use_nautilus,
+                    has_liquidation_data="liquidations" not in excluded,
                 )
                 legacy_config.catalog_snapshot["allowed_catalog"] = {
                     mod: [{key: ind[key] for key in ("name", "module", "type", "description")}
-                          for ind in indicators]
+                          for ind in indicators if not any(generator_feed_family_matches(family, ind["name"]) for family in excluded)]
                     for mod, indicators in legacy_catalog.items()
                 }
                 legacy_config.catalog_snapshot["backtest_mode"] = "fast"
                 admission_kwargs = {"legacy_request": legacy_request, "legacy_run_config": legacy_config}
-            admitted_run_id, request_id, created = await admission(
-                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus},
+            admitted_run_id, request_id, created = await guarded_admission(
+                admission, run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus},
                 **admission_kwargs,
             )
             if created:
@@ -3393,17 +3827,22 @@ async def _start_llm_run_locked(
                 # prerequisite succeeds; otherwise a recoverable HTTP 400 would
                 # strand the run as in_progress without a worker.
                 _get_nautilus_venv_python()
-                _ensure_nautilus_cache_coverage_or_400(
+                if getattr(existing, "holdout_window", None):
+                    await asyncio.to_thread(_ensure_holdout_oi_or_400, existing.holdout_window)
+                await asyncio.to_thread(
+                    _ensure_nautilus_cache_coverage_or_400,
                     run_config.date_from,
                     run_config.date_to,
                     imbalance_warmup_days=run_config.imbalance_warmup_days,
                 )
-                if not await storage.prepare_request_run_retry(admitted_run_id):
+                if http_request is not None and await http_request.is_disconnected():
+                    raise HTTPException(status_code=499, detail="Client disconnected before admission")
+                if not await guarded_admission(storage.prepare_request_run_retry, admitted_run_id):
                     raise RuntimeError("request-aware run is no longer resumable")
                 run_id = admitted_run_id
                 run_config = existing
         else:
-            await storage.save_llm_run(run_config)
+            await guarded_admission(storage.save_llm_run, run_config)
             try:
                 await storage.merge_run_config_json(run_id, {
                     "designer": designer_dict,
@@ -3557,18 +3996,143 @@ async def _start_llm_run_locked(
     }
 
 
+def _total_iteration_cost(iterations: list[dict]) -> float | None:
+    """Return a total only when every distinct iteration is fully priced."""
+    unique = {item["id"]: item for item in iterations}
+    if not unique:
+        return None
+    costs = []
+    for item in unique.values():
+        cost = item.get("cost_usd")
+        if not isinstance(cost, (int, float)) or not math.isfinite(cost):
+            return None
+        audit = item.get("llm_audit_json")
+        if isinstance(audit, str):
+            try:
+                audit = json.loads(audit)
+            except (ValueError, TypeError):
+                audit = None
+        if isinstance(audit, dict):
+            timeouts = audit.get("unpriced_repair_timeouts")
+            if type(timeouts) is int and timeouts > 0:
+                return None
+        costs.append(cost)
+    return sum(costs)
+
+
 @router.get("/llm/milestones/{run_id}")
 async def get_screening_milestone(run_id: str) -> dict:
+    from backend.generator.mechanism_diversity import measure_mechanism_diversity
+
     storage = _get_storage()
     milestone = await storage.get_milestone(run_id)
     if milestone is None:
         raise HTTPException(status_code=404, detail="screening milestone not found")
+    config = await storage.get_run_config_dict(run_id)
+    valid_config = isinstance(config, dict)
+    config = config if valid_config else {}
+    designer = config.get("designer") if isinstance(config.get("designer"), dict) else {}
+    max_iterations = None
+    if valid_config:
+        try:
+            run_config = await storage.get_llm_run_config(run_id)
+            max_iterations = run_config.max_iterations
+        except KeyError:
+            pass
+    iterations = await storage.get_run_iterations(run_id)
     shortlist = await storage.get_shortlist(run_id)
+    attempts = await storage.get_validation_attempts(run_id)
     candidate = await storage.get_validated_candidate(run_id)
     validated_strategy_id = int(candidate["strategy_id"]) if candidate is not None else None
     projected_shortlist = []
     for item in shortlist:
         projected = dict(item)
+        strategy = await storage.get_strategy_detail(int(item["strategy_id"])) or {}
+        strategy = _sanitize_inf_metrics(strategy)
+        for field in ("direction", "profit_factor", "win_rate", "max_drawdown_pct", "total_trades", "fitness_score"):
+            projected[field] = strategy.get(field)
+        ranked = [a for a in attempts if a.get("rank") == item["rank"]]
+        if ranked and all(type(a.get("attempt_no")) is int for a in ranked):
+            attempt = max(ranked, key=lambda a: a["attempt_no"])
+        else:
+            attempt = ranked[-1] if ranked else None
+        identity_ok = bool(attempt) and all(
+            attempt.get(key) is None or attempt[key] == expected
+            for key, expected in (("strategy_id", item["strategy_id"]), ("run_id", run_id))
+        ) and (item.get("run_id") is None or item["run_id"] == run_id)
+        receipt = attempt.get("receipt") if identity_ok and attempt.get("status") in ("ACCEPTED", "REJECTED") else None
+        metrics = {}
+        invalid_fresh_result = (isinstance(receipt, dict)
+            and receipt.get("error") == "ArtifactVerificationError"
+            and receipt.get("message") == "fresh result is not VALIDATED")
+        if isinstance(receipt, dict) and not invalid_fresh_result:
+            direct = receipt.get("metrics")
+            verified = receipt.get("verified_receipt")
+            nested = verified.get("metrics") if isinstance(verified, dict) else None
+            source = verified if "verified_receipt" in receipt else receipt
+            bound = "expected_binding" in attempt or (isinstance(source, dict) and "expected_binding_sha256" in source)
+            binding_ok = not bound
+            if bound:
+                from backend_nautilus.api.fresh_run_artifacts import _json_hash
+                from backend.generator.screening_priority import canonical_yaml_sha256
+                binding = attempt.get("expected_binding")
+                try:
+                    yaml_hash = binding.get("yaml_sha256") if isinstance(binding, dict) else None
+                    yaml_content = strategy.get("yaml_content")
+                    binding_ok = (isinstance(source, dict) and isinstance(yaml_hash, str)
+                        and all(key not in binding or binding[key] == expected
+                                for key, expected in (("run_id", run_id), ("strategy_id", item["strategy_id"])))
+                        and (attempt.get("dispatch_id") is None or (
+                            binding.get("dispatch_id") == attempt["dispatch_id"]
+                            and binding.get("run_id") == run_id
+                            and binding.get("strategy_id") == item["strategy_id"]))
+                        and yaml_hash == item.get("yaml_sha256")
+                        and (yaml_content is None or canonical_yaml_sha256(yaml_content) == yaml_hash)
+                        and source.get("expected_binding_sha256") == _json_hash(binding)
+                        and source.get("receipt_sha256") == _json_hash(
+                            {key: value for key, value in source.items() if key != "receipt_sha256"}))
+                except (TypeError, ValueError, yaml.YAMLError):
+                    binding_ok = False
+            if binding_ok and "verified_receipt" in receipt:
+                if isinstance(nested, dict) and ("metrics" not in receipt or direct == nested):
+                    metrics = nested
+            elif binding_ok and "verified_receipt" not in receipt and isinstance(direct, dict):
+                metrics = direct
+        # Only expose fields consumed by this DTO; receipt content is untrusted.
+        clean_metrics = {}
+        for key in ("profit_factor", "profit_factor_haircut"):
+            if key in metrics:
+                value = metrics[key]
+                if value == "Infinity":
+                    clean_metrics[key] = value
+                elif type(value) in (int, float) and not math.isnan(value) and value >= 0:
+                    clean_metrics[key] = _coerce_metric_scalar(value)
+                elif key == "profit_factor_haircut":
+                    # Presence of an invalid haircut must not fall back to raw PF.
+                    clean_metrics[key] = None
+        trades = metrics.get("total_trades")
+        if type(trades) is int and trades >= 0:
+            clean_metrics["total_trades"] = trades
+        metrics = clean_metrics
+        pf = metrics.get("profit_factor_haircut", metrics.get("profit_factor"))
+        trades = metrics.get("total_trades")
+        projected["replay_pf"] = pf if pf == "Infinity" or (type(pf) in (int, float) and math.isfinite(pf)) else None
+        projected["replay_trades"] = trades if type(trades) is int and trades >= 0 else None
+        projected["replay_metrics"] = metrics
+        projected["replay_status"] = attempt.get("status") if identity_ok else None
+        reason = None
+        if isinstance(receipt, dict) and attempt.get("status") == "REJECTED":
+            if receipt.get("error"):
+                if (receipt.get("accepted") is False
+                        and receipt.get("error") == "ArtifactVerificationError"
+                        and receipt.get("message") == "fresh result is not VALIDATED"
+                        and not receipt.get("reason")):
+                    reason = "El resultado fresco no está VALIDATED."
+                else:
+                    reason = "No se pudo verificar el Replay fresco."
+            else:
+                reason = receipt.get("reason")
+        projected["replay_reason"] = reason
         projected["id"] = int(item["strategy_id"])
         projected["canonical_yaml_sha256"] = item["yaml_sha256"]
         projected["result_class"] = (
@@ -3592,10 +4156,24 @@ async def get_screening_milestone(run_id: str) -> dict:
                 "strategy_name": selected["strategy_name"],
                 "canonical_yaml_sha256": selected["canonical_yaml_sha256"],
             }
+    def window(name: str) -> dict | None:
+        value = config.get(name)
+        if not isinstance(value, dict) or not value.get("date_from") or not value.get("date_to"):
+            return None
+        return {"from": value["date_from"], "to": value["date_to"]}
+
     return {
         **milestone,
+        "design_window": window("design_window"),
+        "holdout_window": window("holdout_window"),
+        "terminal_reason": milestone.get("terminal_reason") if milestone.get("state") in ("VALIDATED", "COMPLETED_NO_VALIDATED_CANDIDATE", "FAILED") else None,
+        "provider": designer.get("provider"),
+        "model": designer.get("model"),
+        "max_iterations": max_iterations,
+        "total_cost_usd": _total_iteration_cost(iterations),
+        "mechanism_diversity": measure_mechanism_diversity(iterations),
         "shortlist": projected_shortlist,
-        "attempts": await storage.get_validation_attempts(run_id),
+        "attempts": attempts,
         "candidate": candidate,
         "downstream_calls": 0,
     }
@@ -3675,6 +4253,17 @@ async def stop_llm_run(run_id: str) -> dict:
     return {"status": "stop_requested", "run_id": run_id}
 
 
+async def _ensure_resumable_composition(storage, run_id: str) -> None:
+    from backend.generator.llm_designer.composition import CompositionRules
+
+    run = await storage.get_llm_run_config(run_id)
+    if run is not None and run.composition is not None:
+        try:
+            CompositionRules.from_dict(run.composition)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 async def _recovered_control(run_id: str, action: str) -> dict | None:
     if _current_run_id is not None:
         return None
@@ -3687,6 +4276,7 @@ async def _recovered_control(run_id: str, action: str) -> dict | None:
             if action == 'pause':
                 await storage.request_llm_pause(run_id)
                 return {'status': 'pause_requested', 'run_id': run_id}
+            await _ensure_resumable_composition(storage, run_id)
             await storage.request_llm_resume(run_id)
             return {'status': 'resumed', 'run_id': run_id}
     return None
@@ -3750,6 +4340,7 @@ async def resume_llm_run(run_id: str) -> dict:
 
     # Señalizar vía DB (para el worker subprocess)
     storage = _get_storage()
+    await _ensure_resumable_composition(storage, run_id)
     try:
         await storage.request_llm_resume(run_id)
     except Exception as exc:
@@ -3788,6 +4379,7 @@ async def llm_run_status(run_id: str) -> dict:
         pause_requested = bool(control_flags.get("pause_requested"))
         return {
             "run_id": run_id,
+            **({'design_window': run_config.design_window, 'holdout_window': run_config.holdout_window} if run_config.holdout_window is not None else {}),
             "status": "paused" if proc_alive and pause_requested else (run_config.status if not proc_alive else "in_progress"),
             "run_type": "llm",
             "max_iterations": run_config.max_iterations,
@@ -3819,6 +4411,7 @@ async def llm_run_status(run_id: str) -> dict:
             iteration_stats = config.get('iteration_stats', {}) if isinstance(config, dict) else {}
             return {
                 "run_id": run_id,
+                **({key: config[key] for key in ('design_window', 'holdout_window') if key in config}),
                 "status": "running",
                 "run_type": "llm",
                 "max_iterations": max_iters,
@@ -3845,6 +4438,7 @@ async def llm_run_status(run_id: str) -> dict:
 
     return {
         "run_id": run_id,
+        **({'design_window': run_config.design_window, 'holdout_window': run_config.holdout_window} if run_config.holdout_window is not None else {}),
         "status": run_config.status,
         "run_type": "llm",
         "max_iterations": run_config.max_iterations,
@@ -3857,6 +4451,30 @@ async def llm_run_status(run_id: str) -> dict:
         "stop_reason": getattr(run_config, "stop_reason", None),
         **({'worker_liveness': recovered[run_id]} if run_id in recovered else {}),
     }
+
+
+@router.get("/llm/runs/{run_id}/transcript")
+async def llm_run_transcript(run_id: str, iteration: int | None = Query(default=None, ge=1)) -> list[dict]:
+    """Lee la conversación comprimida sin bloquear el event loop."""
+    from backend.generator.llm_designer.transcript import read_transcript
+    try:
+        return await asyncio.to_thread(read_transcript, _resolve_llm_logs_root(), run_id, iteration)
+    except ValueError:
+        raise HTTPException(status_code=400, detail='Invalid run_id') from None
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail='Transcript not found') from None
+
+
+@router.get("/llm/runs/{run_id}/archive")
+async def llm_run_archive(run_id: str) -> dict:
+    """Proyección de sólo lectura; Replay nunca participa en la selección."""
+    from backend.generator.llm_designer.diversity import build_archive
+    storage = _get_storage()
+    if await storage.get_run_detail(run_id) is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+    rows = await storage.get_run_iterations(run_id)
+    attempts = await storage.get_validation_attempts(run_id)
+    return build_archive(run_id, rows, attempts)
 
 
 @router.get("/llm/runs/{run_id}/iterations")
@@ -3885,12 +4503,17 @@ async def llm_run_iterations(
     result = []
     for iteration in iterations:
         row = dict(iteration)
+        row.pop('strategy_yaml_content', None)  # Internal archive binding, not a second API YAML copy.
         audit_json = row.pop('llm_audit_json', '')
         try:
             audit = json.loads(audit_json or '{}')
         except (TypeError, ValueError):
             audit = {}
         if isinstance(audit, dict):
+            row['niche'] = audit.get('niche_v1')
+            row['catalog_coverage'] = audit.get('catalog_coverage_v1')
+            row['niche_coverage'] = audit.get('niche_coverage_v1')
+            row['novelty'] = audit.get('novelty_v1')
             timeouts = audit.get('unpriced_repair_timeouts')
             if type(timeouts) is int and timeouts > 0:
                 row['unpriced_repair_timeouts'] = timeouts
@@ -4026,8 +4649,36 @@ async def get_active_llm_run() -> dict:
 @router.get("/llm/runs")
 async def list_llm_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
     """Lista los últimos N runs LLM (run_type='llm')."""
+    from backend.generator.rejection_funnel import IN_PROGRESS
+
     storage = _get_storage()
-    return await storage.list_runs_by_type(run_type="llm", limit=limit)
+    runs = await storage.list_runs_by_type(run_type="llm", limit=limit)
+    for run in runs:
+        run_id = run["run_id"]
+        detail = await storage.get_run_detail(run_id) or {}
+        config = await storage.get_run_config_dict(run_id)
+        config = config if isinstance(config, dict) else {}
+        designer = config.get("designer") if isinstance(config.get("designer"), dict) else {}
+        strategies = detail.get("strategies") or []
+        iterations = await storage.get_run_iterations(run_id)
+        unique_iterations = {item["id"]: item for item in iterations}
+        milestone = await storage.get_milestone(run_id)
+        candidate = await storage.get_validated_candidate(run_id) if milestone else None
+        state = milestone.get("state") if milestone else None
+        run.update({
+            "provider": designer.get("provider") or next((s.get("llm_provider") for s in strategies if s.get("llm_provider")), None),
+            "model": designer.get("model") or next((s.get("llm_model") for s in strategies if s.get("llm_model")), None),
+            "lane": "milestone" if milestone else "classic",
+            # Match storage's SQL NOT IN, including its exclusion of NULL outcomes.
+            "iterations_completed": sum(item.get("outcome") is not None and item["outcome"] not in IN_PROGRESS for item in unique_iterations.values()),
+            "max_iterations": detail.get("max_iterations"),
+            "candidates_count": len(strategies),
+            "validated_count": int(candidate is not None) if milestone else sum(s.get("result_class") == "VALIDATED" for s in strategies),
+            "milestone_state": state,
+            "terminal_reason": milestone.get("terminal_reason") if milestone and state in ("VALIDATED", "COMPLETED_NO_VALIDATED_CANDIDATE", "FAILED") else None,
+            "total_cost_usd": _total_iteration_cost(iterations),
+        })
+    return runs
 
 
 @router.get("/data-range")

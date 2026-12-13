@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from conftest import configure_prompt_builder_stub
 
 from backend.generator.llm_designer import iterator as it
 from backend.generator.llm_designer.models import DesignerConfig
@@ -55,10 +56,10 @@ def make_loop(monkeypatch, provider, budget):
     builder = NS(
         strategy_brief_context="",
         current_archetype="momentum_continuation",
-        build_request=lambda **kw: request(),
-        build_semantic_retry_request=lambda **kw: request(),
+        build_request=lambda **kw: request(max_tokens=612),
+        build_semantic_retry_request=lambda **kw: request(max_tokens=612),
     )
-    monkeypatch.setattr(it, "PromptBuilder", lambda *a, **kw: builder)
+    monkeypatch.setattr(it, "PromptBuilder", lambda *a, **kw: configure_prompt_builder_stub(builder))
     storage = AsyncMock()
     obj = it.StrategyIterator(
         LLMRunConfig(
@@ -106,7 +107,8 @@ def test_billed_failure_reaches_budget_and_storage(monkeypatch, kind):
                 ),
             }[kind]
             assert str(caught.value) == expected
-            obj, storage = make_loop(monkeypatch, provider, .006)
+            worst = it._request_attempt_cost(provider, request(max_tokens=612))
+            obj, storage = make_loop(monkeypatch, provider, worst + .006954 / 2)
             summary = await obj.run()
             result, = summary.iterations
             assert result.outcome.value == "fail_provider"
@@ -114,7 +116,7 @@ def test_billed_failure_reaches_budget_and_storage(monkeypatch, kind):
             assert result.error_msg == (
                 "Provider error [LLMResponseError]: " + expected
             )
-            assert summary.stop_reason.value == "budget_exceeded"
+            assert summary.stop_reason.value == "budget_reservation_exhausted"
             assert (summary.total_iterations, summary.failed_count) == (1, 1)
             assert (
                 summary.total_prompt_tokens,
@@ -145,7 +147,8 @@ def test_semantic_retry_cost_is_additive_end_to_end(monkeypatch, kind):
         )
         tracker = SessionCostTracker()
         monkeypatch.setattr(op, "cost_tracker", tracker)
-        obj, storage = make_loop(monkeypatch, provider, .007)
+        worst = it._request_attempt_cost(provider, request(max_tokens=612))
+        obj, storage = make_loop(monkeypatch, provider, worst + .000484 + .006954 / 2)
         obj._semantic_catalog = {"probe": {}}
         obj._parser.parse = Mock(return_value=NS(
             success=True,
@@ -178,7 +181,7 @@ def test_semantic_retry_cost_is_additive_end_to_end(monkeypatch, kind):
             assert result.outcome.value == "fail_validate"
             assert "retry del LLM falló" in result.error_msg
             assert len(seen) == tracker.total_calls() == 2
-            assert summary.stop_reason.value == "budget_exceeded"
+            assert summary.stop_reason.value == "budget_reservation_exhausted"
             assert summary.total_cost_usd == pytest.approx(.007438)
             assert tracker.total_cost() == pytest.approx(.007438)
             assert (

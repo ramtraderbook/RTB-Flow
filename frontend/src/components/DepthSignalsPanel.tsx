@@ -26,7 +26,7 @@ function buildPulling(d) {
   const dominant = d['pulling_dominant'] || d['pulling_direction_signal']
   const nearPrice = d['pulling_near_price']
 
-  if (bidVol === 0 && askVol === 0) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (bidVol === 0 && askVol === 0) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   const near = nearPrice ? ` @ ${fmtUSD(nearPrice)}` : ''
   if (dominant === 'BID' || bidVol > askVol) {
@@ -51,7 +51,7 @@ function buildStacking(d) {
   const signal = d['stacking_direction_signal']
   const near = d['stacking_near_price']
 
-  if (bidVol === 0 && askVol === 0) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (bidVol === 0 && askVol === 0) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   const nearStr = near ? ` @ ${fmtUSD(near)}` : ''
   if (signal === 'BID' || bidVol > askVol) {
@@ -77,7 +77,7 @@ function buildWalls(d) {
   const nearBid = d['nearest_bid_wall']
   const nearAsk = d['nearest_ask_wall']
 
-  if (bidCount === 0 && askCount === 0) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (bidCount === 0 && askCount === 0) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   let nearStr = ''
   if (nearBid) nearStr += ` bid@${fmtUSD(nearBid)}`
@@ -86,7 +86,7 @@ function buildWalls(d) {
   const status = `${bidCount} bid, ${askCount} ask${nearStr}`
   if (dominant === 'BID') return { status, dir: '🟢 BID', dirColor: '#22c55e' }
   if (dominant === 'ASK') return { status, dir: '🔴 ASK', dirColor: '#ef4444' }
-  return { status, dir: '⚪ Neutral', dirColor: '#64748b' }
+  return { status, dir: '⚪ Neutral', dirColor: 'var(--color-neutral)' }
 }
 
 function buildLTHT(d) {
@@ -95,7 +95,7 @@ function buildLTHT(d) {
   const bidLen = Array.isArray(bidLevels) ? bidLevels.length : 0
   const askLen = Array.isArray(askLevels) ? askLevels.length : 0
 
-  if (bidLen === 0 && askLen === 0) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (bidLen === 0 && askLen === 0) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   const parts = []
   if (bidLen > 0) {
@@ -117,7 +117,7 @@ function buildSpoofing(d) {
   const count = Number(d['spoofing_count_5m'] ?? 0)
   const dir = d['spoofing_direction']
 
-  if (!detected && count === 0) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (!detected && count === 0) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   const dirStr = dir ? ` (${dir.toLowerCase()})` : ''
   const status = `${count} detectado${count !== 1 ? 's' : ''}${dirStr}`
@@ -135,7 +135,7 @@ function buildLayering(d) {
   const dynamicActive = d['layering_dynamic_active']
   const dynamicDir = d['layering_dynamic_direction']
 
-  if (!signal && !staticBid && !staticAsk && !dynamicActive) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (!signal && !staticBid && !staticAsk && !dynamicActive) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   let status = signal || ''
   if (!status) {
@@ -152,14 +152,14 @@ function buildFlipping(d) {
   const count = Number(d['flipping_count_30m'] ?? 0)
   const dir = d['flipping_direction']
 
-  if (!detected && count === 0) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (!detected && count === 0) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   const dirStr = dir ? ` a ${dir.toLowerCase()}` : ''
   const status = `Flip${dirStr} (${count} en 30m)`
 
   if (dir === 'SUPPORT') return { status, dir: '🟢 Bullish', dirColor: '#22c55e' }
   if (dir === 'RESISTANCE') return { status, dir: '🔴 Bearish', dirColor: '#ef4444' }
-  return { status, dir: '⚪ Neutral', dirColor: '#64748b' }
+  return { status, dir: '⚪ Neutral', dirColor: 'var(--color-neutral)' }
 }
 
 function buildPayUpDown(d) {
@@ -167,7 +167,7 @@ function buildPayUpDown(d) {
   const downCount = Number(d['pay_down_count_5m'] ?? 0)
   const movDir = d['pay_movement_direction']
 
-  if (upCount === 0 && downCount === 0) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (upCount === 0 && downCount === 0) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   const parts = []
   if (upCount > 0) parts.push(`${upCount} pay up${upCount !== 1 ? 's' : ''}`)
@@ -176,7 +176,7 @@ function buildPayUpDown(d) {
 
   if (movDir === 'UP' || upCount > downCount) return { status, dir: '🟢 Urgencia ↑', dirColor: '#22c55e' }
   if (movDir === 'DOWN' || downCount > upCount) return { status, dir: '🔴 Urgencia ↓', dirColor: '#ef4444' }
-  return { status, dir: '⚪ Mixto', dirColor: '#64748b' }
+  return { status, dir: '⚪ Mixto', dirColor: 'var(--color-neutral)' }
 }
 
 function buildPassiveAbsorption(d) {
@@ -185,7 +185,7 @@ function buildPassiveAbsorption(d) {
   const satOffer = d['sat_on_offer']
   const dir = d['passive_absorption_direction']
 
-  if (!active && !satBid && !satOffer) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (!active && !satBid && !satOffer) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   let status = ''
   if (satBid && satOffer) status = 'Sat on Bid & Offer'
@@ -195,7 +195,7 @@ function buildPassiveAbsorption(d) {
 
   if (satBid || dir === 'BID') return { status, dir: '🟢 Bullish', dirColor: '#22c55e' }
   if (satOffer || dir === 'ASK') return { status, dir: '🔴 Bearish', dirColor: '#ef4444' }
-  return { status, dir: '⚪ Neutral', dirColor: '#64748b' }
+  return { status, dir: '⚪ Neutral', dirColor: 'var(--color-neutral)' }
 }
 
 function buildExhaustion(d) {
@@ -203,7 +203,7 @@ function buildExhaustion(d) {
   const above = d['exhaustion_above']
   const below = d['exhaustion_below']
 
-  if (!signal && !above && !below) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (!signal && !above && !below) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   let status = signal || ''
   if (!status) {
@@ -223,7 +223,7 @@ function buildChanneling(d) {
   const low = d['channeling_low']
   const range = d['channeling_range']
 
-  if (!active) return { status: '—', dir: '—', dirColor: '#475569' }
+  if (!active) return { status: '—', dir: '—', dirColor: 'var(--color-text-muted)' }
 
   const highStr = high ? fmtUSD(high) : '?'
   const lowStr = low ? fmtUSD(low) : '?'
@@ -262,7 +262,7 @@ export default function DepthSignalsPanel() {
     <div className="rounded bg-panel-alt border border-border">
       {/* Header */}
       <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0 border-b border-border">
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#a855f7' }} />
+        <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
         <span className="text-sm font-semibold tracking-widest text-fg-dim">DEPTH SIGNALS — PROFUNDIDAD</span>
         {activeCount > 0 && (
           <span
@@ -299,14 +299,14 @@ export default function DepthSignalsPanel() {
             className="grid px-3 py-1"
             style={{
               gridTemplateColumns: '90px 1fr 110px',
-              borderBottom: '1px solid #0d1520',
-              backgroundColor: i % 2 === 0 ? 'transparent' : 'rgba(255,255,255,0.015)',
+              borderBottom: '1px solid var(--color-border-row)',
+              backgroundColor: i % 2 === 0 ? 'transparent' : 'var(--color-row-alt)',
             }}
           >
-            <span style={{ color: '#64748b', fontWeight: 600 }}>{label}</span>
+            <span style={{ color: 'var(--color-text-secondary)', fontWeight: 600 }}>{label}</span>
             <span
               style={{
-                color: status === '—' ? '#475569' : '#94a3b8',
+                color: status === '—' ? 'var(--color-text-muted)' : 'var(--color-text-secondary)',
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',

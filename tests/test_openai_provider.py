@@ -104,7 +104,10 @@ def test_catalog_declares_openai_provider_with_confirmed_models_and_prices():
 
 
 def test_existing_provider_catalog_entries_are_unchanged():
-    assert get_provider_info("anthropic").default_model == "claude-sonnet-4-6"
+    assert get_provider_info("anthropic").default_model == "claude-sonnet-5-5"
+    current = {"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"}
+    assert set(get_provider_info("anthropic").models) == current
+    assert {m for m in get_provider_info("opencode_zen").models if m.startswith("claude-")} == current
     assert get_provider_info("opencode_zen").default_model == "deepseek-v4.1-flash"  # owner decision 2026-11-18
     zen_sol = get_model_info("opencode_zen", "gpt-6.1-sol")
     assert (zen_sol.input_price_per_1m, zen_sol.output_price_per_1m) == (2.00, 10.00)
@@ -142,14 +145,14 @@ def test_factory_builds_openai_provider_with_its_own_key_and_default_model():
         # El default global es de otro provider: manda el default del catalogo.
         ("openai", "gpt-6.1-sol"),
         # El default global pertenece al provider: se respeta como antes.
-        ("anthropic", "claude-sonnet-4-5"),
-        ("opencode_zen", "claude-sonnet-4-5"),
+        ("anthropic", "claude-sonnet-5-5"),
+        ("opencode_zen", "claude-sonnet-5-5"),
     ],
 )
 def test_global_default_model_only_applies_to_a_provider_that_offers_it(provider, expected):
     settings = _settings(
         anthropic_api_key="a", opencode_zen_api_key="z", openai_api_key=_FAKE_KEY,
-        llm_default_model="claude-sonnet-4-5",
+        llm_default_model="claude-sonnet-5-5",
     )
 
     assert factory._create_provider(provider, settings).default_model == expected
@@ -157,7 +160,7 @@ def test_global_default_model_only_applies_to_a_provider_that_offers_it(provider
     fake_config = SimpleNamespace(settings=settings)
     with patch.dict(sys.modules, {"backend.config": fake_config}):
         assert factory.get_provider(provider, force_new=True).default_model == expected
-        assert factory.get_provider(provider, model="gpt-6-luna" if provider == "openai" else "claude-opus-4-5",
+        assert factory.get_provider(provider, model="gpt-6-luna" if provider == "openai" else "claude-opus-5-5",
                                     force_new=True).default_model != expected
 
 

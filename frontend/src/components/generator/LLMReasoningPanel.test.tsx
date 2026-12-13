@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import LLMReasoningPanel from './LLMReasoningPanel'
 
@@ -19,6 +19,24 @@ describe('hypothesis card', () => {
     }
     expect(container.querySelector('img')).toBeNull()
     expect(screen.queryByText('Sin ficha de hipótesis (planner desactivado o run histórico)')).not.toBeInTheDocument()
+  })
+
+  it('explains an unavailable hypothesis card on demand', () => {
+    render(<LLMReasoningPanel iteration={{ hypothesis_card: {} }} />)
+    const full = 'Sin ficha de hipótesis (planner desactivado o run histórico)'
+    expect(screen.queryByText(full)).not.toBeInTheDocument()
+    expect(screen.getByText('Sin ficha de hipótesis')).toBeVisible()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Ficha de hipótesis' }))
+    expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+  })
+
+  it('exposes the screening caveat on demand', () => {
+    render(<LLMReasoningPanel screeningDetail iteration={{}} />)
+    const full = 'Cribado es aproximado y no constituye aprobación financiera.'
+    expect(screen.queryByText(full)).not.toBeInTheDocument()
+    expect(screen.getByText('Cribado aprox. · no es aprobación financiera.')).toBeVisible()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Cribado aproximado' }))
+    expect(screen.getByRole('tooltip')).toHaveTextContent(full)
   })
 
   it('hides the section for historical or disabled planner cards', () => {

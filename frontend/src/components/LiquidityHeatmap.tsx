@@ -7,12 +7,11 @@ import { formatPriceLevel, formatQty, formatTimeMs } from '../utils/format'
 const DEPTH_HISTORY_API = '/api/dom/depth-history'
 
 // ── Visual constants ────────────────────────────────────────────────────
-const TEXT_DIM = '#94a3b8'
-const BORDER = '#1e293b'
+const TEXT_DIM = 'var(--color-text-secondary)'
+const BORDER = 'var(--color-border)'
 const BID_COLOR = '#3b82f6'  // --color-dom-bid
 const ASK_COLOR = '#f43f5e'  // --color-dom-ask
 const PRICE_COLOR = '#f59e0b' // --color-dom-price
-const BG_COLOR = '#0b1220'
 const GAP_MARKER_COLOR = '#f59e0b' // amber — reconstructed-book sequence gap
 const TRADE_BUY_COLOR = '#22c55e'  // --color-dom-buy
 const TRADE_SELL_COLOR = '#ef4444' // --color-dom-sell
@@ -233,6 +232,7 @@ export default function LiquidityHeatmap() {
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  const chromeRef = useRef({ background: '#080C1D', textDim: '#B9C0DE' })
 
   // Draw geometry snapshot for hover hit-testing (recorded at end of draw()).
   // A ref — NOT state — so recording it never triggers a re-render/redraw.
@@ -358,9 +358,10 @@ export default function LiquidityHeatmap() {
 
     const ctx = canvas.getContext('2d')
     if (!ctx) return
+    const { background, textDim } = chromeRef.current
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, width, height)
-    ctx.fillStyle = BG_COLOR
+    ctx.fillStyle = background
     ctx.fillRect(0, 0, width, height)
 
     const lastCol = columns[columns.length - 1]
@@ -440,7 +441,7 @@ export default function LiquidityHeatmap() {
     ctx.stroke()
 
     // Price axis labels — a handful, evenly spaced
-    ctx.fillStyle = TEXT_DIM
+    ctx.fillStyle = textDim
     ctx.font = '9px monospace'
     ctx.textAlign = 'right'
     ctx.textBaseline = 'middle'
@@ -527,7 +528,18 @@ export default function LiquidityHeatmap() {
     const container = containerRef.current
     if (!container) return
 
-    const resizeObserver = new ResizeObserver(() => drawRef.current())
+    const refreshChrome = () => {
+      const chrome = getComputedStyle(document.documentElement)
+      chromeRef.current = {
+        background: chrome.getPropertyValue('--color-panel-alt').trim() || '#080C1D',
+        textDim: chrome.getPropertyValue('--color-text-secondary').trim() || '#B9C0DE',
+      }
+    }
+    refreshChrome()
+    const resizeObserver = new ResizeObserver(() => {
+      refreshChrome()
+      drawRef.current()
+    })
     resizeObserver.observe(container)
 
     return () => resizeObserver.disconnect()
@@ -586,9 +598,9 @@ export default function LiquidityHeatmap() {
               onClick={() => handleWindow(w.key)}
               title={`Window ${w.label}`}
               style={{
-                background: w.key === windowKey ? '#1e3a5f' : 'transparent',
-                color: w.key === windowKey ? '#60a5fa' : TEXT_DIM,
-                border: `1px solid ${w.key === windowKey ? '#3b82f6' : BORDER}`,
+                background: w.key === windowKey ? 'var(--color-primary-wash)' : 'transparent',
+                color: w.key === windowKey ? 'var(--color-focus-ring)' : TEXT_DIM,
+                border: `1px solid ${w.key === windowKey ? 'var(--color-primary)' : BORDER}`,
                 borderRadius: '3px',
                 padding: '1px 5px',
                 fontSize: '9px',
@@ -610,9 +622,9 @@ export default function LiquidityHeatmap() {
               onClick={() => handleBucket(b)}
               title={`Bucket $${b}`}
               style={{
-                background: b === bucketSize ? '#1e3a5f' : 'transparent',
-                color: b === bucketSize ? '#60a5fa' : TEXT_DIM,
-                border: `1px solid ${b === bucketSize ? '#3b82f6' : BORDER}`,
+                background: b === bucketSize ? 'var(--color-primary-wash)' : 'transparent',
+                color: b === bucketSize ? 'var(--color-focus-ring)' : TEXT_DIM,
+                border: `1px solid ${b === bucketSize ? 'var(--color-primary)' : BORDER}`,
                 borderRadius: '3px',
                 padding: '1px 5px',
                 fontSize: '9px',
@@ -634,9 +646,9 @@ export default function LiquidityHeatmap() {
               onClick={() => handleScale(s)}
               title={`Color scale ${s}`}
               style={{
-                background: s === scale ? '#1e3a5f' : 'transparent',
-                color: s === scale ? '#60a5fa' : TEXT_DIM,
-                border: `1px solid ${s === scale ? '#3b82f6' : BORDER}`,
+                background: s === scale ? 'var(--color-primary-wash)' : 'transparent',
+                color: s === scale ? 'var(--color-focus-ring)' : TEXT_DIM,
+                border: `1px solid ${s === scale ? 'var(--color-primary)' : BORDER}`,
                 borderRadius: '3px',
                 padding: '1px 5px',
                 fontSize: '9px',
@@ -658,9 +670,9 @@ export default function LiquidityHeatmap() {
             title="Toggle aggressive-trade overlay"
             aria-pressed={showTrades}
             style={{
-              background: showTrades ? '#1e3a5f' : 'transparent',
-              color: showTrades ? '#60a5fa' : TEXT_DIM,
-              border: `1px solid ${showTrades ? '#3b82f6' : BORDER}`,
+              background: showTrades ? 'var(--color-primary-wash)' : 'transparent',
+              color: showTrades ? 'var(--color-focus-ring)' : TEXT_DIM,
+              border: `1px solid ${showTrades ? 'var(--color-primary)' : BORDER}`,
               borderRadius: '3px',
               padding: '1px 5px',
               fontSize: '9px',
@@ -713,7 +725,7 @@ export default function LiquidityHeatmap() {
               alignItems: 'center',
               gap: '5px',
               padding: '2px 5px',
-              background: 'rgba(11, 18, 32, 0.72)',
+              background: 'rgba(8, 12, 29, 0.72)',
               border: `1px solid ${BORDER}`,
               borderRadius: '3px',
               fontSize: '8px',
@@ -776,7 +788,7 @@ export default function LiquidityHeatmap() {
                 right: hoverInfo.x > geom.width / 2 ? `${geom.width - hoverInfo.x + 12}px` : undefined,
                 top: hoverInfo.y > geom.height / 2 ? undefined : `${hoverInfo.y + 12}px`,
                 bottom: hoverInfo.y > geom.height / 2 ? `${geom.height - hoverInfo.y + 12}px` : undefined,
-                background: 'rgba(11, 18, 32, 0.95)',
+                background: 'rgba(8, 12, 29, 0.95)',
                 border: `1px solid ${BORDER}`,
                 borderRadius: '3px',
                 padding: '4px 6px',

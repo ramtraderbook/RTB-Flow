@@ -8,12 +8,12 @@ describe('tfColor', () => {
     expect(tfColor('1h')).toBe('#60a5fa')
     expect(tfColor('4h')).toBe('#a78bfa')
     expect(tfColor('1D')).toBe('#fb923c')
-    expect(tfColor('1W')).toBe('#64748b')
+    expect(tfColor('1W')).toBe('#94a3b8')
   })
 
   it('returns the neutral gray fallback for an unknown timeframe', () => {
-    expect(tfColor('unknown-tf')).toBe('#64748b')
-    expect(tfColor(undefined)).toBe('#64748b')
+    expect(tfColor('unknown-tf')).toBe('#94a3b8')
+    expect(tfColor(undefined)).toBe('#94a3b8')
   })
 })
 

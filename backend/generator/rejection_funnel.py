@@ -54,7 +54,9 @@ def build_rejection_funnel(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
         if outcome not in KNOWN:
             unclassified += 1
             continue
-        outcomes[outcome] += 1
+        stage_outcome = ('abstention' if outcome == 'fail_parse'
+                         and row.get('rejection_layer') == 'abstention' else outcome)
+        outcomes[stage_outcome] += 1
         if row.get('rejection_layer') and row['rejection_layer'] != 'same_thesis':
             layers[str(row['rejection_layer'])] += 1
         if outcome == 'fail_fitness':
@@ -65,6 +67,9 @@ def build_rejection_funnel(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     attempts = entered
     stages = []
     for stage, outcome in STAGES:
+        if stage == 'parse' and outcomes['abstention']:
+            stages.append({'stage': 'abstention', 'entered': entered, 'rejected': outcomes['abstention']})
+            entered -= outcomes['abstention']
         if stage == 'duplicate' and not outcomes[outcome]:
             continue
         stages.append({'stage': stage, 'entered': entered, 'rejected': outcomes[outcome]})

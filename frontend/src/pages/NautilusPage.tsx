@@ -24,7 +24,7 @@ class NautilusErrorBoundary extends Component<any, any> {
           style={{
             border: '1px solid #7f1d1d',
             borderRadius: 8,
-            color: '#e5e7eb',
+            color: 'var(--color-text)',
             fontFamily: 'monospace',
             fontSize: 12,
             padding: 16,
@@ -33,7 +33,7 @@ class NautilusErrorBoundary extends Component<any, any> {
           <div style={{ color: '#f87171', fontWeight: 'bold', marginBottom: 8 }}>
             Nautilus panel crashed, but the backtest process may still be running.
           </div>
-          <div style={{ color: '#9ca3af', marginBottom: 10 }}>
+          <div style={{ color: 'var(--color-text-secondary)', marginBottom: 10 }}>
             Reload this page to reattach to the active run. Check the browser console for the captured stack trace.
           </div>
           <pre style={{ whiteSpace: 'pre-wrap', color: '#fca5a5', margin: 0 }}>

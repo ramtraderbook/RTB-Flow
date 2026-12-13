@@ -112,6 +112,43 @@ describe('LiquidityHeatmap — canvas redraw on new samples (C1 regression)', ()
     __resetDepthHistoryForTest()
   })
 
+  it('caches canvas chrome across data paints and refreshes it on resize while preserving depth colors', () => {
+    let resize
+    global.ResizeObserver = class {
+      constructor(callback) { resize = callback }
+      observe() {}
+      disconnect() {}
+    }
+    const computedStyle = vi.spyOn(window, 'getComputedStyle')
+    const fills = []
+    ctxSpy.fillRect.mockImplementation(() => fills.push(ctxSpy.fillStyle))
+    document.documentElement.style.setProperty('--color-panel-alt', '#123456')
+    document.documentElement.style.setProperty('--color-text-secondary', '#abcdef')
+    try {
+      render(<LiquidityHeatmap />)
+      act(() => {
+        useStore.setState({ dom: { bids: [['100000', '2']], asks: [], bid_total: 0, ask_total: 0, ratio: 0 } })
+        vi.advanceTimersByTime(1000)
+      })
+      expect(fills).toContain('#123456')
+      expect(fills.some((fill) => fill.startsWith('rgba(59, 130, 246,'))).toBe(true)
+      expect(ctxSpy.fillStyle).toBe('#abcdef')
+      const callsAfterMount = computedStyle.mock.calls.length
+      document.documentElement.style.setProperty('--color-panel-alt', '#654321')
+      act(() => {
+        useStore.setState({ dom: { bids: [['100000', '3']], asks: [], bid_total: 0, ask_total: 0, ratio: 0 } })
+        vi.advanceTimersByTime(1000)
+      })
+      expect(computedStyle).toHaveBeenCalledTimes(callsAfterMount)
+      expect(fills).not.toContain('#654321')
+      act(() => resize())
+      expect(fills).toContain('#654321')
+    } finally {
+      document.documentElement.style.removeProperty('--color-panel-alt')
+      document.documentElement.style.removeProperty('--color-text-secondary')
+    }
+  })
+
   it('redraws (clearRect call count strictly increases) on each subsequent sample', () => {
     render(<LiquidityHeatmap />)
 
@@ -160,7 +197,9 @@ describe('LiquidityHeatmap — canvas redraw on new samples (C1 regression)', ()
       vi.advanceTimersByTime(1000)
       useStore.setState({ dom: { bids: [['100010', '1.6']], asks: [['100020', '2.1']], bid_total: 0, ask_total: 0, ratio: 0 } })
     })
-    expect(screen.getByLabelText('color scale legend')).toBeInTheDocument()
+    expect(screen.getByLabelText('color scale legend')).toHaveStyle({ background: 'rgba(8, 12, 29, 0.72)' })
+    fireEvent.mouseMove(document.querySelector('canvas'), { clientX: 399, clientY: 100 })
+    expect(screen.getByRole('tooltip')).toHaveStyle({ background: 'rgba(8, 12, 29, 0.95)' })
   })
 })
 

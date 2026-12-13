@@ -9,7 +9,7 @@
 import { formatNumber } from '../../utils/format'
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   borderRadius: 6,
   padding: '10px 14px',
   flex: 1,
@@ -17,7 +17,7 @@ const CARD = {
 }
 
 const LABEL = {
-  color: '#64748b',
+  color: 'var(--color-text-muted)',
   fontSize: 10,
   fontFamily: 'monospace',
   letterSpacing: '0.07em',
@@ -47,7 +47,7 @@ function fmtDuration(s) {
   return `${sec}s`
 }
 
-function MetricCard({ label, value, color = '#e2e8f0', sub }: { label: any; value: any; color?: string; sub?: any }) {
+function MetricCard({ label, value, color = 'var(--color-text)', sub }: { label: any; value: any; color?: string; sub?: any }) {
   return (
     <div className="border border-border" style={CARD}>
       <div style={LABEL}>{label}</div>

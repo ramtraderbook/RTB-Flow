@@ -271,6 +271,39 @@ from backend_nautilus.api.fresh_run_artifacts import (  # noqa: E402
 self_bind_fresh_process_identity()
 
 
+def _native_fill_evidence(ledger, roles) -> dict:
+    """Export callback-ordered fills with submission-time order intent."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    fills = []
+    for seq, event in enumerate(ledger.order_events, 1):
+        direction = YAMLSignalStrategy._native_direction_from_side(event.get("order_side"))
+        cid = event.get("client_order_id")
+        if direction is None or not cid or roles.get(str(cid)) not in ("entry", "exit"):
+            raise ValueError("native fill sin lado o intención de orden")
+        fills.append({"ts_ms": int(event["ts_event"]) // 1_000_000,
+                      "side": "BUY" if direction == "LONG" else "SELL",
+                      "seq": seq, "client_order_id": str(cid), "role": roles[str(cid)]})
+    return {"native_fills": fills, "native_fill_count": len(fills)}
+
+
+def _window_result_inputs(args, execution_mode: str, equity_curve: list) -> tuple[list, dict]:
+    """Select the measured equity window and its optional replay provenance."""
+    if args.signal_start is None:
+        return equity_curve, {}
+    start = _parse_date(args.signal_start)
+    start_ms = int(start.timestamp() * 1000)
+    threshold = start_ms * (1_000_000 if execution_mode == "nautilus_trade_fill" else 1)
+    return (
+        [point for point in equity_curve if point["timestamp"] >= threshold],
+        {
+            "signal_start": args.signal_start,
+            "preroll_from": args.date_from,
+            "preroll_days": (start - _parse_date(args.date_from)).days,
+        },
+    )
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments. Accepts optional argv for test injection."""
     parser = argparse.ArgumentParser(
@@ -313,6 +346,10 @@ NOTE: Must be run with .venv-nautilus Python:
     parser.add_argument(
         "--to", dest="date_to", required=False,
         help="End date YYYY-MM-DD (inclusive). Required unless --info is used.",
+    )
+    parser.add_argument(
+        "--signal-start", default=None, metavar="YYYY-MM-DD",
+        help="Start entries at 00:00 UTC on this date; earlier replay is warmup only.",
     )
     parser.add_argument(
         "--mode", choices=["precise"], default="precise",
@@ -539,7 +576,22 @@ NOTE: Must be run with .venv-nautilus Python:
              "compat: full canonical plan with advisory warnings.",
     )
 
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.signal_start is not None:
+        if args.use_nautilus_cache:
+            parser.error("--signal-start no es compatible con --use-nautilus-cache")
+        if args.execution_mode == "nautilus_l2_fill":
+            parser.error("--signal-start no es compatible con nautilus_l2_fill")
+        try:
+            dates = [datetime.strptime(value, "%Y-%m-%d").date() for value in
+                     (args.date_from, args.signal_start, args.date_to)]
+            if any(day.isoformat() != value for day, value in zip(
+                dates, (args.date_from, args.signal_start, args.date_to)
+            )) or not dates[0] < dates[1] <= dates[2]:
+                raise ValueError
+        except (ValueError, TypeError):
+            parser.error("--signal-start requiere fechas YYYY-MM-DD y --from < --signal-start <= --to")
+    return args
 
 
 def parse_args() -> argparse.Namespace:
@@ -999,6 +1051,17 @@ def _filter_catalog_day_boundary(
             if int(item.ts_init if use_init_timestamp else item.ts_event) < end_ns]
 
 
+def _record_processed_tick_days(days: set[str] | None, ticks, start_ns: int, end_ns: int) -> None:
+    """Record only exchange timestamps in the requested half-open UTC window."""
+    if days is None:
+        return
+    day_ns = 86_400_000_000_000
+    day_numbers = {int(t.ts_event) // day_ns for t in ticks
+                   if start_ns <= int(t.ts_event) < end_ns}
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    days.update((epoch + timedelta(days=n)).date().isoformat() for n in day_numbers)
+
+
 def _run_day_chunked_by_subwindow(
     *,
     engine: Any,
@@ -1015,6 +1078,9 @@ def _run_day_chunked_by_subwindow(
     last_tick_ts_ns: Optional[int],
     bar_carry: Any = None,
     truncated: bool = False,
+    processed_days: set[str] | None = None,
+    replay_start_ns: int = 0,
+    replay_end_ns: int = 0,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1123,6 +1189,7 @@ def _run_day_chunked_by_subwindow(
         df_window = df.iloc[lo:hi]
 
         added_anything = False
+        ticks_window = []
 
         if not df_window.empty:
             ticks_window = trade_ticks_from_df(df_window, instrument)
@@ -1165,6 +1232,7 @@ def _run_day_chunked_by_subwindow(
         if added_anything:
             engine.sort_data()
             engine.run(streaming=True)
+            _record_processed_tick_days(processed_days, ticks_window, replay_start_ns, replay_end_ns)
             engine.clear_data()
 
         window_start_ms = window_end_ms
@@ -2358,6 +2426,8 @@ def _run_compat_baseline_for_parity(args: argparse.Namespace) -> dict:
             "--output", tmp_dir,
             "--execution-mode", "compat_fixed_slippage",
         ]
+        if args.signal_start is not None:
+            cmd.extend(["--signal-start", args.signal_start])
         if args.max_ticks and args.max_ticks > 0:
             cmd.extend(["--max-ticks", str(args.max_ticks)])
         if args.use_catalog:
@@ -3289,9 +3359,15 @@ def main() -> None:
 
     for actor in actors:
         engine.add_actor(actor)
+    if args.signal_start is not None:
+        strat.set_signal_start_ms(int(_parse_date(args.signal_start).timestamp() * 1000))
+        strat.set_signal_end_ms(int((_parse_date(args.date_to) + timedelta(days=1)).timestamp() * 1000))
     engine.add_strategy(strat)
 
     use_catalog = args.use_catalog
+    processed_days = set() if config.execution_mode == "nautilus_trade_fill" else None
+    replay_start_ns = int(_parse_date(args.date_from).timestamp()) * 1_000_000_000
+    replay_end_ns = int((_parse_date(args.date_to) + timedelta(days=1)).timestamp()) * 1_000_000_000
     last_tick_price: float | None = None
     last_tick_ts_ns: int | None = None
 
@@ -3394,6 +3470,7 @@ def main() -> None:
                 )
                 engine.sort_data()
                 engine.run(streaming=True)
+                _record_processed_tick_days(processed_days, ticks, replay_start_ns, replay_end_ns)
                 engine.clear_data()
 
             except Exception as exc:
@@ -3479,6 +3556,7 @@ def main() -> None:
                     if ticks or bars:
                         engine.sort_data()
                         engine.run(streaming=True)
+                        _record_processed_tick_days(processed_days, ticks, replay_start_ns, replay_end_ns)
                         engine.clear_data()
                 else:
                     last_tick_price, last_tick_ts_ns = _run_day_chunked_by_subwindow(
@@ -3496,6 +3574,9 @@ def main() -> None:
                         last_tick_ts_ns=last_tick_ts_ns,
                         bar_carry=bar_carry,
                         truncated=truncated,
+                        processed_days=processed_days,
+                        replay_start_ns=replay_start_ns,
+                        replay_end_ns=replay_end_ns,
                     )
                 if truncated:
                     # The unobserved remainder cannot seed a later day's empty bars.
@@ -3595,6 +3676,7 @@ def main() -> None:
             _cae = d.get("capital_at_entry")
             self.capital_at_entry = _safe_float(_cae) if _cae is not None else None
 
+    all_equity, window_metadata = _window_result_inputs(args, config.execution_mode, all_equity)
     metrics_input_trades = [t for t in all_trades if t.get("status") != "OPEN"]
     if config.execution_mode == "nautilus_trade_fill":
         metrics = BacktestMetrics.calculate_from_event_ledger(
@@ -3618,6 +3700,13 @@ def main() -> None:
             trades=proxies,
             initial_capital=args.capital,
             equity_curve=all_equity,
+        )
+    metrics.update(window_metadata)
+    if processed_days is not None:
+        # Bounded smoke replays are never full-window evidence, even when the
+        # limit happens to include every tick in a particular source day.
+        metrics["processed_aggtrade_days_utc"] = (
+            [] if args.max_ticks and args.max_ticks > 0 else sorted(processed_days)
         )
     # B4: preserve calculate()'s unfloored final_capital on a liquidated run; the
     # producer-side final_capital is floored at 0 and would hide the true wipeout.
@@ -3799,6 +3888,8 @@ def main() -> None:
             closed_trades_for_metrics=len(metrics_input_trades),
             strategy=strat,
         )
+        if args.signal_start is not None:
+            metrics.update(_native_fill_evidence(strat._native_ledger, strat._fresh_order_roles))
     # F-3 / RA-A-001: compute the MTM-liquidation breach flag HERE — after
     # _annotate_native_execution_metrics populated max_drawdown_abs_mtm (F-2).
     # COARSE heuristic (RA-B-004): compares the intra-trade MTM $ dip against the

@@ -16,6 +16,15 @@ def launcher(name):
     return (ROOT / 'scripts' / name).read_bytes()
 
 
+def _install_python_stub(target_dir: Path) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    exe = Path(sys.executable)
+    shutil.copyfile(exe, target_dir / 'python.exe')
+    pyvenv_cfg = exe.parent.parent / 'pyvenv.cfg'
+    if pyvenv_cfg.is_file():
+        shutil.copyfile(pyvenv_cfg, target_dir.parent / 'pyvenv.cfg')
+
+
 @pytest.mark.parametrize('name', NAMES)
 def test_launcher_common_contract(name):
     raw = launcher(name)
@@ -40,7 +49,12 @@ def test_data_launcher():
     assert 'if not defined RTB_DB_PATH set "RTB_DB_PATH=%ROOT%\\rtbflow.db"' in text
     assert 'Base de datos: "%RTB_DB_PATH%"' in text
     assert 'supervisor.py start --split --daemon %*' in text
-    assert 'echo Indicadores: nodo Rust (127.0.0.1:8002) - iniciar antes scripts\\start_indicator_node.cmd' in text
+    assert 'echo Indicadores: nodo Rust (127.0.0.1:8002)\r\n' in text
+    node_call = 'if exist "%ROOT%\\scripts\\start_indicator_node.cmd" call "%ROOT%\\scripts\\start_indicator_node.cmd"'
+    assert node_call in text
+    assert 'call "%ROOT%\\scripts\\start_indicator_node.cmd" %*' not in text
+    assert text.index(node_call) < text.index('set "RTB_DATA_RESEARCH_INPUTS=1"')
+    assert text.index(node_call) < text.index('supervisor.py start --split --daemon %*')
     assert 'Indicadores: legacy (rollback)' not in text
     assert 'Indicadores: shadow' not in text
     assert 'set "RTB_DATA_INDICATOR_SOURCE=' not in text
@@ -86,8 +100,7 @@ def test_lab_engine_selection(tmp_path, lab_engine, native, expected, message):
         'import os\nprint("STUB_ENGINE=" + os.environ.get("RTB_NATIVE_ENGINE", ""))\n',
         encoding='utf-8')
     stub = tmp_path / '.venv-nautilus' / 'Scripts'
-    stub.mkdir(parents=True)
-    shutil.copyfile(sys.executable, stub / 'python.exe')
+    _install_python_stub(stub)
     env = os.environ.copy()
     env.pop('RTB_LAB_ENGINE', None)
     env.pop('RTB_NATIVE_ENGINE', None)
@@ -121,13 +134,11 @@ def test_launcher_special_characters_and_exit(tmp_path, name, script):
     env['RTB_DB_PATH'] = db_path
     if name == NAMES[0]:
         stub = tmp_path / 'bin'
-        stub.mkdir()
-        shutil.copyfile(sys.executable, stub / 'python.exe')
+        _install_python_stub(stub)
         env['PATH'] = str(stub) + os.pathsep + env['PATH']
     else:
         stub = tmp_path / '.venv-nautilus' / 'Scripts'
-        stub.mkdir(parents=True)
-        shutil.copyfile(sys.executable, stub / 'python.exe')
+        _install_python_stub(stub)
     result = subprocess.run(['cmd.exe', '/d', '/c', str(scripts / name)], cwd=tmp_path,
                             env=env, capture_output=True, text=True)
     assert result.returncode == 7, result.stderr
@@ -135,6 +146,61 @@ def test_launcher_special_characters_and_exit(tmp_path, name, script):
     assert f'Base de datos: "{db_path}"' in result.stdout
     assert f'STUB_DB={db_path}' in result.stdout
     assert 'STUB_ARGS=start' in result.stdout
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='requires real Windows cmd.exe')
+@pytest.mark.parametrize('node_exit', [0, 1])
+def test_data_launcher_autostarts_indicator_node(tmp_path, node_exit):
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    (scripts / 'start_data_split.cmd').write_bytes(launcher('start_data_split.cmd'))
+    node_stub = (
+        '@echo off\r\n'
+        'setlocal EnableExtensions DisableDelayedExpansion\r\n'
+        'set "RTB_NATIVE_ENGINE=leaked_native"\r\n'
+        'set "RTB_NODE_ONLY_VAR=leaked_only"\r\n'
+        'echo NODE_ORDER args=[%*]\r\n'
+        f'endlocal & exit /b {node_exit}\r\n'
+    ).encode('ascii')
+    (scripts / 'start_indicator_node.cmd').write_bytes(node_stub)
+    (scripts / 'supervisor.py').write_text(
+        'import os, sys\n'
+        'print("SUPERVISOR_ORDER args=" + " ".join(sys.argv[1:]))\n'
+        'print("SUPERVISOR_NATIVE=" + os.environ.get("RTB_NATIVE_ENGINE", ""))\n'
+        'print("SUPERVISOR_NODE_ONLY=" + os.environ.get("RTB_NODE_ONLY_VAR", ""))\n'
+        'print("SUPERVISOR_RESEARCH=" + os.environ.get("RTB_DATA_RESEARCH_INPUTS", ""))\n'
+        'print("SUPERVISOR_AI=" + os.environ.get("RTB_DATA_AI_INPUTS", ""))\n'
+        'sys.exit(9)\n',
+        encoding='utf-8',
+    )
+    stub = tmp_path / 'bin'
+    _install_python_stub(stub)
+    env = os.environ.copy()
+    env.pop('RTB_NATIVE_ENGINE', None)
+    env.pop('RTB_NODE_ONLY_VAR', None)
+    env['PATH'] = str(stub) + os.pathsep + env['PATH']
+
+    result = subprocess.run(
+        ['cmd.exe', '/d', '/c', str(scripts / 'start_data_split.cmd'), '--extra-flag', 'value'],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 9, result.stderr
+    assert result.stderr == ''
+    lines = result.stdout.splitlines()
+    assert 'Indicadores: nodo Rust (127.0.0.1:8002)' in lines
+    assert 'NODE_ORDER args=[]' in lines
+    assert 'SUPERVISOR_ORDER args=start --split --daemon --extra-flag value' in lines
+    assert lines.index('NODE_ORDER args=[]') < lines.index(
+        'SUPERVISOR_ORDER args=start --split --daemon --extra-flag value'
+    )
+    assert 'SUPERVISOR_NATIVE=' in lines
+    assert 'SUPERVISOR_NODE_ONLY=' in lines
+    assert 'SUPERVISOR_RESEARCH=1' in lines
+    assert 'SUPERVISOR_AI=1' in lines
 
 
 def test_ui_and_monitor_launchers():

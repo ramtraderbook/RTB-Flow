@@ -223,7 +223,7 @@ class DataDownloader:
                     df[col] = df[col].astype("int64")
                 df["is_buyer_maker"] = df["is_buyer_maker"].astype(bool)
 
-                df.sort_values("timestamp", inplace=True)
+                df.sort_values(["timestamp", "agg_trade_id"], kind="mergesort", inplace=True)
                 df.reset_index(drop=True, inplace=True)
 
                 self._write_parquet_atomic(df, out_path)

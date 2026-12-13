@@ -144,11 +144,11 @@ export default function DepthAlertsPanel() {
                 key={i}
                 className="px-3 py-1 flex items-center gap-2"
                 style={{
-                  borderBottom: '1px solid #0d1520',
+                  borderBottom: '1px solid var(--color-border-row)',
                   backgroundColor: i === 0 ? `${color}0d` : 'transparent',
                 }}
               >
-                <span style={{ color: '#475569', fontSize: '10px', flexShrink: 0 }}>
+                <span style={{ color: 'var(--color-text-muted)', fontSize: '10px', flexShrink: 0 }}>
                   [{time}]
                 </span>
                 <span

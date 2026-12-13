@@ -21,7 +21,10 @@
 import { useId } from 'react'
 import { formatNumber } from '../../../utils/format'
 import type { CellStatus } from '../../../hooks/useSetupProbability'
-import { ACCENT, BORDER, MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY } from '../setupProbabilityTheme'
+import { BORDER, MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY } from '../setupProbabilityTheme'
+
+// Probability magnitude is data, independent of the interactive chrome accent.
+const PROBABILITY_COLOR = '#a78bfa'
 
 /** Shared by every SPE chart primitive so "62,0%" formats identically
  * everywhere (was previously duplicated verbatim in CellDetail/
@@ -58,7 +61,7 @@ export default function ProbabilityCIBar({
   status,
   label,
   compact = false,
-  color = ACCENT,
+  color = PROBABILITY_COLOR,
 }: ProbabilityCIBarProps) {
   const patternId = useId()
   // JD FIX U7 — a NaN pHat used to bypass this guard (`pHat == null` is

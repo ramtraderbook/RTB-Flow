@@ -15,7 +15,8 @@ import ResultsTable from './ResultsTable'
 import ConfigPanel from './ConfigPanel'
 
 // Module mocks — Vitest hoists these above imports.
-vi.mock('../../hooks/useGenerator', () => ({
+vi.mock('../../hooks/useGenerator', async (importOriginal) => ({
+  DEFAULT_CONFIG: (await importOriginal()).DEFAULT_CONFIG,
   useGeneratorStore: vi.fn(),
 }))
 vi.mock('../../utils/generatorSound', () => ({
@@ -181,7 +182,7 @@ describe('ConfigPanel default payload: use_nautilus omitted, no engine toggle (S
     expect(screen.queryByTestId('nautilus-toggle-row')).not.toBeInTheDocument()
 
     // Click the auto run button — no engine choice available, always Nautilus
-    fireEvent.click(screen.getByText('▶ GENERATE & BACKTEST'))
+    fireEvent.click(screen.getByText('Lanzar búsqueda AUTO'))
 
     // startRun payload omits use_nautilus entirely — backend Pydantic default (true) applies
     await waitFor(() => {

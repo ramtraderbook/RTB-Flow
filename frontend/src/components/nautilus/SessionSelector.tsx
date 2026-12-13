@@ -8,7 +8,7 @@
  *   running → #22c55e (green)
  *   refused → #ef4444 (danger red — mainnet reconciliation_refused diagnostic)
  *   halted  → #f59e0b (amber warning)
- *   offline → #64748b (neutral grey)
+ *   offline → #94a3b8 (neutral grey)
  *
  * Numeric format: European convention (period thousands, comma decimal) via
  * Intl.NumberFormat.
@@ -18,14 +18,14 @@ import { useMemo } from 'react'
 // ── Shared styles (matches NautilusLivePanel CARD / LABEL / VALUE) ────────────
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   borderRadius: 6,
   padding: '12px 14px',
   marginBottom: 8,
 }
 
 const LABEL = {
-  color: '#64748b',
+  color: 'var(--color-text-muted)',
   fontSize: 11,
   fontFamily: 'monospace',
   letterSpacing: '0.06em',
@@ -40,7 +40,7 @@ const STATUS_CFG = {
   // operator scanning the picker needs to spot it immediately.
   refused: { color: '#ef4444', glow: '0 0 6px #ef4444', label: 'REFUSED' },
   halted: { color: '#f59e0b', glow: '0 0 5px #f59e0b', label: 'HALTED' },
-  offline: { color: '#64748b', glow: 'none', label: 'OFFLINE' },
+  offline: { color: '#94a3b8', glow: 'none', label: 'OFFLINE' },
 }
 
 function StatusDot({ status }) {
@@ -113,8 +113,8 @@ function SessionRow({ session, selected, onSelect }) {
         padding: '8px 10px',
         borderRadius: 4,
         cursor: 'pointer',
-        background: isSelected ? '#1e293b' : 'transparent',
-        border: isSelected ? '1px solid #334155' : '1px solid transparent',
+        background: isSelected ? 'var(--color-panel)' : 'transparent',
+        border: isSelected ? '1px solid var(--color-border-strong)' : '1px solid transparent',
         outline: 'none',
         transition: 'background 0.15s',
         userSelect: 'none',

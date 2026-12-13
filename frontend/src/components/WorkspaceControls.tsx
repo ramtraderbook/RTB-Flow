@@ -23,10 +23,10 @@ const controlBtnStyle = {
   fontFamily: 'monospace',
   fontSize: '0.72rem',
   padding: '4px 10px',
-  background: '#0f1b2d',
-  border: '1px solid #1e3a5f',
+  background: 'var(--color-panel-alt)',
+  border: '1px solid var(--color-border)',
   borderRadius: 4,
-  color: '#cbd5e1',
+  color: 'var(--color-text-secondary)',
   cursor: 'pointer',
 } as const
 

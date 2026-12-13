@@ -95,12 +95,12 @@ const S = {
     position: 'sticky',
     top: 0,
     zIndex: 10,
-    background: '#0f172a',
+    background: 'var(--color-panel)',
   } as CSSProperties,
   th: (active: any, sortable: any, align: any): CSSProperties => ({
     padding: '5px 6px',
     textAlign: align,
-    color: active ? '#93c5fd' : '#6b7280',
+    color: active ? 'var(--color-focus-ring)' : 'var(--color-text-muted)',
     fontWeight: active ? 700 : 400,
     cursor: sortable ? 'pointer' : 'default',
     userSelect: 'none',
@@ -114,8 +114,8 @@ const S = {
     height: ROW_H,
     display: 'grid',
     gridTemplateColumns: GRID,
-    background: odd ? 'var(--color-panel-alt)' : 'transparent',
-    borderBottom: '1px solid #1e293b22',
+    background: odd ? 'var(--color-row-alt)' : 'transparent',
+    borderBottom: '1px solid var(--color-border-row)',
   }),
   td: (align = 'left'): CSSProperties => ({
     padding: '4px 6px',
@@ -129,19 +129,19 @@ const S = {
   empty: {
     padding: '32px 0',
     textAlign: 'center',
-    color: '#4b5563',
+    color: 'var(--color-text-muted)',
     fontFamily: 'monospace',
     fontSize: 12,
   } as CSSProperties,
   footer: {
     padding: '6px 8px',
-    color: '#4b5563',
+    color: 'var(--color-text-muted)',
     fontFamily: 'monospace',
     fontSize: 10,
     textAlign: 'center',
   } as CSSProperties,
   select: {
-    background: '#0d1320',
+    background: 'var(--color-panel-alt)',
     borderRadius: 4,
     fontFamily: 'monospace',
     fontSize: 11,
@@ -155,7 +155,7 @@ const S = {
 function renderCell(col, t) {
   switch (col.key) {
     case 'id':
-      return <span style={{ color: '#4b5563' }}>{t.id ?? '—'}</span>
+      return <span style={{ color: 'var(--color-text-muted)' }}>{t.id ?? '—'}</span>
     case 'direction': {
       const d = (t.direction || '').toUpperCase()
       return (
@@ -206,7 +206,7 @@ function renderCell(col, t) {
     case 'convergence_score':
       return <span style={{ color: '#a78bfa', fontWeight: 600 }}>{t.convergence_score ?? '—'}</span>
     case 'market_mode':
-      return <span style={{ color: '#64748b', fontSize: 10 }}>{t.market_mode || '—'}</span>
+      return <span style={{ color: 'var(--color-neutral)', fontSize: 10 }}>{t.market_mode || '—'}</span>
     default:
       return '—'
   }
@@ -273,7 +273,7 @@ export default function TradesDetailTable({ trades = [] }) {
     <div style={S.outer}>
       {/* Toolbar */}
       <div style={S.toolbar}>
-        <span style={{ color: '#64748b' }}>REASON:</span>
+        <span style={{ color: 'var(--color-text-muted)' }}>REASON:</span>
         <select
           className="border border-border text-fg-dim"
           style={S.select}
@@ -303,7 +303,7 @@ export default function TradesDetailTable({ trades = [] }) {
                 >
                   {col.label}
                   {col.sortable && (
-                    <span style={{ marginLeft: 3, fontSize: 9, color: active ? '#93c5fd' : '#4b5563' }}>
+                    <span style={{ marginLeft: 3, fontSize: 9, color: active ? 'var(--color-focus-ring)' : 'var(--color-text-muted)' }}>
                       {active ? (sortOrder === 'asc' ? '▲' : '▼') : '⇅'}
                     </span>
                   )}

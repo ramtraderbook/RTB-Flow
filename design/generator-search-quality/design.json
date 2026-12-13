@@ -1,0 +1,28 @@
+{
+  "title": "Generator search quality",
+  "brief": "Preparación de lanzamiento y seguimiento transparente del Generator.",
+  "feature": "odd/tasks/generator-search-quality.md",
+  "artboards": [
+    {
+      "file": "01-cockpit-two-column.html",
+      "title": "Cockpit · dos columnas",
+      "tradeoff": "Compara preparación y ejecución a la vez; menor espacio para tablas.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-stepper-launch-then-run.html",
+      "title": "Ruta guiada · lanzamiento y seguimiento",
+      "tradeoff": "Claridad secuencial; requiere desplazarse para el detalle.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-dense-terminal-table.html",
+      "title": "Mesa densa · evidencia primero",
+      "tradeoff": "Más datos visibles para auditar; mayor densidad cognitiva.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

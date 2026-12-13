@@ -47,7 +47,7 @@ export default function App() {
         display: 'flex',
         flexDirection: 'column',
         height: '100vh',
-        backgroundColor: '#0a0e17',
+        backgroundColor: 'var(--color-bg)',
         opacity: connected ? 1 : 0.75,
         transition: 'opacity 0.3s ease',
       }}

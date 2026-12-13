@@ -19,6 +19,7 @@ describe('ProbabilityCIBar', () => {
     render(<ProbabilityCIBar pHat={0.62} ciLow={0.55} ciHigh={0.68} n={120} status="OK" label="Test" />)
 
     expect(screen.getByText('62,0%')).toBeInTheDocument()
+    expect(screen.getByRole('img').querySelector('rect[width="62"]')).toHaveAttribute('fill', '#a78bfa')
     const el = screen.getByRole('img')
     const ariaLabel = el.getAttribute('aria-label')
     expect(ariaLabel).toContain('62,0%')
