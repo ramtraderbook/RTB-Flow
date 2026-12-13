@@ -3196,12 +3196,15 @@ def _holdout_oi_error(holdout: dict) -> str | None:
     """Comprueba nombres de archivos en la misma raíz que usa Replay."""
     from backend_nautilus.api import backtest_routes
     from backend_nautilus.backtest.data_coverage import historical_feed_coverage
+    from backend_nautilus.api.fresh_run_artifacts import FRESH_PREROLL_DAYS
+    from datetime import timedelta
 
     data_dir = backtest_routes._PROJECT_ROOT / backtest_routes._DATA_DIR
-    coverage = historical_feed_coverage(data_dir, "btcusdt", holdout["date_from"], holdout["date_to"])
+    start = date.fromisoformat(holdout["date_from"]) - timedelta(days=FRESH_PREROLL_DAYS)
+    coverage = historical_feed_coverage(data_dir, "btcusdt", start.isoformat(), holdout["date_to"])
     missing = coverage["feeds"]["oi_history"]["missing_dates"]
     if missing:
-        return "Faltan archivos OI del holdout para Replay: " + ", ".join(missing)
+        return "Faltan archivos OI del precalentamiento o holdout para Replay: " + ", ".join(sorted(missing))
     return None
 
 

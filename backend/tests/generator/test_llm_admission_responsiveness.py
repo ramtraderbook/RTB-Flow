@@ -49,9 +49,10 @@ async def test_slow_coverage_keeps_health_responsive_and_guards_admission(monkey
     else:
         monkeypatch.setattr(backtest_routes, '_DATA_DIR', tmp_path)
         oi = tmp_path / 'btcusdt' / 'oi_history'
-    oi.mkdir(parents=True)
-    for day in range(25, 32):
-        (oi / f'2026-03-{day:02d}.parquet').touch()
+    from backend.tests.generator.holdout_oi_test_helpers import seed_holdout_oi
+    seed_holdout_oi(monkeypatch, oi.parent.parent, '2026-03-31')
+    if lane == 'milestone_relative':
+        monkeypatch.setattr(backtest_routes, '_DATA_DIR', Path('relative-data'))
     engine = MagicMock(data_dir=str(tmp_path))
     process = MagicMock(pid=1234)
     process.poll.return_value = None

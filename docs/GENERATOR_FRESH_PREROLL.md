@@ -41,3 +41,10 @@ list from pre-roll through the sealed window, consistent chronological native fi
 and no native fill or recorded entry signal before the sealed start. Metrics and
 checkpoints are content-bound; tampering is rejected. Legacy runs without pre-roll
 retain their existing receipt format.
+
+Pre-roll also requires historical inputs across the full replay range. Fresh Replay
+checks OI filenames for every day from `--from` through `--to`, including pre-roll;
+a missing OI day demotes the result to `EXPERIMENTAL`, which Fresh verification
+rejects because it is not `VALIDATED`. This filename check is not proof of readable
+contents or actual consumption. Admission checks all 21 days (14 pre-roll plus the
+7-day holdout); missing OI is reported as `Faltan archivos OI del precalentamiento o holdout para Replay: <dates>`.
