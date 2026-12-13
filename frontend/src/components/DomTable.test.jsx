@@ -108,6 +108,14 @@ describe('DomTable — persistencia de group preset', () => {
   })
 })
 
+describe('DomTable — Neural chrome', () => {
+  it('uses the primary wash for the selected grouping control', () => {
+    seedNonEmpty()
+    render(<DomTable />)
+    expect(screen.getByText('10').getAttribute('style')).toContain('var(--color-primary-wash)')
+  })
+})
+
 describe('DomTable — follow-price toggle', () => {
   it('persiste el estado del toggle en localStorage', () => {
     seedNonEmpty()

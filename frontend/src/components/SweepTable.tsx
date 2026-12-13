@@ -11,13 +11,13 @@ const SWEEP_TABLE_PREFIXES = ['sweep_']
 
 const TOOLTIP_SWEEPS = (
   <div>
-    <div style={{ color: '#22d3ee', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       SWEEPS — Barridas agresivas de liquidez
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Detecta ejecuciones agresivas que barren varios niveles del libro rápidamente.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: '#22c55e', fontWeight: 700 }}>BUY ↑</span> = barrida compradora; toma liquidez del ask.</div>
       <div><span style={{ color: '#ef4444', fontWeight: 700 }}>SELL ↓</span> = barrida vendedora; toma liquidez del bid.</div>
       <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>FUERTE/EXTREMO</span> = impulso agresivo fuera de lo normal.</div>
@@ -53,7 +53,7 @@ function fmtPct(val) {
 }
 
 function dirStyle(dir) {
-  if (!dir) return { text: '—', color: '#475569' }
+  if (!dir) return { text: '—', color: 'var(--color-text-muted)' }
   return dir === 'BUY' || dir === 'UP'
     ? { text: 'BUY ↑', color: '#22c55e' }
     : { text: 'SELL ↓', color: '#ef4444' }
@@ -71,17 +71,17 @@ function intensityStyle(intensity) {
     case 'EXTREME': return { text: 'EXTREMO', color: '#ef4444', bg: 'rgba(239,68,68,0.15)' }
     case 'STRONG':  return { text: 'FUERTE',  color: '#f59e0b', bg: 'rgba(245,158,11,0.12)' }
     case 'NORMAL':  return { text: 'NORMAL',  color: '#94a3b8', bg: 'transparent' }
-    case 'WEAK':    return { text: 'DÉBIL',   color: '#475569', bg: 'transparent' }
-    default:        return { text: '—',       color: '#334155', bg: 'transparent' }
+    case 'WEAK':    return { text: 'DÉBIL',   color: 'var(--color-text-muted)', bg: 'transparent' }
+    default:        return { text: '—',       color: 'var(--color-text-muted)', bg: 'transparent' }
   }
 }
 
 function pctColor(val) {
-  if (val == null) return '#475569'
+  if (val == null) return 'var(--color-text-muted)'
   if (val >= 90) return '#ef4444'
   if (val >= 75) return '#f59e0b'
   if (val >= 50) return '#22d3ee'
-  return '#475569'
+  return 'var(--color-text-muted)'
 }
 
 const WINDOWS = [
@@ -115,7 +115,7 @@ export default function SweepTable() {
       {/* Header */}
       <div className="px-4 py-2 flex items-center justify-between flex-shrink-0 border-b border-border">
         <div className="flex items-center gap-2">
-          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#22d3ee' }} />
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
           <span className="text-sm font-semibold tracking-widest text-fg-dim">
             SWEEPS
           </span>
@@ -166,7 +166,7 @@ export default function SweepTable() {
             <span style={{ color: '#94a3b8' }}>
               {fmtUSD(sweepRange)} rango
             </span>
-            <span style={{ color: '#64748b' }}>
+            <span style={{ color: 'var(--color-text-secondary)' }}>
               {sweepLevels} niveles
             </span>
           </div>
@@ -180,10 +180,10 @@ export default function SweepTable() {
           className="grid px-3 py-0.5 font-mono font-semibold"
           style={{
             gridTemplateColumns: '32px 40px 40px 40px 44px 50px 50px',
-            color: '#334155',
+            color: 'var(--color-text-muted)',
             fontSize: '9px',
             letterSpacing: '0.05em',
-            borderBottom: '1px solid #0d1520',
+            borderBottom: '1px solid var(--color-border-row)',
           }}
         >
           <span>VNT</span>
@@ -209,17 +209,17 @@ export default function SweepTable() {
               className="grid px-3 py-0.5 font-mono items-center"
               style={{
                 gridTemplateColumns: '32px 40px 40px 40px 44px 50px 50px',
-                backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
-                borderBottom: '1px solid #0d1520',
+                backgroundColor: i % 2 === 1 ? 'var(--color-row-alt)' : 'transparent',
+                borderBottom: '1px solid var(--color-border-row)',
                 fontSize: '10px',
               }}
             >
               <span style={{ color: tfColor(key), fontWeight: 600 }}>{key}</span>
-              <span className="text-center" style={{ color: count > 0 ? '#22d3ee' : '#334155', fontWeight: 600 }}>
+              <span className="text-center" style={{ color: count > 0 ? '#22d3ee' : 'var(--color-text-muted)', fontWeight: 600 }}>
                 {count}
               </span>
-              <span className="text-center" style={{ color: buy > 0 ? '#22c55e' : '#334155' }}>{buy}</span>
-              <span className="text-center" style={{ color: sell > 0 ? '#ef4444' : '#334155' }}>{sell}</span>
+              <span className="text-center" style={{ color: buy > 0 ? '#22c55e' : 'var(--color-text-muted)' }}>{buy}</span>
+              <span className="text-center" style={{ color: sell > 0 ? '#ef4444' : 'var(--color-text-muted)' }}>{sell}</span>
               <span className="text-center" style={{ color: ds.color, fontWeight: 600, fontSize: '9px' }}>
                 {ds.text}
               </span>
@@ -236,7 +236,7 @@ export default function SweepTable() {
 
       {/* Lista de sweeps recientes */}
       {sweepList.length === 0 ? (
-        <div className="px-4 py-3 text-xs text-center" style={{ color: '#334155' }}>
+        <div className="px-4 py-3 text-xs text-center" style={{ color: 'var(--color-text-muted)' }}>
           Sin sweeps recientes
         </div>
       ) : (
@@ -246,7 +246,7 @@ export default function SweepTable() {
             className="grid px-3 py-0.5 font-semibold border-b border-border"
             style={{
               gridTemplateColumns: '56px 72px 60px 58px 38px',
-              color: '#334155',
+              color: 'var(--color-text-muted)',
               fontSize: '9px',
               letterSpacing: '0.05em',
             }}
@@ -268,21 +268,21 @@ export default function SweepTable() {
                 className="grid px-3 py-0.5 items-center"
                 style={{
                   gridTemplateColumns: '56px 72px 60px 58px 38px',
-                  borderBottom: '1px solid #0d1520',
-                  backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.2)' : 'transparent',
+                  borderBottom: '1px solid var(--color-border-row)',
+                  backgroundColor: i % 2 === 1 ? 'var(--color-row-alt)' : 'transparent',
                 }}
               >
-                <span style={{ color: '#475569' }}>{fmtTime(sweep.timestamp || sweep.ts)}</span>
+                <span style={{ color: 'var(--color-text-muted)' }}>{fmtTime(sweep.timestamp || sweep.ts)}</span>
                 <span className="text-center font-semibold" style={{ color: d.color }}>
                   {d.text}
                 </span>
                 <span className="text-right pr-1" style={{ color: '#94a3b8' }}>
                   {fmtBTC(vol)}
                 </span>
-                <span className="text-right pr-1" style={{ color: '#64748b' }}>
+                <span className="text-right pr-1" style={{ color: 'var(--color-text-secondary)' }}>
                   {fmtUSD(range)}
                 </span>
-                <span className="text-center" style={{ color: '#64748b' }}>
+                <span className="text-center" style={{ color: 'var(--color-text-secondary)' }}>
                   {sweep.levels ?? '—'}
                 </span>
               </div>

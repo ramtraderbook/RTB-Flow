@@ -166,7 +166,7 @@ function groupRawLevels(rawBids: any, rawAsks: any, footprint: Record<string, an
 function deltaColor(delta) {
   if (delta > 0) return '#22c55e'
   if (delta < 0) return '#ef4444'
-  return '#475569'
+  return 'var(--color-text-muted)'
 }
 
 function deltaBg(delta, maxDelta) {
@@ -425,8 +425,8 @@ export default function DomTable() {
             className="px-1 py-0.5 rounded transition-colors"
             style={{
               backgroundColor: 'transparent',
-              color: '#94a3b8',
-              border: '1px solid #1e293b',
+              color: 'var(--color-text-secondary)',
+              border: '1px solid var(--color-border)',
               cursor: 'pointer',
               fontSize: '10px',
               fontFamily: 'monospace',
@@ -440,9 +440,9 @@ export default function DomTable() {
             aria-pressed={follow}
             className="px-1 py-0.5 rounded transition-colors"
             style={{
-              backgroundColor: follow ? '#1e3a5f' : 'transparent',
-              color: follow ? '#60a5fa' : '#475569',
-              border: `1px solid ${follow ? '#2563eb' : '#1e293b'}`,
+              backgroundColor: follow ? 'var(--color-primary-wash)' : 'transparent',
+              color: follow ? 'var(--color-text)' : 'var(--color-text-muted)',
+              border: `1px solid ${follow ? 'var(--color-primary)' : 'var(--color-border)'}`,
               cursor: 'pointer',
               fontSize: '10px',
               fontFamily: 'monospace',
@@ -458,9 +458,9 @@ export default function DomTable() {
               onClick={() => { applyGroup(preset); setShowCustom(false) }}
               className="px-1 py-0.5 rounded transition-colors"
               style={{
-                backgroundColor: groupSize === preset && !showCustom ? '#1e3a5f' : 'transparent',
-                color: groupSize === preset && !showCustom ? '#60a5fa' : '#475569',
-                border: `1px solid ${groupSize === preset && !showCustom ? '#2563eb' : '#1e293b'}`,
+                backgroundColor: groupSize === preset && !showCustom ? 'var(--color-primary-wash)' : 'transparent',
+                color: groupSize === preset && !showCustom ? 'var(--color-text)' : 'var(--color-text-muted)',
+                border: `1px solid ${groupSize === preset && !showCustom ? 'var(--color-primary)' : 'var(--color-border)'}`,
                 cursor: 'pointer',
                 fontSize: '9px',
                 fontFamily: 'monospace',
@@ -480,8 +480,8 @@ export default function DomTable() {
                 placeholder="$"
                 className="w-12 px-1 py-0.5 rounded text-center"
                 style={{
-                  backgroundColor: '#0f172a', color: '#e2e8f0',
-                  border: '1px solid #2563eb', outline: 'none',
+                  backgroundColor: 'var(--color-panel-alt)', color: 'var(--color-text)',
+                  border: '1px solid var(--color-primary)', outline: 'none',
                   fontSize: '9px', fontFamily: 'monospace',
                 }}
                 autoFocus
@@ -496,9 +496,9 @@ export default function DomTable() {
               onClick={() => setShowCustom(true)}
               className="px-1 py-0.5 rounded"
               style={{
-                backgroundColor: !GROUP_PRESETS.includes(groupSize) ? '#1e3a5f' : 'transparent',
-                color: !GROUP_PRESETS.includes(groupSize) ? '#60a5fa' : '#475569',
-                border: `1px solid ${!GROUP_PRESETS.includes(groupSize) ? '#2563eb' : '#1e293b'}`,
+                backgroundColor: !GROUP_PRESETS.includes(groupSize) ? 'var(--color-primary-wash)' : 'transparent',
+                color: !GROUP_PRESETS.includes(groupSize) ? 'var(--color-text)' : 'var(--color-text-muted)',
+                border: `1px solid ${!GROUP_PRESETS.includes(groupSize) ? 'var(--color-primary)' : 'var(--color-border)'}`,
                 cursor: 'pointer',
                 fontSize: '9px',
                 fontFamily: 'monospace',
@@ -516,9 +516,9 @@ export default function DomTable() {
         className="grid font-mono flex-shrink-0"
         style={{
           gridTemplateColumns: gridCols,
-          borderBottom: '1px solid #1e293b',
+          borderBottom: '1px solid var(--color-border)',
           padding: '3px 4px',
-          color: '#334155',
+          color: 'var(--color-text-muted)',
           fontSize: '9px',
           fontWeight: 700,
           letterSpacing: '0.06em',
@@ -529,8 +529,8 @@ export default function DomTable() {
         <span className="text-center">PRICE</span>
         <span className="text-center" style={{ color: '#7f1d1d' }}>SELLS</span>
         <span className="text-left pl-1">ASKS</span>
-        <span className="text-center" style={{ color: '#475569' }}>DELTA</span>
-        <span className="text-center" style={{ color: '#6b7280' }}>VOL</span>
+        <span className="text-center" style={{ color: 'var(--color-text-muted)' }}>DELTA</span>
+        <span className="text-center" style={{ color: 'var(--color-text-muted)' }}>VOL</span>
       </div>
 
       {/* Scrollable table */}
@@ -561,7 +561,7 @@ export default function DomTable() {
               title={rowTitle}
               style={{
                 gridTemplateColumns: gridCols,
-                borderBottom: '1px solid #0d1520',
+                borderBottom: '1px solid var(--color-border-row)',
                 // FIX W2: inset box-shadow instead of a layout-affecting
                 // border — a real border (even "transparent" at 2px) reserves
                 // box-model space and, combined with the bid rows' borderLeft,
@@ -589,7 +589,7 @@ export default function DomTable() {
               </div>
 
               {/* PRICE */}
-              <div className="text-center text-xs" style={{ color: '#475569', fontWeight: 500 }}>
+              <div className="text-center text-xs" style={{ color: 'var(--color-text-muted)', fontWeight: 500 }}>
                 {formatPriceLevel(level.price)}
               </div>
 
@@ -659,7 +659,7 @@ export default function DomTable() {
                 <span
                   className="relative z-10"
                   style={{
-                    color: hasVol ? '#9ca3af' : 'transparent',
+                    color: hasVol ? 'var(--color-text-secondary)' : 'transparent',
                     fontSize: '10px',
                     fontWeight: 600,
                   }}
@@ -677,9 +677,9 @@ export default function DomTable() {
           className="grid font-mono font-bold flex-shrink-0 items-center"
           style={{
             gridTemplateColumns: gridCols,
-            backgroundColor: '#1a2744',
-            borderTop: '2px solid #3b82f6',
-            borderBottom: '2px solid #3b82f6',
+            backgroundColor: 'var(--color-surface-3)',
+            borderTop: '2px solid var(--color-border-strong)',
+            borderBottom: '2px solid var(--color-border-strong)',
             minHeight: '26px',
             padding: '0 4px',
           }}
@@ -702,7 +702,7 @@ export default function DomTable() {
           </div>
           <div
             className="text-center"
-            style={{ color: '#94a3b8', fontSize: '9px', gridColumn: 'span 2' }}
+            style={{ color: 'var(--color-text-secondary)', fontSize: '9px', gridColumn: 'span 2' }}
             title="Spread real (indicators.depth.dom_spread)"
           >
             {domSpread != null && Number.isFinite(domSpread) && domSpread > 0
@@ -734,7 +734,7 @@ export default function DomTable() {
               title={rowTitle}
               style={{
                 gridTemplateColumns: gridCols,
-                borderBottom: '1px solid #0d1520',
+                borderBottom: '1px solid var(--color-border-row)',
                 // FIX W2: inset box-shadow (see ask-row comment above) — no
                 // reserved layout space, so bid/ask/price rows stay aligned.
                 boxShadow: isBest ? `inset 3px 0 0 ${BID_HEX}` : 'none',
@@ -779,7 +779,7 @@ export default function DomTable() {
               </div>
 
               {/* PRICE */}
-              <div className="text-center text-xs" style={{ color: '#475569', fontWeight: 500 }}>
+              <div className="text-center text-xs" style={{ color: 'var(--color-text-muted)', fontWeight: 500 }}>
                 {formatPriceLevel(level.price)}
               </div>
 
@@ -829,7 +829,7 @@ export default function DomTable() {
                 <span
                   className="relative z-10"
                   style={{
-                    color: hasVol ? '#9ca3af' : 'transparent',
+                    color: hasVol ? 'var(--color-text-secondary)' : 'transparent',
                     fontSize: '10px',
                     fontWeight: 600,
                   }}
@@ -875,7 +875,7 @@ export default function DomTable() {
           <span className="text-fg-muted">
             Ratio: {dom.ratio != null ? formatNumber(dom.ratio, 2) : '—'}
             {dom.footprint_start && (
-              <span style={{ marginLeft: 8, color: '#334155' }}>
+              <span style={{ marginLeft: 8, color: 'var(--color-text-muted)' }}>
                 · {formatElapsed(dom.footprint_start, now)}
               </span>
             )}

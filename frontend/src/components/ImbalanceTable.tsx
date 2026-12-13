@@ -16,13 +16,13 @@ const IMBALANCE_TABLE_PREFIXES = ['imbalance_']
 
 const TOOLTIP_IMBALANCE = (
   <div>
-    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       IMBALANCE — Desbalance agresivo por nivel
     </div>
-    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+    <div style={{ color: 'var(--color-text-secondary)', marginBottom: 8, fontSize: '0.65rem' }}>
       Detecta zonas donde un lado del flujo golpea mucho más fuerte que el otro.
     </div>
-    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+    <div style={{ display: 'grid', gap: 5, color: 'var(--color-text)', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: '#22c55e', fontWeight: 700 }}>B Cnt</span> = imbalances de compra.</div>
       <div><span style={{ color: '#ef4444', fontWeight: 700 }}>S Cnt</span> = imbalances de venta.</div>
       <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>Stacked</span> = varios imbalances alineados; señal más fuerte.</div>
@@ -37,7 +37,7 @@ function dominantBadge(dominant) {
     return { text: 'BUY', color: '#22c55e', bg: 'rgba(34,197,94,0.12)' }
   if (dominant === 'SELL')
     return { text: 'SELL', color: '#ef4444', bg: 'rgba(239,68,68,0.12)' }
-  return { text: '—', color: '#475569', bg: 'transparent' }
+  return { text: '—', color: 'var(--color-text-muted)', bg: 'transparent' }
 }
 
 function trendBadge(trend) {
@@ -51,7 +51,7 @@ function trendBadge(trend) {
     case 'SHIFTING_BEAR':
       return { text: '↓ BEAR', color: '#f87171', bg: 'rgba(248,113,113,0.10)' }
     default:
-      return { text: '—', color: '#475569', bg: 'transparent' }
+      return { text: '—', color: 'var(--color-text-muted)', bg: 'transparent' }
   }
 }
 
@@ -71,11 +71,11 @@ function fmtPct(val) {
 }
 
 function pctColor(val) {
-  if (val == null) return '#475569'
+  if (val == null) return 'var(--color-text-muted)'
   if (val >= 90) return '#ef4444'
   if (val >= 75) return '#f59e0b'
   if (val >= 50) return '#94a3b8'
-  return '#475569'
+  return 'var(--color-text-muted)'
 }
 
 function diagonalBadge(dBuy, dSell) {
@@ -123,7 +123,7 @@ export default function ImbalanceTable() {
       {/* Header */}
       <div className="px-4 py-2 flex items-center justify-between flex-shrink-0 border-b border-border">
         <div className="flex items-center gap-2">
-          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#f59e0b' }} />
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
           <span className="text-sm font-semibold tracking-widest text-fg-dim">
             IMBALANCE
           </span>
@@ -146,8 +146,8 @@ export default function ImbalanceTable() {
         className="grid px-3 py-1 font-semibold"
         style={{
           gridTemplateColumns: '38px 52px 44px 44px 48px 60px 54px 54px',
-          borderBottom: '1px solid #1e293b',
-          color: '#475569',
+          borderBottom: '1px solid var(--color-border)',
+          color: 'var(--color-text-muted)',
           fontSize: '10px',
           letterSpacing: '0.04em',
         }}
@@ -165,7 +165,7 @@ export default function ImbalanceTable() {
       {/* Rows */}
       <div className="font-mono text-xs flex-1">
         {!hasData ? (
-          <div className="px-3 py-4 text-center" style={{ color: '#475569', fontSize: '11px' }}>
+          <div className="px-3 py-4 text-center" style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>
             Acumulando barras...
           </div>
         ) : (
@@ -176,7 +176,7 @@ export default function ImbalanceTable() {
             const diag = diagonalBadge(diagBuy, diagSell)
             const rowHighlight = (stkBuy || stkSell)
               ? 'rgba(34,197,94,0.04)'
-              : i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent'
+              : i % 2 === 1 ? 'var(--color-row-alt)' : 'transparent'
 
             return (
               <div key={tf}>
@@ -187,7 +187,7 @@ export default function ImbalanceTable() {
                   style={{
                     gridTemplateColumns: '38px 52px 44px 44px 48px 60px 54px 54px',
                     backgroundColor: rowHighlight,
-                    borderBottom: '1px solid #0d1520',
+                    borderBottom: '1px solid var(--color-border-row)',
                     fontSize: '11px',
                     transition: 'background-color 0.12s ease, box-shadow 0.12s ease',
                     ...tfHighlight(tf === hoveredTf, tf),
@@ -203,7 +203,7 @@ export default function ImbalanceTable() {
 
                   {/* Buy count + percentile */}
                   <div className="flex flex-col items-center leading-none">
-                    <span style={{ color: buyCnt > 0 ? '#22c55e' : '#475569', fontWeight: 600 }}>
+                    <span style={{ color: buyCnt > 0 ? '#22c55e' : 'var(--color-text-muted)', fontWeight: 600 }}>
                       {buyCnt ?? '—'}
                     </span>
                     {buyPct != null && (
@@ -215,7 +215,7 @@ export default function ImbalanceTable() {
 
                   {/* Sell count + percentile */}
                   <div className="flex flex-col items-center leading-none">
-                    <span style={{ color: sellCnt > 0 ? '#ef4444' : '#475569', fontWeight: 600 }}>
+                    <span style={{ color: sellCnt > 0 ? '#ef4444' : 'var(--color-text-muted)', fontWeight: 600 }}>
                       {sellCnt ?? '—'}
                     </span>
                     {sellPct != null && (
@@ -304,9 +304,9 @@ export default function ImbalanceTable() {
                       className="px-3 pb-1 flex items-center gap-3"
                       style={{
                         backgroundColor: rowHighlight,
-                        borderBottom: '1px solid #1e293b',
+                        borderBottom: '1px solid var(--color-border)',
                         fontSize: '9px',
-                        color: '#475569',
+                        color: 'var(--color-text-muted)',
                       }}
                     >
                       {stkBuy && buyZone && (

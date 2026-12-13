@@ -18,7 +18,7 @@ const THRESHOLDS = [
 
 const TOOLTIP_SIDE = (
   <div>
-    <div style={{ color: '#3b82f6', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       SIDE — Dirección de la orden
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -27,9 +27,9 @@ const TOOLTIP_SIDE = (
           ['BUY',  '#22c55e', 'Orden agresiva compradora — toma liquidez del ask.'],
           ['SELL', '#ef4444', 'Orden agresiva vendedora — toma liquidez del bid.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border-row)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
@@ -39,7 +39,7 @@ const TOOLTIP_SIDE = (
 
 const TOOLTIP_TIPO = (
   <div>
-    <div style={{ color: '#3b82f6', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+    <div style={{ color: 'var(--color-text)', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
       TIPO — Clasificación por tamaño
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
@@ -48,15 +48,15 @@ const TOOLTIP_TIPO = (
           ['WHALE', '#f59e0b', '≥ 0.1 BTC — Orden institucional grande.'],
           ['LARGE', '#94a3b8', '≥ 0.01 BTC — Orden de tamaño relevante.'],
         ].map(([range, color, desc]) => (
-          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr key={range} style={{ borderBottom: '1px solid var(--color-border-row)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
-            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+            <td style={{ color: 'var(--color-text-secondary)' }}>{desc}</td>
           </tr>
         ))}
       </tbody>
     </table>
-    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #1e3a5f' }}>
-      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: 'var(--color-panel-alt)', borderRadius: 4, borderLeft: '2px solid var(--color-border-strong)' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: '0.6rem', fontStyle: 'italic' }}>
         BTC en amarillo = orden ≥ 0.1 BTC (whale). El filtro del header controla el mínimo visible.
       </div>
     </div>
@@ -90,15 +90,15 @@ function ColumnTooltip({ label, content, align = 'right' }) {
       onMouseEnter={show}
       onMouseLeave={() => setVisible(false)}
     >
-      <span style={{ borderBottom: '1px dashed #334155', paddingBottom: 1 }}>{label}</span>
+      <span style={{ borderBottom: '1px dashed var(--color-border-strong)', paddingBottom: 1 }}>{label}</span>
       {visible && createPortal(
         <div style={{
           position: 'absolute',
           top: coords.top,
           left: coords.left,
           zIndex: 99999,
-          backgroundColor: '#0f1b2d',
-          border: '1px solid #1e3a5f',
+          backgroundColor: 'var(--color-panel-alt)',
+          border: '1px solid var(--color-border)',
           borderRadius: 6,
           padding: '10px 12px',
           width: 310,
@@ -193,7 +193,7 @@ export default function AggressiveOrders({
       <div
         className="px-2 py-1.5 flex items-center gap-1 flex-shrink-0 flex-wrap border-b border-border"
       >
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#3b82f6' }} />
+        <div className="w-1 h-4 rounded" style={{ backgroundColor: 'var(--color-primary)' }} />
         <span className="text-xs font-semibold tracking-widest text-fg-dim">
           {title}
         </span>
@@ -214,9 +214,9 @@ export default function AggressiveOrders({
                 onClick={() => setThreshold(t.value)}
                 className="px-1 py-0.5 rounded transition-colors"
                 style={{
-                  backgroundColor: threshold === t.value ? '#1e3a5f' : 'transparent',
-                  color:            threshold === t.value ? '#60a5fa' : '#475569',
-                  border: `1px solid ${threshold === t.value ? '#2563eb' : '#1e293b'}`,
+                  backgroundColor: threshold === t.value ? 'var(--color-primary-wash)' : 'transparent',
+                  color:            threshold === t.value ? 'var(--color-text)' : 'var(--color-text-muted)',
+                  border: `1px solid ${threshold === t.value ? 'var(--color-primary)' : 'var(--color-border)'}`,
                   cursor: 'pointer',
                   fontSize: '9px',
                   fontFamily: 'monospace',
@@ -229,14 +229,14 @@ export default function AggressiveOrders({
         )}
 
         {!showSelector && !renderInput && (
-          <span className="ml-auto font-mono" style={{ color: '#475569', fontSize: '9px' }}>
+          <span className="ml-auto font-mono" style={{ color: 'var(--color-text-muted)', fontSize: '9px' }}>
             ≥{defaultThreshold} BTC
           </span>
         )}
 
         {renderInput && (
           <div className="flex items-center gap-1 ml-auto">
-            <span style={{ color: '#475569', fontSize: '9px', fontFamily: 'monospace' }}>≥</span>
+            <span style={{ color: 'var(--color-text-muted)', fontSize: '9px', fontFamily: 'monospace' }}>≥</span>
             <input
               type="text"
               inputMode="decimal"
@@ -246,10 +246,10 @@ export default function AggressiveOrders({
               onKeyDown={handleInputKeyDown}
               style={{
                 width: '48px',
-                backgroundColor: '#0d1520',
-                border: '1px solid #2563eb',
+                backgroundColor: 'var(--color-panel-alt)',
+                border: '1px solid var(--color-primary)',
                 borderRadius: 3,
-                color: '#60a5fa',
+                color: 'var(--color-text)',
                 fontSize: '9px',
                 fontFamily: 'monospace',
                 padding: '1px 4px',
@@ -257,7 +257,7 @@ export default function AggressiveOrders({
                 outline: 'none',
               }}
             />
-            <span style={{ color: '#475569', fontSize: '9px', fontFamily: 'monospace' }}>BTC</span>
+            <span style={{ color: 'var(--color-text-muted)', fontSize: '9px', fontFamily: 'monospace' }}>BTC</span>
           </div>
         )}
       </div>
@@ -267,7 +267,7 @@ export default function AggressiveOrders({
         className="grid font-mono flex-shrink-0 px-2 py-1 border-b border-border"
         style={{
           gridTemplateColumns: '65px 1fr 65px 55px 55px',
-          color: '#334155',
+          color: 'var(--color-text-muted)',
           fontSize: '9px',
           fontWeight: 700,
           letterSpacing: '0.06em',
@@ -287,7 +287,7 @@ export default function AggressiveOrders({
       {/* Rows (virtualizadas) */}
       <div ref={scrollRef} className="overflow-y-auto flex-1">
         {filteredOrders.length === 0 ? (
-          <div className="flex items-center justify-center h-full text-sm" style={{ color: '#475569' }}>
+          <div className="flex items-center justify-center h-full text-sm" style={{ color: 'var(--color-text-muted)' }}>
             Sin órdenes ≥{threshold} BTC
           </div>
         ) : (
@@ -312,21 +312,21 @@ export default function AggressiveOrders({
                     width: '100%',
                     transform: `translateY(${vi.start}px)`,
                     gridTemplateColumns: '65px 1fr 65px 55px 55px',
-                    borderBottom: '1px solid #0d1520',
-                    backgroundColor: i % 2 === 1 ? '#1a2332' : 'transparent',
+                    borderBottom: '1px solid var(--color-border-row)',
+                    backgroundColor: i % 2 === 1 ? 'var(--color-row-alt)' : 'transparent',
                     minHeight: '20px',
                     padding: '0 4px',
                   }}
                 >
-                  <span className="text-right pr-1" style={{ color: '#94a3b8', fontSize: '10px' }}>
+                  <span className="text-right pr-1" style={{ color: 'var(--color-text-secondary)', fontSize: '10px' }}>
                     {formatTimeMs(order.timestamp)}
                   </span>
-                  <span className="text-center" style={{ color: '#e2e8f0', fontSize: '10px' }}>
+                  <span className="text-center" style={{ color: 'var(--color-text)', fontSize: '10px' }}>
                     {formatNumber(order.price, 2)}
                   </span>
                   <span
                     className="text-center font-semibold"
-                    style={{ color: order.quantity >= 0.1 ? '#f59e0b' : '#e2e8f0', fontSize: '10px' }}
+                    style={{ color: order.quantity >= 0.1 ? '#f59e0b' : 'var(--color-text)', fontSize: '10px' }}
                   >
                     {formatNumber(order.quantity, 4)}
                   </span>
