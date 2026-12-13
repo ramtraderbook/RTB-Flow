@@ -77,9 +77,19 @@ describe('ConfigForm — field relevance', () => {
     render(<Harness />) // default executionMode is nautilus_trade_fill
     const slip = screen.getByDisplayValue('0.01') // slippagePct default
     expect(slip).toBeDisabled()
-    expect(
-      screen.getByText('Los fills nativos ejecutan contra ticks reales, así que este valor se ignora.'),
-    ).toBeInTheDocument()
+    const note = screen.getByText('Los fills nativos ejecutan contra ticks reales, así que este valor se ignora.')
+    const label = screen.getByText('Slippage %')
+    for (const text of [note, label]) {
+      for (let element: HTMLElement | null = text; element; element = element.parentElement) {
+        const opacity = window.getComputedStyle(element).opacity
+        expect(opacity === '' || Number(opacity) >= 1).toBe(true)
+      }
+    }
+  })
+
+  it('keeps slippage editable for compat fills', () => {
+    render(<Harness initial={{ executionMode: 'compat_fixed_slippage' }} />)
+    expect(screen.getByDisplayValue('0.01')).toBeEnabled()
   })
 })
 
