@@ -678,8 +678,8 @@ export default function DomTable() {
           style={{
             gridTemplateColumns: gridCols,
             backgroundColor: 'var(--color-surface-3)',
-            borderTop: '2px solid var(--color-border-strong)',
-            borderBottom: '2px solid var(--color-border-strong)',
+            borderTop: '2px solid var(--color-focus-ring)',
+            borderBottom: '2px solid var(--color-focus-ring)',
             minHeight: '26px',
             padding: '0 4px',
           }}

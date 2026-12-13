@@ -38,9 +38,9 @@ function Badge({ label, color, bg }) {
   return (
     <span
       className="inline-flex items-center rounded px-2 py-0.5 text-[10px] font-semibold tracking-wide"
-      style={{ color: color === RED ? 'var(--color-text)' : color, backgroundColor: bg || `${color}20` }}
+      style={{ color, backgroundColor: color === RED ? '#080c1d' : bg || `${color}20` }}
     >
-      {color === RED && <span aria-hidden="true" style={{ color: RED }}>●</span>}{label}
+      {label}
     </span>
   )
 }
@@ -176,7 +176,7 @@ export default function LiquidationsEnhanced() {
         {cascadeActive && latestWindow && (
           <div className="rounded p-3" style={{ backgroundColor: '#ef444415', border: `1px solid ${RED}40` }}>
             <div className="flex items-center gap-2 mb-1">
-              <span className="text-sm font-semibold" style={{ color: 'var(--color-text)' }}><span aria-hidden="true" style={{ color: RED }}>●</span>CASCADE</span>
+              <span className="text-sm font-semibold" style={{ color: RED, backgroundColor: '#080c1d' }}>CASCADE</span>
               <Badge label={cascadeDirection || '—'} color={RED} bg="#ef444420" />
             </div>
             <div className="text-xs" style={{ color: GRAY }}>

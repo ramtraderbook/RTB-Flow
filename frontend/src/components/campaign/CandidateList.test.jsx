@@ -105,3 +105,17 @@ describe('CandidateList', () => {
     expect(screen.getByText(/ReportIntegrityError/)).toBeInTheDocument()
   })
 })
+it('keeps redaction warnings red on both unselected and striped rows', () => {
+  const data = ['a', 'b', 'c'].map(candidate_id => candidate({ candidate_id, yaml_path: '{"oos_from":"2026-07-01"}' }))
+  render(<CandidateList state={{ data, loading: false, error: null }} selectedCandidateId="c" onSelect={vi.fn()} />)
+  const warnings = screen.getAllByRole('alert')
+  for (const warning of warnings.slice(0, 2)) {
+    expect(warning.style.color).toBe('rgb(239, 68, 68)')
+    expect(warning).toHaveTextContent('⚠')
+    expect(warning.querySelector('[aria-hidden="true"]')).toBeNull()
+  }
+  expect(warnings[2].style.color).toBe('var(--color-text)')
+  expect(warnings[2].querySelector('[aria-hidden="true"]')).toHaveStyle({ color: '#ef4444' })
+  expect(screen.queryByText(/2026-07-01/)).not.toBeInTheDocument()
+})
+

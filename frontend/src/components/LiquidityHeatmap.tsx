@@ -232,6 +232,7 @@ export default function LiquidityHeatmap() {
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  const chromeRef = useRef({ background: '#080C1D', textDim: '#B9C0DE' })
 
   // Draw geometry snapshot for hover hit-testing (recorded at end of draw()).
   // A ref — NOT state — so recording it never triggers a re-render/redraw.
@@ -357,9 +358,7 @@ export default function LiquidityHeatmap() {
 
     const ctx = canvas.getContext('2d')
     if (!ctx) return
-    const chrome = getComputedStyle(document.documentElement)
-    const background = chrome.getPropertyValue('--color-panel-alt').trim() || '#080C1D'
-    const textDim = chrome.getPropertyValue('--color-text-secondary').trim() || '#B9C0DE'
+    const { background, textDim } = chromeRef.current
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, width, height)
     ctx.fillStyle = background
@@ -529,7 +528,18 @@ export default function LiquidityHeatmap() {
     const container = containerRef.current
     if (!container) return
 
-    const resizeObserver = new ResizeObserver(() => drawRef.current())
+    const refreshChrome = () => {
+      const chrome = getComputedStyle(document.documentElement)
+      chromeRef.current = {
+        background: chrome.getPropertyValue('--color-panel-alt').trim() || '#080C1D',
+        textDim: chrome.getPropertyValue('--color-text-secondary').trim() || '#B9C0DE',
+      }
+    }
+    refreshChrome()
+    const resizeObserver = new ResizeObserver(() => {
+      refreshChrome()
+      drawRef.current()
+    })
     resizeObserver.observe(container)
 
     return () => resizeObserver.disconnect()
@@ -715,7 +725,7 @@ export default function LiquidityHeatmap() {
               alignItems: 'center',
               gap: '5px',
               padding: '2px 5px',
-              background: 'var(--color-panel-alt)',
+              background: 'rgba(8, 12, 29, 0.72)',
               border: `1px solid ${BORDER}`,
               borderRadius: '3px',
               fontSize: '8px',
@@ -778,7 +788,7 @@ export default function LiquidityHeatmap() {
                 right: hoverInfo.x > geom.width / 2 ? `${geom.width - hoverInfo.x + 12}px` : undefined,
                 top: hoverInfo.y > geom.height / 2 ? undefined : `${hoverInfo.y + 12}px`,
                 bottom: hoverInfo.y > geom.height / 2 ? `${geom.height - hoverInfo.y + 12}px` : undefined,
-                background: 'var(--color-panel-alt)',
+                background: 'rgba(8, 12, 29, 0.95)',
                 border: `1px solid ${BORDER}`,
                 borderRadius: '3px',
                 padding: '4px 6px',

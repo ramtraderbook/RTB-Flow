@@ -100,6 +100,8 @@ esmeralda   cyan/teal    azul      púrpura    naranja
 
 ## 5. Colores de Régimen y Actividad
 
+La excepción de contraste L8 reemplaza los antiguos grises oscuros `#475569` y `#64748b` por el neutral de datos `#94a3b8` para estados poblados neutrales, bajos, DEAD, offline o stopped. DEAD, LOW y NEUTRAL se distinguen por su etiqueta, no solo por el color. Los valores vacíos o nulos usan texto muted `#8E97C0`; los estados poblados no son valores vacíos. Los colores específicos de régimen indicados abajo, como LOW azul, se conservan.
+
 ### Volume Regime
 
 | Régimen | Color | Hex |
@@ -108,7 +110,7 @@ esmeralda   cyan/teal    azul      púrpura    naranja
 | HIGH | 🟡 Amarillo | `#f59e0b` |
 | NORMAL | ⚪ Gris | `#94a3b8` |
 | LOW | 🔵 Azul | `#3b82f6` |
-| DEAD | ⚫ Gris oscuro | `#475569` |
+| DEAD | ⚪ Gris neutral | `#94a3b8` |
 
 ### Trade Activity Regime
 
@@ -118,7 +120,7 @@ esmeralda   cyan/teal    azul      púrpura    naranja
 | ACTIVE | 🟡 Amarillo | `#f59e0b` |
 | NORMAL | ⚪ Gris | `#94a3b8` |
 | QUIET | 🔵 Azul | `#3b82f6` |
-| DEAD | ⚫ Gris oscuro | `#475569` |
+| DEAD | ⚪ Gris neutral | `#94a3b8` |
 
 ### Volume/Trade Divergence
 
@@ -136,7 +138,7 @@ esmeralda   cyan/teal    azul      púrpura    naranja
 | RISING | 🟢 Verde claro | `#4ade80` |
 | NORMAL | ⚪ Gris | `#94a3b8` |
 | DECLINING | 🟡 Amarillo | `#f59e0b` |
-| DEAD | ⚫ Gris oscuro | `#475569` |
+| DEAD | ⚪ Gris neutral | `#94a3b8` |
 
 ---
 
@@ -168,7 +170,7 @@ esmeralda   cyan/teal    azul      púrpura    naranja
 
 ## 8. UI Chrome (Backgrounds, Borders, Textos)
 
-Chrome usa Neural en ambos perfiles, con fuente única en `frontend/src/styles/globals.css`; `.gen-theme` referencia esos tokens. Se clasifica por uso, no por valor hexadecimal. Los colores de datos de las secciones anteriores permanecen sin cambios (neutral de datos `#94a3b8`, distinto del texto secundario). No aplicar colores de timeframe a navegación.
+Chrome usa Neural en ambos perfiles, con fuente única en `frontend/src/styles/globals.css`; `.gen-theme` referencia esos tokens. Se clasifica por uso, no por valor hexadecimal. Los colores de datos de las secciones anteriores se conservan salvo la excepción de contraste L8 para los antiguos grises oscuros (neutral de datos `#94a3b8`, distinto del texto muted). No aplicar colores de timeframe a navegación.
 
 | Token | Valor |
 |-------|-------|
