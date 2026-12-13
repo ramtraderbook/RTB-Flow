@@ -1,9 +1,9 @@
 import { supportsLLMCritic } from '../../../hooks/useGenerator'
 import { ScreeningGateControls } from '../LaunchReadiness'
 
-export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, S, handleModule, ARCHETYPE_OPTIONS, archetypeIsActive, handleArchetype, exitRange, exitConstraints, setExitConstraints, setExitRangeValue, applyRecommendedLLMDefaults, SoundNotificationControl, LLM_MODULE_OPTIONS }: any) {
-  return <details className="gen-form-section gen-advanced"><summary>Opciones avanzadas</summary>
-    <h3>Funciones experimentales</h3>
+export default function AdvancedOptions({ group, llm, setLLMConfig, config, setConfig, S, handleModule, ARCHETYPE_OPTIONS, archetypeIsActive, handleArchetype, exitRange, exitConstraints, setExitConstraints, setExitRangeValue, applyRecommendedLLMDefaults, SoundNotificationControl, LLM_MODULE_OPTIONS }: any) {
+  return <section className="gen-board-group gen-advanced">
+    {group === 'experimental' && <><h3>Funciones experimentales</h3>
         {llm.launch_lane !== 'classic' && <label style={S.checkRow}>
           <input type="checkbox" style={S.checkBox} checked={llm.features?.system_prompt_v2_v1 === true}
             onChange={(e) => setLLMConfig({ features: { ...llm.features, system_prompt_v2_v1: e.target.checked } })} /> Prompt de sistema v2 (sin claims de rentabilidad)
@@ -45,7 +45,8 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
               onChange={(e) => setLLMConfig({ critic_llm: e.target.checked })} /> Crítico LLM consultivo (OpenAI o Anthropic directo; una llamada más por iteración, nunca bloquea)
           </label>}
   </div>}
-    <h3>Memoria y arquetipos</h3>
+    </>}
+    {group === 'memory' && <><h3>Memoria y arquetipos</h3>
       {/* Arquetipos habilitados */}
       <div style={{ marginBottom: 8 }}>
         <div style={S.label}>ARQUETIPOS HABILITADOS</div>
@@ -110,7 +111,8 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
         )}
       </div>
 
-    <h3>Indicadores y módulos</h3>
+    </>}
+    {group === 'modules' && <><h3>Indicadores y módulos</h3>
       {/* Módulos */}
       <div style={{ marginBottom: 8 }}>
         <div style={S.label}>MODULOS DE INDICADORES</div>
@@ -132,9 +134,10 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
         </div>
       </div>
 
-    <h3>Filtros del Cribado</h3>
-      <ScreeningGateControls />
-      <h3>Objetivos de fitness</h3>
+    </>}
+    {group === 'activity' && <><h3>Filtros del Cribado</h3>
+      <ScreeningGateControls /></>}
+    {group === 'fitness' && <><h3>Objetivos de fitness</h3>
       {/* Fitness targets */}
       <div style={S.section}>FITNESS TARGETS</div>
       <div data-testid="fitness-targets-note" style={{ fontSize: 10, color: '#6b7280', lineHeight: 1.45, margin: '2px 0 8px' }}>
@@ -214,7 +217,8 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
         <div style={S.col} />
       </div>
 
-    <h3>Salidas</h3>
+    </>}
+    {group === 'exits' && <><h3>Salidas</h3>
       {/* Exit constraints avanzados */}
       <div style={S.section}>SALIDAS AVANZADAS — LLM</div>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
@@ -344,7 +348,8 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
         </div>
       </div>
 
-    <h3>Tamaño de posición</h3>
+    </>}
+    {group === 'capital' && <><h3>Tamaño de posición</h3>
     <p>La configuración de tamaño de posición no está disponible en este formulario LLM.</p>
     <h3>Capital y costos</h3>
       {/* Capital + Leverage */}
@@ -366,7 +371,8 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
         </div>
       </div>
 
-    <h3>Notificación</h3>
+    </>}
+    {group === 'loop' && <><h3>Notificación</h3>
       <SoundNotificationControl
         enabled={!!config.notification_sound_enabled}
         onChange={(v) => setConfig({ notification_sound_enabled: v })}
@@ -452,5 +458,6 @@ export default function AdvancedOptions({ llm, setLLMConfig, config, setConfig, 
         )}
       </div>
 
-  </details>
+  </>}
+  </section>
 }

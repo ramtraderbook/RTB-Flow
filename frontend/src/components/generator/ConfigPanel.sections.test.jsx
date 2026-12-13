@@ -30,15 +30,11 @@ it('agrupa modelo y presupuesto', () => {
   expect(within(section).getByLabelText('Modelo LLM')).toBeInTheDocument()
   expect(within(section).getByText('MAX BUDGET USD')).toBeInTheDocument()
 })
-it('mantiene opciones avanzadas cerradas y muestra sus grupos al abrir', () => {
+it('muestra los grupos avanzados en el inspector', () => {
   show()
-  const summary = screen.getByText('Opciones avanzadas')
-  const details = summary.closest('details')
-  expect(details).not.toHaveAttribute('open')
-  fireEvent.click(summary)
-  expect(details).toHaveAttribute('open')
+  const inspector = screen.getByRole('region', { name: 'Inspector de configuración' })
   for (const label of ['Funciones experimentales', 'planner y crítico', 'Memoria y arquetipos', 'Indicadores y módulos', 'Filtros del Cribado', 'Objetivos de fitness', 'Salidas', 'Tamaño de posición', 'Capital y costos', 'Notificación']) {
-    expect(within(details).getByText(label)).toBeInTheDocument()
+    expect(within(inspector).getByText(label)).toBeInTheDocument()
   }
 })
 it('muestra la barra neutral sin preflight', () => {

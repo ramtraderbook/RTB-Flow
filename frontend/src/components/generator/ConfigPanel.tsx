@@ -441,20 +441,23 @@ function LLMConfigSection() {
     return cur.includes(name)
   }
 
-  return (
-    <div>
+  const advanced = (group: string) => <AdvancedOptions group={group} llm={llm} setLLMConfig={setLLMConfig} config={config} setConfig={setConfig} S={S} handleModule={handleModule} ARCHETYPE_OPTIONS={ARCHETYPE_OPTIONS} archetypeIsActive={archetypeIsActive} handleArchetype={handleArchetype} exitRange={exitRange} exitConstraints={exitConstraints} setExitConstraints={setExitConstraints} setExitRangeValue={setExitRangeValue} applyRecommendedLLMDefaults={applyRecommendedLLMDefaults} SoundNotificationControl={SoundNotificationControl} LLM_MODULE_OPTIONS={LLM_MODULE_OPTIONS} />
+  return <>
+    <section className="gen-board-left" aria-label="Nueva búsqueda">
+      <h2>Nueva búsqueda</h2>
       <HypothesisSection strategyBrief={strategyBrief} setLLMConfig={setLLMConfig} S={S} />
       <ScopeSection llm={llm} setLLMConfig={setLLMConfig} S={S} handleTriggerTF={handleTriggerTF} handleContextTF={handleContextTF} />
-      <CompositionSection llm={llm} setLLMConfig={setLLMConfig} />
-      {/* Iteraciones + Targets */}
       <WindowSection config={config} setConfig={setConfig} dataRange={dataRange} report={llmPreflight} S={S} />
-      <ModelBudgetSection llm={llm} setLLMConfig={setLLMConfig} llmLoadingProviders={llmLoadingProviders} llmLoadingModels={llmLoadingModels} llmProviders={llmProviders} modelsForProvider={modelsForProvider} S={S} />
-      <AdvancedOptions llm={llm} setLLMConfig={setLLMConfig} config={config} setConfig={setConfig} S={S} handleModule={handleModule} ARCHETYPE_OPTIONS={ARCHETYPE_OPTIONS} archetypeIsActive={archetypeIsActive} handleArchetype={handleArchetype} exitRange={exitRange} exitConstraints={exitConstraints} setExitConstraints={setExitConstraints} setExitRangeValue={setExitRangeValue} applyRecommendedLLMDefaults={applyRecommendedLLMDefaults} SoundNotificationControl={SoundNotificationControl} LLM_MODULE_OPTIONS={LLM_MODULE_OPTIONS} />
-      {/* Dry Run control removed (2026-11-12): it was permanently disabled and the
-          web flow (milestone) needs screened candidates, so a no-backtest run can
-          never produce one. The backend/CLI `dry_run` option is unchanged. */}
-    </div>
-  )
+    </section>
+    <section className="gen-board-inspector" aria-label="Inspector de configuración">
+      <h2>Inspector de configuración</h2>
+      <div className="gen-board-columns">
+        <div><ModelBudgetSection llm={llm} setLLMConfig={setLLMConfig} llmLoadingProviders={llmLoadingProviders} llmLoadingModels={llmLoadingModels} llmProviders={llmProviders} modelsForProvider={modelsForProvider} S={S} />{advanced('memory')}{advanced('modules')}{advanced('activity')}</div>
+        <div>{advanced('fitness')}{advanced('exits')}{advanced('capital')}</div>
+        <div>{advanced('loop')}<CompositionSection llm={llm} setLLMConfig={setLLMConfig} />{advanced('experimental')}</div>
+      </div>
+    </section>
+  </>
 }
 
 // ── Componente principal ──────────────────────────────────────────────────────
@@ -523,7 +526,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
   // ── Render ───────────────────────────────────────────────────────────────
 
   return (
-    <div className="bg-panel" style={S.wrap}>
+    <div className={activeTab === 'llm' ? 'gen-board-root' : 'bg-panel'} style={activeTab === 'llm' ? undefined : S.wrap}>
 
       {/* Tabs */}
       {mode === undefined && <div style={{ display: 'flex', borderBottom: '1px solid #1f2937', marginBottom: 10, gap: 2 }}>
@@ -534,7 +537,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
         ))}
       </div>}
 
-      <div className="gen-launch-layout"><div className="gen-launch-form">
+      <div className={activeTab === 'llm' ? 'gen-launch-layout gen-board' : 'gen-launch-layout'}><div className={activeTab === 'llm' ? 'gen-board-content' : 'gen-launch-form'}>
       {activeTab === 'auto' && <div>
           <UniverseSection c={c} setCombinator={setCombinator} handleModuleToggle={handleModuleToggle} hasRequiredModules={hasRequiredModules} S={S} />
           <MarketSection c={c} setCombinator={setCombinator} S={S} ChipSelect={ChipSelect} TF_OPTIONS={TF_OPTIONS} MM_OPTIONS={MM_OPTIONS} />
