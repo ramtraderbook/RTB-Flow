@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { render, screen, within } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 
 import { LLMLaunchPreflight } from './LaunchReadiness'
 import { useGeneratorStore } from '../../hooks/useGenerator'
@@ -39,6 +39,27 @@ describe('LLM preflight effective targets', () => {
     render(<LLMLaunchPreflight />)
     expect(screen.getByText('Profit Factor mínimo').nextElementSibling).toHaveTextContent('1.234,5678')
     expect(screen.getByText(/Presupuesto configurado/)).toHaveTextContent('$1.234,5678')
+  })
+
+  it('distinguishes admissible small PF floors and enabled average PnL from zero', () => {
+    useGeneratorStore.setState({ llmPreflight: { ready: true, prefilter_min_pf: 0.00001,
+      effective_fitness_targets: { min_pf: 0.00002, min_avg_pnl: 0.00001, min_avg_pnl_enabled: true } } })
+    const { rerender } = render(<LLMLaunchPreflight />)
+    expect(screen.getByText('PF Cribado ≥ 0,00001 (experimento); aprobación Replay PF ≥ 0,00002')).toBeInTheDocument()
+    expect(screen.getByText('PnL promedio por trade').nextElementSibling).toHaveTextContent(/^0,00001$/)
+    act(() => useGeneratorStore.setState({ llmPreflight: { ready: true, effective_fitness_targets: { min_pf: 0, min_avg_pnl: 0 } } }))
+    rerender(<LLMLaunchPreflight />)
+    expect(screen.getByText('Profit Factor mínimo').nextElementSibling).toHaveTextContent(/^0$/)
+    expect(screen.getByText('PnL promedio por trade').nextElementSibling).toHaveTextContent(/^0$/)
+    expect(screen.getByText('Payout mínimo').nextElementSibling).toHaveTextContent(/^—$/)
+  })
+
+  it('preserves exponential-notation thresholds without binary float artifacts', () => {
+    useGeneratorStore.setState({ llmPreflight: { ready: true, prefilter_min_pf: 1e-7,
+      effective_fitness_targets: { min_pf: 0.3, min_avg_pnl: -1e-7 } } })
+    render(<LLMLaunchPreflight />)
+    expect(screen.getByText('PF Cribado ≥ 0,0000001 (experimento); aprobación Replay PF ≥ 0,3')).toBeInTheDocument()
+    expect(screen.getByText('PnL promedio por trade').nextElementSibling).toHaveTextContent(/^-0,0000001$/)
   })
 
   it('keeps older preflight reports compatible', () => {

@@ -26,7 +26,10 @@ export default function LLMFunnel({ funnel }: { funnel?: any }) {
   return (
     <section aria-label="Embudo de iteraciones" className="bg-panel"
       style={{ border: '1px solid var(--color-border-row)', borderRadius: 10, padding: '8px 12px', fontFamily: 'monospace', color: 'var(--color-text)' }}>
-      <div style={{ color: 'var(--color-text-secondary)', fontSize: 11, marginBottom: 4 }}>Embudo de iteraciones · <span>% sobre etapa anterior</span></div>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: 11, marginBottom: 4 }}>
+        Embudo de iteraciones · <span>Barra: % de entradas de la primera etapa principal</span> · <span>% sobre etapa anterior</span>
+        <div>Etapas principales: sin abstención. Base inicial ausente o ≤ 0: barra 0; entradas ausentes: barra 0; barra limitada a 0–100%. Primera etapa, abstención, entradas ausentes o base anterior ausente o ≤ 0: —.</div>
+      </div>
       <table style={{ borderCollapse: 'collapse' }}>
         <tbody>
           {funnel.stages.map((s: any) => (
@@ -35,7 +38,7 @@ export default function LLMFunnel({ funnel }: { funnel?: any }) {
                 {STAGE_LABELS[s.stage] || s.stage}
               </th>
               <td style={cell}>{s.entered} entran</td>
-              <td style={{ ...cell, minWidth: 75 }}><div style={{ background: 'var(--color-border)', height: 5 }}><div style={{ height: '100%', background: 'var(--color-focus-ring)', width: `${typeof first === 'number' && first > 0 && typeof s.entered === 'number' ? Math.min(100, Math.max(0, s.entered / first * 100)) : 0}%` }} /></div></td>
+              <td style={{ ...cell, minWidth: 75 }}><div style={{ background: 'var(--color-border)', height: 5 }}><div data-funnel-bar style={{ height: '100%', background: 'var(--color-focus-ring)', width: `${typeof first === 'number' && first > 0 && typeof s.entered === 'number' ? Math.min(100, Math.max(0, s.entered / first * 100)) : 0}%` }} /></div></td>
               <td style={cell}>{s.stage !== 'abstention' && primaryStages.indexOf(s) > 0 && primaryStages[primaryStages.indexOf(s) - 1].entered > 0 && typeof s.entered === 'number' ? `${formatNumber(s.entered / primaryStages[primaryStages.indexOf(s) - 1].entered * 100, 1)}%` : '—'}</td>
               <td style={{ ...cell, color: 'var(--color-text-secondary)' }}>{s.rejected} rechazadas</td>
             </tr>

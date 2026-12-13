@@ -41,21 +41,35 @@ export function ScreeningGateControls() {
 const num = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
   ? formatNumber(value, 4).replace(/,?0+$/, '') : '—'
 
+// Use the shortest round-trippable decimal representation, including for exponential notation.
+const preciseThreshold = (value: unknown) => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+  const [mantissa, exponent = '0'] = String(value).split('e')
+  const negative = mantissa.startsWith('-')
+  const unsigned = negative ? mantissa.slice(1) : mantissa
+  const [whole, fraction = ''] = unsigned.split('.')
+  const digits = whole + fraction
+  const point = whole.length + Number(exponent)
+  const integer = point <= 0 ? '0' : digits.slice(0, point).padEnd(point, '0')
+  const decimal = point <= 0 ? '0'.repeat(-point) + digits : digits.slice(point)
+  return `${negative ? '-' : ''}${integer.replace(/\B(?=(\d{3})+(?!\d))/g, '.')}${decimal ? `,${decimal}` : ''}`
+}
+
 /** Effective LLM fitness thresholds (iterator defaults merged), as the approximate Cribado prefilter applies them. */
 function EffectiveFitnessTargets({ targets, prefilterMinPf }: { targets: Record<string, unknown>; prefilterMinPf?: number }) {
   const rows: [string, string][] = [
-    ...(prefilterMinPf == null ? [['Profit Factor mínimo', num(targets.min_pf)] as [string, string]] : []),
+    ...(prefilterMinPf == null ? [['Profit Factor mínimo', preciseThreshold(targets.min_pf)] as [string, string]] : []),
     ['Drawdown máximo %', num(targets.max_dd)],
     ['Trades mínimos', num(targets.min_trades)],
     ['Win Rate mínimo %', num(targets.min_win_rate)],
     ['Pérdidas consecutivas máx.', num(targets.max_consec_loss)],
-    ['PnL promedio por trade', targets.min_avg_pnl_enabled === false ? 'desactivado' : num(targets.min_avg_pnl)],
+    ['PnL promedio por trade', targets.min_avg_pnl_enabled === false ? 'desactivado' : preciseThreshold(targets.min_avg_pnl)],
     ['Estancamiento máximo %', num(targets.max_stagnation)],
     ['Payout mínimo', num(targets.min_payout)],
   ]
   return <div role="group" aria-label="Prefiltro financiero efectivo">
     <p>Prefiltro financiero efectivo (métricas aproximadas de Cribado, no aprueba). Solo descarta candidatas; la aprobación sale de un fresh Replay Nautilus.</p>
-    {prefilterMinPf != null && <p>PF Cribado ≥ {num(prefilterMinPf)} (experimento); aprobación Replay PF ≥ {num(targets.min_pf)}</p>}
+    {prefilterMinPf != null && <p>PF Cribado ≥ {preciseThreshold(prefilterMinPf)} (experimento); aprobación Replay PF ≥ {preciseThreshold(targets.min_pf)}</p>}
     <dl style={{ display: 'grid', gridTemplateColumns: 'auto auto', gap: '2px 12px', margin: 0 }}>
       {rows.map(([label, value]) => <div key={label} style={{ display: 'contents' }}>
         <dt>{label}</dt><dd style={{ margin: 0 }}>{value}</dd>

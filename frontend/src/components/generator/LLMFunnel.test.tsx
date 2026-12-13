@@ -13,6 +13,35 @@ it('shows ratios from received stages and the screening rejection total', () => 
   expect(screen.getByText(/Total: 4/)).toBeInTheDocument()
 })
 
+it('distinguishes bar extent from the percentage over the previous stage', () => {
+  render(<LLMFunnel funnel={{ candidates: 1, stages: [
+    { stage: 'llm_response', entered: 10, rejected: 2 },
+    { stage: 'parse', entered: 8, rejected: 0 },
+    { stage: 'validation', entered: 8, rejected: 0 },
+  ] }} />)
+  expect(screen.getByText('Barra: % de entradas de la primera etapa principal')).toBeInTheDocument()
+  expect(screen.getByText('% sobre etapa anterior')).toBeInTheDocument()
+  const row = screen.getByText('Validación').closest('tr')!
+  expect(row).toHaveTextContent('100,0%')
+  expect(row.querySelector('[data-funnel-bar]')).toHaveStyle({ width: '80%' })
+})
+
+it('explains unavailable bases and preserves zero and negative handling', () => {
+  const { rerender } = render(<LLMFunnel funnel={{ stages: [
+    { stage: 'parse', entered: 0, rejected: 0 },
+    { stage: 'validation', entered: -2, rejected: 0 },
+  ] }} />)
+  expect(screen.getByText(/Base inicial ausente o ≤ 0: barra 0/)).toBeInTheDocument()
+  expect(screen.getByText('Validación').closest('tr')).toHaveTextContent('—')
+  expect(screen.getByText('Validación').closest('tr')!.querySelector('[data-funnel-bar]')).toHaveStyle({ width: '0%' })
+  rerender(<LLMFunnel funnel={{ stages: [
+    { stage: 'parse', entered: 10, rejected: 0 },
+    { stage: 'validation', entered: -2, rejected: 0 },
+  ] }} />)
+  expect(screen.getByText('Validación').closest('tr')).toHaveTextContent('-20,0%')
+  expect(screen.getByText('Validación').closest('tr')!.querySelector('[data-funnel-bar]')).toHaveStyle({ width: '0%' })
+})
+
 it('labels abstentions separately from parse failures', () => {
   render(<LLMFunnel funnel={{ candidates: 0, stages: [
     { stage: 'abstention', entered: 2, rejected: 2 },
