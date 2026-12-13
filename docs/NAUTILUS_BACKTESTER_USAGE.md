@@ -1046,6 +1046,15 @@ Expected:
 - `native_fills_count >= 1` when trades occur.
 - `result_class=VALIDATED` if gates passed, otherwise `EXPERIMENTAL` for untested gates; failed gates should block.
 
+The `--parity-report` compat baseline replays the full inclusive UTC `--from` to
+`--to` window, including preroll. Its timeout is `max(3600, 600 × replay days)`
+seconds (21 days: 12,600 seconds). Set the process environment variable
+`RTB_PARITY_BASELINE_TIMEOUT_S` to a positive finite number of seconds to override
+that budget; invalid values are ignored with a warning. The selected timeout is
+logged. On timeout, `subprocess.run` kills and waits for its direct child, and the
+baseline is reported as failed, not passed; the existing parity gate remains
+fail-closed. Host load can still require a larger operator-set budget.
+
 ### 7. Determinism and parity gates
 
 Quick/cache gate:
