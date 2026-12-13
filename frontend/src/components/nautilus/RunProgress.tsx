@@ -116,7 +116,7 @@ export default function RunProgress({ status }: RunProgressProps) {
       </div>
 
       {status.status_message && (
-        <div style={{ color: 'var(--color-text-secondary)', fontSize: 10, marginTop: 3 }}>
+        <div style={{ color: 'var(--color-info)', fontSize: 10, marginTop: 3 }}>
           {status.status_message}
         </div>
       )}

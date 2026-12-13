@@ -152,7 +152,7 @@ export default function RunHistory({
                       padding: '1px 5px',
                       borderRadius: 3,
                       border: `1px solid ${CLASS_TONE[rc] || 'var(--color-border)'}`,
-                      color: CLASS_TONE[rc] || 'var(--color-text-secondary)',
+                      color: CLASS_TONE[rc] || 'var(--color-neutral)',
                       fontSize: 9,
                       fontWeight: 'bold',
                       letterSpacing: '0.05em',

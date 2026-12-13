@@ -88,16 +88,16 @@ export default function PaperSessionPicker({ selectedSessionId, onSelectId, onTr
 
 const S: Record<string, CSSProperties> = {
   wrap: { display: 'flex', flexDirection: 'column', gap: 4, fontFamily: 'monospace', fontSize: 11 },
-  label: { color: '#6b7280', fontSize: 10, letterSpacing: '0.08em' },
+  label: { color: 'var(--color-text-muted)', fontSize: 10, letterSpacing: '0.08em' },
   select: {
-    background: '#0d1320',
-    border: '1px solid #1e293b',
+    background: 'var(--color-panel-alt)',
+    border: '1px solid var(--color-border)',
     borderRadius: 4,
-    color: '#e2e8f0',
+    color: 'var(--color-text)',
     fontFamily: 'monospace',
     fontSize: 12,
     padding: '5px 8px',
   },
-  hint: { color: '#64748b', fontSize: 11, fontFamily: 'monospace' },
-  empty: { color: '#4b5563', fontSize: 11, fontFamily: 'monospace', padding: '8px 0' },
+  hint: { color: 'var(--color-text-muted)', fontSize: 11, fontFamily: 'monospace' },
+  empty: { color: 'var(--color-text-muted)', fontSize: 11, fontFamily: 'monospace', padding: '8px 0' },
 }

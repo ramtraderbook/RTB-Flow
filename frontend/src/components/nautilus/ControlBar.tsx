@@ -31,14 +31,14 @@ interface ControlBarProps {
 }
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   borderRadius: 6,
   padding: '10px 14px',
 }
 
 const INPUT = {
-  background: '#0a0f1a',
-  border: '1px solid #334155',
+  background: 'var(--color-bg)',
+  border: '1px solid var(--color-border-strong)',
   borderRadius: 4,
   fontFamily: 'monospace',
   fontSize: 12,

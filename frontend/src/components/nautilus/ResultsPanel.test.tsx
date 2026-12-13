@@ -38,6 +38,11 @@ function makeResult(resultClass: ResultClass): RunResult {
 }
 
 describe('ResultsPanel — SCREENING', () => {
+  it('uses the informational data colour for compat execution', () => {
+    render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)
+    expect(screen.getByText('compat_fixed_slippage').style.color).toBe('var(--color-info)')
+  })
+
   it('suppresses the PnL tiles and shows the promote CTA', () => {
     const onPromote = vi.fn()
     render(<ResultsPanel result={makeResult('SCREENING')} onPromote={onPromote} />)
@@ -70,7 +75,7 @@ describe('ResultsPanel — VALIDATED', () => {
 // FIX-2: the BY EXIT REASON / BY MARKET MODE tables must NOT render Cribado PnL as
 // profitable-and-real. Their PnL and win-rate cells suppress when SCREENING.
 describe('ResultsPanel — SCREENING breakdown suppression', () => {
-  it('marks breakdown PnL/win cells as not meaningful and neutral (not colored)', () => {
+  it('marks breakdown PnL/win cells as not meaningful and informational', () => {
     render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)
 
     // Every suppressed breakdown cell carries the n/m marker (title="not meaningful").
@@ -79,9 +84,9 @@ describe('ResultsPanel — SCREENING breakdown suppression', () => {
     expect(markers.length).toBe(12)
 
     // A positive breakdown PnL (60) must not be colored positive/negative — its cell
-    // is neutral. Grab the cell holding the +60 value and assert its color token.
+    // is informational. Grab a suppressed cell and assert its color token.
     const cell = screen.getAllByText('n/m')[0].closest('td') as HTMLTableCellElement
-    expect(cell.style.color).toContain('neutral')
+    expect(cell.style.color).toBe('var(--color-info)')
   })
 
   it('a VALIDATED breakdown keeps colored, non-suppressed cells', () => {

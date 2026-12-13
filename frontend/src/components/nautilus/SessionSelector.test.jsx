@@ -159,13 +159,11 @@ describe('SessionSelector', () => {
         isLoading={false}
       />
     )
-    // The selected row has a non-transparent background style; jsdom serializes
-    // hex colours to rgb so check for the rgb equivalent of #1e293b.
+    // The selected row uses the Neural selection surface.
     const rows = container.querySelectorAll('[role="button"]')
     expect(rows.length).toBe(2)
     const selectedStyle = rows[0].getAttribute('style') ?? ''
-    // rgb(30, 41, 59) === #1e293b — the selected row background
-    expect(selectedStyle).toContain('rgb(30, 41, 59)')
+    expect(selectedStyle).toContain('var(--color-panel)')
   })
 
   it('sorts running sessions before halted and offline', () => {

@@ -34,13 +34,13 @@ import { formatNumber, formatUSD, formatRelativeAge } from '../../utils/format'
 // ── Shared styles ──────────────────────────────────────────────────────────────
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   border: '1px solid var(--color-border)',
   borderRadius: 6,
   padding: '12px 14px',
 }
 
-const LABEL = { color: '#64748b', fontSize: 11, fontFamily: 'monospace', letterSpacing: '0.06em' }
+const LABEL = { color: 'var(--color-text-muted)', fontSize: 11, fontFamily: 'monospace', letterSpacing: '0.06em' }
 const VALUE = { color: 'var(--color-fg)', fontSize: 13, fontFamily: 'monospace', fontWeight: 600 }
 
 function fmtUptime(s: any) {
@@ -282,15 +282,15 @@ function fmtIndicator(key: string, val: any) {
 }
 
 function indicatorColor(key: string, val: any) {
-  if (val === null || val === undefined || typeof val === 'string') return '#e2e8f0'
+  if (val === null || val === undefined || typeof val === 'string') return 'var(--color-text)'
   const n = parseFloat(val)
-  if (isNaN(n)) return '#e2e8f0'
+  if (isNaN(n)) return 'var(--color-text)'
   if (key.startsWith('cvd') || key.startsWith('delta')) return n >= 0 ? '#22c55e' : '#f43f5e'
   if (key.startsWith('rsi')) {
     if (n >= 70) return '#f43f5e'
     if (n <= 30) return '#22c55e'
   }
-  return '#e2e8f0'
+  return 'var(--color-text)'
 }
 
 function IndicatorsGrid({ state }: { state: any }) {
@@ -310,7 +310,7 @@ function IndicatorsGrid({ state }: { state: any }) {
           const display = fmtIndicator(key, raw)
           const color = indicatorColor(key, raw)
           return (
-            <div key={key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '3px 0', borderBottom: '1px solid #0f172a' }}>
+            <div key={key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '3px 0', borderBottom: '1px solid var(--color-border-row)' }}>
               <span style={{ ...LABEL, fontSize: 10 }}>{INDICATOR_LABELS[key]}</span>
               <span style={{ fontFamily: 'monospace', fontSize: 12, fontWeight: 600, color }}>{display}</span>
             </div>
@@ -354,7 +354,7 @@ function BottomTabs({ state }: { state: any }) {
     fontFamily: 'monospace',
     fontSize: 11,
     fontWeight: active ? 700 : 400,
-    color: active ? 'var(--color-fg)' : '#64748b',
+    color: active ? 'var(--color-fg)' : 'var(--color-text-muted)',
     background: active ? 'var(--color-border)' : 'transparent',
     border: 'none',
     borderRadius: '4px 4px 0 0',
@@ -371,7 +371,7 @@ function BottomTabs({ state }: { state: any }) {
         display: 'flex',
         padding: '0 12px',
         gap: 4,
-        background: '#0a0f1a',
+        background: 'var(--color-bg)',
         borderRadius: '6px 6px 0 0',
       }}>
         <button style={tabStyle(activeTab === 'trades', tradeFlash)} onClick={() => setActiveTab('trades')}>

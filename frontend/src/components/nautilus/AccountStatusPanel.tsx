@@ -28,13 +28,13 @@ import useAccountStatus from '../../hooks/useAccountStatus'
 import { formatUSD } from '../../utils/format'
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   border: '1px solid var(--color-border)',
   borderRadius: 6,
   padding: '12px 14px',
 }
 
-const LABEL = { color: '#64748b', fontSize: 11, fontFamily: 'monospace', letterSpacing: '0.06em' }
+const LABEL = { color: 'var(--color-text-muted)', fontSize: 11, fontFamily: 'monospace', letterSpacing: '0.06em' }
 const VALUE = { color: 'var(--color-fg)', fontSize: 13, fontFamily: 'monospace', fontWeight: 600 }
 
 function fmtAgo(ts: number | null | undefined): string {

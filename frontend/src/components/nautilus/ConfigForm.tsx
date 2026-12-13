@@ -222,7 +222,7 @@ const MONO = 'var(--font-mono)'
 
 const SEV_COLOR: Record<Severity, string> = {
   ok: 'var(--color-positive)',
-  info: 'var(--color-focus-ring)',
+  info: 'var(--color-info)',
   warn: 'var(--color-warning)',
   danger: 'var(--color-negative)',
 }
@@ -297,7 +297,7 @@ function Callout({
       ? 'var(--color-negative)'
       : tone === 'warn'
         ? 'var(--color-warning)'
-        : 'var(--color-focus-ring)'
+        : 'var(--color-info)'
   return (
     <div
       style={{

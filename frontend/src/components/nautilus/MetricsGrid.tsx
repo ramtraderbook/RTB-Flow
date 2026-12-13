@@ -56,7 +56,7 @@ function Tile({ spec, metrics, degraded }: { spec: TileSpec; metrics: Metrics; d
   const { text, positive } = formatValue(metrics[spec.key], spec)
 
   let color: string
-  if (suppressed) color = 'var(--color-neutral)'
+  if (suppressed) color = 'var(--color-info)'
   else if (spec.fixedTone) color = spec.fixedTone
   else if (positive === true) color = 'var(--color-positive)'
   else if (positive === false) color = 'var(--color-negative)'

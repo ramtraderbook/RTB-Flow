@@ -37,7 +37,7 @@ interface ModeSelectorProps {
 }
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   borderRadius: 6,
   padding: '10px 14px',
 }
@@ -115,7 +115,7 @@ export default function ModeSelector({ onModeChange, onLaunch, disabled = false 
       style={{ ...(isReal ? DANGER_CARD : CARD), display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 8 }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <span style={{ color: '#64748b', fontFamily: 'monospace', fontSize: 11, letterSpacing: '0.06em' }}>
+        <span style={{ color: 'var(--color-text-muted)', fontFamily: 'monospace', fontSize: 11, letterSpacing: '0.06em' }}>
           MODE
         </span>
         <button type="button" style={segmentStyle('paper')} onClick={() => selectMode('paper')}>

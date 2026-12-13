@@ -18,14 +18,14 @@ import { useMemo } from 'react'
 // ── Shared styles (matches NautilusLivePanel CARD / LABEL / VALUE) ────────────
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   borderRadius: 6,
   padding: '12px 14px',
   marginBottom: 8,
 }
 
 const LABEL = {
-  color: '#64748b',
+  color: 'var(--color-text-muted)',
   fontSize: 11,
   fontFamily: 'monospace',
   letterSpacing: '0.06em',
@@ -113,8 +113,8 @@ function SessionRow({ session, selected, onSelect }) {
         padding: '8px 10px',
         borderRadius: 4,
         cursor: 'pointer',
-        background: isSelected ? '#1e293b' : 'transparent',
-        border: isSelected ? '1px solid #334155' : '1px solid transparent',
+        background: isSelected ? 'var(--color-panel)' : 'transparent',
+        border: isSelected ? '1px solid var(--color-border-strong)' : '1px solid transparent',
         outline: 'none',
         transition: 'background 0.15s',
         userSelect: 'none',
