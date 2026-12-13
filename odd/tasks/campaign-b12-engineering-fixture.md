@@ -54,7 +54,7 @@ el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana e
 - T17 [done] Correct the single failing paper test fixture and verify the filtered synthetic regression suite within the verified backend scope; no frontend, live or OOS execution. (S5, S6, S14) Fixture commit `bd4b779b`, test-double repair in `111d5f2a`; integrated verification in L55.
 - T18 [done] Run real r4 OOS once and confirm paper refusal by the engineering guard (S15) Risk: item 1 (consumes the single OOS look, irreversible). Evidence: L57.
 - T19 [done] Synthetic end-to-end campaign through APPROVED_FOR_REAL with real gates, no live processes or orders (S15) Risk: item 2/3. Commit: `6fe87c72`; verifier MET after one correction (L57).
-- T15 [in progress] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14) Route: pending; commit: pending.
+- T15 [done] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14, S15) Frontend feature commit `09914df7`; offline Chromium harness commit `1d18f2bb`; evidence in L58.
 
 ## Log
 
@@ -442,3 +442,11 @@ The validated native-bracket `nautilus_trade_fill` Replay used 500 USDT and 5x: 
 On protected copy `paper-guard-probe.db`, the paper guard probe with `--accept-scenarios-caution` evaluated `approved_for_paper`; the trigger aborted with `engineering database refuses paper-or-later advancement`, exit 2. State remained `OOS_PASSED`, with no new gate row or transition (14). Backup `post-oos-step.db` was ok.
 
 T19 synthetic ladder commit `6fe87c72`: verifier MET after one correction. Unsigned/legacy evidence through `execute_library` leaves DB/WAL unchanged; the signed ladder reaches `APPROVED_FOR_REAL`; the mainnet guard refuses with exit 2. Advisory: the low-level driver accepts unsigned testnet manifests only from internal callers, not CLI/API (`driver.py:1238-1246`). T15 is now in progress.
+
+### L58 — Frontend stress presentation
+
+T15 is done: frontend `campaignApi`, `useCampaignData`, `StressPanel`, `CampaignReportPage` and tests are in `09914df7`; the offline Chromium harness is in `1d18f2bb`. Focused Vitest RED: 7 failed, 183 passed; GREEN: 190 passed. Broad campaign and pages: 255 passed after the identity test was updated to assert that the fifth `stress-details` request uses the same encoded IDs. Full frontend Vitest: 155 files, 1412 passed.
+
+Real r4 `stress-details` captured from the protected snapshot returned HTTP 200; snapshot SHA remained unchanged (`c066e4fe...`). Offline Chromium using programmatic Vite at `127.0.0.1:15249`, deny-by-default with websockets and performance blocked: 7/7 unit tests and browser PASS. Screenshot `campaign-r4-stress.png` shows gate PASS versus receipt CAUTION, opt-in Sí, fee_shock 85,24% and slippage_5x 79,70% (project format, no space before %); latency 0/30/80 ms, 133 trades, `bar_close_heuristic`, judged 80 ms. The initial browser failure was a wrong parent expectation of a space before %, not a UI defect.
+
+Open owner decisions: an OOS profitability floor (`OosGate` passes losing OOS); the low-level driver's acceptance of unsigned testnet manifests from internal callers only; RDD remains deferred; and delivery shape for 21072 authored lines across 153 commits. No push.
