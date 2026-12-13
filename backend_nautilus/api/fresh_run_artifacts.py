@@ -668,12 +668,19 @@ def verify_fresh_artifacts(
                     or type(trades) is not int or trades < 0 or count < trades):
                     raise ValueError("native fill count")
                 previous_ts = boundary
+                previous_seq = -1
                 for fill in fills:
                     if (not isinstance(fill, dict) or type(fill.get("ts_ms")) is not int
-                        or fill["ts_ms"] < previous_ts or fill["ts_ms"] >= end_boundary
-                        or fill.get("side") not in ("BUY", "SELL")):
+                        or fill["ts_ms"] <= boundary or fill["ts_ms"] < previous_ts or fill["ts_ms"] >= end_boundary
+                        or fill.get("side") not in ("BUY", "SELL")
+                        or type(fill.get("seq")) is not int or fill["seq"] <= previous_seq
+                        or fill.get("role") not in ("entry", "exit")
+                        or not isinstance(fill.get("client_order_id"), str) or not fill["client_order_id"].strip()):
                         raise ValueError("native fill")
                     previous_ts = fill["ts_ms"]
+                    previous_seq = fill["seq"]
+                if fills and fills[0]["role"] != "entry":
+                    raise ValueError("first fill is not an entry")
                 ledger = metrics.get("entry_signal_observations")
                 if not isinstance(ledger, dict) or not isinstance(ledger.get("observations"), list):
                     raise ValueError("entry observations")
@@ -685,6 +692,22 @@ def verify_fresh_artifacts(
                         or not boundary < observation["timestamp_ms"] < end_boundary
                         or observation.get("side") not in ("LONG", "SHORT")):
                         raise ValueError("entry observation")
+                # Bar-close nanoseconds may project the signal one millisecond
+                # after its fill. A boundary fill cannot be explained this way:
+                # evaluation at the start boundary is explicitly suppressed.
+                if fills:
+                    first = fills[0]
+                    for entry in (fill for fill in fills if fill['role'] == 'entry'
+                                  and fill['ts_ms'] == first['ts_ms']):
+                        side = 'LONG' if entry['side'] == 'BUY' else 'SHORT'
+                        if not any(
+                            obs['side'] == side and (
+                                obs['timestamp_ms'] <= entry['ts_ms']
+                                or (obs['timestamp_ms'] == entry['ts_ms'] + 1
+                                    and obs['timestamp_ms'] % 300_000 == 0)
+                            ) for obs in observations
+                        ):
+                            raise ValueError("first fill lacks a qualifying entry observation")
             except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
                 raise ArtifactVerificationError("invalid Fresh preroll evidence") from exc
         selector = expected_binding.get("selector")

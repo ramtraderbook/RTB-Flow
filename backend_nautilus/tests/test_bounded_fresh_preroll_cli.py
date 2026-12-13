@@ -101,6 +101,52 @@ def test_native_boundary_and_no_flag(replay_fixture):
     assert checks['win_rate']['compat'] == pytest.approx(compat['win_rate'])
 
 
+def test_real_replay_same_millisecond_entry_exit_receipt(replay_fixture, tmp_path):
+    import hashlib
+    import shutil
+    from backend_nautilus.api.fresh_run_artifacts import prepare_fresh_artifacts, verify_fresh_artifacts
+
+    source, _, days = replay_fixture
+    root = tmp_path / 'fixture'
+    shutil.copytree(source / 'data', root / 'data')
+    strategies = root / 'strategies'
+    strategies.mkdir()
+    yaml = YAML.replace('take_profit: {type: rr_ratio, value: 1.0}',
+                        'take_profit: {type: fixed_pct, value: 0.000001}')
+    (strategies / 'probe.yaml').write_text(yaml, encoding='utf-8')
+    shutil.copyfile(source / 'gate.json', root / 'gate.json')
+    offsets = [1000, 299999, 300000, 300000, 300000, 300001, 301000, 601000, 901000, 86399000]
+    prices = [94900., 95000., 95000., 94000., 96000., 94000., 94000., 94000., 94000., 94000.]
+    pd.DataFrame({'timestamp': [START + x for x in offsets], 'price': prices,
+                  'quantity': [.01] * 10, 'is_buyer_maker': [False] * 10}).to_parquet(
+                      root / 'data' / 'btcusdt' / 'aggTrades' / '2026-03-15.parquet', index=False)
+    gate_hash = hashlib.sha256((root / 'gate.json').read_bytes()).hexdigest()
+    binding = {'date_from': '2026-03-15', 'date_to': '2026-03-22',
+               'window_semantics': 'exclusive_end', 'purpose': 'BOUNDED_EXECUTABILITY_FIDELITY',
+               'selector': 'screening-signal-trailing-7d/v1', 'generation_id': 'synthetic',
+               'fidelity_gate_sha256': gate_hash}
+    output = root / 'same_ms'
+    argv = [sys.executable, '-B', str(ROOT / 'scripts/run_backtest_nautilus.py'),
+            '--strategy', 'probe', '--strategies-dir', str(strategies),
+            '--from', '2026-03-01', '--to', '2026-03-21', '--data-dir', str(root / 'data'),
+            '--output', str(output), '--no-funding-settlement', '--signal-start', '2026-03-15']
+    run = prepare_fresh_artifacts(result_root=root, nautilus_run_id='naut_same_ms',
+                                  expected_binding=binding, yaml_content=yaml, argv=argv,
+                                  process_identity={'pid': 0, 'started_at_ns': 1})
+    binding = json.loads((run / 'request.json').read_text(encoding='utf-8'))['expected_binding']
+    metrics = run_replay((root, strategies, days), 'same_ms', '--signal-start', '2026-03-15', artifact_dir=run)
+    fills = metrics['native_fills']
+    assert fills[0]['ts_ms'] == 1773533099999
+    tied = [f for f in fills if f['ts_ms'] == 1773533099999]
+    assert [f['side'] for f in tied] == ['BUY', 'BUY', 'SELL', 'SELL']
+    assert [f['role'] for f in tied] == ['entry', 'entry', 'exit', 'exit']
+    assert all(a['seq'] < b['seq'] for a, b in zip(fills, fills[1:]))
+    assert metrics['entry_signal_observations']['observations'][0] == {'side': 'LONG', 'timestamp_ms': 1773533100000}
+    checkpoints = json.loads((run / 'daily-checkpoints.json').read_text(encoding='utf-8'))
+    assert len(checkpoints[:14]) == 14 and all(c['progress']['observed_trade_count'] == 0 for c in checkpoints[:14])
+    assert verify_fresh_artifacts(run, binding)['accepted'] is True
+
+
 def test_real_replay_receipt_rejects_early_fill(replay_fixture):
     from backend_nautilus.api.fresh_run_artifacts import (
         ArtifactVerificationError, finalize_fresh_artifacts,
@@ -124,6 +170,12 @@ def test_real_replay_receipt_rejects_early_fill(replay_fixture):
     binding = json.loads((run / 'request.json').read_text(encoding='utf-8'))['expected_binding']
     metrics = run_replay(replay_fixture, 'receipt_native', '--signal-start', '2026-03-15', artifact_dir=run)
     assert metrics['result_class'] == 'VALIDATED'
+    first = metrics['native_fills'][0]
+    observations = metrics['entry_signal_observations']['observations']
+    side = 'LONG' if first['side'] == 'BUY' else 'SHORT'
+    assert first['ts_ms'] > START
+    assert any(o['side'] == side and o['timestamp_ms'] <= first['ts_ms'] + 1
+               for o in observations)
     checkpoints = json.loads((run / 'daily-checkpoints.json').read_text(encoding='utf-8'))
     assert [(c['interval_from'], c['interval_to']) for c in checkpoints] == [
         (day, (date.fromisoformat(day) + timedelta(days=1)).isoformat()) for day in days]

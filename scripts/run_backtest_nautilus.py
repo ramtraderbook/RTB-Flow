@@ -271,17 +271,19 @@ from backend_nautilus.api.fresh_run_artifacts import (  # noqa: E402
 self_bind_fresh_process_identity()
 
 
-def _native_fill_evidence(ledger) -> dict:
-    """Export every native fill, including end-of-data close fills."""
+def _native_fill_evidence(ledger, roles) -> dict:
+    """Export callback-ordered fills with submission-time order intent."""
     from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
 
     fills = []
-    for event in sorted(ledger.order_events, key=lambda event: int(event["ts_event"])):
+    for seq, event in enumerate(ledger.order_events, 1):
         direction = YAMLSignalStrategy._native_direction_from_side(event.get("order_side"))
-        if direction is None:
-            raise ValueError("native fill sin lado BUY/SELL")
+        cid = event.get("client_order_id")
+        if direction is None or not cid or roles.get(str(cid)) not in ("entry", "exit"):
+            raise ValueError("native fill sin lado o intención de orden")
         fills.append({"ts_ms": int(event["ts_event"]) // 1_000_000,
-                      "side": "BUY" if direction == "LONG" else "SELL"})
+                      "side": "BUY" if direction == "LONG" else "SELL",
+                      "seq": seq, "client_order_id": str(cid), "role": roles[str(cid)]})
     return {"native_fills": fills, "native_fill_count": len(fills)}
 
 
@@ -3354,6 +3356,7 @@ def main() -> None:
         engine.add_actor(actor)
     if args.signal_start is not None:
         strat.set_signal_start_ms(int(_parse_date(args.signal_start).timestamp() * 1000))
+        strat.set_signal_end_ms(int((_parse_date(args.date_to) + timedelta(days=1)).timestamp() * 1000))
     engine.add_strategy(strat)
 
     use_catalog = args.use_catalog
@@ -3880,7 +3883,7 @@ def main() -> None:
             strategy=strat,
         )
         if args.signal_start is not None:
-            metrics.update(_native_fill_evidence(strat._native_ledger))
+            metrics.update(_native_fill_evidence(strat._native_ledger, strat._fresh_order_roles))
     # F-3 / RA-A-001: compute the MTM-liquidation breach flag HERE — after
     # _annotate_native_execution_metrics populated max_drawdown_abs_mtm (F-2).
     # COARSE heuristic (RA-B-004): compares the intra-trade MTM $ dip against the

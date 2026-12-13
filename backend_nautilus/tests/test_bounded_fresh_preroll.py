@@ -36,6 +36,12 @@ def test_entry_evaluation_starts_after_preroll_bar_close_boundary():
     assert [call.args[0] for call in strategy._evaluate.call_args_list] == [start, start + 300_000]
     assert strategy._accrue_funding.call_count == 4
     assert strategy._check_liquidation.call_count == 4
+    strategy.set_signal_end_ms(start + 600_000)
+    bar.ts_event = (start + 600_000) * 1_000_000
+    strategy.on_bar(bar)
+    assert strategy._evaluate.call_count == 2
+    assert strategy._accrue_funding.call_count == 5
+    assert strategy._check_liquidation.call_count == 5
 
 
 BASE = ["--strategy", "test", "--from", "2026-03-01", "--to", "2026-03-15"]
@@ -92,15 +98,15 @@ def test_native_fill_evidence_preserves_every_ledger_fill_in_order():
     from scripts.run_backtest_nautilus import _native_fill_evidence
 
     ledger = SimpleNamespace(order_events=[
-        {"ts_event": 2_500_000, "order_side": "SELL", "client_order_id": "NATIVE-CLOSE"},
-        {"ts_event": 1_000_000, "order_side": 1},
-        {"ts_event": 2_000_000, "order_side": "OrderSide.SELL"},
+        {"ts_event": 1_000_000, "order_side": 1, "client_order_id": "entry"},
+        {"ts_event": 2_000_000, "order_side": "OrderSide.SELL", "client_order_id": "exit"},
+        {"ts_event": 2_500_000, "order_side": "SELL", "client_order_id": "exit"},
     ])
-    assert _native_fill_evidence(ledger) == {
+    assert _native_fill_evidence(ledger, {"entry": "entry", "exit": "exit"}) == {
         "native_fills": [
-            {"ts_ms": 1, "side": "BUY"},
-            {"ts_ms": 2, "side": "SELL"},
-            {"ts_ms": 2, "side": "SELL"},
+            {"ts_ms": 1, "side": "BUY", "seq": 1, "role": "entry", "client_order_id": "entry"},
+            {"ts_ms": 2, "side": "SELL", "seq": 2, "role": "exit", "client_order_id": "exit"},
+            {"ts_ms": 2, "side": "SELL", "seq": 3, "role": "exit", "client_order_id": "exit"},
         ],
         "native_fill_count": 3,
     }

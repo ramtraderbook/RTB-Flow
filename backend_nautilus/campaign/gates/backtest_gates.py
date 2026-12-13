@@ -690,7 +690,11 @@ class OosGate:
             )
 
         date_from, date_to = payload.get("date_from"), payload.get("date_to")
-        window_matches = date_from == expected_oos_from and date_to == expected_oos_to
+        # A pre-roll replay reports its processing window in date_from, but
+        # does not evaluate entries throughout that window. It is not OOS
+        # full-window evidence, even if the processing dates happen to match.
+        window_matches = (date_from == expected_oos_from and date_to == expected_oos_to
+                          and not any(key in payload for key in ('signal_start', 'preroll_from', 'preroll_days')))
         if not window_matches:
             # El artefacto no corrio sobre la ventana OOS revelada -- nunca
             # se acepta como evidencia OOS (podria ser un artefacto viejo,

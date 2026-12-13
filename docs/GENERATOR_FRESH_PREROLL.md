@@ -28,7 +28,9 @@ indicator pre-roll. The sealed binding remains unchanged; its start becomes
 The replay processes the pre-roll without entries or results, then measures the
 sealed window only. A 5m bar closing exactly at the boundary belongs to pre-roll;
 the first eligible entry evaluation is on a later bar. Compat parity uses the same
-boundary. This increases replay work roughly threefold for
+boundary. Entry evaluation is also suppressed at the exclusive end; exits and
+accounting still run. Campaign OOS gates reject pre-roll metrics as full-window
+evidence. This increases replay work roughly threefold for
 a seven-day holdout.
 
 The Fresh Replay API accepts optional `signal_start` in `YYYY-MM-DD` form at
@@ -41,7 +43,15 @@ and `preroll_days` into the receipt. It requires the complete ordered processed-
 list and one ordered checkpoint per UTC day from pre-roll through the sealed
 window. Each pre-roll checkpoint must report zero observed trades. Native fills
 must be chronological and at or after the sealed start; entry observations must
-be strictly after it, matching the bar-close boundary. Metrics and checkpoints are
+be strictly after it, matching the bar-close boundary. The first native fill must
+be after the boundary and have a direction-matching entry observation no later
+than one millisecond after it, allowing that projection only at a 5-minute
+bar-close timestamp. Each fill carries a strictly increasing callback sequence `seq`, its
+`client_order_id`, and its submission-time `role` (`entry` or `exit`). Timestamp
+and sequence must be chronological; the first fill must be an entry, and each
+entry tied at the first millisecond must have a matching observation. Ordered
+entry and exit fills may share a millisecond. Missing provenance fails closed.
+This is not a complete per-fill causality proof. Metrics and checkpoints are
 content-bound; tampering is rejected. Legacy runs without pre-roll
 retain their existing receipt format.
 
@@ -50,4 +60,5 @@ checks OI filenames for every day from `--from` through `--to`, including pre-ro
 a missing OI day demotes the result to `EXPERIMENTAL`, which Fresh verification
 rejects because it is not `VALIDATED`. This filename check is not proof of readable
 contents or actual consumption. Admission checks all 21 days (14 pre-roll plus the
-7-day holdout); missing OI is reported as `Faltan archivos OI del precalentamiento o holdout para Replay: <dates>`.
+7-day holdout), requiring both OI and aggTrades filenames; missing inputs are
+reported before admission. Filename presence does not establish readability.

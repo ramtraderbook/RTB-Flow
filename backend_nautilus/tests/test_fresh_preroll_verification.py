@@ -93,9 +93,10 @@ def _completed_preroll(tmp_path, mutate=None, checkpoint_mutate=None):
         'date_from': '2026-09-08', 'date_to': '2026-09-28',
         'signal_start': '2026-09-22', 'preroll_from': '2026-09-08', 'preroll_days': 14,
         'processed_aggtrade_days_utc': [(start + timedelta(days=i)).isoformat() for i in range(-14, 7)],
-        'native_fills': [{'ts_ms': stamp, 'side': 'BUY'}, {'ts_ms': stamp + 1, 'side': 'SELL'}],
+        'native_fills': [{'ts_ms': stamp + 299999, 'side': 'BUY', 'seq': 1, 'role': 'entry', 'client_order_id': 'entry'},
+                         {'ts_ms': stamp + 300001, 'side': 'SELL', 'seq': 2, 'role': 'exit', 'client_order_id': 'exit'}],
         'native_fill_count': 2,
-        'entry_signal_observations': {'count': 1, 'observations': [{'timestamp_ms': stamp + 1, 'side': 'LONG'}]},
+        'entry_signal_observations': {'count': 1, 'observations': [{'timestamp_ms': stamp + 300000, 'side': 'LONG'}]},
     }
     if mutate:
         mutate(metrics, stamp)
@@ -120,6 +121,74 @@ def test_preroll_rejects_rehashed_bad_checkpoints(tmp_path, mutate):
         verify_fresh_artifacts(run, binding)
 
 
+@pytest.mark.parametrize('kind', ['empty', 'wrong_side', 'too_early', 'boundary'])
+def test_preroll_rejects_unexplained_first_fill(tmp_path, kind):
+    from backend_nautilus.api.fresh_run_artifacts import ArtifactVerificationError, verify_fresh_artifacts
+    def mutate(metrics, stamp):
+        metrics['native_fills'][0]['ts_ms'] = stamp + 1000
+        metrics['native_fills'][1]['ts_ms'] = stamp + 1002
+        obs = metrics['entry_signal_observations']
+        obs['observations'][0]['timestamp_ms'] = stamp + 1001
+        if kind == 'empty':
+            obs.update(count=0, observations=[])
+        elif kind == 'wrong_side':
+            obs['observations'][0]['side'] = 'SHORT'
+        elif kind == 'too_early':
+            metrics['native_fills'][0]['ts_ms'] = stamp + 998
+        else:
+            metrics['native_fills'][0]['ts_ms'] = stamp
+            obs['observations'][0]['timestamp_ms'] = stamp + 1
+    run, binding = _completed_preroll(tmp_path, mutate)
+    with pytest.raises(ArtifactVerificationError):
+        verify_fresh_artifacts(run, binding)
+
+
+@pytest.mark.parametrize('first_side', ['BUY', 'SELL'])
+def test_preroll_rejects_ambiguous_first_fill_ties(tmp_path, first_side):
+    from backend_nautilus.api.fresh_run_artifacts import ArtifactVerificationError, verify_fresh_artifacts
+    def mutate(metrics, stamp):
+        other = 'SELL' if first_side == 'BUY' else 'BUY'
+        metrics['native_fills'] = [{'ts_ms': stamp + 299999, 'side': first_side, 'seq': 1, 'role': 'entry', 'client_order_id': 'one'},
+                                   {'ts_ms': stamp + 299999, 'side': other, 'seq': 2, 'role': 'entry', 'client_order_id': 'two'}]
+        metrics['entry_signal_observations']['observations'][0]['side'] = (
+            'LONG' if first_side == 'BUY' else 'SHORT')
+    run, binding = _completed_preroll(tmp_path, mutate)
+    with pytest.raises(ArtifactVerificationError):
+        verify_fresh_artifacts(run, binding)
+
+
+@pytest.mark.parametrize('first_side', ['BUY', 'SELL'])
+def test_preroll_rejects_hidden_earlier_fill(tmp_path, first_side):
+    from backend_nautilus.api.fresh_run_artifacts import ArtifactVerificationError, verify_fresh_artifacts
+    def mutate(metrics, stamp):
+        other = 'SELL' if first_side == 'BUY' else 'BUY'
+        metrics['native_fills'] = [{'ts_ms': stamp + 299999, 'side': first_side, 'seq': 1, 'role': 'entry', 'client_order_id': 'one'},
+                                   {'ts_ms': stamp + 299998, 'side': other, 'seq': 2, 'role': 'exit', 'client_order_id': 'two'}]
+        metrics['entry_signal_observations']['observations'][0]['side'] = (
+            'LONG' if first_side == 'BUY' else 'SHORT')
+    run, binding = _completed_preroll(tmp_path, mutate)
+    with pytest.raises(ArtifactVerificationError):
+        verify_fresh_artifacts(run, binding)
+
+
+def test_preroll_accepts_same_side_first_fill_tie(tmp_path):
+    from backend_nautilus.api.fresh_run_artifacts import verify_fresh_artifacts
+    def mutate(metrics, stamp):
+        metrics['native_fills'][1].update(ts_ms=stamp + 299999, side='BUY')
+    run, binding = _completed_preroll(tmp_path, mutate)
+    assert verify_fresh_artifacts(run, binding)['accepted'] is True
+
+
+def test_preroll_rejects_non_bar_projection(tmp_path):
+    from backend_nautilus.api.fresh_run_artifacts import ArtifactVerificationError, verify_fresh_artifacts
+    def mutate(metrics, stamp):
+        metrics['native_fills'][0]['ts_ms'] = stamp + 999
+        metrics['entry_signal_observations']['observations'][0]['timestamp_ms'] = stamp + 1000
+    run, binding = _completed_preroll(tmp_path, mutate)
+    with pytest.raises(ArtifactVerificationError):
+        verify_fresh_artifacts(run, binding)
+
+
 def test_preroll_missing_oi_experimental_result_is_rejected(tmp_path):
     from backend_nautilus.api.fresh_run_artifacts import ArtifactVerificationError, verify_fresh_artifacts
     def missing_oi(metrics, _):
@@ -128,6 +197,47 @@ def test_preroll_missing_oi_experimental_result_is_rejected(tmp_path):
         metrics['historical_feed_coverage_validation_status'] = 'WARNING'
     run, binding = _completed_preroll(tmp_path, missing_oi)
     with pytest.raises(ArtifactVerificationError, match='fresh result is not VALIDATED'):
+        verify_fresh_artifacts(run, binding)
+
+
+def test_preroll_accepts_ordered_entry_exit_tie(tmp_path):
+    from backend_nautilus.api.fresh_run_artifacts import verify_fresh_artifacts
+    def mutate(metrics, stamp):
+        metrics['native_fills'] = [
+            {'ts_ms': stamp + 299999, 'side': side, 'seq': seq,
+             'role': role, 'client_order_id': order_id}
+            for seq, (side, role, order_id) in enumerate([
+                ('BUY', 'entry', 'entry-1'), ('BUY', 'entry', 'entry-1'),
+                ('SELL', 'exit', 'exit-1'), ('SELL', 'exit', 'exit-1'),
+            ], 1)
+        ]
+        metrics['native_fill_count'] = 4
+    run, binding = _completed_preroll(tmp_path, mutate)
+    assert verify_fresh_artifacts(run, binding)['accepted'] is True
+
+
+@pytest.mark.parametrize('field', ['seq', 'role', 'client_order_id'])
+def test_preroll_rejects_missing_fill_provenance(tmp_path, field):
+    from backend_nautilus.api.fresh_run_artifacts import ArtifactVerificationError, verify_fresh_artifacts
+    run, binding = _completed_preroll(tmp_path, lambda m, _: m['native_fills'][0].pop(field))
+    with pytest.raises(ArtifactVerificationError):
+        verify_fresh_artifacts(run, binding)
+
+
+@pytest.mark.parametrize('kind', ['exit_first', 'duplicate_seq', 'reordered'])
+def test_preroll_rejects_invalid_fill_order(tmp_path, kind):
+    from backend_nautilus.api.fresh_run_artifacts import ArtifactVerificationError, verify_fresh_artifacts
+    def mutate(metrics, _):
+        fills = metrics['native_fills']
+        if kind == 'exit_first':
+            fills[0]['role'] = 'exit'
+        elif kind == 'duplicate_seq':
+            fills[1]['seq'] = fills[0]['seq']
+        else:
+            fills[0]['ts_ms'] = fills[1]['ts_ms']
+            fills.reverse()
+    run, binding = _completed_preroll(tmp_path, mutate)
+    with pytest.raises(ArtifactVerificationError):
         verify_fresh_artifacts(run, binding)
 
 

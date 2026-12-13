@@ -315,6 +315,7 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_entry: Optional[dict] = None
         self._pending_native_exit: Optional[dict] = None
         self._native_submitted_client_ids: set[str] = set()
+        self._fresh_order_roles: dict[str, str] = {}
         self.native_orphan_fills: List[dict] = []
         # Contador de re-intentos de cierre por rechazo/denegación de orden de salida.
         # Se resetea en on_position_closed y _record_native_partial_close.
@@ -1202,6 +1203,10 @@ class YAMLSignalStrategy(Strategy):
         """Set the holdout boundary; the bar closing at it is pre-roll."""
         self._signal_start_ms = ts_ms
 
+    def set_signal_end_ms(self, ts_ms: int | None) -> None:
+        """Set the exclusive holdout end without suppressing exit handling."""
+        self._signal_end_ms = ts_ms
+
     def on_bar(self, bar: Bar) -> None:
         """Handle bar closes.
 
@@ -1397,9 +1402,10 @@ class YAMLSignalStrategy(Strategy):
             self._check_liquidation(float(bar.low), float(bar.high))
 
             signal_start = getattr(self, "_signal_start_ms", None)
+            signal_end = getattr(self, "_signal_end_ms", None)
             if not self._liq_halt_fired_this_bar and (
                 signal_start is None or bar.ts_event > signal_start * 1_000_000
-            ):
+            ) and (signal_end is None or bar.ts_event < signal_end * 1_000_000):
                 self._evaluate(now_ms)
             # else: Post-Halt Order Suppression — no new-entry evaluation on
             # the bar a liquidation halt just fired.
@@ -2077,6 +2083,7 @@ class YAMLSignalStrategy(Strategy):
                 tags=["RTB-LEG:entry"],
             )
             self._record_submitted_client_order_id(order)
+            self._record_fresh_order_role(order, "entry")
             self.submit_order(order)
         except Exception as exc:
             logger.warning(
@@ -2509,6 +2516,7 @@ class YAMLSignalStrategy(Strategy):
                     tags=["RTB-LEG:stop_loss"],
                 )
                 try:
+                    self._record_fresh_order_role(sl, "exit")
                     self.submit_order(sl)
                     self._bracket_sl_id = sl.client_order_id
                     self._record_submitted_client_order_id(sl)
@@ -2537,6 +2545,7 @@ class YAMLSignalStrategy(Strategy):
                     tags=["RTB-LEG:take_profit_1"],
                 )
                 try:
+                    self._record_fresh_order_role(tp1, "exit")
                     self.submit_order(tp1)
                     self._bracket_tp1_id = tp1.client_order_id
                     self._record_submitted_client_order_id(tp1)
@@ -2570,6 +2579,7 @@ class YAMLSignalStrategy(Strategy):
                         tags=["RTB-LEG:take_profit_2"],
                     )
                     try:
+                        self._record_fresh_order_role(tp2, "exit")
                         self.submit_order(tp2)
                         self._bracket_tp2_id = tp2.client_order_id
                         self._record_submitted_client_order_id(tp2)
@@ -3069,6 +3079,7 @@ class YAMLSignalStrategy(Strategy):
                 tags=[f"RTB-LEG:exit:{exit_signal.reason}"],
             )
             self._record_submitted_client_order_id(order)
+            self._record_fresh_order_role(order, "exit")
             # P3: stamp exit_client_order_id ONLY AFTER submit_order() succeeds.
             # If submit_order() raises, the order never reached the venue (or its
             # fate is unresolved) — stamping first would poison the pending dict
@@ -3712,6 +3723,7 @@ class YAMLSignalStrategy(Strategy):
             return
         self._native_compensating_close_ids.add(str(order.client_order_id))
         self._record_submitted_client_order_id(order)
+        self._record_fresh_order_role(order, "exit")
         self._native_overfill_flatten_in_flight = True
         try:
             self.submit_order(order)
@@ -4939,6 +4951,7 @@ class YAMLSignalStrategy(Strategy):
                 tags=[f"RTB-LEG:exit:{pending.get('reason')}"],
             )
             self._record_submitted_client_order_id(order)
+            self._record_fresh_order_role(order, "exit")
             # REDESIGN: re-stamp exit_client_order_id to THIS retry's own
             # newly-submitted order, so a SUBSEQUENT retry (second reject of
             # the same leg) looks up this order's own quantity/filled_qty —
@@ -5501,6 +5514,23 @@ class YAMLSignalStrategy(Strategy):
             if entry_f > 0.0:
                 return entry_f
         return None
+
+    def _record_fresh_order_role(self, order: Any, role: str) -> None:
+        if getattr(self, "_signal_start_ms", None) is not None:
+            cid = getattr(order, "client_order_id", None)
+            if cid is not None:
+                self._fresh_order_roles[str(cid)] = role
+
+    def on_order_submitted(self, event: Any) -> None:
+        """Capture intent of framework-created reduce-only close orders."""
+        if getattr(self, "_signal_start_ms", None) is None:
+            return
+        cid = getattr(event, "client_order_id", None)
+        if cid is None or str(cid) in self._fresh_order_roles:
+            return
+        order = self.cache.order(cid)
+        if order is not None and order.is_reduce_only:
+            self._record_fresh_order_role(order, "exit")
 
     def _record_submitted_client_order_id(self, order: Any) -> None:
         for attr in ("client_order_id", "client_order_id_str"):
@@ -6267,6 +6297,7 @@ class YAMLSignalStrategy(Strategy):
                 self._native_liquidated_position_id = closing_position_id
                 self._native_compensating_close_ids.add(cid)
                 self._record_submitted_client_order_id(order)
+                self._record_fresh_order_role(order, "exit")
                 try:
                     self.submit_order(order)
                 except Exception as exc:  # pragma: no cover - defensive
