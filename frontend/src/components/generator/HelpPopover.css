@@ -1,0 +1,38 @@
+.gen-help-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  cursor: pointer;
+  vertical-align: middle;
+}
+.gen-help-trigger:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
+}
+.gen-help-popover {
+  position: fixed;
+  z-index: 100000;
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface-2);
+  color: var(--color-text);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .4);
+  font: 12px/1.45 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+.gen-help-popover p { margin: 0 0 8px; }
+.gen-help-popover p:last-child { margin-bottom: 0; }
