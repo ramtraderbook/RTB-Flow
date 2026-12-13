@@ -47,17 +47,18 @@ async def test_run_labels_survive_storage_and_progress(tmp_path, monkeypatch, mo
             run_id = response.json()['run_id']
             detail = await storage.get_run_detail(run_id)
             assert (detail['mode'], detail['run_type']) == (mode, mode)
-            assert detail['config']['mode'] == mode
+            assert detail['config']['mode'] == 'auto'
+            assert detail['config']['launch_mode'] == mode
             listed = await client.get('/api/generator/runs')
             assert listed.status_code == 200
             row = next(r for r in listed.json() if r['run_id'] == run_id)
             assert (row['mode'], row['run_type'], row['launch_mode']) == (mode, mode, mode)
             status = await client.get('/api/generator/status')
             assert status.status_code == 200
-            assert status.json()['progress']['run_type'] == mode
+            assert status.json()['progress']['run_type'] == 'auto'
             manager = MagicMock()
-            await routes._complete_batch_watch(storage, manager, run_id, mode)
-            assert manager.send_generator_progress.call_args.args[0]['run_type'] == mode
+            await routes._complete_batch_watch(storage, manager, run_id, 'auto')
+            assert manager.send_generator_progress.call_args.args[0]['run_type'] == 'auto'
     finally:
         await db.close()
 

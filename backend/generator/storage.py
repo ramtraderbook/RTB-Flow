@@ -3421,7 +3421,7 @@ class GeneratorStorage:
                     config = json.loads(raw_config or "{}")
                 except (TypeError, ValueError):
                     config = {}
-                launch_mode = config.get("mode") if isinstance(config, dict) else None
+                launch_mode = config.get("launch_mode", config.get("mode")) if isinstance(config, dict) else None
                 d["launch_mode"] = launch_mode if launch_mode in ("auto", "manual") else None
                 # Defaults seguros para filas antiguas
                 if d.get("run_type") is None:
