@@ -1,3 +1,5 @@
+import HelpPopover from '../../HelpPopover'
+
 export default function SizingSection({ c, setCombinator, S , count }: any) {
   return <section className="gen-form-section" aria-label="Tamaño de posición">
     <h2 className="gen-section-title">Tamaño de posición <span className="gen-group-count">{count}</span></h2>
@@ -52,15 +54,10 @@ export default function SizingSection({ c, setCombinator, S , count }: any) {
           {c.sizing_mode === 'fixed_usd' && (
             <div style={S.row}>
               <div style={{ ...S.col, maxWidth: 140 }}>
-                <div style={S.label}>MONTO FIJO (USDT)</div>
+                <div style={S.label}>MONTO FIJO (USDT) <HelpPopover label="Ayuda: Monto fijo AUTO"><span style={{ color: '#6b7280', fontSize: 11 }}>Monto fijo por operación independiente del capital total</span></HelpPopover></div>
                 <input aria-label="Monto fijo AUTO" type="number" step={10} min={1} style={S.input}
                   value={c.fixed_usd_amount}
                   onChange={(e) => setCombinator({ fixed_usd_amount: +e.target.value })} />
-              </div>
-              <div style={{ ...S.col, display: 'flex', alignItems: 'flex-end', paddingBottom: 2 }}>
-                <span style={{ color: '#6b7280', fontSize: 11 }}>
-                  Monto fijo por operación independiente del capital total
-                </span>
               </div>
             </div>
           )}

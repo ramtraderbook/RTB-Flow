@@ -1,6 +1,14 @@
+import HelpPopover from '../../HelpPopover'
+
 export default function UniverseSection({ c, setCombinator, handleModuleToggle, hasRequiredModules, S , count }: any) {
   return <section className="gen-form-section" aria-label="Universo de indicadores">
-    <h2 className="gen-section-title">Universo de indicadores <span className="gen-group-count">{count}</span></h2>
+    <h2 className="gen-section-title">Universo de indicadores {c.modules.includes('general') && !c.modules.includes('orderflow') && (
+      <HelpPopover label="Ayuda: Universo de indicadores">
+        <div style={{ background: '#0f172a', border: '1px solid #1e3a5f', borderRadius: 4, padding: '5px 8px', fontSize: 11, color: '#60a5fa', marginBottom: 8 }}>
+          ℹ Solo General activo — triggers disponibles: VWAP tap, Volume Profile, breakouts de niveles, OI flush, volumen inusual. Las señales son menos frecuentes que con Order Flow. Aumenta el rango de fechas si obtenés pocos trades.
+        </div>
+      </HelpPopover>
+    )} <span className="gen-group-count">{count}</span></h2>
           {/* Módulos */}
           <div style={S.section}>MODULOS</div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 8 }}>
@@ -34,21 +42,6 @@ export default function UniverseSection({ c, setCombinator, handleModuleToggle, 
               ⚠ Selecciona al menos General o Order Flow — sin módulos con indicadores required no se pueden generar estrategias.
             </div>
           )}
-          {/* Info: General solo — menos señales pero funciona */}
-          {c.modules.includes('general') && !c.modules.includes('orderflow') && (
-            <div style={{
-              background: '#0f172a',
-              border: '1px solid #1e3a5f',
-              borderRadius: 4,
-              padding: '5px 8px',
-              fontSize: 11,
-              color: '#60a5fa',
-              marginBottom: 8,
-            }}>
-              ℹ Solo General activo — triggers disponibles: VWAP tap, Volume Profile, breakouts de niveles, OI flush, volumen inusual. Las señales son menos frecuentes que con Order Flow. Aumenta el rango de fechas si obtenés pocos trades.
-            </div>
-          )}
-
           {/* Num indicadores + Dirección */}
           <div style={S.row}>
             <div style={S.col}>
