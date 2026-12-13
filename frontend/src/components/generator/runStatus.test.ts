@@ -1,5 +1,19 @@
 import { describe, expect, it } from 'vitest'
-import { resolveRunStatus } from './runStatus'
+import { milestoneReasonLabel, resolveRunStatus } from './runStatus'
+
+describe('milestoneReasonLabel', () => {
+  it.each([
+    ['bounded_preflight_rejected', 'prevalidación acotada rechazada'],
+    ['empty_shortlist', 'sin candidatas en la lista corta'],
+    ['shortlist_exhausted', 'lista corta agotada (ninguna pasó el Replay)'],
+    ['missing_signal_ledger', 'sin registro de señales'],
+    ['insufficient_distinct_canonical_yamls', 'YAML canónicos distintos insuficientes'],
+    ['generator_error', 'error del generador'],
+    ['fidelity_gates_stale', 'controles de fidelidad desactualizados'],
+    ['validation_retries_exhausted', 'reintentos de validación agotados'],
+    ['FUTURE_REASON', 'motivo no reconocido'],
+  ])('translates %s', (reason, label) => expect(milestoneReasonLabel(reason)).toBe(label))
+})
 
 describe('resolveRunStatus', () => {
   it.each([

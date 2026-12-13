@@ -2,6 +2,22 @@ export type RunStatusTone = 'info' | 'positive' | 'warning' | 'negative' | 'neut
 type Input = { status?: string | null; milestone_state?: string | null; state?: string | null; active?: boolean | null; completed_at?: string | null; run_type?: string | null }
 type Result = { label: string; tone: RunStatusTone }
 
+const REASONS: Record<string, string> = {
+  repeated_abstention: 'Detenida por abstenciones repetidas del modelo',
+  empty_shortlist: 'sin candidatas en la lista corta',
+  shortlist_exhausted: 'lista corta agotada (ninguna pasó el Replay)',
+  missing_signal_ledger: 'sin registro de señales',
+  bounded_preflight_rejected: 'prevalidación acotada rechazada',
+  insufficient_distinct_canonical_yamls: 'YAML canónicos distintos insuficientes',
+  generator_error: 'error del generador',
+  fidelity_gates_stale: 'controles de fidelidad desactualizados',
+  validation_retries_exhausted: 'reintentos de validación agotados',
+}
+
+export function milestoneReasonLabel(reason: string): string {
+  return REASONS[reason] ?? 'motivo no reconocido'
+}
+
 /** Resolve persisted and live run states without exposing backend enums. */
 export function resolveRunStatus(run: Input): Result {
   const milestone = run.milestone_state ?? run.state

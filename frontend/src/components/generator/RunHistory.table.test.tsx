@@ -19,7 +19,7 @@ it('filters runs, loads a row and compares selected runs without ranking', () =>
   fireEvent.click(screen.getByRole('button', { name: /Historial de Runs/ }))
   expect(screen.getByRole('columnheader', { name: 'Iteraciones' })).toBeInTheDocument()
   expect(screen.getByText('1.234')).toBeInTheDocument()
-  expect(screen.getByTitle('failed')).toHaveTextContent('Fallida')
+  expect(screen.getByTitle('motivo no reconocido')).toHaveTextContent('Fallida')
   fireEvent.click(screen.getByRole('button', { name: 'AUTO' }))
   expect(screen.queryByRole('button', { name: 'b' })).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Todos' }))
@@ -57,7 +57,7 @@ it('shows enriched LLM history with localised state, dates and accessible deleti
   expect(screen.getByText('zen / model-x')).toBeVisible()
   expect(screen.getByText('3 / 10')).toBeVisible()
   expect(screen.getByText('2026-12-10 21:15 UTC')).toBeVisible()
-  expect(screen.getByTitle('accepted')).toHaveTextContent('Validada')
+  expect(screen.getByTitle('motivo no reconocido')).toHaveTextContent('Validada')
   expect(screen.getByRole('button', { name: 'Todos' })).toHaveAttribute('aria-pressed', 'true')
   fireEvent.click(screen.getByRole('button', { name: 'Eliminar corrida m' }))
   fireEvent.click(screen.getByRole('button', { name: 'Confirmar eliminación m' }))
@@ -136,7 +136,7 @@ it('renders available LLM and AUTO stage counts and marks unavailable counts', (
 })
 
 it('translates in_progress in history, filters and comparison', () => {
-  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), llmHistory: [], runHistory: [
+  useGeneratorStore.setState({ ...initial, runId: 'active', status: 'generating', loadHistory: vi.fn(), llmHistory: [], runHistory: [
     { run_id: 'active', run_type: 'llm', status: 'in_progress' },
     { run_id: 'done', run_type: 'auto', status: 'completed' },
   ] }, true)

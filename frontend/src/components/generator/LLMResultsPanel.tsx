@@ -15,28 +15,17 @@ import MilestoneFunnel from './MilestoneFunnel'
 import ProgressPanel from './ProgressPanel'
 import LiveKpis, { resolveLiveCost, terminalElapsed } from './live/LiveKpis'
 import { formatNumber } from '../../utils/format'
-import { resolveRunStatus } from './runStatus'
+import { milestoneReasonLabel, resolveRunStatus } from './runStatus'
+export { milestoneReasonLabel } from './runStatus'
 import './LLMResultsPanel.css'
-
-// Why a milestone ended without a validated candidate (GET /llm/milestones/{run_id}).
-const MILESTONE_REASON_LABELS: Record<string, string> = {
-  repeated_abstention: 'Detenida por abstenciones repetidas del modelo',
-  empty_shortlist: 'sin candidatas en la lista corta',
-  shortlist_exhausted: 'lista corta agotada (ninguna pasó el Replay)',
-  missing_signal_ledger: 'sin registro de señales',
-}
-
-export function milestoneReasonLabel(reason: string): string {
-  return MILESTONE_REASON_LABELS[reason] ?? reason
-}
 
 function milestoneEndOf(data: { terminal_reason?: unknown; attempts?: unknown }): { reason: string | null; lastRejection: string | null } {
   const attempts: { status?: unknown; receipt?: { reason?: unknown; error?: unknown } }[] = Array.isArray(data.attempts) ? data.attempts : []
   const rejected = attempts.slice().reverse().find(attempt => attempt?.status === 'REJECTED')
   const receipt = rejected?.receipt
   const lastRejection = receipt?.error === 'MissingSignalLedgerError'
-    ? MILESTONE_REASON_LABELS.missing_signal_ledger
-    : receipt?.reason
+    ? milestoneReasonLabel('missing_signal_ledger')
+    : typeof receipt?.reason === 'string' ? milestoneReasonLabel(receipt.reason) : null
   return {
     reason: typeof data.terminal_reason === 'string' ? data.terminal_reason : null,
     lastRejection: typeof lastRejection === 'string' ? lastRejection : null,
@@ -537,7 +526,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
   const liveCost = resolveLiveCost(currentIterations, runData.total_cost_usd)
   const livePct = typeof liveCount === 'number' && typeof liveMax === 'number' && liveMax > 0 ? Math.max(0, Math.min(100, liveCount / liveMax * 100)) : null
   const active = ACTIVE_STATES.has(status) || status === 'paused'
-  const resolvedStatus = resolveRunStatus({ ...runData, state: runType === 'milestone' ? runStatus?.state : undefined, status, milestone_state: runType === 'milestone' ? (runStatus?.state ?? runData.milestone_state) : undefined, active })
+  const resolvedStatus = resolveRunStatus({ ...runData, state: runType === 'milestone' ? runStatus?.state : undefined, status: active ? status : (runData.status ?? status), milestone_state: runType === 'milestone' ? (runStatus?.state ?? runData.milestone_state) : undefined, active })
   const phase = resolvedStatus.label
   const activityStep = status === 'paused' || TERMINAL_STATES.has(status) ? null : llmActivity?.step
 
