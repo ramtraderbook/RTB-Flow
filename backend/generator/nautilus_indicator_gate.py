@@ -199,7 +199,7 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
     return refs
 
 
-def find_unsupported_nautilus_indicators(yaml_content: str) -> list[str]:
+def find_unsupported_nautilus_indicators(yaml_content: str, max_warmup_days: float | None = None) -> list[str]:
     """Parse strategy YAML and return "module.indicator" strings unsupported by Nautilus Cribado.
 
     Returns an empty list when all referenced indicators are supported.
@@ -223,14 +223,18 @@ def find_unsupported_nautilus_indicators(yaml_content: str) -> list[str]:
 
     seen: set[str] = set()
     for module, indicator in _iter_condition_refs(yaml_dict):
-        if _is_unsupported(module, indicator):
+        days = None
+        if max_warmup_days is not None:
+            from backend.generator.indicator_warmup import required_warmup_days
+            days = required_warmup_days(indicator)
+        if _is_unsupported(module, indicator) or (days is not None and days > max_warmup_days):
             key = f"{module}.{indicator}" if indicator else module
             seen.add(key)
 
     return sorted(seen)
 
 
-def build_unsupported_error_message(unsupported: list[str]) -> str:
+def build_unsupported_error_message(unsupported: list[str], max_warmup_days: float | None = None) -> str:
     """Build a human-readable error message for unsupported Nautilus screening indicators.
 
     Args:
@@ -239,6 +243,16 @@ def build_unsupported_error_message(unsupported: list[str]) -> str:
     Returns:
         Multi-line message naming the offenders and explaining the fix.
     """
+    if max_warmup_days is not None:
+        from backend.generator.indicator_warmup import required_warmup_days
+        details = []
+        for item in unsupported:
+            key = item.split('.', 1)[-1]
+            days = required_warmup_days(key)
+            if days is not None and days > max_warmup_days:
+                details.append(f"{key} requiere {days:g} días; hay {max_warmup_days:g} días disponibles.")
+        if details:
+            return "\n".join(details) + "\n" + build_unsupported_error_message(unsupported)
     indicator_lines = "\n".join(f"  - {s}" for s in unsupported)
     return (
         "This strategy references indicators not supported by Nautilus Cribado (screening cache):\n"

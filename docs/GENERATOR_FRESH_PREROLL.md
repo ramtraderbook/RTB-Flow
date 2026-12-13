@@ -1,5 +1,26 @@
 # Generator bounded Fresh pre-roll
 
+## Warmup guard
+
+Milestone filters its effective catalog and rejects before Cribado any strategy
+referencing a known requirement above the bounded Fresh budget (14 pre-roll +
+7 sealed = 21 days), including optional and exit conditions. Restored catalog
+snapshots are filtered without changing their audit record. Classic and AUTO
+retain their existing behavior. The estimate is a convergence threshold, not a
+guarantee of valid values throughout the sealed window.
+
+| Key | Required days | Within 21 days |
+| --- | ---: | --- |
+| `macd_4h` | 13 | yes |
+| `macd_1D` | 78 | no |
+| `adx_1D` | 84 | no |
+| `ema_1D_50` | 150 | no |
+| `changepoint_prob_4h` | 41.67 | no |
+
+Technical thresholds mirror `technical_actor.py` ADR-0012 convergence bars;
+changepoint uses its 250-bar gate. Unknown families return `None` and remain
+allowed: this guard does not establish their readiness or data availability.
+
 Milestone bounded Fresh requests use 14 calendar days before the sealed window as
 indicator pre-roll. The sealed binding remains unchanged; its start becomes
 `signal_start`, and its exclusive end is converted to the inclusive CLI end.

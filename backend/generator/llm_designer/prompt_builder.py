@@ -1078,7 +1078,12 @@ class PromptBuilder:
         from backend.backtest.indicator_availability import generator_feed_exclusions, generator_feed_family_matches
         excluded = (generator_feed_exclusions(self._data_dir, self._run.date_from, self._run.date_to)
                     if self._data_dir is not None else {})
+        warmup = {}
+        if getattr(self._run, "holdout_window", None) is not None:
+            from backend.generator.indicator_warmup import MAX_BOUNDED_FRESH_WARMUP_DAYS
+            warmup["max_warmup_days"] = MAX_BOUNDED_FRESH_WARMUP_DAYS
         allowed = build_allowed_catalog_from_registry(
+            **warmup,
             registry=self._indicator_registry,
             modules=modules,
             backtest_mode=backtest_mode,
@@ -1112,6 +1117,10 @@ class PromptBuilder:
         from backend.generator.llm_designer.key_exclusions import filter_catalog
         catalog = filter_catalog(self._run.catalog_snapshot.get("allowed_catalog", {}),
                                  (getattr(self._run, "indicator_filters", None) or {}).get("exclude"))
+        if getattr(self._run, "holdout_window", None) is not None:
+            from backend.generator.indicator_warmup import MAX_BOUNDED_FRESH_WARMUP_DAYS
+            from backend.generator.llm_designer.indicator_catalog import filter_catalog_by_warmup
+            catalog = filter_catalog_by_warmup(catalog, max_warmup_days=MAX_BOUNDED_FRESH_WARMUP_DAYS)
         if not self._use_nautilus:
             return catalog
         from backend.generator.nautilus_indicator_gate import is_cribado_supported

@@ -2493,9 +2493,13 @@ class StrategyIterator:
             yaml_dict, allow_unicode=True, default_flow_style=False,
             sort_keys=False, width=120,
         )
-        _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate)
+        _warmup = {}
+        if getattr(self._run, "holdout_window", None) is not None:
+            from backend.generator.indicator_warmup import MAX_BOUNDED_FRESH_WARMUP_DAYS
+            _warmup["max_warmup_days"] = MAX_BOUNDED_FRESH_WARMUP_DAYS
+        _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate, **_warmup)
         if _unsupported_cribado:
-            _gate_msg = build_unsupported_error_message(_unsupported_cribado)
+            _gate_msg = build_unsupported_error_message(_unsupported_cribado, **_warmup)
             logger.warning(
                 "[StrategyIterator] Nautilus Cribado gate rejected iter=%d — "
                 "unsupported indicators: %s",
