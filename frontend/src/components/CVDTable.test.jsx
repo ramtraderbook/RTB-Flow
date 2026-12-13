@@ -15,13 +15,13 @@ describe('CVDTable chrome', () => {
     expect(within(missingRow).getAllByText('—')[0].style.color).toBe('var(--color-text-muted)')
   })
 
-  it('uses a readable negative value and red marker on alternate rows', () => {
+  it('uses semantic red without a marker for negative values on alternate rows', () => {
     useStore.setState({ indicators: { general: {}, depth: {}, orderflow: { cvd_15m: -5 } } })
     render(<CVDTable />)
     const row = screen.getByText('15m').parentElement
     expect(row.style.backgroundColor).toBe('var(--color-row-alt)')
     const value = within(row).getByText('-5,00')
-    expect(value.style.color).toBe('var(--color-text)')
-    expect(value.querySelector('[aria-hidden="true"]').style.color).toBe('rgb(239, 68, 68)')
+    expect(value.style.color).toBe('rgb(239, 68, 68)')
+    expect(value.querySelector('[aria-hidden="true"]')).toBeNull()
   })
 })

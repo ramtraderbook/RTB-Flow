@@ -71,7 +71,7 @@ function intensityStyle(intensity) {
     case 'EXTREME': return { text: 'EXTREMO', color: '#ef4444', bg: 'rgba(239,68,68,0.15)' }
     case 'STRONG':  return { text: 'FUERTE',  color: '#f59e0b', bg: 'rgba(245,158,11,0.12)' }
     case 'NORMAL':  return { text: 'NORMAL',  color: '#94a3b8', bg: 'transparent' }
-    case 'WEAK':    return { text: 'DÉBIL',   color: 'var(--color-text-muted)', bg: 'transparent' }
+    case 'WEAK':    return { text: 'DÉBIL',   color: '#94a3b8', bg: 'transparent' }
     default:        return { text: '—',       color: 'var(--color-text-muted)', bg: 'transparent' }
   }
 }
@@ -81,7 +81,7 @@ function pctColor(val) {
   if (val >= 90) return '#ef4444'
   if (val >= 75) return '#f59e0b'
   if (val >= 50) return '#22d3ee'
-  return 'var(--color-text-muted)'
+  return '#94a3b8'
 }
 
 const WINDOWS = [

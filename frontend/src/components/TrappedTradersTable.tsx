@@ -54,7 +54,7 @@ function fmtPctBadge(val) {
   if (val >= 90) { bg = '#7f1d1d'; color = '#fca5a5' }
   else if (val >= 75) { bg = '#78350f'; color = '#fcd34d' }
   else if (val >= 50) { bg = '#164e63'; color = '#67e8f9' }
-  else { bg = 'var(--color-surface-2)'; color = 'var(--color-text-secondary)' }
+  else { bg = 'var(--color-surface-2)'; color = 'var(--color-neutral)' }
   return (
     <span
       className="inline-flex items-center justify-center rounded px-1.5 py-0.5 text-[10px] font-semibold font-mono"
@@ -70,7 +70,7 @@ function severityBadge(severity) {
   const map = {
     EXTREME: { bg: '#7f1d1d', color: '#fca5a5', border: '#ef4444' },
     STRONG:  { bg: '#78350f', color: '#fcd34d', border: '#f59e0b' },
-    NORMAL:  { bg: 'var(--color-surface-2)', color: 'var(--color-text-secondary)', border: 'var(--color-border)' },
+    NORMAL:  { bg: 'var(--color-surface-2)', color: 'var(--color-neutral)', border: 'var(--color-border)' },
     WEAK:    { bg: 'var(--color-panel)', color: 'var(--color-text-muted)', border: 'var(--color-border-row)' },
   }
   const s = map[severity] || map.NORMAL

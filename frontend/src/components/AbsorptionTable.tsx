@@ -43,7 +43,7 @@ function percentileColor(val) {
   if (val >= 90) return '#ef4444'    // top 10% — señal fuerte
   if (val >= 75) return '#f59e0b'    // top 25% — señal básica (umbral absorción)
   if (val >= 50) return '#94a3b8'    // mitad superior — normal
-  return 'var(--color-text-muted)'                   // mitad inferior — sin interés
+  return '#94a3b8'                   // mitad inferior — sin interés
 }
 
 function streakBadge(count, side) {

@@ -168,8 +168,8 @@ export default function CVDTable() {
                   <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
 
                   {/* CVD value */}
-                  <span className="text-right pr-1" style={{ color: i % 2 === 1 && cvdColor === '#ef4444' ? 'var(--color-text)' : cvdColor, fontWeight: 600 }}>
-                    {i % 2 === 1 && cvdColor === '#ef4444' && <span aria-hidden="true" style={{ color: '#ef4444' }}>●</span>}{fmtCVD(cvd)}
+                  <span className="text-right pr-1" style={{ color: cvdColor, fontWeight: 600 }}>
+                    {fmtCVD(cvd)}
                   </span>
 
                   {/* Sparkline de tendencia del CVD (acumulado en vivo) */}
@@ -178,20 +178,20 @@ export default function CVDTable() {
                   </div>
 
                   {/* Delta barra actual */}
-                  <span className="text-right pr-1" style={{ color: i % 2 === 1 && deltaColor === '#ef4444' ? 'var(--color-text)' : deltaColor }}>
-                    {i % 2 === 1 && deltaColor === '#ef4444' && <span aria-hidden="true" style={{ color: '#ef4444' }}>●</span>}{delta != null ? fmtCVD(delta) : '—'}
+                  <span className="text-right pr-1" style={{ color: deltaColor }}>
+                    {delta != null ? fmtCVD(delta) : '—'}
                   </span>
 
                   {/* Cambio (CVD bar-to-bar) */}
-                  <span className="text-right pr-1" style={{ color: i % 2 === 1 && changeColor === '#ef4444' ? 'var(--color-text)' : changeColor }}>
-                    {i % 2 === 1 && changeColor === '#ef4444' && <span aria-hidden="true" style={{ color: '#ef4444' }}>●</span>}{fmtCVD(change)}
+                  <span className="text-right pr-1" style={{ color: changeColor }}>
+                    {fmtCVD(change)}
                   </span>
 
                   {/* Dirección badge */}
                   <div className="flex justify-center">
                     <span
                       style={{
-                        color: i % 2 === 1 && dir.color === '#ef4444' ? 'var(--color-text)' : dir.color,
+                        color: dir.color,
                         backgroundColor: dir.bg,
                         borderRadius: '3px',
                         padding: '1px 6px',
@@ -200,7 +200,7 @@ export default function CVDTable() {
                         letterSpacing: '0.03em',
                       }}
                     >
-                      {i % 2 === 1 && dir.color === '#ef4444' && <span aria-hidden="true" style={{ color: '#ef4444' }}>●</span>}{dir.icon} {dir.text}
+                      {dir.icon} {dir.text}
                     </span>
                   </div>
 
@@ -208,7 +208,7 @@ export default function CVDTable() {
                   <div className="flex justify-center">
                     <span
                       style={{
-                        color: i % 2 === 1 && div.color === '#ef4444' ? 'var(--color-text)' : div.color,
+                        color: div.color,
                         backgroundColor: div.bg,
                         borderRadius: '3px',
                         padding: '1px 6px',
@@ -217,7 +217,7 @@ export default function CVDTable() {
                         letterSpacing: '0.03em',
                       }}
                     >
-                      {i % 2 === 1 && div.color === '#ef4444' && <span aria-hidden="true" style={{ color: '#ef4444' }}>●</span>}{div.text}
+                      {div.text}
                     </span>
                   </div>
                 </div>
@@ -235,8 +235,8 @@ export default function CVDTable() {
                   >
                     <span>
                       Divergencia {divStrength === 'STRONG' ? 'fuerte' : 'débil'} — hace{' '}
-                      <span style={{ color: divStrength === 'STRONG' ? (i % 2 === 1 && div.color === '#ef4444' ? 'var(--color-text)' : div.color) : 'var(--color-text-muted)' }}>
-                        {divStrength === 'STRONG' && i % 2 === 1 && div.color === '#ef4444' && <span aria-hidden="true" style={{ color: '#ef4444' }}>●</span>}{divBarsAgo} barras
+                      <span style={{ color: divStrength === 'STRONG' ? div.color : 'var(--color-text-muted)' }}>
+                        {divBarsAgo} barras
                       </span>
                     </span>
                   </div>

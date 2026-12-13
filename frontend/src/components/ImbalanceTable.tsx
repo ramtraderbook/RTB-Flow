@@ -75,7 +75,7 @@ function pctColor(val) {
   if (val >= 90) return '#ef4444'
   if (val >= 75) return '#f59e0b'
   if (val >= 50) return '#94a3b8'
-  return 'var(--color-text-muted)'
+  return '#94a3b8'
 }
 
 function diagonalBadge(dBuy, dSell) {

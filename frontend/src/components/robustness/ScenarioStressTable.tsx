@@ -115,7 +115,7 @@ const styles = {
   // Decision text uses the pure semantic colors (§2), not the lighter
   // #4ade80/#f87171 background variants.
   passText: { color: POSITIVE, fontWeight: 'bold' as const },
-  failText: { color: 'var(--color-text)', fontWeight: 'bold' as const },
+  failText: { color: NEGATIVE, fontWeight: 'bold' as const },
   legend: { color: TEXT_MUTED, fontSize: 9, marginTop: 8, lineHeight: 1.5 },
   empty: { color: 'var(--color-text-muted)', fontSize: 11, padding: 8 },
 }
@@ -206,7 +206,7 @@ export default function ScenarioStressTable({ report }: ScenarioStressTableProps
                     ) : s.passed ? (
                       <span style={styles.passText}>PASA</span>
                     ) : (
-                      <span style={styles.failText}>FALLA <span aria-hidden="true" style={{ color: NEGATIVE }}>●</span></span>
+                      <span style={styles.failText}>FALLA</span>
                     )}
                   </td>
                 </tr>

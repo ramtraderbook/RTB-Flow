@@ -24,12 +24,6 @@ function dominantStyle(dominant) {
   return { color: '#94a3b8', label: 'NEUTRO' }
 }
 
-function redOnAlternate(color, alternate) {
-  return alternate && color === '#ef4444'
-    ? { color: 'var(--color-text)', boxShadow: 'inset 2px 0 #ef4444' }
-    : { color }
-}
-
 function fmtPct(val) {
   if (val == null) return '—'
   return `P${Math.round(val)}`
@@ -355,22 +349,22 @@ export default function WhalePercentiles() {
                 >
                   <span style={{ color: tfColor(tf), fontWeight: 600, fontSize: '12px' }}>{TF_LABELS[tf]}</span>
 
-                  <span className="text-center" style={{ ...redOnAlternate(pctColor(stats.whale_buy_pct), i % 2 === 1), fontWeight: 700 }}>
+                  <span className="text-center" style={{ color: pctColor(stats.whale_buy_pct), fontWeight: 700 }}>
                     {fmtPct(stats.whale_buy_pct)}
                   </span>
 
-                  <span className="text-center" style={{ ...redOnAlternate(pctColor(stats.whale_sell_pct), i % 2 === 1), fontWeight: 700 }}>
+                  <span className="text-center" style={{ color: pctColor(stats.whale_sell_pct), fontWeight: 700 }}>
                     {fmtPct(stats.whale_sell_pct)}
                   </span>
 
-                  <span className="text-center" style={{ ...redOnAlternate(pctColor(totalPct), i % 2 === 1), fontWeight: 700 }}>
+                  <span className="text-center" style={{ color: pctColor(totalPct), fontWeight: 700 }}>
                     {fmtPct(totalPct)}
                   </span>
 
                   <div className="flex justify-center">
                     {stats.regime ? (
                       <span style={{
-                        ...redOnAlternate(regime.color, i % 2 === 1),
+                        color: regime.color,
                         backgroundColor: regime.bg,
                         borderRadius: '3px',
                         padding: '1px 5px',
@@ -384,7 +378,7 @@ export default function WhalePercentiles() {
                     )}
                   </div>
 
-                  <span className="text-center" style={{ ...redOnAlternate(dominant.color, i % 2 === 1), fontWeight: 700, fontSize: '11px' }}>
+                  <span className="text-center" style={{ color: dominant.color, fontWeight: 700, fontSize: '11px' }}>
                     {dominant.label}
                   </span>
                 </div>

@@ -58,7 +58,7 @@ function fmtGlobalPressure(val) {
   if (!val) return null
   if (val === 'BID_HEAVY') return { text: 'BID HEAVY', bg: '#166534', color: '#4ade80' }
   if (val === 'ASK_HEAVY') return { text: 'ASK HEAVY', bg: '#7f1d1d', color: '#f87171' }
-  return { text: 'BALANCED', bg: 'var(--color-surface-2)', color: 'var(--color-text-secondary)' }
+  return { text: 'BALANCED', bg: 'var(--color-surface-2)', color: 'var(--color-neutral)' }
 }
 
 export default function OBDepthTable() {

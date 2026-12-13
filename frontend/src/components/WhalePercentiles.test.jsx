@@ -7,12 +7,12 @@ vi.mock('../hooks/useStore', () => ({ default: (selector) => selector({ indicato
 } } }) }))
 
 describe('WhalePercentiles alternate row contrast', () => {
-  it('uses readable text and a red marker for red data on the alternate row', () => {
+  it('uses semantic red for red data on the alternate row', () => {
     render(<WhalePercentiles />)
     for (const text of ['P96', 'P98', 'P97', 'EXTREMO', 'SELL ▼']) {
       const element = screen.getByText(text)
-      expect(element.style.color).toBe('var(--color-text)')
-      expect(element.style.boxShadow).toContain('#ef4444')
+      expect(element.style.color).toBe('rgb(239, 68, 68)')
+      expect(element.style.boxShadow).toBe('')
     }
   })
 })

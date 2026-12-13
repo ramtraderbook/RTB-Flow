@@ -598,8 +598,6 @@ function EvidenceBlocks({ blocks, navigate }) {
               {total} indicadores enviados a Claude en este análisis.
               Los no verificables ({total - verifiable}) están disponibles via{' '}
               <code className="text-fg-muted">GET /api/analysis/snapshot</code>.
-
-[671 more lines in file. Use offset=601 to continue.]
             </p>
           </div>
         </div>
