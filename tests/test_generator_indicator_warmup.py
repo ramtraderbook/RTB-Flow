@@ -36,6 +36,12 @@ def test_opt_in_gate_and_catalog():
     assert [x['name'] for x in filter_catalog_by_warmup(catalog, max_warmup_days=21)['technical']] == ['macd_4h', 'unknown_1D']
 
 
+@pytest.mark.parametrize('key', ['take_profit', 'take_profit_2'])
+def test_nested_take_profit_is_subject_to_warmup_guard(key):
+    yaml = f'exit_config:\n  {key}:\n    indicator: ema_4h_50\n'
+    assert find_unsupported_nautilus_indicators(yaml, max_warmup_days=21) == ['.ema_4h_50']
+
+
 def test_nested_stop_loss_is_subject_to_warmup_guard():
     yaml = '''exit_config:
   stop_loss:

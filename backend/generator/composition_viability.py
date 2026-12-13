@@ -32,4 +32,11 @@ def check_viability(rules, allowed_catalog_by_module, *, catalog_filter=None):
             patterns = ', '.join(rules.forbidden_indicator_patterns)
             problems.append({'rule_type': 'required_modules', 'value': module,
                              'message_es': f'La regla required_modules: {module} queda sin claves por forbidden_indicator_patterns: {patterns}'})
+    if rules.forbidden_indicator_patterns and not problems and not any(
+        not any(fnmatchcase(key, pattern) for pattern in rules.forbidden_indicator_patterns)
+        for key in all_keys
+    ):
+        patterns = ', '.join(rules.forbidden_indicator_patterns)
+        problems.append({'rule_type': 'forbidden_indicator_patterns', 'value': patterns,
+                         'message_es': f'El catálogo efectivo queda sin claves por forbidden_indicator_patterns: {patterns}'})
     return problems

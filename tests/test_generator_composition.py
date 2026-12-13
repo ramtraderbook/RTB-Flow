@@ -75,6 +75,32 @@ def test_defaults_and_immutable_rules():
         r.required_modules = ('technical',)
 
 
+def test_trimmed_rules_and_duplicates():
+    assert rules(forbidden_indicator_patterns=[' *vwap* ']).forbidden_indicator_patterns == ('*vwap*',)
+    with pytest.raises(ValueError, match='duplicadas'):
+        rules(required_modules=['technical', ' technical '])
+
+
+@pytest.mark.parametrize('block', ['exit_conditions', 'stop_loss', 'take_profit', 'take_profit_2', 'nested_stop_loss', 'nested_take_profit', 'nested_take_profit_2'])
+def test_forbidden_exit_references(block):
+    ref = {'indicator': 'vwap_4h', 'timeframe': '4h'}
+    if block == 'exit_conditions':
+        strategy = {block: [ref]}
+    elif block.startswith('nested_'):
+        strategy = {'exit_config': {block.removeprefix('nested_'): ref}}
+    else:
+        strategy = {block: ref}
+    violations = evaluate_composition(strategy, rules(forbidden_indicator_patterns=['vwap_4h_4h']))
+    assert violations[0]['offending_keys'] == ['vwap_4h_4h']
+    assert evaluate_composition(strategy, rules(required_indicator_patterns=['vwap*']))
+
+
+def test_dot_notation_resolves_base_before_timeframe():
+    strategy = {'exit_conditions': [{'indicator': 'vwap.signal', 'timeframe': '4h'}]}
+    assert evaluate_composition(strategy, rules(forbidden_indicator_patterns=['vwap_4h']))[0]['offending_keys'] == ['vwap_4h']
+    assert evaluate_composition({'required_conditions': [{'indicator': 'vwap.signal', 'timeframe': '4h'}]}, rules(required_indicator_patterns=['vwap_4h'])) == []
+
+
 def test_null_timeframe_resolves_like_evaluator():
     strategy = {'required_conditions': [{'indicator': 'rsi_4h', 'timeframe': None}]}
     assert evaluate_composition(strategy, rules(required_indicator_patterns=['rsi_4h'])) == []

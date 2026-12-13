@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
 from backend.generator.llm_designer.condition_roles import effectively_required_conditions
+from backend.generator.nautilus_indicator_gate import _iter_condition_refs
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class CompositionRules:
                 raise ValueError(f'La regla {name} debe ser una lista')
             if any(not isinstance(item, str) or not item.strip() for item in entries):
                 raise ValueError(f'La regla {name} contiene una entrada vacía o inválida')
+            entries = [item.strip() for item in entries]
             if len(set(entries)) != len(entries):
                 raise ValueError(f'La regla {name} contiene entradas duplicadas')
             result[name] = tuple(entries)
@@ -48,6 +50,7 @@ def _indicator(condition: dict) -> str | None:
     indicator = condition.get('indicator')
     if not isinstance(indicator, str):
         return None
+    indicator = indicator.split('.', 1)[0]
     if condition.get('timeframe'):
         return f"{indicator}_{condition['timeframe']}"
     return indicator
@@ -77,9 +80,10 @@ def evaluate_composition(strategy_dict: object, rules: CompositionRules) -> list
         if not valid or not forced(lambda c: matches_pattern(c, pattern)):
             violations.append({'rule_type': 'required_indicator_patterns', 'value': pattern,
                                'message_es': f'Falta el patrón obligatorio {pattern}'})
+    references = [key for _, key in _iter_condition_refs(strategy_dict) if key] if valid else []
     for pattern in rules.forbidden_indicator_patterns:
-        if not valid or any(matches_pattern(c, pattern) for c in required + conditions):
-            offenders = sorted({_indicator(c) for c in required + conditions if matches_pattern(c, pattern)})
+        if not valid or any(fnmatchcase(key, pattern) for key in references):
+            offenders = sorted({key for key in references if fnmatchcase(key, pattern)})
             violations.append({'rule_type': 'forbidden_indicator_patterns', 'value': pattern,
                                'message_es': f'Patrón prohibido o estructura inválida: {pattern}',
                                'offending_keys': offenders})

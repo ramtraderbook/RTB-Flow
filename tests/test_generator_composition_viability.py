@@ -25,6 +25,13 @@ def test_required_pattern_fully_forbidden_but_partial_overlap_viable():
     assert check_viability(rules, {'technical': single['technical'] + [{'name': 'rsi_15m'}]}) == []
 
 
+def test_forbidden_patterns_cannot_empty_effective_catalog():
+    rules = CompositionRules.from_dict({'forbidden_indicator_patterns': ['macd*', 'rsi*']})
+    problems = check_viability(rules, {'technical': [{'name': 'macd_4h'}, {'name': 'rsi_5m'}]})
+    assert any('macd*, rsi*' in p['message_es'] for p in problems)
+    assert check_viability(rules, {'technical': [{'name': 'atr_5m'}]}) == []
+
+
 def test_viable_and_absent_rules():
     catalog = {'technical': [{'name': 'macd_4h'}, {'name': 'rsi_5m'}]}
     assert check_viability(CompositionRules.from_dict({'required_modules': ['technical'],

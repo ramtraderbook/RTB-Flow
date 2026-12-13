@@ -158,10 +158,12 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
 
     def _add(block: dict) -> None:
         mod = (block.get("module") or "").strip()
-        ind = (block.get("indicator") or "").strip()
-        raw_tf = block.get("timeframe")
-        tf = "" if raw_tf is None or isinstance(raw_tf, (list, dict)) else str(raw_tf).strip()
-        if ind and tf and not ind.lower().endswith("_" + tf.lower()):
+        ind = block.get("indicator") or ""
+        if not isinstance(ind, str):
+            ind = ""
+        ind = ind.split(".", 1)[0]
+        tf = block.get("timeframe")
+        if ind and tf:
             ind = f"{ind}_{tf}"
         if mod or ind:
             refs.append((mod, ind))
@@ -192,9 +194,10 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
 
     exit_config = yaml_dict.get("exit_config")
     if isinstance(exit_config, dict):
-        nested_sl = exit_config.get("stop_loss")
-        if isinstance(nested_sl, dict) and (nested_sl.get("module") or nested_sl.get("indicator")):
-            _add(nested_sl)
+        for key in ("stop_loss", "take_profit", "take_profit_2"):
+            nested = exit_config.get(key)
+            if isinstance(nested, dict) and (nested.get("module") or nested.get("indicator")):
+                _add(nested)
 
     # take_profit / take_profit_2 (single dicts, rarely have module+indicator but check anyway)
     for tp_key in ("take_profit", "take_profit_2"):

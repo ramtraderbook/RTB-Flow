@@ -11,7 +11,8 @@ from backend.api import generator_routes as routes
 
 
 @pytest.mark.parametrize('lane', ['classic', 'milestone'])
-def test_impossible_composition_rejected_before_persistence(monkeypatch, tmp_path, lane):
+@pytest.mark.parametrize('composition,expected', [({'required_indicator_patterns': ['missing_*']}, 'missing_*'), ({'forbidden_indicator_patterns': ['*']}, '*')])
+def test_impossible_composition_rejected_before_persistence(monkeypatch, tmp_path, lane, composition, expected):
     storage = MagicMock()
     storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     storage.get_running_batch_run = AsyncMock(return_value=None)
@@ -34,17 +35,17 @@ def test_impossible_composition_rejected_before_persistence(monkeypatch, tmp_pat
     app = FastAPI()
     app.include_router(routes.router)
     body = {'strategy_brief': 'scalping', 'run_config': {'date_from': '2026-03-01',
-        'date_to': '2026-03-31', 'composition': {'required_indicator_patterns': ['missing_*']}}}
+        'date_to': '2026-03-31', 'composition': composition}}
     with patch('backend.llm.factory.list_available_providers', return_value=[]), \
          patch.object(routes.subprocess, 'Popen') as spawn, TestClient(app) as client:
         preflight = client.post(f'/api/generator/llm/preflight?lane={lane}', json=body)
         assert preflight.status_code == 200
         assert not preflight.json()['ready']
-        assert any('missing_*' in e for e in preflight.json()['launch']['config_errors'])
+        assert any(expected in e for e in preflight.json()['launch']['config_errors'])
         path = 'runs' if lane == 'classic' else 'milestones'
         response = client.post(f'/api/generator/llm/{path}', json=body)
         assert response.status_code == 400
-        assert 'missing_*' in response.json()['detail']
+        assert expected in response.json()['detail']
         storage.save_llm_run.assert_not_awaited()
         storage.admit_screening_milestone.assert_not_awaited()
         spawn.assert_not_called()
@@ -77,7 +78,7 @@ def test_preflight_warmup_catalog_matches_lane(monkeypatch, tmp_path, lane):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('lane', ['classic', 'milestone'])
-@pytest.mark.parametrize('composition', ['impossible', 'contradiction', 'viable', 'absent'])
+@pytest.mark.parametrize('composition', ['impossible', 'contradiction', 'all_forbidden', 'viable', 'absent'])
 async def test_real_sqlite_admission(monkeypatch, tmp_path, lane, composition):
     from backend.generator.storage import GeneratorStorage
     from backend.storage.database import Database
@@ -116,6 +117,8 @@ async def test_real_sqlite_admission(monkeypatch, tmp_path, lane, composition):
         body['run_config']['composition'] = {'required_indicator_patterns': ['missing_*' if composition == 'impossible' else 'macd_4h']}
         if composition == 'contradiction':
             body['run_config']['composition']['forbidden_indicator_patterns'] = ['macd_*']
+        elif composition == 'all_forbidden':
+            body['run_config']['composition'] = {'forbidden_indicator_patterns': [' * ']}
     async def counts():
         result = []
         for table in ('generator_runs', 'generator_milestones'):
@@ -126,10 +129,11 @@ async def test_real_sqlite_admission(monkeypatch, tmp_path, lane, composition):
         before = await counts()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             response = await client.post('/api/generator/llm/' + ('runs' if lane == 'classic' else 'milestones'), json=body)
-        if composition in ('impossible', 'contradiction'):
+        if composition in ('impossible', 'contradiction', 'all_forbidden'):
             assert response.status_code == 400, response.text
             expected = ('La regla required_indicator_patterns: missing_* no coincide con claves del catálogo efectivo'
                         if composition == 'impossible' else
+                        'El catálogo efectivo queda sin claves por forbidden_indicator_patterns: *' if composition == 'all_forbidden' else
                         'La regla required_indicator_patterns: macd_4h queda sin claves por forbidden_indicator_patterns: macd_*')
             assert response.json()['detail'] == expected
             assert await counts() == before == [0, 0]
@@ -148,7 +152,7 @@ async def test_real_sqlite_admission(monkeypatch, tmp_path, lane, composition):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('contradiction', [False, True, 'same'])
+@pytest.mark.parametrize('contradiction', [False, True, 'same', 'all_forbidden'])
 async def test_reserved_milestone_retry_checks_persisted_composition(monkeypatch, tmp_path, contradiction):
     from backend.generator.storage import GeneratorStorage
     from backend.generator.strategy_intent import StrategyIntent
@@ -167,6 +171,8 @@ async def test_reserved_milestone_retry_checks_persisted_composition(monkeypatch
                        if contradiction else {'required_indicator_patterns': ['missing_*']})
     if contradiction == 'same':
         run.composition['forbidden_indicator_patterns'] = ['price']
+    elif contradiction == 'all_forbidden':
+        run.composition = {'forbidden_indicator_patterns': [' * ']}
     run.catalog_snapshot['allowed_catalog'] = {'general': [{'name': 'price', 'module': 'general', 'type': 'numeric', 'description': ''}]}
     await storage.admit_screening_milestone(run, StrategyIntent.seal(body.strategy_request), {'designer': {}, 'use_nautilus': True})
     spawn = MagicMock()
@@ -198,6 +204,7 @@ async def test_reserved_milestone_retry_checks_persisted_composition(monkeypatch
         assert response.status_code == 400, response.text
         assert await snapshot() == before
         expected = ('El patrón price figura como requerido y prohibido' if contradiction == 'same' else
+                    'El catálogo efectivo queda sin claves por forbidden_indicator_patterns: *' if contradiction == 'all_forbidden' else
                     'La regla required_indicator_patterns: price queda sin claves por forbidden_indicator_patterns: price*'
                     if contradiction else 'La regla required_indicator_patterns: missing_* no coincide con claves del catálogo efectivo')
         assert response.json()['detail'] == expected

@@ -23,7 +23,7 @@ La estimación realista de preflight usa la tarifa base del modelo primario y un
 
 ## Composición obligatoria
 
-`composition` es una configuración opcional del operador: `required_modules` y `required_indicator_patterns` exigen cada regla; `forbidden_indicator_patterns` prohíbe coincidencias en condiciones requeridas y opcionales. Los patrones distinguen mayúsculas y se comparan con la clave resuelta: `indicator` más `_{timeframe}` cuando hay timeframe. Cuando está presente, el primer prompt y los de iteración incluyen un bloque separado del brief no confiable con las reglas y el significado de un opcional efectivamente obligatorio. Sin composición, el prompt no cambia.
+`composition` es una configuración opcional del operador: `required_modules` y `required_indicator_patterns` exigen cada regla; `forbidden_indicator_patterns` prohíbe coincidencias en condiciones requeridas, opcionales y de salida, y en stop loss y take profit con indicador, incluso dentro de `exit_config`. Los espacios circundantes de cada entrada se eliminan antes de validar duplicados. Los patrones distinguen mayúsculas y se comparan con la clave resuelta: `indicator` más `_{timeframe}` cuando hay timeframe. Cuando está presente, el primer prompt y los de iteración incluyen un bloque separado del brief no confiable con las reglas y el significado de un opcional efectivamente obligatorio. Sin composición, el prompt no cambia.
 
 Una regla requerida es efectiva si coincide con una condición requerida o si `min_required` supera la cantidad de opcionales que no coinciden con esa regla: así toda combinación válida incluye al menos una coincidencia. El control determinístico rechaza con capa `composition` después del parse y antes de Cribado, tanto en classic como milestone. El feedback identifica cada regla y hasta cinco claves compatibles ordenadas del catálogo expuesto en esa iteración; si la exposición está vacía usa el catálogo permitido del run. Si no encuentra claves informa «sin claves compatibles»; para patrones prohibidos lista las claves infractoras. No cambia los gates financieros ni concede aprobación.
 
@@ -35,6 +35,7 @@ En Classic y Milestone, el preflight comprueba las reglas contra el catálogo ef
 - `La regla required_modules: {module} no tiene claves permitidas en el catálogo efectivo`
 - `La regla required_indicator_patterns: {pattern} no coincide con claves del catálogo efectivo`
 - `La regla required_modules: {module} queda sin claves por forbidden_indicator_patterns: {patterns}`
+- `El catálogo efectivo queda sin claves por forbidden_indicator_patterns: {patterns}`
 
 La validación de la API responde HTTP 422 para reglas mal formadas con estos mensajes (`{field}` identifica cualquiera de las tres listas):
 

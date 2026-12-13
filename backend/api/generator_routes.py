@@ -629,7 +629,8 @@ class CompositionBody(_StrictLLMBody):
     @field_validator("required_modules", "required_indicator_patterns", "forbidden_indicator_patterns")
     @classmethod
     def _validate_list(cls, values, info):
-        if any(not value.strip() for value in values):
+        values = [value.strip() for value in values]
+        if any(not value for value in values):
             raise ValueError(f"composition.{info.field_name} no admite valores vacíos")
         if len(set(values)) != len(values):
             raise ValueError(f"composition.{info.field_name} no admite duplicados")

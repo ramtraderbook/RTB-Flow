@@ -8,6 +8,7 @@ referencing a known requirement above the bounded Fresh budget (14 pre-roll +
 snapshots are filtered without changing their audit record. Classic and AUTO
 retain their existing behavior. The estimate is a convergence threshold, not a
 guarantee of valid values throughout the sealed window.
+El gate de warmup también examina referencias a indicadores en `exit_config.take_profit` y `exit_config.take_profit_2`.
 
 | Key | Required days | Within 21 days |
 | --- | ---: | --- |

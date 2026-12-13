@@ -35,6 +35,7 @@ def payload(composition):
     ({'required_modules': ['technical', 'technical']}, 'required_modules'),
     ({'required_indicator_patterns': [' ']}, 'required_indicator_patterns'),
     ({'forbidden_indicator_patterns': ['x', 'x']}, 'forbidden_indicator_patterns'),
+    ({'forbidden_indicator_patterns': ['x', ' x ']}, 'forbidden_indicator_patterns'),
     ({'required_indicator_patterns': ['x'], 'forbidden_indicator_patterns': ['x']}, 'forbidden_indicator_patterns'),
 ])
 def test_invalid_composition_rejected(client, path, composition, rule):
@@ -47,7 +48,7 @@ def test_invalid_composition_rejected(client, path, composition, rule):
 @pytest.mark.parametrize('body_type', [routes.LLMRunBody, routes.MilestoneRunBody])
 def test_roundtrip_and_absence(body_type):
     composition = {'required_modules': ['technical'], 'required_indicator_patterns': ['macd_*']}
-    body = body_type.model_validate(payload(composition))
+    body = body_type.model_validate(payload({'required_modules': [' technical '], 'required_indicator_patterns': [' macd_* ']}))
     config = routes._build_llm_run_config(body, 'test')
     saved = config.to_db_dict()
     assert saved['composition'] == {**composition, 'forbidden_indicator_patterns': []}
