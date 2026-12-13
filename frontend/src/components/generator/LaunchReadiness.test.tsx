@@ -104,7 +104,7 @@ it('shows design and out-of-sample validation windows in European format', async
 })
 
 it('requests classic preflight explicitly when classic is selected', async () => {
-  const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ ready: true,
+  const fetch = vi.fn(async (_url: string) => ({ ok: true, json: async () => ({ ready: true,
     cache: { ready: true }, provider: { configured: true, model_available: true }, cost: { max_budget_usd: 5 } }) }))
   vi.stubGlobal('fetch', fetch)
   render(<ConfigPanel />)

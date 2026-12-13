@@ -8,7 +8,7 @@ afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, tru
 
 it('sends composition in preflight only while enabled', async () => {
   useGeneratorStore.setState({ ...initial, config: structuredClone(DEFAULT_CONFIG) }, true)
-  const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ ready: true }) }))
+  const fetchMock = vi.fn(async (_url: string, _init: { body: string }) => ({ ok: true, json: async () => ({ ready: true }) }))
   vi.stubGlobal('fetch', fetchMock)
   render(<ConfigPanel mode="llm" />)
   fireEvent.click(screen.getByLabelText('Composición obligatoria (operador)'))
@@ -18,12 +18,12 @@ it('sends composition in preflight only while enabled', async () => {
   const check = screen.getByRole('button', { name: 'Comprobar requisitos' })
   fireEvent.click(check)
   await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/llm/preflight'))).toHaveLength(1))
-  let requests = fetchMock.mock.calls.filter(([url]) => String(url).includes('/llm/preflight')) as any[]
+  let requests = fetchMock.mock.calls.filter(([url]) => String(url).includes('/llm/preflight'))
   expect(JSON.parse(requests[0][1].body).run_config.composition).toEqual({ required_modules: ['technical'], required_indicator_patterns: ['rsi_*'], forbidden_indicator_patterns: ['*vwap*'] })
   await waitFor(() => expect(check).not.toBeDisabled())
   fireEvent.click(screen.getByLabelText('Composición obligatoria (operador)'))
   fireEvent.click(check)
   await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/llm/preflight'))).toHaveLength(2))
-  requests = fetchMock.mock.calls.filter(([url]) => String(url).includes('/llm/preflight')) as any[]
+  requests = fetchMock.mock.calls.filter(([url]) => String(url).includes('/llm/preflight'))
   expect(JSON.parse(requests[1][1].body).run_config).not.toHaveProperty('composition')
 })
