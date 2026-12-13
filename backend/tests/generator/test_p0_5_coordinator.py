@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import hashlib
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -1002,6 +1005,45 @@ async def test_live_pending_reconcile(prepared_storage):
     terminal = await recovered.tick("milestone_run")
     assert terminal["state"] == "VALIDATED"
     assert verifier_calls == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process API")
+@pytest.mark.asyncio
+async def test_restart_access_denied_preserves_durable_attempt(prepared_storage, monkeypatch):
+    from backend_nautilus.api import fresh_run_artifacts as artifacts
+
+    storage, _, tmp_path = prepared_storage
+    launcher = AsyncMock(return_value={
+        "nautilus_run_id": "naut_access_denied",
+        "artifact_dir": str(tmp_path / "fresh" / "naut_access_denied"),
+    })
+    first = MilestoneCoordinator(storage, launcher=launcher, verifier=None)
+    await first.tick("milestone_run")
+    assert (await first.tick("milestone_run"))["state"] == "VALIDATING"
+    attempt = await storage.get_active_validation_attempt("milestone_run")
+    run_dir = prepare_fresh_artifacts(
+        result_root=tmp_path / "fresh", nautilus_run_id=attempt["nautilus_run_id"],
+        expected_binding=attempt["expected_binding"],
+        yaml_content=(await storage.get_shortlist("milestone_run"))[0]["yaml_content"],
+        argv=["nautilus", "fresh"], process_identity={"pid": 8123, "started_at_ns": 4567},
+    )
+    before_hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in run_dir.iterdir()}
+    before_attempts = await storage.get_validation_attempts("milestone_run")
+    launcher.reset_mock()
+    verifier = MagicMock()
+    opened = []
+    def denied(pid):
+        opened.append(pid)
+        return None, 5
+    monkeypatch.setattr(artifacts, "_open_windows_process", denied)
+    restarted = MilestoneCoordinator(storage, launcher=launcher, verifier=verifier, recovery=recover_fresh_attempt)
+    for _ in range(2):
+        assert (await restarted.tick("milestone_run"))["state"] == "VALIDATING"
+        assert await storage.get_validation_attempts("milestone_run") == before_attempts
+        assert {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in run_dir.iterdir()} == before_hashes
+    assert opened == [8123, 8123]
+    launcher.assert_not_called()
+    verifier.assert_not_called()
 
 
 @pytest.mark.asyncio
