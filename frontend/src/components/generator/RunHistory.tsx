@@ -2,130 +2,10 @@ import { useState, useEffect, useRef } from 'react'
 import { fetchCapabilities } from '../../utils/runCapabilities'
 import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 
-const S: Record<string, any> = {
-  wrap: {
-    border: '1px solid #1f2937',
-    borderRadius: 8,
-    fontFamily: 'monospace',
-    fontSize: 12,
-    color: '#e5e7eb',
-    overflow: 'hidden',
-  },
-  headerBtn: {
-    width: '100%',
-    background: 'transparent',
-    border: 'none',
-    padding: '10px 14px',
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    cursor: 'pointer',
-    color: '#9ca3af',
-    fontFamily: 'monospace',
-    fontSize: 12,
-  },
-  title: { fontWeight: 'bold', color: '#f9fafb', fontSize: 12 },
-  body: { padding: '0 14px 12px 14px' },
-  tabs: {
-    display: 'flex',
-    gap: 4,
-    marginBottom: 8,
-  },
-  tab: (active) => ({
-    background: active ? '#1e293b' : 'transparent',
-    color: active ? '#f9fafb' : '#6b7280',
-    border: '1px solid',
-    borderColor: active ? '#3b82f6' : '#374151',
-    borderRadius: 4,
-    padding: '4px 10px',
-    fontSize: 11,
-    fontFamily: 'monospace',
-    cursor: 'pointer',
-    transition: 'all 0.15s',
-  }),
-  item: (selected) => ({
-    background: selected ? '#1e3a5f' : '#0f172a',
-    border: `1px solid ${selected ? '#3b82f6' : '#1f2937'}`,
-    borderRadius: 4,
-    padding: '7px 10px',
-    marginBottom: 4,
-    cursor: 'pointer',
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-    transition: 'background 0.1s',
-  }),
-  itemLeft: { flex: 1, minWidth: 0 },
-  runId: (selected) => ({
-    color: selected ? '#93c5fd' : '#e5e7eb',
-    fontWeight: selected ? 'bold' : 'normal',
-    fontSize: 11,
-    marginBottom: 2,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  }),
-  meta: { color: '#6b7280', fontSize: 10 },
-  statusDot: (status) => ({
-    width: 6,
-    height: 6,
-    borderRadius: '50%',
-    background: STATUS_COLOR[status] || '#6b7280',
-    display: 'inline-block',
-    marginRight: 4,
-  }),
-  typeBadge: (meta) => ({
-    display: 'inline-block',
-    fontSize: 9,
-    padding: '1px 5px',
-    borderRadius: 3,
-    background: meta.bg,
-    color: meta.color,
-    marginRight: 4,
-    fontWeight: 'bold',
-    letterSpacing: '0.03em',
-    verticalAlign: 'middle',
-  }),
-  delBtn: {
-    background: 'transparent',
-    border: '1px solid #374151',
-    borderRadius: 3,
-    color: '#6b7280',
-    padding: '2px 6px',
-    fontFamily: 'monospace',
-    fontSize: 10,
-    cursor: 'pointer',
-    flexShrink: 0,
-    marginLeft: 8,
-  },
-  confirmBtn: {
-    background: 'transparent',
-    border: '1px solid #ef4444',
-    borderRadius: 3,
-    color: '#f87171',
-    padding: '2px 6px',
-    fontFamily: 'monospace',
-    fontSize: 10,
-    cursor: 'pointer',
-    flexShrink: 0,
-    marginLeft: 8,
-  },
-  emptyMsg: { color: '#4b5563', fontSize: 11, padding: '12px 0', textAlign: 'center' },
-}
-
-const STATUS_COLOR: Record<string, any> = {
-  completed: '#22c55e',
-  stopped: '#f59e0b',
-  error: '#ef4444',
-  generating: '#3b82f6',
-  backtesting: '#a78bfa',
-}
+import './RunHistory.css'
 
 const TYPE_BADGE_META: Record<string, any> = {
-  llm:     { bg: '#2d1f4a', color: '#a78bfa', label: 'LLM' },
-  manual:  { bg: '#0a2a30', color: '#22d3ee', label: 'MANUAL' },
-  auto:    { bg: '#1e3a5f', color: '#60a5fa', label: 'AUTO' },
-  unknown: { bg: '#1f2937', color: '#9ca3af', label: 'TIPO DESCONOCIDO' },
+  llm: { label: 'LLM' }, manual: { label: 'MANUAL' }, auto: { label: 'AUTO' }, unknown: { label: 'TIPO DESCONOCIDO' },
 }
 
 function getTypeMeta(run: any) {
@@ -140,8 +20,7 @@ function fmtDate(iso: any) {
   try {
     const d = new Date(iso)
     if (Number.isNaN(d.getTime())) return '—'
-    return d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' }) +
-      ' ' + d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', hour12: false })
+    return d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
   } catch { return iso }
 }
 
@@ -180,6 +59,8 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
   const [histTab, setHistTab] = useState('all')
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
   const [stateFilter, setStateFilter] = useState('all')
+  const [laneFilter, setLaneFilter] = useState('all')
+  const [search, setSearch] = useState('')
   const [compared, setCompared] = useState<string[]>([])
   const [showComparison, setShowComparison] = useState(false)
   const selection = useRef(0)
@@ -191,8 +72,8 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
   const enriched = (run: any) => ({ ...run, ...((llmHistory || []).find(item => item.run_id === run.run_id) || {}) })
   const rows: any[] = histTab === 'llm' ? (llmHistory || []) : (runHistory || []).map(enriched)
   const displayState = (run: any) => run.milestone_state || run.state || run.status
-  const visibleRows = rows.filter(run => (histTab !== 'auto' || ['auto', 'combinator'].includes(run.run_type)) && (stateFilter === 'all' || displayState(run) === stateFilter))
-  const selectedRows = compared.map(id => [...(llmHistory || []), ...(runHistory || [])].find(run => run.run_id === id)).filter(Boolean)
+  const visibleRows = rows.filter(run => (histTab !== 'auto' || ['auto', 'combinator'].includes(run.run_type)) && (stateFilter === 'all' || displayState(run) === stateFilter) && (laneFilter === 'all' || run.lane === laneFilter) && [run.run_id, run.model, run.lane].some(v => String(v || '').toLowerCase().includes(search.toLowerCase())))
+  const selectedRows = compared.map(id => { const run = (runHistory || []).find(item => item.run_id === id); return run ? enriched(run) : (llmHistory || []).find(item => item.run_id === id) }).filter(Boolean)
   const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('es-AR') : '—'
   const type = (run: any) => run.run_type === 'milestone' || run.lane === 'milestone' ? 'LLM · milestone' : getTypeMeta(run).label
   const statusLabel = (run: any) => ({ VALIDATED: 'Validada', COMPLETED_NO_VALIDATED_CANDIDATE: 'Sin candidata validada', FAILED: 'Rechazada', completed: 'Completada', started: 'En curso', running: 'En curso', generating: 'En curso', backtesting: 'En curso', GENERATING: 'En curso', SHORTLISTED: 'En curso', VALIDATING: 'En curso', paused: 'Pausada', stopped: 'Detenida', error: 'Fallida', failed: 'Fallida' }[displayState(run)] || displayState(run) || '—')
@@ -270,18 +151,25 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
         <div className="gen-history-controls">
           {['all', 'auto', 'llm'].map(value => <button key={value} aria-pressed={histTab === value} onClick={() => setHistTab(value)}>{value === 'all' ? 'Todos' : value.toUpperCase()}</button>)}
           <label>Estado <select value={stateFilter} onChange={event => setStateFilter(event.target.value)}><option value="all">Todos</option>{Array.from(new Set(rows.map(displayState).filter(Boolean))).map((state: string) => <option key={state} value={state}>{statusLabel({ status: state })}</option>)}</select></label>
+          <label>Carril <select value={laneFilter} onChange={event => setLaneFilter(event.target.value)}><option value="all">Todos</option>{Array.from(new Set(rows.map(run => run.lane).filter(Boolean))).map((lane: string) => <option key={lane} value={lane}>{lane}</option>)}</select></label>
+          <label>Buscar <input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="Run, modelo o carril" /></label>
           <button onClick={() => histTab === 'llm' ? useGeneratorStore.getState().loadLLMHistory() : loadHistory()}>Recargar</button>
           <button disabled={compared.length < 2 || compared.length > 4} onClick={() => setShowComparison(true)}>Comparar ({compared.length}/4)</button>
+          <button disabled={!compared.length} onClick={() => { setCompared([]); setShowComparison(false) }}>Limpiar selección</button>
         </div>
-        {visibleRows.length === 0 ? <p className="gen-results-empty">{histTab === 'llm' && stateFilter === 'all' ? 'Sin runs LLM registrados' : 'Sin runs registrados aun'}</p> : <div className="gen-history-scroll"><table><thead><tr><th>Comparar</th><th>Run</th>{fields.slice(0, 8).map(([label]) => <th key={label}>{label}</th>)}<th>Acción</th></tr></thead><tbody>
+        {visibleRows.length === 0 ? <p className="gen-results-empty">{histTab === 'llm' && stateFilter === 'all' ? 'Sin runs LLM registrados' : 'Sin runs registrados aun'}</p> : <div className="gen-history-scroll"><table aria-label="Corridas"><thead><tr>{['Sel.', 'Run', 'Modo', 'Carril', 'Modelo', 'Estado', 'Iteraciones', 'Etapas · T / C / G / V', 'Validadas', 'Costo', 'Duración', 'Fecha UTC', 'Acciones'].map(label => <th key={label}>{label}</th>)}</tr></thead><tbody>
           {visibleRows.map(run => <tr key={run.run_id} aria-selected={run.run_id === selectedRunId} onClick={() => handleLoad(run)}>
-            <td><input type="checkbox" aria-label={`Comparar ${run.run_id}`} checked={compared.includes(run.run_id)} disabled={!compared.includes(run.run_id) && compared.length >= 4} onClick={event => event.stopPropagation()} onChange={event => { setShowComparison(false); setCompared(ids => event.target.checked ? [...ids, run.run_id] : ids.filter(id => id !== run.run_id)) }} /></td>
-            <td><button className="gen-history-link" onClick={event => { event.stopPropagation(); handleLoad(run) }}>{run.run_id}</button>{run.run_type === 'llm' && run.iters_passed != null && run.iters_total != null && <small>{number(run.iters_passed)}/{number(run.iters_total)} candidatas de Cribado</small>}{run.run_type !== 'llm' && <small>Modo: {run.mode?.toUpperCase() || '—'} | {number(run.total_passed)}/{number(run.total_tested)} pasaron</small>}<small>{fmtElapsed(run.elapsed_seconds)}</small></td>
-            {fields.slice(0, 8).map(([label, value], index) => <td key={label} className={index >= 5 ? 'gen-history-number' : undefined}>{index === 0 || index === 4 ? <span title={index === 4 ? run.terminal_reason || undefined : undefined} className={`gen-results-badge${index === 4 ? ` gen-history-status-${statusClass(run)}` : ''}`}>{value(run)}</span> : value(run)}</td>)}
-            <td><button aria-label={confirmDeleteId === run.run_id ? `Confirmar eliminación ${run.run_id}` : `Eliminar corrida ${run.run_id}`} title={confirmDeleteId === run.run_id ? 'Confirmar eliminacion' : `Eliminar corrida ${run.run_id}`} onClick={event => handleDelete(event, run.run_id)}>{confirmDeleteId === run.run_id ? 'Confirmar' : <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" /></svg>}</button></td>
+            <td><input type="checkbox" aria-label={`Comparar ${run.run_id}`} checked={compared.includes(run.run_id)} disabled={!compared.includes(run.run_id) && compared.length >= 4} onClick={event => event.stopPropagation()} onChange={event => { const checked = event.target.checked; setShowComparison(true); setCompared(ids => checked ? [...ids, run.run_id] : ids.filter(id => id !== run.run_id)) }} /></td>
+            <td><button className="gen-history-link" onClick={event => { event.stopPropagation(); handleLoad(run) }}>{run.run_id}</button>{run.run_type === 'llm' && run.iters_passed != null && run.iters_total != null && <small>{number(run.iters_passed)}/{number(run.iters_total)} candidatas de Cribado · aprox.</small>}{run.run_type !== 'llm' && <small>Modo: {run.mode?.toUpperCase() || '—'} | {number(run.total_passed)}/{number(run.total_tested)} pasaron · aprox.</small>}</td>
+            <td>{type(run)}</td><td>{run.lane || '—'}</td><td>{[run.provider, run.model].filter(Boolean).join(' / ') || '—'}</td>
+            <td><span title={run.terminal_reason || undefined} className={`gen-history-status-${statusClass(run)}`}>{statusLabel(run)}</span></td>
+            <td>{fields[5][1](run)}</td>
+            <td><span className="gen-history-missing">Sin datos · requiere backend</span></td>
+            <td>{number(run.validated_count)}</td><td>{number(run.total_cost_usd)}</td><td>{fmtElapsed(run.elapsed_seconds)}</td><td>{fmtDate(run.created_at)}</td>
+            <td><button onClick={event => { event.stopPropagation(); handleLoad(run) }}>Abrir</button> <button aria-label={confirmDeleteId === run.run_id ? `Confirmar eliminación ${run.run_id}` : `Eliminar corrida ${run.run_id}`} title={confirmDeleteId === run.run_id ? 'Confirmar eliminacion' : `Eliminar corrida ${run.run_id}`} onClick={event => handleDelete(event, run.run_id)}>{confirmDeleteId === run.run_id ? 'Confirmar' : 'Eliminar'}</button></td>
           </tr>)}
         </tbody></table></div>}
-        {showComparison && selectedRows.length >= 2 && <section aria-label="Comparación de runs"><h3>Comparación descriptiva</h3><p>Sin ranking ni ganador. Cribado es aproximado; Replay es evidencia separada.</p><div className="gen-history-scroll"><table><thead><tr><th>Campo</th>{selectedRows.map(run => <th key={run.run_id}>{run.run_id}</th>)}</tr></thead><tbody>{fields.map(([label, value]) => <tr key={label}><th>{label}</th>{selectedRows.map(run => <td key={run.run_id}>{value(run)}</td>)}</tr>)}</tbody></table></div></section>}
+        {showComparison && selectedRows.length >= 2 && <section aria-label="Comparación de runs"><h3>Comparación descriptiva</h3><p>Sin ranking ni ganador. Cribado es aproximado; Replay es evidencia separada.</p><p>Validada (clase) pasó Replay fresco acotado; no significa rentabilidad ni aprobación.</p><p>Ventana histórica y rechazos: <span className="gen-history-missing">Sin datos · requiere backend</span></p><button onClick={() => setShowComparison(false)}>Cerrar comparación</button><div className="gen-history-scroll"><table><thead><tr><th>Campo</th>{selectedRows.map(run => <th key={run.run_id}>{run.run_id}</th>)}</tr></thead><tbody>{fields.map(([label, value]) => <tr key={label}><th>{label}</th>{selectedRows.map(run => <td key={run.run_id}>{value(run)}</td>)}</tr>)}</tbody></table></div></section>}
       </>}
     </section>
   )

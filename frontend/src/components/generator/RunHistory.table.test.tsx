@@ -35,12 +35,12 @@ it('filters runs, loads a row and compares selected runs without ranking', () =>
 
 it('shows enriched LLM history with localised state, dates and accessible deletion', () => {
   const deleteRun = vi.fn()
-  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), deleteRun, runHistory: [{ run_id: 'm', run_type: 'llm', status: 'completed' }], llmHistory: [{ run_id: 'm', run_type: 'llm', status: 'completed', lane: 'milestone', milestone_state: 'VALIDATED', terminal_reason: 'accepted', provider: 'zen', model: 'model-x', iterations_completed: 3, max_iterations: 10, candidates_count: 2, validated_count: 1, created_at: '2026-12-10T21:15:00' }] }, true)
+  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), deleteRun, runHistory: [{ run_id: 'm', run_type: 'llm', status: 'completed' }], llmHistory: [{ run_id: 'm', run_type: 'llm', status: 'completed', lane: 'milestone', milestone_state: 'VALIDATED', terminal_reason: 'accepted', provider: 'zen', model: 'model-x', iterations_completed: 3, max_iterations: 10, candidates_count: 2, validated_count: 1, created_at: '2026-12-10T21:15:00Z' }] }, true)
   render(<RunHistory embedded />)
   expect(screen.getByText('LLM · milestone')).toBeVisible()
   expect(screen.getByText('zen / model-x')).toBeVisible()
   expect(screen.getByText('3 / 10')).toBeVisible()
-  expect(screen.getByText('10/12/2026 21:15')).toBeVisible()
+  expect(screen.getByText('2026-12-10 21:15 UTC')).toBeVisible()
   expect(screen.getByTitle('accepted')).toHaveTextContent('Validada')
   expect(screen.getByRole('button', { name: 'Todos' })).toHaveAttribute('aria-pressed', 'true')
   fireEvent.click(screen.getByRole('button', { name: 'Eliminar corrida m' }))
@@ -69,6 +69,27 @@ it('limits comparison to four runs', () => {
   expect(screen.getByRole('checkbox', { name: 'Comparar e' })).toBeDisabled()
   fireEvent.click(screen.getByRole('button', { name: 'Comparar (4/4)' }))
   expect(screen.getByRole('region', { name: 'Comparación de runs' })).toBeInTheDocument()
+})
+
+it('searches and filters lanes and opens an honest comparison as selection changes', () => {
+  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), runHistory: [
+    { run_id: 'a', run_type: 'llm', lane: 'classic', model: 'alpha', iters_total: 4, iters_passed: 2 },
+    { run_id: 'b', run_type: 'llm', lane: 'milestone', model: 'beta' },
+  ], llmHistory: [] }, true)
+  render(<RunHistory embedded />)
+  fireEvent.change(screen.getByLabelText('Buscar'), { target: { value: 'beta' } })
+  expect(screen.queryByRole('button', { name: 'a' })).not.toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('Buscar'), { target: { value: '' } })
+  fireEvent.change(screen.getByLabelText('Carril'), { target: { value: 'classic' } })
+  expect(screen.queryByRole('button', { name: 'b' })).not.toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('Carril'), { target: { value: 'all' } })
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar a' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar b' }))
+  const comparison = screen.getByRole('region', { name: 'Comparación de runs' })
+  expect(within(comparison).getAllByText('Sin datos · requiere backend').length).toBeGreaterThan(0)
+  expect(within(comparison).getByText(/no significa rentabilidad ni aprobación/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Limpiar selección' }))
+  expect(screen.queryByRole('region', { name: 'Comparación de runs' })).not.toBeInTheDocument()
 })
 
 it('shows an empty history', () => {

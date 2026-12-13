@@ -1,0 +1,25 @@
+.gen-theme .gen-history { display:flex; flex-direction:column; min-height:0; max-height:calc(100vh - 180px); padding:0; overflow:hidden; border:1px solid var(--color-border); border-radius:10px; background:var(--color-panel); font-size:12px; }
+.gen-theme .gen-history-header,.gen-theme .gen-history-heading { padding:10px 16px; }
+.gen-theme .gen-history-header h2 { font-size:13px; }
+.gen-theme .gen-history-controls { margin:0; padding:10px 16px; border-block:1px solid var(--color-border); }
+.gen-theme .gen-history-controls label { display:flex; align-items:center; gap:5px; color:var(--color-text-secondary); }
+.gen-theme .gen-history :is(button:not(.gen-history-heading):not(.gen-history-link),select,input[type=search]) { height:28px; padding:0 8px; border:1px solid var(--color-border); border-radius:6px; background:var(--color-panel-alt); color:var(--color-text); font:inherit; }
+.gen-theme .gen-history .gen-history-controls button[aria-pressed=true] { background:var(--color-surface-3); border-color:var(--color-border-strong); }
+.gen-theme .gen-history-scroll { min-height:0; overflow:auto; flex:1 1 auto; }
+.gen-theme .gen-history table { min-width:1250px; font-size:11px; }
+.gen-theme .gen-history :is(th,td) { height:28px; padding:3px 8px; border-color:var(--color-border-row); }
+.gen-theme .gen-history th { position:sticky; top:0; z-index:2; background:var(--color-surface-2); }
+.gen-theme .gen-history tbody tr:hover { background:var(--color-surface-2); }
+.gen-theme .gen-history tr[aria-selected=true] { background:var(--color-primary-wash); }
+.gen-theme .gen-history :is(th,td):last-child { position:sticky; right:0; background:var(--color-panel); border-left:1px solid var(--color-border); }
+.gen-theme .gen-history th:last-child { z-index:3; background:var(--color-surface-2); }
+.gen-theme .gen-history-link { color:var(--color-focus-ring); font:inherit; padding:0; }
+.gen-theme .gen-history-missing { color:var(--color-text-muted); font-size:11px; }
+.gen-theme .gen-history-status-loss { color:var(--color-text); }
+.gen-theme .gen-history-status-loss:before { content:'● '; color:var(--color-negative); }
+.gen-theme .gen-history-status-success { color:var(--color-positive); }
+.gen-theme .gen-history > section[aria-label='Comparación de runs'] { flex:0 1 44%; min-height:0; overflow:auto; padding:10px 16px; border-top:1px solid var(--color-border); }
+.gen-theme .gen-history > section[aria-label='Comparación de runs'] h3 { font-size:13px; margin:0; }
+.gen-theme .gen-history > section[aria-label='Comparación de runs'] p { margin:4px 0; color:var(--color-text-secondary); }
+.gen-theme .gen-history > section[aria-label='Comparación de runs'] table { min-width:600px; }
+.gen-theme .gen-history :focus-visible { outline:2px solid var(--color-focus-ring); outline-offset:2px; }
