@@ -677,7 +677,7 @@ export default function ResultsTable() {
 
                     {/* Trades */}
                     <td style={{ ...S.td, color: (s.total_trades || 0) >= 30 ? 'var(--color-text)' : 'var(--color-warning)' }}>
-                      {isScreening(s) ? (s.total_trades ?? (noTrades ? 0 : '—')) : '—'}
+                      {isScreening(s) ? (s.total_trades ?? '—') : '—'}
                     </td>
 
                     {/* Ret/DD */}
@@ -699,7 +699,7 @@ export default function ResultsTable() {
                     <td style={metricCell(pfColor(s.profit_factor))} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? fmtRatio(s.profit_factor) : '—'}</td>
                     <td style={metricCell(wrColor(s.win_rate))} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? fmtPct(s.win_rate) : '—'}</td>
                     <td style={metricCell(ddColor(s.max_drawdown_pct))} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? fmtPct(s.max_drawdown_pct) : '—'}</td>
-                    <td style={S.td}>{!isScreening(s) ? (s.total_trades ?? (noTrades ? 0 : '—')) : '—'}</td>
+                    <td style={S.td}>{!isScreening(s) ? (s.total_trades ?? '—') : '—'}</td>
                     <td style={S.td} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? `${s.ret_dd_ratio > 0 ? '+' : ''}${fmt(s.ret_dd_ratio)}` : '—'}</td>
                     <td style={S.td} title={!isScreening(s) && noTrades ? 'sin trades' : undefined}>{!isScreening(s) && !noTrades ? fmtPct(s.stagnation_pct) : '—'}</td>
                     <td style={S.td}>{!isScreening(s) ? fmt(s.fitness_score, 3) : '—'}</td>

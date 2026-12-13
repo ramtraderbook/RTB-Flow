@@ -110,7 +110,7 @@ function MetricsGrid({ s, fit, auto }: { s: any; fit?: any; auto?: boolean }) {
       { label: 'Stability (R²)',  value: fmt(fit?.stability, 3),               color: (fit?.stability || 0) > 0.7 ? 'var(--color-positive-bright)' : 'var(--color-warning-bright)' },
     ],
     [
-      { label: 'Trades',          value: s.total_trades ?? (auto ? 0 : '—'),                color: (s.total_trades || 0) >= 30 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
+      { label: 'Trades',          value: s.total_trades ?? '—',                color: (s.total_trades || 0) >= 30 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
       { label: 'Avg Trade',       value: `$${fmt(fit?.avg_trade_pnl)}`,        color: pnlColor(fit?.avg_trade_pnl) },
       { label: 'Avg Duration',    value: fit?.avg_duration_minutes ? `${fmt(fit.avg_duration_minutes, 0)}m` : '—', color: 'var(--color-text)' },
       { label: 'Payout Ratio',    value: fmt(fit?.payout_ratio),               color: 'var(--color-text)' },

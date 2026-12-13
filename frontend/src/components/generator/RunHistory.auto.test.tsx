@@ -40,6 +40,14 @@ it('keeps an unmarked legacy row manual but displays its real state and counts',
   expect(screen.queryByText('Run detenido manualmente')).not.toBeInTheDocument()
 })
 
+it('does not classify a combinator-only row as AUTO', () => {
+  useGeneratorStore.setState({ ...initial, status: 'stopped', loadHistory: vi.fn(), loadRun: vi.fn(), runHistory: [{ run_id: 'unknown', status: 'completed', run_type: 'combinator' }] }, true)
+  render(<RunHistory embedded />)
+  expect(screen.getByText(/Modo: TIPO DESCONOCIDO/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'AUTO' }))
+  expect(screen.queryByRole('button', { name: 'unknown' })).not.toBeInTheDocument()
+})
+
 it('localizes live AUTO in_progress and retains controls', () => {
   useGeneratorStore.setState({ ...initial, runId: 'live', runType: 'auto', status: 'in_progress', progress: { tested: 1, total_strategies: 10 }, stopRun: vi.fn() }, true)
   render(<ProgressPanel />)

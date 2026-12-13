@@ -38,6 +38,17 @@ describe('ReplayApprovalTable', () => {
     const pf = screen.getByText('Profit factor').closest('tr') as HTMLElement
     expect(within(pf).getByText('1,23')).toBeInTheDocument()
   })
+  it.each([0, 2, null])('renders observed PF according to replay trade count %s', (count) => {
+    const approval = { ...REJECTED, checks: [
+      { filter: 'min_trades', observed: count, required: 1, comparison: '>=' as const, passed: false },
+      { filter: 'min_profit_factor', observed: 0, required: 1, comparison: '>=' as const, passed: false },
+    ] }
+    render(<ReplayApprovalTable approval={approval} />)
+    const cells = within(screen.getByText('Profit factor').closest('tr')!).getAllByRole('cell')
+    expect(cells[1]).toHaveTextContent(count === 0 ? /^—$/ : /^0,00$/)
+    if (count === 0) expect(within(cells[1]).getByTitle('sin trades')).toBeVisible()
+    expect(cells[3]).toHaveTextContent(/^1,00$/)
+  })
   it('renders an infinite profit factor as ∞', () => {
     const approval = { ...APPROVED, checks: [{ filter: 'min_profit_factor', observed: 1.7976931348623157e308, required: 1, comparison: '>=' as const, passed: true }] }
     render(<ReplayApprovalTable approval={approval} />)

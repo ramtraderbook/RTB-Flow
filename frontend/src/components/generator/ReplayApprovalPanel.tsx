@@ -49,6 +49,7 @@ function formatCheckValue(filter: string, value: number | null | undefined): str
 export function ReplayApprovalTable({ approval }: { approval: ReplayApproval }) {
   const approved = approval.verdict === 'APPROVED'
   const checks = Array.isArray(approval.checks) ? approval.checks : []
+  const noTrades = checks.some(check => (check.filter === 'min_trades' || check.filter === 'has_trades') && check.observed === 0)
   return (
     <div data-testid="replay-approval">
       <span
@@ -79,7 +80,7 @@ export function ReplayApprovalTable({ approval }: { approval: ReplayApproval }) 
           {checks.map((check) => (
             <tr key={check.filter}>
               <td style={S.td}>{replayFilterLabel(check.filter)}</td>
-              <td style={{ ...S.td, textAlign: 'right' }}>{formatCheckValue(check.filter, check.observed)}</td>
+              <td style={{ ...S.td, textAlign: 'right' }}>{noTrades && check.filter === 'min_profit_factor' ? <span title="sin trades" aria-label="sin trades">—</span> : formatCheckValue(check.filter, check.observed)}</td>
               <td style={{ ...S.td, textAlign: 'center', color: C.muted }}>{check.comparison === '<=' ? '≤' : '≥'}</td>
               <td style={{ ...S.td, textAlign: 'right' }}>{formatCheckValue(check.filter, check.required)}</td>
               <td

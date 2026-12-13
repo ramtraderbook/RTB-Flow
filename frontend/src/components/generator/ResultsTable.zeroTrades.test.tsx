@@ -15,7 +15,7 @@ it.each(['SCREENING', 'VALIDATED'].flatMap(result_class => [0, null].map(total_t
     expect(cells[index]).toHaveTextContent('—')
     expect(cells[index]).toHaveAttribute('title', 'sin trades')
   }
-  expect(cells[start + 3]).toHaveTextContent('0')
+  expect(cells[start + 3]).toHaveTextContent(total_trades === 0 ? /^0$/ : /^—$/)
   expect(cells[start + 6]).toHaveTextContent('0,000')
   expect(screen.getByText('Zero').closest('td')).toHaveClass('gen-results-sticky-identity')
   expect(screen.getByRole('button', { name: 'View' }).closest('td')).toHaveClass('gen-results-sticky-actions')

@@ -12,8 +12,8 @@ const TYPE_BADGE_META: Record<string, any> = {
 
 function getTypeMeta(run: any) {
   if (run.run_type === 'llm') return TYPE_BADGE_META.llm
-  if (run.run_type === 'auto' || run.mode === 'auto' || run.launch_mode === 'auto' || run.run_type === 'combinator') return TYPE_BADGE_META.auto
-  if (run.run_type === 'manual' || run.mode === 'manual') return TYPE_BADGE_META.manual
+  if (run.run_type === 'auto' || run.mode === 'auto' || run.launch_mode === 'auto') return TYPE_BADGE_META.auto
+  if (run.run_type === 'manual' || run.mode === 'manual' || run.launch_mode === 'manual') return TYPE_BADGE_META.manual
   return TYPE_BADGE_META.unknown
 }
 
