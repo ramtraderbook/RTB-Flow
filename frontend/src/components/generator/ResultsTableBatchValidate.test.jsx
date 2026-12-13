@@ -106,7 +106,7 @@ describe('Batch top-N validation (ResultsTable)', () => {
     const row = screen.getByTestId('batch-validate-row')
     expect(row).toBeInTheDocument()
 
-    fireEvent.click(screen.getByText('Validar finalistas'))
+    fireEvent.click(screen.getByRole('button', { name: 'Validate finalists' }))
 
     // All 3 SCREENING rows promoted (sequential), then a single run reload.
     await waitFor(() => {

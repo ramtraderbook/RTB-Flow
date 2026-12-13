@@ -30,6 +30,25 @@ export default function ResultsSummary({ mode, status, run, funnel }: Props) {
   const terminal = terminalLabels[data.state]
   const reason = data.terminal_reason
   const ending = terminal ? `${terminal}${reason ? ` · ${reason}` : ''}` : value(reason)
+  if (mode === 'auto') {
+    const missing = 'Sin datos · requiere backend'
+    const actualWindow = data.config ?? data
+    const window = windowLabel(actualWindow)
+    const filters = data.config
+    const filterNames: [string, string][] = [['min_profit_factor', 'MIN PF'], ['max_drawdown_pct', 'MAX DD'], ['min_trades', 'MIN TRADES'], ['min_win_rate', 'MIN WR'], ['max_consecutive_losses', 'MAX CONSEC'], ['max_stagnation_pct', 'MAX STAG'], ['min_avg_trade_pnl', 'MIN AVG PNL'], ['min_payout_ratio', 'MIN PAYOUT']]
+    const entries = filterNames.filter(([key]) => typeof filters?.[key] === 'number' && Number.isFinite(filters[key]))
+    return <section className="auto-results-summary" aria-label="Resumen de la corrida">
+      <h2>{title}</h2>
+      {entries.length > 0 && <p>Replay · {entries.map(([key, label]) => `${label}: ${formatNumber(filters[key], 2)}`).join(' · ')}</p>}
+      <div className="auto-results-summary-strip">
+        <div><span>Run ID</span><strong>{data.run_id ?? missing}</strong></div>
+        <div><span>Estado</span><strong>{status ?? data.status ?? missing}</strong></div>
+        <div><span>Estrategias</span><strong>{iterations == null && max == null ? missing : `${iterations ?? '—'} / ${max ?? '—'}`}</strong>{candidates != null && <small>{candidates} pasaron</small>}</div>
+        <div><span>Ventana</span><strong>{window === 'no disponible' ? missing : window}</strong></div>
+        <div><span>Duración</span><strong>{elapsed == null ? missing : formatElapsed(elapsed)}</strong></div>
+      </div>
+    </section>
+  }
   return <section className="gen-results-summary" aria-label="Resumen de la corrida">
     <p className="gen-section-eyebrow">Resumen</p><h2>{title}</h2>
     {mode !== 'auto' && <p>Modelo: {[data.provider, data.model].filter(Boolean).join(' / ') || 'no disponible'}</p>}

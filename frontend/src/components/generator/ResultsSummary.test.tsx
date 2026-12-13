@@ -23,12 +23,25 @@ describe('results summary', () => {
     expect(screen.getByText('Holdout / Replay: 2026-10-06 → 2026-10-12')).toBeInTheDocument()
     expect(screen.getByText('Fin: Validada')).toBeInTheDocument()
   })
+  it('shows AUTO run identity and window without inventing missing telemetry', () => {
+    render(<ResultsSummary mode="auto" status="completed" run={{ run_id: 'run-42', date_from: '2026-01-01', date_to: '2026-02-01', tested: 6, total_strategies: 8 }} />)
+    expect(screen.getByText('run-42')).toBeInTheDocument()
+    expect(screen.getByText('2026-01-01 → 2026-02-01')).toBeInTheDocument()
+    expect(screen.getByText('Estado')).toBeInTheDocument()
+    expect(screen.getAllByText('Sin datos · requiere backend').length).toBeGreaterThan(0)
+    expect(screen.queryByText(/MIN PF/)).not.toBeInTheDocument()
+  })
+  it('renders only Replay filters actually received in the run configuration', () => {
+    render(<ResultsSummary mode="auto" run={{ config: { min_profit_factor: 1.2, min_win_rate: 0 } }} />)
+    expect(screen.getByText(/MIN PF: 1,20/)).toHaveTextContent('MIN WR: 0,00')
+    expect(screen.queryByText(/MAX DD/)).not.toBeInTheDocument()
+  })
   it('does not imply validation for a completed AUTO run', () => {
     render(<ResultsSummary mode="auto" status="completed" run={{ total_strategies: 8, tested: 6, passed: 2 }} />)
     expect(screen.getByText('Corrida AUTO finalizada')).toBeInTheDocument()
     expect(screen.getByText('6 / 8')).toBeInTheDocument()
-    expect(screen.getByText('2')).toBeInTheDocument()
-    expect(screen.getAllByText('no disponible').length).toBeGreaterThan(0)
+    expect(screen.getByText('2 pasaron')).toBeInTheDocument()
+    expect(screen.getAllByText('Sin datos · requiere backend').length).toBeGreaterThan(0)
   })
   it.each([['REJECTED', 'Rechazada'], ['COMPLETED_NO_VALIDATED_CANDIDATE', 'Sin candidata validada'], ['FAILED', 'Fallida'], ['STOPPED', 'Detenida']])('translates terminal state %s with its reason', (state, label) => {
     render(<ResultsSummary mode="milestone" run={{ state, terminal_reason: 'motivo' }} />)

@@ -71,7 +71,7 @@ it('exposes keyboard-operable sort controls, state and a bounded table scroller'
   const store = _store([_row()])
   useGeneratorStore.mockReturnValue(store)
   const { container } = render(<ResultsTable />)
-  const button = screen.getByRole('button', { name: 'PF aprox.' })
+  const button = screen.getByRole('button', { name: 'PF' })
   expect(button.closest('th')).toHaveAttribute('aria-sort', 'none')
   expect(screen.getByRole('button', { name: /FITNESS/ }).closest('th')).toHaveAttribute('aria-sort', 'descending')
   button.focus()
@@ -79,7 +79,7 @@ it('exposes keyboard-operable sort controls, state and a bounded table scroller'
   fireEvent.click(button)
   expect(store.setSort).toHaveBeenCalledWith('profit_factor')
   expect(screen.getByText(/aprox\. \(Cribado\)/)).toBeVisible()
-  expect(screen.getByRole('button', { name: 'WR% aprox.' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'WR%' })).toBeVisible()
   expect(container.querySelector('.gen-strategy-scroll')).toHaveStyle({ overflowX: 'auto' })
   expect(container.querySelector('.gen-strategy-table')).toBeInTheDocument()
 })
@@ -95,6 +95,16 @@ it('supports keyboard row selection and arrow navigation', () => {
   fireEvent.keyDown(row, { key: 'ArrowDown' })
   expect(store.setExpanded).toHaveBeenCalledWith(2)
   expect(screen.getByText('strat_b').closest('tr')).toHaveFocus()
+})
+
+it('separates screening and replay evidence and shows the recorded verdict', () => {
+  useGeneratorStore.mockReturnValue(_store([_row({ result_class: 'SCREENING', fitness_json: JSON.stringify({ replay_approval: { verdict: 'REJECTED', checks: [{ filter: 'min_pf', observed: 0.7, required: 1, comparison: '>=', passed: false }] } }) })]))
+  render(<ResultsTable />)
+  expect(screen.getByText('Cribado aprox.')).toBeInTheDocument()
+  expect(screen.getByText('Replay Nautilus')).toBeInTheDocument()
+  expect(screen.getByText('RECHAZADA')).toHaveAttribute('title', expect.stringContaining('min_pf'))
+  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  expect(screen.getByText('+1,20')).toBeInTheDocument()
 })
 
 describe('FIX B1 — infinite profit_factor renders ∞ green', () => {
@@ -126,7 +136,7 @@ describe('FIX B2 — SCREENING metric cells are muted', () => {
 
     // 1.8 would be full-saturation green on a VALIDATED row; SCREENING mutes it.
     const cell = screen.getByText('1,80')
-    expect(cell.style.color).toBe(GREY)
+    expect(cell.style.color).toBe('var(--color-text-muted)')
     expect(cell.style.color).not.toBe(GREEN)
   })
 })

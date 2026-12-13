@@ -137,6 +137,7 @@ const COLUMNS = [
 // ── Component ──────────────────────────────────────────────────────────────────
 
 export default function LLMIterationsTable({ iterations }: { iterations?: any[] }) {
+  const [order, setOrder] = useState<'asc' | 'desc'>('asc')
   const [expandedId, setExpandedId] = useState<any>(null)
   const [tradesPanel, setTradesPanel] = useState<any>(null) // { id, name }
   const [transcript, setTranscript] = useState<{ runId: string; iteration: number } | null>(null)
@@ -152,7 +153,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
     )
   }
 
-  const sorted = [...iterations].sort((a, b) => (a.iteration_number ?? 0) - (b.iteration_number ?? 0))
+  const sorted = [...iterations].sort((a, b) => ((a.iteration_number ?? 0) - (b.iteration_number ?? 0)) * (order === 'asc' ? 1 : -1))
 
   return (
     <div className="bg-panel" style={S.wrap}>
@@ -161,6 +162,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
           Iteraciones
           <span style={S.count}>({sorted.length})</span>
         </div>
+        <label>Orden <select value={order} onChange={event => setOrder(event.target.value as 'asc' | 'desc')}><option value="asc">Más antiguas</option><option value="desc">Más recientes</option></select></label>
       </div>
 
       <div style={{ overflowX: 'auto' }}>

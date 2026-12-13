@@ -35,6 +35,21 @@ describe('LLMIterationsTable', () => {
     expect(screen.getAllByRole('button', { name: 'Ver conversación' })).toHaveLength(4)
   })
 
+  it('keeps ascending order by default and allows newest first without losing actions', () => {
+    const rows = [
+      { id: 2, iteration_number: 2, run_id: 'r', outcome: 'pass', strategy_name: 'Segunda', yaml_content: 'x', strategy_id: 2, total_trades: 1 },
+      { id: 1, iteration_number: 1, run_id: 'r', outcome: 'fail_parse', strategy_name: 'Primera' },
+    ]
+    render(<LLMIterationsTable iterations={rows} />)
+    const names = () => screen.getAllByRole('row').slice(1).map(row => row.textContent)
+    expect(names()).toEqual([expect.stringContaining('Primera'), expect.stringContaining('Segunda')])
+    fireEvent.change(screen.getByLabelText('Orden'), { target: { value: 'desc' } })
+    expect(names()).toEqual([expect.stringContaining('Segunda'), expect.stringContaining('Primera')])
+    expect(screen.getAllByRole('button', { name: 'Ver conversación' })).toHaveLength(2)
+    expect(screen.getByRole('button', { name: 'YAML' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Trades' })).toBeInTheDocument()
+  })
+
   it('shows the historical 404 state', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }))
     render(<LLMIterationsTable iterations={[{ id: 1, run_id: 'llm_old', iteration: 1, outcome: 'fail_parse' }]} />)

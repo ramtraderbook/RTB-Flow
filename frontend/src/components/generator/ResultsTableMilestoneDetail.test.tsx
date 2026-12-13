@@ -59,6 +59,13 @@ it('composes the AUTO summary above its existing strategies table', () => {
   expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument()
 })
 
+it('shows a preview panel for AUTO and loads the selected strategy', async () => {
+  renderAs('auto')
+  expect(screen.getByRole('complementary', { name: 'Vista previa de estrategia' })).toBeInTheDocument()
+  fireEvent.click(screen.getByText('Alpha'))
+  expect(await screen.findByText('name: Alpha')).toBeInTheDocument()
+})
+
 it('keeps the previous actions for a non-milestone run', () => {
   renderAs('auto')
   expect(screen.queryByRole('button', { name: 'Detalle de Alpha' })).not.toBeInTheDocument()
