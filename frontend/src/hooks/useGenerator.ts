@@ -399,7 +399,11 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
         void 0
       }
     }
-    set((s) => ({ config: { ...s.config, ...partial } }))
+    set((s) => {
+      const config = { ...s.config, ...partial }
+      const changed = config.llm.launch_lane !== s.config.llm.launch_lane || JSON.stringify(buildLLMRunBody(config)) !== JSON.stringify(buildLLMRunBody(s.config))
+      return { config, llmPreflight: changed ? null : s.llmPreflight }
+    })
   },
 
   setCombinator: (partial) =>
@@ -408,7 +412,11 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
     })),
 
   setLLMConfig: (partial) =>
-    set((s) => ({ config: { ...s.config, llm: { ...s.config.llm, ...partial } } })),
+    set((s) => {
+      const config = { ...s.config, llm: { ...s.config.llm, ...partial } }
+      const changed = config.llm.launch_lane !== s.config.llm.launch_lane || JSON.stringify(buildLLMRunBody(config)) !== JSON.stringify(buildLLMRunBody(s.config))
+      return { config, llmPreflight: changed ? null : s.llmPreflight }
+    }),
 
   setSort: (key) =>
     set((s) => ({
