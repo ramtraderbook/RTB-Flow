@@ -1,7 +1,7 @@
 import { ScreeningGateControls } from '../../LaunchReadiness'
-export default function FitnessSection({ config, setConfig, S, showAdvanced, setShowAdvanced }: any) {
+export default function FitnessSection({ config, setConfig, S, showAdvanced, setShowAdvanced , count }: any) {
   return <section className="gen-form-section" aria-label="Filtros de fitness">
-    <h2 className="gen-section-title">Filtros de fitness</h2>
+    <h2 className="gen-section-title">Filtros de fitness <span className="gen-group-count">{count}</span></h2>
       {/* Advanced filters accordion */}
       <button
         style={{

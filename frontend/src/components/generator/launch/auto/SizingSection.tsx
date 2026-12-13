@@ -1,6 +1,6 @@
-export default function SizingSection({ c, setCombinator, S }: any) {
+export default function SizingSection({ c, setCombinator, S , count }: any) {
   return <section className="gen-form-section" aria-label="Tamaño de posición">
-    <h2 className="gen-section-title">Tamaño de posición</h2>
+    <h2 className="gen-section-title">Tamaño de posición <span className="gen-group-count">{count}</span></h2>
           {/* Position Sizing */}
           <div style={S.section}>POSITION SIZING</div>
           <div style={{ marginBottom: 8 }}>

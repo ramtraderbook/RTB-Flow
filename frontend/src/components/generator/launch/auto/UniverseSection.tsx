@@ -1,6 +1,6 @@
-export default function UniverseSection({ c, setCombinator, handleModuleToggle, hasRequiredModules, S }: any) {
+export default function UniverseSection({ c, setCombinator, handleModuleToggle, hasRequiredModules, S , count }: any) {
   return <section className="gen-form-section" aria-label="Universo de indicadores">
-    <h2 className="gen-section-title">Universo de indicadores</h2>
+    <h2 className="gen-section-title">Universo de indicadores <span className="gen-group-count">{count}</span></h2>
           {/* Módulos */}
           <div style={S.section}>MODULOS</div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 8 }}>

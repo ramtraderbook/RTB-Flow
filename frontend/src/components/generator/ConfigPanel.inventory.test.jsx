@@ -56,6 +56,7 @@ describe('inventario de controles existentes', () => {
       "button::TRANS",
       "button::▸FILTROS DE FITNESS (expandir)",
       "button:button:PROBAR",
+      "button:button:Restablecer valores iniciales",
       "input:checkbox:Depth",
       "input:checkbox:General",
       "input:checkbox:Order Flow",

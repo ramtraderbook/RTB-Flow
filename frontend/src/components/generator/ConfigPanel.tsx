@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react'
-import { useGeneratorStore } from '../../hooks/useGenerator'
+import { DEFAULT_CONFIG, useGeneratorStore } from '../../hooks/useGenerator'
 import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/generatorSound'
 import { clampRangePair } from '../../utils/rangeHelpers'
+import { formatNumber } from '../../utils/format'
 import { ScreeningGateControls, LLMLaunchPreflight } from './LaunchReadiness'
 import HypothesisSection from './launch/HypothesisSection'
 import ScopeSection from './launch/ScopeSection'
@@ -9,7 +10,7 @@ import CompositionSection from './launch/CompositionSection'
 import WindowSection from './launch/WindowSection'
 import ModelBudgetSection from './launch/ModelBudgetSection'
 import AdvancedOptions from './launch/AdvancedOptions'
-import { changesFromDefault, formatChangeValue, groupChangeCount, changeCountLabel } from './launch/changeCounters'
+import { autoChangesFromDefault, autoGroupChangeCount, changesFromDefault, formatChangeValue, groupChangeCount, changeCountLabel } from './launch/changeCounters'
 import UniverseSection from './launch/auto/UniverseSection'
 import MarketSection from './launch/auto/MarketSection'
 import ExitsSection from './launch/auto/ExitsSection'
@@ -474,6 +475,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
   const activeTab = mode ?? localTab
   const setActiveTab = (next: 'auto' | 'llm') => { setLocalTab(next); onModeChange?.(next) }
   const [showAdvanced, setShowAdvanced] = useState(false)
+  const [autoReviewed, setAutoReviewed] = useState(false)
 
   const c = config.combinator
   const isRunning = status === 'started' || status === 'generating' || status === 'backtesting' || status === 'paused'
@@ -525,10 +527,19 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
     }
   }
 
+  const autoCount = (group: string) => changeCountLabel(autoGroupChangeCount(config, group))
+  const formatAutoValue = (value: any): string => typeof value === 'number' ? formatNumber(value, 8).replace(/,?0+$/, '') : Array.isArray(value) ? value.map(formatAutoValue).join(', ') : formatChangeValue(value)
+  const resetAuto = () => {
+    const defaults = structuredClone(DEFAULT_CONFIG)
+    const { llm, mode, manual_yaml, ...autoDefaults } = defaults
+    setConfig(autoDefaults)
+    setAutoReviewed(false)
+  }
+
   // ── Render ───────────────────────────────────────────────────────────────
 
   return (
-    <div className={activeTab === 'llm' ? 'gen-board-root' : 'bg-panel'} style={activeTab === 'llm' ? undefined : S.wrap}>
+    <div className="gen-board-root">
 
       {/* Tabs */}
       {mode === undefined && <div style={{ display: 'flex', borderBottom: '1px solid #1f2937', marginBottom: 10, gap: 2 }}>
@@ -539,16 +550,21 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
         ))}
       </div>}
 
-      <div className={activeTab === 'llm' ? 'gen-launch-layout gen-board' : 'gen-launch-layout'}><div className={activeTab === 'llm' ? 'gen-board-content' : 'gen-launch-form'}>
-      {activeTab === 'auto' && <div>
-          <UniverseSection c={c} setCombinator={setCombinator} handleModuleToggle={handleModuleToggle} hasRequiredModules={hasRequiredModules} S={S} />
-          <MarketSection c={c} setCombinator={setCombinator} S={S} ChipSelect={ChipSelect} TF_OPTIONS={TF_OPTIONS} MM_OPTIONS={MM_OPTIONS} />
-          <ExitsSection c={c} setCombinator={setCombinator} S={S} Toggle={Toggle} />
-          <SizingSection c={c} setCombinator={setCombinator} S={S} />
-          <GenerationSection c={c} setCombinator={setCombinator} S={S} />
-          <BacktestSection config={config} setConfig={setConfig} S={S} />
-          <FitnessSection config={config} setConfig={setConfig} S={S} showAdvanced={showAdvanced} setShowAdvanced={setShowAdvanced} />
-          <NotificationSection config={config} setConfig={setConfig} SoundNotificationControl={SoundNotificationControl} />
+      <div className={activeTab === 'llm' ? 'gen-launch-layout gen-board' : 'gen-launch-layout gen-board gen-auto-board'}><div className="gen-board-content">
+      {activeTab === 'auto' && <div className="gen-auto-columns">
+        <div className="gen-auto-column">
+          <UniverseSection count={autoCount('universe')} c={c} setCombinator={setCombinator} handleModuleToggle={handleModuleToggle} hasRequiredModules={hasRequiredModules} S={S} />
+          <MarketSection count={autoCount('market')} c={c} setCombinator={setCombinator} S={S} ChipSelect={ChipSelect} TF_OPTIONS={TF_OPTIONS} MM_OPTIONS={MM_OPTIONS} />
+          <section className="gen-form-section" aria-label="Resumen de la búsqueda"><h2>Resumen de la búsqueda</h2><p>Universo: {c.modules.join(' · ')} · {formatAutoValue(c.num_indicators)} indicadores</p><p>Dirección: {c.direction} · Timeframes: {c.timeframes.join(' · ')}</p><p>Mercado: {c.allowed_market_modes.join(' · ')}</p><p>Salidas: SL {formatAutoValue(c.sl_range)} % · {c.tp_type} · TP1 {formatAutoValue(c.tp1_range)} · TP2 {formatAutoValue(c.tp2_range)} · hold {formatAutoValue(c.max_hold_range)} s · trailing {c.trailing_enabled ? c.trailing_type : 'OFF'}</p><p>Tamaño: {c.sizing_mode === 'fixed_usd' ? `${formatAutoValue(c.fixed_usd_amount)} USDT` : `Base ${formatAutoValue(c.base_pct)} % · extra ${formatAutoValue(c.per_extra_optional)} % · máx. ${formatAutoValue(c.max_pct)} %`}</p><p>Ventana: {config.date_from} → {config.date_to}</p><p>Filtros: PF ≥ {formatAutoValue(config.min_profit_factor)} · DD ≤ {formatAutoValue(config.max_drawdown_pct)} % · trades ≥ {formatAutoValue(config.min_trades)} · WR ≥ {formatAutoValue(config.min_win_rate)} %</p></section>
+        </div><div className="gen-auto-column">
+          <NotificationSection count={autoCount('notification')} config={config} setConfig={setConfig} SoundNotificationControl={SoundNotificationControl} />
+          <ExitsSection count={autoCount('exits')} c={c} setCombinator={setCombinator} S={S} Toggle={Toggle} />
+          <SizingSection count={autoCount('sizing')} c={c} setCombinator={setCombinator} S={S} />
+          <BacktestSection count={autoCount('backtest')} config={config} setConfig={setConfig} S={S} />
+        </div><div className="gen-auto-column">
+          <GenerationSection count={autoCount('generation')} c={c} setCombinator={setCombinator} S={S} />
+          <FitnessSection count={autoCount('fitness')} config={config} setConfig={setConfig} S={S} showAdvanced={showAdvanced} setShowAdvanced={setShowAdvanced} />
+        </div>
       </div>}
 
       {/* ── Tab: LLM ──────────────────────────────────────────────── */}
@@ -568,7 +584,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
           <ul>{changesFromDefault(config).map(({ field, initial, current }) => <li key={field}>{field}: {formatChangeValue(initial)} → {formatChangeValue(current)}</li>)}</ul>
           {changesFromDefault(config).length === 0 && <p>Sin cambios en la configuración.</p>}
         </section>
-      </> : <div><p>Fechas: {config.date_from} → {config.date_to}</p><p>Capital: {config.initial_capital} USDT</p><p>Modo: Cribado Nautilus · precise</p><p>Estrategias máximas: {c.max_strategies}</p><p>Caché y gates de fidelidad: sin verificación previa en AUTO.</p><p>Depth no está disponible en Cribado; requiere Replay fresco.</p></div>}
+      </> : <div className="gen-rail-summary"><h3>Orden de lanzamiento</h3><p>{hasRequiredModules ? '✓ General o Order Flow seleccionado' : '⚠ Selecciona General o Order Flow'}</p><p>Fechas: {config.date_from} → {config.date_to}</p><p>Capital: {formatAutoValue(config.initial_capital)} USDT</p><p>Modo: Cribado Nautilus · precise</p><p>Estrategias máximas: {formatChangeValue(c.max_strategies)}</p><p>Caché y gates de fidelidad: sin verificación previa en AUTO.</p><p>Depth no está disponible en Cribado; requiere Replay fresco.</p><p>Cribado: métricas aproximadas; no aprueba estrategias. Los finalistas requieren Replay Nautilus fresco.</p><h3>Cambios respecto a los valores iniciales</h3><ul>{autoChangesFromDefault(config).map(({ field, initial, current }) => <li key={field}>{field}: {formatAutoValue(initial)} → {formatAutoValue(current)}</li>)}</ul>{autoChangesFromDefault(config).length === 0 && <p>Sin cambios en la configuración.</p>}<a className="gen-auto-review-action" role="button" tabIndex={0} onClick={() => setAutoReviewed(true)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setAutoReviewed(true) } }}>Revisar</a>{autoReviewed && <p role="status">Revisión previa actualizada · sin verificación de caché.</p>}<button type="button" onClick={resetAuto}>Restablecer valores iniciales</button></div>}
       {!isRunning && loading && <p role="status" style={{ color: '#fbbf24', fontSize: 10 }}>Esperá a que termine la operación en curso.</p>}
       {!isRunning && activeTab === 'llm' && llmBriefMissing && <p style={{ color: '#fbbf24', fontSize: 10 }}>Completá el brief de estrategia para iniciar.</p>}
       {/* Botones Run / Pause / Stop */}

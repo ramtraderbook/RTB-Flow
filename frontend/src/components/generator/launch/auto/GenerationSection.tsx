@@ -1,6 +1,6 @@
-export default function GenerationSection({ c, setCombinator, S }: any) {
+export default function GenerationSection({ c, setCombinator, S , count }: any) {
   return <section className="gen-form-section" aria-label="Generación">
-    <h2 className="gen-section-title">Generación</h2>
+    <h2 className="gen-section-title">Generación <span className="gen-group-count">{count}</span></h2>
           {/* Max estrategias + Modo */}
           <div style={S.section}>GENERACION</div>
           <div style={S.row}>

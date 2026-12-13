@@ -15,7 +15,8 @@ import ResultsTable from './ResultsTable'
 import ConfigPanel from './ConfigPanel'
 
 // Module mocks — Vitest hoists these above imports.
-vi.mock('../../hooks/useGenerator', () => ({
+vi.mock('../../hooks/useGenerator', async (importOriginal) => ({
+  DEFAULT_CONFIG: (await importOriginal()).DEFAULT_CONFIG,
   useGeneratorStore: vi.fn(),
 }))
 vi.mock('../../utils/generatorSound', () => ({

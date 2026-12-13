@@ -1,6 +1,6 @@
-export default function MarketSection({ c, setCombinator, S, ChipSelect, TF_OPTIONS, MM_OPTIONS }: any) {
+export default function MarketSection({ c, setCombinator, S, ChipSelect, TF_OPTIONS, MM_OPTIONS , count }: any) {
   return <section className="gen-form-section" aria-label="Dirección y mercado">
-    <h2 className="gen-section-title">Dirección y mercado</h2>
+    <h2 className="gen-section-title">Dirección y mercado <span className="gen-group-count">{count}</span></h2>
           <div style={S.row}>
             <div style={S.col}>
               <div style={S.label}>DIRECCION</div>

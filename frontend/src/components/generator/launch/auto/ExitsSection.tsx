@@ -1,7 +1,7 @@
 import { clampRangePair } from '../../../../utils/rangeHelpers'
-export default function ExitsSection({ c, setCombinator, S, Toggle }: any) {
+export default function ExitsSection({ c, setCombinator, S, Toggle , count }: any) {
   return <section className="gen-form-section" aria-label="Salidas">
-    <h2 className="gen-section-title">Salidas</h2>
+    <h2 className="gen-section-title">Salidas <span className="gen-group-count">{count}</span></h2>
           {/* SL Range */}
           <div style={S.section}>STOP LOSS</div>
           <div style={S.row}>

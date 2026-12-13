@@ -1,18 +1,18 @@
-export default function BacktestSection({ config, setConfig, S }: any) {
+export default function BacktestSection({ config, setConfig, S , count }: any) {
   return <section className="gen-form-section" aria-label="Backtest y capital">
-    <h2 className="gen-section-title">Backtest y capital</h2>
+    <h2 className="gen-section-title">Backtest y capital <span className="gen-group-count">{count}</span></h2>
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>FECHA DESDE</div>
           <input aria-label="Fecha desde AUTO" type="date" style={S.input}
             value={config.date_from}
-            onChange={(e) => setConfig({ date_from: e.target.value })} />
+            onChange={(e) => setConfig({ date_from: e.target.value })} /><span className="gen-iso-date">{config.date_from}</span>
         </div>
         <div style={S.col}>
           <div style={S.label}>FECHA HASTA</div>
           <input aria-label="Fecha hasta AUTO" type="date" style={S.input}
             value={config.date_to}
-            onChange={(e) => setConfig({ date_to: e.target.value })} />
+            onChange={(e) => setConfig({ date_to: e.target.value })} /><span className="gen-iso-date">{config.date_to}</span>
         </div>
       </div>
       <div style={S.row}>
