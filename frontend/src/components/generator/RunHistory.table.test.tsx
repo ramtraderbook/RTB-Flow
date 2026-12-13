@@ -1,10 +1,13 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+
+const historyCss = readFileSync('src/components/generator/RunHistory.css', 'utf8')
 import { afterEach, expect, it, vi } from 'vitest'
 import RunHistory from './RunHistory'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
 const initial = useGeneratorStore.getState()
-afterEach(() => useGeneratorStore.setState(initial, true))
+afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
 it('filters runs, loads a row and compares selected runs without ranking', () => {
   const loadRun = vi.fn()
@@ -153,6 +156,23 @@ it('renders completed classic and unfinished milestone history honestly', () => 
   render(<RunHistory embedded />)
   expect(within(screen.getByRole('button', { name: 'unfinished' }).closest('tr')!).getByText('Validación sin terminar')).toBeVisible()
   expect(within(screen.getByRole('button', { name: 'classic-done' }).closest('tr')!).getByText('Completada')).toBeVisible()
+})
+
+it('keeps history primary text readable and the table internally scrollable', () => {
+  expect(historyCss).toMatch(/\.gen-history table\s*\{[^}]*font-size:\s*12px/)
+  expect(historyCss).toMatch(/:is\(th,td\)\s*\{[^}]*height:\s*36px;\s*padding:\s*6px 8px/)
+  expect(historyCss).toMatch(/\.gen-history td small\s*\{[^}]*font-size:\s*11px/)
+  expect(historyCss).toMatch(/\.gen-history-scroll\s*\{[^}]*overflow:\s*auto/)
+})
+
+it('uses the shared Spanish state in the inactive milestone toast', async () => {
+  const showToast = vi.fn()
+  useGeneratorStore.setState({ ...initial, status: 'idle', loadHistory: vi.fn(), showToast, llmHistory: [], runHistory: [{ run_id: 'm', run_type: 'llm', lane: 'milestone' }] }, true)
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.includes('/active') ? { active: false } : { state: 'VALIDATING', shortlist: [] } })))
+  render(<RunHistory embedded />)
+  fireEvent.click(screen.getByRole('button', { name: 'm' }))
+  await waitFor(() => expect(showToast).toHaveBeenCalledWith('Milestone en estado Validación sin terminar sin proceso activo verificable: se muestra como detenido.', 'info'))
+  vi.unstubAllGlobals()
 })
 
 it('shows an empty history', () => {

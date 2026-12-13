@@ -55,6 +55,7 @@ it('offers a results workspace with a searchable candidate list and iterations t
   vi.stubGlobal('fetch', vi.fn(async () => ok({})))
   render(<LLMResultsPanel section="results" />)
   expect(screen.getByRole('region', { name: 'Embudo de resultados' })).toBeVisible()
+  expect(screen.getByRole('heading', { name: /Estrategias/, level: 2 })).toBeVisible()
   fireEvent.change(screen.getByLabelText('Buscar'), { target: { value: 'zzz' } })
   expect(screen.getByText('Sin estrategias para estos filtros.')).toBeVisible()
   fireEvent.click(screen.getByRole('tab', { name: 'Iteraciones' }))
@@ -144,6 +145,13 @@ it('blocks rejected AUTO preview save', async () => {
   expect(await screen.findByRole('button', { name: 'Save en Prod' })).toBeDisabled()
 })
 
+
+it('uses a level-two heading for live activity', () => {
+  useGeneratorStore.setState({ ...initial, runId: 'live-heading', runType: 'milestone', status: 'completed' }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok({ state: 'VALIDATED', shortlist: [] })))
+  render(<LLMResultsPanel section="live" />)
+  expect(screen.getByRole('heading', { name: 'Actividad reciente', level: 2 })).toBeVisible()
+})
 
 it('shows classic backend error and scrollable iterations', () => {
   useGeneratorStore.setState({ ...initial, runId: 'classic', runType: 'llm', status: 'error', progress: { error_message: 'backend failure' }, loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)

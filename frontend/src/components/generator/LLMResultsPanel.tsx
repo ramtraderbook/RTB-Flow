@@ -607,7 +607,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
       {(!section || section === 'live') && pollingAlert}
       <div className="gen-live-grid llm-live-middle">
         <div className="gen-live-card">{runType === 'milestone' ? (milestoneFunnel ? <MilestoneFunnel /> : <p>Embudo: Sin datos · requiere backend</p>) : <LLMFunnel funnel={funnel} />}</div>
-        <section className="gen-live-card" aria-label="Actividad reciente"><h3>Actividad reciente</h3><p>Ilustrativo · requiere datos nuevos del backend</p><p>Sin datos · requiere backend</p></section>
+        <section className="gen-live-card" aria-label="Actividad reciente"><h2 className="mt-0 mb-[var(--s3)] text-[length:var(--t16)]">Actividad reciente</h2><p>Ilustrativo · requiere datos nuevos del backend</p><p>Sin datos · requiere backend</p></section>
       </div>
       <section className="gen-live-card llm-live-ledger" aria-label="Iteraciones">{runType === 'milestone' ? <p>Iteraciones clásicas no disponibles<HelpPopover label="Ayuda: Iteraciones clásicas">Este carril no lista filas de iteraciones clásicas.</HelpPopover></p> : <><div style={S.filterRow}>
         <label style={S.checkboxLabel}>

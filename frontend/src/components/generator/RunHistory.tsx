@@ -136,7 +136,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
           // Un milestone no terminal sin proceso vivo no debe bloquear la UI como "en curso".
           if (token !== selection.current || busy()) return
           status = 'stopped'
-          useGeneratorStore.getState().showToast?.(`Milestone en estado ${milestone.state} sin proceso activo verificable: se muestra como detenido.`, 'info')
+          useGeneratorStore.getState().showToast?.(`Milestone en estado ${resolveRunStatus({ state: milestone.state, active: false }).label} sin proceso activo verificable: se muestra como detenido.`, 'info')
         }
         if (token !== selection.current || busy()) return
         const rows = projectMilestoneResults(milestone.shortlist)
