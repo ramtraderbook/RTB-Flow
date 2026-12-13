@@ -20,6 +20,8 @@ Status: active
 
 - S12: «Aprobar y ejecutar el diagnóstico aislado» to «¿Aprobás registrar y ejecutar `b12-engfix-r4` / `b12-engfix-long-r4` con la propuesta `558f84bb…`, YAML `f9956cdc…` y parámetros `06fd8b29…`? Son 500 USDT simulados, 5×, tamaño fijo 150 USDT, SL 0,40 %, TP 0,54/0,55/0,56 %, DSR > 0,95 y los demás filtros de r3 sin cambios. Las dos verificaciones independientes pendientes siguen sin certificar.» «Base nueva no promocionable. Desde optimización hasta latencia si los filtros lo permiten, con productores externos. Sin OOS, paper ni órdenes.»
 
+- S13: «Agregar la opción y aceptar CAUTION (recomendado)» «Agrego `--accept-scenarios-caution` a la CLI, con pruebas y docs, sin cambiar umbrales. Después registro Escenarios en r4 con tu aceptación explícita, que queda en el recibo, y corro Latencia real 0/30/80 ms. Sin OOS ni órdenes.»
+
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
@@ -31,7 +33,9 @@ Status: active
 - T4 [done] Verify bounded presentation QA and document evidence. (S5, S6) Route: fixture QA; r2 commit `09f27caf`, r3 test tooling commit `a36324f5` (439 added lines); evidence and UI limitation in L24.
 - T8 [done] Report verified train rejection reason and observed versus required count when proven, with API/UI tests and docs, using a runtime separate from r3. (S5, S6, S10) Route: bounded worker and parent checks; commit: `d03ce852` on isolated branch `feat/campaign-b12-reasons`.
 - T9 [done] Prepare and precheck r4 real-history nonpromotable diagnostic under unchanged gates. (S1–S4, S10, S11) Route: bounded worker and parent checks; generator `745fdaab`, proposal helper `85cce4d5`; evidence in L27–L28.
-- T10 [blocked] Run the real diagnostic under the approved bindings and limits in L27 and L29. (S5, S6, S11, S12) Paused awaiting migration session release before Monte Carlo; no D:. Route: bounded worker and parent checks; commit: pending.
+- T10 [done] Run the real diagnostic under the approved bindings and limits in L27 and L29. (S5, S6, S11, S12, S13) Scenarios PASS with explicit CAUTION acceptance; latency PASS (L43). Bounded offline presentation verified with limitations (L47). Route: bounded worker and parent checks; QA commit: `65edb319`.
+
+- T11 [done] Expose the existing operator scenarios CAUTION opt-in in the campaign CLI. (S13) Risk: item 2 (promotion gate opt-in). Route: bounded worker; commits: `f851a987` (test(nautilus): one-line test-double fix for test_on_stop_force_closes_native_open_position) and `6a39628f` (feat(campaign): --accept-scenarios-caution; 206 insertions / 1 deletion across `scripts/run_campaign.py`, `docs/STRATEGY_PROMOTION_WORKFLOW.md`, and new `backend_nautilus/tests/test_run_campaign_accept_caution_cli.py`).
 
 ## Log
 
@@ -247,3 +251,81 @@ The migration peer was notified before job97 sensitivity/OAT in the same C: envi
 Job97 reached `SENSITIVITY_PASSED` in 1h03m. Integrity/link and sealed artifact hash were checked; guard and bindings OK. DSR 0.9999894480232207 with 18 trials from the ledger (> approved 0.95). OAT PASS at threshold 0.5: 2/2 robust neighbours, 0 invalid. `p0000`: 133 trades, 401.0689; TP .54: 133 trades, 391.5263; TP .56: 130 trades, 383.6761. Bootstrap PnL median 401.49, CI 356.36–438.89; what-if high fee 362.31, missed signal 378.26. Engineering only, not promotion evidence.
 
 No campaign subprocess remains. T10 is paused awaiting migration session release before Monte Carlo; no D:.
+
+### L34 — Migration and Monte Carlo
+
+Migration: common Git `D:/RTB-Flow/.git`, same worktree `feat/campaign-post-wfo-e2e` at `541f70ab`; Python `D:/RTB-Flow/.venv-nautilus/Scripts/python.exe` with Nautilus 1.231.0. The 27-slot hash `c8a6bfa8ef1f62c8`, replay identity and engine provenance matched sealed True WFO. The five pre-existing T5 files were preserved; no independent verdict, retry or commit was authorized.
+
+Job-98 official dual Monte Carlo PASS in ~9s: 133 trades per model, `MONTE_CARLO_PASSED`, DSR minimum 0.95. Snapshot seal `cbeee494c8e44650d091577898479d397d08e8a660eaa97f0f528bc488823c40` verified.
+
+### L35 — Scenario and fidelity blocker
+
+Job-99 real scenarios aborted at baseline with exit 5 after 25m47s: `summary_environment_mismatch` referred to the old Python path. No receipt or gate verdict; preserve outputs. Job-100 replacement PR fidelity summary `r4/fidelity-post-migration.json` failed with exit 1: 189 passed, 1 failed, 18 deselected. `test_on_stop_force_closes_native_open_position` lacked `_last_bar_close_ms` on its test double. No production edit; test-only correction and full gate rerun remain pending. No Escenarios retry until fidelity is green; no promotion or real/paper/testnet orders.
+
+Owner resumed: «con mi autorizacion inicia!!!»
+
+### L36 — Fidelity correction and gate rerun
+
+A one-line test-double-only fix initialized `_last_bar_close_ms=0.0`. RED: `AttributeError`; GREEN: 5 passed. Differential: 4 before/after. Job-1 PR fidelity: 190 passed, 18 deselected, 11 warnings, exit 0; `get_gate_status` passed without forced CI data.
+
+### L37 — Real scenarios and stop
+
+Job-2 ran three fresh real Replays with approved bindings in 1h, validation `VALIDATED`, native. Baseline adjusted 401.0689; fee shock 341.87 (85.24%); 5x slippage 319.63 (79.70%). Both scenarios passed the 50% floor (2 passed, 0 failed), but the latter was below the 80% ROBUST requirement: valid `CAUTION`, exit 4.
+
+Receipt `r4/results/scenarios_campaign_458bcd4a31a73ee716c4fcf3ac55d2076b8116e01eccd17d9dddb6129ffed68e_fidelity01/scenarios.json`, SHA256 `32b27fe9f4f52b7b745daed9c2e049e35f9132526bfe462f6dd775663dacb262`, matches the approved YAML, window and economics. SQLite remains `MONTE_CARLO_PASSED`, with no persisted scenario or latency runs. Stopped under authorization pending owner direction: no latency, OOS, gate changes or retries. This is diagnostic evidence, not promotion evidence.
+
+### L38 — CLI acceptance diagnosis and owner choice
+
+`StageInputs.accept_scenarios_caution` (backend_nautilus/campaign/driver.py:491, used at :1763/:1772 by ScenariosGate, recorded as details.accept_caution_opt_in) exists but scripts/run_campaign.py builds StageInputs (~line 137) without any way to set it, so a bound fresh CAUTION receipt can only map to FAIL from the CLI.
+
+«Agregar la opción y aceptar CAUTION (recomendado)» «Agrego `--accept-scenarios-caution` a la CLI, con pruebas y docs, sin cambiar umbrales. Después registro Escenarios en r4 con tu aceptación explícita, que queda en el recibo, y corro Latencia real 0/30/80 ms. Sin OOS ni órdenes.»
+
+### L39 — Exact CLI opt-in spelling
+
+Independent verification found argparse accepted abbreviated CAUTION opt-ins and could persist PASS without the full explicit flag; baseline rejected them. The CLI now rejects uniquely resolving partial spellings while preserving other option abbreviations. Focused tests cover rejection without execution or SQLite/receipt mutation. T11 remains in progress pending independent disposition. Advisory follow-up outside this slice: `backend_nautilus/live/robustness_gate.py:469` warns that the environment variable is set even when acceptance came from the CLI.
+
+### L40 — Approval resume compatibility
+
+Independent verification found that strategy approval resume forwards a namespace without `accept_scenarios_caution`, causing `AttributeError` in `run_candidate`; the same case passed on baseline `541f70ab`. The adapter now defaults an absent attribute to `False`, without adding an approval CLI flag. A stubbed regression verifies the default. Locally the approval CLI changed from 17 passed/1 failed to 18 passed; the five-file regression changed from 295 passed/1 failed to 297 passed (one new test). T11 remained in progress pending independent disposition at this point; no campaign was run.
+
+### L41 — T11 independent verification
+
+Round 1 found abbreviation `--accept-scenarios-cautio` opting in (fixed, L39); round 2 found the approval-resume caller crash (fixed, L40). Round 3 in a clean worktree at `541f70ab` with only T11 applied: claims 1–5 MET. Compatibility includes approval resume with `accept_scenarios_caution` False; CAUTION passes only with the full flag and recorded `accept_caution_opt_in` true, and fails without it; REJECT and INCONCLUSIVE never pass. Exact spelling and existing abbreviation parity hold across all subcommands; thresholds, identities and Cribado hashes are unchanged; docs are accurate. Parent baseline RED: 5 failed, 2 passed; candidate: 297 passed across five campaign/approval test files.
+
+Advisories: the private argparse hook works on Python 3.14.4 but is not a public contract; recheck on Python upgrades. `backend_nautilus/live/robustness_gate.py:469` names `ROBUSTNESS_GATE_ACCEPT_CAUTION` even when acceptance came from the CLI (follow-up; frozen during r4). Native review (RDD) was unavailable: `gentle-ai review mode status` reported the clone-local review mode path unsafe (ACL) after migration; not fixed.
+
+### L42 — r4 Scenarios registration
+
+Protected SQLite backup `r4/backups/pre-scenarios-step.db` had `quick_check` OK before the step. One official `run_campaign.py run ... --max-steps 1 --dsr-min 0.95 --accept-scenarios-caution` advanced r4 to `SCENARIOS_PASSED`; status shows scenarios present, integrity_checked, linked_to_transition, verdict PASS. Gate artifact SHA256 `32b27fe9f4f52b7b745daed9c2e049e35f9132526bfe462f6dd775663dacb262`, details `{"accept_caution_opt_in": true}`. Owner explicitly accepted CAUTION (S13).
+
+Real latency sweep 0/30/80 ms (legacy bar exits, 500 USDT, 5x, same IS window and staged YAML) launched to `r4/results/<staged>_latency01`; no latency verdict yet. T5 product diff hash unchanged `73c76867...`. Slice boundary: 19,283 authored changed lines in 138 commits on `feat/campaign-post-wfo-e2e` since `origin/master`; delivery shape to be chosen with the owner, no push.
+
+### L43 — r4 latency and preliminary presentation QA
+
+Parent-reported real latency registration: one official step exit 0 `STEP_LIMIT`, state `LATENCY_PASSED`; `pre-latency-step.db` quick_check OK; latency receipt SHA256 `e5fbbc4187e42de60c1b235bce3097e21b3f31ab42ba3631d3278a7d64903fa7`, integrity_checked and linked_to_transition true, six guards present. T10 execution is done; presentation remains pending.
+
+The protected r4 SQLite backup had quick_check OK; source SHA256 `fcf83505d34c975ca4bd13dc0b752740fd9553fe44c6b5d9048127c0e00e78a7` was unchanged before and after. Source `-wal` and `-shm` sidecars were present afterward and were not removed; their prior presence was not checked. r2/r3 preservation checks passed before and after (6 + 7 tests each).
+
+The first bounded r4 reader attempt reached transitions HTTP 200, but report and run-report returned HTTP 409: `invalid true WFO dispatch evidence`, caused by `progress identity mismatch` (`backend_nautilus/campaign/machine.py:341–356`). The cause of the mismatch is not yet isolated; this may reflect the QA runtime rather than corrupted evidence. No successful bundle or browser presentation is claimed, and no Vite server was started.
+
+### L44 — r4 presentation diagnosis, incomplete
+
+With the authorized Rust runtime, a sanitized in-memory diagnostic observed all three GETs HTTP 200, followed by fail-closed `forbidden read attempted` and no bundle. The rejected read originates in Monte Carlo evaluation via `funding_rates.table_meta()` → `load_table()` (`backend_nautilus/backtest/funding_rates.py:135`): that loader reads the whole funding table, whose date coverage was not inspected under the no-OOS boundary. It was not preloaded to evade the observer. The temporary exception-reporting patch was removed; no browser verification is claimed. Reader tests: r4 1 passed; r2+r3 13 passed. Presentation, redaction and stage-detail verification remain pending.
+
+### L45 — Unavailable-funding presentation capture, browser pending
+
+Owner approved an isolated presentation-only absent-funding path, without changing observer, identity or gate checks. The real loader used a verified nonexistent QA-local path and restored its singleton. With the Rust 27 runtime, real report, run-report and transitions returned HTTP 200; the observer completed without a violation and emitted a redacted bundle. This is unavailable-funding presentation evidence only, not a funding assessment. The report shows LATENCY_PASSED, 12 PASS gates and scenarios `accept_caution_opt_in=true`; later promotion gates are absent. MC reports funding stress not applied for lack of verified exposure. R4 tests: 3 passed; r2+r3: 13 passed. Initial test-first run failed at collection because the new helper did not exist, not a behavioral RED.
+
+Offline browser remains unverified: the authorized Python lacks Playwright (`ModuleNotFoundError`). The attempted Vite process exited because port 5199 was already occupied by another process; the readiness response belonged to that existing server, which was not stopped. The failed Vite log also announced dependency re-optimization before the port error; any Vite-owned cache effect was not inspected or removed. No screenshot or UI omission finding is claimed. No OOS or promotion was performed.
+
+### L46 — Reader preservation check; browser still pending
+
+`D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B -m pytest -p no:cacheprovider --tb=short backend_nautilus/tests/test_engineering_r4_reader.py` exited 0: 3 passed. The programmatic Vite/Node harness, browser assertions, screenshot, UI omission assessment and port-closure check remain pending; no browser presentation is claimed.
+
+### L47 — Bounded r4 offline presentation verified
+
+Superseding the pending presentation notes in L43–L46: parent job-4 Node Playwright Chromium passed against isolated programmatic Vite at `127.0.0.1:15249`, exit 0, with the port closed afterward. An independent verifier PASS covered the recorded offline presentation. Reader checks: r4 3 passed, r2/r3 13 passed; Node 6 passed. Three redacted responses were HTTP 200: `LATENCY_PASSED`, 12 PASS gates and 13 transitions, `p0000` and the correct minted hash. Static and smoke were not integrity reverified.
+
+Monte Carlo shows both models PASS, 133 trades each and 1000 simulations; funding stress was not applied. The unavailable funding loader was presentation-only: `replay_identity` still hashes the whole funding file, so this is not proof of byte isolation. Scenarios show PASS and opt-in true; Latency shows PASS and age_days only. The API omits the original CAUTION, individual scenarios and 0/30/80 metrics. The latency sweep used `bar_close_heuristic`, not native. Performance, websockets and external fonts were deliberately blocked. `results/b12-engineering-ui/r4/campaign-r4.png` shows IS/transition panels only.
+
+QA tooling commit `65edb319` is a separate 365-line slice; immediately after it, 19,648 authored changed lines in 139 commits lay since `origin/master`. Preserve slice boundaries; no publish. This is neither promotion nor T5 proof; no OOS execution.
