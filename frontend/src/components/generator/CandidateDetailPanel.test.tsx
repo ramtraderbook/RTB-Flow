@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import CandidateDetailPanel from './CandidateDetailPanel'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 import { resetReplayValidations } from '../../utils/replayValidationStore'
@@ -23,12 +23,30 @@ it('navigates the detail tabs by keyboard while keeping evidence visible', async
   expect(screen.getByRole('table', { name: 'Comparación de métricas' })).toBeVisible()
   fireEvent.keyDown(summary, { key: 'ArrowRight' })
   expect(screen.getByRole('tab', { name: 'Aprobación y riesgo' })).toHaveFocus()
-  expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeVisible()
+  expect(within(screen.getByRole('tabpanel', { name: 'Aprobación y riesgo' })).getByRole('button', { name: 'Validar con Replay completo' })).toBeVisible()
   fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' })
   expect(screen.getByRole('tab', { name: 'YAML' })).toHaveFocus()
   expect(screen.getByText('name: Alpha')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: 'Ver YAML' }))
   expect(screen.getByRole('tab', { name: 'YAML' })).toHaveAttribute('aria-selected', 'true')
+})
+
+it('starts Replay from the header and disables both entry points while it runs', async () => {
+  let finish!: (value: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const fetcher = vi.fn((url: string) => url.endsWith('/replay-approval-preflight') ? pending : Promise.resolve(response(detail)))
+  vi.stubGlobal('fetch', fetcher)
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} />)
+  const header = (await screen.findByRole('heading', { name: 'Alpha' })).closest('header')!
+  const validate = within(header).getByRole('button', { name: 'Validar con Replay completo' })
+  expect(validate).toBeEnabled()
+  fireEvent.click(validate)
+  await waitFor(() => expect(validate).toBeDisabled())
+  fireEvent.click(screen.getByRole('tab', { name: 'Aprobación y riesgo' }))
+  expect(within(screen.getByRole('tabpanel', { name: 'Aprobación y riesgo' })).getByRole('button', { name: 'Validar con Replay completo' })).toBeDisabled()
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/replay-approval-preflight'))).toHaveLength(1)
+  finish(response({ ready: false }))
+  await waitFor(() => expect(validate).toBeEnabled())
 })
 
 it('separates screening, bounded replay and missing holdout evidence', async () => {
@@ -98,7 +116,7 @@ it('shows actual and legacy milestone windows in the Replay evidence', async () 
   expect(evidence).toHaveTextContent('Holdout: 2026-10-06 → 2026-10-12')
   view.rerender(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} candidate={{}} designWindow={{ date_from: '2026-01-01', date_to: '2026-01-31' }} />)
   expect(evidence).toHaveTextContent('Ventana de diseño: 2026-01-01 → 2026-01-31')
-  expect(evidence).toHaveTextContent('Holdout: No disponible')
+  expect(evidence).toHaveTextContent('Holdout: Sin datos')
 })
 
 it('loads search risk for the selected candidate', async () => {

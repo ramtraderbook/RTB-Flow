@@ -1,6 +1,6 @@
 import { Fragment as ReactFragment, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useGeneratorStore } from '../../hooks/useGenerator'
-import { getReplayValidationState, subscribeReplayValidation } from '../../utils/replayValidationStore'
+import { getReplayValidationState, startReplayValidation, subscribeReplayValidation } from '../../utils/replayValidationStore'
 import LLMReasoningPanel from './LLMReasoningPanel'
 import ReplayApprovalPanel from './ReplayApprovalPanel'
 import SearchRiskCard from './SearchRiskCard'
@@ -82,7 +82,7 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
   const windowLabel = (window: any) => {
     const from = window?.from ?? window?.date_from
     const to = window?.to ?? window?.date_to
-    return from && to ? `${from} → ${to}` : 'No disponible'
+    return from && to ? `${from} → ${to}` : 'Sin datos'
   }
   const display = (value: any) => value == null || value === '' ? 'Sin datos' : typeof value === 'number' ? formatNumber(value, 2) : typeof value === 'boolean' ? (value ? 'Activo' : 'Inactivo') : typeof value === 'string' ? value : JSON.stringify(value)
   const conditions = (value: any) => Array.isArray(value) ? value : Array.isArray(value?.conditions) ? value.conditions : []
@@ -94,15 +94,16 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
     <div className="gen-detail candidate-detail">
       {showDetails && <header className="gen-detail-header">
         {onBack && <button type="button" className="gen-results-detail" onClick={onBack}>← Volver a resultados</button>}
-        <h2>{detail.strategy_name || candidate?.strategy_name || '—'}</h2>
+        <h2>{detail.strategy_name || candidate?.strategy_name || 'Sin datos'}</h2>
         {badge && <span className="gen-results-badge">{badge}</span>}
-        <span>{candidate?.direction ?? detail.direction ?? '—'}</span>
-        <span style={{ color: timeframe ? tfColor(timeframe) : undefined }}>{timeframe ?? '—'}</span>
+        <span>{candidate?.direction ?? detail.direction ?? 'Sin datos'}</span>
+        <span style={{ color: timeframe ? tfColor(timeframe) : undefined }}>{timeframe ?? 'Sin datos'}</span>
         {approval?.verdict && <span>Aprobación: {approval.verdict}</span>}
         {typeof candidate?.replay_trades === 'number' && candidate.replay_trades < 30 && <span>⚠ pocos trades (&lt;30) · Replay acotado: {candidate.replay_trades}</span>}
         <button type="button" onClick={() => setTab(2)}>Ver YAML</button>
         <button type="button" onClick={() => downloadYaml(strategyId, detail.strategy_name)}>Descargar YAML</button>
         <button type="button" onClick={handleSave} disabled={rejected || !!replay.phase || saving}>Guardar estrategia</button>
+        <button type="button" disabled={!!replay.phase} onClick={() => void startReplayValidation(strategyId, detail.run_id)}>{approval ? 'Validar de nuevo con Replay completo' : 'Validar con Replay completo'}</button>
         <span>VALIDATED: Replay fresco acotado; no implica aprobación ni rentabilidad.</span>
       </header>}
       <div className={showDetails ? 'candidate-detail-grid' : undefined}>
@@ -127,28 +128,28 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
       <section className="gen-detail-card" aria-label="Replay Nautilus (fresco)">
         <h3>Replay Nautilus (fresco)</h3>
         {candidate && <div className="gen-detail-evidence">
-          <div>PF Replay: <strong>{fmtRatio(replayMetrics?.profit_factor)}</strong></div>
-          <div>Trades Replay: <strong>{candidate.replay_trades ?? '—'}</strong></div>
-          <div>PF ajustado por costes / haircut: <strong>{fmtRatio(replayMetrics?.profit_factor_haircut)}</strong></div>
+          <div>PF Replay: <strong>{replayMetrics?.profit_factor == null ? 'Sin datos' : fmtRatio(replayMetrics.profit_factor)}</strong></div>
+          <div>Trades Replay: <strong>{candidate.replay_trades ?? 'Sin datos'}</strong></div>
+          <div>PF ajustado por costes / haircut: <strong>{replayMetrics?.profit_factor_haircut == null ? 'Sin datos' : fmtRatio(replayMetrics.profit_factor_haircut)}</strong></div>
           <div>Ventana de diseño: {windowLabel(designWindow)}</div>
           <div>Holdout: {windowLabel(holdoutWindow)}</div>
-          <div>Veredicto milestone: {badge ?? '—'}{reason ? ` · ${reason}` : ''}</div>
+          <div>Veredicto milestone: {badge ?? 'Sin datos'}{reason ? ` · ${reason}` : ''}</div>
         </div>}
         <ReplayApprovalPanel strategyId={validIdentity ? strategyId : null} runId={validIdentity ? detail.run_id : null} initialApproval={approval} />
       </section>
-      {risk ? <SearchRiskCard risk={risk} /> : <div>Riesgo de búsqueda: sin evidencia disponible.</div>}
+      {risk ? <SearchRiskCard risk={risk} /> : <div>Riesgo de búsqueda: Sin datos.</div>}
       </div>
       {showDetails && <div role="tabpanel" id="candidate-panel-2" aria-labelledby="candidate-tab-2" hidden={tab !== 2}><button type="button" onClick={() => navigator.clipboard.writeText(detail.yaml_content ?? '')} disabled={!detail.yaml_content}>Copiar</button> <button type="button" onClick={() => downloadYaml(strategyId, detail.strategy_name)}>Descargar YAML</button><pre>{detail.yaml_content || 'Sin datos'}</pre></div>}
       {research?.id === String(strategyId) && <section aria-label="Registro de investigación">
         <h3>Registro de investigación</h3>
-        <div>Hipótesis: {research.data.hypothesis_id ?? 'UNKNOWN'}</div>
-        <div>Arquetipo: {research.data.research.archetype ?? 'UNKNOWN'}</div>
-        <div>Fingerprint: {research.data.research.thesis_fingerprint ?? 'UNKNOWN'}</div>
-        <div>SHA-256 raw: {research.data.yaml.raw_sha256 ?? 'UNKNOWN'}</div>
-        <div>SHA-256 canónico: {research.data.yaml.canonical_sha256 ?? 'UNKNOWN'}</div>
-        <div>Cribado: {research.data.screening.result_class ?? 'UNKNOWN'} · {research.data.screening.eligibility ?? 'unknown'}</div>
-        <div>Replay: {research.data.fresh_replay.result_class ?? 'UNKNOWN'} · {research.data.fresh_replay.approval ?? 'MISSING'}</div>
-        <div>Vínculo YAML: {research.data.fresh_replay.yaml_binding ?? 'UNVERIFIED'}{research.data.fresh_replay.yaml_binding !== 'VERIFIED' ? ' · no verificado' : ''}</div>
+        <div>Hipótesis: {research.data.hypothesis_id ?? 'Sin datos'}</div>
+        <div>Arquetipo: {research.data.research.archetype ?? 'Sin datos'}</div>
+        <div>Fingerprint: {research.data.research.thesis_fingerprint ?? 'Sin datos'}</div>
+        <div>SHA-256 raw: {research.data.yaml.raw_sha256 ?? 'Sin datos'}</div>
+        <div>SHA-256 canónico: {research.data.yaml.canonical_sha256 ?? 'Sin datos'}</div>
+        <div>Cribado: {research.data.screening.result_class ?? 'Sin datos'} · {research.data.screening.eligibility ?? 'Sin datos'}</div>
+        <div>Replay: {research.data.fresh_replay.result_class ?? 'Sin datos'} · {research.data.fresh_replay.approval ?? 'Sin datos'}</div>
+        <div>Vínculo YAML: {research.data.fresh_replay.yaml_binding ?? 'Sin datos'}{research.data.fresh_replay.yaml_binding !== 'VERIFIED' ? ' · no verificado' : ''}</div>
         <div>No lanzado por el Generador</div>
         {research.data.fresh_replay.yaml_binding === 'MISMATCH'
           ? <div>Bytes distintos a los validados — aprobación inválida</div>
