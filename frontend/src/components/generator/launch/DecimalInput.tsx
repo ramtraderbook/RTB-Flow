@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, InputHTMLAttributes } from 'react'
 
 export function parseDecimal(text: string): number | null {
-  const normalized = text.trim().replace(',', '.')
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(normalized)) return null
+  const trimmed = text.trim()
+  const europeanGrouped = /^[+-]?\d{1,3}(?:\.\d{3})+,\d*(?:[eE][+-]?\d+)?$/.test(trimmed)
+  const normalized = (europeanGrouped ? trimmed.replace(/\./g, '') : trimmed).replace(',', '.')
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(normalized)) return null
   const value = Number(normalized)
   return Number.isFinite(value) ? value : null
 }
@@ -24,23 +26,25 @@ export function formatDecimal(value: number | string | undefined): string {
 
 type Props = Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value'> & { value: number | string | undefined; allowEmpty?: boolean }
 
-export default function DecimalInput({ value, onChange, onBlur, allowEmpty = false, ...props }: Props) {
+export default function DecimalInput({ value, onChange, onBlur, allowEmpty: _allowEmpty, ...props }: Props) {
   const [text, setText] = useState(() => formatDecimal(value))
   const [invalid, setInvalid] = useState(false)
   const lastValue = useRef(value)
+  const inputRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
     if (value !== lastValue.current) {
       lastValue.current = value
       setText(formatDecimal(value))
       setInvalid(false)
+      inputRef.current?.setCustomValidity('')
     }
   }, [value])
-  return <input {...props} type="text" inputMode="decimal" value={text} aria-invalid={invalid || undefined}
+  return <input {...props} ref={inputRef} type="text" inputMode="decimal" value={text} aria-invalid={invalid || undefined}
     onChange={(event) => {
       const raw = event.target.value
       setText(raw)
       const parsed = parseDecimal(raw)
-      const empty = allowEmpty && raw === ''
+      const empty = raw === ''
       const outOfRange = parsed !== null && ((props.min != null && parsed < Number(props.min)) || (props.max != null && parsed > Number(props.max)))
       const isInvalid = (parsed === null && !empty) || outOfRange
       event.target.setCustomValidity(isInvalid ? 'Valor inválido' : '')
@@ -52,7 +56,9 @@ export default function DecimalInput({ value, onChange, onBlur, allowEmpty = fal
       }
     }}
     onBlur={(event) => {
-      if (!invalid) setText(formatDecimal(value))
+      setText(formatDecimal(value))
+      setInvalid(false)
+      event.currentTarget.setCustomValidity('')
       onBlur?.(event)
     }} />
 }
