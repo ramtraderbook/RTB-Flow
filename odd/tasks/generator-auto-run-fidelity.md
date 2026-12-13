@@ -17,9 +17,9 @@ Branch `feat/generator-auto-run-fidelity`, worktree `.worktrees/generator-auto-f
 
 | ID | Specs | Route | Commit |
 |---|---|---|---|
-| T1 | S2 | Backend: persist and report AUTO runs as AUTO (generator routes/storage), with pytest | — |
-| T2 | S3, S4, S5 | Frontend: History AUTO classification, AUTO live view from the run's own record, shared status labels | — |
-| T3 | S6, S7 | Frontend: AUTO results zero-trade metrics and Neural table style | — |
+| T1 | S2 | Backend: persist and report AUTO runs as AUTO (generator routes/storage), with pytest | 9dcd1339, 40d634df |
+| T2 | S3, S4, S5 | Frontend: History AUTO classification, AUTO live view from the run's own record, shared status labels | 82f764bc, a8dcd543 |
+| T3 | S6, S7 | Frontend: AUTO results zero-trade metrics and Neural table style | 14d58818, a8dcd543 |
 | T4 | S1 | Real AUTO rerun in Lab after merge + restart, browser check, merge | — |
 
 ## Log
@@ -28,3 +28,4 @@ Branch `feat/generator-auto-run-fidelity`, worktree `.worktrees/generator-auto-f
 - **L2** (owner decision): «Corregir frontend y backend».
 - **L3** (evidence, parent): Engram «AUTO generator run evaluated with real data (gen_1797202612593745300)». POST body verified correct. `backend/api/generator_routes.py` `start_run` at :1388, mode branch :1424, watcher run_type literal comment at :2069. All 10 strategies produced 0 trades in the 2026-09 window — a data/strategy question, out of scope here.
 - **L4** (rules): Backend change must not touch the Cribado cache hashed surface (CLAUDE.md list) nor alter screening/metrics; label/classification only. Run backend tests with the project venv. Writers must first check `git rev-parse --show-toplevel` = `D:/RTB-Flow/.worktrees/generator-auto-fidelity`.
+- **L5** (evidence): Risk: item 3 (shared run-creation storage helper; DetailPanel shared with LLM). Root cause: the storage helper hard-coded mode/run_type to `manual`. First independent verification (9dcd1339) blocked on the manual `POST /run` contract (id prefix and progress type changed), combinator-only manual rows classified as AUTO, Replay receipt PF `0,00` with zero trades and null trades rendered as 0. Fixed in a8dcd543 and 40d634df; recheck: all S2–S7 met, manual `/run` payloads byte-identical to base except additive `launch_mode`, LLM DetailPanel DOM hashes unchanged; verifier probes committed (`test_auto_launch_contract.py`, `AutoFidelity.verifier/legacy-manual.test.tsx`). Suites: frontend 215 files / 1821 tests; backend generator 1524; root `tests/` 1522 passed, 1 skipped. No build.
