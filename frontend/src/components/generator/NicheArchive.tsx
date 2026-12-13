@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { TF_ROLE_COLORS } from '../../utils/colors'
 import { formatNumber } from '../../utils/format'
+import './LLMQualityPanel.css'
 
 type Cell = { niche: string[]; trials: number; eligible: number; representative: { iteration: number; strategy_id: number } | null }
 type Archive = { cells: Cell[]; coverage_pct: number | null }
@@ -32,27 +33,21 @@ export default function NicheArchive({ runId }: { runId: string }) {
   }, [runId])
   const data = state.runId === runId ? state.data : undefined
   const error = state.runId === runId ? state.error : undefined
-  return <section aria-label="Mapa de nichos" className="gen-niche gen-quality-card">
+  const rows = [...new Set((data?.cells ?? []).map(cell => JSON.stringify([cell.niche[0], cell.niche[2], cell.niche[cell.niche.length - 1]])))]
+  const columns = [...new Set((data?.cells ?? []).map(cell => JSON.stringify([cell.niche[1], cell.niche.length === 5 ? cell.niche[3] : 'Dirección desconocida'])))]
+  const registered = new Set((data?.cells ?? []).map(cell => JSON.stringify(cell.niche))).size
+  const total = rows.length * columns.length
+  return <section aria-label="Mapa de nichos" className="gen-niche gen-quality-card neural-niche">
     <strong>Mapa de nichos</strong>
-    <div style={{ color: '#94a3b8', marginTop: 4 }}>aprox. (Cribado); no es aprobación ni ranking financiero.</div>
+    <div style={{ color: 'var(--color-text-secondary)', marginTop: 4 }}>aprox. (Cribado); no es aprobación ni ranking financiero.</div>
     {error ? <div role="status" className="gen-niche-note">{error}</div> : !data ? <div>Cargando…</div> : <>
-      <div>Cobertura: {data.coverage_pct == null ? 'sin datos' : `${formatNumber(data.coverage_pct)}%`}</div>
-      {data.cells.length === 0 ? <div className="gen-results-empty">Sin nichos registrados.</div> :
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 6, marginTop: 8 }}>
-          {data.cells.map(cell => {
-            const [family, horizon, thesis] = cell.niche
-            const direction = cell.niche.length === 5 ? cell.niche[3] : 'Dirección desconocida'
-            const exit = cell.niche[cell.niche.length - 1]
-            const color = TF_ROLE_COLORS[ROLES[horizon]]?.text || '#94a3b8'
-            const label = cell.representative ? 'Representante elegible' : cell.eligible ? 'Elegible' : 'Explorado'
-            return <div key={cell.niche.join('|')} title={`${formatNumber(cell.trials, 0)} intentos · ${formatNumber(cell.eligible, 0)} elegibles`}
-              style={{ background: cell.representative ? '#1e3a5f' : cell.eligible ? '#1e293b' : '#0d1117', border: '1px solid #334155', borderRadius: 4, padding: 6 }}>
-              <div>{family} · <span style={{ color }}>{horizon}</span></div>
-              <div>{thesis} · {direction} · {exit}</div>
-              <div style={{ color: '#94a3b8' }}>{label} · {formatNumber(cell.trials, 0)} intentos · {formatNumber(cell.eligible, 0)} elegibles</div>
-            </div>
-          })}
-        </div>}
+      <div>Cobertura del backend: {data.coverage_pct == null ? 'Sin datos · requiere backend' : `${formatNumber(data.coverage_pct, 1)}%`}</div>
+      {data.cells.length === 0 ? <div className="gen-results-empty">Sin nichos registrados.</div> : <>
+        <div>Cobertura: {formatNumber(registered / total * 100, 1)}% · {formatNumber(registered, 0)} de {formatNumber(total, 0)} combinaciones registradas</div>
+        <div className="neural-niche-scroll"><table className="neural-niche-table"><thead><tr><th>Familia / tesis / salida</th>{columns.map(column => { const [horizon, direction] = JSON.parse(column); return <th key={column} scope="col"><span style={{ color: TF_ROLE_COLORS[ROLES[horizon]]?.text || 'var(--color-text-secondary)' }}>{ROLES[horizon] || horizon}</span><br />{direction}</th> })}</tr></thead><tbody>
+          {rows.map(row => { const [family, thesis, exit] = JSON.parse(row); return <tr key={row}><th scope="row">{family}<br />{thesis} · {exit}</th>{columns.map(column => { const [horizon, direction] = JSON.parse(column); const cell = data.cells.find(item => item.niche[0] === family && item.niche[2] === thesis && item.niche[item.niche.length - 1] === exit && item.niche[1] === horizon && (item.niche.length === 5 ? item.niche[3] : 'Dirección desconocida') === direction); const label = cell?.representative ? 'Representante elegible' : cell?.eligible ? 'Elegible' : 'Explorado'; return <td key={column}>{cell ? <div title={`${formatNumber(cell.trials, 0)} intentos · ${formatNumber(cell.eligible, 0)} elegibles`}><strong>{cell.representative ? '◆' : cell.eligible ? '●' : '○'} {formatNumber(cell.trials, 0)}</strong><br />{label} · {formatNumber(cell.eligible, 0)} elegibles</div> : <>—<br />Sin registro</>}</td> })}</tr> })}
+        </tbody></table></div>
+      </>}
     </>}
   </section>
 }

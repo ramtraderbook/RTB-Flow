@@ -2,6 +2,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import GeneratorPage from '../../pages/GeneratorPage'
+import NicheArchive from './NicheArchive'
+import LLMQualityPanel from './LLMQualityPanel'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
 vi.mock('./ConfigPanel', () => ({ default: () => null }))
@@ -15,6 +17,22 @@ const setup = (state: object, tab: string) => {
   useGeneratorStore.setState({ ...initial, loadStatus: vi.fn(), loadHistory: vi.fn(), loadLLMHistory: vi.fn(), loadLLMIterations: vi.fn(), loadLLMTop: vi.fn(), ...state }, true)
   return render(<MemoryRouter initialEntries={[`/?tab=${tab}`]}><GeneratorPage /></MemoryRouter>)
 }
+
+it('labels unavailable latency distributions as requiring backend data', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }))
+  render(<LLMQualityPanel runId="run" />)
+  fireEvent.click(await screen.findByText('Calidad del generador'))
+  expect(screen.getByText(/p95 y distribución.*Sin datos · requiere backend/)).toBeVisible()
+})
+
+it('reports coverage against the combinations actually displayed', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ coverage_pct: 12.5, cells: [
+    { niche: ['momentum', 'scalping', 'trend', 'long', 'fixed'], trials: 3, eligible: 2, representative: null },
+    { niche: ['momentum', 'intraday', 'reversal', 'short', 'fixed'], trials: 1, eligible: 0, representative: null },
+  ] }) }))
+  render(<NicheArchive runId="run" />)
+  expect(await screen.findByText(/Cobertura: 50,0% · 2 de 4 combinaciones registradas/)).toBeVisible()
+})
 
 it('shows the history table and its quality action without expanding a legacy toggle', () => {
   setup({ runHistory: [{ run_id: 'auto-1', run_type: 'auto', status: 'completed' }] }, 'history')
