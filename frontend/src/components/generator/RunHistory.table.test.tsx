@@ -101,21 +101,33 @@ it('renders available LLM and AUTO stage counts and marks unavailable counts', (
   render(<RunHistory embedded />)
   const row = (id: string) => screen.getByRole('button', { name: id }).closest('tr')!
   const llm = within(row('llm-counts')).getByLabelText('Etapas llm-counts')
-  expect(llm).toHaveTextContent('T 8')
-  expect(llm).toHaveTextContent('C 4')
-  expect(llm).toHaveTextContent('G 3')
-  expect(llm).toHaveTextContent('V 1')
-  expect(llm.querySelectorAll('.gen-history-stage-fill')).toHaveLength(4)
+  expect(llm).toHaveTextContent('8 / 4 / — / 1')
+  expect(within(llm).getByLabelText('Guardadas: Sin datos')).toHaveTextContent('—')
+  expect(llm.querySelectorAll('.gen-history-stage-fill')).toHaveLength(3)
   expect(llm.querySelector('.gen-history-stage-fill')).toHaveStyle({ width: '80%' })
+  expect(llm).toHaveClass('gen-history-stages')
+  expect(llm.querySelector('.gen-history-stage-bars')).toHaveAttribute('aria-hidden', 'true')
   const auto = within(row('auto-counts')).getByLabelText('Etapas auto-counts')
-  expect(auto).toHaveTextContent('Generadas 10')
-  expect(auto).toHaveTextContent('T 8')
-  expect(auto).toHaveTextContent('C 4')
-  expect(auto).toHaveTextContent('G Sin datos')
-  expect(auto).toHaveTextContent('V Sin datos')
+  expect(auto).toHaveTextContent('8 / 4 / — / —')
+  expect(auto).toHaveAttribute('title', expect.stringContaining('Generadas 10'))
+  expect(within(auto).getAllByTitle('Sin datos')).toHaveLength(2)
   const empty = within(row('empty-counts')).getByLabelText('Etapas empty-counts')
-  expect(within(empty).getAllByText('Sin datos')).toHaveLength(4)
+  expect(empty).toHaveTextContent('— / — / — / —')
+  expect(within(empty).getAllByTitle('Sin datos')).toHaveLength(4)
   expect(empty.querySelectorAll('.gen-history-stage-fill')).toHaveLength(0)
+})
+
+it('translates in_progress in history, filters and comparison', () => {
+  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), llmHistory: [], runHistory: [
+    { run_id: 'active', run_type: 'llm', status: 'in_progress' },
+    { run_id: 'done', run_type: 'auto', status: 'completed' },
+  ] }, true)
+  render(<RunHistory embedded />)
+  expect(within(screen.getByRole('button', { name: 'active' }).closest('tr')!).getByText('En curso')).toBeVisible()
+  expect(screen.getByRole('option', { name: 'En curso' })).toHaveValue('in_progress')
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar active' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar done' }))
+  expect(within(screen.getByRole('region', { name: 'Comparación de runs' })).getByText('En curso')).toBeVisible()
 })
 
 it('shows an empty history', () => {

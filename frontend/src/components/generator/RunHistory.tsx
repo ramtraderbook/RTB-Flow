@@ -34,19 +34,17 @@ function fmtElapsed(seconds: any) {
 function StageCounts({ run }: { run: any }) {
   const llm = run.run_type === 'llm' || run.run_type === 'milestone'
   const valid = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0
-  // C es Cribado; candidates_count cuenta estrategias guardadas, no pases.
+  // candidates_count includes all persisted candidate rows, not saved strategies.
   const stages = llm
-    ? [run.iterations_completed ?? run.iters_total, run.iters_passed, run.candidates_count, run.validated_count]
+    ? [run.iterations_completed ?? run.iters_total, run.iters_passed, null, run.validated_count]
     : [run.total_tested, run.total_passed, null, null]
   const maximum = llm ? (run.max_iterations ?? stages[0]) : (run.total_generated ?? stages[0])
   const scale = valid(maximum) && maximum > 0 ? maximum : 0
   const descriptions = ['Terminadas / testeadas', 'Pasaron Cribado · aprox.', 'Guardadas', 'Validadas (Replay)']
-  return <div className="gen-history-stages" role="group" aria-label={`Etapas ${run.run_id}`}>
-    {!llm && valid(run.total_generated) && <span className="gen-history-generated">Generadas {run.total_generated.toLocaleString('es-AR')}</span>}
-    {stages.map((value, index) => <span className="gen-history-stage" key={descriptions[index]} title={descriptions[index]}>
-      <span>{['T', 'C', 'G', 'V'][index]} </span><span className="gen-history-stage-track" aria-hidden="true">{valid(value) && <span className="gen-history-stage-fill" style={{ width: `${scale ? Math.min(100, value / scale * 100) : 0}%` }} />}</span>
-      {valid(value) ? <span>{value.toLocaleString('es-AR')}</span> : <span className="gen-history-missing">Sin datos</span>}
-    </span>)}
+  const title = descriptions.join(' / ') + (!llm && valid(run.total_generated) ? ` · Generadas ${run.total_generated.toLocaleString('es-AR')}` : '')
+  return <div className="gen-history-stages" role="group" aria-label={`Etapas ${run.run_id}`} title={title}>
+    <span className="gen-history-stage-bars" aria-hidden="true">{stages.map((value, index) => <span className="gen-history-stage-track" key={descriptions[index]}>{valid(value) && <span className="gen-history-stage-fill" style={{ width: `${scale ? Math.min(100, value / scale * 100) : 0}%` }} />}</span>)}</span>
+    <span className="gen-history-stage-values">{stages.map((value, index) => <span key={descriptions[index]}>{index > 0 && ' / '}{valid(value) ? <span aria-label={`${descriptions[index]}: ${value.toLocaleString('es-AR')}`}>{value.toLocaleString('es-AR')}</span> : <span className="gen-history-missing" title="Sin datos" aria-label={`${descriptions[index]}: Sin datos`}>—</span>}</span>)}</span>
   </div>
 }
 
@@ -95,7 +93,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
   const selectedRows = compared.map(id => { const run = (runHistory || []).find(item => item.run_id === id); return run ? enriched(run) : (llmHistory || []).find(item => item.run_id === id) }).filter(Boolean)
   const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('es-AR') : '—'
   const type = (run: any) => run.run_type === 'milestone' || run.lane === 'milestone' ? 'LLM · milestone' : getTypeMeta(run).label
-  const statusLabel = (run: any) => ({ VALIDATED: 'Validada', COMPLETED_NO_VALIDATED_CANDIDATE: 'Sin candidata validada', FAILED: 'Rechazada', completed: 'Completada', started: 'En curso', running: 'En curso', generating: 'En curso', backtesting: 'En curso', GENERATING: 'En curso', SHORTLISTED: 'En curso', VALIDATING: 'En curso', paused: 'Pausada', stopped: 'Detenida', error: 'Fallida', failed: 'Fallida' }[displayState(run)] || displayState(run) || '—')
+  const statusLabel = (run: any) => ({ VALIDATED: 'Validada', COMPLETED_NO_VALIDATED_CANDIDATE: 'Sin candidata validada', FAILED: 'Rechazada', completed: 'Completada', started: 'En curso', in_progress: 'En curso', running: 'En curso', generating: 'En curso', backtesting: 'En curso', GENERATING: 'En curso', SHORTLISTED: 'En curso', VALIDATING: 'En curso', paused: 'Pausada', stopped: 'Detenida', error: 'Fallida', failed: 'Fallida' }[displayState(run)] || displayState(run) || '—')
   const statusClass = (run: any) => ['VALIDATED', 'completed'].includes(run.milestone_state || run.status) ? 'success' : ['FAILED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'error', 'failed'].includes(run.milestone_state || run.status) ? 'loss' : 'neutral'
   const fields: [string, (run: any) => string][] = [
     ['Tipo', type], ['Proveedor / modelo', run => [run.provider, run.model].filter(Boolean).join(' / ') || '—'],
