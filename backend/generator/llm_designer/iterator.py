@@ -78,6 +78,11 @@ logger = logging.getLogger(__name__)
 # Caracteres de la respuesta cruda del LLM que se conservan cuando no se pudo
 # parsear: sin esto un fail_parse deja pagada una respuesta que nadie puede leer.
 PARSE_FAILURE_EXCERPT_CHARS = 2000
+MAX_CONSECUTIVE_ABSTENTIONS = 2
+ABSTENTION_FEEDBACK = (
+    "Abstaining is not accepted. Propose the closest falsifiable strategy that satisfies "
+    "the operator question using only ALLOWED INDICATORS; do not silently substitute the thesis."
+)
 
 # ─── Helpers internos ─────────────────────────────────────────────────────────
 
@@ -739,6 +744,20 @@ class StrategyIterator:
             # deduplicated in iteration order despite the storage join.
             from backend.generator.llm_designer.exploration_checkpoint import final_rows
             previous_by_iteration = dict(final_rows(run_id, rows))
+            consecutive_abstentions = 0
+            for row in reversed(list(previous_by_iteration.values())):
+                if row.get('rejection_layer') != 'abstention':
+                    break
+                consecutive_abstentions += 1
+                details = row.get('rejection_details')
+                if isinstance(details, str):
+                    try:
+                        import json
+                        details = json.loads(details)
+                    except (TypeError, ValueError):
+                        details = None
+                if isinstance(details, dict) and details.get('abstention_after_non_abstaining_response') is True:
+                    break
             # Classic retries retain the requested number of new attempts while
             # assigning fresh iteration numbers to avoid overwriting paid history.
             end_iteration = max_iter
@@ -747,6 +766,10 @@ class StrategyIterator:
             for iteration in range(start_iteration, end_iteration + 1):
 
                 # Una racha restaurada no concede una llamada extra al provider.
+                if consecutive_abstentions >= MAX_CONSECUTIVE_ABSTENTIONS:
+                    summary.stop_reason = StopReason.REPEATED_ABSTENTION
+                    break
+                self._abstention_feedback = consecutive_abstentions > 0
                 if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS:
                     summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
                     break
@@ -840,6 +863,10 @@ class StrategyIterator:
                     summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
                     break
 
+                consecutive_abstentions = (1 if getattr(iter_result, '_repair_abstention', False)
+                                           else consecutive_abstentions + 1
+                                           if getattr(iter_result, 'rejection_layer', '') == 'abstention'
+                                           else 0)
                 consecutive_failures = next_consecutive_failures(consecutive_failures, iter_result)
                 if iter_result.passed:
                     summary.passed_count += 1
@@ -945,6 +972,9 @@ class StrategyIterator:
                     logger.warning("[StrategyIterator] No se pudo actualizar run stats: %s", exc)
 
                 last_result = iter_result
+                if consecutive_abstentions >= MAX_CONSECUTIVE_ABSTENTIONS:
+                    summary.stop_reason = StopReason.REPEATED_ABSTENTION
+                    break
 
                 # ── Log progreso ──────────────────────────────────────────────────
                 status = "PASS" if iter_result.passed else iter_result.outcome.value
@@ -957,7 +987,9 @@ class StrategyIterator:
 
             else:
                 # Una racha restaurada en la última iteración conserva su causa.
-                summary.stop_reason = (StopReason.PROVIDER_UNAVAILABLE
+                summary.stop_reason = (StopReason.REPEATED_ABSTENTION
+                                       if consecutive_abstentions >= MAX_CONSECUTIVE_ABSTENTIONS
+                                       else StopReason.PROVIDER_UNAVAILABLE
                                        if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS
                                        else StopReason.MAX_ITERATIONS)
                 summary.total_iterations = max_iter
@@ -1023,7 +1055,7 @@ class StrategyIterator:
             StopReason.TARGET_REACHED, StopReason.MAX_ITERATIONS,
             StopReason.BUDGET_EXCEEDED, StopReason.BUDGET_RESERVATION_EXHAUSTED, StopReason.PATIENCE_REACHED,
             StopReason.MAX_FAILURES, StopReason.STOPPED,
-            StopReason.PROVIDER_UNAVAILABLE,
+            StopReason.PROVIDER_UNAVAILABLE, StopReason.REPEATED_ABSTENTION,
         )
         if stop_reason_met:
             try:
@@ -1033,6 +1065,8 @@ class StrategyIterator:
                     best_fitness=summary.best_fitness,
                     passed_count=summary.passed_count,
                     failed_count=summary.failed_count,
+                    **({'stop_reason': summary.stop_reason.value}
+                       if summary.stop_reason == StopReason.REPEATED_ABSTENTION else {}),
                 )
             except Exception as exc:
                 logger.warning("[StrategyIterator] No se pudo marcar run como completado: %s", exc)
@@ -1834,6 +1868,9 @@ class StrategyIterator:
         if structured_adapter is not None:
             request = self._structured_request(request, self._prompt_catalog_adapter(structured_adapter))
 
+        if getattr(self, '_abstention_feedback', False) and request.messages:
+            request.messages[-1].content += '\n\n' + ABSTENTION_FEEDBACK
+
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
         # del request, que es el prompt iterate construido para esta iter).
         # Lo persistimos junto con el reasoning del LLM en `raw_yaml` de la DB
@@ -2016,6 +2053,17 @@ class StrategyIterator:
                 rejection_payload={"truncated": True, "completion_tokens": _completion_toks,
                                    "max_tokens": _max_tokens_cfg, "finish_reason": _finish_reason},
             )
+            return result
+
+        if response.content.strip() in ('', '---'):
+            result.outcome = IterationOutcome.FAIL_PARSE
+            result.yaml_raw = response.content
+            result.error_msg = ABSTENTION_FEEDBACK
+            if structured_adapter is not None:
+                parsed = structured_adapter.to_parse_result(response.content)
+                self._record_structured_draft(result, response.content, parsed)
+                result.error_msg = 'parse_error: ' + ABSTENTION_FEEDBACK
+            await self._persist_rejected(result, iteration, 'abstention', result.error_msg)
             return result
 
         # Añadir el prompt del usuario al historial
@@ -2287,6 +2335,24 @@ class StrategyIterator:
         if structured_audit is not None:
             structured_audit['metrics']['semantic_success'] = True
 
+        if self._run.composition is not None:
+            from backend.generator.llm_designer.composition import (
+                CompositionRules, evaluate_composition, render_feedback_es,
+            )
+            violations = evaluate_composition(yaml_dict, CompositionRules.from_dict(self._run.composition))
+            if violations:
+                feedback = render_feedback_es(
+                    violations, self._prompt_builder._get_allowed_catalog(),
+                    self._prompt_builder.current_catalog_exposure,
+                )
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = feedback
+                result.filter_failures = [feedback]
+                await self._persist_iteration(result, iteration)
+                await self._persist_rejected(result, iteration, 'composition', feedback,
+                                             {'violations': violations})
+                return result
+
         # ── 5b2. Re-enforce exit policy ──────────────────────────────────────
         # El retry semántico puede REEMPLAZAR yaml_dict por un YAML recién generado
         # por el LLM, que no pasó por el chequeo de 5a2. Sin este segundo pase, esa
@@ -2437,9 +2503,13 @@ class StrategyIterator:
             yaml_dict, allow_unicode=True, default_flow_style=False,
             sort_keys=False, width=120,
         )
-        _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate)
+        _warmup = {}
+        if getattr(self._run, "holdout_window", None) is not None:
+            from backend.generator.indicator_warmup import MAX_BOUNDED_FRESH_WARMUP_DAYS
+            _warmup["max_warmup_days"] = MAX_BOUNDED_FRESH_WARMUP_DAYS
+        _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate, **_warmup)
         if _unsupported_cribado:
-            _gate_msg = build_unsupported_error_message(_unsupported_cribado)
+            _gate_msg = build_unsupported_error_message(_unsupported_cribado, **_warmup)
             logger.warning(
                 "[StrategyIterator] Nautilus Cribado gate rejected iter=%d — "
                 "unsupported indicators: %s",
@@ -3195,6 +3265,46 @@ class StrategyIterator:
             result.prompt_tokens = (result.prompt_tokens or 0) + (retry_response.usage.prompt_tokens or 0)
             result.completion_tokens = (result.completion_tokens or 0) + (retry_response.usage.completion_tokens or 0)
 
+            # Una reparación vacía también es una respuesta paga de abstención,
+            # salvo que el provider indique agotamiento del presupuesto de tokens.
+            retry_finish = getattr(retry_response, 'finish_reason', None) or ''
+            retry_truncated = (
+                ((getattr(self._cfg, 'max_tokens', 0) or 0) > 0
+                 and (retry_response.usage.completion_tokens or 0) >= self._cfg.max_tokens)
+                or (isinstance(retry_finish, str) and retry_finish.lower() in ('length', 'max_tokens'))
+            )
+            if retry_truncated:
+                retry_tokens = retry_response.usage.completion_tokens or 0
+                max_tokens = getattr(self._cfg, 'max_tokens', 0) or 0
+                message = (f"Respuesta LLM probablemente truncada: completion_tokens={retry_tokens} "
+                           f">= max_tokens={max_tokens} (finish_reason={retry_finish!r}). "
+                           "Generar YAML más corto — sin razonamiento largo, sin comentarios, solo YAML.")
+                result.outcome = IterationOutcome.FAIL_PARSE
+                result.yaml_raw = (retry_response.content or '')[:500]
+                result.error_msg = message
+                if retry_adapter is not None:
+                    from types import SimpleNamespace
+                    self._record_structured_draft(result, retry_response.content, SimpleNamespace(
+                        success=False, structured_failure_class='truncated', structured_draft=None, yaml_raw=''),
+                        repair_attempts=attempt + 1)
+                await self._persist_iteration(result, iteration)
+                await self._persist_rejected(result, iteration, 'parse', message,
+                    {'truncated': True, 'completion_tokens': retry_tokens,
+                     'max_tokens': max_tokens, 'finish_reason': retry_finish})
+                return yaml_dict, result, True
+            if retry_response.content.strip() in ('', '---'):
+                result._repair_abstention = True
+                result.outcome = IterationOutcome.FAIL_PARSE
+                result.yaml_raw = retry_response.content
+                result.error_msg = ABSTENTION_FEEDBACK
+                if retry_adapter is not None:
+                    parsed = retry_adapter.to_parse_result(retry_response.content)
+                    self._record_structured_draft(result, retry_response.content, parsed,
+                                                  repair_attempts=attempt + 1)
+                    result.error_msg = 'parse_error: ' + ABSTENTION_FEEDBACK
+                await self._persist_rejected(result, iteration, 'abstention', result.error_msg)
+                return yaml_dict, result, True
+
             # Parsear nueva respuesta
             if retry_adapter is not None:
                 retry_parse = retry_adapter.to_parse_result(retry_response.content)
@@ -3333,6 +3443,9 @@ class StrategyIterator:
             "summary": rejection_details or "",
             "payload": rejection_payload,
         }
+        if rejection_layer == 'abstention' and getattr(result, '_repair_abstention', False):
+            # La generación anterior de esta misma iteración ya reinició la racha.
+            details_obj['abstention_after_non_abstaining_response'] = True
         try:
             details_json = _json.dumps(details_obj, default=str)
         except Exception:

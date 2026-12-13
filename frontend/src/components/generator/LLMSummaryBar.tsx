@@ -8,6 +8,7 @@ const STOP_REASON_META: Record<string, any> = {
   max_iterations:   { color: '#3b82f6', label: 'Completado',                 icon: '✓', early: false, hint: 'El run completó todas las iteraciones configuradas.' },
   budget_exceeded:  { color: '#fbbf24', label: 'Budget agotado',             icon: '⚠', early: true,  hint: 'El run se detuvo porque superó el presupuesto USD configurado.' },
   budget_reservation_exhausted: { color: '#fbbf24', label: 'Presupuesto insuficiente para la próxima llamada', icon: '⚠', early: true, hint: 'El run se detuvo porque la reserva máxima de la próxima llamada excedería el presupuesto USD configurado.' },
+  repeated_abstention: { color: '#fbbf24', label: 'Detenida por abstenciones repetidas del modelo', icon: '⚠', early: true, hint: 'El modelo respondió sin una estrategia dos veces seguidas. El costo ya incurrido se mantiene.' },
   max_failures:     { color: '#f87171', label: 'Fallos consecutivos',        icon: '✕', early: true,  hint: 'El run se detuvo porque acumuló demasiados fallos seguidos (max_failures).' },
   patience_reached: { color: '#fbbf24', label: 'Sin mejora (patience)',      icon: '⚠', early: true,  hint: 'El run se detuvo porque no hubo mejora en el fitness por N iteraciones.' },
   stopped:          { color: '#6b7280', label: 'Detenido externamente',      icon: '■', early: true,  hint: 'El run fue detenido manualmente antes de completarse.' },
@@ -87,7 +88,7 @@ export default function LLMSummaryBar({ runStatus, iterations }: { runStatus?: a
   const stopReason = runStatus.status === 'completed' || runStatus.status === 'stopped'
     ? runStatus.stop_reason
     : null
-  const stopMeta = stopReason ? STOP_REASON_META[stopReason] : null
+  const stopMeta = stopReason ? (Object.hasOwn(STOP_REASON_META, stopReason) ? STOP_REASON_META[stopReason] : { color: '#94a3b8', label: stopReason, icon: '■', early: false }) : null
 
   return (
     <div className="bg-panel gen-llm-summary" style={S.bar}>

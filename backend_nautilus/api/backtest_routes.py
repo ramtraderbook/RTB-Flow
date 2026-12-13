@@ -865,6 +865,7 @@ class RunBody(BaseModel):
     yaml_content: Optional[str] = None
     date_from: str
     date_to: str
+    signal_start: Optional[str] = None
     capital: float = 500.0
     leverage: int = 5
     slippage_pct: float = 0.01
@@ -957,6 +958,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     """
     is_l2 = body.execution_mode == "nautilus_l2_fill"
     tracking_context = None
+    if body.signal_start is not None and (is_l2 or body.cache_mode != "none" or body.generator_association is not None):
+        raise HTTPException(status_code=422, detail="signal_start solo está disponible para Fresh Replay sin asociación de Generator")
     if body.generator_association is not None:
         association = body.generator_association
         if set(association) != {"strategy_id", "generator_run_id"} or type(association.get("strategy_id")) is not int or not isinstance(association.get("generator_run_id"), str):
@@ -1003,6 +1006,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             validate_fresh_launch_binding(
                 body.expected_binding,
                 date_from=body.date_from, date_to=body.date_to,
+                signal_start=body.signal_start,
                 capital=body.capital, leverage=body.leverage,
                 slippage_pct=body.slippage_pct, fees_pct=body.fees_pct,
                 maker_fees_pct=body.maker_fees_pct, cache_mode=body.cache_mode,
@@ -1018,6 +1022,11 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         raise HTTPException(status_code=400, detail="date_from/date_to must be YYYY-MM-DD")
     if dt_from > dt_to:
         raise HTTPException(status_code=400, detail="date_from must be <= date_to")
+    if body.signal_start is not None:
+        dt_signal = _parse_date(body.signal_start)
+        if (re.fullmatch(r"\d{4}-\d{2}-\d{2}", body.signal_start) is None
+                or dt_signal is None or not dt_from < dt_signal <= dt_to):
+            raise HTTPException(status_code=422, detail="signal_start debe ser YYYY-MM-DD y cumplir date_from < signal_start <= date_to")
 
     # Validate numeric params.
     # NaN/±Infinity survive plain `< 0 or > MAX` comparisons (every comparison with
@@ -1354,6 +1363,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 "--output", str(run.out_dir),
                 "--progress",
             ]
+            if body.signal_start is not None:
+                cmd.extend(["--signal-start", body.signal_start])
             if body.max_ticks is not None:
                 cmd.extend(["--max-ticks", str(body.max_ticks)])
             if resolved_cache_mode == "nautilus_native":

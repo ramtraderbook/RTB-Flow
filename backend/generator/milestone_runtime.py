@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -31,17 +31,22 @@ def fidelity_summary_sha256(project_root: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# Fourteen UTC days provide the bounded replay's deterministic indicator pre-roll.
+FRESH_PREROLL_DAYS = 14
+
+
 async def launch_fresh(binding: dict[str, Any], yaml_content: str) -> dict[str, Any]:
     economics = binding["economics"]
+    signal_start = binding["date_from"]
+    preroll_from = (date.fromisoformat(signal_start) - timedelta(days=FRESH_PREROLL_DAYS)).isoformat()
     date_to = binding["date_to"]
     if binding.get("window_semantics") == "exclusive_end":
-        from datetime import date
         date_to = (date.fromisoformat(date_to) - timedelta(days=1)).isoformat()
     try:
         launched = await run_backtest(
             RunBody(
                 yaml_content=yaml_content,
-                date_from=binding["date_from"], date_to=date_to,
+                date_from=preroll_from, date_to=date_to, signal_start=signal_start,
                 capital=economics["capital_e8"] / 100_000_000,
                 leverage=economics["leverage"],
                 slippage_pct=economics["slippage_rate_ppb"] / 1_000_000_000 * 100,

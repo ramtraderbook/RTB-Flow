@@ -727,7 +727,18 @@ class PromptBuilder:
                 pass
         if warning:
             user_text = warning + '\n\n' + user_text
-        user_text = self._strategy_brief_context + "\n\n" + intent_context + hypothesis_section + user_text
+        composition_section = ""
+        if self._run.composition is not None:
+            from backend.generator.llm_designer.composition import CompositionRules
+            rules = CompositionRules.from_dict(self._run.composition)
+            composition_section = (
+                "## Composición obligatoria del operador\n"
+                f"Módulos obligatorios: {', '.join(rules.required_modules) or 'ninguno'}\n"
+                f"Patrones obligatorios: {', '.join(rules.required_indicator_patterns) or 'ninguno'}\n"
+                f"Patrones prohibidos: {', '.join(rules.forbidden_indicator_patterns) or 'ninguno'}\n"
+                "un opcional sólo cuenta si min_required obliga a usarlo\n\n"
+            )
+        user_text = self._strategy_brief_context + "\n\n" + composition_section + intent_context + hypothesis_section + user_text
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
 
@@ -1067,7 +1078,12 @@ class PromptBuilder:
         from backend.backtest.indicator_availability import generator_feed_exclusions, generator_feed_family_matches
         excluded = (generator_feed_exclusions(self._data_dir, self._run.date_from, self._run.date_to)
                     if self._data_dir is not None else {})
+        warmup = {}
+        if getattr(self._run, "holdout_window", None) is not None:
+            from backend.generator.indicator_warmup import MAX_BOUNDED_FRESH_WARMUP_DAYS
+            warmup["max_warmup_days"] = MAX_BOUNDED_FRESH_WARMUP_DAYS
         allowed = build_allowed_catalog_from_registry(
+            **warmup,
             registry=self._indicator_registry,
             modules=modules,
             backtest_mode=backtest_mode,
@@ -1101,6 +1117,10 @@ class PromptBuilder:
         from backend.generator.llm_designer.key_exclusions import filter_catalog
         catalog = filter_catalog(self._run.catalog_snapshot.get("allowed_catalog", {}),
                                  (getattr(self._run, "indicator_filters", None) or {}).get("exclude"))
+        if getattr(self._run, "holdout_window", None) is not None:
+            from backend.generator.indicator_warmup import MAX_BOUNDED_FRESH_WARMUP_DAYS
+            from backend.generator.llm_designer.indicator_catalog import filter_catalog_by_warmup
+            catalog = filter_catalog_by_warmup(catalog, max_warmup_days=MAX_BOUNDED_FRESH_WARMUP_DAYS)
         if not self._use_nautilus:
             return catalog
         from backend.generator.nautilus_indicator_gate import is_cribado_supported

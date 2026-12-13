@@ -5,6 +5,7 @@ import { clampRangePair } from '../../utils/rangeHelpers'
 import { ScreeningGateControls, LLMLaunchPreflight } from './LaunchReadiness'
 import HypothesisSection from './launch/HypothesisSection'
 import ScopeSection from './launch/ScopeSection'
+import CompositionSection from './launch/CompositionSection'
 import WindowSection from './launch/WindowSection'
 import ModelBudgetSection from './launch/ModelBudgetSection'
 import AdvancedOptions from './launch/AdvancedOptions'
@@ -444,6 +445,7 @@ function LLMConfigSection() {
     <div>
       <HypothesisSection strategyBrief={strategyBrief} setLLMConfig={setLLMConfig} S={S} />
       <ScopeSection llm={llm} setLLMConfig={setLLMConfig} S={S} handleTriggerTF={handleTriggerTF} handleContextTF={handleContextTF} />
+      <CompositionSection llm={llm} setLLMConfig={setLLMConfig} />
       {/* Iteraciones + Targets */}
       <WindowSection config={config} setConfig={setConfig} dataRange={dataRange} report={llmPreflight} S={S} />
       <ModelBudgetSection llm={llm} setLLMConfig={setLLMConfig} llmLoadingProviders={llmLoadingProviders} llmLoadingModels={llmLoadingModels} llmProviders={llmProviders} modelsForProvider={modelsForProvider} S={S} />

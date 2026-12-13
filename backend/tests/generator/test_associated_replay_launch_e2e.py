@@ -65,7 +65,7 @@ async def test_associated_launch_and_promotion(tmp_path, monkeypatch, case):
     monkeypatch.setattr(backtest_routes, '_RUNS', {})
     days = [(date.fromisoformat(START) + timedelta(days=i)).isoformat() for i in range(41)]
     agg = tmp_path / 'data' / 'btcusdt' / 'aggTrades'
-    agg.mkdir(parents=True)
+    agg.mkdir(parents=True, exist_ok=True)
     for day in days:
         (agg / f'{day}.parquet').touch()
     commands = []

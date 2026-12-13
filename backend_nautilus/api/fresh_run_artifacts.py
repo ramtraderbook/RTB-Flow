@@ -8,12 +8,14 @@ import os
 import re
 import shutil
 from collections.abc import Callable, Mapping
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from backend.generator.screening_priority import canonical_yaml_sha256
+
+FRESH_PREROLL_DAYS = 14
 
 _SAFE_RUN_ID = re.compile(r"^naut_[A-Za-z0-9_-]+$")
 _ARTIFACTS = (
@@ -90,14 +92,23 @@ def validate_fresh_launch_binding(
     expected_binding: dict[str, Any], *, date_from: str, date_to: str,
     capital: float, leverage: int, slippage_pct: float, fees_pct: float,
     maker_fees_pct: float, cache_mode: str, execution_mode: str, planner_mode: str,
+    signal_start: str | None = None,
 ) -> None:
     """Fail before spawning when HTTP runtime controls diverge from the seal."""
 
     expected_to = expected_binding.get("date_to")
     if expected_binding.get("window_semantics") == "exclusive_end":
-        from datetime import date, timedelta
         expected_to = (date.fromisoformat(expected_to) - timedelta(days=1)).isoformat()
-    if (date_from, date_to) != (expected_binding.get("date_from"), expected_to):
+    sealed_start = expected_binding.get("date_from")
+    try:
+        valid_start = (
+            date_from == sealed_start if signal_start is None else
+            signal_start == sealed_start
+            and date.fromisoformat(date_from) == date.fromisoformat(sealed_start) - timedelta(days=FRESH_PREROLL_DAYS)
+        )
+    except (TypeError, ValueError, OverflowError):
+        valid_start = False
+    if not valid_start or date_to != expected_to:
         raise ValueError("fresh date window mismatch")
     economics = canonical_fresh_economics(
         capital=capital, leverage=leverage, slippage_pct=slippage_pct,
@@ -621,7 +632,84 @@ def verify_fresh_artifacts(
         raise ArtifactVerificationError("YAML identity mismatch")
 
     purpose = expected_binding.get("purpose")
+    preroll = None
     if purpose == "BOUNDED_EXECUTABILITY_FIDELITY":
+        argv = manifest.get("argv")
+        if not isinstance(argv, list) or manifest.get("argv_sha256") != _json_hash(argv):
+            raise ArtifactVerificationError("Fresh manifest argv mismatch")
+        if "--signal-start" in argv:
+            try:
+                def arg_value(flag: str) -> str:
+                    if argv.count(flag) != 1:
+                        raise ValueError(flag)
+                    return argv[argv.index(flag) + 1]
+                sealed_start = date.fromisoformat(expected_binding["date_from"])
+                sealed_end = date.fromisoformat(expected_binding["date_to"])
+                if expected_binding.get("window_semantics") != "exclusive_end":
+                    sealed_end += timedelta(days=1)
+                first = sealed_start - timedelta(days=FRESH_PREROLL_DAYS)
+                preroll = {"signal_start": sealed_start.isoformat(),
+                           "preroll_from": first.isoformat(), "preroll_days": FRESH_PREROLL_DAYS}
+                if (arg_value("--signal-start") != preroll["signal_start"]
+                    or arg_value("--from") != preroll["preroll_from"]
+                    or arg_value("--to") != (sealed_end - timedelta(days=1)).isoformat()
+                    or any(metrics.get(k) != v for k, v in preroll.items())
+                    or type(metrics.get("preroll_days")) is not int):
+                    raise ValueError("preroll binding")
+                days = [(first + timedelta(days=i)).isoformat() for i in range((sealed_end - first).days)]
+                if metrics.get("processed_aggtrade_days_utc") != days:
+                    raise ValueError("processed days")
+                boundary = int(datetime.combine(sealed_start, datetime.min.time(), tzinfo=timezone.utc).timestamp() * 1000)
+                end_boundary = int(datetime.combine(sealed_end, datetime.min.time(), tzinfo=timezone.utc).timestamp() * 1000)
+                fills = metrics.get("native_fills")
+                count = metrics.get("native_fill_count")
+                trades = metrics.get("total_trades")
+                if (not isinstance(fills, list) or type(count) is not int or count != len(fills)
+                    or type(trades) is not int or trades < 0 or count < trades):
+                    raise ValueError("native fill count")
+                previous_ts = boundary
+                previous_seq = -1
+                for fill in fills:
+                    if (not isinstance(fill, dict) or type(fill.get("ts_ms")) is not int
+                        or fill["ts_ms"] <= boundary or fill["ts_ms"] < previous_ts or fill["ts_ms"] >= end_boundary
+                        or fill.get("side") not in ("BUY", "SELL")
+                        or type(fill.get("seq")) is not int or fill["seq"] <= previous_seq
+                        or fill.get("role") not in ("entry", "exit")
+                        or not isinstance(fill.get("client_order_id"), str) or not fill["client_order_id"].strip()):
+                        raise ValueError("native fill")
+                    previous_ts = fill["ts_ms"]
+                    previous_seq = fill["seq"]
+                if fills and fills[0]["role"] != "entry":
+                    raise ValueError("first fill is not an entry")
+                ledger = metrics.get("entry_signal_observations")
+                if not isinstance(ledger, dict) or not isinstance(ledger.get("observations"), list):
+                    raise ValueError("entry observations")
+                observations = ledger["observations"]
+                if type(ledger.get("count")) is not int or ledger["count"] != len(observations):
+                    raise ValueError("entry observation count")
+                for observation in observations:
+                    if (not isinstance(observation, dict) or type(observation.get("timestamp_ms")) is not int
+                        or not boundary < observation["timestamp_ms"] < end_boundary
+                        or observation.get("side") not in ("LONG", "SHORT")):
+                        raise ValueError("entry observation")
+                # Bar-close nanoseconds may project the signal one millisecond
+                # after its fill. A boundary fill cannot be explained this way:
+                # evaluation at the start boundary is explicitly suppressed.
+                if fills:
+                    first = fills[0]
+                    for entry in (fill for fill in fills if fill['role'] == 'entry'
+                                  and fill['ts_ms'] == first['ts_ms']):
+                        side = 'LONG' if entry['side'] == 'BUY' else 'SHORT'
+                        if not any(
+                            obs['side'] == side and (
+                                obs['timestamp_ms'] <= entry['ts_ms']
+                                or (obs['timestamp_ms'] == entry['ts_ms'] + 1
+                                    and obs['timestamp_ms'] % 300_000 == 0)
+                            ) for obs in observations
+                        ):
+                            raise ValueError("first fill lacks a qualifying entry observation")
+            except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+                raise ArtifactVerificationError("invalid Fresh preroll evidence") from exc
         selector = expected_binding.get("selector")
         if selector == "admission-holdout-7d/v1":
             holdout = expected_binding.get("holdout_window")
@@ -646,7 +734,7 @@ def verify_fresh_artifacts(
                 date.fromisoformat(expected_metrics_to) - timedelta(days=1)
             ).isoformat()
         if (
-            metrics.get("date_from") != expected_binding.get("date_from")
+            metrics.get("date_from") != (preroll["preroll_from"] if preroll else expected_binding.get("date_from"))
             or metrics.get("date_to") != expected_metrics_to
         ):
             raise ArtifactVerificationError("metrics date window mismatch")
@@ -655,7 +743,9 @@ def verify_fresh_artifacts(
         checkpoints = decode_json(snapshot["daily-checkpoints.json"], "daily checkpoints", list)
         if any(not isinstance(item, dict) for item in checkpoints):
             raise ArtifactVerificationError("invalid daily checkpoints")
-        expected_start = expected_binding.get("date_from")
+        expected_start = preroll["preroll_from"] if preroll else expected_binding.get("date_from")
+        if preroll and len(checkpoints) != len(days):
+            raise ArtifactVerificationError("invalid Fresh preroll daily checkpoints")
         previous = None
         for index, checkpoint in enumerate(checkpoints):
             body = {key: value for key, value in checkpoint.items() if key != "checkpoint_sha256"}
@@ -667,6 +757,16 @@ def verify_fresh_artifacts(
                 or checkpoint.get("interval_from") != expected_start
             ):
                 raise ArtifactVerificationError("daily checkpoint hash chain mismatch")
+            if preroll:
+                expected_end = (date.fromisoformat(days[index]) + timedelta(days=1)).isoformat()
+                progress = checkpoint.get("progress")
+                if (checkpoint.get("interval_from") != days[index]
+                    or checkpoint.get("interval_to") != expected_end
+                    or (index < FRESH_PREROLL_DAYS and (
+                        not isinstance(progress, dict)
+                        or type(progress.get("observed_trade_count")) is not int
+                        or progress["observed_trade_count"] != 0))):
+                    raise ArtifactVerificationError("invalid Fresh preroll daily checkpoints")
             expected_start = checkpoint.get("interval_to")
             previous = checkpoint.get("checkpoint_sha256")
         if not checkpoints or expected_start != expected_binding.get("date_to"):
@@ -692,6 +792,8 @@ def verify_fresh_artifacts(
         receipt["generation_id"] = expected_binding.get("generation_id")
         receipt["checkpoint_count"] = len(checkpoints)
         receipt["checkpoints"] = checkpoints
+    if preroll is not None:
+        receipt["preroll"] = preroll
     receipt["receipt_sha256"] = _json_hash(receipt)
     return receipt
 

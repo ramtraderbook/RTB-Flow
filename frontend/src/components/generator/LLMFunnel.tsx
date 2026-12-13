@@ -1,5 +1,5 @@
 const STAGE_LABELS: Record<string, string> = {
-  llm_response: 'Respuesta LLM', parse: 'Parse YAML', validation: 'Validación',
+  llm_response: 'Respuesta LLM', abstention: 'Abstención', parse: 'Parse YAML', validation: 'Validación',
   backtest: 'Backtest', screening: 'Cribado',
 }
 const RULE_LABELS: Record<string, string> = {

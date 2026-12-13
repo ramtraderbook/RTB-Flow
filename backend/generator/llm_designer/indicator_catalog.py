@@ -541,6 +541,7 @@ def build_allowed_catalog_from_registry(
     backtest_mode: str = "precise",
     has_liquidation_data: bool | None = None,
     use_nautilus: bool = True,
+    max_warmup_days: float | None = None,
 ) -> dict[str, list[dict]]:
     """Construye el catálogo ÚNICAMENTE desde el IndicatorRegistry en runtime.
 
@@ -683,7 +684,21 @@ def build_allowed_catalog_from_registry(
 
     _merge_nautilus_only_bridge_entries(result, modules, backtest_mode, use_nautilus=use_nautilus)
 
-    return result
+    return filter_catalog_by_warmup(result, max_warmup_days)
+
+
+def filter_catalog_by_warmup(
+    catalog: dict[str, list[dict]], max_warmup_days: float | None = None,
+) -> dict[str, list[dict]]:
+    """Filter known excessive warmups; preserve unknown keys and default behavior."""
+    if max_warmup_days is None:
+        return catalog
+    from backend.generator.indicator_warmup import required_warmup_days
+    def allowed(entry: dict) -> bool:
+        days = required_warmup_days(entry.get('name', ''))
+        return days is None or days <= max_warmup_days
+    return {module: [entry for entry in entries if allowed(entry)]
+            for module, entries in catalog.items()}
 
 
 def _build_general_from_metadata(

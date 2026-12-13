@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { formatNumber } from '../../utils/format'
 import { fetchCapabilities } from '../../utils/runCapabilities'
+import MechanismDiversityBlock from './MechanismDiversityBlock'
 
 type Stats = { mean: number | null; p50: number | null; p90: number | null }
 type AllAttempts = { attempts?: number; cost_unknown_attempts?: number; total_cost_usd?: number; cost_usd?: Stats; latency_ms?: Stats }
@@ -9,6 +10,7 @@ type QualityReport = {
   rejections?: { by_rejection_layer?: Record<string, unknown> }
   cost_latency?: { per_parsed_candidate?: { cost_usd?: Stats; latency_ms?: Stats }; all_attempts?: AllAttempts }
   diversity?: { distinct_thesis_fingerprints?: unknown; exact_duplicates?: unknown }
+  mechanism_diversity?: { distinct_mechanisms?: unknown; distinct_indicators?: unknown; normalized_entropy?: unknown; dominant_mechanism?: { direction?: unknown; families?: unknown }; dominant_share?: unknown }
   authority?: Record<string, unknown>
 }
 
@@ -212,7 +214,7 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
       )}
       </section><section className="gen-quality-card"><h4>Diversidad de tesis</h4>
       <div>Fingerprints distintos: {formatCount(diversity.distinct_thesis_fingerprints)} · Duplicados exactos: {formatCount(diversity.exact_duplicates)}</div>
-      </section><section className="gen-quality-card"><h4>Autoridad</h4>
+      </section><MechanismDiversityBlock diversity={report.mechanism_diversity} /><section className="gen-quality-card"><h4>Autoridad</h4>
       <div>SCREENING: {formatCount(authority.SCREENING)} · UNKNOWN: {formatCount(authority.UNKNOWN)}</div>
       <div>Replay ejecutado (VALIDATED): {formatCount(authority.VALIDATED)}</div>
       <div>Aprobado por filtros con binding verificado: {formatCount(authority.APPROVED)}</div>

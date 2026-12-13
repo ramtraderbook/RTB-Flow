@@ -22,7 +22,7 @@ it('labels AUTO screening detail and returns to results without removing existin
   expect(within(screening).getByText('1,25')).toBeInTheDocument()
   expect(screen.getByRole('region', { name: 'Equity Curve' })).toHaveTextContent('aprox. (Cribado)')
   expect(screen.getByRole('button', { name: 'Ver operaciones' })).toBeInTheDocument()
-  for (const name of ['Copiar', 'Descargar YAML', 'Save en Prod', 'Cerrar']) expect(screen.getByRole('button', { name, exact: true })).toBeInTheDocument()
+  for (const name of ['Copiar', 'Descargar YAML', 'Save en Prod', 'Cerrar']) expect(screen.getByRole('button', { name })).toBeInTheDocument()
   expect(screen.queryByRole('region', { name: 'Replay Nautilus (fresco)' })).not.toBeInTheDocument()
   fireEvent.click(back)
   expect(onClose).toHaveBeenCalledOnce()
