@@ -1426,7 +1426,8 @@ async def _start_run_locked(body: RunBody) -> dict:
 
     # Generar run_id anticipado (el engine lo genera internamente también, se sobreescribe)
     import time
-    anticipated_run_id = f"gen_{time.time_ns()}"
+    prefix = "gen_" if config.mode == "auto" else "gen_manual_"
+    anticipated_run_id = f"{prefix}{time.time_ns()}"
     _current_run_id = anticipated_run_id
 
     # Calcular total de estrategias para info inmediata
@@ -1494,7 +1495,7 @@ async def _start_run_locked(body: RunBody) -> dict:
     import dataclasses as _dc
     run_id = anticipated_run_id
     config_dict = {
-        "mode": "auto",
+        "mode": config.mode,
         "date_from": body.date_from,
         "date_to": body.date_to,
         "initial_capital": body.initial_capital,
@@ -1553,6 +1554,7 @@ async def _start_run_locked(body: RunBody) -> dict:
             initial_capital=body.initial_capital,
             leverage=body.leverage,
             backtest_mode=config.combinator.backtest_mode,
+            mode=config.mode,
         )
     except Exception as exc:
         logger.error("Error persistiendo auto nautilus run config en DB: %s", exc)
@@ -1601,7 +1603,7 @@ async def _start_run_locked(body: RunBody) -> dict:
             logger.info("Nautilus auto worker %s exited returncode=%s", run_id, ret)
             if _ws_manager and _storage is not None:
                 try:
-                    await _complete_batch_watch(_storage, _ws_manager, run_id, 'auto', ret)
+                    await _complete_batch_watch(_storage, _ws_manager, run_id, config.mode, ret)
                 except Exception:
                     pass
         except Exception as exc:

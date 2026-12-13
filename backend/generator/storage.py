@@ -3405,7 +3405,7 @@ class GeneratorStorage:
             SELECT id, run_id, status, mode, total_generated, total_tested,
                    total_passed, total_failed, elapsed_seconds, created_at, completed_at,
                    run_type, source, direction, backtest_mode, date_from, date_to,
-                   best_fitness, passed_count, failed_count, updated_at
+                   best_fitness, passed_count, failed_count, updated_at, config_json
             FROM generator_runs
             ORDER BY id DESC LIMIT ?
             """,
@@ -3416,6 +3416,13 @@ class GeneratorStorage:
             result = []
             for row in rows:
                 d = dict(zip(cols, row))
+                raw_config = d.pop("config_json", None)
+                try:
+                    config = json.loads(raw_config or "{}")
+                except (TypeError, ValueError):
+                    config = {}
+                launch_mode = config.get("mode") if isinstance(config, dict) else None
+                d["launch_mode"] = launch_mode if launch_mode in ("auto", "manual") else None
                 # Defaults seguros para filas antiguas
                 if d.get("run_type") is None:
                     d["run_type"] = "combinator"
@@ -3824,11 +3831,11 @@ class GeneratorStorage:
         initial_capital: float = 500.0,
         leverage: int = 5,
         backtest_mode: str = "precise",
+        mode: str = "manual",
     ) -> None:
-        """Persiste un pending run manual en generator_runs.
+        """Persiste un batch AUTO o manual pendiente en generator_runs.
 
-        Crea la fila con status='pending' y mode='manual' para que el worker
-        subprocess pueda leer config_json y reconstruir GeneratorConfig.
+        El worker lee config_json para reconstruir GeneratorConfig.
 
         Args:
             run_id:           ID anticipado (gen_manual_<ts>).
@@ -3839,6 +3846,8 @@ class GeneratorStorage:
             leverage:         Apalancamiento.
             backtest_mode:    Modo de backtest para columna dedicada.
         """
+        if mode not in ("auto", "manual"):
+            raise ValueError("Invalid batch run mode")
         conn = self._db._conn
         assert conn is not None
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -3852,8 +3861,8 @@ class GeneratorStorage:
                 total_generated, total_tested, total_passed, total_failed,
                 elapsed_seconds, created_at, completed_at,
                 best_fitness, passed_count, failed_count, updated_at
-            ) VALUES (?, 'pending', 'manual', ?,
-                      'manual', 'web',
+            ) VALUES (?, 'pending', ?, ?,
+                      ?, 'web',
                       ?, ?, ?, ?, ?,
                       0, 0, 0, 0,
                       0, ?, NULL,
@@ -3861,7 +3870,9 @@ class GeneratorStorage:
             """,
             (
                 run_id,
+                mode,
                 config_json,
+                mode,
                 date_from,
                 date_to,
                 initial_capital,
@@ -3871,7 +3882,7 @@ class GeneratorStorage:
                 now_iso,
             ),
         )
-        logger.info("GeneratorStorage: manual run %s creado (pending)", run_id)
+        logger.info("GeneratorStorage: %s run %s creado (pending)", mode, run_id)
 
     # ── Métodos de consulta de trades (Fase 2) ─────────────────────────────────
 
