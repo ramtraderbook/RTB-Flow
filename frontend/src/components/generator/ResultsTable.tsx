@@ -529,6 +529,23 @@ export default function ResultsTable() {
                 return [
                   <tr
                     key={`row-${rowId}`}
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setExpanded(rowId)
+                      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                        e.preventDefault()
+                        const nextIndex = idx + (e.key === 'ArrowDown' ? 1 : -1)
+                        const next = sorted[nextIndex]
+                        if (!next) return
+                        setExpanded(next.id ?? nextIndex)
+                        const rows = e.currentTarget.parentElement?.querySelectorAll('tr[data-result-row]')
+                        ;(rows?.[nextIndex] as HTMLElement | undefined)?.focus()
+                      }
+                    }}
+                    data-result-row="true"
                     style={S.trHover(hoverRow === rowId, isExpanded)}
                     onMouseEnter={() => setHoverRow(rowId)}
                     onMouseLeave={() => setHoverRow(null)}

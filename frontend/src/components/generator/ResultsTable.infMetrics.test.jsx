@@ -84,6 +84,19 @@ it('exposes keyboard-operable sort controls, state and a bounded table scroller'
   expect(container.querySelector('.gen-strategy-table')).toBeInTheDocument()
 })
 
+it('supports keyboard row selection and arrow navigation', () => {
+  const store = _store([_row(), _row({ id: 2, strategy_name: 'strat_b' })])
+  useGeneratorStore.mockReturnValue(store)
+  render(<ResultsTable />)
+  const row = screen.getByText('strat_a').closest('tr')
+  expect(row).toHaveAttribute('tabindex', '0')
+  fireEvent.keyDown(row, { key: 'Enter' })
+  expect(store.setExpanded).toHaveBeenCalledWith(1)
+  fireEvent.keyDown(row, { key: 'ArrowDown' })
+  expect(store.setExpanded).toHaveBeenCalledWith(2)
+  expect(screen.getByText('strat_b').closest('tr')).toHaveFocus()
+})
+
 describe('FIX B1 — infinite profit_factor renders ∞ green', () => {
   it('renders the API sentinel PF as ∞ in top-tier green, not red', () => {
     useGeneratorStore.mockReturnValue(_store([_row({ profit_factor: 1e12 })]))
