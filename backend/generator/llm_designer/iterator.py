@@ -2325,6 +2325,24 @@ class StrategyIterator:
         if structured_audit is not None:
             structured_audit['metrics']['semantic_success'] = True
 
+        if self._run.composition is not None:
+            from backend.generator.llm_designer.composition import (
+                CompositionRules, evaluate_composition, render_feedback_es,
+            )
+            violations = evaluate_composition(yaml_dict, CompositionRules.from_dict(self._run.composition))
+            if violations:
+                feedback = render_feedback_es(
+                    violations, self._prompt_builder._get_allowed_catalog(),
+                    self._prompt_builder.current_catalog_exposure,
+                )
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = feedback
+                result.filter_failures = [feedback]
+                await self._persist_iteration(result, iteration)
+                await self._persist_rejected(result, iteration, 'composition', feedback,
+                                             {'violations': violations})
+                return result
+
         # ── 5b2. Re-enforce exit policy ──────────────────────────────────────
         # El retry semántico puede REEMPLAZAR yaml_dict por un YAML recién generado
         # por el LLM, que no pasó por el chequeo de 5a2. Sin este segundo pase, esa

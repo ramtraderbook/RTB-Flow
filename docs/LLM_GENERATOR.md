@@ -21,6 +21,20 @@ En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `p
 
 La estimación realista de preflight usa la tarifa base del modelo primario y una curva orientativa calibrada con tokens agregados de cuatro runs milestone de producción. Para classic usa además las transcripciones del 2026-12-10: K1 (`llm_46b6ccca41ee`, planner separado) registró 8.056 tokens de entrada y 2.054 de salida por planner y 3 repairs en 6 iteraciones; se presupuesta 0,5 repair por iteración al costo aproximado del designer. K2 (`llm_5e6dbecf21c1`, planner embedded) no tuvo repairs ni llamadas critic en 4 iteraciones; se usa un proxy de 0,25 repair por iteración y un overhead constante de 15.000 tokens de entrada para el designer embedded frente al milestone. El critic LLM, solo cuando está habilitado, se estima como una llamada pequeña por iteración, aunque puede no ejecutarse. Son proxies de muestras pequeñas, no garantías: la estimación no es un límite de gasto; el peor caso y la reserva de ejecución se calculan aparte.
 
+## Composición obligatoria
+
+`composition` es una configuración opcional del operador: `required_modules` y `required_indicator_patterns` exigen cada regla; `forbidden_indicator_patterns` prohíbe coincidencias en condiciones requeridas y opcionales. Los patrones distinguen mayúsculas y se comparan con la clave resuelta: `indicator` más `_{timeframe}` cuando hay timeframe. Cuando está presente, el primer prompt y los de iteración incluyen un bloque separado del brief no confiable con las reglas y el significado de un opcional efectivamente obligatorio. Sin composición, el prompt no cambia.
+
+Una regla requerida es efectiva si coincide con una condición requerida o si `min_required` supera la cantidad de opcionales que no coinciden con esa regla: así toda combinación válida incluye al menos una coincidencia. El control determinístico rechaza con capa `composition` después del parse y antes de Cribado, tanto en classic como milestone. El feedback identifica cada regla y hasta cinco claves compatibles ordenadas del catálogo expuesto en esa iteración; si la exposición está vacía usa el catálogo permitido del run. Si no encuentra claves informa «sin claves compatibles»; para patrones prohibidos lista las claves infractoras. No cambia los gates financieros ni concede aprobación.
+
+La validación de la API responde HTTP 422 para reglas mal formadas con estos mensajes (`{field}` identifica cualquiera de las tres listas):
+
+- `composition.{field} no admite valores vacíos`
+- `composition.{field} no admite duplicados`
+- `composition.required_modules contiene módulos desconocidos`
+- `composition.forbidden_indicator_patterns contiene patrones también requeridos`
+- `composition.required_modules debe estar incluido en indicator_filters.modules`
+
 ## Cobertura de OI y liquidaciones del catálogo LLM
 
 Antes de la admisión se comprueban los archivos OI y forceOrder de la ventana elegida, inclusive, más 20 días previos para OI (20 barras 1D de `backend_nautilus/indicators/orderflow/oi_signals.py:12`; el tracker requiere 7 días) y 30 días para liquidaciones (30 barras 1D, `backend_nautilus/indicators/orderflow/liquidations.py:17-29,47-49`). Esto no verifica el warmup efectivo del cache. Cualquier día sin datos excluye la familia (`oi_*`, `bar_stats_*_avg_oi_change` o `liq_*`) del catálogo; el snapshot registra un resumen de cantidad, primera y última fecha y hasta cinco rangos consecutivos, y la validación previa rechaza referencias a esa familia. La comprobación de requisitos muestra las exclusiones sin crear un run. Un día se considera cubierto con al menos una muestra legible: esto **no** garantiza continuidad intradía. Un día sin eventos forceOrder se considera faltante conservadoramente. Se leen los datos crudos actuales: un cache construido antes de un backfill puede seguir sin esos valores, aunque la cobertura actual sea completa.

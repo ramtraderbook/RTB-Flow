@@ -1,0 +1,108 @@
+"""Pure, deterministic strategy composition rules.
+
+Indicator patterns use case-sensitive fnmatch against the resolved key: the
+indicator followed by ``_{timeframe}`` whenever a timeframe field is present,
+matching the signal evaluator's concatenation convention.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+
+from backend.generator.llm_designer.condition_roles import effectively_required_conditions
+
+
+@dataclass(frozen=True)
+class CompositionRules:
+    required_modules: tuple[str, ...] = ()
+    required_indicator_patterns: tuple[str, ...] = ()
+    forbidden_indicator_patterns: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, value: dict | None) -> CompositionRules:
+        if value is None:
+            value = {}
+        if not isinstance(value, dict):
+            raise ValueError('La regla composition debe ser un objeto o null')
+        names = ('required_modules', 'required_indicator_patterns', 'forbidden_indicator_patterns')
+        for key in value:
+            if key not in names:
+                raise ValueError(f'Regla desconocida: {key}')
+        result = {}
+        for name in names:
+            entries = value.get(name, [])
+            if not isinstance(entries, list):
+                raise ValueError(f'La regla {name} debe ser una lista')
+            if any(not isinstance(item, str) or not item.strip() for item in entries):
+                raise ValueError(f'La regla {name} contiene una entrada vacía o inválida')
+            if len(set(entries)) != len(entries):
+                raise ValueError(f'La regla {name} contiene entradas duplicadas')
+            result[name] = tuple(entries)
+        for pattern in result['required_indicator_patterns']:
+            if pattern in result['forbidden_indicator_patterns']:
+                raise ValueError(f'El patrón {pattern} figura como requerido y prohibido')
+        return cls(**result)
+
+
+def _indicator(condition: dict) -> str | None:
+    indicator = condition.get('indicator')
+    if not isinstance(indicator, str):
+        return None
+    if 'timeframe' in condition:
+        return f"{indicator}_{condition['timeframe']}"
+    return indicator
+
+
+def evaluate_composition(strategy_dict: object, rules: CompositionRules) -> list[dict[str, str]]:
+    """Return violations in rule-group and input order; malformed structure fails closed."""
+    valid = effectively_required_conditions(strategy_dict) is not None
+    required = strategy_dict.get('required_conditions', []) if valid else []
+    optional = strategy_dict.get('optional_conditions', {}) if valid else {}
+    conditions = optional.get('conditions', [])
+    minimum = optional.get('min_required', 0)
+    violations = []
+
+    def forced(matches):
+        return any(matches(c) for c in required) or minimum > sum(not matches(c) for c in conditions)
+
+    def matches_pattern(condition, pattern):
+        indicator = _indicator(condition)
+        return indicator is not None and fnmatchcase(indicator, pattern)
+
+    for module in rules.required_modules:
+        if not valid or not forced(lambda c: c.get('module') == module):
+            violations.append({'rule_type': 'required_modules', 'value': module,
+                               'message_es': f'Falta el módulo obligatorio {module}'})
+    for pattern in rules.required_indicator_patterns:
+        if not valid or not forced(lambda c: matches_pattern(c, pattern)):
+            violations.append({'rule_type': 'required_indicator_patterns', 'value': pattern,
+                               'message_es': f'Falta el patrón obligatorio {pattern}'})
+    for pattern in rules.forbidden_indicator_patterns:
+        if not valid or any(matches_pattern(c, pattern) for c in required + conditions):
+            offenders = sorted({_indicator(c) for c in required + conditions if matches_pattern(c, pattern)})
+            violations.append({'rule_type': 'forbidden_indicator_patterns', 'value': pattern,
+                               'message_es': f'Patrón prohibido o estructura inválida: {pattern}',
+                               'offending_keys': offenders})
+    return violations
+
+
+def render_feedback_es(violations: list[dict], catalog: dict | None = None,
+                       exposure: list[str] | None = None) -> str:
+    if not violations:
+        return ''
+    catalog = catalog or {}
+    by_module = {module: {entry['name'] for entry in entries if isinstance(entry, dict) and isinstance(entry.get('name'), str)}
+                 for module, entries in catalog.items()}
+    available = set(exposure or ()) or set().union(*by_module.values())
+    lines = []
+    for violation in violations:
+        kind, value = violation['rule_type'], violation['value']
+        if kind == 'required_modules':
+            keys = sorted(available & by_module.get(value, set()))[:5]
+        elif kind == 'required_indicator_patterns':
+            keys = sorted(key for key in available if fnmatchcase(key, value))[:5]
+        else:
+            keys = violation.get('offending_keys', [])
+        lines.append(f"{kind}: {violation['message_es']} — {', '.join(keys) if keys else 'sin claves compatibles'}")
+    lines.append('un opcional sólo cuenta si min_required obliga a usarlo')
+    return '\n'.join(lines)

@@ -253,6 +253,7 @@ class LLMRunConfig:
     exit_constraints: dict[str, Any] = field(default_factory=default_llm_exit_constraints)
     fitness_targets: dict[str, Any] = field(default_factory=dict)
     indicator_filters: dict[str, Any] = field(default_factory=dict)
+    composition: dict[str, list[str]] | None = None
 
     # Snapshot / state
     catalog_snapshot: dict[str, Any] = field(default_factory=dict)
@@ -452,6 +453,7 @@ class LLMRunConfig:
             "fitness_targets": self.fitness_targets,
             **({"screening_gates": self.screening_gates} if self.screening_gates else {}),
             "indicator_filters": self.indicator_filters,
+            **({"composition": self.composition} if self.composition is not None else {}),
             "catalog_snapshot": self.catalog_snapshot,
             "status": self.status,
             "best_fitness": self.best_fitness,
@@ -519,6 +521,7 @@ class LLMRunConfig:
             fitness_targets=_json_field("fitness_targets", payload.get("fitness_targets", {})),
             screening_gates=_json_field("screening_gates", payload.get("screening_gates", {})),
             indicator_filters=_json_field("indicator_filters", payload.get("indicator_filters", {})),
+            composition=payload.get("composition"),
             catalog_snapshot=_json_field("catalog_snapshot", payload.get("catalog_snapshot", {})),
             status=_field("status", "in_progress"),
             best_fitness=float(_field("best_fitness", 0.0) or 0.0),

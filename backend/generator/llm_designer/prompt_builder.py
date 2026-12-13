@@ -727,7 +727,18 @@ class PromptBuilder:
                 pass
         if warning:
             user_text = warning + '\n\n' + user_text
-        user_text = self._strategy_brief_context + "\n\n" + intent_context + hypothesis_section + user_text
+        composition_section = ""
+        if self._run.composition is not None:
+            from backend.generator.llm_designer.composition import CompositionRules
+            rules = CompositionRules.from_dict(self._run.composition)
+            composition_section = (
+                "## Composición obligatoria del operador\n"
+                f"Módulos obligatorios: {', '.join(rules.required_modules) or 'ninguno'}\n"
+                f"Patrones obligatorios: {', '.join(rules.required_indicator_patterns) or 'ninguno'}\n"
+                f"Patrones prohibidos: {', '.join(rules.forbidden_indicator_patterns) or 'ninguno'}\n"
+                "un opcional sólo cuenta si min_required obliga a usarlo\n\n"
+            )
+        user_text = self._strategy_brief_context + "\n\n" + composition_section + intent_context + hypothesis_section + user_text
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
 

@@ -621,6 +621,31 @@ class _StrictLLMBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CompositionBody(_StrictLLMBody):
+    required_modules: list[str] = Field(default_factory=list)
+    required_indicator_patterns: list[str] = Field(default_factory=list)
+    forbidden_indicator_patterns: list[str] = Field(default_factory=list)
+
+    @field_validator("required_modules", "required_indicator_patterns", "forbidden_indicator_patterns")
+    @classmethod
+    def _validate_list(cls, values, info):
+        if any(not value.strip() for value in values):
+            raise ValueError(f"composition.{info.field_name} no admite valores vacíos")
+        if len(set(values)) != len(values):
+            raise ValueError(f"composition.{info.field_name} no admite duplicados")
+        if info.field_name == "required_modules":
+            from backend.generator.strategy_intent import IndicatorModule
+            if set(values) - {item.value for item in IndicatorModule}:
+                raise ValueError("composition.required_modules contiene módulos desconocidos")
+        return values
+
+    @model_validator(mode="after")
+    def _check_overlap(self):
+        if set(self.required_indicator_patterns) & set(self.forbidden_indicator_patterns):
+            raise ValueError("composition.forbidden_indicator_patterns contiene patrones también requeridos")
+        return self
+
+
 class LLMRunConfigBody(_StrictLLMBody):
     """Configuración del run LLM (qué backtest hacer, qué datos usar)."""
     direction: str = "BOTH"
@@ -638,6 +663,7 @@ class LLMRunConfigBody(_StrictLLMBody):
     fitness_targets: dict = {}
     screening_gates: ScreeningGatesBody = Field(default_factory=ScreeningGatesBody)
     indicator_filters: dict = {}
+    composition: CompositionBody | None = None
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
@@ -656,6 +682,9 @@ class LLMRunConfigBody(_StrictLLMBody):
 
     @model_validator(mode="after")
     def _check_activity_window(self):
+        modules = self.indicator_filters.get("modules")
+        if self.composition is not None and modules and set(self.composition.required_modules) - set(modules):
+            raise ValueError("composition.required_modules debe estar incluido en indicator_filters.modules")
         _validate_activity_window(self.date_from, self.date_to, self.screening_gates,
                                   int(self.fitness_targets.get("min_trades", 10)))
         return self
@@ -903,6 +932,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         fitness_targets=dict(rc.fitness_targets),
         screening_gates=rc.screening_gates.model_dump(exclude_unset=True, exclude_none=True),
         indicator_filters={'modules': ['general', 'orderflow', 'technical'], **dict(rc.indicator_filters)},
+        composition=rc.composition.model_dump() if rc.composition is not None else None,
         slippage_pct=rc.slippage_pct,
         taker_fee=rc.taker_fee,
         maker_fee=rc.maker_fee,
