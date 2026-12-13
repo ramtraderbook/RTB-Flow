@@ -45,10 +45,11 @@ el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana e
 
 - T11 [done] Expose the existing operator scenarios CAUTION opt-in in the campaign CLI. (S13) Risk: item 2 (promotion gate opt-in). Route: bounded worker; commits: `f851a987` (test(nautilus): one-line test-double fix for test_on_stop_force_closes_native_open_position) and `6a39628f` (feat(campaign): --accept-scenarios-caution; 206 insertions / 1 deletion across `scripts/run_campaign.py`, `docs/STRATEGY_PROMOTION_WORKFLOW.md`, and new `backend_nautilus/tests/test_run_campaign_accept_caution_cli.py`).
 
-- T12 [done] Verify Performance backend separately. (S14) Backend `/performance` verification evidence in L49; route: parent checks; commit: pending.
+- T12 [done] Verify Performance backend separately. (S14) Backend `/performance` verification evidence in L49; route: parent checks; evidence commit: `20d40711`.
 - T13 [blocked] Resolve native RDD review unavailability; the native path has inherited ACLs and the current elevated Windows PowerShell 5.1 cannot perform the required non-elevated repair. No permissions changed (L49). Route: pending; commit: pending.
-- T14 [investigating] Complete backend reporting details for Scenarios and Latency. (S14) Route: pending; commit: pending.
+- T14 [done] Complete backend reporting details for Scenarios and Latency. (S14) Functional backend checks and integration verified (L50–L51); commit: `9a4b476a`.
 - T15 [deferred] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14) Route: pending; commit: pending.
+- T16 [done] Fix Lab DB schema validation at startup with a read-only validator, never modifying the actual DB or T5. (S5, S6, S14) Risk item 3: shared contract. Functional backend checks verified (L51); separate commit: `92506ecb`. Native review remains unavailable.
 
 ## Log
 
@@ -366,3 +367,19 @@ Backend `/performance` was verified separately: pytest on `test_campaign_perform
 The native-bracket `nautilus_trade_fill` run used 500 USDT and 5×. `snapshot_verified` rows: 133 (125 winners); equity points: 449; `total_pnl` 421.42742215168; `total_pnl_pct` 84.28548443033601; WR 93.98496240601504; last equity 921.42742215168; residual 5.68e-14. All entry and exit prices and quantities were positive, exits were at or after entries, and equity was ordered. This is separate from the legacy latency sweep and is not promotion evidence.
 
 T13 remains blocked: the native path has inherited ACLs; elevated Windows PowerShell 5.1 cannot run the required non-elevated repair. No permission changes were made. T14 is investigating; T15 remains deferred.
+
+### L50 — Stress details and Lab schema validation
+
+T14 targeted implementation: initial RED had 11 failures from the missing route and 12 passes. Independent checks found three false HTTP 409s: custom multiplier names, nullable inconclusive latency, and INCONCLUSIVE without a transition. Correction RED: 4 failed; GREEN: 29 passed. Performance preservation: 48 passed. Independent rechecks: 3/3 MET. Integration remains pending.
+
+Protected r4 GET `/stress-details` returned HTTP 200 with the snapshot unchanged. Scenarios CAUTION was separate from gate PASS, with opt-in true and ratios 0.8523852492782029 and 0.7969573900077677. Latency used bar-close at 0/30/80 ms, 133 trades each, with 80 ms judged.
+
+Combined Lab check: 125 passed, 2 failed. At `backend/storage/database.py:700`, startup reported `Lab database schema incomplete: campaign_dispatch_ledger missing columns: (outcome, CHECK; initialize with Data`. T16 tracks the read-only validator fix; never modify the actual DB or T5. Separate commit pending.
+
+### L51 — T14 and T16 functional backend verification
+
+T16 RED: 3 failed, 8 passed; GREEN: 11 passed. The first independent setup excluded T14 but found Lab import drift and ran zero probes. A fresh isolated `D:/RTB-Flow/.worktrees/b12-t16-check` used only the two T16 files on `20d40711`, byte-compared: independent baseline 4 failed/4 passed versus candidate 8 passed; suite 11 passed. No migrations; usual WAL was preserved. Existing DELETE-to-WAL behavior remains.
+
+Combined integration now passed 131 tests with one Starlette deprecation warning. T14 functional backend commit `9a4b476a` and T16 commit `92506ecb` are separate slices, 444 and 56 diff lines respectively. T12 evidence commit is `20d40711`.
+
+Native T16 assess was high; inspect was blocked `authority-unavailable` by unsafe clone-local ACL. No mutation or automatic retry; supported non-elevated repair is required. Before the tracker, there were 20,267 lines in 143 commits. No push, no T5 verification, frontend unchanged.
