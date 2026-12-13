@@ -13,6 +13,15 @@ const report = (parsed: number) => ({
 })
 
 describe('LLMQualityPanel', () => {
+  it('shows proposal mechanism diversity without financial claims', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...report(1), mechanism_diversity: { distinct_mechanisms: 2, distinct_indicators: 3, normalized_entropy: 0.5, dominant_mechanism: { direction: 'LONG', families: ['orderflow_momentum'] }, dominant_share: 0.75 } }) }))
+    render(<LLMQualityPanel runId="r" />)
+    expect(await screen.findByText('Mecanismos distintos: 2')).toBeInTheDocument()
+    expect(screen.getByText('Indicadores distintos: 3')).toBeInTheDocument()
+    expect(screen.getByText('Entropía de mecanismos: 0,50')).toBeInTheDocument()
+    expect(screen.getByText(/Mecanismo dominante: LONG/)).toHaveTextContent('75,0 %')
+    expect(screen.getByText(/Diversidad de propuestas, no evidencia financiera/)).toBeInTheDocument()
+  })
   it('refetches and ignores stale run responses', async () => {
     vi.useFakeTimers()
     let resolveOld!: (value: unknown) => void

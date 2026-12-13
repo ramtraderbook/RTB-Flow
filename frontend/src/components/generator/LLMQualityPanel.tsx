@@ -9,6 +9,7 @@ type QualityReport = {
   rejections?: { by_rejection_layer?: Record<string, unknown> }
   cost_latency?: { per_parsed_candidate?: { cost_usd?: Stats; latency_ms?: Stats }; all_attempts?: AllAttempts }
   diversity?: { distinct_thesis_fingerprints?: unknown; exact_duplicates?: unknown }
+  mechanism_diversity?: { distinct_mechanisms?: unknown; distinct_indicators?: unknown; normalized_entropy?: unknown; dominant_mechanism?: { direction?: unknown; families?: unknown }; dominant_share?: unknown }
   authority?: Record<string, unknown>
 }
 
@@ -188,6 +189,8 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
   const funnel = asObject<Record<string, unknown>>(report.funnel) as Record<string, unknown>
   const authority = asObject<Record<string, unknown>>(report.authority) as Record<string, unknown>
   const diversity = asObject<NonNullable<QualityReport['diversity']>>(report.diversity)
+  const mechanisms = asObject<NonNullable<QualityReport['mechanism_diversity']>>(report.mechanism_diversity)
+  const dominant = asObject<NonNullable<NonNullable<QualityReport['mechanism_diversity']>['dominant_mechanism']>>(mechanisms.dominant_mechanism)
   const rawLayers = asObject<NonNullable<QualityReport['rejections']>>(report.rejections).by_rejection_layer
   const layers = rawLayers && typeof rawLayers === 'object' && !Array.isArray(rawLayers) ? rawLayers : null
   const costLatency = asObject<NonNullable<QualityReport['cost_latency']>>(report.cost_latency)
@@ -212,6 +215,12 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
       )}
       </section><section className="gen-quality-card"><h4>Diversidad de tesis</h4>
       <div>Fingerprints distintos: {formatCount(diversity.distinct_thesis_fingerprints)} · Duplicados exactos: {formatCount(diversity.exact_duplicates)}</div>
+      </section><section className="gen-quality-card"><h4>Diversidad de mecanismos</h4>
+      <div>Mecanismos distintos: {formatCount(mechanisms.distinct_mechanisms)}</div>
+      <div>Indicadores distintos: {formatCount(mechanisms.distinct_indicators)}</div>
+      <div>Entropía de mecanismos: {formatStat(mechanisms.normalized_entropy, 2)}</div>
+      <div>Mecanismo dominante: {typeof dominant.direction === 'string' ? `${dominant.direction} · ${Array.isArray(dominant.families) ? dominant.families.join(', ') : ''}` : NO_DATA}{isNumber(mechanisms.dominant_share) ? ` · ${formatNumber(mechanisms.dominant_share * 100, 1)} %` : ''}</div>
+      <p>Diversidad de propuestas, no evidencia financiera.</p>
       </section><section className="gen-quality-card"><h4>Autoridad</h4>
       <div>SCREENING: {formatCount(authority.SCREENING)} · UNKNOWN: {formatCount(authority.UNKNOWN)}</div>
       <div>Replay ejecutado (VALIDATED): {formatCount(authority.VALIDATED)}</div>
