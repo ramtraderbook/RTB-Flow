@@ -21,6 +21,12 @@ it('exposes activity controls on the LLM panel and converts percentage into the 
   expect(screen.getByRole('button', { name: 'Comprobar requisitos' })).toBeInTheDocument()
 })
 
+it.each(['llm', 'auto'] as const)('ubica la ayuda del piso PF junto a la advertencia en %s', (mode) => {
+  render(<ConfigPanel mode={mode} />)
+  const trigger = screen.getByRole('button', { name: 'Ayuda: Piso PF del Cribado' })
+  expect(trigger.parentElement).toHaveTextContent('Solo prefiltra hacia Replay; nunca aprueba.')
+})
+
 it('sends an optional experimental PF floor only while filled', () => {
   render(<ConfigPanel />)
   fireEvent.click(screen.getByText('LLM'))

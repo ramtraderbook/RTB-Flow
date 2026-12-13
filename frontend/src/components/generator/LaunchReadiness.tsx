@@ -32,9 +32,9 @@ export function ScreeningGateControls() {
             const { prefilter_min_pf: _previous, ...otherGates } = gates
             setConfig({ screening_gates: e.target.value === '' ? otherGates : { ...otherGates, prefilter_min_pf: Number(e.target.value) } })
           }} />
-      </label><HelpPopover label="Ayuda: Piso PF del Cribado"><p>Solo permite que las casi-candidatas lleguen al Replay; nunca aprueba. La aprobación sigue requiriendo que el PF del Replay sea mayor o igual al mínimo de fitness.</p></HelpPopover></div>
+      </label></div>
     </div>
-    <p>Solo prefiltra hacia Replay; nunca aprueba.</p>
+    <p>Solo prefiltra hacia Replay; nunca aprueba. <HelpPopover label="Ayuda: Piso PF del Cribado"><p>Solo permite que las casi-candidatas lleguen al Replay; nunca aprueba. La aprobación sigue requiriendo que el PF del Replay sea mayor o igual al mínimo de fitness.</p></HelpPopover></p>
   </fieldset>
 }
 

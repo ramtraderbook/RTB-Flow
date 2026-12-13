@@ -95,7 +95,7 @@
 .gen-theme .gen-auto-board .gen-auto-column :is(input[type=checkbox],input[type=radio]) { accent-color:var(--brand) !important; }
 .gen-theme .gen-auto-board .gen-auto-column :is(div,span,p) { font-size:11px !important; }
 .gen-theme .gen-auto-board .gen-auto-column h2 { color:var(--text); }
-.gen-theme .gen-auto-board .gen-rail-summary :is(button,.gen-auto-review-action) { display:block; box-sizing:border-box; width:100%; min-height:28px; padding:5px 8px; margin:6px 0; border:1px solid var(--raised); border-radius:var(--r2); background:var(--elevated); color:var(--text); font:11px system-ui,sans-serif; text-align:center; cursor:pointer; }
+.gen-theme .gen-auto-board .gen-rail-summary :is(button:not(.gen-help-trigger),.gen-auto-review-action) { display:block; box-sizing:border-box; width:100%; min-height:28px; padding:5px 8px; margin:6px 0; border:1px solid var(--raised); border-radius:var(--r2); background:var(--elevated); color:var(--text); font:11px system-ui,sans-serif; text-align:center; cursor:pointer; }
 .gen-theme .gen-auto-board .gen-launch-review { display:flex; flex-direction:column; }
 .gen-theme .gen-auto-board .gen-launch-review > .gen-rail-summary { flex:1; }
 @media (max-width:1599px), (max-height:999px) { .gen-theme .gen-board.gen-auto-board { grid-template-columns:minmax(0,1fr) 320px; } }

@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 import ConfigPanel from './ConfigPanel'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
 const initial = useGeneratorStore.getState()
@@ -67,6 +69,31 @@ it('conserva la advertencia de ventanas de la revisión', () => {
   expect(screen.queryByText(text)).not.toBeInTheDocument()
   fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Ventanas de revisión' }))
   expect(screen.getByRole('tooltip')).toHaveTextContent(text)
+})
+
+it('ubica las ayudas AUTO junto a cada advertencia sin aplicar el estilo de botón del rail', () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({}) })))
+  render(<div className="gen-theme"><ConfigPanel mode="auto" /></div>)
+  const generatorTheme = readFileSync(resolve(process.cwd(), 'src/styles/generator-theme.css'), 'utf8')
+  const railSelector = generatorTheme.match(/([^{}]+)\s*\{\s*display:block;\s*box-sizing:border-box;\s*width:100%;\s*min-height:28px/)[1].trim()
+  for (const [label, text] of [
+    ['Ayuda: Caché y gates', 'Caché y gates: sin verificación previa en AUTO.'],
+    ['Ayuda: Depth en Cribado', 'Depth no disponible en Cribado; requiere Replay.'],
+    ['Ayuda: Métricas de Cribado', 'Cribado aprox.; no aprueba, requiere Replay fresco.'],
+  ]) {
+    const trigger = screen.getByRole('button', { name: label })
+    expect(trigger.parentElement).toHaveTextContent(text)
+    expect(trigger.matches(railSelector)).toBe(false)
+  }
+})
+
+it('ubica la ayuda de temperatura junto a la etiqueta del checkbox', () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({}) })))
+  render(<ConfigPanel mode="llm" />)
+  const trigger = screen.getByRole('button', { name: 'Ayuda: Temperatura adaptativa' })
+  expect(trigger.parentElement).toHaveTextContent('OVERRIDE TEMPERATURA MANUAL')
+  expect(trigger.parentElement.querySelector('input[type="checkbox"]')).toBeInTheDocument()
+  expect(trigger.parentElement).toHaveStyle({ display: 'flex' })
 })
 
 it('conserva advertencias AUTO completas en ayudas', () => {

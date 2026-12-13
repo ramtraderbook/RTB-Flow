@@ -424,7 +424,7 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
 
       {/* Avanzado: Temperature override (max_tokens es tuning interno, no expuesto) */}
       <div style={S.row}>
-        <div style={{ ...S.col, flex: 1 }}>
+        <div style={{ ...S.col, flex: 1, display: 'flex', alignItems: 'center' }}>
           <label
             style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '6px 0' }}
             title="Por defecto, el sistema ajusta la temperatura del LLM automáticamente según el progreso del run (exploración inicial → refinamiento → re-exploración si se estanca). Solo activá esto si sabés exactamente qué temperatura querés y por qué."
