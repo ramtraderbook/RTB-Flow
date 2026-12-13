@@ -664,6 +664,11 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       }
     } catch (_) { /* ignore */ }
 
+    // A stale inactive milestone must not displace a newly launched AUTO run.
+    const current = get()
+    if (!backendActive && current.runType === 'auto' && current.runId &&
+        ['started', 'generating', 'backtesting', 'running', 'paused'].includes(current.status)) return
+
     const backendIsMilestone = String(backendStatus).startsWith('milestone:')
     if (backendRunId && backendIsMilestone) {
       const milestoneState = backendMilestoneState || String(backendStatus).slice('milestone:'.length)

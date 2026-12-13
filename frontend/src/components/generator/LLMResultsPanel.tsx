@@ -567,7 +567,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
         <span>Costo: {liveCost.total == null ? (runType === 'milestone' && !liveCost.incomplete ? 'no disponible' : '—') : formatNumber(liveCost.total, 3)} / {typeof runData.max_budget_usd === 'number' ? formatNumber(runData.max_budget_usd, 3) : '—'} USD</span><span>{fmtSeconds(shownElapsed)}</span>
         <span className="llm-live-spacer" />
         {runType === 'llm' && active && (status === 'paused' ? <button type="button" onClick={resumeRun}>Reanudar</button> : <button type="button" onClick={pauseRun}>Pausar</button>)}
-        <button type="button" onClick={stopRun} disabled={!active}>Detener</button>
+        {active && <button type="button" onClick={stopRun}>Detener</button>}
       </section>
       <div data-testid="milestone-stepper-block" className="llm-live-track gen-live-card">
         <strong>Actividad · fase actual: {phase}</strong><p>Etapas ilustrativas · requiere backend<HelpPopover label="Ayuda: Etapas detalladas">Etapas detalladas: Ilustrativo · requiere datos nuevos del backend</HelpPopover></p>

@@ -102,6 +102,22 @@ describe('AUTO: comportamiento existente', () => {
   })
 })
 describe('AUTO: presentación honesta', () => {
+  it('informa testeadas cuando las generadas son desconocidas', () => {
+    setup('completed', { total_strategies: 0, tested: 10, passed: 0 })
+    expect(screen.getByText('10 testeadas')).toBeInTheDocument()
+    expect(screen.getByText('0 de 10 testeadas pasaron los filtros')).toBeInTheDocument()
+  })
+  it('oculta métricas indefinidas sin trades, preservando fitness y ceros reales', () => {
+    useGeneratorStore.setState({ selectedRunId: 'auto-1', allResults: [
+      { strategy_id: 1, strategy_name: 'Sin trades', result_class: 'SCREENING', total_trades: 0, profit_factor: 0, win_rate: 0, max_drawdown_pct: 0, ret_dd_ratio: 0, stagnation_pct: 100, fitness_score: 0 },
+      { strategy_id: 2, strategy_name: 'Con trades', result_class: 'SCREENING', total_trades: 1, profit_factor: 0, win_rate: 0, max_drawdown_pct: 0, ret_dd_ratio: 0, stagnation_pct: 0 },
+    ] })
+    setup('completed')
+    const row = screen.getByText('Sin trades').closest('tr')
+    expect(row.querySelectorAll('[title="sin trades"]')).toHaveLength(5)
+    expect(row).toHaveTextContent('0,000')
+    expect(screen.getByText('Con trades').closest('tr')).toHaveTextContent('0,00')
+  })
   it('muestra tabla vacía durante el run, etapas y telemetría ausente', () => {
     setup('backtesting', { current_strategy: 'estrategia_18' })
     expect(screen.getByText('Los resultados se cargan al terminar la corrida')).toBeInTheDocument()
