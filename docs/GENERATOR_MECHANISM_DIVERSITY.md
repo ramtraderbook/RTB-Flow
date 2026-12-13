@@ -1,6 +1,6 @@
 # Proposal mechanism diversity
 
-The read-only `GET /api/generator/llm/runs/{run_id}/quality` report includes `mechanism_diversity`; it uses persisted iteration YAML, including rejected and screened proposals. This is descriptive proposal diversity, not financial evidence, a gate, or a ranking.
+The read-only `GET /api/generator/llm/runs/{run_id}/quality` report includes `mechanism_diversity` for Classic runs with the quality dashboard enabled. Milestone runs expose the same measurement as `mechanism_diversity` on `GET /api/generator/llm/milestones/{run_id}`; an unknown milestone returns 404. The Milestone results view shows the measurement independently of the quality dashboard, which remains unavailable for that lane. Both use persisted iteration YAML, including rejected and screened proposals; neither writes data. This is descriptive proposal diversity, not financial evidence, a gate, or a ranking.
 
 A signature comprises normalized direction and the sorted set of semantic catalog families of individually effectively required conditions. Required conditions are included; optional conditions are included only when every selection satisfying `min_required` includes that individual condition. Unknown indicators use `unknown`. Missing or malformed condition structure is represented by an unknown family. All required and optional indicator names contribute to `distinct_indicators`.
 

@@ -4019,6 +4019,8 @@ def _total_iteration_cost(iterations: list[dict]) -> float | None:
 
 @router.get("/llm/milestones/{run_id}")
 async def get_screening_milestone(run_id: str) -> dict:
+    from backend.generator.mechanism_diversity import measure_mechanism_diversity
+
     storage = _get_storage()
     milestone = await storage.get_milestone(run_id)
     if milestone is None:
@@ -4166,6 +4168,7 @@ async def get_screening_milestone(run_id: str) -> dict:
         "model": designer.get("model"),
         "max_iterations": max_iterations,
         "total_cost_usd": _total_iteration_cost(iterations),
+        "mechanism_diversity": measure_mechanism_diversity(iterations),
         "shortlist": projected_shortlist,
         "attempts": attempts,
         "candidate": candidate,

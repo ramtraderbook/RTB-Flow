@@ -7,6 +7,7 @@ import LLMIterationsTable from './LLMIterationsTable'
 import LLMReasoningPanel from './LLMReasoningPanel'
 import LLMFunnel from './LLMFunnel'
 import { QualityPanelGate } from './LLMQualityPanel'
+import MechanismDiversityBlock from './MechanismDiversityBlock'
 import NicheArchive from './NicheArchive'
 import MilestoneStepper from './live/MilestoneStepper'
 import MilestoneFunnel from './MilestoneFunnel'
@@ -600,7 +601,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
       </div>
       </LLMLiveSection>
       <LLMQualitySection active={!section || section === 'quality'}>{runType !== 'milestone' && <QualityPanelGate runId={runId} />}</LLMQualitySection>
-      <LLMResultsSection active={!section || section === 'results'}><div className="gen-results-layout"><ResultsSummary mode={runType === 'milestone' ? 'milestone' : 'llm'} status={status} run={resultsRunData} funnel={funnel} />{repeatedAbstention && <p>El modelo respondió sin una estrategia dos veces seguidas. El costo ya incurrido se mantiene.</p>}{section === 'results' && pollingAlert}<LLMTopPanel topResults={llmTopResults} onSelectIteration={handleSelectIteration} milestoneStatus={runStatus} parentOwnsAlert />{runType !== 'milestone' && selectedIteration && <section aria-label="Detalle de iteración"><LLMReasoningPanel iteration={selectedIteration} /></section>}</div></LLMResultsSection>
+      <LLMResultsSection active={!section || section === 'results'}><div className="gen-results-layout"><ResultsSummary mode={runType === 'milestone' ? 'milestone' : 'llm'} status={status} run={resultsRunData} funnel={funnel} />{runType === 'milestone' && runStatus?.mechanism_diversity && <MechanismDiversityBlock diversity={runStatus.mechanism_diversity} showCounts />}{repeatedAbstention && <p>El modelo respondió sin una estrategia dos veces seguidas. El costo ya incurrido se mantiene.</p>}{section === 'results' && pollingAlert}<LLMTopPanel topResults={llmTopResults} onSelectIteration={handleSelectIteration} milestoneStatus={runStatus} parentOwnsAlert />{runType !== 'milestone' && selectedIteration && <section aria-label="Detalle de iteración"><LLMReasoningPanel iteration={selectedIteration} /></section>}</div></LLMResultsSection>
     </div>
   )
 }
