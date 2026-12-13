@@ -43,6 +43,8 @@ Each gate is a hard stop, not a recommendation.
 
 **Campaign dual exit gate:** Until native bracket parity is proven on testnet, live defaults to bar-close exits. Campaign candidates must pass both fresh Replay and WFO under native brackets and `--legacy-bar-exits`, with separately sealed, verified evidence. Each stage therefore runs twice per candidate; later stages refuse without dual proof. Other lanes retain their own gates. See [Campaign pipeline](CAMPAIGN_PIPELINE.md#dual-exit-model-validation).
 
+**Campaign OOS policy:** New parameter approvals declare the versioned template `{"campaign_oos_policy":{"version":1,"min_trades":10,"min_total_pnl_haircut_exclusive":0}}`, bound into the approved parameter hash. The policy key is reserved and prohibited in strategy YAML parameters; legacy strategy parameters named `oos` remain unchanged. After fidelity PASS, OOS needs ≥10 trades and positive `total_pnl_haircut`; fewer trades is INCONCLUSIVE, non-positive PnL is FAIL, and malformed metrics are ENGINE_ERROR. The policy is verified before reveal. Historical approvals without it retain their existing behavior until reapproval; no historical rows are rewritten. See [Campaign pipeline](CAMPAIGN_PIPELINE.md#replay-and-oos-verdicts).
+
 **Purpose:** Prove the strategy has edge on real historical aggTrades data via
 the canonical Nautilus execution path.
 

@@ -670,8 +670,10 @@ class CampaignDriver:
             # `CampaignError` subclass. Wrapped into the same taxonomy as the
             # rest of this defense-in-depth check.
             try:
+                from backend_nautilus.campaign.oos_policy import strategy_parameters, validate_strategy_parameters
+                validate_strategy_parameters(yaml_dict["parameters"])
                 embedded_canonical = json.dumps(yaml_dict["parameters"], sort_keys=True)
-                claimed_canonical = json.dumps(json.loads(params_json), sort_keys=True)
+                claimed_canonical = json.dumps(strategy_parameters(json.loads(params_json)), sort_keys=True)
             except TypeError as exc:
                 raise MintedYamlParametersNotJsonSerializableError(
                     f"candidate_id={self._candidate_id!r}: la seccion "
@@ -1487,6 +1489,12 @@ class CampaignDriver:
                     "downstream de MINTED"
                 ),
             )
+        from backend_nautilus.campaign.oos_policy import resolve_policy
+        try:
+            oos_policy = resolve_policy(self._store, self._campaign_id, self._candidate_id)
+        except (ValueError, TypeError) as exc:
+            return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                                       artifact_sha256=None, reason=f'invalid oos policy: {exc}')
         # `reveal_oos_window()` ES el acto de revelar (side-effect insert, o
         # retry legitimo del MISMO candidato+hash -- spec
         # `campaign-oos-onelook`). Propaga `OosAlreadySpentError`/
@@ -1513,7 +1521,7 @@ class CampaignDriver:
                 )
         result = gate.evaluate(
             ctx, results_dir=results_dir,
-            expected_oos_from=oos_from, expected_oos_to=oos_to,
+            expected_oos_from=oos_from, expected_oos_to=oos_to, oos_policy=oos_policy,
         )
         if result.artifact_sha256 is None:
             return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,

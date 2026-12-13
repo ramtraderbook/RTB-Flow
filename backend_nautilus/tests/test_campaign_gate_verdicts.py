@@ -550,6 +550,7 @@ def test_nonvalidated_cause_and_reporting(tmp_path, gate_cls, changes, expected)
     from backend_nautilus.campaign.reporting import _recompute_verdict
     db_path, store = _make_store(tmp_path)
     _seed_campaign(db_path, 'camp1')
+    store.add_candidate(campaign_id='camp1', candidate_id='cand1', now_ms=0)
     is_oos = gate_cls is OosGate
     results = tmp_path / 'result'
     payload = {'date_from': _OOS_FROM if is_oos else _IS_FROM,
@@ -575,6 +576,7 @@ def test_contradictory_validated_is_inconclusive(tmp_path, gate_cls, changes):
     from backend_nautilus.campaign.reporting import _recompute_verdict
     db_path, store = _make_store(tmp_path)
     _seed_campaign(db_path, 'camp1')
+    store.add_candidate(campaign_id='camp1', candidate_id='cand1', now_ms=0)
     is_oos = gate_cls is OosGate
     results = tmp_path / 'result'
     payload = {'date_from': _OOS_FROM if is_oos else _IS_FROM,
@@ -790,6 +792,7 @@ class TestOosGate:
     def test_pass_requires_validated_over_revealed_window(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
+        store.add_candidate(campaign_id='camp1', candidate_id='cand1', now_ms=0)
         results_dir = tmp_path / "results_oos_pass"
         _write_metrics(
             results_dir,
@@ -822,6 +825,7 @@ class TestOosGate:
     def test_fail_when_experimental_over_correct_window(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
+        store.add_candidate(campaign_id='camp1', candidate_id='cand1', now_ms=0)
         results_dir = tmp_path / "results_oos_fail"
         _write_metrics(
             results_dir,

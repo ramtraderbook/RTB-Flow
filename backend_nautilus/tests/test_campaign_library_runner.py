@@ -1,5 +1,8 @@
 import hashlib
+import json
 import sqlite3
+
+from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
 
 import pytest
 
@@ -93,7 +96,7 @@ def test_one_step_exact_bytes_and_checkpoint(setup):
     assert advance(store, args)['state'] == 'SEMANTIC_VERIFIED'
     assert snapshot(store, db) == before
     approve_parameters(store, campaign_id='c-safe', candidate_id='d-safe',
-                       params_json='{}', ts_ms=0)
+                       params_json=json.dumps({'campaign_oos_policy': DEFAULT_OOS_POLICY}), ts_ms=0)
     assert advance(store, args)['state'] == 'MINTED'
     assert store.get_candidate_full('d-safe')['yaml_sha256'] == hashlib.sha256(data).hexdigest()
     before = snapshot(store, db)
@@ -136,7 +139,7 @@ def test_corrupt_approval_rejected_before_staging(setup, monkeypatch):
     store, args, _, _, db = setup
     advance(store, args, 4)
     approve_parameters(store, campaign_id='c-safe', candidate_id='d-safe',
-                       params_json='{}', ts_ms=0)
+                       params_json=json.dumps({'campaign_oos_policy': DEFAULT_OOS_POLICY}), ts_ms=0)
     with sqlite3.connect(str(db)) as connection:
         connection.execute("UPDATE campaign_candidates SET approved_params_sha256='wrong'")
     before = snapshot(store, db)
@@ -176,7 +179,7 @@ def test_existing_nonempty_approval_and_zero_timestamp(tmp_path):
     brief = StrategyBrief(symbol='BTCUSDT', timeframe='5m', directions='both',
         reference_capital=1000, sizing={}, execution={}, is_from='2024-01-01',
         is_to='2024-02-01', oos_from='2024-03-01', oos_to='2024-04-01',
-        parameters={'period': 5}, logic='test')
+        parameters={'period': 5, 'campaign_oos_policy': DEFAULT_OOS_POLICY}, logic='test')
     with CampaignStore(str(db)) as store:
         store.ensure_schema()
         version = library.import_strategy_version(store, 's', data, hashlib.sha256(data).hexdigest())
@@ -197,7 +200,7 @@ def test_other_candidate_checkpoint_not_inherited(setup):
     store, args, _, _, db = setup
     create(str(db), args['config_id'], 'other', 'other', 1)
     approve_parameters(store, campaign_id='other', candidate_id='other',
-                       params_json='{}', ts_ms=1)
+                       params_json=json.dumps({'campaign_oos_policy': DEFAULT_OOS_POLICY}), ts_ms=1)
     advance(store, args, 4)
     before = snapshot(store, db)
     assert advance(store, args)['status'] == 'AWAITING_APPROVAL'
@@ -254,7 +257,7 @@ def test_embedded_parameter_mismatch_before_staging(setup, monkeypatch):
     create(str(db), config, 'embedded', 'embedded', 1)
     args.update(config_id=config, campaign_id='embedded', candidate_id='embedded')
     advance(store, args, 4)
-    approve_parameters(store, campaign_id='embedded', candidate_id='embedded', params_json='{"period": 6}', ts_ms=2)
+    approve_parameters(store, campaign_id='embedded', candidate_id='embedded', params_json=json.dumps({'period': 6, 'campaign_oos_policy': DEFAULT_OOS_POLICY}), ts_ms=2)
     before = (dict(store.get_candidate_full('embedded')), list(store.list_transitions('embedded')),
               db.read_bytes(), db.with_name(db.name + '-wal').read_bytes())
     def forbidden(*a, **kw):
@@ -270,7 +273,7 @@ def test_embedded_parameter_mismatch_before_staging(setup, monkeypatch):
 def test_verified_bytes_reach_real_mint_after_replacement(setup, monkeypatch):
     store, args, _, data, _ = setup
     advance(store, args, 4)
-    approve_parameters(store, campaign_id='c-safe', candidate_id='d-safe', params_json='{}', ts_ms=0)
+    approve_parameters(store, campaign_id='c-safe', candidate_id='d-safe', params_json=json.dumps({'campaign_oos_policy': DEFAULT_OOS_POLICY}), ts_ms=0)
     original = library_runner.read_verified_staged_yaml
     calls = []
     def replace_after_read(path, digest):

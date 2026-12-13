@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend_nautilus.campaign.authoring import approve_parameters, compute_params_sha256
 from backend_nautilus.campaign.contracts import Verdict
-from backend_nautilus.campaign.errors import CampaignError
+from backend_nautilus.campaign.errors import CampaignError, InvalidApprovedParametersError
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.intake import add_variant, create, prepare, persist
 from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config
@@ -54,9 +54,14 @@ def status(db, config_id, campaign_id, candidate_id, staging_root=None):
 
 def approve_checkpoint(db, config_id, campaign_id, candidate_id, params_path, expected_hash, ts_ms):
     raw = Path(params_path).read_text(encoding='utf-8')
-    parsed = json.loads(raw)
-    json.dumps(parsed, allow_nan=False)
+    from backend_nautilus.campaign.oos_policy import parse_params, require_policy
     params_hash = compute_params_sha256(raw)
+    parsed = parse_params(raw)
+    json.dumps(parsed, allow_nan=False)
+    try:
+        require_policy(parsed)
+    except ValueError as exc:
+        raise InvalidApprovedParametersError(str(exc)) from exc
 
     def validate(store):
         link = get_config_candidate_link(store, config_id, candidate_id)
@@ -71,8 +76,11 @@ def approve_checkpoint(db, config_id, campaign_id, candidate_id, params_path, ex
             from backend_nautilus.campaign.optimization_policy import validate_true_wfo
             validate_true_wfo(parsed['true_wfo'], parsed.get('optimization'), document)
         if isinstance(document, dict) and isinstance(document.get('parameters'), dict):
+            from backend_nautilus.campaign.oos_policy import strategy_parameters, validate_strategy_parameters
+            validate_strategy_parameters(document['parameters'])
             embedded = json.dumps(document['parameters'], allow_nan=False, sort_keys=True)
-            if compute_params_sha256(embedded) != params_hash:
+            projected = json.dumps(strategy_parameters(parsed), allow_nan=False, sort_keys=True)
+            if compute_params_sha256(embedded) != compute_params_sha256(projected):
                 raise ValueError('parameter mismatch')
         return store.get_candidate(candidate_id)['state']
 
@@ -378,6 +386,10 @@ def main():
             try:
                 result = approve_checkpoint(args.db, args.config_id, args.campaign_id,
                     args.candidate_id, args.params, args.expected_yaml_sha256, args.ts_ms)
+            except InvalidApprovedParametersError as exc:
+                if str(exc).startswith(('oos policy', 'invalid oos policy')):
+                    raise ValueError(str(exc)) from None
+                raise ValueError('parameter approval unavailable') from None
             except (OSError, ValueError, TypeError, RuntimeError, CampaignError, sqlite3.Error, yaml.YAMLError):
                 raise ValueError('parameter approval unavailable') from None
         elif args.command == 'add-variant':

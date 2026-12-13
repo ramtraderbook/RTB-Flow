@@ -498,7 +498,7 @@ class TestMintCandidateParamsSha256Closure:
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
         _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
-        params_json = json.dumps({"threshold": 5})
+        params_json = json.dumps({"threshold": 5, "campaign_oos_policy": {"version": 1, "min_trades": 10, "min_total_pnl_haircut_exclusive": 0}})
         authoring.approve_parameters(
             store, campaign_id="camp1", candidate_id="cand1",
             params_json=params_json, ts_ms=10,
@@ -527,7 +527,7 @@ class TestMintCandidateParamsSha256Closure:
         _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
         authoring.approve_parameters(
             store, campaign_id="camp1", candidate_id="cand1",
-            params_json=json.dumps({"threshold": 5}), ts_ms=10,
+            params_json=json.dumps({"threshold": 5, "campaign_oos_policy": {"version": 1, "min_trades": 10, "min_total_pnl_haircut_exclusive": 0}}), ts_ms=10,
         )
         driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
         with pytest.raises(ApprovedParametersStale):
@@ -543,7 +543,7 @@ class TestMintCandidateParamsSha256Closure:
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
         _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
-        params_json = json.dumps({"threshold": 5})
+        params_json = json.dumps({"threshold": 5, "campaign_oos_policy": {"version": 1, "min_trades": 10, "min_total_pnl_haircut_exclusive": 0}})
         authoring.approve_parameters(
             store, campaign_id="camp1", candidate_id="cand1",
             params_json=params_json, ts_ms=10,
@@ -561,7 +561,7 @@ class TestMintCandidateParamsSha256Closure:
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
         _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
-        params_json = json.dumps({"threshold": 999})
+        params_json = json.dumps({"threshold": 999, "campaign_oos_policy": {"version": 1, "min_trades": 10, "min_total_pnl_haircut_exclusive": 0}})
         authoring.approve_parameters(
             store, campaign_id="camp1", candidate_id="cand1",
             params_json=params_json, ts_ms=10,
@@ -591,7 +591,7 @@ class TestMintCandidateParamsSha256Closure:
         _seed_campaign(db_path, "camp1")
         _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
         yaml_with_date = b"name: momentum_long\nparameters:\n  start: 2026-01-01\n"
-        params_json = json.dumps({"start": "2026-01-01"})
+        params_json = json.dumps({"start": "2026-01-01", "campaign_oos_policy": {"version": 1, "min_trades": 10, "min_total_pnl_haircut_exclusive": 0}})
         authoring.approve_parameters(
             store, campaign_id="camp1", candidate_id="cand1",
             params_json=params_json, ts_ms=10,
@@ -1575,7 +1575,7 @@ class TestDriverNeverWritesStateDirectly:
 
         monkeypatch.setattr(CampaignStore, "mint_candidate", _wrapper)
 
-        params_json = json.dumps({"threshold": 5})
+        params_json = json.dumps({"threshold": 5, "campaign_oos_policy": {"version": 1, "min_trades": 10, "min_total_pnl_haircut_exclusive": 0}})
         authoring.approve_parameters(
             store, campaign_id="camp1", candidate_id="cand1", params_json=params_json, ts_ms=10,
         )

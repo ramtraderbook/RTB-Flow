@@ -10,6 +10,7 @@ from backend_nautilus.approval.store import ApprovalStore
 from backend_nautilus.campaign.authoring import StrategyBrief
 from backend_nautilus.campaign.contracts import GateResult, Verdict
 from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
 
 
 YAML = b'name: alpha\nparameters: {length: 20}\n'
@@ -39,7 +40,7 @@ def workflow(tmp_path):
     brief = StrategyBrief(symbol='BTCUSDT', timeframe='5m', directions='both',
         reference_capital=1000, sizing={}, execution={}, is_from='2024-01-01',
         is_to='2024-02-01', oos_from='2024-03-01', oos_to='2024-04-01',
-        parameters={}, logic='test')
+        parameters={'campaign_oos_policy': DEFAULT_OOS_POLICY}, logic='test')
     ctx = RevisedCampaignContext(operation.operation_id, 'campaign', 'candidate', path,
         sha256_bytes(YAML), 'b' * 64, 'c' * 64, 'd' * 64, brief, str(tmp_path), ())
     gates = dict(static_gate=SyntheticGate('static_validation'), smoke_gate=SyntheticGate('smoke'),
@@ -69,7 +70,7 @@ def test_public_coordinator_projects_and_binds_approved_bytes(workflow):
     pending = advance(coordinator, ctx, gates)
     checkpoint = pending['checkpoint']
     assert pending['status'] == 'AWAITING_OWNER'
-    assert checkpoint['payload'] == {'candidate_id': ctx.candidate_id, 'parameters': {'length': 20},
+    assert checkpoint['payload'] == {'candidate_id': ctx.candidate_id, 'parameters': {'length': 20, 'campaign_oos_policy': DEFAULT_OOS_POLICY},
         'yaml_sha256': ctx.yaml_sha256, 'semantic_sha256': ctx.semantic_sha256,
         'economics_sha256': ctx.economics_sha256, 'windows_sha256': ctx.windows_sha256}
     assert checkpoint['subject_sha256'] == candidate_parameter_vector(**{

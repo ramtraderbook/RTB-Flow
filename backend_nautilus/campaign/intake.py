@@ -49,6 +49,9 @@ def add_variant(db: str, config_id: str, campaign_id: str, candidate_id: str, no
         brief = StrategyBrief(**config['brief'])
         binding = (config_id, config['version_id'], version['strategy_id'], version['yaml_bytes'], brief.to_json())
         params = json.dumps(dict(brief.parameters), sort_keys=True) if brief.parameters else None
+        if params:
+            from backend_nautilus.campaign.oos_policy import require_policy
+            require_policy(dict(brief.parameters))
         store.add_candidate(campaign_id=campaign_id, candidate_id=candidate_id, now_ms=now_ms,
                             params_json=params, owner_approval_ts_ms=now_ms if params else None,
                             approved_params_sha256=compute_params_sha256(params) if params else None,

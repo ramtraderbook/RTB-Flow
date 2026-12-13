@@ -81,6 +81,7 @@ from backend_nautilus.campaign.store import CampaignStore
 
 RESULT_CLASS_SCREENING = "SCREENING"
 RESULT_CLASS_VALIDATED = "VALIDATED"
+_POLICY_UNSPECIFIED = object()
 
 
 def _is_integer_count(value: Any) -> bool:
@@ -655,6 +656,7 @@ class OosGate:
         results_dir: str,
         expected_oos_from: str,
         expected_oos_to: str,
+        oos_policy: dict[str, Any] | None | object = _POLICY_UNSPECIFIED,
     ) -> GateResult:
         path, payload, digest = _read_metrics(results_dir)
         if payload is None:
@@ -716,9 +718,29 @@ class OosGate:
                 ),
             )
 
+        from backend_nautilus.campaign.oos_policy import resolve_policy
+        try:
+            resolved_policy = resolve_policy(self._store, ctx.campaign_id, ctx.candidate_id)
+            if oos_policy is not _POLICY_UNSPECIFIED and resolved_policy != oos_policy:
+                raise ValueError('oos policy changed after reveal')
+            oos_policy = resolved_policy
+        except (ValueError, TypeError) as exc:
+            return engine_error_result(gate_id=self.gate_id, ctx=ctx, artifact_path=str(path), artifact_sha256=digest, reason=str(exc))
         result_class = payload.get("result_class")
         evidence = _replay_evidence(payload)
         verdict, reason = _replay_verdict(evidence)
+        policy_details = {}
+        if oos_policy is not None:
+            from backend_nautilus.campaign.oos_policy import floor_verdict, validate_policy
+            try:
+                policy = validate_policy(oos_policy)
+            except ValueError as exc:
+                return engine_error_result(gate_id=self.gate_id, ctx=ctx, artifact_path=str(path), artifact_sha256=digest, reason=str(exc))
+            policy_details = {'oos_policy': policy, 'oos_metrics': {
+                'total_trades': payload.get('total_trades'),
+                'total_pnl_haircut': payload.get('total_pnl_haircut')}}
+            if verdict is Verdict.PASS:
+                verdict, reason = floor_verdict(policy, payload)
         return GateResult(
             gate_id=self.gate_id,
             campaign_id=ctx.campaign_id,
@@ -727,6 +749,7 @@ class OosGate:
             artifact_path=str(path),
             artifact_sha256=digest,
             details={
+                **policy_details,
                 # NUNCA `oos_from`/`oos_to` (Finding A, judgment day round 2
                 # de fix -- BLOCKER): este gate no necesita las fechas en su
                 # evidencia para que `reporting.py` las re-derive -- solo lo

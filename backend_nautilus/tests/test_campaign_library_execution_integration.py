@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from backend_nautilus.approval import library_execution as execution
-from backend_nautilus.campaign.authoring import approve_parameters
+from backend_nautilus.campaign.authoring import compute_params_sha256
 from backend_nautilus.campaign.driver import StageInputs
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.tests.test_campaign_library_execution import inputs
@@ -36,7 +36,9 @@ def set_fixture_state(inputs, before, after):
 def mint_fixture(inputs):
     set_fixture_state(inputs, 'IDEA', 'SEMANTIC_VERIFIED')
     with CampaignStore(str(inputs['db_path']), create=False) as store:
-        approve_parameters(store, campaign_id='c', candidate_id='d', params_json='{}', ts_ms=0)
+        # Historical approved candidate: retain no-floor coverage without creating a new approval.
+        store.approve_parameters(campaign_id='c', candidate_id='d', params_json='{}',
+                                 approved_params_sha256=compute_params_sha256('{}'), expected_state='SEMANTIC_VERIFIED', ts_ms=0)
     assert asyncio.run(execution.execute_library(**inputs)) == {
         'status': 'STEP_LIMIT', 'state': 'MINTED', 'steps': 1, 'advisories': []}
     staged, = inputs['staging_root'].glob('*.yaml')

@@ -7,6 +7,9 @@ from pathlib import Path
 import pytest
 
 from backend_nautilus.campaign.intake import prepare, persist, create
+from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+
+APPROVED = json.dumps({'campaign_oos_policy': DEFAULT_OOS_POLICY}, sort_keys=True)
 from backend_nautilus.campaign.store import CampaignStore
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'scripts/run_campaign.py'
@@ -24,7 +27,7 @@ def fixture(tmp_path, yaml=b'name: example\nparameters: {}\n'):
     return db, config, digest
 
 
-def call(tmp_path, db, config, digest, content='{}', campaign='c', candidate='d'):
+def call(tmp_path, db, config, digest, content=APPROVED, campaign='c', candidate='d'):
     params = tmp_path / 'params.json'
     params.write_text(content, encoding='utf-8')
     return subprocess.run([sys.executable, '-B', str(SCRIPT), 'approve-parameters', '--db', str(db),
@@ -54,9 +57,9 @@ def test_explicit_empty_and_zero(tmp_path):
     assert result.returncode == 0 and result.stderr == ''
     out = json.loads(result.stdout)
     assert out == dict(config_id=config, campaign_id='c', candidate_id='d', yaml_sha256=digest,
-                       approved_params_sha256=hashlib.sha256(b'{}').hexdigest(), state='IDEA')
+                       approved_params_sha256=hashlib.sha256(APPROVED.encode()).hexdigest(), state='IDEA')
     after = snapshot(db)
-    assert after[0]['owner_approval_ts_ms'] == 0 and after[0]['params_json'] == '{}'
+    assert after[0]['owner_approval_ts_ms'] == 0 and after[0]['params_json'] == APPROVED
     assert after[0]['state'] == before[0]['state'] and after[1:] == before[1:]
     assert not (tmp_path / 'rtbflow.db').exists()
 
@@ -68,8 +71,8 @@ def test_rejections_preserve_public_state(tmp_path, kind):
     target = tmp_path / 'missing.db' if kind == 'db' else db
     result = call(tmp_path, target, 'wrong' if kind == 'config' else config,
         '0' * 64 if kind == 'hash' else digest,
-        {'embedded': '{"x": 1}', 'json': '{', 'list': '[]', 'nan': '{"x":NaN}',
-         'overflow': '{"x":1e999}'}.get(kind, '{}'),
+        {'embedded': json.dumps({'x': 1, 'campaign_oos_policy': DEFAULT_OOS_POLICY}), 'json': '{', 'list': '[]', 'nan': '{"x":NaN}',
+         'overflow': '{"x":1e999}'}.get(kind, APPROVED),
         'wrong' if kind == 'campaign' else 'c', 'wrong' if kind == 'candidate' else 'd')
     assert (result.returncode, result.stdout, result.stderr) == (2, '', 'parameter approval unavailable\n')
     assert snapshot(db) == before
@@ -107,7 +110,7 @@ def test_disappeared_after_preflight_does_not_create(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     db, config, digest = fixture(tmp_path)
     params = tmp_path / 'params.json'
-    params.write_text('{}', encoding='utf-8')
+    params.write_text(APPROVED, encoding='utf-8')
     missing = tmp_path / 'disappeared.db'
     original = module.CampaignStore
     def open_store(path, **kwargs):
@@ -121,14 +124,14 @@ def test_disappeared_after_preflight_does_not_create(tmp_path, monkeypatch):
 
 def test_reapproval_is_permitted(tmp_path):
     db, config, digest = fixture(tmp_path, b'name: example\n')
-    assert call(tmp_path, db, config, digest, '{"x": 1}').returncode == 0
-    result = call(tmp_path, db, config, digest, '{"x": 2}')
+    assert call(tmp_path, db, config, digest, json.dumps({'x': 1, 'campaign_oos_policy': DEFAULT_OOS_POLICY})).returncode == 0
+    result = call(tmp_path, db, config, digest, json.dumps({'x': 2, 'campaign_oos_policy': DEFAULT_OOS_POLICY}))
     assert result.returncode == 0 and result.stderr == ''
-    assert snapshot(db)[0]['params_json'] == '{"x": 2}'
+    assert json.loads(snapshot(db)[0]['params_json']) == {'x': 2, 'campaign_oos_policy': DEFAULT_OOS_POLICY}
 
 
 def test_absent_mapping_explicit_not_derived(tmp_path):
     db, config, digest = fixture(tmp_path, b'name: example\n')
-    result = call(tmp_path, db, config, digest, '{"x": 1}')
+    result = call(tmp_path, db, config, digest, json.dumps({'x': 1, 'campaign_oos_policy': DEFAULT_OOS_POLICY}))
     assert result.returncode == 0 and result.stderr == ''
-    assert snapshot(db)[0]['params_json'] == '{"x": 1}'
+    assert json.loads(snapshot(db)[0]['params_json']) == {'x': 1, 'campaign_oos_policy': DEFAULT_OOS_POLICY}
