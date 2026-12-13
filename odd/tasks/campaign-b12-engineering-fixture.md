@@ -33,7 +33,7 @@ el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana e
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
-- T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7, S14) Risk items: 1 and 3. The single authorized independent isolated verification returned no S7 verdict (L49); no relaunch or proof. Commit: pending; no T5 commit.
+- T5 [done] Persist the verified dispatch outcome atomically with the stage within the verified backend scope. (S7, S14) Risk items: 1 and 3. The earlier isolated verification returned no S7 verdict (L49); bounded correction and integrated verification are recorded in L53–L55. Feature commits: `111d5f2a`, `6761966f`. Historical r4 source remains an anchor, not certification (L52).
 - T2 [done] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6, S9) Route: parent CLI; real r3 run stopped as required at terminal rejection (L23); r2 preserved at CRIBADO_PASSED.
 - T6 [done] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Commit: `216b4f00`, integrated as `013681f7`; recheck evidence in L17.
 - T7 [done] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Independent T7 review MET; commit: `2e3b5572` in `fix/campaign-blocking-run-lifecycle`, integrated as `cbafeb12`.
@@ -46,10 +46,11 @@ el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana e
 - T11 [done] Expose the existing operator scenarios CAUTION opt-in in the campaign CLI. (S13) Risk: item 2 (promotion gate opt-in). Route: bounded worker; commits: `f851a987` (test(nautilus): one-line test-double fix for test_on_stop_force_closes_native_open_position) and `6a39628f` (feat(campaign): --accept-scenarios-caution; 206 insertions / 1 deletion across `scripts/run_campaign.py`, `docs/STRATEGY_PROMOTION_WORKFLOW.md`, and new `backend_nautilus/tests/test_run_campaign_accept_caution_cli.py`).
 
 - T12 [done] Verify Performance backend separately. (S14) Backend `/performance` verification evidence in L49; route: parent checks; evidence commit: `20d40711`.
-- T13 [blocked] Resolve native RDD review unavailability; the native path has inherited ACLs and the current elevated Windows PowerShell 5.1 cannot perform the required non-elevated repair. No permissions changed (L49). Route: pending; commit: pending.
+- T13 [deferred] Native RDD review unavailability remains unresolved; no RDD operations for now. The native path has inherited ACLs and the elevated Windows PowerShell 5.1 could not perform the required non-elevated repair; no permissions changed (L49). Judgment Day is not an RDD receipt.
 - T14 [done] Complete backend reporting details for Scenarios and Latency. (S14) Functional backend checks and integration verified (L50–L51); commit: `9a4b476a`.
 - T15 [deferred] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14) Route: pending; commit: pending.
 - T16 [done] Fix Lab DB schema validation at startup with a read-only validator, never modifying the actual DB or T5. (S5, S6, S14) Risk item 3: shared contract. Functional backend checks verified (L51); separate commit: `92506ecb`. Native review remains unavailable.
+- T17 [done] Correct the single failing paper test fixture and verify the filtered synthetic regression suite within the verified backend scope; no frontend, live or OOS execution. (S5, S6, S14) Fixture commit `bd4b779b`, test-double repair in `111d5f2a`; integrated verification in L55.
 
 ## Log
 
@@ -383,3 +384,37 @@ T16 RED: 3 failed, 8 passed; GREEN: 11 passed. The first independent setup exclu
 Combined integration now passed 131 tests with one Starlette deprecation warning. T14 functional backend commit `9a4b476a` and T16 commit `92506ecb` are separate slices, 444 and 56 diff lines respectively. T12 evidence commit is `20d40711`.
 
 Native T16 assess was high; inspect was blocked `authority-unavailable` by unsafe clone-local ACL. No mutation or automatic retry; supported non-elevated repair is required. Before the tracker, there were 20,267 lines in 143 commits. No push, no T5 verification, frontend unchanged.
+
+### L52 — Owner direction, historical anchor and remaining corrections
+
+resuelve lo que sea competncia de nuestro proyecto!!! si no funciona rdd por el momento, pues dejlo ahi.... para eso tenemos agrente verify y la skill dia del juicio!!! que mas falta o ya esta todo 100% funcional?
+
+Owner choices: «Anclar r4 y corregir T5 (recomendado)» and «Aceptarlo como diseño (recomendado)». The archive `archive/b12-r4-replay` at commit `86bf234c84fb4424a74e41ebce87085eaab30012` and frozen source diff SHA256 `73c76867a206050c435398eeec2723a2b2c354be656212a32f409bb07729c8ab` are a historical reproducibility anchor only, not a pass or independent T5 certification. T5 remains in progress; T13 is deferred, with no RDD operations. Judgment Day is not an RDD receipt.
+
+Judgment Day A-001/B-001 identity incompatibility was explicitly accepted unchanged. A-002 unverified forward trades and B-002 repeated DSR under the writer lock belong to the first correction batch. A-004/B-003 missing ENGINE_ERROR warning was not part of that Judgment Day batch; it was separately authorized in the previous choice description. A-003 is a duplicate lower-severity observation. None of these statements marks a correction or check done.
+
+Job-8 filtered synthetic regression summary: 2967 passed, 1 failed, 4 skipped, 8306 deselected, 380 warnings; shell tail masked the pytest failure. Isolated selector `backend_nautilus/tests/test_paper_smoke.py::TestMoneyStringRegression::test_native_trades_for_metrics_converts_money_strings` exited 1: the `SimpleNamespace` fixture is missing `native_order_events` in `native_trades_for_metrics`. T17 tracks the fixture correction and filtered synthetic regression; neither was verified at this point (see L53). No frontend, live or OOS execution is authorized by T17.
+
+### L53 — Bounded Judgment Day corrections and Paper fixture
+
+Round 1: RED three failed, then 30 passed. Both judges verified JD-A-002; for JD-B-002 Judge A verified but Judge B found a regression: a sealed artifact could change while waiting for the writer lock. Round 2 reproduced synthetic tampering and deletion. The isolated fix rechecks verified digests and dispatch bindings at finalization without DSR under the lock; both judges verified JD-B-002. Final parent job-9: 42 passed, exit 0.
+
+JUDGMENT: APPROVED for the bounded fixes on `976f8c24e888212c8736b8fa42c6bf3be9c5875d`, not for cross-revision compatibility or ENGINE_ERROR. Filesystem mutation after the final recheck is outside the SQLite guarantee. The owner accepted the Replay policy limitation; historical anchor `86bf234c84fb4424a74e41ebce87085eaab30012` is retained. The separate ENGINE_ERROR correction is in progress; T5 is not done.
+
+T17 fixture fix: `bd4b779b`. The exact selector in L52 was RED with exit 1 / 1 failed and GREEN with exit 0 / 1 passed; the parent verified the full synthetic Paper file with 26 passed and 2 warnings. The filtered synthetic suite remains pending on the final combined candidate. No RDD, frontend, actual OOS or promotion.
+
+### L54 — ENGINE_ERROR follow-up and combined regression
+
+ENGINE_ERROR follow-up `f8c41cde` was verified in isolation: a confirmed nonzero persisted and was preserved after reopen/retry; unknown stayed unset; the logical invocation timestamp was preserved (injected `123456789`). Verify recheck: 2 passed. Seven files were integrated byte-identically onto the campaign feature branch at `bd4b779b`; archive `86bf234c` remains intact.
+
+Job-10 filtered synthetic regression: 2985 passed, 1 failed, 4 skipped, 8306 deselected, 380 warnings; pytest exit 1. Its only failure was `test_campaign_events.py::test_checkpoint_event_and_gate_are_atomic[PASS-true_wfo-WFO_PASSED]`: DID NOT RAISE `IntegrityError` because the test double lacked the capture keyword. A one-line test-double-only fix retained identical assertions; the exact selector was RED then GREEN, and the parent checked 22 event tests passed.
+
+Job-11 filtered synthetic regression is running; no verdict yet. T5 and T17 are not done. No RDD, frontend, actual OOS or promotion.
+
+### L55 — Integrated backend verification and slice boundaries
+
+Job-11 integrated filtered synthetic suite: 2986 passed, 4 skipped, 8306 deselected, 380 warnings in 566.88s; actual pytest exit 0. T5 and T17 are done for the verified backend scope.
+
+Feature slice `111d5f2a`: 301 insertions / 23 deletions, atomic verification including the event test double. Feature slice `6761966f`: 58 insertions / 1 deletion, confirmed failures and contract. Seven files match verified `f8c41cde` byte-for-byte, with the additional test-only signature repair. T17's fixture is in `bd4b779b` and its test-double repair in `111d5f2a`. Preserve these slice boundaries. Before this tracker, the feature branch contained 20620 authored changed lines across 147 commits; no push.
+
+Historical archive `86bf234c` and the accepted policy remain unchanged: previous revisions are not valid on newer Replay code. T13 remains deferred and T15 pending. No actual OOS, paper, testnet, promotion or market executions, nor builds, were performed as part of this final verification.
