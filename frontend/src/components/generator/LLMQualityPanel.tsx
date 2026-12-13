@@ -100,8 +100,10 @@ export function CompareRuns({ runId, url }: { runId: string; url: string }) {
   return (
     <form onSubmit={submit}>
       <h4>Comparar con otro run</h4>
-      <label>Run a comparar <input className="neural-compare-input" value={other} onChange={event => onChange(event.target.value)} /></label>
-      <button type="submit" disabled={Boolean(current?.pending)}>Comparar</button>
+      <div className="neural-compare-row">
+        <label>Run a comparar <input className="neural-compare-input" value={other} onChange={event => onChange(event.target.value)} /></label>
+        <button className="neural-compare-button" type="submit" disabled={Boolean(current?.pending)}>Comparar</button>
+      </div>
       {current?.pending && <p role="status">Comparando…</p>}
       {current?.error && <p role="alert">{current.error}</p>}
       {comparison && (
