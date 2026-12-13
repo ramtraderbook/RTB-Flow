@@ -24,8 +24,8 @@ export default function GeneratorShell({ mode, onModeChange, tab, onTabChange }:
   tab: GeneratorTab; onTabChange: (tab: GeneratorTab) => void
 }) {
   const refs = useRef<Array<HTMLButtonElement | null>>([])
-  return <>
-    <header className="gen-header"><p className="gen-eyebrow">Generador</p><h1>Generador de estrategias</h1><p>Configurá la exploración y analizá cada búsqueda.</p></header>
+  return <header className="gen-header">
+    <h1>Generador de estrategias</h1>
     <div className="gen-segmented" aria-label="Modo de generación">
       {(['auto', 'llm'] as const).map(value => <button type="button" role="button" key={value} aria-label={value.toUpperCase()} aria-pressed={mode === value} onClick={() => onModeChange(value)}>{value.toUpperCase()}</button>)}
     </div>
@@ -40,5 +40,5 @@ export default function GeneratorShell({ mode, onModeChange, tab, onTabChange }:
         event.preventDefault(); onTabChange(generatorTabs[next][0]); refs.current[next]?.focus()
       }}>{label}</button>)}
     </div>
-  </>
+  </header>
 }

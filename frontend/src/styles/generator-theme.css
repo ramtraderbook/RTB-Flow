@@ -1,14 +1,12 @@
 .gen-theme{--navy:var(--color-bg);--deep:var(--color-panel);--elevated:var(--color-surface-2);--raised:var(--color-surface-3);--text:var(--color-text);--secondary:var(--color-text-secondary);--muted:var(--color-text-muted);--brand:var(--color-primary);--electric:var(--color-focus-ring);--profit:#22C55E;--loss:#EF4444;--loss-text:#FF9292;--warning:#F59E0B;--info:#93C5FD;--focus:var(--color-focus-ring);--neutral:#94A3B8;--tf-5m:#34D399;--tf-15m:#22D3EE;--tf-1h:#60A5FA;--tf-4h:#A78BFA;--tf-1d:#FB923C;--s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:20px;--s6:24px;--s8:32px;--s10:40px;--t12:12px;--t13:13px;--t14:14px;--t16:16px;--t20:20px;--t28:28px;--t36:36px;--r1:4px;--r2:8px;--r3:16px;--pill:999px;--shadow:0 12px 32px #0006}
 .gen-theme { background:var(--navy); color:var(--text); padding:24px 32px 48px; height:100%; overflow-y:auto; }
-.gen-header { margin-bottom:20px; }
-.gen-header h1 { font-size:var(--t28); margin:0; }
-.gen-header p { color:var(--muted); margin:4px 0; }
-.gen-header .gen-eyebrow { color:var(--electric); text-transform:uppercase; font-weight:700; letter-spacing:.1em; font-size:var(--t12); }
+.gen-header { display:flex; align-items:center; gap:18px; min-height:44px; margin-bottom:12px; border-bottom:1px solid var(--raised); }
+.gen-header h1 { font-size:var(--t16); margin:0; white-space:nowrap; }
 .gen-segmented { display:inline-flex; background:var(--navy); border:1px solid var(--muted); border-radius:var(--r2); padding:4px; gap:4px; }
 .gen-segmented button { border:0; background:transparent; color:var(--secondary); padding:6px 12px; border-radius:4px; cursor:pointer; }
 .gen-segmented button[aria-pressed=true] { background:var(--brand); color:var(--text); }
-.gen-tabs { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--raised); margin:12px 0 20px; }
-.gen-tabs button { background:none; border:0; border-bottom:2px solid transparent; color:var(--secondary); padding:12px; cursor:pointer; }
+.gen-tabs { display:flex; flex-wrap:wrap; align-self:stretch; gap:4px; margin:0; }
+.gen-tabs button { background:none; border:0; border-bottom:2px solid transparent; color:var(--secondary); padding:8px; cursor:pointer; }
 .gen-tabs button[aria-selected=true] { border-color:var(--electric); color:var(--text); font-weight:700; }
 .gen-theme :focus-visible { outline:3px solid var(--focus); outline-offset:3px; }
 .gen-theme .gen-launch-layout { display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:var(--s4); align-items:start; }

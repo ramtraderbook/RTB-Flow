@@ -53,7 +53,7 @@ export default function GeneratorPage() {
   const runId = useGeneratorStore((s) => s.runId)
   const selectedRunId = useGeneratorStore((s) => s.selectedRunId)
   const status = useGeneratorStore((s) => s.status)
-  const [mode, setMode] = useState<'auto' | 'llm'>('auto')
+  const [mode, setMode] = useState<'auto' | 'llm'>('llm')
   const { tab, setTab } = useGeneratorTab(['started', 'generating', 'backtesting', 'paused'].includes(status))
 
   // Al montar: recuperar estado del run activo (si hubo reload) + cargar historial

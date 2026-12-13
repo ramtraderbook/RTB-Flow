@@ -16,11 +16,15 @@ it('navigates the Generator tabs and mode with URL and keyboard', () => {
   const { container } = render(<MemoryRouter><GeneratorPage /><Location /></MemoryRouter>)
   expect(container.querySelector('.gen-theme')).toBeTruthy()
   expect(screen.getAllByRole('tab')).toHaveLength(5)
+  expect(screen.getByText('Config llm')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'LLM', pressed: true })).toBeVisible()
+  const header = screen.getByRole('heading', { name: 'Generador de estrategias' }).closest('header')!
+  expect(header).toContainElement(screen.getByRole('tablist'))
+  expect(header).toContainElement(screen.getByRole('button', { name: 'AUTO' }))
+  fireEvent.click(screen.getByRole('button', { name: 'AUTO', pressed: false }))
   expect(screen.getByText('Config auto')).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'AUTO', pressed: true })).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: 'LLM', pressed: false }))
   expect(screen.getByRole('button', { name: 'LLM', pressed: true })).toBeVisible()
-  expect(screen.getByText('Config llm')).toBeInTheDocument()
   fireEvent.click(screen.getByRole('tab', { name: 'En vivo' }))
   expect(screen.getByTestId('location')).toHaveTextContent('tab=live')
   expect(screen.getByText('Progress marker')).toBeVisible()
@@ -44,7 +48,7 @@ it.each(['live', 'results'])('shows the loaded run type on %s and keeps the laun
     act(() => useGeneratorStore.setState({ runType: 'llm' }))
     expect(screen.getByRole('button', { name: 'LLM', pressed: true })).toBeVisible()
     fireEvent.click(screen.getByRole('tab', { name: 'Lanzar' }))
-    expect(screen.getByRole('button', { name: 'AUTO', pressed: true })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'LLM', pressed: true })).toBeVisible()
   } finally {
     act(() => useGeneratorStore.setState(previous, true))
   }
