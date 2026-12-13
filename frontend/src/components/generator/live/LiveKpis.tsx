@@ -12,7 +12,7 @@ export function terminalElapsed(run: any): number | null {
   return Number.isFinite(start) && Number.isFinite(end) && end >= start ? (end - start) / 1000 : null
 }
 
-export default function LiveKpis({ iterations, count, passed, max, cost, elapsed, milestone = false, runId, lane, model, window, target, budget }: { iterations: any[]; count: number | null; passed: number | null; max: number | null; cost?: number | null; elapsed: number; milestone?: boolean; runId?: string | null; lane?: string | null; model?: string | null; window?: string | null; target?: number | null; budget?: number | null }) {
+export function resolveLiveCost(iterations: any[], cost?: number | null) {
   const unpricedRepair = iterations.some(i => {
     let audit = i.llm_audit_json
     if (typeof audit === 'string') {
@@ -22,6 +22,11 @@ export default function LiveKpis({ iterations, count, passed, max, cost, elapsed
   })
   const incomplete = unpricedRepair || iterations.some(i => typeof i.cost_usd !== 'number' || !Number.isFinite(i.cost_usd))
   const total = unpricedRepair ? null : typeof cost === 'number' && Number.isFinite(cost) ? cost : cost !== undefined || incomplete ? null : iterations.length ? iterations.reduce((sum, i) => sum + i.cost_usd, 0) : null
+  return { total, incomplete }
+}
+
+export default function LiveKpis({ iterations, count, passed, max, cost, elapsed, milestone = false, runId, lane, model, window, target, budget }: { iterations: any[]; count: number | null; passed: number | null; max: number | null; cost?: number | null; elapsed: number; milestone?: boolean; runId?: string | null; lane?: string | null; model?: string | null; window?: string | null; target?: number | null; budget?: number | null }) {
+  const { total, incomplete } = resolveLiveCost(iterations, cost)
   const progress = (value: number | null | undefined, limit: number | null | undefined) => typeof value === 'number' && Number.isFinite(value) && typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.max(0, Math.min(100, value / limit * 100)) : null
   const iterPct = progress(count, max)
   const costPct = progress(total, budget)

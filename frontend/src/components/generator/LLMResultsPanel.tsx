@@ -12,7 +12,7 @@ import NicheArchive from './NicheArchive'
 import MilestoneStepper from './live/MilestoneStepper'
 import MilestoneFunnel from './MilestoneFunnel'
 import ProgressPanel from './ProgressPanel'
-import LiveKpis, { terminalElapsed } from './live/LiveKpis'
+import LiveKpis, { resolveLiveCost, terminalElapsed } from './live/LiveKpis'
 import ResultsSummary from './results/ResultsSummary'
 import { formatNumber } from '../../utils/format'
 import './LLMResultsPanel.css'
@@ -533,6 +533,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
   const resultsRunData = repeatedAbstention ? { ...runData, terminal_reason: milestoneReasonLabel('repeated_abstention') } : runData
   const liveCount = runType === 'milestone' ? (milestoneCount ?? runData.total_tested ?? runData.total_iterations ?? null) : (currentIterations.length ? iterCount : (runData.total_tested ?? runData.total_iterations ?? null))
   const liveMax = runData.max_iterations ?? null
+  const liveCost = resolveLiveCost(currentIterations, runData.total_cost_usd)
   const livePct = typeof liveCount === 'number' && typeof liveMax === 'number' && liveMax > 0 ? Math.max(0, Math.min(100, liveCount / liveMax * 100)) : null
   const active = ACTIVE_STATES.has(status) || status === 'paused'
   const statusLabel: Record<string, string> = { generating: 'En curso', backtesting: 'En curso', started: 'En curso', paused: 'Pausada', completed: 'Completada', stopped: 'Detenida', failed: 'Error', error: 'Error' }
@@ -566,7 +567,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
         <strong>{statusLabel[status] ?? status}</strong><span>{runId}</span><span>{runType === 'milestone' ? 'Milestone' : 'Classic'}</span><span>{phase}</span>
         <span>Iteraciones: {liveCount ?? '—'} / {liveMax ?? '—'}</span>
         {livePct != null && <span className="llm-live-mini" role="progressbar" aria-label="Progreso de iteraciones" aria-valuemin={0} aria-valuemax={100} aria-valuenow={livePct}><i style={{ width: `${livePct}%` }} /></span>}
-        <span>Costo: {typeof runData.total_cost_usd === 'number' ? formatNumber(runData.total_cost_usd, 3) : '—'} / {typeof runData.max_budget_usd === 'number' ? formatNumber(runData.max_budget_usd, 3) : '—'} USD</span><span>{fmtSeconds(shownElapsed)}</span>
+        <span>Costo: {liveCost.total == null ? (runType === 'milestone' && !liveCost.incomplete ? 'no disponible' : '—') : formatNumber(liveCost.total, 3)} / {typeof runData.max_budget_usd === 'number' ? formatNumber(runData.max_budget_usd, 3) : '—'} USD</span><span>{fmtSeconds(shownElapsed)}</span>
         <span className="llm-live-spacer" />
         {runType === 'llm' && active && (status === 'paused' ? <button type="button" onClick={resumeRun}>Reanudar</button> : <button type="button" onClick={pauseRun}>Pausar</button>)}
         <button type="button" onClick={stopRun} disabled={!active}>Detener</button>

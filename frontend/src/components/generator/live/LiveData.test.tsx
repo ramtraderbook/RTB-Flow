@@ -92,7 +92,8 @@ it('shows persisted completed milestone data and hides controls', async () => {
   expect(within(kpis).getByText('2m 5s')).toBeInTheDocument()
   expect(screen.getByText('Transcurrido: 2m 5s')).toBeInTheDocument()
   expect(within(screen.getByTestId('milestone-stepper-block')).getByText(/Modelo:.*model-x/)).toBeInTheDocument()
-  for (const name of ['Pausar', 'Reanudar', 'Detener']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+  for (const name of ['Pausar', 'Reanudar']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Detener' })).toBeDisabled()
 })
 
 it('excludes wrong-run classic rows from counts, model and cost', () => {
@@ -117,6 +118,6 @@ it('keeps active classic controls and live KPI values', () => {
   expect(within(kpis).getByText('0,250 USD')).toBeInTheDocument()
   expect(screen.getByText(/Modelo:.*active-model/)).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Pausar' })).toBeEnabled()
-  expect(screen.getByRole('button', { name: 'Reanudar' })).toBeDisabled()
+  expect(screen.queryByRole('button', { name: 'Reanudar' })).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Detener' })).toBeEnabled()
 })
