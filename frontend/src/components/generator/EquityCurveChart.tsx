@@ -14,13 +14,7 @@ function shortTime(ms: any) {
   if (!ms) return '—'
   const d = new Date(ms)
   if (isNaN(d.getTime())) return '—'
-  return new Intl.DateTimeFormat('es-AR', {
-    day: '2-digit',
-    month: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(d)
+  return `${d.toISOString().slice(0, 16).replace('T', ' ')} UTC`
 }
 
 function CustomTooltip({ active, payload, label }: { active?: any; payload?: any; label?: any }) {
@@ -29,12 +23,12 @@ function CustomTooltip({ active, payload, label }: { active?: any; payload?: any
     <div className="bg-panel-alt border border-border" style={{
       borderRadius: 4,
       padding: '6px 8px',
-      color: '#e5e7eb',
+      color: 'var(--color-text)',
       fontFamily: 'monospace',
       fontSize: 11,
     }}>
       <div className="text-fg-dim" style={{ marginBottom: 2 }}>{shortTime(label)}</div>
-      <div style={{ color: '#22d3ee' }}>{formatPrice(payload[0].value)}</div>
+      <div style={{ color: 'var(--color-focus-ring)' }}>{formatPrice(payload[0].value)}</div>
     </div>
   )
 }
@@ -46,7 +40,7 @@ interface EquityCurveChartProps {
   exitColor?: string
 }
 
-export default function EquityCurveChart({ curve, entryTime, exitTime, exitColor = '#22c55e' }: EquityCurveChartProps) {
+export default function EquityCurveChart({ curve, entryTime, exitTime, exitColor = 'var(--color-positive)' }: EquityCurveChartProps) {
   if (!curve || curve.length === 0) {
     return (
       <div className="bg-panel-alt border border-border text-fg-muted" style={{
@@ -58,7 +52,7 @@ export default function EquityCurveChart({ curve, entryTime, exitTime, exitColor
         fontFamily: 'monospace',
         fontSize: 12,
       }}>
-        Sin equity curve disponible
+        Sin datos · requiere backend
       </div>
     )
   }
@@ -75,22 +69,22 @@ export default function EquityCurveChart({ curve, entryTime, exitTime, exitColor
             type="number"
             domain={['dataMin', 'dataMax']}
             tickFormatter={shortTime}
-            tick={{ fill: '#64748b', fontSize: 10 }}
-            stroke="#334155"
+            tick={{ fill: 'var(--color-text-secondary)', fontSize: 11 }}
+            stroke="var(--color-border-strong)"
           />
           <YAxis
             tickFormatter={(v) => formatNumber(v, 0)}
-            tick={{ fill: '#64748b', fontSize: 10 }}
-            stroke="#334155"
+            tick={{ fill: 'var(--color-text-secondary)', fontSize: 11 }}
+            stroke="var(--color-border-strong)"
             width={56}
           />
           <Tooltip content={<CustomTooltip />} />
           {entryTime && (
             <ReferenceLine
               x={entryTime}
-              stroke="#22c55e"
+              stroke="var(--color-positive)"
               strokeDasharray="4 4"
-              label={{ value: 'ENTRY', fill: '#22c55e', fontSize: 10, position: 'top' }}
+              label={{ value: 'ENTRY', fill: 'var(--color-positive)', fontSize: 11, position: 'top' }}
             />
           )}
           {exitTime && (
@@ -98,10 +92,10 @@ export default function EquityCurveChart({ curve, entryTime, exitTime, exitColor
               x={exitTime}
               stroke={exitColor}
               strokeDasharray="4 4"
-              label={{ value: 'EXIT', fill: exitColor, fontSize: 10, position: 'top' }}
+              label={{ value: 'EXIT', fill: exitColor, fontSize: 11, position: 'top' }}
             />
           )}
-          <Line type="monotone" dataKey="equity" stroke="#22d3ee" strokeWidth={2} dot={false} isAnimationActive={false} />
+          <Line type="monotone" dataKey="equity" stroke="var(--color-focus-ring)" strokeWidth={2} dot={false} isAnimationActive={false} />
         </LineChart>
       </ResponsiveContainer>
     </div>

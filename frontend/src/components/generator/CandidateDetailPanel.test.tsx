@@ -15,6 +15,18 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
+it('separates screening, bounded replay and missing holdout evidence', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => response(detail)))
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} candidate={{ replay_trades: 12 }} replayMetrics={{ profit_factor: 1.25 }} />)
+  const table = await screen.findByRole('table', { name: 'Comparación de métricas' })
+  expect(table).toHaveTextContent('Cribado aprox.')
+  expect(table).toHaveTextContent('Replay acotado')
+  expect(table).toHaveTextContent('Replay holdout')
+  expect(table).toHaveTextContent('1,25')
+  expect(table).toHaveTextContent('Sin datos')
+  expect(screen.getByText('Sin datos · requiere backend')).toBeInTheDocument()
+})
+
 it('hides the research section when the endpoint is disabled', async () => {
   let resolveResearch!: (value: Response) => void
   const pending = new Promise<Response>(resolve => { resolveResearch = resolve })

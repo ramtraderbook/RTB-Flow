@@ -5,6 +5,8 @@ import LLMReasoningPanel from './LLMReasoningPanel'
 import ReplayApprovalPanel from './ReplayApprovalPanel'
 import SearchRiskCard from './SearchRiskCard'
 import StrategyTradesPanel from './StrategyTradesPanel'
+import EquityCurveChart from './EquityCurveChart'
+import { formatNumber } from '../../utils/format'
 import { fmtRatio } from '../../utils/metricFormat'
 import { tfColor } from '../../utils/colors'
 
@@ -120,7 +122,25 @@ function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack
       <button type="button" onClick={handleSave} disabled={!validIdentity || rejected || !!replay.phase || saving}>Guardar estrategia</button>
       {rejected && <div>Replay rechazado: no se puede guardar.</div>}
       {showDetails && <>
-        <div>Métricas del Cribado aproximadas; no constituyen aprobación financiera.</div>
+        <section className="gen-detail-card" aria-label="Comparación de evidencia">
+          <h3>Métricas</h3>
+          <table aria-label="Comparación de métricas" style={{ width: '100%', fontSize: 11, textAlign: 'left' }}>
+            <thead><tr><th>Indicador</th><th>Cribado aprox.</th><th>Replay acotado</th><th>Replay holdout</th></tr></thead>
+            <tbody>{[
+              ['Profit factor', metrics.profit_factor, replayMetrics?.profit_factor],
+              ['Win rate', metrics.win_rate, replayMetrics?.win_rate],
+              ['Drawdown máximo', metrics.max_drawdown_pct, replayMetrics?.max_drawdown_pct],
+              ['Operaciones', metrics.total_trades, candidate?.replay_trades],
+              ['Beneficio neto', metrics.net_profit ?? metrics.total_pnl_usd, replayMetrics?.net_profit],
+              ['PF ajustado por costes', null, replayMetrics?.profit_factor_haircut],
+            ].map(([label, screening, bounded]) => <tr key={String(label)}><th>{label}</th><td>{screening == null ? 'Sin datos' : formatNumber(screening as number, 2)}</td><td>{bounded == null ? 'Sin datos' : formatNumber(bounded as number, 2)}</td><td>Sin datos</td></tr>)}</tbody>
+          </table>
+          <div>Métricas del Cribado aproximadas; no constituyen aprobación financiera.</div>
+        </section>
+        <section className="gen-detail-card" aria-label="Curva de equity aprox. (Cribado)">
+          <h3>Curva de equity · aprox. (Cribado)</h3>
+          <EquityCurveChart curve={(Array.isArray(detail.equity_curve_json) ? detail.equity_curve_json : Array.isArray(metrics.equity_curve) ? metrics.equity_curve : []).filter((point: any) => point?.timestamp != null && point?.equity != null).map((point: any) => [point.timestamp, point.equity])} />
+        </section>
         <LLMReasoningPanel screeningDetail onDownloadYaml={() => downloadYaml(strategyId, detail.strategy_name)} iteration={{ ...detail, strategy_id: undefined, metrics,
           initial_capital: detail.initial_capital ?? metrics.initial_capital,
           equity_curve_json: Array.isArray(detail.equity_curve_json) ? detail.equity_curve_json : metrics.equity_curve ?? [],

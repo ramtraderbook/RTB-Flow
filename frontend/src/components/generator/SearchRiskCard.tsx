@@ -12,13 +12,13 @@ const warnings: Record<string, string> = { low_trades: 'pocos trades (<30)', sho
 const count = (value: number | null) => value === null ? 'desconocido' : value === 0 ? '0' : formatNumber(value, 0)
 
 export default function SearchRiskCard({ risk }: { risk: Risk }) {
-  return <section className="gen-detail-card gen-search-risk" aria-label="Riesgo de búsqueda" style={{ border: '1px solid #1e293b', background: '#111827', padding: 10, color: '#94a3b8', fontSize: 11 }}>
+  return <section className="gen-detail-card gen-search-risk" aria-label="Riesgo de búsqueda" style={{ border: '1px solid var(--color-border)', background: 'var(--color-panel)', borderRadius: 10, padding: 10, color: 'var(--color-text-secondary)', fontSize: 11 }}>
     <strong>Riesgo de búsqueda · solo lectura</strong>
     <div>Iteraciones: {count(risk.attempts.iterations)} · candidatas: {count(risk.attempts.candidates)}</div>
     <div>Rechazos por etapa: {Object.entries(risk.attempts.rejections).map(([key, value]) => `${key}: ${count(value)}`).join(' · ') || 'sin datos'}</div>
     <div>Fase C: {states[risk.robustness.fase_c] ?? 'sin evidencia'}</div>
     <div>WFO/OOS: sin evidencia vinculada</div><div>DSR: sin evidencia vinculada</div><div>PBO: sin evidencia vinculada</div>
     <div>Replay completo: {states[risk.replay_approval] ?? 'sin evidencia'}</div>
-    {risk.sample_warnings.map((warning) => <div key={warning} style={{ color: '#f59e0b' }}>{warnings[warning] ?? warning}</div>)}
+    {risk.sample_warnings.map((warning) => <div key={warning} style={{ color: 'var(--color-warning)' }}>{warnings[warning] ?? warning}</div>)}
   </section>
 }

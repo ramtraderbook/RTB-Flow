@@ -14,25 +14,25 @@ import {
 } from '../../utils/replayValidationStore'
 
 const C = {
-  ok: '#4ade80',
-  bad: '#f87171',
-  muted: '#6b7280',
-  text: '#d1d5db',
-  border: '#1f2937',
-  warn: '#fbbf24',
+  ok: 'var(--color-positive)',
+  bad: 'var(--color-negative)',
+  muted: 'var(--color-text-secondary)',
+  text: 'var(--color-text)',
+  border: 'var(--color-border)',
+  warn: 'var(--color-warning)',
 }
 
 const S: Record<string, any> = {
-  box: { border: `1px solid ${C.border}`, borderRadius: 4, padding: 10, marginTop: 8 },
-  title: { fontSize: 10, letterSpacing: 1, color: C.muted, textTransform: 'uppercase', marginBottom: 6 },
+  box: { border: `1px solid ${C.border}`, borderRadius: 10, padding: 10, marginTop: 8 },
+  title: { fontSize: 11, letterSpacing: 1, color: C.muted, textTransform: 'uppercase', marginBottom: 6 },
   note: { fontSize: 11, color: C.muted, lineHeight: 1.4 },
   badge: { display: 'inline-block', fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 3 },
   table: { width: '100%', borderCollapse: 'collapse', marginTop: 8, fontSize: 11, fontFamily: 'monospace' },
   th: { textAlign: 'left', color: C.muted, fontWeight: 400, padding: '2px 6px', borderBottom: `1px solid ${C.border}` },
   td: { padding: '2px 6px', color: C.text },
   button: {
-    fontSize: 11, padding: '4px 10px', borderRadius: 3, cursor: 'pointer',
-    background: '#111827', color: C.text, border: `1px solid #374151`,
+    fontSize: 11, height: 28, padding: '4px 10px', borderRadius: 6, cursor: 'pointer',
+    background: 'var(--color-panel-alt)', color: C.text, border: `1px solid var(--color-border-strong)`,
   },
 }
 
