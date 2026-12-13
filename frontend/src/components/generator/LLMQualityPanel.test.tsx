@@ -209,7 +209,9 @@ describe('LLMQualityPanel', () => {
     render(<LLMQualityPanel runId="run-1" />)
     const input = await openCompare(2)
     fireEvent.change(input, { target: { value: ' run 2/x ' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
+    const compareButton = screen.getByRole('button', { name: 'Comparar' })
+    expect(compareButton).toHaveClass('neural-compare-button')
+    fireEvent.click(compareButton)
     expect(await screen.findByText('Mismo corpus: comparable')).toBeInTheDocument()
     const full = 'Comparación descriptiva, no financiera: no ordena ni aprueba estrategias.'
     expect(screen.queryByText(full)).not.toBeInTheDocument()

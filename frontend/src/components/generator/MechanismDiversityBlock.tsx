@@ -14,7 +14,7 @@ export default function MechanismDiversityBlock({ diversity, showCounts = false,
   const data = diversity && typeof diversity === 'object' && !Array.isArray(diversity) ? diversity : {}
   const dominant = data.dominant_mechanism && typeof data.dominant_mechanism === 'object' ? data.dominant_mechanism : {}
   return <section className="gen-quality-card" aria-label="Diversidad de mecanismos">
-    <h4>Diversidad de mecanismos</h4>
+    <h2 className="gen-diversity-heading">Diversidad de mecanismos</h2>
     <div>Mecanismos distintos: {count(data.distinct_mechanisms)}</div>
     <div>Indicadores distintos: {count(data.distinct_indicators)}</div>
     <details open={compact ? undefined : true}><summary>Más detalles</summary><div>Entropía de mecanismos: {data.normalized_entropy === null ? '—' : isNumber(data.normalized_entropy) ? formatNumber(data.normalized_entropy, 2) : 'Sin datos'}</div>

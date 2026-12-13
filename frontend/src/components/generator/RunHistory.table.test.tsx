@@ -1,10 +1,13 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+
+const historyCss = readFileSync('src/components/generator/RunHistory.css', 'utf8')
 import { afterEach, expect, it, vi } from 'vitest'
 import RunHistory from './RunHistory'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
 const initial = useGeneratorStore.getState()
-afterEach(() => useGeneratorStore.setState(initial, true))
+afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
 it('filters runs, loads a row and compares selected runs without ranking', () => {
   const loadRun = vi.fn()
@@ -16,7 +19,7 @@ it('filters runs, loads a row and compares selected runs without ranking', () =>
   fireEvent.click(screen.getByRole('button', { name: /Historial de Runs/ }))
   expect(screen.getByRole('columnheader', { name: 'Iteraciones' })).toBeInTheDocument()
   expect(screen.getByText('1.234')).toBeInTheDocument()
-  expect(screen.getByTitle('failed')).toHaveTextContent('Fallida')
+  expect(screen.getByTitle('motivo no reconocido')).toHaveTextContent('Fallida')
   fireEvent.click(screen.getByRole('button', { name: 'AUTO' }))
   expect(screen.queryByRole('button', { name: 'b' })).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Todos' }))
@@ -54,7 +57,7 @@ it('shows enriched LLM history with localised state, dates and accessible deleti
   expect(screen.getByText('zen / model-x')).toBeVisible()
   expect(screen.getByText('3 / 10')).toBeVisible()
   expect(screen.getByText('2026-12-10 21:15 UTC')).toBeVisible()
-  expect(screen.getByTitle('accepted')).toHaveTextContent('Validada')
+  expect(screen.getByTitle('motivo no reconocido')).toHaveTextContent('Validada')
   expect(screen.getByRole('button', { name: 'Todos' })).toHaveAttribute('aria-pressed', 'true')
   fireEvent.click(screen.getByRole('button', { name: 'Eliminar corrida m' }))
   fireEvent.click(screen.getByRole('button', { name: 'Confirmar eliminación m' }))
@@ -133,16 +136,43 @@ it('renders available LLM and AUTO stage counts and marks unavailable counts', (
 })
 
 it('translates in_progress in history, filters and comparison', () => {
-  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), llmHistory: [], runHistory: [
+  useGeneratorStore.setState({ ...initial, runId: 'active', status: 'generating', loadHistory: vi.fn(), llmHistory: [], runHistory: [
     { run_id: 'active', run_type: 'llm', status: 'in_progress' },
     { run_id: 'done', run_type: 'auto', status: 'completed' },
   ] }, true)
   render(<RunHistory embedded />)
-  expect(within(screen.getByRole('button', { name: 'active' }).closest('tr')!).getByText('En curso')).toBeVisible()
-  expect(screen.getByRole('option', { name: 'En curso' })).toHaveValue('in_progress')
+  expect(within(screen.getByRole('button', { name: 'active' }).closest('tr')!).getByText('Generando')).toBeVisible()
+  expect(screen.getByRole('option', { name: 'Generando' })).toHaveValue('in_progress')
   fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar active' }))
   fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar done' }))
-  expect(within(screen.getByRole('region', { name: 'Comparación de runs' })).getByText('En curso')).toBeVisible()
+  expect(within(screen.getByRole('region', { name: 'Comparación de runs' })).getByText('Generando')).toBeVisible()
+})
+
+it('renders completed classic and unfinished milestone history honestly', () => {
+  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), llmHistory: [], runHistory: [
+    { run_id: 'unfinished', run_type: 'llm', status: 'completed', milestone_state: 'VALIDATING', active: false },
+    { run_id: 'classic-done', run_type: 'llm', status: 'completed', lane: 'classic' },
+  ] }, true)
+  render(<RunHistory embedded />)
+  expect(within(screen.getByRole('button', { name: 'unfinished' }).closest('tr')!).getByText('Validación sin terminar')).toBeVisible()
+  expect(within(screen.getByRole('button', { name: 'classic-done' }).closest('tr')!).getByText('Completada')).toBeVisible()
+})
+
+it('keeps history primary text readable and the table internally scrollable', () => {
+  expect(historyCss).toMatch(/\.gen-history table\s*\{[^}]*font-size:\s*12px/)
+  expect(historyCss).toMatch(/:is\(th,td\)\s*\{[^}]*height:\s*36px;\s*padding:\s*6px 8px/)
+  expect(historyCss).toMatch(/\.gen-history td small\s*\{[^}]*font-size:\s*11px/)
+  expect(historyCss).toMatch(/\.gen-history-scroll\s*\{[^}]*overflow:\s*auto/)
+})
+
+it('uses the shared Spanish state in the inactive milestone toast', async () => {
+  const showToast = vi.fn()
+  useGeneratorStore.setState({ ...initial, status: 'idle', loadHistory: vi.fn(), showToast, llmHistory: [], runHistory: [{ run_id: 'm', run_type: 'llm', lane: 'milestone' }] }, true)
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.includes('/active') ? { active: false } : { state: 'VALIDATING', shortlist: [] } })))
+  render(<RunHistory embedded />)
+  fireEvent.click(screen.getByRole('button', { name: 'm' }))
+  await waitFor(() => expect(showToast).toHaveBeenCalledWith('Milestone en estado Validación sin terminar sin proceso activo verificable: se muestra como detenido.', 'info'))
+  vi.unstubAllGlobals()
 })
 
 it('shows an empty history', () => {

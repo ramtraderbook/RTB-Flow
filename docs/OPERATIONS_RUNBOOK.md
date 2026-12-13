@@ -36,6 +36,8 @@ scripts\start_lab.cmd
 .venv-nautilus\Scripts\python.exe scripts\lab_supervisor.py stop
 ```
 
+Al arrancar Lab, el supervisor consulta en segundo plano la evidencia de fidelidad y solicita la verificación compartida si falta o está stale; no espera a que termine para iniciar Lab. Un estado previo `failed` o `interrupted` se registra y no se reintenta automáticamente al arrancar; revisar `logs/lab_supervisor.log` y el directorio de refresh junto al resumen antes de intervenir. Para desactivarla configurar `RTB_LAB_FIDELITY_AUTO_REFRESH=0` en el entorno antes de arrancar Lab; esto no desactiva el gate ni cambia Data.
+
 Lab arranca con Rust (27 slots) por defecto; `set RTB_LAB_ENGINE=python` antes de `scripts\start_lab.cmd` vuelve a Python (rollback). Un `RTB_NATIVE_ENGINE` definido se respeta, salvo el rollback explícito.
 Construir el caché de Cribado con la misma selección que Lab: Python y Rust tienen hashes distintos.
 

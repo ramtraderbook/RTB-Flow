@@ -18,12 +18,31 @@ describe('shortlist actions', () => {
   it('labels an empty shortlist as Cribado candidates', () => {
     render(<LLMTopPanel topResults={[]} />)
     expect(screen.getByText('Sin candidatas de Cribado aún.')).toBeInTheDocument()
+    expect(screen.getByRole('table').closest('.gen-results-card')).toHaveClass('gen-results-card-empty')
   })
   beforeEach(() => {
     resetReplayValidations()
     useGeneratorStore.setState({ runType: 'milestone', runId: 'run-a', toast: null })
     vi.mocked(validateWithFreshReplay).mockReset()
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => detail })))
+  })
+
+  it('keeps detail in the preview column and preserves sticky table anchors', async () => {
+    render(<LLMTopPanel topResults={[candidate]} />)
+    const preview = screen.getByRole('complementary', { name: 'Vista previa de candidata' })
+    expect(preview).toHaveClass('llm-results-preview-empty')
+    const table = screen.getByRole('table', { name: 'Estrategias' })
+    expect(within(table).getByRole('columnheader', { name: 'Rango / estrategia' })).toHaveClass('gen-results-sticky-identity')
+    expect(within(table).getAllByRole('columnheader', { name: 'Acciones' }).every(cell => cell.classList.contains('gen-results-sticky-actions'))).toBe(true)
+    const row = within(table).getByText(/#1/).closest('tr')!
+    expect(row.cells[0]).toHaveClass('gen-results-sticky-identity')
+    expect(row.cells[9]).toHaveClass('gen-results-sticky-actions')
+    fireEvent.click(screen.getByRole('button', { name: 'Ver detalle de Alpha' }))
+    expect(screen.getByRole('complementary', { name: 'Vista previa de candidata' })).toBe(preview)
+    expect(preview).not.toHaveClass('llm-results-preview-empty')
+    expect(await within(preview).findByRole('tab', { name: 'Resumen' })).toBeInTheDocument()
+    expect(within(preview).getByText('Métricas')).toBeInTheDocument()
+    expect(table).toBeInTheDocument()
   })
 
   it('shows milestone outcomes and filters by state', () => {

@@ -15,27 +15,17 @@ import MilestoneFunnel from './MilestoneFunnel'
 import ProgressPanel from './ProgressPanel'
 import LiveKpis, { resolveLiveCost, terminalElapsed } from './live/LiveKpis'
 import { formatNumber } from '../../utils/format'
+import { milestoneReasonLabel, resolveRunStatus } from './runStatus'
+export { milestoneReasonLabel } from './runStatus'
 import './LLMResultsPanel.css'
-
-// Why a milestone ended without a validated candidate (GET /llm/milestones/{run_id}).
-const MILESTONE_REASON_LABELS: Record<string, string> = {
-  repeated_abstention: 'Detenida por abstenciones repetidas del modelo',
-  empty_shortlist: 'sin candidatas en la lista corta',
-  shortlist_exhausted: 'lista corta agotada (ninguna pasó el Replay)',
-  missing_signal_ledger: 'sin registro de señales',
-}
-
-export function milestoneReasonLabel(reason: string): string {
-  return MILESTONE_REASON_LABELS[reason] ?? reason
-}
 
 function milestoneEndOf(data: { terminal_reason?: unknown; attempts?: unknown }): { reason: string | null; lastRejection: string | null } {
   const attempts: { status?: unknown; receipt?: { reason?: unknown; error?: unknown } }[] = Array.isArray(data.attempts) ? data.attempts : []
   const rejected = attempts.slice().reverse().find(attempt => attempt?.status === 'REJECTED')
   const receipt = rejected?.receipt
   const lastRejection = receipt?.error === 'MissingSignalLedgerError'
-    ? MILESTONE_REASON_LABELS.missing_signal_ledger
-    : receipt?.reason
+    ? milestoneReasonLabel('missing_signal_ledger')
+    : typeof receipt?.reason === 'string' ? milestoneReasonLabel(receipt.reason) : null
   return {
     reason: typeof data.terminal_reason === 'string' ? data.terminal_reason : null,
     lastRejection: typeof lastRejection === 'string' ? lastRejection : null,
@@ -536,8 +526,8 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
   const liveCost = resolveLiveCost(currentIterations, runData.total_cost_usd)
   const livePct = typeof liveCount === 'number' && typeof liveMax === 'number' && liveMax > 0 ? Math.max(0, Math.min(100, liveCount / liveMax * 100)) : null
   const active = ACTIVE_STATES.has(status) || status === 'paused'
-  const statusLabel: Record<string, string> = { generating: 'En curso', backtesting: 'En curso', started: 'En curso', in_progress: 'En curso', running: 'En curso', paused: 'Pausada', completed: 'Completada', stopped: 'Detenida', failed: 'Error', error: 'Error', GENERATING: 'En curso', SHORTLISTED: 'En curso', VALIDATING: 'En curso', VALIDATED: 'Validada', COMPLETED_NO_VALIDATED_CANDIDATE: 'Sin candidata validada', FAILED: 'Rechazada' }
-  const phase = runType === 'milestone' ? (runStatus?.state ?? 'Sin datos') : status === 'paused' || TERMINAL_STATES.has(status) ? (statusLabel[status] ?? status) : llmActivity?.step ? (STEP_LABELS[llmActivity.step] || llmActivity.step) : 'Sin datos · requiere backend'
+  const resolvedStatus = resolveRunStatus({ ...runData, state: runType === 'milestone' ? runStatus?.state : undefined, status: active ? status : (runData.status ?? status), milestone_state: runType === 'milestone' ? (runStatus?.state ?? runData.milestone_state) : undefined, active })
+  const phase = resolvedStatus.label
   const activityStep = status === 'paused' || TERMINAL_STATES.has(status) ? null : llmActivity?.step
 
   const pollingAlert = pollError && (
@@ -571,7 +561,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
         {currentProgress?.estimated_remaining_seconds != null && <div>Tiempo restante estimado: {fmtSeconds(currentProgress.estimated_remaining_seconds)}</div>}
       </section>}
       <section className="llm-live-strip" aria-label="Estado de la corrida">
-        <strong>{statusLabel[status] ?? status}</strong><span>{runId}</span><span>{runType === 'milestone' ? 'Milestone' : 'Classic'}</span><span>{phase}</span>
+        <strong>{resolvedStatus.label}</strong><span>{runId}</span><span>{runType === 'milestone' ? 'Milestone' : 'Classic'}</span><span>{phase}</span>
         <span>Iteraciones: {liveCount ?? '—'} / {liveMax ?? '—'}</span>
         {livePct != null && <span className="llm-live-mini" role="progressbar" aria-label="Progreso de iteraciones" aria-valuemin={0} aria-valuemax={100} aria-valuenow={livePct}><i style={{ width: `${livePct}%` }} /></span>}
         <span>Costo: {liveCost.total == null ? (runType === 'milestone' && !liveCost.incomplete ? 'no disponible' : '—') : formatNumber(liveCost.total, 3)} / {typeof runData.max_budget_usd === 'number' ? formatNumber(runData.max_budget_usd, 3) : '—'} USD</span><span>{fmtSeconds(shownElapsed)}</span>
@@ -606,7 +596,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
       {(!section || section === 'live') && pollingAlert}
       <div className="gen-live-grid llm-live-middle">
         <div className="gen-live-card">{runType === 'milestone' ? (milestoneFunnel ? <MilestoneFunnel /> : <p>Embudo: Sin datos · requiere backend</p>) : <LLMFunnel funnel={funnel} />}</div>
-        <section className="gen-live-card" aria-label="Actividad reciente"><h3>Actividad reciente</h3><p>Ilustrativo · requiere datos nuevos del backend</p><p>Sin datos · requiere backend</p></section>
+        <section className="gen-live-card" aria-label="Actividad reciente"><h2 className="mt-0 mb-[var(--s3)] text-[length:var(--t16)]">Actividad reciente</h2><p>Ilustrativo · requiere datos nuevos del backend</p><p>Sin datos · requiere backend</p></section>
       </div>
       <section className="gen-live-card llm-live-ledger" aria-label="Iteraciones">{runType === 'milestone' ? <p>Iteraciones clásicas no disponibles<HelpPopover label="Ayuda: Iteraciones clásicas">Este carril no lista filas de iteraciones clásicas.</HelpPopover></p> : <><div style={S.filterRow}>
         <label style={S.checkboxLabel}>
@@ -627,7 +617,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
       <LLMQualitySection active={!section || section === 'quality'}><section aria-label="Tablero de calidad" className="llm-quality-board">{runType !== 'milestone' && <QualityPanelGate runId={runId} board />}{section === 'quality' && !hideQualityArchive && <NicheArchive runId={runId} />}</section></LLMQualitySection>
       <LLMResultsSection active={!section || section === 'results'}><div className="gen-results-layout llm-results-board">
         <section className="llm-results-summary" aria-label="Resumen de la corrida">
-          {[['Run ID', runId], ['Carril', runType === 'milestone' ? 'Milestone' : 'Classic'], ['Modelo', model], ['Diseño', runData.design_window && (runData.design_window.from ?? runData.design_window.date_from) && (runData.design_window.to ?? runData.design_window.date_to) ? `${runData.design_window.from ?? runData.design_window.date_from} → ${runData.design_window.to ?? runData.design_window.date_to}` : null], ['Holdout', runData.holdout_window && (runData.holdout_window.from ?? runData.holdout_window.date_from) && (runData.holdout_window.to ?? runData.holdout_window.date_to) ? `${runData.holdout_window.from ?? runData.holdout_window.date_from} → ${runData.holdout_window.to ?? runData.holdout_window.date_to}` : null], ['Estado', repeatedAbstention ? milestoneReasonLabel('repeated_abstention') : runData.terminal_reason ? `${statusLabel[status] ?? status} · ${milestoneReasonLabel(runData.terminal_reason)}` : (statusLabel[runData.state] ?? runData.state ?? statusLabel[status] ?? status)], ['Iteraciones', liveCount == null ? null : `${liveCount}${liveMax != null ? ` / ${liveMax}` : ''}`], ['Costo', liveCost.total == null ? null : `${formatNumber(liveCost.total, 2)} USD`], ['Duración', activeRunStartTs || completedElapsed != null ? fmtSeconds(shownElapsed) : null]].map(([label, value]) => <div key={String(label)}><span>{label}</span><strong>{value ?? 'Sin datos'}</strong></div>)}
+          {[['Run ID', runId], ['Carril', runType === 'milestone' ? 'Milestone' : 'Classic'], ['Modelo', model], ['Diseño', runData.design_window && (runData.design_window.from ?? runData.design_window.date_from) && (runData.design_window.to ?? runData.design_window.date_to) ? `${runData.design_window.from ?? runData.design_window.date_from} → ${runData.design_window.to ?? runData.design_window.date_to}` : null], ['Holdout', runData.holdout_window && (runData.holdout_window.from ?? runData.holdout_window.date_from) && (runData.holdout_window.to ?? runData.holdout_window.date_to) ? `${runData.holdout_window.from ?? runData.holdout_window.date_from} → ${runData.holdout_window.to ?? runData.holdout_window.date_to}` : null], ['Estado', repeatedAbstention ? `${resolvedStatus.label} · ${milestoneReasonLabel('repeated_abstention')}` : runData.terminal_reason ? `${resolvedStatus.label} · ${milestoneReasonLabel(runData.terminal_reason)}` : resolvedStatus.label], ['Iteraciones', liveCount == null ? null : `${liveCount}${liveMax != null ? ` / ${liveMax}` : ''}`], ['Costo', liveCost.total == null ? null : `${formatNumber(liveCost.total, 2)} USD`], ['Duración', activeRunStartTs || completedElapsed != null ? fmtSeconds(shownElapsed) : null]].map(([label, value]) => <div key={String(label)}><span>{label}</span><strong>{value ?? 'Sin datos'}</strong></div>)}
         </section>
         <section className="llm-results-funnel" aria-label="Embudo de resultados"><strong>Embudo · % etapa anterior</strong>{[['Iteraciones', funnel?.attempts], ['Candidatas', funnel?.candidates], ['Lista corta', Array.isArray(runStatus?.shortlist) ? runStatus.shortlist.length : null], ['Validada', runStatus?.state === 'VALIDATED' ? 1 : runStatus?.state === 'COMPLETED_NO_VALIDATED_CANDIDATE' ? 0 : null]].map(([label, count], index, stages) => <div className="llm-results-stage" key={String(label)}><span>{label}: {typeof count === 'number' ? count : 'Sin datos'} · {index > 0 && typeof count === 'number' && typeof stages[index - 1][1] === 'number' && Number(stages[index - 1][1]) > 0 ? `${formatNumber(count / Number(stages[index - 1][1]) * 100, 1)}%` : '—'}</span><div className="llm-results-track"><i style={{ width: typeof count === 'number' && typeof stages[0][1] === 'number' && Number(stages[0][1]) > 0 ? `${Math.min(100, count / Number(stages[0][1]) * 100)}%` : '0%' }} /></div></div>)}</section>
         {repeatedAbstention && <p><span>Abstenciones repetidas; el costo incurrido se mantiene.</span><HelpPopover label="Ayuda: Abstenciones repetidas">El modelo respondió sin una estrategia dos veces seguidas. El costo ya incurrido se mantiene.</HelpPopover></p>}{section === 'results' && pollingAlert}

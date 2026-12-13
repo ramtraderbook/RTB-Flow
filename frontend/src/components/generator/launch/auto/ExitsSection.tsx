@@ -1,3 +1,4 @@
+import DecimalInput from '../DecimalInput'
 import { clampRangePair } from '../../../../utils/rangeHelpers'
 export default function ExitsSection({ c, setCombinator, S, Toggle , count }: any) {
   return <section className="gen-form-section" aria-label="Salidas">
@@ -7,8 +8,7 @@ export default function ExitsSection({ c, setCombinator, S, Toggle , count }: an
           <div style={S.row}>
             <div style={S.col}>
               <div style={S.label}>SL MIN %</div>
-              <input aria-label="SL mínimo AUTO"
-                type="number"
+              <DecimalInput aria-label="SL mínimo AUTO"
                 step={0.1}
                 style={S.input}
                 value={c.sl_range[0]}
@@ -17,8 +17,7 @@ export default function ExitsSection({ c, setCombinator, S, Toggle , count }: an
             </div>
             <div style={S.col}>
               <div style={S.label}>SL MAX %</div>
-              <input aria-label="SL máximo AUTO"
-                type="number"
+              <DecimalInput aria-label="SL máximo AUTO"
                 step={0.1}
                 style={S.input}
                 value={c.sl_range[1]}
@@ -27,8 +26,7 @@ export default function ExitsSection({ c, setCombinator, S, Toggle , count }: an
             </div>
             <div style={{ ...S.col, maxWidth: 70 }}>
               <div style={S.label}>PASO</div>
-              <input aria-label="Paso SL AUTO"
-                type="number"
+              <DecimalInput aria-label="Paso SL AUTO"
                 step={0.05}
                 style={S.input}
                 value={c.sl_step}
@@ -54,10 +52,10 @@ export default function ExitsSection({ c, setCombinator, S, Toggle , count }: an
             <div style={S.col}>
               <div style={S.label}>TP1 MIN / MAX</div>
               <div style={{ display: 'flex', gap: 4 }}>
-                <input aria-label="TP1 mínimo AUTO" type="number" step={0.1} style={{ ...S.input, width: 60 }}
+                <DecimalInput aria-label="TP1 mínimo AUTO"  step={0.1} style={{ ...S.input, width: 60 }}
                   value={c.tp1_range[0]}
                   onChange={(e) => setCombinator({ tp1_range: clampRangePair(c.tp1_range, 0, +e.target.value) })} />
-                <input aria-label="TP1 máximo AUTO" type="number" step={0.1} style={{ ...S.input, width: 60 }}
+                <DecimalInput aria-label="TP1 máximo AUTO"  step={0.1} style={{ ...S.input, width: 60 }}
                   value={c.tp1_range[1]}
                   onChange={(e) => setCombinator({ tp1_range: clampRangePair(c.tp1_range, 1, +e.target.value) })} />
               </div>
@@ -65,10 +63,10 @@ export default function ExitsSection({ c, setCombinator, S, Toggle , count }: an
             <div style={S.col}>
               <div style={S.label}>TP2 MIN / MAX</div>
               <div style={{ display: 'flex', gap: 4 }}>
-                <input aria-label="TP2 mínimo AUTO" type="number" step={0.1} style={{ ...S.input, width: 60 }}
+                <DecimalInput aria-label="TP2 mínimo AUTO"  step={0.1} style={{ ...S.input, width: 60 }}
                   value={c.tp2_range[0]}
                   onChange={(e) => setCombinator({ tp2_range: clampRangePair(c.tp2_range, 0, +e.target.value) })} />
-                <input aria-label="TP2 máximo AUTO" type="number" step={0.1} style={{ ...S.input, width: 60 }}
+                <DecimalInput aria-label="TP2 máximo AUTO"  step={0.1} style={{ ...S.input, width: 60 }}
                   value={c.tp2_range[1]}
                   onChange={(e) => setCombinator({ tp2_range: clampRangePair(c.tp2_range, 1, +e.target.value) })} />
               </div>

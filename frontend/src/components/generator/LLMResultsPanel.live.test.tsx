@@ -37,7 +37,7 @@ it('shows the same cost as LiveKpis for unpriced repairs and priced rows', async
   await waitFor(() => expect(fetch).toHaveBeenCalled())
 })
 
-it.each([['completed', 'Completada'], ['stopped', 'Detenida'], ['error', 'Error']])('shows terminal state instead of an active classic phase: %s', async (status, label) => {
+it.each([['completed', 'Completada'], ['stopped', 'Detenida'], ['error', 'Fallida']])('shows terminal state instead of an active classic phase: %s', async (status, label) => {
   useGeneratorStore.setState({ ...initial, runId: 'live-1', runType: 'llm', status, progress: { current_strategy: 'stale' }, loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() } as any, true)
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })))
   render(<LLMResultsPanel section="live" />)

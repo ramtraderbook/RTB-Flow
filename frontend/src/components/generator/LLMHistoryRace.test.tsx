@@ -99,7 +99,7 @@ it.each(['status', 'iterations?only_passed=false'])(
 
 it.each([
   ['empty_shortlist', 'sin candidatas en la lista corta'],
-  ['shortlist_exhausted', 'lista corta agotada'],
+  ['shortlist_exhausted', 'lista corta agotada (ninguna pasó el Replay)'],
   ['missing_signal_ledger', 'sin registro de señales'],
 ])('shows the milestone terminal reason %s and last rejection', async (reason, label) => {
   begin()
@@ -115,8 +115,7 @@ it.each([
   render(<LLMResultsPanel section="live" />)
   const terminal = await screen.findByTestId('milestone-end-reason')
   expect(terminal).toBeVisible()
-  expect(terminal).toHaveTextContent(new RegExp(label, 'i'))
-  expect(terminal).toHaveTextContent(/bounded_preflight_rejected/i)
+  expect(terminal).toHaveTextContent(`Motivo de fin: ${label} · último rechazo: prevalidación acotada rechazada`)
   expect(screen.queryByText(/old_reason/i)).not.toBeInTheDocument()
 })
 

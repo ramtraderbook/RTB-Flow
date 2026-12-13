@@ -2406,6 +2406,29 @@ def _compat_baseline_env(source: dict[str, str] | None = None) -> dict[str, str]
     return env
 
 
+def _parity_baseline_timeout(args: argparse.Namespace) -> float:
+    """Budget the full inclusive UTC replay window, including preroll."""
+    days = (datetime.fromisoformat(args.date_to).date() - datetime.fromisoformat(args.date_from).date()).days + 1
+    timeout = max(3600, days * 600)
+    override = os.environ.get("RTB_PARITY_BASELINE_TIMEOUT_S")
+    if override is not None:
+        try:
+            value = float(override)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError
+            timeout = value
+        except ValueError:
+            logger.warning("Invalid RTB_PARITY_BASELINE_TIMEOUT_S; using calculated timeout")
+    logger.info("Compat parity baseline timeout: %s seconds (%s UTC replay days)", timeout, days)
+    return timeout
+
+
+def _parity_output_tail(output: bytes | str | None) -> str:
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    return (output or "")[-1000:]
+
+
 def _run_compat_baseline_for_parity(args: argparse.Namespace) -> dict:
     """Run the same CLI in compat mode and return its metrics.json."""
     with tempfile.TemporaryDirectory(prefix="rtb_nautilus_parity_") as tmp_dir:
@@ -2433,10 +2456,20 @@ def _run_compat_baseline_for_parity(args: argparse.Namespace) -> dict:
         if args.use_catalog:
             cmd.append("--use-catalog")
             cmd.extend(["--catalog-dir", args.catalog_dir])
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=3600,
-            env=_compat_baseline_env(),
-        )
+        timeout = _parity_baseline_timeout(args)
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout,
+                env=_compat_baseline_env(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            # subprocess.run kills and waits for the direct child before raising.
+            return {
+                "_parity_baseline_error": "timeout",
+                "timeout_s": timeout,
+                "stdout_tail": _parity_output_tail(exc.stdout),
+                "stderr_tail": _parity_output_tail(exc.stderr),
+            }
         if result.returncode != 0:
             return {
                 "_parity_baseline_error": result.returncode,

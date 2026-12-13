@@ -122,7 +122,7 @@ it.each([
   await selectMilestone({ state: 'VALIDATING', shortlist: [] }, active, showToast)
   await waitFor(() => expect(useGeneratorStore.getState().runId).toBe('opaque'))
   expect(useGeneratorStore.getState()).toMatchObject({ runType: 'milestone', status: 'stopped' })
-  expect(showToast).toHaveBeenCalledWith(expect.stringMatching(/VALIDATING/), 'info')
+  expect(showToast).toHaveBeenCalledWith('Milestone en estado Validación sin terminar sin proceso activo verificable: se muestra como detenido.', 'info')
 })
 
 it.each([

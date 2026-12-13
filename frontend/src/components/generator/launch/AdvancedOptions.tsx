@@ -1,3 +1,4 @@
+import DecimalInput from './DecimalInput'
 import { supportsLLMCritic } from '../../../hooks/useGenerator'
 import { ScreeningGateControls } from '../LaunchReadiness'
 import HelpPopover from '../HelpPopover'
@@ -73,14 +74,14 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       {/* Memoria de runs anteriores */}
       <div style={S.row}>
         <div style={{ ...S.col, flex: 1 }}>
-          <div style={S.label}>MODO DE MEMORIA <HelpPopover label="Ayuda: Modo de memoria"><div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 3 }}>
+          <div style={S.label}><span id="llm-memory-mode-label">MODO DE MEMORIA</span> <HelpPopover label="Ayuda: Modo de memoria"><div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 3 }}>
             {(llm.memory_mode ?? 'off') === 'off' && 'El LLM no recibe contexto de runs anteriores.'}
             {(llm.memory_mode ?? 'off') === 'winners' && `Inyecta hasta ${llm.memory_top_n ?? 5} ganadoras (mejores por PF) como referencia.`}
             {(llm.memory_mode ?? 'off') === 'lessons' && 'Inyecta aprendizajes agregados: arquetipos, triggers y exits con edge histórico.'}
             {(llm.memory_mode ?? 'off') === 'both' && `Lecciones agregadas + hasta ${llm.memory_top_n ?? 5} ganadoras. Máximo contexto.`}
             {' '}El resultado de este run siempre se guarda en memoria si pasa fitness.
           </div></HelpPopover></div>
-          <select
+          <select aria-labelledby="llm-memory-mode-label"
             style={S.select}
             value={llm.memory_mode ?? 'off'}
             onChange={(e) => {
@@ -98,8 +99,8 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
         </div>
         {(llm.memory_mode ?? 'off') !== 'off' && (llm.memory_mode ?? 'off') !== 'lessons' && (
           <div style={{ ...S.col, maxWidth: 150 }}>
-            <div style={S.label}>REFERENCIAS MÁX</div>
-            <input
+            <label id="llm-advanced-referencias-m-x-label" style={S.label}>REFERENCIAS MÁX</label>
+            <input aria-labelledby="llm-advanced-referencias-m-x-label"
               type="number" step={1} min={1} max={20}
               style={S.input}
               title="Cap superior de cuántas estrategias ganadoras inyectar al prompt (las mejores por PF). Si la memoria tiene menos entradas, se inyectan todas. Más alto NO mejora resultados — los LLMs ignoran ejemplos después del 5°-7° por 'lost in the middle'. Rango útil: 3–7."
@@ -150,22 +151,22 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       <div data-testid="fitness-targets-note">Se aplican dos veces: prefiltro en Cribado (aprox.) y aprobación en Replay completo.</div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>MIN PF</div>
-          <input type="number" step={0.1} style={S.input}
+          <label id="llm-advanced-min-pf-label" style={S.label}>MIN PF</label>
+          <DecimalInput aria-labelledby="llm-advanced-min-pf-label"  step={0.1} style={S.input}
             title="Profit Factor mínimo aceptable: suma de ganancias / suma de pérdidas. PF &gt; 1 = rentable. PF &gt; 1.5 = bueno. PF &gt; 2 = excelente. Más alto = más estricto. Recomendado para scalping: 1.3–1.6."
             value={llm.fitness_targets.min_pf}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_pf: +e.target.value } })} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>MAX DD %</div>
-          <input type="number" step={1} style={S.input}
+          <label id="llm-advanced-max-dd-label" style={S.label}>MAX DD %</label>
+          <DecimalInput aria-labelledby="llm-advanced-max-dd-label"  step={1} style={S.input}
             title="Drawdown máximo permitido como porcentaje del capital. Mide la caída máxima desde un pico. Más bajo = más estricto. Recomendado: 10–20%. Un valor muy bajo puede descartar estrategias buenas por un mal período puntual."
             value={llm.fitness_targets.max_dd}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, max_dd: +e.target.value } })} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>MIN TRADES</div>
-          <input type="number" step={5} style={S.input}
+          <label id="llm-advanced-min-trades-label" style={S.label}>MIN TRADES</label>
+          <input aria-labelledby="llm-advanced-min-trades-label" type="number" step={5} style={S.input}
             title="Número mínimo de operaciones que la estrategia debe ejecutar en el período de backtest. Evita aprobar estrategias con muy pocas muestras (no estadísticamente significativas). Recomendado: 30–100 según el rango de fechas."
             value={llm.fitness_targets.min_trades}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_trades: +e.target.value } })} />
@@ -173,22 +174,22 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       </div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>MIN WR %</div>
-          <input type="number" step={1} style={S.input}
+          <label id="llm-advanced-min-wr-label" style={S.label}>MIN WR %</label>
+          <DecimalInput aria-labelledby="llm-advanced-min-wr-label"  step={1} style={S.input}
             title="Win rate mínimo: porcentaje de trades que cierran en ganancia. Más alto = más estricto. Ojo: un WR alto no implica rentabilidad si el avg loss es mucho mayor que el avg win. Recomendado: 40–55% para scalping con R:R ≥ 1.5."
             value={llm.fitness_targets.min_win_rate}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_win_rate: +e.target.value } })} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>MAX CONSEC</div>
-          <input type="number" style={S.input}
+          <label id="llm-advanced-max-consec-label" style={S.label}>MAX CONSEC</label>
+          <input aria-labelledby="llm-advanced-max-consec-label" type="number" style={S.input}
             title="Máximo de pérdidas consecutivas permitidas. Controla el riesgo psicológico y de drawdown en rachas malas. Más bajo = más estricto. Recomendado: 5–8. Valores muy bajos pueden descartar estrategias rentables por rachas normales."
             value={llm.fitness_targets.max_consec_loss}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, max_consec_loss: +e.target.value } })} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>MAX STAG %</div>
-          <input type="number" step={5} min={0} max={100} style={S.input}
+          <label id="llm-advanced-max-stag-label" style={S.label}>MAX STAG %</label>
+          <DecimalInput aria-labelledby="llm-advanced-max-stag-label"  step={5} min={0} max={100} style={S.input}
             title="Porcentaje máximo de observaciones de equity sin nuevos máximos (incluye cierres parciales). No es tiempo transcurrido. 100 desactiva el filtro."
             value={llm.fitness_targets.max_stagnation ?? 100}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, max_stagnation: +e.target.value } })} />
@@ -196,19 +197,19 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       </div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>MIN AVG PNL $</div>
+          <label id="llm-advanced-min-avg-pnl-label" style={S.label}>MIN AVG PNL $</label>
           <label><input type="checkbox" aria-label="Activar filtro de PnL promedio"
             checked={llm.fitness_targets.min_avg_pnl_enabled !== false}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_avg_pnl_enabled: e.target.checked } })} /> Activar</label>
-          <input type="number" step={0.1} style={S.input}
+          <DecimalInput aria-labelledby="llm-advanced-min-avg-pnl-label" step={0.1} style={S.input}
             title="PnL promedio mínimo por trade en USD. Usá Activar para habilitar el filtro; 0 exige un promedio no perdedor, no lo desactiva."
             disabled={llm.fitness_targets.min_avg_pnl_enabled === false}
             value={llm.fitness_targets.min_avg_pnl ?? 0}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_avg_pnl: +e.target.value } })} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>MIN PAYOUT</div>
-          <input type="number" step={0.1} min={0} style={S.input}
+          <label id="llm-advanced-min-payout-label" style={S.label}>MIN PAYOUT</label>
+          <DecimalInput aria-labelledby="llm-advanced-min-payout-label"  step={0.1} min={0} style={S.input}
             title="Ratio avg_win / avg_loss mínimo. Mide cuánto gana un trade ganador en relación a cuánto pierde un trade perdedor. Payout &gt; 1 = gano más de lo que pierdo en promedio. Poner 0 para desactivar. Recomendado: 1.2–1.8 para scalping."
             value={llm.fitness_targets.min_payout ?? 0}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_payout: +e.target.value } })} />
@@ -246,29 +247,29 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       </div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>SL MIN %</div>
-          <input type="number" step={0.1} min={0.1} style={S.input}
+          <label id="llm-advanced-sl-min-label" style={S.label}>SL MIN %</label>
+          <DecimalInput aria-labelledby="llm-advanced-sl-min-label"  step={0.1} min={0.1} style={S.input}
             title="Stop loss mínimo permitido para el LLM. Más bajo = trades más ajustados; demasiado bajo aumenta stop-outs por ruido."
             value={exitRange('sl_range', [0.3, 1.5], 'sl_range_pct')[0]}
             onChange={(e) => setExitRangeValue('sl_range', 0, e.target.value, [0.3, 1.5], 'sl_range_pct')} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>SL MAX %</div>
-          <input type="number" step={0.1} min={0.1} style={S.input}
+          <label id="llm-advanced-sl-max-label" style={S.label}>SL MAX %</label>
+          <DecimalInput aria-labelledby="llm-advanced-sl-max-label"  step={0.1} min={0.1} style={S.input}
             title="Stop loss máximo permitido para el LLM. Default 1.5% para no matar setups por ruido en fast mode."
             value={exitRange('sl_range', [0.3, 1.5], 'sl_range_pct')[1]}
             onChange={(e) => setExitRangeValue('sl_range', 1, e.target.value, [0.3, 1.5], 'sl_range_pct')} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>TP1 RR MIN</div>
-          <input type="number" step={0.1} min={1} style={S.input}
+          <label id="llm-advanced-tp1-rr-min-label" style={S.label}>TP1 RR MIN</label>
+          <DecimalInput aria-labelledby="llm-advanced-tp1-rr-min-label"  step={0.1} min={1} style={S.input}
             title="RR mínimo para TP1. Default 2.0: evita estrategias con edge aparente que no sobreviven fees/slippage."
             value={exitRange('tp1_range', [2.0, 3.5], 'tp_rr_range')[0]}
             onChange={(e) => setExitRangeValue('tp1_range', 0, e.target.value, [2.0, 3.5], 'tp_rr_range')} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>TP1 RR MAX</div>
-          <input type="number" step={0.1} min={1} style={S.input}
+          <label id="llm-advanced-tp1-rr-max-label" style={S.label}>TP1 RR MAX</label>
+          <DecimalInput aria-labelledby="llm-advanced-tp1-rr-max-label"  step={0.1} min={1} style={S.input}
             title="RR máximo para TP1. Default 3.5: permite buscar trades con recorrido sin exigir objetivos imposibles."
             value={exitRange('tp1_range', [2.0, 3.5], 'tp_rr_range')[1]}
             onChange={(e) => setExitRangeValue('tp1_range', 1, e.target.value, [2.0, 3.5], 'tp_rr_range')} />
@@ -276,29 +277,29 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       </div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>TP2 RR MIN</div>
-          <input type="number" step={0.1} min={1} style={S.input}
+          <label id="llm-advanced-tp2-rr-min-label" style={S.label}>TP2 RR MIN</label>
+          <DecimalInput aria-labelledby="llm-advanced-tp2-rr-min-label"  step={0.1} min={1} style={S.input}
             title="RR mínimo para TP2 si el LLM propone segundo objetivo."
             value={exitRange('tp2_range', [3.0, 5.0])[0]}
             onChange={(e) => setExitRangeValue('tp2_range', 0, e.target.value, [3.0, 5.0])} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>TP2 RR MAX</div>
-          <input type="number" step={0.1} min={1} style={S.input}
+          <label id="llm-advanced-tp2-rr-max-label" style={S.label}>TP2 RR MAX</label>
+          <DecimalInput aria-labelledby="llm-advanced-tp2-rr-max-label"  step={0.1} min={1} style={S.input}
             title="RR máximo para TP2."
             value={exitRange('tp2_range', [3.0, 5.0])[1]}
             onChange={(e) => setExitRangeValue('tp2_range', 1, e.target.value, [3.0, 5.0])} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>MAX HOLD MIN S</div>
-          <input type="number" step={300} min={300} style={S.input}
+          <label id="llm-advanced-max-hold-min-s-label" style={S.label}>MAX HOLD MIN S</label>
+          <input aria-labelledby="llm-advanced-max-hold-min-s-label" type="number" step={300} min={300} style={S.input}
             title="Tiempo mínimo permitido para max_hold_seconds. 7200s = 2h."
             value={exitRange('max_hold_range', [7200, 28800], 'max_hold_seconds')[0]}
             onChange={(e) => setExitRangeValue('max_hold_range', 0, e.target.value, [7200, 28800], 'max_hold_seconds')} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>MAX HOLD MAX S</div>
-          <input type="number" step={300} min={300} style={S.input}
+          <label id="llm-advanced-max-hold-max-s-label" style={S.label}>MAX HOLD MAX S</label>
+          <input aria-labelledby="llm-advanced-max-hold-max-s-label" type="number" step={300} min={300} style={S.input}
             title="Tiempo máximo permitido para max_hold_seconds. 28800s = 8h. Default midpoint ≈ 14400s (4h)."
             value={exitRange('max_hold_range', [7200, 28800], 'max_hold_seconds')[1]}
             onChange={(e) => setExitRangeValue('max_hold_range', 1, e.target.value, [7200, 28800], 'max_hold_seconds')} />
@@ -306,15 +307,15 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       </div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>TP1 CLOSE %</div>
-          <input type="number" step={5} min={1} max={100} style={S.input}
+          <label id="llm-advanced-tp1-close-label" style={S.label}>TP1 CLOSE %</label>
+          <DecimalInput aria-labelledby="llm-advanced-tp1-close-label"  step={5} min={1} max={100} style={S.input}
             title="Porcentaje cerrado en TP1. Default 100% para evitar trailing/fees extra durante exploración."
             value={exitRange('tp1_close_range', [100, 100])[0]}
             onChange={(e) => setExitConstraints({ tp1_close_range: [Number(e.target.value), Number(e.target.value)] })} />
         </div>
         <div style={S.col}>
-          <div style={S.label}>TRAILING</div>
-          <select style={S.select}
+          <label id="llm-advanced-trailing-label" style={S.label}>TRAILING</label>
+          <select aria-labelledby="llm-advanced-trailing-label" style={S.select}
             title="Tipos de trailing permitidos. Breakeven es el default más conservador; none desactiva trailing."
             value={(exitConstraints.trailing_types || ['breakeven'])[0] || 'none'}
             onChange={(e) => setExitConstraints({ trailing_types: e.target.value === 'none' ? [] : [e.target.value] })}>
@@ -323,8 +324,8 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
           </select>
         </div>
         <div style={S.col}>
-          <div style={S.label}>CTX INVALIDATION</div>
-          <select style={S.select}
+          <label id="llm-advanced-ctx-invalidation-label" style={S.label}>CTX INVALIDATION</label>
+          <select aria-labelledby="llm-advanced-ctx-invalidation-label" style={S.select}
             title="Para scalping/intraday default deny: el contexto no debe cerrar prematuramente trades del trigger."
             value={exitConstraints.context_invalidation || 'deny'}
             onChange={(e) => setExitConstraints({ context_invalidation: e.target.value })}>
@@ -334,8 +335,8 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
           </select>
         </div>
         <div style={S.col}>
-          <div style={S.label}>EXHAUSTION EXIT</div>
-          <select style={S.select}
+          <label id="llm-advanced-exhaustion-exit-label" style={S.label}>EXHAUSTION EXIT</label>
+          <select aria-labelledby="llm-advanced-exhaustion-exit-label" style={S.select}
             title="Default deny durante exploración: evita que salidas por agotamiento cierren setups antes de medir edge base."
             value={exitConstraints.exit_on_exhaustion || 'deny'}
             onChange={(e) => setExitConstraints({ exit_on_exhaustion: e.target.value })}>
@@ -354,15 +355,15 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       <div style={S.section}>BACKTEST CAPITAL</div>
       <div style={S.row}>
         <div style={{ ...S.col, maxWidth: 120 }}>
-          <div style={S.label}>CAPITAL USDT</div>
-          <input type="number" step={100} style={S.input}
+          <label id="llm-advanced-capital-usdt-label" style={S.label}>CAPITAL USDT</label>
+          <DecimalInput aria-labelledby="llm-advanced-capital-usdt-label"  step={100} style={S.input}
             aria-label="Capital LLM"
             value={llm.initial_capital}
             onChange={(e) => setLLMConfig({ initial_capital: +e.target.value })} />
         </div>
         <div style={{ ...S.col, maxWidth: 80 }}>
-          <div style={S.label}>LEVERAGE</div>
-          <input type="number" min={1} max={50} style={S.input}
+          <label id="llm-advanced-leverage-label" style={S.label}>LEVERAGE</label>
+          <input aria-labelledby="llm-advanced-leverage-label" type="number" min={1} max={50} style={S.input}
             aria-label="Apalancamiento LLM"
             value={llm.leverage}
             onChange={(e) => setLLMConfig({ leverage: +e.target.value })} />
@@ -379,8 +380,8 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       <div style={S.section}>CONTROL DE RUN</div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>MAX ITERACIONES</div>
-          <input
+          <label id="llm-advanced-max-iteraciones-label" style={S.label}>MAX ITERACIONES</label>
+          <input aria-labelledby="llm-advanced-max-iteraciones-label"
             type="number" step={5} min={1}
             style={S.input}
             title="Número máximo de estrategias que el LLM va a generar y backtestar en este run. Más alto = más tiempo y costo. Rango típico: 20–100. El run para antes si se alcanza TARGET PASADAS o se agota el budget."
@@ -389,8 +390,8 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
           />
         </div>
         <div style={S.col}>
-          <div style={S.label}>TARGET PASADAS</div>
-          <input
+          <label id="llm-advanced-target-pasadas-label" style={S.label}>TARGET PASADAS</label>
+          <input aria-labelledby="llm-advanced-target-pasadas-label"
             type="number" step={1} min={1}
             style={S.input}
             title="Cuántas estrategias deben pasar todos los fitness targets para dar el run por exitoso y detenerlo automáticamente. Más bajo = termina antes. Ejemplo: 3 significa &quot;encontrá 3 estrategias buenas y pará&quot;."
@@ -401,8 +402,8 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       </div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>MAX FALLOS CONSEC</div>
-          <input
+          <label id="llm-advanced-max-fallos-consec-label" style={S.label}>MAX FALLOS CONSEC</label>
+          <input aria-labelledby="llm-advanced-max-fallos-consec-label"
             type="number" step={1} min={1}
             style={S.input}
             title="Número máximo de fallos consecutivos (YAML inválido, backtest sin trades, error de parsing) antes de abortar el run. Evita gastar budget si el LLM está generando basura. Recomendado: 3–5."
@@ -411,8 +412,8 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
           />
         </div>
         <div style={S.col}>
-          <div style={S.label}>PATIENCE (iter)</div>
-          <input
+          <label id="llm-advanced-patience-iter-label" style={S.label}>PATIENCE (iter)</label>
+          <input aria-labelledby="llm-advanced-patience-iter-label"
             type="number" step={1} min={1}
             style={S.input}
             title="Iteraciones sin mejora del mejor fitness score antes de abortar el run por estancamiento. Más alto = más tolerante al estancamiento. Recomendado: 10–20. Poner 0 o un número alto para desactivar."
@@ -443,9 +444,9 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
         </div>
         {llm.temperature_override && (
           <div style={{ ...S.col, maxWidth: 130 }}>
-            <div style={S.label}>TEMPERATURA</div>
-            <input
-              type="number" step={0.1} min={0} max={1}
+            <label id="llm-advanced-temperatura-label" style={S.label}>TEMPERATURA</label>
+            <DecimalInput aria-labelledby="llm-advanced-temperatura-label"
+               step={0.1} min={0} max={1}
               style={S.input}
               title="Rango seguro [0.0, 1.0] compatible con todos los modelos. 0.0 = determinista; 0.7 = creativo; 1.0 = máxima diversidad."
               value={llm.temperature}

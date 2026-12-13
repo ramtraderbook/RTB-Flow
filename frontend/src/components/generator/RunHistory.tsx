@@ -3,6 +3,7 @@ import HelpPopover from './HelpPopover'
 import { fetchCapabilities } from '../../utils/runCapabilities'
 import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 
+import { milestoneReasonLabel, resolveRunStatus } from './runStatus'
 import './RunHistory.css'
 
 const TYPE_BADGE_META: Record<string, any> = {
@@ -72,7 +73,7 @@ async function isLiveMilestone(runId: string): Promise<boolean> {
 }
 
 export default function RunHistory({ embedded = false, onViewQuality }: { embedded?: boolean; onViewQuality?: () => void } = {}) {
-  const { runHistory, llmHistory, selectedRunId, loadHistory, loadRun, deleteRun, selectLLMRun } = useGeneratorStore()
+  const { runHistory, llmHistory, selectedRunId, runId, status, loadHistory, loadRun, deleteRun, selectLLMRun } = useGeneratorStore()
   const [open, setOpen] = useState(false)
   const [histTab, setHistTab] = useState('all')
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
@@ -94,8 +95,9 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
   const selectedRows = compared.map(id => { const run = (runHistory || []).find(item => item.run_id === id); return run ? enriched(run) : (llmHistory || []).find(item => item.run_id === id) }).filter(Boolean)
   const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('es-AR') : '—'
   const type = (run: any) => run.run_type === 'milestone' || run.lane === 'milestone' ? 'LLM · milestone' : getTypeMeta(run).label
-  const statusLabel = (run: any) => ({ VALIDATED: 'Validada', COMPLETED_NO_VALIDATED_CANDIDATE: 'Sin candidata validada', FAILED: 'Rechazada', completed: 'Completada', started: 'En curso', in_progress: 'En curso', running: 'En curso', generating: 'En curso', backtesting: 'En curso', GENERATING: 'En curso', SHORTLISTED: 'En curso', VALIDATING: 'En curso', paused: 'Pausada', stopped: 'Detenida', error: 'Fallida', failed: 'Fallida' }[displayState(run)] || displayState(run) || '—')
-  const statusClass = (run: any) => ['VALIDATED', 'completed'].includes(run.milestone_state || run.status) ? 'success' : ['FAILED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'error', 'failed'].includes(run.milestone_state || run.status) ? 'loss' : 'neutral'
+  const resolved = (run: any) => resolveRunStatus({ ...run, active: run.run_id === runId && ['started', 'generating', 'backtesting', 'paused', 'running'].includes(status) })
+  const statusLabel = (run: any) => resolved(run).label
+  const statusClass = (run: any) => ({ positive: 'success', negative: 'loss', warning: 'loss', info: 'neutral', neutral: 'neutral' })[resolved(run).tone]
   const fields: [string, (run: any) => string][] = [
     ['Tipo', type], ['Proveedor / modelo', run => [run.provider, run.model].filter(Boolean).join(' / ') || '—'],
     ['Inicio', run => fmtDate(run.created_at)], ['Fin', run => fmtDate(run.completed_at)],
@@ -135,7 +137,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
           // Un milestone no terminal sin proceso vivo no debe bloquear la UI como "en curso".
           if (token !== selection.current || busy()) return
           status = 'stopped'
-          useGeneratorStore.getState().showToast?.(`Milestone en estado ${milestone.state} sin proceso activo verificable: se muestra como detenido.`, 'info')
+          useGeneratorStore.getState().showToast?.(`Milestone en estado ${resolveRunStatus({ state: milestone.state, active: false }).label} sin proceso activo verificable: se muestra como detenido.`, 'info')
         }
         if (token !== selection.current || busy()) return
         const rows = projectMilestoneResults(milestone.shortlist)
@@ -168,7 +170,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
       {(embedded || open) && <>
         <div className="gen-history-controls">
           {['all', 'auto', 'llm'].map(value => <button key={value} aria-pressed={histTab === value} onClick={() => setHistTab(value)}>{value === 'all' ? 'Todos' : value.toUpperCase()}</button>)}
-          <label>Estado <select value={stateFilter} onChange={event => setStateFilter(event.target.value)}><option value="all">Todos</option>{Array.from(new Set(rows.map(displayState).filter(Boolean))).map((state: string) => <option key={state} value={state}>{statusLabel({ status: state })}</option>)}</select></label>
+          <label>Estado <select value={stateFilter} onChange={event => setStateFilter(event.target.value)}><option value="all">Todos</option>{Array.from(new Set(rows.map(displayState).filter(Boolean))).map((state: string) => <option key={state} value={state}>{statusLabel(rows.find(run => displayState(run) === state) ?? { status: state })}</option>)}</select></label>
           <label>Carril <select value={laneFilter} onChange={event => setLaneFilter(event.target.value)}><option value="all">Todos</option>{Array.from(new Set(rows.map(run => run.lane).filter(Boolean))).map((lane: string) => <option key={lane} value={lane}>{lane}</option>)}</select></label>
           <label>Buscar <input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="Run, modelo o carril" /></label>
           <button onClick={() => histTab === 'llm' ? useGeneratorStore.getState().loadLLMHistory() : loadHistory()}>Recargar</button>
@@ -180,7 +182,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
             <td><input type="checkbox" aria-label={`Comparar ${run.run_id}`} checked={compared.includes(run.run_id)} disabled={!compared.includes(run.run_id) && compared.length >= 4} onClick={event => event.stopPropagation()} onChange={event => { const checked = event.target.checked; setShowComparison(true); setCompared(ids => checked ? [...ids, run.run_id] : ids.filter(id => id !== run.run_id)) }} /></td>
             <td><button className="gen-history-link" onClick={event => { event.stopPropagation(); handleLoad(run) }}>{run.run_id}</button>{run.run_type === 'llm' && run.iters_passed != null && run.iters_total != null && <small>{number(run.iters_passed)}/{number(run.iters_total)} candidatas de Cribado · aprox.</small>}{run.run_type !== 'llm' && <small>Modo: {run.mode?.toUpperCase() || '—'} | {number(run.total_passed)}/{number(run.total_tested)} pasaron · aprox.</small>}</td>
             <td>{type(run)}</td><td>{run.lane || '—'}</td><td>{[run.provider, run.model].filter(Boolean).join(' / ') || '—'}</td>
-            <td><span title={run.terminal_reason || undefined} className={`gen-history-status-${statusClass(run)}`}>{statusLabel(run)}</span></td>
+            <td><span title={run.terminal_reason ? milestoneReasonLabel(run.terminal_reason) : undefined} className={`gen-history-status-${statusClass(run)}`}>{statusLabel(run)}</span></td>
             <td>{fields[5][1](run)}</td>
             <td><StageCounts run={run} /></td>
             <td>{number(run.validated_count)}</td><td>{number(run.total_cost_usd)}</td><td>{fmtElapsed(run.elapsed_seconds)}</td><td>{fmtDate(run.created_at)}</td>

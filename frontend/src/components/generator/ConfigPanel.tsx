@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { Fragment, useState, useEffect } from 'react'
 import { DEFAULT_CONFIG, useGeneratorStore } from '../../hooks/useGenerator'
 import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/generatorSound'
 import { clampRangePair } from '../../utils/rangeHelpers'
@@ -469,14 +469,15 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
   const { config, status, loading, setConfig, setCombinator, startRun, stopRun, pauseRun, resumeRun } =
     useGeneratorStore()
   const startLLMRun = useGeneratorStore((s) => s.startLLMRun)
-  const runType = useGeneratorStore((s) => s.runType)
   const llmPreflight = useGeneratorStore((s) => s.llmPreflight)
+  const runType = useGeneratorStore((s) => s.runType)
 
   const [localTab, setLocalTab] = useState<'auto' | 'llm'>('auto')
   const activeTab = mode ?? localTab
   const setActiveTab = (next: 'auto' | 'llm') => { setLocalTab(next); onModeChange?.(next) }
   const [showAdvanced, setShowAdvanced] = useState(true)
   const [autoReviewed, setAutoReviewed] = useState(false)
+  const [fidelityStatus, setFidelityStatus] = useState('')
 
   const c = config.combinator
   const isRunning = status === 'started' || status === 'generating' || status === 'backtesting' || status === 'paused'
@@ -556,7 +557,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
         <div className="gen-auto-column">
           <UniverseSection count={autoCount('universe')} c={c} setCombinator={setCombinator} handleModuleToggle={handleModuleToggle} hasRequiredModules={hasRequiredModules} S={S} />
           <MarketSection count={autoCount('market')} c={c} setCombinator={setCombinator} S={S} ChipSelect={ChipSelect} TF_OPTIONS={TF_OPTIONS} MM_OPTIONS={MM_OPTIONS} />
-          <section className="gen-form-section" aria-label="Resumen de la búsqueda"><h2>Resumen de la búsqueda</h2><p>Universo: {c.modules.join(' · ')} · {formatAutoValue(c.num_indicators)} indicadores</p><p>Dirección: {c.direction} · Timeframes: {c.timeframes.join(' · ')}</p><p>Mercado: {c.allowed_market_modes.join(' · ')}</p><p>Salidas: SL {formatAutoValue(c.sl_range)} % · {c.tp_type} · TP1 {formatAutoValue(c.tp1_range)} · TP2 {formatAutoValue(c.tp2_range)} · hold {formatAutoValue(c.max_hold_range)} s · trailing {c.trailing_enabled ? c.trailing_type : 'OFF'}</p><p>Tamaño: {c.sizing_mode === 'fixed_usd' ? `${formatAutoValue(c.fixed_usd_amount)} USDT` : `Base ${formatAutoValue(c.base_pct)} % · extra ${formatAutoValue(c.per_extra_optional)} % · máx. ${formatAutoValue(c.max_pct)} %`}</p><p>Ventana: {config.date_from} → {config.date_to}</p><p>Filtros: PF ≥ {formatAutoValue(config.min_profit_factor)} · DD ≤ {formatAutoValue(config.max_drawdown_pct)} % · trades ≥ {formatAutoValue(config.min_trades)} · WR ≥ {formatAutoValue(config.min_win_rate)} %</p></section>
+          <section className="gen-form-section" aria-label="Resumen de la búsqueda"><h2>Resumen de la búsqueda</h2><p>Universo: {c.modules.join(' · ')} · {formatAutoValue(c.num_indicators)} indicadores</p><p>Dirección: {c.direction} · Timeframes: {c.timeframes.map((tf, index) => <Fragment key={tf}>{index > 0 && ' · '}<span style={{ color: `var(--tf-${tf === '1m' || tf === '3m' ? '5m' : tf.toLowerCase()})` }}>{tf}</span></Fragment>)}</p><p>Mercado: {c.allowed_market_modes.join(' · ')}</p><p>Salidas: SL {formatAutoValue(c.sl_range)} % · {c.tp_type} · TP1 {formatAutoValue(c.tp1_range)} · TP2 {formatAutoValue(c.tp2_range)} · hold {formatAutoValue(c.max_hold_range)} s · trailing {c.trailing_enabled ? c.trailing_type : 'OFF'}</p><p>Tamaño: {c.sizing_mode === 'fixed_usd' ? `${formatAutoValue(c.fixed_usd_amount)} USDT` : `Base ${formatAutoValue(c.base_pct)} % · extra ${formatAutoValue(c.per_extra_optional)} % · máx. ${formatAutoValue(c.max_pct)} %`}</p><p>Ventana: {config.date_from} → {config.date_to}</p><p>Filtros: PF ≥ {formatAutoValue(config.min_profit_factor)} · DD ≤ {formatAutoValue(config.max_drawdown_pct)} % · trades ≥ {formatAutoValue(config.min_trades)} · WR ≥ {formatAutoValue(config.min_win_rate)} %</p></section>
         </div><div className="gen-auto-column">
           <NotificationSection count={autoCount('notification')} config={config} setConfig={setConfig} SoundNotificationControl={SoundNotificationControl} />
           <ExitsSection count={autoCount('exits')} c={c} setCombinator={setCombinator} S={S} Toggle={Toggle} />
@@ -573,7 +574,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
 
       </div><aside className="gen-launch-review" aria-label="Revisión previa">
       <h2>Revisión previa</h2>
-      {activeTab === 'llm' ? <><LLMLaunchPreflight />
+      {activeTab === 'llm' ? <><LLMLaunchPreflight onFidelityStatusChange={setFidelityStatus} />
         <section className="gen-rail-summary" aria-label="Resumen de lanzamiento">
           <h3>Ventanas {llmPreflight && <HelpPopover label="Ayuda: Ventanas de revisión"><p>Ventanas de la última revisión; pueden no corresponder a la configuración actual.</p></HelpPopover>}</h3>
           {llmPreflight && <p>Ventanas revisadas: pueden no corresponder a la configuración actual.</p>}
@@ -635,9 +636,9 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
       ) : (
         <button
           className="gen-launch-primary"
-          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && llmBriefMissing))}
+          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || fidelityStatus === 'refreshing' || fidelityStatus === 'failed')))}
           onClick={handleRun}
-          disabled={loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && llmBriefMissing)}
+          disabled={loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || fidelityStatus === 'refreshing' || fidelityStatus === 'failed'))}
         >
           {loading
             ? '...'

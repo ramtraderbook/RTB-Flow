@@ -28,9 +28,6 @@
 .llm-quality-board { display:grid; gap:12px; }
 .llm-page-quality-board { display:grid; grid-template-columns:minmax(0,2fr) minmax(280px,1fr); gap:12px; align-items:start; }
 .llm-page-quality-board > div { min-width:0; }
-.gen-theme .llm-results-board .gen-results-card:has(> .candidate-detail) { display:grid; grid-template-columns:minmax(0,1fr) minmax(300px, 30%); gap:10px; }
-.gen-theme .llm-results-board .gen-results-card:has(> .candidate-detail) > :is(h2,p,.gen-results-filters) { grid-column:1 / -1; }
-.gen-theme .llm-results-board .candidate-detail { grid-column:2; grid-row:4 / span 2; overflow:auto; max-height:60vh; }
 @media (max-width:1000px) { .llm-page-quality-board { grid-template-columns:1fr; } }
 .gen-theme.gen-shell-wrapper { box-sizing:border-box; padding:8px 12px; }
 .llm-results-summary { display:flex; flex-wrap:wrap; gap:16px; padding:10px 12px; background:var(--color-panel); border:1px solid var(--color-border-row); border-radius:var(--radius-panel); font-size:12px; }
@@ -46,9 +43,19 @@
 .llm-results-master > div:not([hidden]):not([role=tablist]) { flex:1; min-height:0; }
 .llm-results-master > .llm-results-internal-scroll { flex:1 1 0; min-height:0; overflow:auto; }
 .gen-theme .llm-results-board .gen-results-card { height:100%; min-height:0; display:grid; grid-template-columns:minmax(0,1fr) minmax(280px,30%); grid-template-rows:auto auto auto minmax(0,1fr); gap:8px; }
+.gen-theme .llm-results-board .gen-results-card-empty { height:auto; grid-template-rows:auto auto auto auto; }
 .gen-theme .llm-results-board .gen-results-card > :is(h2,p,.gen-results-filters) { grid-column:1; margin:0; }
 .gen-theme .llm-results-board .gen-results-scroll { grid-column:1; overflow:auto; min-height:0; }
-.gen-theme .llm-results-board .gen-results-card:has(> .candidate-detail) > .candidate-detail,.gen-theme .llm-results-board .candidate-detail,.llm-results-preview { grid-column:2; grid-row:1 / span 4; overflow:auto; max-height:none; padding:12px; border:1px solid var(--color-border-row); border-radius:var(--radius-panel); color:var(--color-text-secondary); }
+.gen-theme .llm-results-board .llm-results-preview { grid-column:2; grid-row:1 / span 4; min-height:0; min-width:0; overflow:auto; padding:12px; border:1px solid var(--color-border-row); border-radius:var(--radius-panel); color:var(--color-text-secondary); }
+.gen-theme .llm-results-board .llm-results-preview-empty { align-self:start; }
+.gen-theme .llm-results-board .llm-results-preview .candidate-detail-grid { display:block; max-height:none; }
+.gen-theme .llm-results-board .llm-results-preview .candidate-detail-left, .gen-theme .llm-results-board .llm-results-preview .candidate-detail-right { overflow:visible; max-height:none; }
+.gen-theme .llm-results-board .llm-results-preview .candidate-detail-right { margin-top:12px; }
+.gen-theme .llm-results-board .gen-results-table :is(th,td).gen-results-sticky-identity, .gen-theme .llm-results-board .gen-results-table :is(th,td).gen-results-sticky-actions { position:sticky; z-index:1; background:var(--color-panel); }
+.gen-theme .llm-results-board .gen-results-table .gen-results-sticky-identity { left:0; box-shadow:1px 0 var(--color-border-row); }
+.gen-theme .llm-results-board .gen-results-table .gen-results-sticky-actions { right:0; box-shadow:-1px 0 var(--color-border-row); }
+.gen-theme .llm-results-board .gen-results-table th.gen-results-sticky-identity, .gen-theme .llm-results-board .gen-results-table th.gen-results-sticky-actions { z-index:2; background:var(--color-surface-2); }
+.llm-results-master > .llm-results-internal-scroll:has(.llm-iterations-empty), .llm-results-master > .llm-results-internal-scroll[aria-label="Iteraciones de resultados"]:has(> p) { flex:0 0 auto; }
 .llm-results-workspace > .llm-results-master > .gen-quality-card { padding:6px 10px; font-size:11px; }
 .llm-results-workspace > .llm-results-master > .gen-quality-card > div { display:inline-block; margin-right:16px; }
 .llm-quality-notice { padding:12px; margin-bottom:12px; min-height:100px; background:var(--color-panel); border:1px solid var(--color-border-row); border-radius:var(--radius-panel); }

@@ -1,5 +1,6 @@
 import { formatNumber } from '../../../utils/format'
 import { formatElapsed, terminalElapsed } from '../live/LiveKpis'
+import { resolveRunStatus } from '../runStatus'
 
 type Props = { mode: 'auto' | 'milestone' | 'llm'; status?: string; run?: any; funnel?: any }
 const value = (v: any) => v == null ? 'no disponible' : String(v)
@@ -12,7 +13,8 @@ const windowLabel = (window: any) => {
 export default function ResultsSummary({ mode, status, run, funnel }: Props) {
   const data = run || {}
   const milestone = mode === 'milestone'
-  const active = ['started', 'generating', 'backtesting', 'paused'].includes(status || '') || ['GENERATING', 'SHORTLISTED', 'DISPATCHING', 'VALIDATING'].includes(data.state)
+  const resolved = resolveRunStatus({ ...data, status: status ?? data.status })
+  const active = mode === 'auto' ? ['started', 'generating', 'backtesting', 'paused'].includes(status || '') : resolved.tone === 'info' || resolved.label === 'Pausada'
   const title = active ? 'Corrida en curso' : milestone
     ? data.state === 'VALIDATED' ? 'Una candidata validada en Replay'
       : data.state === 'COMPLETED_NO_VALIDATED_CANDIDATE' ? 'Sin candidata validada'
@@ -26,10 +28,8 @@ export default function ResultsSummary({ mode, status, run, funnel }: Props) {
   const elapsed = terminalElapsed(data) ?? (typeof data.elapsed_seconds === 'number' ? data.elapsed_seconds : null)
   const cost = typeof data.total_cost_usd === 'number' ? `${formatNumber(data.total_cost_usd, 2)} USD` : 'no disponible'
   const design = data.design_window ?? (mode === 'auto' ? data : null)
-  const terminalLabels: Record<string, string> = { VALIDATED: 'Validada', REJECTED: 'Rechazada', COMPLETED_NO_VALIDATED_CANDIDATE: 'Sin candidata validada', FAILED: 'Fallida', STOPPED: 'Detenida', CANCELLED: 'Detenida' }
-  const terminal = terminalLabels[data.state]
   const reason = data.terminal_reason
-  const ending = terminal ? `${terminal}${reason ? ` · ${reason}` : ''}` : value(reason)
+  const ending = `${resolved.label}${reason ? ` · ${reason}` : ''}`
   if (mode === 'auto') {
     const missing = 'Sin datos · requiere backend'
     const actualWindow = data.config ?? data

@@ -6,8 +6,8 @@ export default function WindowSection({ config, setConfig, dataRange, report, S 
       <div style={S.section}>RANGO DE BACKTEST</div>
       <div style={S.row}>
         <div style={S.col}>
-          <div style={S.label}>FECHA DESDE</div>
-          <input
+          <label id="llm-window-fecha-desde-label" style={S.label}>FECHA DESDE</label>
+          <input aria-labelledby="llm-window-fecha-desde-label"
             type="date"
             style={S.input}
             aria-label="Fecha desde LLM"
@@ -19,8 +19,8 @@ export default function WindowSection({ config, setConfig, dataRange, report, S 
           <output className="gen-iso-date">{config.date_from}</output>
         </div>
         <div style={S.col}>
-          <div style={S.label}>FECHA HASTA</div>
-          <input
+          <label id="llm-window-fecha-hasta-label" style={S.label}>FECHA HASTA</label>
+          <input aria-labelledby="llm-window-fecha-hasta-label"
             type="date"
             style={S.input}
             aria-label="Fecha hasta LLM"

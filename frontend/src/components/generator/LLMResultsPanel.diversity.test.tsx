@@ -15,6 +15,7 @@ it('shows persisted mechanism diversity in milestone results without the quality
   vi.stubGlobal('fetch', fetcher)
   render(<LLMResultsPanel section="results" />)
   const block = await screen.findByRole('region', { name: 'Diversidad de mecanismos' })
+  expect(within(block).getByRole('heading', { name: 'Diversidad de mecanismos', level: 2 })).toBeVisible()
   expect(within(block).getByText(/Mecanismos distintos: 2/)).toBeVisible()
   expect(within(block).getByText(/Indicadores distintos: 4/)).toBeVisible()
   expect(block.closest('.llm-results-workspace')).toBeTruthy()
