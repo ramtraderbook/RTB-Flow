@@ -68,6 +68,13 @@ describe('FleetPage', () => {
     vi.restoreAllMocks()
   })
 
+  it('uses Neural chrome tokens for the heading and node card', () => {
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [RUNNING_NODE] }))
+    render(<FleetPage />)
+    expect(screen.getByText('FLEET CONTROL').getAttribute('style')).toContain('var(--color-text)')
+    expect(screen.getByTestId('fleet-node-row').getAttribute('style')).toContain('var(--color-border)')
+  })
+
   it('shows a loading message while isLoading is true', () => {
     vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ isLoading: true }))
     render(<FleetPage />)

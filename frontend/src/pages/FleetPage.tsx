@@ -27,14 +27,14 @@ import useFleetState, { type FleetNode } from '../hooks/useFleetState'
 // ── Shared styles (mirrors SessionSelector CARD/LABEL) ──────────────────────
 
 const CARD = {
-  background: '#0d1320',
+  background: 'var(--color-panel-alt)',
   borderRadius: 6,
   padding: '12px 14px',
   marginBottom: 8,
 }
 
 const LABEL = {
-  color: '#64748b',
+  color: 'var(--color-text-muted)',
   fontSize: 11,
   fontFamily: 'monospace',
   letterSpacing: '0.06em',
@@ -155,8 +155,8 @@ function ActionButton({
       aria-label={label}
       style={{
         ...BTN_BASE,
-        color: disabled ? '#374151' : color,
-        borderColor: disabled ? '#1f2937' : `${color}55`,
+        color: disabled ? 'var(--color-text-muted)' : color,
+        borderColor: disabled ? 'var(--color-border)' : `${color}55`,
         opacity: pending ? 0.5 : 1,
         cursor: disabled || pending ? 'not-allowed' : 'pointer',
       }}
@@ -227,7 +227,7 @@ function FleetNodeRow({
         gap: 12,
         padding: '8px 10px',
         borderRadius: 4,
-        border: '1px solid #1e293b',
+        border: '1px solid var(--color-border)',
         marginBottom: 6,
       }}
     >
@@ -237,7 +237,7 @@ function FleetNodeRow({
         style={{
           fontFamily: 'monospace',
           fontSize: 12,
-          color: 'var(--color-fg, #e2e8f0)',
+          color: 'var(--color-text)',
           flex: '1 1 auto',
           overflow: 'hidden',
           textOverflow: 'ellipsis',
@@ -248,7 +248,7 @@ function FleetNodeRow({
         {node.strategy ?? node.name ?? node.session_id}
       </span>
 
-      <span style={{ fontFamily: 'monospace', fontSize: 10, color: '#475569', minWidth: 90, textAlign: 'right' }}>
+      <span style={{ fontFamily: 'monospace', fontSize: 10, color: 'var(--color-text-muted)', minWidth: 90, textAlign: 'right' }}>
         {node.session_id}
       </span>
 
@@ -256,15 +256,15 @@ function FleetNodeRow({
         <StatusBadge state={state} />
       </span>
 
-      <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#94a3b8', minWidth: 40, textAlign: 'right' }}>
+      <span style={{ fontFamily: 'monospace', fontSize: 11, color: 'var(--color-text-secondary)', minWidth: 40, textAlign: 'right' }}>
         {typeof node.restarts_in_window === 'number' ? node.restarts_in_window : '—'}
       </span>
 
-      <span data-testid="fleet-age-cell" style={{ fontFamily: 'monospace', fontSize: 11, color: '#64748b', minWidth: 44, textAlign: 'right' }}>
+      <span data-testid="fleet-age-cell" style={{ fontFamily: 'monospace', fontSize: 11, color: 'var(--color-text-muted)', minWidth: 44, textAlign: 'right' }}>
         {fmtAge(node.heartbeat_ts != null && observedAt != null ? observedAt - node.heartbeat_ts : null)}
       </span>
 
-      <span style={{ fontFamily: 'monospace', fontSize: 10, color: '#64748b', minWidth: 70, textAlign: 'right' }}>
+      <span style={{ fontFamily: 'monospace', fontSize: 10, color: 'var(--color-text-muted)', minWidth: 70, textAlign: 'right' }}>
         {backoffInfo(node)}
       </span>
 
@@ -322,7 +322,7 @@ export default function FleetPage() {
   return (
     <div style={{ height: '100%', overflowY: 'auto', padding: '12px 14px' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
-        <span style={{ fontFamily: 'monospace', fontSize: 13, fontWeight: 700, color: '#e2e8f0', letterSpacing: '0.05em' }}>
+        <span style={{ fontFamily: 'monospace', fontSize: 13, fontWeight: 700, color: 'var(--color-text)', letterSpacing: '0.05em' }}>
           FLEET CONTROL
         </span>
         <span

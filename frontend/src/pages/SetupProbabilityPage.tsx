@@ -24,7 +24,7 @@ class SetupProbabilityErrorBoundary extends Component<any, any> {
           style={{
             border: '1px solid #7f1d1d',
             borderRadius: 8,
-            color: '#e5e7eb',
+            color: 'var(--color-text)',
             fontFamily: 'monospace',
             fontSize: 12,
             padding: 16,
@@ -33,7 +33,7 @@ class SetupProbabilityErrorBoundary extends Component<any, any> {
           <div style={{ color: '#f87171', fontWeight: 'bold', marginBottom: 8 }}>
             El panel de Setup Probability Engine falló, pero un build en curso puede seguir corriendo.
           </div>
-          <div style={{ color: '#9ca3af', marginBottom: 10 }}>
+          <div style={{ color: 'var(--color-text-secondary)', marginBottom: 10 }}>
             Recargue la página — un build job en curso sigue en el servidor y el panel se reconecta a
             él al montar (el job_id activo se guarda localmente). Si el backend se reinició, el job en
             memoria se perdió y se avisará para volver a ejecutar. Revise la consola del navegador para
