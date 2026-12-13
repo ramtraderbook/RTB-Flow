@@ -469,14 +469,15 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
   const { config, status, loading, setConfig, setCombinator, startRun, stopRun, pauseRun, resumeRun } =
     useGeneratorStore()
   const startLLMRun = useGeneratorStore((s) => s.startLLMRun)
-  const runType = useGeneratorStore((s) => s.runType)
   const llmPreflight = useGeneratorStore((s) => s.llmPreflight)
+  const runType = useGeneratorStore((s) => s.runType)
 
   const [localTab, setLocalTab] = useState<'auto' | 'llm'>('auto')
   const activeTab = mode ?? localTab
   const setActiveTab = (next: 'auto' | 'llm') => { setLocalTab(next); onModeChange?.(next) }
   const [showAdvanced, setShowAdvanced] = useState(true)
   const [autoReviewed, setAutoReviewed] = useState(false)
+  const [fidelityStatus, setFidelityStatus] = useState('')
 
   const c = config.combinator
   const isRunning = status === 'started' || status === 'generating' || status === 'backtesting' || status === 'paused'
@@ -573,7 +574,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
 
       </div><aside className="gen-launch-review" aria-label="Revisión previa">
       <h2>Revisión previa</h2>
-      {activeTab === 'llm' ? <><LLMLaunchPreflight />
+      {activeTab === 'llm' ? <><LLMLaunchPreflight onFidelityStatusChange={setFidelityStatus} />
         <section className="gen-rail-summary" aria-label="Resumen de lanzamiento">
           <h3>Ventanas {llmPreflight && <HelpPopover label="Ayuda: Ventanas de revisión"><p>Ventanas de la última revisión; pueden no corresponder a la configuración actual.</p></HelpPopover>}</h3>
           {llmPreflight && <p>Ventanas revisadas: pueden no corresponder a la configuración actual.</p>}
@@ -635,9 +636,9 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
       ) : (
         <button
           className="gen-launch-primary"
-          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && llmBriefMissing))}
+          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || fidelityStatus === 'refreshing' || fidelityStatus === 'failed')))}
           onClick={handleRun}
-          disabled={loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && llmBriefMissing)}
+          disabled={loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || fidelityStatus === 'refreshing' || fidelityStatus === 'failed'))}
         >
           {loading
             ? '...'

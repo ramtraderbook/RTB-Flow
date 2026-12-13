@@ -14,6 +14,7 @@ import signal
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -292,6 +293,33 @@ def stop_child(child):
         child.wait(timeout=10)
 
 
+def start_fidelity_refresh():
+    """Request the shared refresh off the supervisor's startup path."""
+    if os.environ.get('RTB_LAB_FIDELITY_AUTO_REFRESH', '1') == '0':
+        logging.info('Lab fidelity auto-refresh disabled')
+        return
+
+    def request():
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            from backend.generator.fidelity_refresh import request_status
+            state = request_status(sys.executable)
+            if state.get('status') == 'needed':
+                state = request_status(sys.executable, start=True)
+            if state.get('status') in {'failed', 'interrupted'}:
+                logging.error('Lab fidelity auto-refresh: %s', state.get('message', state['status']))
+            else:
+                logging.info('Lab fidelity auto-refresh: %s', state.get('status'))
+        except Exception:
+            logging.exception('Lab fidelity auto-refresh unavailable')
+
+    try:
+        threading.Thread(target=request, daemon=True).start()
+    except Exception:
+        logging.exception('Lab fidelity auto-refresh could not start')
+
+
 def supervise():
     LOGS.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=LOGS / 'lab_supervisor.log', level=logging.INFO)
@@ -301,11 +329,15 @@ def supervise():
     state['supervisor_created'] = process_creation_time(state['supervisor_pid'])
     save_state(state)
     history = []
+    refresh_requested = False
     while True:
         if load_state().get('session') == state['session'] and load_state().get('stopped'):
             return
         state['instance'] = uuid.uuid4().hex
         child = launch_child(state['instance'])
+        if not refresh_requested:
+            start_fidelity_refresh()
+            refresh_requested = True
         try:
             state.update(pid=child.pid, pid_created=process_creation_time(child.pid), started_at=datetime.now(timezone.utc).isoformat())
             save_state(state)
