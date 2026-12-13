@@ -15,7 +15,7 @@ export default function ScopeSection({ llm, setLLMConfig, S, handleTriggerTF, ha
   return <section className="gen-form-section" aria-label="02 / Alcance">
     <p className="gen-section-eyebrow">02 / Alcance</p>
     <h2 className="gen-section-title">Definí el alcance</h2>
-      <fieldset style={{ border: '1px solid #374151', borderRadius: 4, margin: '0 0 10px', padding: 8 }}>
+      <fieldset className="gen-lane" style={{ border: '1px solid var(--raised)', borderRadius: 4, margin: '0 0 8px', padding: 6 }}>
         <legend>Modo de ejecución LLM</legend>
         <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane !== 'classic'} onChange={() => setLLMConfig({ launch_lane: 'milestone' })} /> Milestone</label>
         <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane === 'classic'} onChange={() => setLLMConfig({ launch_lane: 'classic' })} /> Exploración clásica experimental</label>

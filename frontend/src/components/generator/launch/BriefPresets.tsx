@@ -6,7 +6,7 @@ const presets = [
 
 export default function BriefPresets({ onSelect }: { onSelect: (brief: string) => void }) {
   return <div data-brief-presets>
-    <span>Ejemplos editables; no garantizan resultados. </span>
-    {presets.map(([label, brief]) => <button key={label} type="button" aria-label={`Preset: ${label}`} onClick={() => onSelect(brief)}>{label}</button>)}
+    <span>Ejemplos editables; no garantizan resultados.</span>
+    {presets.map(([label, brief]) => <button className="gen-brief-chip" key={label} type="button" aria-label={`Preset: ${label}`} onClick={() => onSelect(brief)}>{label}</button>)}
   </div>
 }

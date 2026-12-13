@@ -16,6 +16,7 @@ export default function WindowSection({ config, setConfig, dataRange, report, S 
             max={dataRange?.max_date || undefined}
             onChange={(e) => setConfig({ date_from: e.target.value })}
           />
+          <output className="gen-iso-date">{config.date_from}</output>
         </div>
         <div style={S.col}>
           <div style={S.label}>FECHA HASTA</div>
@@ -28,6 +29,7 @@ export default function WindowSection({ config, setConfig, dataRange, report, S 
             max={dataRange?.max_date || undefined}
             onChange={(e) => setConfig({ date_to: e.target.value })}
           />
+          <output className="gen-iso-date">{config.date_to}</output>
         </div>
       </div>
       {dataRange?.min_date && (

@@ -89,13 +89,13 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
             <option value="lessons">Aprendizajes</option>
             <option value="both">Ganadoras + aprendizajes</option>
           </select>
-          <div style={{ color: 'var(--secondary)', fontSize: 10, marginTop: 3 }}>
+          <details className="gen-help"><summary>Detalle de memoria</summary><div style={{ color: 'var(--secondary)', fontSize: 10, marginTop: 3 }}>
             {(llm.memory_mode ?? 'off') === 'off' && 'El LLM no recibe contexto de runs anteriores.'}
             {(llm.memory_mode ?? 'off') === 'winners' && `Inyecta hasta ${llm.memory_top_n ?? 5} ganadoras (mejores por PF) como referencia.`}
             {(llm.memory_mode ?? 'off') === 'lessons' && 'Inyecta aprendizajes agregados: arquetipos, triggers y exits con edge histórico.'}
             {(llm.memory_mode ?? 'off') === 'both' && `Lecciones agregadas + hasta ${llm.memory_top_n ?? 5} ganadoras. Máximo contexto.`}
             {' '}El resultado de este run siempre se guarda en memoria si pasa fitness.
-          </div>
+          </div></details>
         </div>
         {(llm.memory_mode ?? 'off') !== 'off' && (llm.memory_mode ?? 'off') !== 'lessons' && (
           <div style={{ ...S.col, maxWidth: 150 }}>
@@ -439,10 +439,10 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
             />
             <span style={{ ...S.label, marginBottom: 0 }}>OVERRIDE TEMPERATURA MANUAL</span>
           </label>
-          <div style={{ color: 'var(--secondary)', fontSize: 10, marginLeft: 22, marginTop: -2 }}>
+          <details className="gen-help"><summary>Detalle de temperatura adaptativa</summary><div style={{ color: 'var(--secondary)', fontSize: 10 }}>
             Default: temperatura adaptativa (proporcional al run).
             Exploración inicial 0.7 → refinamiento 0.3 → 0.8 si se estanca → 0.5 después del primer pass.
-          </div>
+          </div></details>
         </div>
         {llm.temperature_override && (
           <div style={{ ...S.col, maxWidth: 130 }}>
