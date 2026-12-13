@@ -1,3 +1,5 @@
+import HelpPopover from '../HelpPopover'
+
 const TF_TRIGGER_OPTIONS = [
   { value: '1m', label: '1m' },
   { value: '3m', label: '3m' },
@@ -16,10 +18,10 @@ export default function ScopeSection({ llm, setLLMConfig, S, handleTriggerTF, ha
     <p className="gen-section-eyebrow">02 / Alcance</p>
     <h2 className="gen-section-title">Definí el alcance</h2>
       <fieldset className="gen-lane" style={{ border: '1px solid var(--raised)', borderRadius: 4, margin: '0 0 8px', padding: 6 }}>
-        <legend>Modo de ejecución LLM</legend>
+        <legend>Modo de ejecución LLM <HelpPopover label="Ayuda: Modo de ejecución LLM"><div style={{ color: '#9ca3af', lineHeight: 1.5 }}>Classic explora sin la identidad ni los gates del milestone; no constituye aprobación financiera. Los finalistas requieren Replay fresco.</div></HelpPopover></legend>
         <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane !== 'classic'} onChange={() => setLLMConfig({ launch_lane: 'milestone' })} /> Milestone</label>
         <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane === 'classic'} onChange={() => setLLMConfig({ launch_lane: 'classic' })} /> Exploración clásica experimental</label>
-        <div style={{ color: '#9ca3af', lineHeight: 1.5 }}>Classic explora sin la identidad ni los gates del milestone; no constituye aprobación financiera. Los finalistas requieren Replay fresco.</div>
+        <div style={{ color: 'var(--secondary)', lineHeight: 1.5 }}>Classic no es aprobación financiera; finalistas requieren Replay fresco.</div>
       </fieldset>
       <div style={S.row}>
         <div style={S.col}>

@@ -4,6 +4,7 @@ import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/gen
 import { clampRangePair } from '../../utils/rangeHelpers'
 import { formatNumber } from '../../utils/format'
 import { ScreeningGateControls, LLMLaunchPreflight } from './LaunchReadiness'
+import HelpPopover from './HelpPopover'
 import HypothesisSection from './launch/HypothesisSection'
 import ScopeSection from './launch/ScopeSection'
 import CompositionSection from './launch/CompositionSection'
@@ -574,8 +575,8 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
       <h2>Revisión previa</h2>
       {activeTab === 'llm' ? <><LLMLaunchPreflight />
         <section className="gen-rail-summary" aria-label="Resumen de lanzamiento">
-          <h3>Ventanas</h3>
-          {llmPreflight && <p>Ventanas de la última revisión; pueden no corresponder a la configuración actual.</p>}
+          <h3>Ventanas {llmPreflight && <HelpPopover label="Ayuda: Ventanas de revisión"><p>Ventanas de la última revisión; pueden no corresponder a la configuración actual.</p></HelpPopover>}</h3>
+          {llmPreflight && <p>Ventanas revisadas: pueden no corresponder a la configuración actual.</p>}
           <p>Rango solicitado: {config.date_from} → {config.date_to}</p>
           <p>Diseño: {llmPreflight?.design_window ? `${llmPreflight.design_window.date_from} → ${llmPreflight.design_window.date_to}` : 'Se determina al revisar'}</p>
           <p>Holdout · Replay: {llmPreflight?.holdout_window ? `${llmPreflight.holdout_window.date_from} → ${llmPreflight.holdout_window.date_to}` : 'Se determina al revisar'}</p>
@@ -584,7 +585,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
           <ul>{changesFromDefault(config).map(({ field, initial, current }) => <li key={field}>{field}: {formatChangeValue(initial)} → {formatChangeValue(current)}</li>)}</ul>
           {changesFromDefault(config).length === 0 && <p>Sin cambios en la configuración.</p>}
         </section>
-      </> : <div className="gen-rail-summary"><h3>Orden de lanzamiento</h3><p>{hasRequiredModules ? '✓ General o Order Flow seleccionado' : '⚠ Selecciona General o Order Flow'}</p><p>Fechas: {config.date_from} → {config.date_to}</p><p>Capital: {formatAutoValue(config.initial_capital)} USDT</p><p>Modo: Cribado Nautilus · precise</p><p>Estrategias máximas: {formatChangeValue(c.max_strategies)}</p><p>Caché y gates de fidelidad: sin verificación previa en AUTO.</p><p>Depth no está disponible en Cribado; requiere Replay fresco.</p><p>Cribado: métricas aproximadas; no aprueba estrategias. Los finalistas requieren Replay Nautilus fresco.</p><h3>Cambios respecto a los valores iniciales</h3><ul>{autoChangesFromDefault(config).map(({ field, initial, current }) => <li key={field}>{field}: {formatAutoValue(initial)} → {formatAutoValue(current)}</li>)}</ul>{autoChangesFromDefault(config).length === 0 && <p>Sin cambios en la configuración.</p>}<a className="gen-auto-review-action" role="button" tabIndex={0} onClick={() => setAutoReviewed(true)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setAutoReviewed(true) } }}>Revisar</a>{autoReviewed && <p role="status">Revisión previa actualizada · sin verificación de caché.</p>}<button type="button" onClick={resetAuto}>Restablecer valores iniciales</button></div>}
+      </> : <div className="gen-rail-summary"><h3>Orden de lanzamiento</h3><p>{hasRequiredModules ? '✓ General o Order Flow seleccionado' : '⚠ Selecciona General o Order Flow'}</p><p>Fechas: {config.date_from} → {config.date_to}</p><p>Capital: {formatAutoValue(config.initial_capital)} USDT</p><p>Modo: Cribado Nautilus · precise</p><p>Estrategias máximas: {formatChangeValue(c.max_strategies)}</p><p>Caché y gates: sin verificación previa en AUTO. <HelpPopover label="Ayuda: Caché y gates"><p>Caché y gates de fidelidad: sin verificación previa en AUTO.</p></HelpPopover></p><p>Depth no disponible en Cribado; requiere Replay. <HelpPopover label="Ayuda: Depth en Cribado"><p>Depth no está disponible en Cribado; requiere Replay fresco.</p></HelpPopover></p><p>Cribado aprox.; no aprueba, requiere Replay fresco. <HelpPopover label="Ayuda: Métricas de Cribado"><p>Cribado: métricas aproximadas; no aprueba estrategias. Los finalistas requieren Replay Nautilus fresco.</p></HelpPopover></p><h3>Cambios respecto a los valores iniciales</h3><ul>{autoChangesFromDefault(config).map(({ field, initial, current }) => <li key={field}>{field}: {formatAutoValue(initial)} → {formatAutoValue(current)}</li>)}</ul>{autoChangesFromDefault(config).length === 0 && <p>Sin cambios en la configuración.</p>}<a className="gen-auto-review-action" role="button" tabIndex={0} onClick={() => setAutoReviewed(true)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setAutoReviewed(true) } }}>Revisar</a>{autoReviewed && <p role="status">Revisión actualizada · sin verificación de caché. <HelpPopover label="Ayuda: Revisión AUTO"><p>Revisión previa actualizada · sin verificación de caché.</p></HelpPopover></p>}<button type="button" onClick={resetAuto}>Restablecer valores iniciales</button></div>}
       {!isRunning && loading && <p role="status" style={{ color: '#fbbf24', fontSize: 11 }}>Esperá a que termine la operación en curso.</p>}
       {!isRunning && activeTab === 'llm' && llmBriefMissing && <p style={{ color: '#fbbf24', fontSize: 11 }}>Completá el brief de estrategia para iniciar.</p>}
       {/* Botones Run / Pause / Stop */}

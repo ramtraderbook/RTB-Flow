@@ -9,6 +9,13 @@ function Fixture({ errors = [] }: { errors?: string[] }) {
 }
 
 describe('composition controls', () => {
+  it('moves the full explanation into accessible help', () => {
+    const text = 'El Generator aplica estas reglas antes del Cribado, independientemente del modelo. Una condición opcional solo cuenta si min_required la fuerza; el brief expresa intención, no reglas. Un patrón por línea (por ejemplo rsi_* o *vwap*); el timeframe se añade a la clave.'
+    render(<Fixture />)
+    expect(screen.queryByText(text)).toBeNull()
+    fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Composición obligatoria' }))
+    expect(screen.getByRole('tooltip')).toHaveTextContent(text)
+  })
   it('starts off and exposes only selected modules and pattern inputs when enabled', () => {
     render(<Fixture />)
     expect(screen.queryByLabelText('Patrones requeridos')).toBeNull()

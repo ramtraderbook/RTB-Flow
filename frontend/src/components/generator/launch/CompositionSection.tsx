@@ -1,3 +1,5 @@
+import HelpPopover from '../HelpPopover'
+
 const EMPTY = { enabled: false, required_modules: [] as string[], required_indicator_patterns: [] as string[], forbidden_indicator_patterns: [] as string[] }
 
 export default function CompositionSection({ llm, setLLMConfig, configErrors = [] }: { llm: any; setLLMConfig: (value: any) => void; configErrors?: string[] }) {
@@ -23,8 +25,7 @@ export default function CompositionSection({ llm, setLLMConfig, configErrors = [
     <textarea aria-label={label} value={composition[field].join('\n')} onChange={(event) => update({ [field]: event.target.value === '' ? [] : event.target.value.split('\n') })} rows={3} style={{ display: 'block', width: '100%', background: '#0f172a', color: '#e5e7eb' }} />
   </label>
   return <section className="gen-form-section" aria-label="Composición">
-    <label><input type="checkbox" checked={composition.enabled} onChange={(event) => update({ enabled: event.target.checked })} /> Composición obligatoria (operador)</label>
-    <p>El Generator aplica estas reglas antes del Cribado, independientemente del modelo. Una condición opcional solo cuenta si min_required la fuerza; el brief expresa intención, no reglas. Un patrón por línea (por ejemplo rsi_* o *vwap*); el timeframe se añade a la clave.</p>
+    <label><input type="checkbox" checked={composition.enabled} onChange={(event) => update({ enabled: event.target.checked })} /> Composición obligatoria (operador)</label><HelpPopover label="Ayuda: Composición obligatoria"><p>El Generator aplica estas reglas antes del Cribado, independientemente del modelo. Una condición opcional solo cuenta si min_required la fuerza; el brief expresa intención, no reglas. Un patrón por línea (por ejemplo rsi_* o *vwap*); el timeframe se añade a la clave.</p></HelpPopover>
     {composition.enabled && <>
       <fieldset><legend>Módulos requeridos</legend>{llm.indicator_filters.modules.filter((value: string) => ['general', 'orderflow', 'technical'].includes(value)).map((value: string) => <label key={value} style={{ display: 'block' }}><input type="checkbox" checked={composition.required_modules.includes(value)} onChange={(event) => update({ required_modules: event.target.checked ? [...composition.required_modules, value] : composition.required_modules.filter((item: string) => item !== value) })} /> {value}</label>)}</fieldset>
       {patterns('required_indicator_patterns', 'Patrones requeridos')}

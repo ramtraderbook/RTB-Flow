@@ -1,5 +1,6 @@
 import { DEFAULT_CONFIG, useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
+import HelpPopover from './HelpPopover'
 
 const inputStyle = { background: '#0f172a', color: '#e2e8f0', border: '1px solid #1e293b', width: '100%', padding: 4 }
 
@@ -14,8 +15,7 @@ export function ScreeningGateControls() {
     ['min_active_bucket_pct', 'Tramos activos mínimos %', 5, 100],
   ] as const
   return <fieldset style={{ border: '1px solid #1e293b', margin: '8px 0', color: '#94a3b8' }}>
-    <legend>ACTIVIDAD EN CRIBADO</legend>
-    <p>MIN TRADES mayor que 0 reemplaza el mínimo automático. Con 0: máximo entre piso y mínimo diario × días (redondeado hacia arriba). Cobertura sobre hasta 10 tramos de la ventana.</p>
+    <legend>ACTIVIDAD EN CRIBADO <HelpPopover label="Ayuda: Actividad en Cribado"><p>MIN TRADES mayor que 0 reemplaza el mínimo automático. Con 0: máximo entre piso y mínimo diario × días (redondeado hacia arriba). Cobertura sobre hasta 10 tramos de la ventana.</p></HelpPopover></legend>
     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
       {controls.map(([key, label, step, max]) => <label key={key} style={{ flex: '1 1 150px' }}>
         {label}
@@ -24,7 +24,7 @@ export function ScreeningGateControls() {
           onChange={(e) => setConfig({ screening_gates: { ...gates,
             [key]: key === 'min_trades_floor' ? Math.trunc(Number(e.target.value)) : Number(e.target.value) / (key === 'min_active_bucket_pct' ? 100 : 1) } })} />
       </label>)}
-      <label style={{ flex: '1 1 150px' }}>
+      <div style={{ flex: '1 1 150px' }}><label>
         Piso PF del Cribado (solo experimentos)
         <input type="number" aria-label="Piso PF del Cribado (solo experimentos)" min={0} max={1} step="any" style={inputStyle}
           value={gates.prefilter_min_pf ?? ''}
@@ -32,9 +32,9 @@ export function ScreeningGateControls() {
             const { prefilter_min_pf: _previous, ...otherGates } = gates
             setConfig({ screening_gates: e.target.value === '' ? otherGates : { ...otherGates, prefilter_min_pf: Number(e.target.value) } })
           }} />
-      </label>
+      </label><HelpPopover label="Ayuda: Piso PF del Cribado"><p>Solo permite que las casi-candidatas lleguen al Replay; nunca aprueba. La aprobación sigue requiriendo que el PF del Replay sea mayor o igual al mínimo de fitness.</p></HelpPopover></div>
     </div>
-    <p>Solo permite que las casi-candidatas lleguen al Replay; nunca aprueba. La aprobación sigue requiriendo que el PF del Replay sea mayor o igual al mínimo de fitness.</p>
+    <p>Solo prefiltra hacia Replay; nunca aprueba.</p>
   </fieldset>
 }
 
@@ -68,7 +68,7 @@ function EffectiveFitnessTargets({ targets, prefilterMinPf }: { targets: Record<
     ['Payout mínimo', num(targets.min_payout)],
   ]
   return <div role="group" aria-label="Prefiltro financiero efectivo">
-    <p>Prefiltro financiero efectivo (métricas aproximadas de Cribado, no aprueba). Solo descarta candidatas; la aprobación sale de un fresh Replay Nautilus.</p>
+    <p>Prefiltro Cribado aproximado; no aprueba. <HelpPopover label="Ayuda: Prefiltro financiero efectivo"><p>Prefiltro financiero efectivo (métricas aproximadas de Cribado, no aprueba). Solo descarta candidatas; la aprobación sale de un fresh Replay Nautilus.</p></HelpPopover></p>
     {prefilterMinPf != null && <p>PF Cribado ≥ {preciseThreshold(prefilterMinPf)} (experimento); aprobación Replay PF ≥ {preciseThreshold(targets.min_pf)}</p>}
     <dl style={{ display: 'grid', gridTemplateColumns: 'auto auto', gap: '2px 12px', margin: 0 }}>
       {rows.map(([label, value]) => <div key={label} style={{ display: 'contents' }}>
@@ -85,8 +85,7 @@ export function LLMLaunchPreflight() {
   const loading = useGeneratorStore((s) => s.loading)
   const money = (value: number) => formatNumber(value, 4).replace(/(,\d{2}\d?)0$/, '$1').replace(/(,\d{2})0$/, '$1')
   return <section aria-label="Requisitos de lanzamiento LLM" style={{ border: '1px solid #1e293b', padding: 8, margin: '8px 0' }}>
-    <button type="button" disabled={loading} onClick={() => check?.()}>Comprobar requisitos</button>
-    <p>Sin llamadas al modelo ni consumo de tokens. Iniciar LLM vuelve a verificar cache, proveedor y modelo antes de crear el run.</p>
+    <button type="button" disabled={loading} onClick={() => check?.()}>Comprobar requisitos</button><HelpPopover label="Ayuda: Comprobar requisitos"><p>Sin llamadas al modelo ni consumo de tokens. Iniciar LLM vuelve a verificar cache, proveedor y modelo antes de crear el run.</p></HelpPopover>
     {report && <div role="status">
       <p>Última comprobación: {report.ready ? 'requisitos disponibles' : 'no listo'}.</p>
       {report.design_window && report.holdout_window && <p>
@@ -114,7 +113,7 @@ export function LLMLaunchPreflight() {
         {typeof report.cost.realistic_estimate_usd === 'number'
           ? <p>Estimación realista del costo: ${money(report.cost.realistic_estimate_usd)}.</p>
           : <p>Estimación realista no disponible.</p>}
-        <p>En el peor caso teórico ${money(report.cost.worst_case_usd ?? report.cost.upper_bound_usd)}; la reserva en ejecución corta antes de pasar el tope.</p>
+        <p>Peor caso teórico: ${money(report.cost.worst_case_usd ?? report.cost.upper_bound_usd)}. <HelpPopover label="Ayuda: Peor caso teórico"><p>En el peor caso teórico ${money(report.cost.worst_case_usd ?? report.cost.upper_bound_usd)}; la reserva en ejecución corta antes de pasar el tope.</p></HelpPopover></p>
         {report.cost.breakdown && <dl aria-label="Desglose del costo estimado">
           {Object.entries(report.cost.breakdown as Record<string, number>).map(([key, value]) => <div key={key}>
             <dt>{({ designer: 'Diseñador', planner: 'Planner', repair: 'Reparación', critic: 'Crítico', fallback_switch: 'Cambio de proveedor' } as Record<string, string>)[key] ?? key}</dt>
@@ -122,8 +121,8 @@ export function LLMLaunchPreflight() {
           </div>)}
         </dl>}
         {report.cost.cap_below_bound && <p style={{ color: '#fbbf24' }}>{report.cost.message}</p>}
-        {report.cost.tier_pricing_known === false && <p>La tarifa superior no está documentada para algún modelo; se usa su tarifa base.</p>}
-        <p>No cubre cargos que el proveedor no informa ni cambios de precio posteriores a la fecha del catálogo. No garantiza un límite de gasto.</p>
+        {report.cost.tier_pricing_known === false && <p>Tarifa superior no documentada; se usa tarifa base. <HelpPopover label="Ayuda: Tarifa superior"><p>La tarifa superior no está documentada para algún modelo; se usa su tarifa base.</p></HelpPopover></p>}
+        <p>No garantiza límite de gasto; excluye cargos y cambios de precio. <HelpPopover label="Ayuda: Límites de precios"><p>No cubre cargos que el proveedor no informa ni cambios de precio posteriores a la fecha del catálogo. No garantiza un límite de gasto.</p></HelpPopover></p>
       </> : <p>Salida planificada (una respuesta por iteración): {typeof report.cost?.output_only_upper_usd === 'number'
         ? `$${money(report.cost.output_only_upper_usd)}` : 'sin estimación'}.
         No es costo total: excluye entrada variable, reintentos y cambios de tarifa. Tampoco garantiza un límite de gasto.</p>}

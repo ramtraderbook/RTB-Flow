@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { act, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 
 import { LLMLaunchPreflight } from './LaunchReadiness'
 import { useGeneratorStore } from '../../hooks/useGenerator'
@@ -21,7 +21,11 @@ describe('LLM preflight effective targets', () => {
     expect(within(block).getByText('Win Rate mínimo %').nextElementSibling).toHaveTextContent('40')
     expect(within(block).getByText('Estancamiento máximo %').nextElementSibling).toHaveTextContent('30')
     expect(within(block).getByText('PnL promedio por trade').nextElementSibling).toHaveTextContent('desactivado')
-    expect(within(block).getByText(/métricas aproximadas de Cribado, no aprueba/)).toBeInTheDocument()
+    const fullText = 'Prefiltro financiero efectivo (métricas aproximadas de Cribado, no aprueba). Solo descarta candidatas; la aprobación sale de un fresh Replay Nautilus.'
+    expect(screen.queryByText(fullText)).not.toBeInTheDocument()
+    fireEvent.focus(within(block).getByRole('button', { name: 'Ayuda: Prefiltro financiero efectivo' }))
+    expect(screen.getByText(/métricas aproximadas de Cribado, no aprueba/)).toBeInTheDocument()
+    expect(screen.getByRole('tooltip')).toHaveTextContent(fullText)
   })
 
   it('shows the checked experimental floor separately from the Replay target', () => {

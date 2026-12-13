@@ -1,5 +1,6 @@
 import { supportsLLMCritic } from '../../../hooks/useGenerator'
 import { ScreeningGateControls } from '../LaunchReadiness'
+import HelpPopover from '../HelpPopover'
 
 export default function AdvancedOptions({ group, count, llm, setLLMConfig, config, setConfig, S, handleModule, ARCHETYPE_OPTIONS, archetypeIsActive, handleArchetype, exitRange, exitConstraints, setExitConstraints, setExitRangeValue, applyRecommendedLLMDefaults, SoundNotificationControl, LLM_MODULE_OPTIONS }: any) {
   return <section className="gen-board-group gen-advanced"><span className="gen-group-count">{count}</span>
@@ -30,14 +31,14 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
         </div>}
     <h3 className="gen-capitalize">planner y crítico</h3>
 {llm.launch_lane === 'classic' && <div>          {llm.features?.hypothesis_planner_v1 && <div style={{ color: '#9ca3af', marginTop: 4 }}>
-            <label htmlFor="planner-mode">Modo del planificador</label>{' '}
+            <label htmlFor="planner-mode">Modo del planificador</label><HelpPopover label="Ayuda: Modo del planificador"><div>Planificador: {llm.planner_mode === 'embedded' && llm.features?.structured_strategy_draft_v1 ? 'embedded (ficha y estrategia en una sola respuesta)' : 'separate (una llamada adicional, incluida en el presupuesto)'}.</div></HelpPopover>{' '}
               <select id="planner-mode" style={S.select} aria-describedby="planner-mode-hint" value={llm.planner_mode === 'embedded' && llm.features?.structured_strategy_draft_v1 ? 'embedded' : 'separate'}
                 onChange={(e) => setLLMConfig({ planner_mode: e.target.value as 'separate' | 'embedded' })}>
                 <option value="separate">separate (una llamada adicional)</option>
                 <option value="embedded" disabled={!llm.features?.structured_strategy_draft_v1}>embedded (misma llamada; requiere Borrador estructurado)</option>
               </select>
             {!llm.features?.structured_strategy_draft_v1 && <div id="planner-mode-hint">embedded requiere activar «Borrador estructurado».</div>}
-            <div>Planificador: {llm.planner_mode === 'embedded' && llm.features?.structured_strategy_draft_v1 ? 'embedded (ficha y estrategia en una sola respuesta)' : 'separate (una llamada adicional, incluida en el presupuesto)'}.</div>
+            <div>Planificador: {llm.planner_mode === 'embedded' && llm.features?.structured_strategy_draft_v1 ? 'embedded (misma llamada)' : 'separate (llamada adicional en presupuesto)'}.</div>
           </div>}
           {llm.features?.hypothesis_critic_v1 && <label style={S.checkRow}>
             <input type="checkbox" style={S.checkBox} checked={llm.critic_llm === true && supportsLLMCritic(llm.provider)}
@@ -49,7 +50,11 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
     {group === 'memory' && <><h3>Memoria y arquetipos</h3>
       {/* Arquetipos habilitados */}
       <div style={{ marginBottom: 8 }}>
-        <div style={S.label}>ARQUETIPOS HABILITADOS</div>
+        <div style={S.label}>ARQUETIPOS HABILITADOS <HelpPopover label="Ayuda: Arquetipos habilitados"><div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 2 }}>
+          {Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
+            ? `Round-robin restringido a ${llm.enabled_archetypes.length} arquetipo(s).`
+            : 'Round-robin sobre todos los arquetipos canónicos (default).'}
+        </div></HelpPopover></div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}
           title="Restringe el round-robin a un subset de arquetipos. Si seleccionás 1, el loop genera solo ese arquetipo. Si dejás todos activos (default), rota entre los 4. Los arquetipos sin candidatos en el catálogo filtrado se excluyen automáticamente.">
           {ARCHETYPE_OPTIONS.map(({ value, label }) => (
@@ -63,17 +68,18 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
             </button>
           ))}
         </div>
-        <div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 2 }}>
-          {Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
-            ? `Round-robin restringido a ${llm.enabled_archetypes.length} arquetipo(s).`
-            : 'Round-robin sobre todos los arquetipos canónicos (default).'}
-        </div>
       </div>
 
       {/* Memoria de runs anteriores */}
       <div style={S.row}>
         <div style={{ ...S.col, flex: 1 }}>
-          <div style={S.label}>MODO DE MEMORIA</div>
+          <div style={S.label}>MODO DE MEMORIA <HelpPopover label="Ayuda: Modo de memoria"><div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 3 }}>
+            {(llm.memory_mode ?? 'off') === 'off' && 'El LLM no recibe contexto de runs anteriores.'}
+            {(llm.memory_mode ?? 'off') === 'winners' && `Inyecta hasta ${llm.memory_top_n ?? 5} ganadoras (mejores por PF) como referencia.`}
+            {(llm.memory_mode ?? 'off') === 'lessons' && 'Inyecta aprendizajes agregados: arquetipos, triggers y exits con edge histórico.'}
+            {(llm.memory_mode ?? 'off') === 'both' && `Lecciones agregadas + hasta ${llm.memory_top_n ?? 5} ganadoras. Máximo contexto.`}
+            {' '}El resultado de este run siempre se guarda en memoria si pasa fitness.
+          </div></HelpPopover></div>
           <select
             style={S.select}
             value={llm.memory_mode ?? 'off'}
@@ -89,13 +95,6 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
             <option value="lessons">Aprendizajes</option>
             <option value="both">Ganadoras + aprendizajes</option>
           </select>
-          <details className="gen-help"><summary>Detalle de memoria</summary><div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 3 }}>
-            {(llm.memory_mode ?? 'off') === 'off' && 'El LLM no recibe contexto de runs anteriores.'}
-            {(llm.memory_mode ?? 'off') === 'winners' && `Inyecta hasta ${llm.memory_top_n ?? 5} ganadoras (mejores por PF) como referencia.`}
-            {(llm.memory_mode ?? 'off') === 'lessons' && 'Inyecta aprendizajes agregados: arquetipos, triggers y exits con edge histórico.'}
-            {(llm.memory_mode ?? 'off') === 'both' && `Lecciones agregadas + hasta ${llm.memory_top_n ?? 5} ganadoras. Máximo contexto.`}
-            {' '}El resultado de este run siempre se guarda en memoria si pasa fitness.
-          </div></details>
         </div>
         {(llm.memory_mode ?? 'off') !== 'off' && (llm.memory_mode ?? 'off') !== 'lessons' && (
           <div style={{ ...S.col, maxWidth: 150 }}>
@@ -115,8 +114,8 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
     {group === 'modules' && <><h3>Indicadores y módulos</h3>
       {/* Módulos */}
       <div style={{ marginBottom: 8 }}>
-        <div style={S.label}>MODULOS DE INDICADORES</div>
-        <p>Depth no está disponible para LLM: Cribado no tiene feed depth.</p>
+        <div style={S.label}>MODULOS DE INDICADORES <HelpPopover label="Ayuda: Módulos de indicadores"><p>Depth no está disponible para LLM: Cribado no tiene feed depth.</p></HelpPopover></div>
+        <p>Depth no disponible para LLM en Cribado.</p>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
           {LLM_MODULE_OPTIONS.map(({ value, label }) => (
             <label key={value} style={S.checkRow}>
@@ -137,10 +136,7 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
     </>}
     {group === 'activity' && <><h3>Filtros del Cribado</h3>
       <ScreeningGateControls /></>}
-    {group === 'fitness' && <><h3>Objetivos de fitness</h3>
-      {/* Fitness targets */}
-      <div style={S.section}>FITNESS TARGETS</div>
-      <div data-testid="fitness-targets-note" style={{ fontSize: 11, color: 'var(--secondary)', lineHeight: 1.45, margin: '2px 0 8px' }}>
+    {group === 'fitness' && <><h3>Objetivos de fitness <HelpPopover label="Ayuda: Objetivos de fitness"><div style={{ fontSize: 11, color: 'var(--secondary)', lineHeight: 1.45, margin: '2px 0 8px' }}>
         Tus filtros se aplican <b style={{ color: '#9ca3af' }}>dos veces</b>. 1) <b style={{ color: '#fbbf24' }}>Prefiltro en Cribado</b>:
         descartan candidatas sobre métricas aproximadas. 2) <b style={{ color: '#4ade80' }}>Aprobación en Replay completo</b>:
         se vuelven a aplicar sobre fills fieles; solo eso cuenta como aprobada. MIN TRADES en 0 = mínimo automático en el
@@ -148,7 +144,10 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
         (así vienen por defecto). MIN AVG PNL tiene un interruptor y arranca apagado; al activarlo, 0 exige un promedio no perdedor.
         MAX STAG % en 100 = sin ese filtro (por defecto): mide observaciones de equity sin un nuevo máximo,
         incluidos cierres parciales; no mide tiempo transcurrido.
-      </div>
+      </div></HelpPopover></h3>
+      {/* Fitness targets */}
+      <div style={S.section}>FITNESS TARGETS</div>
+      <div data-testid="fitness-targets-note">Se aplican dos veces: prefiltro en Cribado (aprox.) y aprobación en Replay completo.</div>
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>MIN PF</div>
@@ -220,13 +219,12 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
     </>}
     {group === 'exits' && <><h3>Salidas</h3>
       {/* Exit constraints avanzados */}
-      <div style={S.section}>SALIDAS AVANZADAS — LLM</div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
-        <div style={{ color: 'var(--secondary)', fontSize: 11, lineHeight: 1.5 }}>
+      <div style={S.section}>SALIDAS AVANZADAS — LLM <HelpPopover label="Ayuda: Salidas avanzadas"><div style={{ color: 'var(--secondary)', fontSize: 11, lineHeight: 1.5 }}>
           Defaults permisivos para exploración: dan espacio al trade sin volver a TP basura ni cierres prematuros.
           <br />
           <span style={{ color: '#9ca3af' }}>max_hold</span> es el tiempo máximo en posición: si no toca SL/TP antes, se cierra por tiempo.
-        </div>
+        </div></HelpPopover></div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
         <button
           type="button"
           onClick={applyRecommendedLLMDefaults}
@@ -349,8 +347,8 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       </div>
 
     </>}
-    {group === 'capital' && <><h3>Tamaño de posición</h3>
-    <p>La configuración de tamaño de posición no está disponible en este formulario LLM.</p>
+    {group === 'capital' && <><h3>Tamaño de posición <HelpPopover label="Ayuda: Tamaño de posición"><p>La configuración de tamaño de posición no está disponible en este formulario LLM.</p></HelpPopover></h3>
+    <p>Tamaño de posición no disponible en LLM.</p>
     <h3>Capital y costos</h3>
       {/* Capital + Leverage */}
       <div style={S.section}>BACKTEST CAPITAL</div>
@@ -438,11 +436,10 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
               style={{ cursor: 'pointer' }}
             />
             <span style={{ ...S.label, marginBottom: 0 }}>OVERRIDE TEMPERATURA MANUAL</span>
-          </label>
-          <details className="gen-help"><summary>Detalle de temperatura adaptativa</summary><div style={{ color: 'var(--secondary)', fontSize: 11 }}>
+          </label><HelpPopover label="Ayuda: Temperatura adaptativa"><div style={{ color: 'var(--secondary)', fontSize: 11 }}>
             Default: temperatura adaptativa (proporcional al run).
             Exploración inicial 0.7 → refinamiento 0.3 → 0.8 si se estanca → 0.5 después del primer pass.
-          </div></details>
+          </div></HelpPopover>
         </div>
         {llm.temperature_override && (
           <div style={{ ...S.col, maxWidth: 130 }}>

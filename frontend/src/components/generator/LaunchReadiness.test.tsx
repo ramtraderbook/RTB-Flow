@@ -26,6 +26,7 @@ it('sends an optional experimental PF floor only while filled', () => {
   fireEvent.click(screen.getByText('LLM'))
   const floor = screen.getByRole('spinbutton', { name: 'Piso PF del Cribado (solo experimentos)' })
   expect(floor).toHaveValue(null)
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Piso PF del Cribado' }))
   expect(screen.getByText(/solo permite que las casi-candidatas lleguen al Replay/i)).toHaveTextContent(/nunca aprueba/i)
   expect(screen.getByText(/solo permite que las casi-candidatas lleguen al Replay/i)).toHaveTextContent(/PF del Replay.*mínimo de fitness/i)
   expect(buildLLMRunBody(useGeneratorStore.getState().config).run_config.screening_gates).not.toHaveProperty('prefilter_min_pf')
@@ -59,7 +60,11 @@ it('shows the bound, components and budget warning in European format', async ()
   expect(await screen.findByText(/1\.234,50/)).toBeInTheDocument()
   expect(screen.getByText(/El presupuesto es inferior/)).toBeInTheDocument()
   expect(screen.getByText(/Planner/)).toBeInTheDocument()
+  const fullLimits = 'No cubre cargos que el proveedor no informa ni cambios de precio posteriores a la fecha del catálogo. No garantiza un límite de gasto.'
+  expect(screen.queryByText(fullLimits)).not.toBeInTheDocument()
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Límites de precios' }))
   expect(screen.getByText(/no informa/)).toBeInTheDocument()
+  expect(screen.getByRole('tooltip')).toHaveTextContent(fullLimits)
 })
 
 it('shows realistic estimate first and theoretical worst case without a warning when only that exceeds the cap', async () => {
@@ -71,9 +76,22 @@ it('shows realistic estimate first and theoretical worst case without a warning 
   fireEvent.click(screen.getByText('LLM'))
   fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
   expect(await screen.findByText(/Estimación realista.*1,25/)).toBeInTheDocument()
+  const fullWorst = 'En el peor caso teórico $1.234,50; la reserva en ejecución corta antes de pasar el tope.'
+  expect(screen.queryByText(fullWorst)).not.toBeInTheDocument()
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Peor caso teórico' }))
+  expect(screen.getByRole('tooltip')).toHaveTextContent(fullWorst)
   expect(screen.getByText(/peor caso teórico.*1\.234,50/)).toBeInTheDocument()
   expect(screen.getByText(/reserva en ejecución corta antes de pasar el tope/)).toBeInTheDocument()
   expect(screen.queryByText(/presupuesto configurado es inferior/i)).not.toBeInTheDocument()
+})
+
+it('conserva el límite de tarifa superior en la ayuda', () => {
+  useGeneratorStore.setState({ llmPreflight: { ready: true, cost: { upper_bound_usd: 1, tier_pricing_known: false } } })
+  render(<ConfigPanel mode="llm" />)
+  const text = 'La tarifa superior no está documentada para algún modelo; se usa su tarifa base.'
+  expect(screen.queryByText(text)).not.toBeInTheDocument()
+  fireEvent.focus(screen.getByRole('button', { name: 'Ayuda: Tarifa superior' }))
+  expect(screen.getByRole('tooltip')).toHaveTextContent(text)
 })
 
 it('shows excluded feed families and missing days without starting a run', async () => {

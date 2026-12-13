@@ -1,10 +1,11 @@
 import { supportsLLMCritic } from '../../../hooks/useGenerator'
+import HelpPopover from '../HelpPopover'
 
 export default function ModelBudgetSection({ count, llm, setLLMConfig, llmLoadingProviders, llmLoadingModels, llmProviders, modelsForProvider, S }: any) {
   return <section className="gen-form-section" aria-label="04 / Modelo y presupuesto">
     <p className="gen-section-eyebrow">04 / Modelo y presupuesto</p><h2 className="gen-section-title">Recursos de búsqueda <span className="gen-group-count">{count}</span></h2>
       {/* Provider + Model */}
-      <div style={S.section}>MODELO LLM</div>
+      <div style={S.section}>MODELO LLM <HelpPopover label="Ayuda: Fallback del modelo"><p>Ante falta de créditos de OpenCode Zen, el fallback usa OpenAI gpt-6.1-sol.</p></HelpPopover></div>
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>PROVIDER</div>
@@ -45,7 +46,7 @@ export default function ModelBudgetSection({ count, llm, setLLMConfig, llmLoadin
         </div>
       </div>
 
-    <p>Ante falta de créditos de OpenCode Zen, el fallback usa OpenAI gpt-6.1-sol.</p>
+    <p>Fallback: OpenAI gpt-6.1-sol.</p>
     <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>MAX BUDGET USD</div>
