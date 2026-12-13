@@ -1,8 +1,8 @@
 """Pure, deterministic strategy composition rules.
 
-Indicator patterns use case-sensitive fnmatch against the resolved key: the
-indicator followed by ``_{timeframe}`` whenever the timeframe is truthy,
-matching the signal evaluator's concatenation convention.
+Indicator patterns use case-sensitive fnmatch against the resolved key. Ordinary
+conditions append ``_{timeframe}`` when truthy; stop-loss and take-profit
+indicator references use the literal key consumed by the runtime.
 """
 from __future__ import annotations
 

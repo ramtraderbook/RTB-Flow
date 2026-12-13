@@ -156,15 +156,16 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
     """Yield (module, indicator) pairs from all condition blocks in a strategy dict."""
     refs: list[tuple[str, str]] = []
 
-    def _add(block: dict) -> None:
+    def _add(block: dict, *, literal: bool = False) -> None:
         mod = (block.get("module") or "").strip()
         ind = block.get("indicator") or ""
         if not isinstance(ind, str):
             ind = ""
-        ind = ind.split(".", 1)[0]
-        tf = block.get("timeframe")
-        if ind and tf:
-            ind = f"{ind}_{tf}"
+        if not literal:
+            ind = ind.split(".", 1)[0]
+            tf = block.get("timeframe")
+            if ind and tf:
+                ind = f"{ind}_{tf}"
         if mod or ind:
             refs.append((mod, ind))
 
@@ -190,20 +191,20 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
     # name-based, así que un exit con indicador muerto sin module ya no bypassea.
     sl = yaml_dict.get("stop_loss")
     if isinstance(sl, dict) and (sl.get("module") or sl.get("indicator")):
-        _add(sl)
+        _add(sl, literal=True)
 
     exit_config = yaml_dict.get("exit_config")
     if isinstance(exit_config, dict):
         for key in ("stop_loss", "take_profit", "take_profit_2"):
             nested = exit_config.get(key)
             if isinstance(nested, dict) and (nested.get("module") or nested.get("indicator")):
-                _add(nested)
+                _add(nested, literal=True)
 
     # take_profit / take_profit_2 (single dicts, rarely have module+indicator but check anyway)
     for tp_key in ("take_profit", "take_profit_2"):
         tp = yaml_dict.get(tp_key)
         if isinstance(tp, dict) and (tp.get("module") or tp.get("indicator")):
-            _add(tp)
+            _add(tp, literal=True)
 
     return refs
 

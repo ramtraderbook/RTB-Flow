@@ -90,8 +90,9 @@ def test_forbidden_exit_references(block):
         strategy = {'exit_config': {block.removeprefix('nested_'): ref}}
     else:
         strategy = {block: ref}
-    violations = evaluate_composition(strategy, rules(forbidden_indicator_patterns=['vwap_4h_4h']))
-    assert violations[0]['offending_keys'] == ['vwap_4h_4h']
+    resolved = 'vwap_4h_4h' if block == 'exit_conditions' else 'vwap_4h'
+    violations = evaluate_composition(strategy, rules(forbidden_indicator_patterns=[resolved]))
+    assert violations[0]['offending_keys'] == [resolved]
     assert evaluate_composition(strategy, rules(required_indicator_patterns=['vwap*']))
 
 
