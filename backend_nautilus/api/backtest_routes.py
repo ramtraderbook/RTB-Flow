@@ -1173,7 +1173,6 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         run_id = f"naut_{dispatch_id}"
         from backend_nautilus.api.fresh_run_artifacts import (
             FreshDispatchOrphaned,
-            _pid_is_alive,
             recover_fresh_dispatch,
         )
 
@@ -1184,9 +1183,9 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                     _RESULTS_DIR / "fresh-artifacts",
                     run_id,
                         body.expected_binding,
-                        pid_is_alive=lambda pid: bool(
+                        active_pid_is_alive=lambda pid: bool(
                             active.proc and (pid == 0 or active.proc.pid == pid)
-                        ) or _pid_is_alive(pid),
+                        ),
                 )
             else:
                 recovered = recover_fresh_dispatch(

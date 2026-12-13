@@ -56,6 +56,19 @@ proof of complete sampling or of what the subprocess actually consumed. They do
 not certify PnL, edge, parity or promotion. Old runs and caches remain unknown.
 
 
+## Fresh process liveness after restart
+
+Fresh dispatch recovery checks process liveness as alive, dead or unknown. Windows
+uses non-destructive process queries, never `os.kill`; access denial or an
+inconclusive query is unknown. A process created over five seconds after the
+recorded start is treated as a reused PID. The start is recorded before spawn,
+and the actual Python child may follow a Windows venv launcher, so the tolerance
+allows normal startup latency. On POSIX a permission error indicates an existing
+process. Unknown liveness is logged at a limited rate and remains recovered/running
+for the next check: it does not mark the attempt orphaned or consume a retry.
+A definitely dead process without a completion artifact remains orphaned.
+Artifact binding and completion verification remain unchanged.
+
 ## Deduplication cost and tracking retention
 
 - **Dedup scan cost (pending).** Associated launches scan the tracking directory off the event loop. Records of other identities are skipped after reading their small launch context; records of the same identity are always fully validated, including terminal ones, so corrupt same-identity evidence fails closed with a named 409 instead of allowing a duplicate launch. The cost still grows with retained records; a finite bound is pending (an in-memory index was withdrawn because a cache keyed on the directory mtime could hide an edited same-identity corrupt record).

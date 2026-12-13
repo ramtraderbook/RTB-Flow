@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
+import logging
 import os
+import time
+from enum import Enum
 import re
 import shutil
 from collections.abc import Callable, Mapping
@@ -270,14 +274,86 @@ def mark_fresh_launch_failed(run_dir: str | Path, *, error: str) -> None:
     _write_json(path / "launch-failed.json", body | {"receipt_sha256": _json_hash(body)})
 
 
-def _pid_is_alive(pid: int) -> bool:
+class ProcessLiveness(Enum):
+    ALIVE = "alive"
+    DEAD = "dead"
+    UNKNOWN = "unknown"
+
+
+# The timestamp is captured before Popen; the manifest PID is bound by the
+# Python child, which can follow a Windows venv launcher. Allow spawn latency.
+_PROCESS_START_TOLERANCE_NS = 5_000_000_000
+_last_unknown_warning = 0.0
+
+
+def _open_windows_process(pid: int) -> tuple[int | None, int]:
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    return handle, 0 if handle else ctypes.get_last_error()
+
+
+def _windows_creation_ns(kernel: Any, handle: int) -> int | None:
+    from ctypes import wintypes
+
+    creation, exit_time, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in (creation, exit_time, kernel_time, user_time))):
+        return None
+    ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+    return (ticks - 116444736000000000) * 100
+
+
+def _pid_is_alive(pid: int, started_at_ns: int | None = None) -> ProcessLiveness:
     if pid <= 0:
-        return False
+        return ProcessLiveness.DEAD
+    if os.name == "nt":
+        from ctypes import wintypes
+
+        handle, error = _open_windows_process(pid)
+        if not handle:
+            return ProcessLiveness.DEAD if error == 87 else ProcessLiveness.UNKNOWN
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        try:
+            code = wintypes.DWORD()
+            if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return ProcessLiveness.UNKNOWN
+            if code.value != 259:
+                return ProcessLiveness.DEAD
+            if started_at_ns is not None:
+                creation = _windows_creation_ns(kernel, handle)
+                if creation is None:
+                    return ProcessLiveness.UNKNOWN
+                if creation > started_at_ns + _PROCESS_START_TOLERANCE_NS:
+                    return ProcessLiveness.DEAD
+            return ProcessLiveness.ALIVE
+        finally:
+            kernel.CloseHandle(handle)
     try:
         os.kill(pid, 0)
+    except ProcessLookupError:
+        return ProcessLiveness.DEAD
+    except PermissionError:
+        return ProcessLiveness.ALIVE
     except OSError:
-        return False
-    return True
+        return ProcessLiveness.UNKNOWN
+    return ProcessLiveness.ALIVE
+
+
+def _warn_unknown_liveness(pid: int) -> None:
+    global _last_unknown_warning
+    now = time.monotonic()
+    if now - _last_unknown_warning >= 60:
+        _last_unknown_warning = now
+        logging.getLogger(__name__).warning("Fresh process %s liveness unknown; retrying observation", pid)
 
 
 def recover_fresh_dispatch(
@@ -285,7 +361,8 @@ def recover_fresh_dispatch(
     nautilus_run_id: str,
     expected_binding: dict[str, Any],
     *,
-    pid_is_alive: Callable[[int], bool] = _pid_is_alive,
+    pid_is_alive: Callable[[int], bool | ProcessLiveness] | None = None,
+    active_pid_is_alive: Callable[[int], bool] | None = None,
 ) -> dict[str, Any] | None:
     """Recover a content-bound launch without ever spawning it twice.
 
@@ -324,7 +401,10 @@ def recover_fresh_dispatch(
     if pid == 0:
         failed_path = run_dir / "launch-failed.json"
         if not failed_path.is_file():
-            if pid_is_alive(0):
+            observed = pid_is_alive(0) if pid_is_alive else False
+            if observed is True or observed is ProcessLiveness.ALIVE or (
+                active_pid_is_alive and active_pid_is_alive(0)
+            ):
                 return {
                     "nautilus_run_id": nautilus_run_id,
                     "artifact_dir": str(run_dir),
@@ -351,7 +431,20 @@ def recover_fresh_dispatch(
         or int(identity.get("started_at_ns") or 0) <= 0
     ):
         raise ArtifactVerificationError("Fresh process identity mismatch")
-    if (run_dir / "completion.json").is_file() or pid_is_alive(pid):
+    if (run_dir / "completion.json").is_file():
+        liveness = ProcessLiveness.ALIVE
+    elif active_pid_is_alive and active_pid_is_alive(pid):
+        liveness = ProcessLiveness.ALIVE
+    elif pid_is_alive is not None:
+        observed = pid_is_alive(pid)
+        liveness = observed if isinstance(observed, ProcessLiveness) else (
+            ProcessLiveness.ALIVE if observed else ProcessLiveness.DEAD
+        )
+    else:
+        liveness = _pid_is_alive(pid, int(identity["started_at_ns"]))
+    if liveness is ProcessLiveness.UNKNOWN:
+        _warn_unknown_liveness(pid)
+    if liveness is not ProcessLiveness.DEAD:
         return {
             "nautilus_run_id": nautilus_run_id,
             "artifact_dir": str(run_dir),
