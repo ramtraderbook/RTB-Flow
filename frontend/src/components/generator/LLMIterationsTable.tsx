@@ -144,7 +144,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
 
   if (!iterations || iterations.length === 0) {
     return (
-      <div className="bg-panel" style={S.wrap}>
+      <div className="bg-panel llm-iterations-empty" style={S.wrap}>
         <div style={S.header}>
           <div style={S.title}>Iteraciones</div>
         </div>

@@ -5,6 +5,13 @@ import LLMIterationsTable from './LLMIterationsTable'
 describe('LLMIterationsTable', () => {
   afterEach(() => vi.unstubAllGlobals())
 
+  it('renders a compact empty state without the results filler class', () => {
+    render(<LLMIterationsTable iterations={[]} />)
+    const empty = screen.getByText('Sin iteraciones aun').parentElement!
+    expect(empty).toHaveClass('llm-iterations-empty')
+    expect(empty).not.toHaveClass('llm-results-internal-scroll')
+  })
+
   it('opens the conversation for the selected iteration', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => [{
       phase: 'planner', attempt: 1, model: 'test-model', tokens_in: 1234, tokens_out: 20,

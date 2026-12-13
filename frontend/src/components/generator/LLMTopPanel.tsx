@@ -90,26 +90,27 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
     if ((isMilestone || classicPreview) && iter.strategy_id != null) setSelected(previous => previous?.runId === runId && previous.id === iter.strategy_id ? null : { id: iter.strategy_id, runId })
     if (!isMilestone) onSelectIteration?.(iter)
   }
-  return <section className="gen-results-card">
+  return <section className={`gen-results-card${rows.length === 0 ? ' gen-results-card-empty' : ''}`}>
     <h2>Estrategias <HelpPopover label="Ayuda: Orden de estrategias">{isMilestone ? 'Orden de la lista corta' : `${candidates.length} candidatas con estrategia en iteraciones · Orden por iteración (no financiero)`}; Cribado solo prefiltra y no constituye aprobación financiera.</HelpPopover></h2>
     <p>{isMilestone ? 'Lista corta' : `${candidates.length} candidatas · orden por iteración (no financiero)`} · Cribado no es aprobación financiera.</p>
     <div className="gen-results-filters"><label>Estado <select value={state} onChange={event => setState(event.target.value)}><option value="">Todos</option><option>Validada</option><option>Rechazada</option><option>Lista corta</option><option>Cribado aprox.</option></select></label>
     <label>Dirección <select value={direction} onChange={event => setDirection(event.target.value)}><option value="">Todas</option><option>LONG</option><option>SHORT</option></select></label><label>Buscar <input value={search} onChange={event => setSearch(event.target.value)} /></label></div>
     <div className="gen-results-scroll"><table aria-label="Estrategias" className="gen-results-table">
-      <thead><tr><th colSpan={3}>Candidata</th><th colSpan={5}>Cribado aprox.</th><th colSpan={1}>Replay Nautilus</th><th>Acciones</th></tr><tr><th>Rango / estrategia</th><th>Dir.</th><th>Estado</th><th>PF aprox. (Cribado)</th><th>WR aprox. (Cribado)</th><th>Max DD aprox. (Cribado)</th><th>Trades aprox. (Cribado)</th><th>Fitness aprox. (Cribado)</th><th>PF Replay</th><th>Acciones</th></tr></thead>
+      <thead><tr><th className="gen-results-sticky-identity">Candidata</th><th colSpan={2} aria-hidden="true"></th><th colSpan={5}>Cribado aprox.</th><th colSpan={1}>Replay Nautilus</th><th className="gen-results-sticky-actions">Acciones</th></tr><tr><th className="gen-results-sticky-identity">Rango / estrategia</th><th>Dir.</th><th>Estado</th><th>PF aprox. (Cribado)</th><th>WR aprox. (Cribado)</th><th>Max DD aprox. (Cribado)</th><th>Trades aprox. (Cribado)</th><th>Fitness aprox. (Cribado)</th><th>PF Replay</th><th className="gen-results-sticky-actions">Acciones</th></tr></thead>
       <tbody>{rows.length === 0 && <tr><td colSpan={10}>{candidates.length === 0 ? 'Sin candidatas de Cribado aún.' : 'Sin estrategias para estos filtros.'}</td></tr>}{rows.map(({ item: iter, index, badge, reason }) => {
         const m = iter.metrics || {}
         return <tr key={iter.id || index} onClick={() => select(iter)}>
-          <td>#{isMilestone ? (iter.rank ?? index + 1) : (iter.iteration_number ?? iter.iteration ?? '—')} · <span>{iter.strategy_name || '—'}</span></td><td title={iter.direction == null ? 'no informado por la API' : undefined}>{iter.direction || '—'}</td>
+          <td className="gen-results-sticky-identity">#{isMilestone ? (iter.rank ?? index + 1) : (iter.iteration_number ?? iter.iteration ?? '—')} · <span>{iter.strategy_name || '—'}</span></td><td title={iter.direction == null ? 'no informado por la API' : undefined}>{iter.direction || '—'}</td>
           <td><span className="gen-results-badge">{badge}</span>{badge === 'Rechazada' && reason && <div>{reason}</div>}</td>
           <td title={m.profit_factor == null ? 'no informado por la API' : undefined}>{fmtRatio(m.profit_factor)}</td><td title={m.win_rate == null ? 'no informado por la API' : undefined}>{m.win_rate == null ? '—' : `${fmt(m.win_rate, 1)}%`}</td><td title={m.max_drawdown_pct == null ? 'no informado por la API' : undefined}>{m.max_drawdown_pct == null ? '—' : `${fmt(m.max_drawdown_pct, 1)}%`}</td><td title={iter.total_trades == null ? 'no informado por la API' : undefined}>{iter.total_trades == null ? '—' : fmt(iter.total_trades, 0)}</td><td title={iter.fitness_score == null ? 'no informado por la API' : undefined}>{fmt(iter.fitness_score, 3)}</td><td title={iter.replay_pf == null ? 'no informado por la API' : undefined}>{fmtRatio(iter.replay_pf)}</td>
-          <td><button className="gen-results-detail" type="button" onClick={event => { event.stopPropagation(); select(iter) }} aria-label={`Ver detalle de ${iter.strategy_name || 'candidata'}`} aria-expanded={iter.strategy_id != null && selectedRow?.item.strategy_id === iter.strategy_id}>Ver detalle</button></td>
+          <td className="gen-results-sticky-actions"><button className="gen-results-detail" type="button" onClick={event => { event.stopPropagation(); select(iter) }} aria-label={`Ver detalle de ${iter.strategy_name || 'candidata'}`} aria-expanded={iter.strategy_id != null && selectedRow?.item.strategy_id === iter.strategy_id}>Ver detalle</button></td>
         </tr>
       })}</tbody>
     </table></div>
-    {!selectedRow && <aside className="llm-results-preview" aria-label="Vista previa de candidata">Seleccioná una candidata</aside>}
-    {selectedRow && selected && <CandidateDetailPanel key={String(selected.id)} strategyId={selected.id} expectedRunId={runId} onBack={() => setSelected(null)}
-      candidate={selectedRow.item} badge={selectedRow.badge} reason={selectedRow.reason} replayMetrics={selectedRow.replayMetrics}
-      designWindow={milestoneStatus?.design_window} holdoutWindow={milestoneStatus?.holdout_window} />}
+    <aside className={`llm-results-preview${selectedRow ? '' : ' llm-results-preview-empty'}`} aria-label="Vista previa de candidata">
+      {selectedRow && selected ? <CandidateDetailPanel key={String(selected.id)} strategyId={selected.id} expectedRunId={runId} onBack={() => setSelected(null)}
+        candidate={selectedRow.item} badge={selectedRow.badge} reason={selectedRow.reason} replayMetrics={selectedRow.replayMetrics}
+        designWindow={milestoneStatus?.design_window} holdoutWindow={milestoneStatus?.holdout_window} /> : 'Seleccioná una candidata'}
+    </aside>
   </section>
 }
