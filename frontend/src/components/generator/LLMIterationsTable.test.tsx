@@ -50,6 +50,17 @@ describe('LLMIterationsTable', () => {
     expect(screen.getByRole('button', { name: 'Trades' })).toBeInTheDocument()
   })
 
+  it('orders rows by iteration when iteration_number is absent', () => {
+    render(<LLMIterationsTable iterations={[
+      { id: 2, iteration: 2, outcome: 'pass', strategy_name: 'Segunda' },
+      { id: 1, iteration: 1, outcome: 'pass', strategy_name: 'Primera' },
+    ]} />)
+    const names = () => screen.getAllByRole('row').slice(1).map(row => row.textContent)
+    expect(names()).toEqual([expect.stringContaining('Primera'), expect.stringContaining('Segunda')])
+    fireEvent.change(screen.getByLabelText('Orden'), { target: { value: 'desc' } })
+    expect(names()).toEqual([expect.stringContaining('Segunda'), expect.stringContaining('Primera')])
+  })
+
   it('shows the historical 404 state', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }))
     render(<LLMIterationsTable iterations={[{ id: 1, run_id: 'llm_old', iteration: 1, outcome: 'fail_parse' }]} />)

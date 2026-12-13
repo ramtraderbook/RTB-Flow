@@ -1,0 +1,24 @@
+.llm-live-strip { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:8px 12px; background:var(--color-panel-alt); color:var(--color-text-secondary); font-size:12px; }
+.llm-live-strip strong { color:var(--color-text); }
+.llm-live-strip button { height:28px; padding:0 10px; background:var(--color-surface-2); color:var(--color-text); border:1px solid var(--color-border); border-radius:6px; font-size:12px; }
+.llm-live-spacer { flex:1; }
+.llm-live-mini { width:80px; height:4px; background:var(--color-border); }
+.llm-live-mini i { display:block; height:100%; background:var(--color-focus-ring); }
+.gen-theme .gen-live-stack:has(.llm-live-strip), .gen-live-stack:has(.llm-live-strip) { display:flex; flex-direction:column; height:calc(100vh - 120px); min-height:0; overflow:auto; gap:10px; }
+.gen-theme .gen-live-stack:has(.llm-live-strip) > * { flex-shrink:0; }
+.gen-theme .gen-live-stack:has(.llm-live-strip) > .llm-live-ledger { flex:1 0 180px; }
+.gen-theme .llm-live-track, .gen-theme .llm-live-middle > .gen-live-card, .gen-theme .llm-live-ledger { padding:10px 12px; border-radius:var(--radius-panel); }
+.gen-theme .llm-live-track p { margin:4px 0; }
+.gen-theme .gen-live-stack > .gen-llm-progress { padding:6px 10px; }
+.llm-live-strip { order:0; }
+.gen-live-stack > [aria-label="Indicadores de la corrida"] { order:1; }
+.llm-live-track { order:2; }
+.gen-live-stack > .gen-llm-progress { order:3; }
+.llm-live-middle { order:4; }
+.llm-live-ledger { order:5; flex:1; min-height:180px; overflow:auto; }
+.llm-live-extra { order:6; color:var(--color-text-secondary); font-size:11px; }
+.llm-live-track p, .llm-live-middle p { color:var(--color-text-secondary); font-size:11px; }
+.llm-live-middle { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.llm-live-ledger select, .llm-live-ledger button { min-height:28px; font-size:11px !important; }
+.llm-live-ledger th, .llm-live-ledger td, .llm-live-ledger label { font-size:11px !important; }
+@media (max-width: 1000px) { .llm-live-middle { grid-template-columns:1fr; } }

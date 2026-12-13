@@ -192,13 +192,14 @@ describe('LLM rejection funnel and polling', () => {
     expect(screen.queryByRole('region', { name: 'Embudo de iteraciones' })).not.toBeInTheDocument()
   })
 
-  it('never calls classic run endpoints for a milestone run, even after filtering', async () => {
+  it('never calls classic run endpoints for a milestone run without a classic ledger', async () => {
     useGeneratorStore.setState({ runId: 'm1', runType: 'milestone' })
     const fetcher = vi.fn(async (_url: string) => ok({ state: 'VALIDATED', shortlist: [] }))
     vi.stubGlobal('fetch', fetcher)
     render(<LLMResultsPanel />)
     await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/generator/llm/milestones/m1'))
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Solo candidatas de Cribado' }))
+    expect(screen.queryByRole('checkbox', { name: 'Solo candidatas de Cribado' })).not.toBeInTheDocument()
+    expect(screen.getByText('Este carril no lista filas de iteraciones clásicas.')).toBeVisible()
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(fetcher.mock.calls.some(([url]) => String(url) === '/api/generator/llm/runs/m1/archive')).toBe(true)
     expect(fetcher.mock.calls.some(([url]) => String(url).includes('/llm/runs/') && String(url) !== '/api/generator/llm/runs/m1/archive')).toBe(false)

@@ -153,7 +153,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
     )
   }
 
-  const sorted = [...iterations].sort((a, b) => ((a.iteration_number ?? 0) - (b.iteration_number ?? 0)) * (order === 'asc' ? 1 : -1))
+  const sorted = [...iterations].sort((a, b) => ((a.iteration_number ?? a.iteration ?? 0) - (b.iteration_number ?? b.iteration ?? 0)) * (order === 'asc' ? 1 : -1))
 
   return (
     <div className="bg-panel" style={S.wrap}>
