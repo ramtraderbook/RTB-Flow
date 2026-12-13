@@ -190,6 +190,12 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
     if isinstance(sl, dict) and (sl.get("module") or sl.get("indicator")):
         _add(sl)
 
+    exit_config = yaml_dict.get("exit_config")
+    if isinstance(exit_config, dict):
+        nested_sl = exit_config.get("stop_loss")
+        if isinstance(nested_sl, dict) and (nested_sl.get("module") or nested_sl.get("indicator")):
+            _add(nested_sl)
+
     # take_profit / take_profit_2 (single dicts, rarely have module+indicator but check anyway)
     for tp_key in ("take_profit", "take_profit_2"):
         tp = yaml_dict.get(tp_key)

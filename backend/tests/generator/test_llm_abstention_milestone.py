@@ -13,18 +13,17 @@ from backend.storage.database import Database
 
 
 @pytest.mark.asyncio
-async def test_abstention_terminates_without_shortlist():
+async def test_abstention_shortlists_paid_candidates():
     storage = AsyncMock()
-    storage.get_milestone.side_effect = [
-        {'state': 'GENERATING'},
-        {'state': 'COMPLETED_NO_VALIDATED_CANDIDATE', 'terminal_reason': 'repeated_abstention'},
-    ]
+    storage.get_milestone.return_value = {'state': 'GENERATING'}
     storage.get_llm_run_config.return_value = SimpleNamespace(status='completed', stop_reason='repeated_abstention')
+    storage.count_distinct_canonical_screening_yamls.return_value = 2
+    storage.list_screening_candidates.return_value = []
+    storage.persist_shortlist.return_value = {'state': 'SHORTLISTED'}
     result = await MilestoneCoordinator(storage, launcher=None, verifier=None).tick('run')
-    storage.mark_milestone_exhausted.assert_awaited_once_with('run', 'repeated_abstention')
-    storage.persist_shortlist.assert_not_awaited()
-    assert result['state'] == 'COMPLETED_NO_VALIDATED_CANDIDATE'
-    assert result['terminal_reason'] == 'repeated_abstention'
+    storage.mark_milestone_exhausted.assert_not_awaited()
+    storage.persist_shortlist.assert_awaited_once()
+    assert result['state'] == 'SHORTLISTED'
 
 
 @pytest.mark.asyncio

@@ -73,3 +73,9 @@ def test_defaults_and_immutable_rules():
     assert render_feedback_es([]) == ''
     with pytest.raises((AttributeError, TypeError)):
         r.required_modules = ('technical',)
+
+
+def test_null_timeframe_resolves_like_evaluator():
+    strategy = {'required_conditions': [{'indicator': 'rsi_4h', 'timeframe': None}]}
+    assert evaluate_composition(strategy, rules(required_indicator_patterns=['rsi_4h'])) == []
+    assert evaluate_composition(strategy, rules(forbidden_indicator_patterns=['rsi_4h']))

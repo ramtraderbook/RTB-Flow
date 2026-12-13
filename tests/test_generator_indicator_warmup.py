@@ -34,3 +34,12 @@ def test_opt_in_gate_and_catalog():
     catalog = {'technical': [{'name': 'ema_1D_20'}, {'name': 'macd_4h'}, {'name': 'unknown_1D'}]}
     assert filter_catalog_by_warmup(catalog) == catalog
     assert [x['name'] for x in filter_catalog_by_warmup(catalog, max_warmup_days=21)['technical']] == ['macd_4h', 'unknown_1D']
+
+
+def test_nested_stop_loss_is_subject_to_warmup_guard():
+    yaml = '''exit_config:
+  stop_loss:
+    type: below_indicator
+    indicator: ema_4h_50
+'''
+    assert find_unsupported_nautilus_indicators(yaml, max_warmup_days=21) == ['.ema_4h_50']

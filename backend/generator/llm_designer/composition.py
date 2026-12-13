@@ -1,7 +1,7 @@
 """Pure, deterministic strategy composition rules.
 
 Indicator patterns use case-sensitive fnmatch against the resolved key: the
-indicator followed by ``_{timeframe}`` whenever a timeframe field is present,
+indicator followed by ``_{timeframe}`` whenever the timeframe is truthy,
 matching the signal evaluator's concatenation convention.
 """
 from __future__ import annotations
@@ -48,7 +48,7 @@ def _indicator(condition: dict) -> str | None:
     indicator = condition.get('indicator')
     if not isinstance(indicator, str):
         return None
-    if 'timeframe' in condition:
+    if condition.get('timeframe'):
         return f"{indicator}_{condition['timeframe']}"
     return indicator
 

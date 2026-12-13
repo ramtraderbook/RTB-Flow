@@ -660,14 +660,18 @@ def verify_fresh_artifacts(
                 if metrics.get("processed_aggtrade_days_utc") != days:
                     raise ValueError("processed days")
                 boundary = int(datetime.combine(sealed_start, datetime.min.time(), tzinfo=timezone.utc).timestamp() * 1000)
+                end_boundary = int(datetime.combine(sealed_end, datetime.min.time(), tzinfo=timezone.utc).timestamp() * 1000)
                 fills = metrics.get("native_fills")
                 count = metrics.get("native_fill_count")
-                if not isinstance(fills, list) or type(count) is not int or count != len(fills):
+                trades = metrics.get("total_trades")
+                if (not isinstance(fills, list) or type(count) is not int or count != len(fills)
+                    or type(trades) is not int or trades < 0 or count < trades):
                     raise ValueError("native fill count")
                 previous_ts = boundary
                 for fill in fills:
                     if (not isinstance(fill, dict) or type(fill.get("ts_ms")) is not int
-                        or fill["ts_ms"] < previous_ts or fill.get("side") not in ("BUY", "SELL")):
+                        or fill["ts_ms"] < previous_ts or fill["ts_ms"] >= end_boundary
+                        or fill.get("side") not in ("BUY", "SELL")):
                         raise ValueError("native fill")
                     previous_ts = fill["ts_ms"]
                 ledger = metrics.get("entry_signal_observations")
@@ -678,7 +682,8 @@ def verify_fresh_artifacts(
                     raise ValueError("entry observation count")
                 for observation in observations:
                     if (not isinstance(observation, dict) or type(observation.get("timestamp_ms")) is not int
-                        or observation["timestamp_ms"] < boundary or observation.get("side") not in ("LONG", "SHORT")):
+                        or not boundary <= observation["timestamp_ms"] < end_boundary
+                        or observation.get("side") not in ("LONG", "SHORT")):
                         raise ValueError("entry observation")
             except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
                 raise ArtifactVerificationError("invalid Fresh preroll evidence") from exc

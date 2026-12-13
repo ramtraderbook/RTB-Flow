@@ -143,3 +143,16 @@ def test_preroll_rejects_bad_evidence(tmp_path, mutate):
     run, binding = _completed_preroll(tmp_path, mutate)
     with pytest.raises(ArtifactVerificationError):
         verify_fresh_artifacts(run, binding)
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda m, t: m.update(native_fills=[], native_fill_count=0),
+    lambda m, t: m.update(total_trades=3),
+    lambda m, t: [f.update(ts_ms=t + 7 * 86400000) for f in m['native_fills']],
+    lambda m, t: m['entry_signal_observations']['observations'][0].update(timestamp_ms=t + 7 * 86400000),
+])
+def test_preroll_rejects_missing_or_out_of_window_execution(tmp_path, mutate):
+    from backend_nautilus.api.fresh_run_artifacts import ArtifactVerificationError, verify_fresh_artifacts
+    run, binding = _completed_preroll(tmp_path, mutate)
+    with pytest.raises(ArtifactVerificationError):
+        verify_fresh_artifacts(run, binding)
