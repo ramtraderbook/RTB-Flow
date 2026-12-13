@@ -19,6 +19,12 @@ afterEach(() => {
 })
 
 describe('Header layout', () => {
+  it('uses readable text tokens for the wordmark and version', () => {
+    render(<MemoryRouter><Header /></MemoryRouter>)
+    expect(screen.getByText('RTB-Flow')).toHaveStyle({ color: 'var(--color-text)' })
+    expect(screen.getByText('v1.0')).toHaveStyle({ color: 'var(--color-text-secondary)' })
+  })
+
   it('uses Neural chrome for active and inactive navigation', () => {
     render(<MemoryRouter initialEntries={['/analysis']}><Header /></MemoryRouter>)
     const active = screen.getByRole('link', { name: 'AI' })

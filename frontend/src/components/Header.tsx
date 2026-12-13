@@ -98,10 +98,10 @@ export default function Header() {
       {/* Logo + Nav */}
       <div className="flex min-w-[120px] flex-1 items-center gap-4 lg:min-w-[180px]">
         <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
-          <span className="font-semibold text-base tracking-wider" style={{ color: 'var(--color-primary)' }}>
+          <span className="font-semibold text-base tracking-wider" style={{ color: 'var(--color-text)' }}>
             RTB-Flow
           </span>
-          <span className="hidden text-sm text-fg-muted lg:inline">v1.0</span>
+          <span className="hidden text-sm lg:inline" style={{ color: 'var(--color-text-secondary)' }}>v1.0</span>
         </div>
         <nav aria-label="Principal" className="flex min-w-0 items-center overflow-x-auto whitespace-nowrap" style={{ borderLeft: '1px solid var(--color-border)', paddingLeft: '12px', gap: '4px' }}>
           {profile !== 'lab' && <NavLink
