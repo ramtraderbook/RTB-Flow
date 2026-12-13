@@ -18,7 +18,7 @@ const TF_TEXT_COLORS: Record<string, string> = {
   '1h':  '#60a5fa',  // azul — Intradía-L
   '4h':  '#a78bfa',  // púrpura — Contexto/IA
   '1D':  '#fb923c',  // naranja — Macro/IA
-  '1W':  '#64748b',  // gris — sin rol asignado
+  '1W':  '#94a3b8',  // gris — sin rol asignado
 }
 
 // Badge colors (bg + text) por rol
@@ -37,5 +37,5 @@ export const TF_ROLE_COLORS: Record<string, RoleColor> = {
  * @returns Hex color
  */
 export function tfColor(tf: string): string {
-  return TF_TEXT_COLORS[tf] || '#64748b'
+  return TF_TEXT_COLORS[tf] || '#94a3b8'
 }

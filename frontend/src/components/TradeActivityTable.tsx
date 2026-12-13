@@ -18,7 +18,7 @@ function regimeColor(regime) {
     case 'ACTIVE': return '#f59e0b'
     case 'NORMAL': return '#94a3b8'
     case 'QUIET': return '#3b82f6'
-    case 'DEAD': return '#475569'
+    case 'DEAD': return '#94a3b8'
     default: return '#94a3b8'
   }
 }
@@ -35,8 +35,8 @@ function divColor(div) {
   switch (div) {
     case 'WHALE': return '#f59e0b'   // yellow - institutional
     case 'RETAIL': return '#ef4444'  // red - noise
-    case 'NEUTRAL': return '#475569'
-    default: return '#475569'
+    case 'NEUTRAL': return '#94a3b8'
+    default: return '#94a3b8'
   }
 }
 
@@ -157,7 +157,7 @@ const TOOLTIP_REGIME = (
           ['ACTIVE', '#f59e0b', 'P ≥ 75 — Alta actividad. Buenas condiciones.'],
           ['NORMAL', '#cbd5e1', 'P 25–74 — Actividad dentro de lo esperado.'],
           ['QUIET',  '#3b82f6', 'P 10–24 — Actividad baja. Señales menos fiables.'],
-          ['DEAD',   '#64748b', 'P < 10 — Sin actividad. No operar scalping.'],
+          ['DEAD',   '#94a3b8', 'P < 10 — Sin actividad. No operar scalping.'],
         ].map(([range, color, desc]) => (
           <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
@@ -187,7 +187,7 @@ const TOOLTIP_SIGNAL = (
         {[
           ['WHALE',   '#f59e0b', 'Vol P≥75 pero Trades P<50 — Pocos trades, tamaño grande. Institucional.'],
           ['RETAIL',  '#ef4444', 'Trades P≥75 pero Vol P<50 — Muchos trades pequeños. Ruido retail.'],
-          ['NEUTRAL', '#475569', 'Sin divergencia significativa.'],
+          ['NEUTRAL', '#94a3b8', 'Sin divergencia significativa.'],
         ].map(([range, color, desc]) => (
           <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>

@@ -13,7 +13,7 @@ export const INF_METRIC_THRESHOLD = 1e11
 export const TOP_TIER_GREEN = '#4ade80'
 const AMBER = '#fbbf24'
 const RED = '#f87171'
-const GREY = '#6b7280'
+const GREY = '#94a3b8'
 
 export const isInfMetric = (v: any): boolean =>
   typeof v === 'number' && (!Number.isFinite(v) || Math.abs(v) >= INF_METRIC_THRESHOLD)

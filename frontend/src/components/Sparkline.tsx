@@ -8,7 +8,7 @@
 
 const UP = '#22c55e'
 const DOWN = '#ef4444'
-const FLAT = '#475569'
+const FLAT = '#94a3b8'
 
 interface SparklineProps {
   data?: number[]

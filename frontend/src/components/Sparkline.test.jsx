@@ -14,7 +14,8 @@ describe('Sparkline colors', () => {
     rerender(<Sparkline data={[2, 1]} />)
     expect(container.querySelector('polyline')).toHaveAttribute('stroke', '#ef4444')
     rerender(<Sparkline data={[1, 1]} />)
-    expect(container.querySelector('polyline')).toHaveAttribute('stroke', '#475569')
+    // L8: flat data remains neutral, but is readable on the Neural panel.
+    expect(container.querySelector('polyline')).toHaveAttribute('stroke', '#94a3b8')
     rerender(<Sparkline data={[1, 2]} color="#123456" />)
     expect(container.querySelector('polyline')).toHaveAttribute('stroke', '#123456')
   })

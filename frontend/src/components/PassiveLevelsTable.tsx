@@ -189,7 +189,7 @@ const TOOLTIP_PEAK = (
           ['>= 100 BTC', '#22d3ee', 'Wall institucional grande'],
           ['50–99 BTC',  '#f59e0b', 'Wall significativo'],
           ['20–49 BTC',  '#94a3b8', 'Wall menor'],
-          ['< 20 BTC',   '#475569', 'Volumen normal'],
+          ['< 20 BTC',   '#94a3b8', 'Volumen normal'],
         ].map(([range, color, desc]) => (
           <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
@@ -304,7 +304,7 @@ const TOOLTIP_PERSIST = (
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
       <tbody>
         {[
-          ['< 30s',    '#475569', 'No elegible aún (filtro anti-spoofing)'],
+          ['< 30s',    '#94a3b8', 'No elegible aún (filtro anti-spoofing)'],
           ['30s–30m',  '#22d3ee', 'Wall con relevancia inicial'],
           ['30m–4h',   '#f59e0b', 'Wall intradía consolidado'],
           ['>= 4h',    '#94a3b8', 'Wall persistente / institucional'],

@@ -343,9 +343,9 @@ export default function Header() {
             </span>
             <span className="hidden xl:inline">
               {' | '}
-              <span style={{ color: '#475569' }}>{fmtCountdown(general.next_funding_countdown_s)}</span>
+              <span style={{ color: 'var(--color-text-muted)' }}>{fmtCountdown(general.next_funding_countdown_s)}</span>
               {' | '}
-              <span style={{ color: '#64748b', fontSize: '10px' }}>
+              <span style={{ color: 'var(--color-text-muted)', fontSize: '10px' }}>
                 {general.funding_direction === 'long_pays' ? 'Long paga' :
                  general.funding_direction === 'short_pays' ? 'Short paga' : ''}
               </span>
@@ -375,7 +375,7 @@ export default function Header() {
             <div className={`w-2.5 h-2.5 rounded-full ${status.label !== 'LIVE' ? 'blink' : ''}`} style={{ backgroundColor: status.dot }} />
             <span className="text-sm font-semibold" style={{ color: status.color }}>{status.label}</span>
           </div>
-          <span className="hidden text-[10px] uppercase tracking-[0.18em] lg:block" style={{ color: '#64748b' }}>{status.detail}</span>
+          <span className="hidden text-[10px] uppercase tracking-[0.18em] lg:block" style={{ color: 'var(--color-text-muted)' }}>{status.detail}</span>
         </div>
       </div>
     </header>

@@ -19,7 +19,7 @@ function regimeColor(regime) {
     case 'HIGH': return '#f59e0b'
     case 'NORMAL': return '#94a3b8'
     case 'LOW': return '#3b82f6'
-    case 'DEAD': return '#475569'
+    case 'DEAD': return '#94a3b8'
     default: return '#94a3b8'
   }
 }
@@ -192,7 +192,7 @@ const TOOLTIP_REGIME = (
           ['HIGH',      '#f59e0b', 'P ≥ 75 — Participación elevada. Buenas condiciones.'],
           ['NORMAL',    '#cbd5e1', 'P 25–74 — Volumen dentro de lo esperado.'],
           ['LOW',       '#3b82f6', 'P 10–24 — Participación baja. Señales débiles.'],
-          ['DEAD',      '#64748b', 'P < 10 — Sin participación. No operar scalping.'],
+          ['DEAD',      '#94a3b8', 'P < 10 — Sin participación. No operar scalping.'],
         ].map(([range, color, desc]) => (
           <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>

@@ -47,12 +47,12 @@ const STATE_CFG: Record<string, { color: string; glow: string; label: string }> 
   STARTING: { color: '#3b82f6', glow: '0 0 5px #3b82f6', label: 'STARTING' },
   RESTARTING: { color: '#f59e0b', glow: '0 0 5px #f59e0b', label: 'RESTARTING' },
   STOPPING: { color: '#f59e0b', glow: '0 0 5px #f59e0b', label: 'STOPPING' },
-  STOPPED: { color: '#64748b', glow: 'none', label: 'STOPPED' },
+  STOPPED: { color: '#94a3b8', glow: 'none', label: 'STOPPED' },
   HALTED: { color: '#ef4444', glow: '0 0 6px #ef4444', label: 'HALTED' },
 }
 
 function stateCfg(state: string | undefined) {
-  return STATE_CFG[state ?? ''] ?? { color: '#64748b', glow: 'none', label: state ?? 'UNKNOWN' }
+  return STATE_CFG[state ?? ''] ?? { color: '#94a3b8', glow: 'none', label: state ?? 'UNKNOWN' }
 }
 
 function StatusDot({ state }: { state: string | undefined }) {
@@ -332,7 +332,7 @@ export default function FleetPage() {
             fontWeight: 700,
             padding: '2px 6px',
             borderRadius: 4,
-            color: supervisorUnknown ? '#f59e0b' : supervisorOnline ? '#22c55e' : '#64748b',
+            color: supervisorUnknown ? '#f59e0b' : supervisorOnline ? '#22c55e' : '#94a3b8',
             border: `1px solid ${supervisorUnknown ? '#f59e0b55' : supervisorOnline ? '#22c55e55' : '#37415155'}`,
           }}
         >

@@ -198,7 +198,7 @@ function ScenarioBar({ scenarios }) {
   const total = alcista + lateral + bajista || 1
   const segs = [
     { key: 'alcista', label: 'Alcista', pct: alcista, color: '#22c55e' },
-    { key: 'lateral', label: 'Lateral', pct: lateral, color: '#64748b' },
+    { key: 'lateral', label: 'Lateral', pct: lateral, color: '#94a3b8' },
     { key: 'bajista', label: 'Bajista', pct: bajista, color: '#f43f5e' },
   ]
   return (
@@ -325,8 +325,8 @@ function ScorecardBadge({ scorecard }) {
     ACIERTO:   { color: '#22c55e', bg: '#052e16', icon: '✓', label: 'ACIERTO' },
     FALLO:     { color: '#f43f5e', bg: '#2d0a0a', icon: '✗', label: 'FALLO' },
     PARCIAL:   { color: '#f59e0b', bg: '#1c1507', icon: '◐', label: 'PARCIAL' },
-    EN_CURSO:  { color: '#64748b', bg: '#0f172a', icon: '◇', label: 'EN CURSO' },
-    SIN_DATOS: { color: '#475569', bg: '#0f172a', icon: '·', label: 'SIN DATOS' },
+    EN_CURSO:  { color: '#94a3b8', bg: 'var(--color-surface-2)', icon: '◇', label: 'EN CURSO' },
+    SIN_DATOS: { color: '#94a3b8', bg: 'var(--color-surface-2)', icon: '·', label: 'SIN DATOS' },
   }
   const c = cfg[scorecard.verdict] || cfg.SIN_DATOS
   const isDiscrete = scorecard.mode === 'discrete'
@@ -349,7 +349,7 @@ function ScorecardBadge({ scorecard }) {
         </div>
         <span
           className="text-xs font-mono"
-          style={{ color: isDiscrete ? '#f59e0b' : '#475569' }}
+          style={{ color: isDiscrete ? '#f59e0b' : '#94a3b8' }}
           title={isDiscrete
             ? 'Verificado solo con puntos discretos (klines no disponibles): no se pudo confirmar si tocó SL/entrada intra-período'
             : 'Verificado contra el high/low real del período (klines)'}
@@ -417,7 +417,7 @@ function ExecRow({ label, value, children }: { label: any; value?: any; children
 
 function EvidenceChip({ block, onClick, lab, dataUiUrl }) {
   const panelId = SECTION_TO_PANEL[block.frontend_section]
-  const color = SECTION_COLOR[block.frontend_section] || '#64748b'
+  const color = SECTION_COLOR[block.frontend_section] || '#94a3b8'
   const isClickable = Boolean(block.verifiable && panelId && (!lab || dataUiUrl))
   const Chip: any = lab ? (isClickable ? 'a' : 'span') : 'button'
   const href = lab && isClickable ? `${dataUiUrl}/#${panelId}` : undefined
@@ -617,7 +617,7 @@ function DirectionDot({ direction }) {
     ESPERAR: { color: '#f59e0b', icon: '◆' },
   }
   const d = direction?.toUpperCase()
-  const c = cfg[d] || { color: '#475569', icon: '·' }
+  const c = cfg[d] || { color: '#94a3b8', icon: '·' }
   return (
     <span style={{ color: c.color, fontSize: '11px', fontWeight: 700 }}>
       {c.icon} {d || 'N/D'}
@@ -692,7 +692,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
             <div className="flex items-center gap-1.5 flex-wrap">
               {recent.map((item, i) => {
                 const dir = item.executive?.direction || 'N/D'
-                const cfg = DIR_LABEL[dir] || { label: dir.slice(0,3).toUpperCase(), color: '#475569', bg: '#1e293b' }
+                const cfg = DIR_LABEL[dir] || { label: dir.slice(0,3).toUpperCase(), color: '#94a3b8', bg: 'var(--color-surface-2)' }
                 const isLast = i === recent.length - 1
                 return (
                   <div key={i} className="flex items-center gap-1.5">

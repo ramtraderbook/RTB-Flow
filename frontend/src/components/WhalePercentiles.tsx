@@ -13,15 +13,15 @@ function regimeStyle(regime) {
     case 'HIGH':      return { color: '#f59e0b', bg: 'rgba(245,158,11,0.12)',  label: 'ALTO'      }
     case 'ABOVE_AVG': return { color: '#22d3ee', bg: 'rgba(34,211,238,0.10)', label: 'SOBRE AVG' }
     case 'NORMAL':    return { color: '#94a3b8', bg: 'transparent',            label: 'NORMAL'    }
-    case 'LOW':       return { color: '#475569', bg: 'transparent',            label: 'BAJO'      }
-    default:          return { color: '#334155', bg: 'transparent',            label: '—'         }
+    case 'LOW':       return { color: '#94a3b8', bg: 'transparent',            label: 'BAJO'      }
+    default:          return { color: '#94a3b8', bg: 'transparent',            label: '—'         }
   }
 }
 
 function dominantStyle(dominant) {
   if (dominant === 'BUY')  return { color: '#22c55e', label: 'BUY ▲' }
   if (dominant === 'SELL') return { color: '#ef4444', label: 'SELL ▼' }
-  return { color: '#475569', label: 'NEUTRO' }
+  return { color: '#94a3b8', label: 'NEUTRO' }
 }
 
 function redOnAlternate(color, alternate) {
@@ -36,12 +36,12 @@ function fmtPct(val) {
 }
 
 function pctColor(val) {
-  if (val == null) return '#475569'
+  if (val == null) return '#94a3b8'
   if (val >= 95) return '#ef4444'
   if (val >= 80) return '#f59e0b'
   if (val >= 60) return '#22d3ee'
   if (val >= 40) return '#94a3b8'
-  return '#475569'
+  return '#94a3b8'
 }
 
 // ─── Tooltip content ──────────────────────────────────────────────────────────
@@ -59,7 +59,7 @@ const TOOLTIP_VNT = (
       <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>TOT alto + SELL ▼</span> = whales activos y presión vendedora clara.</div>
       <div><span style={{ color: '#94a3b8', fontWeight: 700 }}>TOT alto + NEUTRO</span> = mucha actividad institucional, pero pelea; no asumir dirección.</div>
       <div><span style={{ color: '#22d3ee', fontWeight: 700 }}>B alto + S alto</span> = guerra de flujo; mirá DOM, Delta y CVD antes de operar.</div>
-      <div><span style={{ color: '#475569', fontWeight: 700 }}>TOT bajo</span> = poca participación whale; menor peso operativo.</div>
+      <div><span style={{ color: '#94a3b8', fontWeight: 700 }}>TOT bajo</span> = poca participación whale; menor peso operativo.</div>
     </div>
   </div>
 )
@@ -79,7 +79,7 @@ const TOOLTIP_PCT_B = (
           ['P ≥ 80', '#f59e0b', 'Alto. Presión compradora institucional.'],
           ['P ≥ 60', '#22d3ee', 'Sobre promedio. Interés comprador elevado.'],
           ['P ≥ 40', '#94a3b8', 'Normal. Sin señal relevante.'],
-          ['P < 40',  '#475569', 'Bajo. Poca actividad compradora whale.'],
+          ['P < 40',  '#94a3b8', 'Bajo. Poca actividad compradora whale.'],
         ].map(([range, color, desc]) => (
           <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
@@ -111,7 +111,7 @@ const TOOLTIP_PCT_S = (
           ['P ≥ 80', '#f59e0b', 'Alto. Presión vendedora institucional.'],
           ['P ≥ 60', '#22d3ee', 'Sobre promedio. Interés vendedor elevado.'],
           ['P ≥ 40', '#94a3b8', 'Normal. Sin señal relevante.'],
-          ['P < 40',  '#475569', 'Bajo. Poca actividad vendedora whale.'],
+          ['P < 40',  '#94a3b8', 'Bajo. Poca actividad vendedora whale.'],
         ].map(([range, color, desc]) => (
           <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
@@ -143,7 +143,7 @@ const TOOLTIP_TOT = (
           ['P ≥ 80', '#f59e0b', 'Alto. Whales activos en ambas direcciones.'],
           ['P ≥ 60', '#22d3ee', 'Sobre promedio.'],
           ['P ≥ 40', '#94a3b8', 'Normal.'],
-          ['P < 40',  '#475569', 'Bajo. Sin presencia institucional.'],
+          ['P < 40',  '#94a3b8', 'Bajo. Sin presencia institucional.'],
         ].map(([range, color, desc]) => (
           <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
@@ -175,7 +175,7 @@ const TOOLTIP_REGIME = (
           ['ALTO',      '#f59e0b', 'P ≥ 80 — Actividad institucional elevada.'],
           ['SOBRE AVG', '#22d3ee', 'P ≥ 60 — Por encima del promedio histórico.'],
           ['NORMAL',    '#94a3b8', 'P ≥ 40 — Actividad dentro de lo esperado.'],
-          ['BAJO',      '#475569', 'P < 40 — Poca presencia institucional.'],
+          ['BAJO',      '#94a3b8', 'P < 40 — Poca presencia institucional.'],
         ].map(([range, color, desc]) => (
           <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
@@ -200,7 +200,7 @@ const TOOLTIP_SESGO = (
         {[
           ['BUY ▲',  '#22c55e', 'Vol BUY > Vol SELL × 1.3 — Presión compradora dominante.'],
           ['SELL ▼', '#ef4444', 'Vol SELL > Vol BUY × 1.3 — Presión vendedora dominante.'],
-          ['NEUTRO', '#475569', 'Sin sesgo claro. Whales en ambas direcciones.'],
+          ['NEUTRO', '#94a3b8', 'Sin sesgo claro. Whales en ambas direcciones.'],
         ].map(([range, color, desc]) => (
           <tr key={range} style={{ borderBottom: '1px solid var(--color-border)' }}>
             <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
