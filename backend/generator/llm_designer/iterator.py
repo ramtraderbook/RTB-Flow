@@ -78,6 +78,11 @@ logger = logging.getLogger(__name__)
 # Caracteres de la respuesta cruda del LLM que se conservan cuando no se pudo
 # parsear: sin esto un fail_parse deja pagada una respuesta que nadie puede leer.
 PARSE_FAILURE_EXCERPT_CHARS = 2000
+MAX_CONSECUTIVE_ABSTENTIONS = 2
+ABSTENTION_FEEDBACK = (
+    "Abstaining is not accepted. Propose the closest falsifiable strategy that satisfies "
+    "the operator question using only ALLOWED INDICATORS; do not silently substitute the thesis."
+)
 
 # ─── Helpers internos ─────────────────────────────────────────────────────────
 
@@ -739,6 +744,11 @@ class StrategyIterator:
             # deduplicated in iteration order despite the storage join.
             from backend.generator.llm_designer.exploration_checkpoint import final_rows
             previous_by_iteration = dict(final_rows(run_id, rows))
+            consecutive_abstentions = 0
+            for row in reversed(list(previous_by_iteration.values())):
+                if row.get('rejection_layer') != 'abstention':
+                    break
+                consecutive_abstentions += 1
             # Classic retries retain the requested number of new attempts while
             # assigning fresh iteration numbers to avoid overwriting paid history.
             end_iteration = max_iter
@@ -747,6 +757,10 @@ class StrategyIterator:
             for iteration in range(start_iteration, end_iteration + 1):
 
                 # Una racha restaurada no concede una llamada extra al provider.
+                if consecutive_abstentions >= MAX_CONSECUTIVE_ABSTENTIONS:
+                    summary.stop_reason = StopReason.REPEATED_ABSTENTION
+                    break
+                self._abstention_feedback = consecutive_abstentions > 0
                 if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS:
                     summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
                     break
@@ -840,6 +854,9 @@ class StrategyIterator:
                     summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
                     break
 
+                consecutive_abstentions = (consecutive_abstentions + 1
+                                           if getattr(iter_result, 'rejection_layer', '') == 'abstention'
+                                           else 0)
                 consecutive_failures = next_consecutive_failures(consecutive_failures, iter_result)
                 if iter_result.passed:
                     summary.passed_count += 1
@@ -945,6 +962,9 @@ class StrategyIterator:
                     logger.warning("[StrategyIterator] No se pudo actualizar run stats: %s", exc)
 
                 last_result = iter_result
+                if consecutive_abstentions >= MAX_CONSECUTIVE_ABSTENTIONS:
+                    summary.stop_reason = StopReason.REPEATED_ABSTENTION
+                    break
 
                 # ── Log progreso ──────────────────────────────────────────────────
                 status = "PASS" if iter_result.passed else iter_result.outcome.value
@@ -957,7 +977,9 @@ class StrategyIterator:
 
             else:
                 # Una racha restaurada en la última iteración conserva su causa.
-                summary.stop_reason = (StopReason.PROVIDER_UNAVAILABLE
+                summary.stop_reason = (StopReason.REPEATED_ABSTENTION
+                                       if consecutive_abstentions >= MAX_CONSECUTIVE_ABSTENTIONS
+                                       else StopReason.PROVIDER_UNAVAILABLE
                                        if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS
                                        else StopReason.MAX_ITERATIONS)
                 summary.total_iterations = max_iter
@@ -1023,7 +1045,7 @@ class StrategyIterator:
             StopReason.TARGET_REACHED, StopReason.MAX_ITERATIONS,
             StopReason.BUDGET_EXCEEDED, StopReason.BUDGET_RESERVATION_EXHAUSTED, StopReason.PATIENCE_REACHED,
             StopReason.MAX_FAILURES, StopReason.STOPPED,
-            StopReason.PROVIDER_UNAVAILABLE,
+            StopReason.PROVIDER_UNAVAILABLE, StopReason.REPEATED_ABSTENTION,
         )
         if stop_reason_met:
             try:
@@ -1033,6 +1055,8 @@ class StrategyIterator:
                     best_fitness=summary.best_fitness,
                     passed_count=summary.passed_count,
                     failed_count=summary.failed_count,
+                    **({'stop_reason': summary.stop_reason.value}
+                       if summary.stop_reason == StopReason.REPEATED_ABSTENTION else {}),
                 )
             except Exception as exc:
                 logger.warning("[StrategyIterator] No se pudo marcar run como completado: %s", exc)
@@ -1834,6 +1858,9 @@ class StrategyIterator:
         if structured_adapter is not None:
             request = self._structured_request(request, self._prompt_catalog_adapter(structured_adapter))
 
+        if getattr(self, '_abstention_feedback', False) and request.messages:
+            request.messages[-1].content += '\n\n' + ABSTENTION_FEEDBACK
+
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
         # del request, que es el prompt iterate construido para esta iter).
         # Lo persistimos junto con el reasoning del LLM en `raw_yaml` de la DB
@@ -1975,6 +2002,17 @@ class StrategyIterator:
         result.completion_tokens += response.usage.completion_tokens
         result.cost_usd += response.usage.estimated_cost_usd
         result.latency_ms = response.latency_ms
+
+        if response.content.strip() in ('', '---'):
+            result.outcome = IterationOutcome.FAIL_PARSE
+            result.yaml_raw = response.content
+            result.error_msg = ABSTENTION_FEEDBACK
+            if structured_adapter is not None:
+                parsed = structured_adapter.to_parse_result(response.content)
+                self._record_structured_draft(result, response.content, parsed)
+                result.error_msg = 'parse_error: ' + ABSTENTION_FEEDBACK
+            await self._persist_rejected(result, iteration, 'abstention', result.error_msg)
+            return result
 
         # ── Guardrail de truncamiento: detectar respuesta cortada por max_tokens ──
         # Si completion_tokens >= max_tokens configurado, la respuesta probablemente

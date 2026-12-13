@@ -16,6 +16,7 @@ import ResultsSummary from './results/ResultsSummary'
 
 // Why a milestone ended without a validated candidate (GET /llm/milestones/{run_id}).
 const MILESTONE_REASON_LABELS: Record<string, string> = {
+  repeated_abstention: 'Detenida por abstenciones repetidas del modelo',
   empty_shortlist: 'sin candidatas en la lista corta',
   shortlist_exhausted: 'lista corta agotada (ninguna pasó el Replay)',
   missing_signal_ledger: 'sin registro de señales',
@@ -525,6 +526,8 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
   const provider = runData.provider ?? runData.llm_provider ?? runData.config?.provider ?? currentIterations.find(i => i.llm_provider)?.llm_provider
   const milestoneCount = runType === 'milestone' ? funnel?.attempts : null
   const milestonePassed = runType === 'milestone' ? funnel?.candidates : null
+  const repeatedAbstention = runType === 'milestone' && milestoneEnd?.reason === 'repeated_abstention'
+  const resultsRunData = repeatedAbstention ? { ...runData, terminal_reason: milestoneReasonLabel('repeated_abstention') } : runData
 
   const pollingAlert = pollError && (
     <div role="alert" style={{ border: '1px solid #f59e0b', borderRadius: 6, padding: '6px 10px', color: '#f59e0b', fontSize: 11, fontFamily: 'monospace', display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -597,7 +600,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
       </div>
       </LLMLiveSection>
       <LLMQualitySection active={!section || section === 'quality'}>{runType !== 'milestone' && <QualityPanelGate runId={runId} />}</LLMQualitySection>
-      <LLMResultsSection active={!section || section === 'results'}><div className="gen-results-layout"><ResultsSummary mode={runType === 'milestone' ? 'milestone' : 'llm'} status={status} run={runData} funnel={funnel} />{section === 'results' && pollingAlert}<LLMTopPanel topResults={llmTopResults} onSelectIteration={handleSelectIteration} milestoneStatus={runStatus} parentOwnsAlert />{runType !== 'milestone' && selectedIteration && <section aria-label="Detalle de iteración"><LLMReasoningPanel iteration={selectedIteration} /></section>}</div></LLMResultsSection>
+      <LLMResultsSection active={!section || section === 'results'}><div className="gen-results-layout"><ResultsSummary mode={runType === 'milestone' ? 'milestone' : 'llm'} status={status} run={resultsRunData} funnel={funnel} />{repeatedAbstention && <p>El modelo respondió sin una estrategia dos veces seguidas. El costo ya incurrido se mantiene.</p>}{section === 'results' && pollingAlert}<LLMTopPanel topResults={llmTopResults} onSelectIteration={handleSelectIteration} milestoneStatus={runStatus} parentOwnsAlert />{runType !== 'milestone' && selectedIteration && <section aria-label="Detalle de iteración"><LLMReasoningPanel iteration={selectedIteration} /></section>}</div></LLMResultsSection>
     </div>
   )
 }

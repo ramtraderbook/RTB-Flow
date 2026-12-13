@@ -121,6 +121,9 @@ class MilestoneCoordinator:
                     run_id, f"generator_{run_config.status}"
                 )
                 return (await self._storage.get_milestone(run_id)) or {}
+            if getattr(run_config, 'stop_reason', None) == 'repeated_abstention':
+                await self._storage.mark_milestone_exhausted(run_id, 'repeated_abstention')
+                return (await self._storage.get_milestone(run_id)) or {}
             if await self._storage.count_distinct_canonical_screening_yamls(run_id) < 2:
                 await self._storage.mark_milestone_exhausted(
                     run_id, "insufficient_distinct_canonical_yamls"
