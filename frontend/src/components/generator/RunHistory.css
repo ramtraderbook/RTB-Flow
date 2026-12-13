@@ -22,7 +22,7 @@
 .gen-theme .gen-history-stage-track:nth-child(2) .gen-history-stage-fill { background:var(--color-text-muted); }
 .gen-theme .gen-history-stage-track:last-child .gen-history-stage-fill { background:var(--color-positive); }
 .gen-theme .gen-history-stage-values { font-variant-numeric:tabular-nums; }
-.gen-theme .gen-history td small { display:inline; margin-left:6px; white-space:nowrap; }
+.gen-theme .gen-history td small { display:inline; margin-left:6px; white-space:nowrap; font-size:11px; }
 .gen-theme .gen-history-status-loss { color:var(--color-text); }
 .gen-theme .gen-history-status-loss:before { content:'● '; color:var(--color-negative); }
 .gen-theme .gen-history-status-success { color:var(--color-positive); }

@@ -18,7 +18,7 @@ export default function HypothesisSection({ strategyBrief, setLLMConfig, S }: { 
           onChange={(e) => setLLMConfig({ strategy_brief: e.target.value })}
           placeholder="Describe the trading hypothesis, setup, confirmation, and constraints the LLM should explore."
         />
-        <div style={{ color: 'var(--secondary)', fontSize: 10, marginTop: 2, textAlign: 'right' }}>
+        <div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 2, textAlign: 'right' }}>
           {strategyBrief.length}/{STRATEGY_BRIEF_MAX_LENGTH}
         </div>
         <BriefPresets onSelect={(brief) => setLLMConfig({ strategy_brief: brief })} />

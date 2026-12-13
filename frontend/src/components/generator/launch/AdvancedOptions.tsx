@@ -63,7 +63,7 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
             </button>
           ))}
         </div>
-        <div style={{ color: 'var(--secondary)', fontSize: 10, marginTop: 2 }}>
+        <div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 2 }}>
           {Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
             ? `Round-robin restringido a ${llm.enabled_archetypes.length} arquetipo(s).`
             : 'Round-robin sobre todos los arquetipos canónicos (default).'}
@@ -89,7 +89,7 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
             <option value="lessons">Aprendizajes</option>
             <option value="both">Ganadoras + aprendizajes</option>
           </select>
-          <details className="gen-help"><summary>Detalle de memoria</summary><div style={{ color: 'var(--secondary)', fontSize: 10, marginTop: 3 }}>
+          <details className="gen-help"><summary>Detalle de memoria</summary><div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 3 }}>
             {(llm.memory_mode ?? 'off') === 'off' && 'El LLM no recibe contexto de runs anteriores.'}
             {(llm.memory_mode ?? 'off') === 'winners' && `Inyecta hasta ${llm.memory_top_n ?? 5} ganadoras (mejores por PF) como referencia.`}
             {(llm.memory_mode ?? 'off') === 'lessons' && 'Inyecta aprendizajes agregados: arquetipos, triggers y exits con edge histórico.'}
@@ -140,7 +140,7 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
     {group === 'fitness' && <><h3>Objetivos de fitness</h3>
       {/* Fitness targets */}
       <div style={S.section}>FITNESS TARGETS</div>
-      <div data-testid="fitness-targets-note" style={{ fontSize: 10, color: 'var(--secondary)', lineHeight: 1.45, margin: '2px 0 8px' }}>
+      <div data-testid="fitness-targets-note" style={{ fontSize: 11, color: 'var(--secondary)', lineHeight: 1.45, margin: '2px 0 8px' }}>
         Tus filtros se aplican <b style={{ color: '#9ca3af' }}>dos veces</b>. 1) <b style={{ color: '#fbbf24' }}>Prefiltro en Cribado</b>:
         descartan candidatas sobre métricas aproximadas. 2) <b style={{ color: '#4ade80' }}>Aprobación en Replay completo</b>:
         se vuelven a aplicar sobre fills fieles; solo eso cuenta como aprobada. MIN TRADES en 0 = mínimo automático en el
@@ -439,7 +439,7 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
             />
             <span style={{ ...S.label, marginBottom: 0 }}>OVERRIDE TEMPERATURA MANUAL</span>
           </label>
-          <details className="gen-help"><summary>Detalle de temperatura adaptativa</summary><div style={{ color: 'var(--secondary)', fontSize: 10 }}>
+          <details className="gen-help"><summary>Detalle de temperatura adaptativa</summary><div style={{ color: 'var(--secondary)', fontSize: 11 }}>
             Default: temperatura adaptativa (proporcional al run).
             Exploración inicial 0.7 → refinamiento 0.3 → 0.8 si se estanca → 0.5 después del primer pass.
           </div></details>

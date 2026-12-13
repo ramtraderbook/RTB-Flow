@@ -85,7 +85,7 @@ const S: Record<string, any> = {
     background: active ? `${color || '#3b82f6'}22` : 'transparent',
     color: active ? (color || '#93c5fd') : 'var(--secondary)',
     fontFamily: 'monospace',
-    fontSize: 10,
+    fontSize: 11,
     cursor: 'pointer',
     userSelect: 'none',
     whiteSpace: 'nowrap',
@@ -233,7 +233,7 @@ function SoundNotificationControl({ enabled, onChange }: { enabled?: any; onChan
           <div style={{ color: enabled ? '#4ade80' : '#9ca3af', fontSize: 11, fontWeight: 'bold', letterSpacing: '0.04em' }}>
             NOTIFICACION SONORA: {enabled ? 'ON' : 'OFF'}
           </div>
-          <div style={{ color: 'var(--secondary)', fontSize: 10, marginTop: 2 }}>
+          <div style={{ color: 'var(--secondary)', fontSize: 11, marginTop: 2 }}>
             Aviso al terminar AUTO, MANUAL o LLM
           </div>
         </div>
@@ -247,7 +247,7 @@ function SoundNotificationControl({ enabled, onChange }: { enabled?: any; onChan
               color: '#9ca3af',
               padding: '2px 8px',
               fontFamily: 'monospace',
-              fontSize: 10,
+              fontSize: 11,
               cursor: 'pointer',
             }}
             onClick={() => {
@@ -585,8 +585,8 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
           {changesFromDefault(config).length === 0 && <p>Sin cambios en la configuración.</p>}
         </section>
       </> : <div className="gen-rail-summary"><h3>Orden de lanzamiento</h3><p>{hasRequiredModules ? '✓ General o Order Flow seleccionado' : '⚠ Selecciona General o Order Flow'}</p><p>Fechas: {config.date_from} → {config.date_to}</p><p>Capital: {formatAutoValue(config.initial_capital)} USDT</p><p>Modo: Cribado Nautilus · precise</p><p>Estrategias máximas: {formatChangeValue(c.max_strategies)}</p><p>Caché y gates de fidelidad: sin verificación previa en AUTO.</p><p>Depth no está disponible en Cribado; requiere Replay fresco.</p><p>Cribado: métricas aproximadas; no aprueba estrategias. Los finalistas requieren Replay Nautilus fresco.</p><h3>Cambios respecto a los valores iniciales</h3><ul>{autoChangesFromDefault(config).map(({ field, initial, current }) => <li key={field}>{field}: {formatAutoValue(initial)} → {formatAutoValue(current)}</li>)}</ul>{autoChangesFromDefault(config).length === 0 && <p>Sin cambios en la configuración.</p>}<a className="gen-auto-review-action" role="button" tabIndex={0} onClick={() => setAutoReviewed(true)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setAutoReviewed(true) } }}>Revisar</a>{autoReviewed && <p role="status">Revisión previa actualizada · sin verificación de caché.</p>}<button type="button" onClick={resetAuto}>Restablecer valores iniciales</button></div>}
-      {!isRunning && loading && <p role="status" style={{ color: '#fbbf24', fontSize: 10 }}>Esperá a que termine la operación en curso.</p>}
-      {!isRunning && activeTab === 'llm' && llmBriefMissing && <p style={{ color: '#fbbf24', fontSize: 10 }}>Completá el brief de estrategia para iniciar.</p>}
+      {!isRunning && loading && <p role="status" style={{ color: '#fbbf24', fontSize: 11 }}>Esperá a que termine la operación en curso.</p>}
+      {!isRunning && activeTab === 'llm' && llmBriefMissing && <p style={{ color: '#fbbf24', fontSize: 11 }}>Completá el brief de estrategia para iniciar.</p>}
       {/* Botones Run / Pause / Stop */}
       {isRunning || status === 'paused' ? (
         <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>

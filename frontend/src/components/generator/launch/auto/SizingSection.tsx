@@ -58,7 +58,7 @@ export default function SizingSection({ c, setCombinator, S , count }: any) {
                   onChange={(e) => setCombinator({ fixed_usd_amount: +e.target.value })} />
               </div>
               <div style={{ ...S.col, display: 'flex', alignItems: 'flex-end', paddingBottom: 2 }}>
-                <span style={{ color: '#6b7280', fontSize: 10 }}>
+                <span style={{ color: '#6b7280', fontSize: 11 }}>
                   Monto fijo por operación independiente del capital total
                 </span>
               </div>
