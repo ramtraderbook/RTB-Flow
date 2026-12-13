@@ -92,6 +92,32 @@ it('searches and filters lanes and opens an honest comparison as selection chang
   expect(screen.queryByRole('region', { name: 'Comparación de runs' })).not.toBeInTheDocument()
 })
 
+it('renders available LLM and AUTO stage counts and marks unavailable counts', () => {
+  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), llmHistory: [], runHistory: [
+    { run_id: 'llm-counts', run_type: 'llm', iterations_completed: 8, max_iterations: 10, iters_passed: 4, candidates_count: 3, validated_count: 1 },
+    { run_id: 'auto-counts', run_type: 'auto', total_generated: 10, total_tested: 8, total_passed: 4 },
+    { run_id: 'empty-counts', run_type: 'llm' },
+  ] }, true)
+  render(<RunHistory embedded />)
+  const row = (id: string) => screen.getByRole('button', { name: id }).closest('tr')!
+  const llm = within(row('llm-counts')).getByLabelText('Etapas llm-counts')
+  expect(llm).toHaveTextContent('T 8')
+  expect(llm).toHaveTextContent('C 4')
+  expect(llm).toHaveTextContent('G 3')
+  expect(llm).toHaveTextContent('V 1')
+  expect(llm.querySelectorAll('.gen-history-stage-fill')).toHaveLength(4)
+  expect(llm.querySelector('.gen-history-stage-fill')).toHaveStyle({ width: '80%' })
+  const auto = within(row('auto-counts')).getByLabelText('Etapas auto-counts')
+  expect(auto).toHaveTextContent('Generadas 10')
+  expect(auto).toHaveTextContent('T 8')
+  expect(auto).toHaveTextContent('C 4')
+  expect(auto).toHaveTextContent('G Sin datos')
+  expect(auto).toHaveTextContent('V Sin datos')
+  const empty = within(row('empty-counts')).getByLabelText('Etapas empty-counts')
+  expect(within(empty).getAllByText('Sin datos')).toHaveLength(4)
+  expect(empty.querySelectorAll('.gen-history-stage-fill')).toHaveLength(0)
+})
+
 it('shows an empty history', () => {
   useGeneratorStore.setState({ ...initial, runHistory: [], loadHistory: vi.fn() }, true)
   render(<RunHistory />)

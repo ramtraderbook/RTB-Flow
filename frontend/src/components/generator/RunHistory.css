@@ -15,6 +15,13 @@
 .gen-theme .gen-history th:last-child { z-index:3; background:var(--color-surface-2); }
 .gen-theme .gen-history-link { color:var(--color-focus-ring); font:inherit; padding:0; }
 .gen-theme .gen-history-missing { color:var(--color-text-muted); font-size:11px; }
+.gen-theme .gen-history-stages { display:grid; gap:2px; min-width:140px; }
+.gen-theme .gen-history-stage { display:grid; grid-template-columns:12px 62px auto; align-items:center; gap:4px; line-height:1.15; }
+.gen-theme .gen-history-stage-track { height:4px; background:var(--color-surface-3); }
+.gen-theme .gen-history-stage-fill { display:block; height:100%; background:var(--color-focus-ring); }
+.gen-theme .gen-history-stage:nth-of-type(2) .gen-history-stage-fill { background:var(--color-text-muted); }
+.gen-theme .gen-history-stage:last-child .gen-history-stage-fill { background:var(--color-positive); }
+.gen-theme .gen-history-generated { color:var(--color-text-secondary); }
 .gen-theme .gen-history-status-loss { color:var(--color-text); }
 .gen-theme .gen-history-status-loss:before { content:'● '; color:var(--color-negative); }
 .gen-theme .gen-history-status-success { color:var(--color-positive); }

@@ -31,6 +31,25 @@ function fmtElapsed(seconds: any) {
   return m > 0 ? `${m}m ${s}s` : `${s}s`
 }
 
+function StageCounts({ run }: { run: any }) {
+  const llm = run.run_type === 'llm' || run.run_type === 'milestone'
+  const valid = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0
+  // C es Cribado; candidates_count cuenta estrategias guardadas, no pases.
+  const stages = llm
+    ? [run.iterations_completed ?? run.iters_total, run.iters_passed, run.candidates_count, run.validated_count]
+    : [run.total_tested, run.total_passed, null, null]
+  const maximum = llm ? (run.max_iterations ?? stages[0]) : (run.total_generated ?? stages[0])
+  const scale = valid(maximum) && maximum > 0 ? maximum : 0
+  const descriptions = ['Terminadas / testeadas', 'Pasaron Cribado · aprox.', 'Guardadas', 'Validadas (Replay)']
+  return <div className="gen-history-stages" role="group" aria-label={`Etapas ${run.run_id}`}>
+    {!llm && valid(run.total_generated) && <span className="gen-history-generated">Generadas {run.total_generated.toLocaleString('es-AR')}</span>}
+    {stages.map((value, index) => <span className="gen-history-stage" key={descriptions[index]} title={descriptions[index]}>
+      <span>{['T', 'C', 'G', 'V'][index]} </span><span className="gen-history-stage-track" aria-hidden="true">{valid(value) && <span className="gen-history-stage-fill" style={{ width: `${scale ? Math.min(100, value / scale * 100) : 0}%` }} />}</span>
+      {valid(value) ? <span>{value.toLocaleString('es-AR')}</span> : <span className="gen-history-missing">Sin datos</span>}
+    </span>)}
+  </div>
+}
+
 // Mismo contrato que loadStatus: sólo los estados terminales se muestran como
 // completados; los intermedios siguen en curso y cualquier otro valor se rechaza.
 const MILESTONE_STATUS: Record<string, string> = {
@@ -164,7 +183,7 @@ export default function RunHistory({ embedded = false, onViewQuality }: { embedd
             <td>{type(run)}</td><td>{run.lane || '—'}</td><td>{[run.provider, run.model].filter(Boolean).join(' / ') || '—'}</td>
             <td><span title={run.terminal_reason || undefined} className={`gen-history-status-${statusClass(run)}`}>{statusLabel(run)}</span></td>
             <td>{fields[5][1](run)}</td>
-            <td><span className="gen-history-missing">Sin datos · requiere backend</span></td>
+            <td><StageCounts run={run} /></td>
             <td>{number(run.validated_count)}</td><td>{number(run.total_cost_usd)}</td><td>{fmtElapsed(run.elapsed_seconds)}</td><td>{fmtDate(run.created_at)}</td>
             <td><button onClick={event => { event.stopPropagation(); handleLoad(run) }}>Abrir</button> <button aria-label={confirmDeleteId === run.run_id ? `Confirmar eliminación ${run.run_id}` : `Eliminar corrida ${run.run_id}`} title={confirmDeleteId === run.run_id ? 'Confirmar eliminacion' : `Eliminar corrida ${run.run_id}`} onClick={event => handleDelete(event, run.run_id)}>{confirmDeleteId === run.run_id ? 'Confirmar' : 'Eliminar'}</button></td>
           </tr>)}
