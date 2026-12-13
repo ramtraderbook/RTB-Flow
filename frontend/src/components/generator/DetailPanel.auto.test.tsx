@@ -38,6 +38,30 @@ it('keeps fresh Replay evidence separate from approximate metrics', () => {
   expect(screening).not.toHaveTextContent('0,70')
 })
 
+it('compares approximate screening against observed Replay checks without inventing missing metrics', () => {
+  const replay_approval = { verdict: 'APPROVED', checks: [
+    { filter: 'min_profit_factor', observed: 1.5, required: 1, comparison: '>=', passed: true },
+    { filter: 'min_trades', observed: 0, required: 0, comparison: '>=', passed: true },
+  ] }
+  render(<DetailPanel strategy={{ ...strategy, fitness_json: { replay_approval } }} />)
+  const table = screen.getByRole('table', { name: 'Comparación de métricas' })
+  expect(table).toHaveTextContent('Cribado aprox.')
+  expect(table).toHaveTextContent('Replay Nautilus')
+  const pf = within(table).getByRole('row', { name: /Profit factor/ })
+  expect(pf).toHaveTextContent('1,25')
+  expect(pf).toHaveTextContent('1,50')
+  const trades = within(table).getByRole('row', { name: /Operaciones/ })
+  expect(trades).toHaveTextContent('0')
+  expect(trades).toHaveTextContent('Sin datos · requiere backend')
+})
+
+it('shows missing backend data for absent equity, exits and YAML', () => {
+  render(<DetailPanel strategy={{ ...strategy, yaml_content: null }} />)
+  for (const name of ['Equity Curve', 'Exit Reasons', 'Estrategia YAML']) {
+    expect(screen.getByRole('region', { name })).toHaveTextContent('Sin datos · requiere backend')
+  }
+})
+
 it('does not label an explicitly non-screening result as Cribado', () => {
   render(<DetailPanel strategy={{ ...strategy, result_class: 'VALIDATED' }} />)
   expect(screen.getByText('VALIDATED')).toBeInTheDocument()

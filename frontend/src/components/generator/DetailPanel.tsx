@@ -1,3 +1,4 @@
+import './DetailPanel.css'
 import { useState, useMemo } from 'react'
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -22,17 +23,23 @@ const fmtSign = (v: any, d = 2) => {
   return `${s}${formatNumber(v, d)}`
 }
 
-const wrColor    = (v: any) => v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171'
-const ddColor    = (v: any) => { const a = Math.abs(v || 0); return a < 5 ? '#4ade80' : a < 10 ? '#fbbf24' : '#f87171' }
-const fitColor   = (v: any) => v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171'
-const sharpeColor= (v: any) => v >= 1 ? '#4ade80' : v >= 0 ? '#fbbf24' : '#f87171'
-const pnlColor   = (v: any) => (v || 0) >= 0 ? '#4ade80' : '#f87171'
+const wrColor    = (v: any) => v >= 55 ? 'var(--color-positive-bright)' : v >= 45 ? 'var(--color-warning-bright)' : 'var(--color-negative-bright)'
+const ddColor    = (v: any) => { const a = Math.abs(v || 0); return a < 5 ? 'var(--color-positive-bright)' : a < 10 ? 'var(--color-warning-bright)' : 'var(--color-negative-bright)' }
+const fitColor   = (v: any) => v >= 0.6 ? 'var(--color-positive-bright)' : v >= 0.4 ? 'var(--color-warning-bright)' : 'var(--color-negative-bright)'
+const sharpeColor= (v: any) => v >= 1 ? 'var(--color-positive-bright)' : v >= 0 ? 'var(--color-warning-bright)' : 'var(--color-negative-bright)'
+const tokenPfColor = (v: any) => ({
+  '#4ade80': 'var(--color-positive-bright)',
+  '#fbbf24': 'var(--color-warning-bright)',
+  '#f87171': 'var(--color-negative-bright)',
+  '#94a3b8': 'var(--color-text-secondary)',
+}[pfColor(v)] || 'var(--color-text-secondary)')
+const pnlColor   = (v: any) => (v || 0) >= 0 ? 'var(--color-positive-bright)' : 'var(--color-negative-bright)'
 
 function fmtLabel(ms: any) {
   if (!ms) return ''
   try {
     const d = new Date(ms)
-    return d.toLocaleDateString('es-AR', { month: '2-digit', day: '2-digit' })
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10)
   } catch { return '' }
 }
 
@@ -43,18 +50,18 @@ function ChartTooltip({ active, payload }: { active?: any; payload?: any }) {
   const pt = payload[0]?.payload || {}
   return (
     <div style={{
-      background: '#0f172a',
-      border: '1px solid #1f2937',
+      background: 'var(--color-panel-alt)',
+      border: '1px solid var(--color-border-row)',
       borderRadius: 4,
       padding: '6px 10px',
       fontFamily: 'monospace',
       fontSize: 11,
       minWidth: 120,
     }}>
-      {pt.label && <div style={{ color: '#6b7280', marginBottom: 3 }}>{pt.label}</div>}
-      <div style={{ color: '#93c5fd' }}>Equity: <b>${fmt(pt.equity)}</b></div>
+      {pt.label && <div style={{ color: 'var(--color-text-secondary)', marginBottom: 3 }}>{pt.label}</div>}
+      <div style={{ color: 'var(--color-focus-ring)' }}>Equity: <b>${fmt(pt.equity)}</b></div>
       {pt.drawdown_pct != null && (
-        <div style={{ color: pt.drawdown_pct < -5 ? '#f87171' : '#fbbf24' }}>
+        <div style={{ color: pt.drawdown_pct < -5 ? 'var(--color-negative-bright)' : 'var(--color-warning-bright)' }}>
           DD: {fmt(pt.drawdown_pct, 1)}%
         </div>
       )}
@@ -70,13 +77,13 @@ function ChartTooltip({ active, payload }: { active?: any; payload?: any }) {
 function MetricCard({ label, value, color }: { label?: any; value?: any; color?: any }) {
   return (
     <div style={{
-      background: '#0f172a',
-      border: '1px solid #1f2937',
+      background: 'var(--color-panel-alt)',
+      border: '1px solid var(--color-border-row)',
       borderRadius: 4,
       padding: '6px 10px',
     }}>
-      <div style={{ color: '#6b7280', fontSize: 10, marginBottom: 2 }}>{label}</div>
-      <div style={{ color: color || '#e5e7eb', fontWeight: 'bold', fontSize: 12, fontFamily: 'monospace' }}>
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: 11, marginBottom: 2 }}>{label}</div>
+      <div style={{ color: color || 'var(--color-text)', fontWeight: 'bold', fontSize: 12, fontFamily: 'monospace' }}>
         {value}
       </div>
     </div>
@@ -89,26 +96,26 @@ function MetricsGrid({ s, fit }: { s: any; fit?: any }) {
   const rows = [
     [
       { label: 'Net Profit',      value: `$${fmt(s.net_profit)}`,              color: pnlColor(s.net_profit) },
-      { label: 'Profit Factor',   value: fmtRatio(s.profit_factor),            color: pfColor(s.profit_factor) },
+      { label: 'Profit Factor',   value: fmtRatio(s.profit_factor),            color: tokenPfColor(s.profit_factor) },
       { label: 'Win Rate',        value: fmtPct(s.win_rate),                   color: wrColor(s.win_rate) },
       { label: 'Max Drawdown',    value: `${fmt(s.max_drawdown_pct, 1)}%`,     color: ddColor(s.max_drawdown_pct) },
     ],
     [
-      { label: 'Ret / DD',        value: fmt(s.ret_dd_ratio),                  color: (s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280' },
+      { label: 'Ret / DD',        value: fmt(s.ret_dd_ratio),                  color: (s.ret_dd_ratio || 0) > 0 ? 'var(--color-focus-ring)' : 'var(--color-text-secondary)' },
       { label: 'Sharpe',          value: fmt(fit?.sharpe),                     color: sharpeColor(fit?.sharpe) },
-      { label: 'Sortino',         value: fmtRatio(fit?.sortino),               color: isInfMetric(fit?.sortino) ? (fit?.sortino < 0 ? '#f87171' : '#4ade80') : sharpeColor(fit?.sortino) },
-      { label: 'Stability (R²)',  value: fmt(fit?.stability, 3),               color: (fit?.stability || 0) > 0.7 ? '#4ade80' : '#fbbf24' },
+      { label: 'Sortino',         value: fmtRatio(fit?.sortino),               color: isInfMetric(fit?.sortino) ? (fit?.sortino < 0 ? 'var(--color-negative-bright)' : 'var(--color-positive-bright)') : sharpeColor(fit?.sortino) },
+      { label: 'Stability (R²)',  value: fmt(fit?.stability, 3),               color: (fit?.stability || 0) > 0.7 ? 'var(--color-positive-bright)' : 'var(--color-warning-bright)' },
     ],
     [
-      { label: 'Trades',          value: s.total_trades ?? '—',                color: (s.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24' },
+      { label: 'Trades',          value: s.total_trades ?? '—',                color: (s.total_trades || 0) >= 30 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
       { label: 'Avg Trade',       value: `$${fmt(fit?.avg_trade_pnl)}`,        color: pnlColor(fit?.avg_trade_pnl) },
-      { label: 'Avg Duration',    value: fit?.avg_duration_minutes ? `${fmt(fit.avg_duration_minutes, 0)}m` : '—', color: '#e5e7eb' },
-      { label: 'Payout Ratio',    value: fmt(fit?.payout_ratio),               color: '#e5e7eb' },
+      { label: 'Avg Duration',    value: fit?.avg_duration_minutes ? `${fmt(fit.avg_duration_minutes, 0)}m` : '—', color: 'var(--color-text)' },
+      { label: 'Payout Ratio',    value: fmt(fit?.payout_ratio),               color: 'var(--color-text)' },
     ],
     [
-      { label: 'Stagnation',      value: fmtPct(s.stagnation_pct),             color: (s.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24' },
-      { label: 'Max Consec Loss', value: fit?.max_consecutive_losses ?? '—',   color: (fit?.max_consecutive_losses || 0) <= 5 ? '#e5e7eb' : '#fbbf24' },
-      { label: 'Period (days)',   value: fit?.period_days ?? '—',              color: '#e5e7eb' },
+      { label: 'Stagnation',      value: fmtPct(s.stagnation_pct),             color: (s.stagnation_pct || 0) < 30 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
+      { label: 'Max Consec Loss', value: fit?.max_consecutive_losses ?? '—',   color: (fit?.max_consecutive_losses || 0) <= 5 ? 'var(--color-text)' : 'var(--color-warning-bright)' },
+      { label: 'Period (days)',   value: fit?.period_days ?? '—',              color: 'var(--color-text)' },
       { label: 'Fitness Score',   value: fmt(s.fitness_score, 3),              color: fitColor(s.fitness_score) },
     ],
   ]
@@ -124,6 +131,29 @@ function MetricsGrid({ s, fit }: { s: any; fit?: any }) {
       ))}
     </div>
   )
+}
+
+function MetricsComparison({ strategy, approval }: { strategy: any; approval: any }) {
+  const checks = Array.isArray(approval.checks) ? approval.checks : []
+  const observed = (filter: string) => checks.find((check: any) => check.filter === filter)?.observed
+  const rows = [
+    ['Profit factor', strategy?.profit_factor, observed('min_profit_factor')],
+    ['Win rate', strategy?.win_rate, observed('min_win_rate')],
+    ['Drawdown máximo', strategy?.max_drawdown_pct, observed('max_drawdown_pct')],
+    ['Operaciones', strategy?.total_trades, observed('min_trades')],
+    ['Beneficio neto', strategy?.net_profit, null],
+  ]
+  const value = (v: any) => v == null ? 'Sin datos · requiere backend' : fmtRatio(v)
+  return <section className="gen-detail-card auto-comparison" aria-label="Comparación">
+    <SectionHeader title="Comparación de métricas" />
+    <div className="auto-table-scroll"><table aria-label="Comparación de métricas">
+      <thead><tr><th>Indicador</th><th>Cribado aprox.</th><th>Replay Nautilus</th></tr></thead>
+      <tbody>{rows.map(([label, screening, replay]) => <tr key={label}>
+        <th scope="row">{label}</th><td>{value(screening)}</td><td>{value(replay)}</td>
+      </tr>)}</tbody>
+    </table></div>
+    <p>Replay: valores observados en los filtros del veredicto; no implica rentabilidad.</p>
+  </section>
 }
 
 // ── Sección 2: Equity Curve ───────────────────────────────────────────────────
@@ -142,8 +172,8 @@ function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]
 
   if (data.length === 0) {
     return (
-      <div style={{ textAlign: 'center', color: '#4b5563', padding: '24px 0', fontSize: 11 }}>
-        Sin datos de equity curve
+      <div style={{ textAlign: 'center', color: 'var(--color-text-secondary)', padding: '24px 0', fontSize: 11 }}>
+        Sin datos · requiere backend
       </div>
     )
   }
@@ -155,7 +185,7 @@ function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]
   const yMax = Math.ceil(maxEq + padding)
 
   const lastEquity = data[data.length - 1]?.equity
-  const equityColor = (lastEquity || 0) >= initialCapital ? '#4ade80' : '#f87171'
+  const equityColor = (lastEquity || 0) >= initialCapital ? 'var(--color-positive-bright)' : 'var(--color-negative-bright)'
 
   return (
     <ResponsiveContainer width="100%" height={180}>
@@ -166,21 +196,21 @@ function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]
             <stop offset="95%" stopColor={equityColor} stopOpacity={0} />
           </linearGradient>
         </defs>
-        <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
+        <CartesianGrid strokeDasharray="3 3" stroke="var(--color-border-row)" />
         <XAxis
           dataKey="label"
-          stroke="#374151"
-          tick={{ fill: '#4b5563', fontSize: 9 }}
+          stroke="var(--color-border)"
+          tick={{ fill: 'var(--color-text-secondary)', fontSize: 11 }}
           interval="preserveStartEnd"
         />
         <YAxis
-          stroke="#374151"
-          tick={{ fill: '#4b5563', fontSize: 9 }}
+          stroke="var(--color-border)"
+          tick={{ fill: 'var(--color-text-secondary)', fontSize: 11 }}
           domain={[yMin, yMax]}
           tickFormatter={(v) => `$${formatNumber(v, 0)}`}
           width={52}
         />
-        <ReferenceLine y={initialCapital} stroke="#374151" strokeDasharray="3 3" />
+        <ReferenceLine y={initialCapital} stroke="var(--color-border)" strokeDasharray="3 3" />
         <Tooltip content={<ChartTooltip />} />
         <Area
           type="monotone"
@@ -201,8 +231,8 @@ function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]
 function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
   if (!exitReasons || Object.keys(exitReasons).length === 0) {
     return (
-      <div style={{ color: '#4b5563', fontSize: 11, padding: '8px 0' }}>
-        Sin datos de exit reasons
+      <div style={{ color: 'var(--color-text-secondary)', fontSize: 11, padding: '8px 0' }}>
+        Sin datos · requiere backend
       </div>
     )
   }
@@ -225,16 +255,16 @@ function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
         return (
           <div key={reason}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
-              <span style={{ color: '#9ca3af', fontSize: 10, fontFamily: 'monospace' }}>
+              <span style={{ color: 'var(--color-text-secondary)', fontSize: 11, fontFamily: 'monospace' }}>
                 {reasonLabel}
               </span>
-              <div style={{ display: 'flex', gap: 10, fontSize: 10, fontFamily: 'monospace' }}>
-                <span style={{ color: '#6b7280' }}>{stats.count} trades</span>
+              <div style={{ display: 'flex', gap: 10, fontSize: 11, fontFamily: 'monospace' }}>
+                <span style={{ color: 'var(--color-text-secondary)' }}>{stats.count} trades</span>
                 <span style={{ color: wrC }}>WR {fmt(stats.win_rate, 1)}%</span>
                 <span style={{ color: pnlC }}>PnL {fmtSign(stats.total_pnl)}</span>
               </div>
             </div>
-            <div style={{ background: '#1f2937', borderRadius: 2, height: 6, overflow: 'hidden' }}>
+            <div style={{ background: 'var(--color-border-row)', borderRadius: 2, height: 6, overflow: 'hidden' }}>
               <div style={{
                 height: '100%',
                 width: `${barWidth}%`,
@@ -282,40 +312,40 @@ function YamlPanel({ yaml, strategyId, strategyName, onClose }: { yaml?: any; st
     <div>
       {/* Botones */}
       <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
-        <button style={btnStyle('#93c5fd')} onClick={handleCopy}>
+        <button style={btnStyle('var(--color-focus-ring)')} onClick={handleCopy}>
           {copied ? 'Copiado!' : 'Copiar'}
         </button>
         <button
-          style={btnStyle('#6b7280')}
+          style={btnStyle('var(--color-text-secondary)')}
           onClick={() => downloadYaml(strategyId, strategyName)}
         >
           Descargar YAML
         </button>
         <button
-          style={btnStyle(confirmSave ? '#fbbf24' : saving ? '#6b7280' : '#4ade80')}
+          style={btnStyle(confirmSave ? 'var(--color-warning-bright)' : saving ? 'var(--color-text-secondary)' : 'var(--color-positive-bright)')}
           onClick={handleSave}
           disabled={saving}
         >
           {saving ? '...' : confirmSave ? 'Confirmar Save' : 'Save en Prod'}
         </button>
-        <button style={{ ...btnStyle('#6b7280'), marginLeft: 'auto' }} onClick={onClose}>
+        <button style={{ ...btnStyle('var(--color-text-secondary)'), marginLeft: 'auto' }} onClick={onClose}>
           Cerrar
         </button>
       </div>
 
       {/* Código YAML */}
       <div className="border border-border text-fg-dim" style={{
-        background: '#020617',
+        background: 'var(--color-panel-alt)',
         borderRadius: 4,
         padding: '10px 12px',
         fontFamily: 'monospace',
-        fontSize: 10,
+        fontSize: 11,
         maxHeight: 260,
         overflowY: 'auto',
         whiteSpace: 'pre',
         lineHeight: 1.5,
       }}>
-        {yaml || '— sin contenido —'}
+        {yaml || 'Sin datos · requiere backend'}
       </div>
     </div>
   )
@@ -324,12 +354,13 @@ function YamlPanel({ yaml, strategyId, strategyName, onClose }: { yaml?: any; st
 function btnStyle(color: any): Record<string, any> {
   return {
     background: 'transparent',
-    border: `1px solid ${color}44`,
+    border: '1px solid var(--color-border)',
     borderRadius: 3,
     color,
-    padding: '2px 8px',
+    padding: '0 10px',
+    minHeight: 28,
     fontFamily: 'monospace',
-    fontSize: 10,
+    fontSize: 11,
     cursor: 'pointer',
   }
 }
@@ -339,14 +370,14 @@ function btnStyle(color: any): Record<string, any> {
 function SectionHeader({ title }: { title?: any }) {
   return (
     <div style={{
-      color: '#6b7280',
-      fontSize: 10,
+      color: 'var(--color-text-secondary)',
+      fontSize: 11,
       fontWeight: 'bold',
       letterSpacing: '0.1em',
       textTransform: 'uppercase',
       marginBottom: 8,
       paddingBottom: 4,
-      borderBottom: '1px solid #1f2937',
+      borderBottom: '1px solid var(--color-border-row)',
     }}>
       {title}
     </div>
@@ -394,6 +425,8 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
         <button type="button" className="gen-results-detail" onClick={onClose} title="Cerrar" aria-label="Cerrar detalle">✕</button>
       </header>
 
+      {resultClass === 'VALIDATED' && <p className="auto-notice">VALIDATED indica un Replay fresco acotado; no implica aprobación ni rentabilidad.</p>}
+
       {/* SCREENING warning — PnL/WR are approximate on the cache path */}
       {isScreening && (
         <div
@@ -401,9 +434,9 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
             marginBottom: 12,
             padding: '6px 10px',
             borderRadius: 4,
-            background: '#78350f44',
-            border: '1px solid #f59e0b88',
-            color: '#fbbf24',
+            background: 'var(--color-surface-2)',
+            border: '1px solid var(--color-warning)',
+            color: 'var(--color-warning-bright)',
             fontSize: 11,
             lineHeight: 1.4,
           }}
@@ -413,10 +446,10 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
               display: 'inline-block',
               padding: '0px 4px',
               borderRadius: 2,
-              background: '#78350f88',
-              border: '1px solid #f59e0b',
-              color: '#fbbf24',
-              fontSize: 9,
+              background: 'var(--color-surface-3)',
+              border: '1px solid var(--color-warning)',
+              color: 'var(--color-warning-bright)',
+              fontSize: 11,
               fontWeight: 'bold',
               letterSpacing: '0.04em',
               marginRight: 6,
@@ -436,9 +469,9 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
             marginBottom: 12,
             padding: '6px 10px',
             borderRadius: 4,
-            background: '#450a0a',
-            border: '1px solid #ef4444',
-            color: '#fca5a5',
+            background: 'var(--color-surface-2)',
+            border: '1px solid var(--color-negative)',
+            color: 'var(--color-text)',
             fontSize: 11,
             lineHeight: 1.4,
           }}
@@ -448,10 +481,10 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
               display: 'inline-block',
               padding: '0px 4px',
               borderRadius: 2,
-              background: '#7f1d1d',
-              border: '1px solid #ef4444',
-              color: '#fca5a5',
-              fontSize: 9,
+              background: 'var(--color-surface-3)',
+              border: '1px solid var(--color-negative)',
+              color: 'var(--color-text)',
+              fontSize: 11,
               fontWeight: 'bold',
               letterSpacing: '0.04em',
               marginRight: 6,
@@ -464,34 +497,36 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
         </div>
       )}
 
-      <section className="gen-detail-card gen-auto-metrics" aria-label={isScreening ? 'Cribado (aproximado)' : 'Métricas'}>
+      <section className="gen-detail-card gen-auto-metrics auto-metrics" aria-label={isScreening ? 'Cribado (aproximado)' : 'Métricas'}>
         <SectionHeader title={isScreening ? 'Cribado (aproximado) · aprox. (Cribado)' : 'Métricas'} />
         {isScreening && <p>Las métricas del Cribado son aproximadas y no constituyen aprobación financiera.</p>}
         <MetricsGrid s={strategy} fit={fit} />
       </section>
 
-      {(hasApproval || replayRunId) && <section className="gen-detail-card" aria-label="Replay Nautilus (fresco)">
+      {isScreening && hasApproval && <MetricsComparison strategy={strategy} approval={approval} />}
+
+      {(hasApproval || replayRunId) && <section className="gen-detail-card auto-replay" aria-label="Replay Nautilus (fresco)">
         <SectionHeader title="Replay Nautilus (fresco)" />
         {hasApproval ? <ReplayApprovalTable approval={approval} /> : <p>Replay vinculado: {replayRunId} · veredicto no disponible.</p>}
       </section>}
 
-      <section className="gen-detail-card" aria-label="Equity Curve">
+      <section className="gen-detail-card auto-equity" aria-label="Equity Curve">
         <SectionHeader title={isScreening ? 'Equity Curve · aprox. (Cribado)' : 'Equity Curve'} />
         <EquityCurveChart equityCurve={equityCurve} initialCapital={initialCapital} />
       </section>
 
-      <section className="gen-detail-card" aria-label="Exit Reasons">
+      <section className="gen-detail-card auto-exits" aria-label="Exit Reasons">
         <SectionHeader title={isScreening ? 'Exit Reasons · aprox. (Cribado)' : 'Exit Reasons'} />
         <ExitReasonsPanel exitReasons={exitReasons} />
       </section>
 
-      <section className="gen-detail-card" aria-label="Operaciones">
+      <section className="gen-detail-card auto-trades" aria-label="Operaciones">
         <SectionHeader title={isScreening ? 'Operaciones · aprox. (Cribado)' : 'Operaciones'} />
         <button type="button" className="gen-results-detail" onClick={() => setShowTrades(!showTrades)}>{showTrades ? 'Ocultar operaciones' : 'Ver operaciones'}</button>
         {showTrades && <StrategyTradesPanel strategyId={strategy?.id} strategyName={strategy?.strategy_name} onClose={() => setShowTrades(false)} />}
       </section>
 
-      <section className="gen-detail-card" aria-label="Estrategia YAML">
+      <section className="gen-detail-card auto-yaml" aria-label="Estrategia YAML">
         <SectionHeader title="Estrategia YAML" />
         <YamlPanel
           yaml={strategy?.yaml_content}
