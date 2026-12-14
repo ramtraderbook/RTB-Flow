@@ -2,6 +2,20 @@
 
 Campaign no lanza sesiones paper ni testnet y no arma mainnet. El PnL de Cribado solo puede ordenar qué puntos reciben Replay en la optimización pre-mint y dentro de cada train de true WFO; nunca decide aprobación ni verdict. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
 
+## Eventos y watchdog bajo demanda
+
+```sh
+"$PY" -B scripts/run_campaign.py watchdog --db "$DB" --campaign-id "$CAMPAIGN"
+"$PY" -B scripts/run_campaign.py watchdog --db "$DB" --campaign-id "$CAMPAIGN" --dry-run
+"$PY" -B scripts/run_campaign.py events --db "$DB" --campaign-id "$CAMPAIGN"
+```
+
+`watchdog` evalúa solo al invocarlo, devuelve JSON y sale con código 0 incluso con alertas. Una lease o deadline vencida no demuestra que el proceso haya muerto; `uncertain` señala datos o política insuficientes. El CLI no configura un umbral de heartbeat ni budgets por etapa: declara esa incertidumbre, sin inventar una duración. `--now-ms` permite inspección determinista. Cada apertura de stall se registra una sola vez; una línea de log identifica la alerta nueva. `events` lista el historial; la historia anterior a la instalación puede estar incompleta. `GET /api/campaigns/{campaign_id}/observability` consulta eventos y alertas registradas sin evaluar ni escribir.
+
+`--dry-run` calcula alertas sin registrar episodios. Las lecturas puras usan modo inmutable cuando no existe WAL y leen el WAL cuando existe; el watchdog normal sigue siendo una escritura. En bases anteriores a `campaign_events`, `events` devuelve una lista vacía con `events_table: "absent (database predates campaign events)"`. El watchdog y el endpoint calculan alertas actuales sin guardarlas e indican `recorded: false` con la misma nota; la inspección no migra la base. Una escritura posterior de Campaign agrega la tabla sin backfill.
+
+El watchdog no cambia estado, claims ni procesos, no cancela ni relanza y no envía mensajes externos. La recuperación sigue siendo manual: verifique identidad de dueño e hijo y siga las reglas existentes de `jobs`/`release-run`; una alerta por sí sola no autoriza liberar ni relanzar.
+
 ## Monte Carlo opcional
 
 Si el brief omite `maker_fees_pct` o `fees_pct`, Monte Carlo usa la tasa correspondiente registrada en `metrics.json` del Replay; si falta allí también, el resultado es INCONCLUSIVE. Una tasa declarada debe coincidir con la del Replay.
@@ -27,9 +41,48 @@ Para optar por mesetas, agregue al objeto `optimization` el campo `"shortlist_po
 
 El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortlist_k + 1 + ceil(puntos de grilla / 10))`. Con OAT, el wrapper de sensibilidad recibe `--run-timeout-s × (puntos OAT + 1)` (puntos OAT excluye la baseline). Para ajustar estos presupuestos sin cambiar los demás procesos, use respectivamente `--optimization-timeout-s` y `--sensitivity-timeout-s`, positivos y en segundos. Sin la declaración correspondiente se mantiene el presupuesto original. Consulte [pipeline](CAMPAIGN_PIPELINE.md).
 
+## Recomendación WFO por timeframe (provisional)
+
+La respuesta lista huecos por fuente y warmup por carril. Replay no reproduce
+aggTrades anteriores al inicio: muestra pre-roll 0 y `ok: false`; la existencia
+por nombre de klines 1m previas no prueba que todos los actores estén calientes.
+Cribado muestra por día la metadata de warmup solicitada y lograda y el inicio
+del chunk; faltantes, degradados o menos de los 60 días recomendados por
+ADR-0012 son huecos. El resultado global permanece `ok: false` por Replay.
+Campañas nuevas sellan el pin o un marcador sin pin al crearse; no edite luego
+el brief: la verificación y el dispatch lo rechazan. Campañas anteriores sin
+sello siguen su comportamiento histórico (legacy-unpinned).
+
+`"$PY" -B scripts/run_campaign.py recommend-wfo --brief "$BRIEF"` imprime una
+recomendación JSON sin crear campaña ni ejecutar un gate. También acepta
+`--db "$DB" --campaign-id "$CAMPAIGN"` o `--db "$DB" --config-id "$CONFIG"`.
+Consulta solo la ventana IS: usa el tramo continuo más largo con OI, aggTrades
+y cache Cribado validado por contenido. La salida declara `cribado_engine_selection`
+y `cribado_code_hash`; los rechazos stale se resumen en una sola advertencia.
+Seleccione `RTB_NATIVE_ENGINE` igual que el cache; cobertura no disponible produce error. El fallback 3×10/5 no
+afirma que esa geometría quepa. Los mínimos son provisionales y no constituyen
+aprobación.
+
+Para aceptar, copie el objeto JSON completo de `recommend-wfo` al campo
+`wfo_policy` del brief JSON **antes de `import-yaml`**; importe ese brief y
+cree Campaign con el `config_id` resultante. Para cambiar geometría, modifique
+el objeto y agregue `override_reason` con un motivo no vacío. La creación vuelve
+a consultar cobertura y compara con la recomendación vigente: sin motivo un
+cambio se rechaza; versión, timeframe, thresholds e identidad/cobertura Cribado
+no son overrideables. La geometría debe caber en el tramo validado y conservar
+purge/embargo=1. Un fallback que no quepa no se puede fijar.
+
+El brief congela versión, geometría, límites IS utilizables, cobertura/identidad
+del cache, thresholds y eventual motivo. El WFO fijo usa esos límites y parámetros;
+ambos modelos de salida registran versión, SHA-256 canónico del bloque y límites.
+La verificación de evidencia completa y recuperación los rederiva del brief y
+rehúsa discrepancias. True WFO no cambia. Sin `wfo_policy`, no se consulta
+cobertura adicional al crear y se mantienen la serialización, argv y evidencia
+históricos.
+
 ## True WFO opt-in
 
-El ledger de despachos es estado confiable de la base de datos y no es evidencia independiente contra manipulación: quien pueda editar la base y los archivos puede falsificar una aceptación.
+El ledger de despachos es estado confiable de la base de datos y no es evidencia independiente contra manipulación: quien pueda editar la base y los archivos puede falsificar una aceptación. Cada despacho true WFO registra el modelo de salida; evidencia histórica que dependa de filas sin ese campo falla cerrada y requiere una nueva ejecución. Por decisión del owner, toda fila true WFO sin binding verificable cuenta individualmente, exista o no una marca de binding, incluso sin identidad Replay y aunque sea un reintento; puede sobrecontar y hacer el DSR más estricto. El owner confirmó que true WFO aún no tiene filas históricas en producción. Nunca se elimina la identidad Replay cuando el plan no la liga.
 
 Para añadir true WFO después del WFO dual fijo, apruebe ambas secciones juntas en `PARAMS`, por ejemplo:
 
@@ -37,9 +90,9 @@ Para añadir true WFO después del WFO dual fijo, apruebe ambas secciones juntas
 {"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":50,"shortlist_k":2,"min_trades":10},"true_wfo":{"holding_bound_days":1,"purge_days":1,"embargo_days":1,"budget_margin":0.2}}
 ```
 
-La grilla real debe caber en 50 puntos; `shortlist_k` es 2, `embargo_days >= holding_bound_days`, y el holding máximo declarado en el YAML no puede exceder ese bound. Train/forward son ventanas IS, no el OOS reservado. El presupuesto total del wrapper es `--run-timeout-s` del comando `run`; antes de despachar se exige al menos `3 × (puntos × 20 + 40 × 100) × (1 + budget_margin)` segundos. Las referencias Rust (~100 s por día Replay y ~20 s por punto Cribado de 30 días) son aproximadas y dependen de la máquina, datos y warmup: deje margen y no las trate como SLA. El presupuesto también afecta otros procesos del comando.
+La grilla real debe caber en 50 puntos; `shortlist_k` es 2, `embargo_days >= holding_bound_days`, y el holding máximo declarado en el YAML no puede exceder ese bound. Train/forward son ventanas IS, no el OOS reservado. El presupuesto del wrapper es `--run-timeout-s` del comando `run`, por proceso, no global. Antes de despachar se rechaza si supera ese límite la proyección `3 × (puntos × 20 + ((K + 1) × 10 + 2 × 5) × 161 + (K + 3) × 600) × (1 + budget_margin)` segundos: Cribado por punto, K Replays train nativos, un train legacy y dos forwards. Los 161 s/día y 600 s por Replay son los defaults del estimador del WFO fijo; Cribado estima 20 s por punto. Para L6 (50 puntos, K=2, tres folds 10/5) son `31.320 × (1 + budget_margin)` segundos: con margen 0,1, configure al menos 34.452 s; con el 0,2 del ejemplo, al menos 37.584 s. Deje margen adicional para variaciones y arranque: es una estimación, no garantía de plazo. El presupuesto también afecta otros procesos del comando.
 
-Cada forward se comprueba por hash y duración de trades; una posición abierta al final no puede validarse porque su hora de entrada no se exporta. Ante interrupción, revise y reanude con el mismo plan e identidad: `progress.json` bajo el directorio `_campaign_true_wfo` de `RESULTS` conserva los pasos y solo reutiliza evidencia cuyo hash y bindings verifican. Antes de reintentar confirme que no quedan procesos hijos activos; el progreso no prueba por sí mismo que hayan terminado. Véase [pipeline](CAMPAIGN_PIPELINE.md) para verdicts y contabilidad.
+Cada forward se comprueba por hash y duración de trades; una posición abierta al final no puede validarse porque su hora de entrada no se exporta. Si una ejecución iniciada termina INCONCLUSIVE antes de completar todos los folds, conserva evidencia parcial sellada: el informe muestra el fold, la etapa y la causa, y verifica los sellos de los despachos iniciados. El fold incompleto no publica resultados forward; esos despachos siguen contando como validación. Un error de integridad no confiable es ENGINE_ERROR. Ante interrupción, revise y reanude con el mismo plan e identidad: `progress.json` bajo el directorio `_campaign_true_wfo` de `RESULTS` conserva los pasos y solo reutiliza evidencia cuyo hash y bindings verifican. Antes de reintentar confirme que no quedan procesos hijos activos; el progreso no prueba por sí mismo que hayan terminado. Véase [pipeline](CAMPAIGN_PIPELINE.md) para verdicts y contabilidad.
 
 ## Un candidato
 

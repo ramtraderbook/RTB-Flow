@@ -1,10 +1,36 @@
 # Campaign pipeline: current intake safety
 
+## Recomendación WFO provisional
+
+`recommend-wfo` resuelve `btc-wfo-tf-v1` como consulta de solo lectura sobre
+el tramo continuo validado de IS (OI, aggTrades y cache Cribado). Objetivos
+5m/15m/1h: 6/6/5 folds; mínimos de forward 3/5/10 días, provisionales.
+El fallback 3×10/5 queda etiquetado y no demuestra cobertura suficiente. El
+operador puede copiar la recomendación completa a `wfo_policy` en el brief;
+una geometría distinta requiere `override_reason` no vacío y debe caber en la
+cobertura validada. La creación vuelve a resolver la recomendación y no permite
+cambiar versión, timeframe, thresholds ni identidad/límites de cobertura.
+
+El WFO fijo usa geometría y límites congelados en un sello de creación inmutable,
+incluido su marcador explícito cuando no hay pin. El hash del sello entra en el
+plan; dispatch, evidencia y recuperación rechazan cambios posteriores del brief
+contra ese sello, y comprueban los folds exactos para pins nuevos. Las campañas
+anteriores sin fila de sello conservan su comportamiento histórico (legacy-unpinned).
+La recomendación informa warmup por carril: Replay tiene cero pre-roll de
+aggTrades y solo comprueba nombres de archivos de klines previas; su `ok` sigue
+siendo falso. Para Cribado expone la metadata de cada día y señala como huecos
+provenance faltante, degradada o con menos de los 60 días recomendados por
+ADR-0012. Esto no aprueba trading ni modifica true WFO. Ver `CAMPAIGN_OPERATOR_RUNBOOK.md`.
+
 ## Monte Carlo opt-in
 
 Después de sensibilidad y antes de escenarios, `monte_carlo` reutiliza los trades IS de ambos Replay Nautilus frescos, nunca Cribado ni OOS. `mc-v1` autentica ambos inputs antes de decidir: evidencia insuficiente en cualquier modelo es INCONCLUSIVE; con evidencia completa, cualquier violación es FAIL; ambos deben pasar. El piloto exige al menos 30 trades por modelo, DD P90 ≤ 30% del capital y profit P10 ≥ 0%; ruina (equity ≤ 50% del capital) se informa, no gatea. No autoriza trading.
 
 El evaluador ejecuta también bootstrap IID con la misma semilla y streams derivados, como comparación diagnóstica etiquetada; solo el bloque declarado decide el veredicto. IID pierde dependencia temporal y no es una garantía conservadora. El reporte reejecuta ambos métodos determinísticos desde evidencia y configuración ligadas por hash y rechaza discrepancias. Publica percentiles DD y profit, probabilidad de ruina, rachas y expectancy; son distribuciones condicionales, no garantía de edge. El block bootstrap conserva orden dentro de bloques; longitud fija declarada es heurística no calibrada. Los costos adicionales declarados no reemplazan fees ni haircut base. Si se declara stress de funding, sin exposición por settlement verificable el resultado es INCONCLUSIVE; sin declaración el stress no se aplica, nunca se presume exposición cero.
+
+Los Replay nuevos exportan `funding_windows` por trade. Al declarar stress de funding, Monte Carlo compara cada tasa con la tabla de funding local, valida la cantidad abierta y reconstruye `accrued_funding` con las mismas sumas secuenciales del ledger (no `sum()` ni tolerancia); solo entonces aplica el costo incremental al notional de cada settlement. Tabla ausente o inválida, tasa cero (no permite verificar el precio proxy a partir del flujo), registros ausentes, inconsistentes o incompletos mantienen `not_applied` con motivo. La tabla es un input local cacheado y no está ligada por hash al receipt; su disponibilidad o cambios pueden afectar la rederivación. Para una salida por condición al cierre o por el cierre de fin de Replay (`end_of_data_force_close`), el settlement se admite hasta `exit_decision_ms` (también cuando coincide con la medianoche inmediatamente posterior al último día): el orden MARKET se decide al cierre de vela, aunque el fill simulado pueda llevar el timestamp del último tick anterior. Se exige que la decisión esté alineada a 5 minutos, sea posterior o igual al fill, diste como máximo una vela y corresponda a un motivo de condición. Para brackets se usa el timestamp del fill; un marcador ADR-0008 no extiende ese límite y se contrasta contra el motivo y contador sellado. Si falta o contradice la evidencia, se rechaza. La cantidad se verifica sin división: cada fila conserva la cantidad de apertura independiente, cada `entry_quantity` coincide con ella y la cadena parcial exige `before - closed_quantity == after`. Trades anteriores sin la evidencia de apertura o parciales degradan a `not_applied`. Para el timing se usa `exit_fill_time_ms` sin compararlo con `exit_time` redondeado, que puede perder un milisegundo. Archivos históricos sin el campo no fabrican exposición.
+
+El cierre `end_of_data_force_close` debe ser el último trade y coincidir con `replay_end_decision_ms` en `metrics.json`, el cierre real de la última vela ligado por hash; un receipt anterior sin ese dato no aplica el stress de funding. Ningún fill ni decisión puede superar esa vela. El rango permite cierres y settlements en la medianoche inmediatamente posterior a `--to` inclusivo, pero no entradas en ese instante.
 
 ## Optimización pre-mint
 
@@ -129,6 +155,8 @@ For `start`, supply `--strategy-name` as a single portable filename without the 
 `approval.windows_process.WindowsJobProcess` contiene únicamente los procesos que crea: un wrapper Python aislado espera hasta quedar asignado a un Job Object no heredable con kill-on-close; recién entonces lanza el comando, sin shell ni breakaway. El wrapper usa la imagen real del intérprete actual (`GetModuleFileNameW`), no el redirector del venv que podría crear un hijo antes de la asignación; el ejecutable solicitado para el payload se conserva. No es un sandbox, otro job manager, una aprobación ni un lease entre procesos.
 
 Exige `run_timeout_s` y `cleanup_timeout_s` finitos y positivos, sin defaults. `wait()` espera el árbol completo y aplica el plazo desde la liberación del comando; `terminate()`/`close()` solicitan terminación y esperan dentro del presupuesto de limpieza. No existe watchdog autónomo: el caller debe llamar `wait()` o `close()`; creación/asignación nativas no tienen garantía hard-real-time. La incertidumbre de limpieza se informa como `ProcessCleanupError`: llamadas posteriores a `wait()`/`poll()`/`terminate()`/`close()` y la salida del contexto relanzan el mismo error, incluso si el handle ya se cerró; no reintentan operaciones nativas ni confirman la muerte del árbol. Los streams se heredan o se redirigen a archivos del caller; `PIPE` para captura se rechaza, evitando esperar EOF de descendientes.
+
+El watchdog de Campaign es independiente del watchdog de proceso anterior: `run_campaign.py watchdog` evalúa bajo demanda leases y deadlines, registra episodios y nunca recupera ni relanza. Con la política CLI actual sin umbral de heartbeat ni budgets por etapa, informa incertidumbre en vez de inventar límites. `events` y el endpoint de observabilidad exponen historial y alertas registradas; sin polling no hay detección en tiempo real. Ver [runbook](CAMPAIGN_OPERATOR_RUNBOOK.md).
 
 El PID identifica el wrapper propio, no necesariamente el CLI interno. Plataformas distintas de Windows fallan antes de lanzar procesos. La prueba usa únicamente procesos Python sintéticos; no certifica Replay, señales, dinero ni recuperación tras reinicio del controlador. El adaptador sync descrito abajo reutiliza esta primitiva. La composición actual usa procesos acotados y claims persistidos; ver [execution](CAMPAIGN_EXECUTION.md).
 

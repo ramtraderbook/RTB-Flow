@@ -16,6 +16,203 @@ from backend_nautilus.tests.test_campaign_library_execution import inputs
 from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest, count
 
 
+def test_pre_events_database_read_commands_are_non_migrating(monkeypatch, capsys):
+    from tempfile import TemporaryDirectory
+    from contextlib import closing
+    from scripts import run_campaign
+    from backend_nautilus.api import campaign_actions, campaign_routes
+    from backend_nautilus.campaign.schema import CAMPAIGN_TABLES_DDL, CREATE_CAMPAIGN_EVENTS
+    with TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / 'old.db')
+        with closing(sqlite3.connect(db)) as conn, conn:
+            for ddl in CAMPAIGN_TABLES_DDL:
+                if ddl != CREATE_CAMPAIGN_EVENTS:
+                    conn.execute(ddl)
+            conn.execute("INSERT INTO campaigns (campaign_id,created_at_ms,symbol,brief_json,is_from,is_to,oos_from,oos_to) VALUES ('c',1,'BTCUSDT','{}','2024-01-01','2024-02-01','2024-03-01','2024-04-01')")
+            conn.execute("INSERT INTO campaign_stage_runs (run_id,campaign_id,candidate_id,stage,plan_sha256,input_sha256,status,owner_id,owner_pid,owner_created_at,heartbeat_at_ms,lease_expires_at_ms,attempt,created_at_ms) VALUES ('r','c','d','replay','p','i','RUNNING','owner',1,1,100,105,1,100)")
+        note = 'absent (database predates campaign events)'
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'events', '--db', db, '--campaign-id', 'c'])
+        assert run_campaign.main() == 0
+        assert json.loads(capsys.readouterr().out) == {'events': [], 'events_table': note}
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'watchdog', '--db', db, '--campaign-id', 'c', '--now-ms', '105'])
+        assert run_campaign.main() == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['recorded'] is False and result['events_table'] == note
+        assert result['alerts'][0]['reasons'] == ['lease_expired']
+        monkeypatch.setattr(campaign_actions, '_now_ms', lambda: 105)
+        token = campaign_routes.lab_db_path.set(db)
+        try:
+            response = campaign_actions.campaign_observability('c')
+        finally:
+            campaign_routes.lab_db_path.reset(token)
+        assert response['events'] == [] and response['recorded'] is False and response['events_table'] == note
+        assert response['open_alerts'][0]['reasons'] == ['lease_expired']
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='campaign_events'").fetchone() is None
+        from backend_nautilus.campaign.store import CampaignStore
+        with CampaignStore(db, create=False) as store:
+            store.record_gate_evidence_only(campaign_id='c', candidate_id='d', gate_id='replay',
+                verdict='ENGINE_ERROR', artifact_path=None, artifact_sha256=None, details_json='{}', produced_at_ms=106)
+            assert store._has_events_table()
+            assert store.list_events('c')[0]['kind'] == 'engine_error'
+
+
+def test_watchdog_and_events_commands(monkeypatch, capsys):
+    from tempfile import TemporaryDirectory
+    from scripts import run_campaign
+    from backend_nautilus.campaign.store import CampaignStore
+    with TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / 'campaign.db')
+        runs = StageRunStore(db, lambda: 100, Probe())
+        runs.claim('campaign', 'candidate', 'replay', 'plan', 'input', 'owner', 5)
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'watchdog', '--db', db, '--campaign-id', 'campaign', '--now-ms', '105'])
+        assert run_campaign.main() == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result[0]['status'] == 'stalled' and 'lease_expired' in result[0]['reasons']
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'events', '--db', db, '--campaign-id', 'campaign'])
+        assert run_campaign.main() == 0
+        assert [x['kind'] for x in json.loads(capsys.readouterr().out)] == ['stage_started', 'stall_detected']
+
+
+def test_recommend_wfo_read_only_with_injected_coverage(tmp_path, monkeypatch, capsys):
+    from scripts import run_campaign
+    from backend_nautilus.campaign import preflight
+    brief = tmp_path / 'brief.json'
+    brief.write_text(json.dumps({'timeframe': '5m', 'is_from': '2026-07-01', 'is_to': '2026-08-31'}))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: ['2026-07-01'])
+    monkeypatch.setattr(preflight, '_cache', lambda a, b: {'uncovered_dates': ['2026-07-02']})
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'recommend-wfo', '--brief', str(brief)])
+    assert run_campaign.main() == 0
+    out = capsys.readouterr()
+    result = json.loads(out.out)
+    assert out.err == ''
+    assert result['usable_from'] == '2026-07-03'
+    assert result['usable_to'] == '2026-08-31'
+    assert result['usable_is_days'] == 60 and result['n_folds'] == 6
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['brief.json']
+
+
+def test_recommend_wfo_reports_cold_cribado_and_replay(monkeypatch):
+    from types import SimpleNamespace
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.backtest import cache, actor_planner
+    monkeypatch.setattr(actor_planner, 'native_engine_selection', lambda: set())
+    monkeypatch.setattr(cache, 'resolve_nautilus_cache_context', lambda **kw: SimpleNamespace(code_hash='abc'))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: [])
+    monkeypatch.setattr(preflight, '_cache', lambda a, b: {'uncovered_dates': [], 'warmup_by_day': {
+        '2026-07-01': {'warmup_days_requested': 60, 'warmup_days_achieved': 59, 'warmup_degraded': True, 'chunk_start_day': '2026-05-02'},
+        '2026-07-02': {'warmup_days_requested': 60, 'warmup_days_achieved': 60, 'warmup_degraded': False, 'chunk_start_day': '2026-05-03'}}})
+    monkeypatch.setattr(preflight, '_kline_seed_coverage', lambda start: {'available_from': '2026-06-01', 'exists': True}, raising=False)
+    result = preflight.recommend_wfo({'timeframe': '5m', 'is_from': '2026-07-01', 'is_to': '2026-07-02'})
+    assert result['usable_from'] == '2026-07-01'
+    warmup = result['warmup']
+    assert warmup['replay']['aggtrades_preroll_days'] == 0
+    assert warmup['replay']['ok'] is False
+    assert warmup['cribado']['ok'] is False
+    assert '2026-07-01' in warmup['cribado']['gaps']
+    assert warmup['cribado']['days']['2026-07-02']['warmup_days_achieved'] == 60
+    assert warmup['ok'] is False
+
+
+def test_recommend_wfo_aggregates_stale_and_identifies_engine(monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+    from scripts import run_campaign
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.backtest import cache, actor_planner
+    monkeypatch.setattr(actor_planner, 'native_engine_selection', lambda: set())
+    monkeypatch.setattr(cache, 'resolve_nautilus_cache_context', lambda **kw: SimpleNamespace(code_hash='deadbeef'))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: [])
+    def stale(a, b):
+        log = logging.getLogger(cache.__name__)
+        for day in ('2026-07-01', '2026-07-02'):
+            log.warning("Stale cache artifact rejected for nautilus_native: date=%s cache_dir=x stale_fields=['code_hash']", day)
+        return {'uncovered_dates': ['2026-07-01', '2026-07-02']}
+    monkeypatch.setattr(preflight, '_cache', stale)
+    with caplog.at_level(logging.WARNING):
+        result = run_campaign.recommend_wfo({'timeframe': '5m', 'is_from': '2026-07-01', 'is_to': '2026-07-02'})
+    assert result['cribado_engine_selection'] == []
+    assert result['cribado_code_hash'] == 'deadbeef'
+    assert 'cribado cache stale' in result['reason'] and 'RTB_NATIVE_ENGINE' in result['reason']
+    assert len(caplog.records) == 1 and '2' in caplog.records[0].getMessage()
+
+
+def test_recommend_wfo_missing_cache_does_not_claim_stale(monkeypatch, caplog):
+    from types import SimpleNamespace
+    from scripts import run_campaign
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.backtest import cache, actor_planner
+    monkeypatch.setattr(actor_planner, 'native_engine_selection', lambda: {'vwap'})
+    monkeypatch.setattr(cache, 'resolve_nautilus_cache_context', lambda **kw: SimpleNamespace(code_hash='abcdef'))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: [])
+    monkeypatch.setattr(preflight, '_cache', lambda a, b: {'uncovered_dates': ['2026-07-01']})
+    result = run_campaign.recommend_wfo({'timeframe': '5m', 'is_from': '2026-07-01', 'is_to': '2026-07-01'})
+    assert result['cribado_engine_selection'] == ['vwap'] and result['cribado_code_hash'] == 'abcdef'
+    assert result['reason'] == 'insufficient validated IS coverage'
+    assert not caplog.records
+
+
+@pytest.mark.parametrize('choice', ['accept', 'override', 'reject', 'unpinned'])
+def test_wfo_pin_creation_through_cli(tmp_path, monkeypatch, capsys, choice):
+    from types import SimpleNamespace
+    from scripts import run_campaign
+    from backend_nautilus.backtest import cache, actor_planner
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.tests.test_campaign_intake_cli import BRIEF, YAML
+    monkeypatch.setattr(actor_planner, 'native_engine_selection', lambda: set())
+    monkeypatch.setattr(cache, 'resolve_nautilus_cache_context', lambda **kw: SimpleNamespace(code_hash='deadbeef'))
+    monkeypatch.setattr(preflight, '_coverage', lambda a, b: {'complete': True, 'missing_days': []})
+    monkeypatch.setattr(preflight, '_oi_coverage', lambda a, b: [])
+    monkeypatch.setattr(preflight, '_cache', lambda a, b: {'uncovered_dates': []})
+    recommendation = preflight.recommend_wfo(BRIEF)
+    brief = dict(BRIEF)
+    if choice != 'unpinned':
+        policy = dict(recommendation)
+        if choice in ('override', 'reject'):
+            policy['n_folds'] -= 1
+        if choice == 'override':
+            policy['override_reason'] = 'operator requests fewer folds'
+        brief['wfo_policy'] = policy
+    yaml_path, brief_path, db = (tmp_path / 'strategy.yaml', tmp_path / 'brief.json', tmp_path / 'campaign.db')
+    yaml_path.write_bytes(YAML)
+    brief_path.write_text(json.dumps(brief), encoding='utf-8')
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'import-yaml', '--yaml', str(yaml_path), '--brief', str(brief_path),
+                                     '--expected-sha256', hashlib.sha256(YAML).hexdigest(), '--strategy-id', 'example', '--db', str(db)])
+    assert run_campaign.main() == 0
+    imported = capsys.readouterr()
+    assert imported.err == ''
+    config = json.loads(imported.out)['config_id']
+    with sqlite3.connect(db) as conn:
+        before = tuple(conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                       for table in ('campaigns', 'campaign_candidates', 'campaign_strategy_links'))
+    if choice == 'unpinned':
+        monkeypatch.setattr(preflight, 'recommend_wfo', lambda _: pytest.fail('unpinned creation read coverage'))
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'create', '--db', str(db), '--config-id', config,
+                                     '--campaign-id', 'camp', '--candidate-id', 'candidate', '--ts-ms', '1'])
+    code = run_campaign.main()
+    output = capsys.readouterr()
+    with sqlite3.connect(db) as conn:
+        row = conn.execute('SELECT brief_json FROM campaigns WHERE campaign_id=?', ('camp',)).fetchone()
+        counts = tuple(conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                       for table in ('campaigns', 'campaign_candidates', 'campaign_strategy_links'))
+    if choice == 'reject':
+        assert (code, output.out, output.err) == (2, '', 'WFO policy override requires a reason\n')
+        assert row is None and counts == before
+    else:
+        assert code == 0 and output.err == '' and json.loads(output.out)['state'] == 'IDEA'
+        assert counts == tuple(n + 1 for n in before)
+        stored = json.loads(row[0])
+        if choice == 'unpinned':
+            assert row[0] == json.dumps({**BRIEF, 'min_trades': None}, sort_keys=True)
+            assert 'wfo_policy' not in stored
+        else:
+            assert stored['wfo_policy'] == policy
+
+
 def test_evidence_cli_ingest_list_and_refusal(evidence, monkeypatch, capsys):
     from scripts import run_campaign
     db, session, replay, snapshot, root = evidence

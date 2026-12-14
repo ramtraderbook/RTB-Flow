@@ -656,6 +656,31 @@ def funnel_status(campaign_id: str):
         return _redact_campaign(campaign_store, campaign_id, payload)
 
 
+@router.get('/{campaign_id}/observability')
+def campaign_observability(campaign_id: str):
+    """Read recorded history and open episodes; never evaluates or writes."""
+    from backend_nautilus.api.campaign_routes import _redact_campaign
+    with CampaignStore(str(_db_path()), read_only=True, create=False, sidecar_free=True) as store:
+        if store.get_campaign(campaign_id) is None:
+            raise HTTPException(404, 'campaign not found')
+        if not store._has_events_table():
+            from backend_nautilus.campaign.watchdog import evaluate
+            alerts = evaluate(store, now_ms=_now_ms(), heartbeat_ms=None, budgets={},
+                              campaign_id=campaign_id, record=False)
+            return _redact_campaign(store, campaign_id,
+                {'events': [], 'open_alerts': alerts, 'recorded': False,
+                 'events_table': 'absent (database predates campaign events)'})
+        events = store.list_events(campaign_id)
+        open_alerts = {}
+        for event in events:
+            if event['kind'] == 'stall_detected':
+                open_alerts[event['stage_run_id']] = event
+            elif event['kind'] == 'stall_cleared':
+                open_alerts.pop(event['stage_run_id'], None)
+        return _redact_campaign(store, campaign_id,
+                                {'events': events, 'open_alerts': list(open_alerts.values())})
+
+
 @router.get('/{campaign_id}/stage-runs')
 def stage_runs(campaign_id: str):
     from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign

@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -48,6 +50,9 @@ from backend_nautilus.campaign.errors import (
 from backend_nautilus.campaign.schema import (
     CAMPAIGN_RECONCILE_TARGETS,
     CAMPAIGN_TABLES_DDL,
+    CREATE_CAMPAIGN_EVENTS, CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE, CREATE_CAMPAIGN_EVENTS_NO_REPLACE,
+    CREATE_WFO_POLICY_SEALS, CREATE_WFO_POLICY_SEALS_NO_UPDATE,
+    CREATE_WFO_POLICY_SEALS_NO_DELETE, CREATE_WFO_POLICY_SEALS_NO_REPLACE,
 )
 
 _DEFAULT_BUSY_TIMEOUT_MS = 10000
@@ -60,6 +65,120 @@ _DEFAULT_BUSY_TIMEOUT_MS = 10000
 # expirado; un driver con politica de retry-on-busy reintentaria un error de
 # schema para siempre si lo mal-tipamos aca.
 _BUSY_MESSAGE_MARKERS = ("database is locked", "database is busy")
+
+
+def _validate_wfo_policy_types(policy):
+    """Validate the resolver and optional preflight envelope before sealing."""
+    from backend_nautilus.campaign.optimization_policy import _civil_day
+
+    def obj(value, required, optional=()):
+        if type(value) is not dict or not set(required) <= value.keys() or value.keys() - set(required) - set(optional):
+            raise ValueError('invalid WFO policy object')
+    def text(value):
+        if type(value) is not str:
+            raise ValueError('invalid WFO policy text')
+    def integer(value):
+        if type(value) is not int or value < 0:
+            raise ValueError('invalid WFO policy integer')
+    def boolean(value):
+        if type(value) is not bool:
+            raise ValueError('invalid WFO policy boolean')
+    def number(value):
+        if type(value) not in (int, float) or not math.isfinite(value) or (value == 0 and math.copysign(1, value) < 0):
+            raise ValueError('invalid WFO policy number')
+    def day(value, nullable=False):
+        if nullable and value is None:
+            return
+        if type(value) is not str or _civil_day(value) is None:
+            raise ValueError('invalid WFO policy date')
+    def dates(value):
+        if type(value) is not list:
+            raise ValueError('invalid WFO policy dates')
+        for item in value:
+            day(item)
+
+    fields = ('version', 'timeframe', 'mode', 'n_folds', 'is_days', 'oos_days', 'purge', 'embargo',
+              'thresholds', 'usable_from', 'usable_to', 'usable_is_days', 'fallback', 'reason')
+    extras = ('override_reason', 'cribado_engine_selection', 'cribado_code_hash', 'coverage_gaps', 'warmup')
+    obj(policy, fields, extras)
+    for key in ('version', 'timeframe', 'mode', 'reason'):
+        text(policy[key])
+    if 'override_reason' in policy:
+        text(policy['override_reason'])
+    for key in ('n_folds', 'is_days', 'oos_days', 'purge', 'embargo', 'usable_is_days'):
+        integer(policy[key])
+    for key in ('usable_from', 'usable_to'):
+        day(policy[key], nullable=True)
+    boolean(policy['fallback'])
+    thresholds = policy['thresholds']
+    ints = ('pass_min_profitable_folds', 'warning_min_profitable_folds')
+    nums = ('pass_median_decay_gt', 'warning_median_decay_gt', 'dsr_warning_max', 'dsr_hard_fail_max')
+    obj(thresholds, (*ints, *nums, 'accept_warning', 'max_fold_profit_share'))
+    for key in ints:
+        integer(thresholds[key])
+    for key in nums:
+        number(thresholds[key])
+    boolean(thresholds['accept_warning'])
+    if thresholds['max_fold_profit_share'] is not None:
+        number(thresholds['max_fold_profit_share'])
+    if 'cribado_engine_selection' in policy:
+        selection = policy['cribado_engine_selection']
+        if type(selection) is not list:
+            raise ValueError('invalid WFO engine selection')
+        for item in selection:
+            text(item)
+    if 'cribado_code_hash' in policy:
+        text(policy['cribado_code_hash'])
+    if 'coverage_gaps' in policy:
+        gaps = policy['coverage_gaps']
+        obj(gaps, ('aggTrades', 'oi', 'cribado'))
+        for value in gaps.values():
+            dates(value)
+    if 'warmup' in policy:
+        warmup = policy['warmup']
+        obj(warmup, ('required_days_by_leg', 'available_from_by_source', 'replay', 'cribado', 'ok', 'gaps'))
+        required = warmup['required_days_by_leg']
+        obj(required, ('replay_aggtrades', 'cribado_recommended'))
+        for value in required.values(): integer(value)
+        available = warmup['available_from_by_source']
+        obj(available, ('klines_1m',))
+        day(available['klines_1m'], nullable=True)
+        replay = warmup['replay']
+        obj(replay, ('aggtrades_preroll_days', 'kline_seeding', 'note', 'ok'))
+        integer(replay['aggtrades_preroll_days']); text(replay['note']); boolean(replay['ok'])
+        seed = replay['kline_seeding']
+        obj(seed, ('available_from', 'exists', 'source', 'method'))
+        day(seed['available_from'], nullable=True); boolean(seed['exists']); text(seed['source']); text(seed['method'])
+        cribado = warmup['cribado']
+        obj(cribado, ('recommended_days', 'days', 'gaps', 'ok'))
+        integer(cribado['recommended_days']); dates(cribado['gaps']); boolean(cribado['ok'])
+        if type(cribado['days']) is not dict:
+            raise ValueError('invalid WFO warmup days')
+        for key, entry in cribado['days'].items():
+            day(key)
+            if entry is None:
+                continue
+            obj(entry, ('warmup_days_requested', 'warmup_days_achieved', 'warmup_degraded', 'chunk_start_day'))
+            for name in ('warmup_days_requested', 'warmup_days_achieved'):
+                if entry[name] is not None: integer(entry[name])
+            if entry['warmup_degraded'] is not None: boolean(entry['warmup_degraded'])
+            day(entry['chunk_start_day'], nullable=True)
+        boolean(warmup['ok']); dates(warmup['gaps'])
+
+
+def _verify_wfo_gate_binding(conn, campaign_id, candidate_id, gate_id, details_json):
+    if gate_id != 'wfo':
+        return
+    from backend_nautilus.campaign.stage_runs import _campaign_wfo_binding, _verified_wfo_recovery
+    binding = _campaign_wfo_binding(conn, campaign_id, candidate_id)
+    if binding is None or 'seal_sha256' not in binding:
+        return
+    candidate = conn.execute('SELECT yaml_sha256 FROM campaign_candidates WHERE campaign_id=? AND candidate_id=?',
+                             (campaign_id, candidate_id)).fetchone()
+    models = json.loads(details_json).get('exit_models')
+    ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))
+    if candidate is None or not _verified_wfo_recovery(ref, candidate['yaml_sha256'], binding):
+        raise ValueError('WFO gate missing valid pinned evidence')
 
 
 def _validate_dispatch_output_hashes(hashes):
@@ -76,7 +195,7 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
 
 
 def _open_db(db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
-             read_only: bool = False, create: bool = True) -> sqlite3.Connection:
+             read_only: bool = False, create: bool = True, sidecar_free: bool = False) -> sqlite3.Connection:
     """Abre una conexion sqlite3 con WAL + `busy_timeout` + `row_factory`.
 
     Modo autocommit (`isolation_level=None`): el store controla las
@@ -86,8 +205,11 @@ def _open_db(db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
     """
     if read_only or not create:
         mode = 'ro' if read_only else 'rw'
+        uri = Path(db_path).resolve().as_uri() + '?mode=' + mode
+        if read_only and sidecar_free and not Path(str(Path(db_path).resolve()) + '-wal').exists():
+            uri += '&immutable=1'
         conn = sqlite3.connect(
-            Path(db_path).resolve().as_uri() + '?mode=' + mode, uri=True,
+            uri, uri=True,
             timeout=busy_timeout_ms / 1000.0, isolation_level=None,
         )
     else:
@@ -109,12 +231,12 @@ class CampaignStore:
     """
 
     def __init__(self, db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
-                 read_only: bool = False, create: bool = True) -> None:
+                 read_only: bool = False, create: bool = True, sidecar_free: bool = False) -> None:
         self._db_path = db_path
         self._busy_timeout_ms = busy_timeout_ms
         self._read_only = read_only
         self._read_snapshot_active = False
-        self._conn = _open_db(db_path, busy_timeout_ms=busy_timeout_ms, read_only=read_only, create=create)
+        self._conn = _open_db(db_path, busy_timeout_ms=busy_timeout_ms, read_only=read_only, create=create, sidecar_free=sidecar_free)
 
     @contextmanager
     def read_snapshot(self):
@@ -151,9 +273,57 @@ class CampaignStore:
         """
         for ddl in CAMPAIGN_TABLES_DDL:
             self._conn.execute(ddl)
+        for ddl in (CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE, CREATE_CAMPAIGN_EVENTS_NO_REPLACE):
+            self._conn.execute(ddl)
         for table, added_columns in CAMPAIGN_RECONCILE_TARGETS:
             self._reconcile_columns(table, added_columns)
         self._conn.commit()
+
+    def append_event(self, *, campaign_id: str, candidate_id: str | None, kind: str,
+                     stage: str | None, payload: dict, at_ms: int,
+                     stage_run_id: str | None = None, dedup_key: str | None = None) -> int:
+        """Append a versioned event using the caller's transaction, if any."""
+        return self._append_event_on_connection(
+            self._conn, campaign_id=campaign_id, candidate_id=candidate_id, kind=kind,
+            stage=stage, payload=payload, at_ms=at_ms, stage_run_id=stage_run_id, dedup_key=dedup_key)
+
+    @staticmethod
+    def _append_event_on_connection(conn, *, campaign_id, candidate_id, kind, stage,
+                                    payload, at_ms, stage_run_id=None, dedup_key=None):
+        from backend_nautilus.campaign.events import validate_payload
+        if type(at_ms) is not int:
+            raise ValueError('invalid event timestamp')
+        validate_payload(kind, payload)
+        if dedup_key is not None and (not isinstance(dedup_key, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}', dedup_key)):
+            raise ValueError('invalid event dedup key')
+        encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False)
+        for ddl in (CREATE_CAMPAIGN_EVENTS, CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE, CREATE_CAMPAIGN_EVENTS_NO_REPLACE):
+            conn.execute(ddl)
+        cursor = conn.execute(
+            'INSERT INTO campaign_events (campaign_id,candidate_id,stage_run_id,kind,stage,payload_json,at_ms,dedup_key) '
+            'VALUES (?,?,?,?,?,?,?,?)',
+            (campaign_id, candidate_id, stage_run_id, kind, stage, encoded, at_ms, dedup_key))
+        return cursor.lastrowid
+
+    def _has_events_table(self) -> bool:
+        return self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_events'").fetchone() is not None
+
+    def list_events(self, campaign_id: str) -> list[dict]:
+        """List events in durable insertion order."""
+        from backend_nautilus.campaign.events import project_payload
+        rows = self._conn.execute('SELECT * FROM campaign_events WHERE campaign_id=? ORDER BY id', (campaign_id,))
+        result = []
+        for row in rows:
+            event = dict(row)
+            event.pop('dedup_key', None)
+            raw = event.pop('payload_json')
+            try:
+                event['payload'] = project_payload(event['kind'], json.loads(raw))
+            except (ValueError, TypeError):
+                event['payload'] = None
+                event['payload_error'] = 'malformed'
+            result.append(event)
+        return result
 
     def record_dispatch_started(self, campaign_id: str, candidate_id: str, stage: str,
                                 dispatch_type: str, trial_identity: str, trial_class: str,
@@ -166,6 +336,21 @@ class CampaignStore:
             raise ValueError('dispatch identity fields must be nonempty strings')
         if not isinstance(ts_ms, int) or isinstance(ts_ms, bool):
             raise ValueError('invalid dispatch timestamp')
+        try:
+            payload = json.loads(trial_identity)
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict):
+            capital = payload.get('reference_capital')
+            if type(capital) is float and not math.isfinite(capital):
+                raise ValueError('dispatch economics must be finite')
+            for key in ('execution_config', 'execution'):
+                economics = payload.get(key)
+                if isinstance(economics, dict):
+                    try:
+                        json.dumps(economics, allow_nan=False)
+                    except (ValueError, OverflowError) as exc:
+                        raise ValueError('dispatch economics must be finite') from exc
         cursor = self._conn.execute(
             'INSERT INTO campaign_dispatch_ledger '
             '(campaign_id, candidate_id, stage, dispatch_type, trial_identity, trial_class, started_at_ms) '
@@ -589,6 +774,9 @@ class CampaignStore:
                     gate_result_id,
                 ),
             )
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='stage_transition', stage=None,
+                              payload={'from_state': from_state, 'to_state': to_state}, at_ms=ts_ms)
             self._conn.execute("COMMIT;")
         except BaseException as exc:
             # CUALQUIER excepcion durante el cuerpo transaccional -- incluido
@@ -654,6 +842,7 @@ class CampaignStore:
         artifact_sha256: str | None,
         details_json: str,
         produced_at_ms: int,
+        before_commit=None,
     ) -> int:
         """Evidencia SOLA, sin transicion -- verdicts `INCONCLUSIVE`/
         `ENGINE_ERROR` (design.md D-3): no consumen presupuesto ni rechazan,
@@ -689,6 +878,14 @@ class CampaignStore:
                     artifact_sha256, details_json, produced_at_ms,
                 ),
             )
+            if before_commit is not None:
+                before_commit(self._conn, cursor.lastrowid)
+            _verify_wfo_gate_binding(self._conn, campaign_id, candidate_id, gate_id, details_json)
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='engine_error' if verdict == 'ENGINE_ERROR' else 'verdict',
+                              stage=gate_id, payload={'verdict': verdict if verdict in ('PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR') else 'UNKNOWN',
+                                                      'gate_result_id': cursor.lastrowid},
+                              at_ms=produced_at_ms)
             self._conn.execute("COMMIT;")
             return cursor.lastrowid
         except BaseException as exc:
@@ -785,6 +982,13 @@ class CampaignStore:
             )
             if before_commit is not None:
                 before_commit(self._conn, gate_result_id)
+            _verify_wfo_gate_binding(self._conn, campaign_id, candidate_id, gate_id, details_json)
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='verdict', stage=gate_id,
+                              payload={'verdict': verdict, 'gate_result_id': gate_result_id}, at_ms=produced_at_ms)
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='stage_transition', stage=gate_id,
+                              payload={'from_state': from_state, 'to_state': to_state}, at_ms=ts_ms)
             self._conn.execute("COMMIT;")
             return gate_result_id
         except BaseException as exc:
@@ -844,6 +1048,9 @@ class CampaignStore:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                 (campaign_id, candidate_id, from_state, to_state, ts_ms, actor, reason),
             )
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='stage_transition', stage=None,
+                              payload={'from_state': from_state, 'to_state': to_state}, at_ms=ts_ms)
             self._conn.execute("COMMIT;")
         except BaseException as exc:
             self._conn.execute("ROLLBACK;")
@@ -912,6 +1119,8 @@ class CampaignStore:
             ) from exc
 
         try:
+            for ddl in (CREATE_WFO_POLICY_SEALS, CREATE_WFO_POLICY_SEALS_NO_UPDATE, CREATE_WFO_POLICY_SEALS_NO_DELETE, CREATE_WFO_POLICY_SEALS_NO_REPLACE):
+                self._conn.execute(ddl)
             if binding is not None:
                 config_id, version_id, strategy_id, yaml_bytes, snapshot = binding
                 row = self._conn.execute(
@@ -927,6 +1136,27 @@ class CampaignStore:
                 "(?, ?, ?, ?, ?, ?, ?, ?)",
                 (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to),
             )
+            # Preserve the sign of integer -0 until policy validation; json.loads
+            # normally collapses it to the indistinguishable integer 0.
+            policy = json.loads(brief_json, parse_int=lambda raw: -0.0 if raw == '-0' else int(raw)).get('wfo_policy')
+            if policy is not None:
+                from backend_nautilus.campaign.wfo_tf_policy import validate_pinned_policy, resolve_wfo_policy
+                if not isinstance(policy, dict):
+                    raise ValueError('invalid WFO policy')
+                _validate_wfo_policy_types(policy)
+                if policy['mode'] != 'rolling' or not (is_from <= policy['usable_from'] <= policy['usable_to'] <= is_to) or not (policy['usable_to'] < oos_from or policy['usable_from'] > oos_to):
+                    raise ValueError('WFO policy bounds or mode invalid')
+                recommendation = resolve_wfo_policy(policy['timeframe'], is_from=is_from, is_to=is_to,
+                    coverage_from=policy['usable_from'], coverage_to=policy['usable_to'])
+                if policy['usable_is_days'] != recommendation['usable_is_days']:
+                    raise ValueError('WFO policy coverage length mismatch')
+                recommendation.update({key: policy[key] for key in ('cribado_engine_selection', 'cribado_code_hash', 'coverage_gaps', 'warmup') if key in policy})
+                # reason may describe additional preflight findings, not geometry.
+                recommendation['reason'] = policy['reason']
+                validate_pinned_policy(policy, recommendation)
+            sealed = json.dumps({'policy': policy}, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+            self._conn.execute('INSERT INTO campaign_wfo_policy_seals VALUES (?, ?, ?, ?)',
+                (campaign_id, sealed, hashlib.sha256(sealed.encode('utf-8')).hexdigest(), created_at_ms))
             self._conn.execute(
                 "INSERT INTO campaign_candidates (candidate_id, campaign_id, "
                 "state, params_json, owner_approval_ts_ms, "
@@ -939,6 +1169,9 @@ class CampaignStore:
             )
             if binding is not None:
                 self._attach_link(config_id, campaign_id, candidate_id)
+            self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
+                              kind='campaign_started', stage=None, payload={}, at_ms=created_at_ms,
+                              dedup_key='campaign_started:' + campaign_id)
             self._conn.execute("COMMIT;")
         except BaseException as exc:
             self._conn.execute("ROLLBACK;")

@@ -51,23 +51,41 @@ def work_dir(results_root, campaign_id, candidate_id, digest):
     return path
 
 
-def _check_economics(out, evidence, brief):
+def _strict_economic_equal(actual, expected):
+    """Compare numeric values without coercion or signed-zero loss."""
+    return (type(actual) in (int, float) and type(actual) is type(expected)
+            and math.isfinite(actual) and math.isfinite(expected)
+            and (actual != 0 or math.copysign(1.0, actual) == math.copysign(1.0, expected))
+            and actual == expected)
+
+
+def _check_economics(out, evidence, brief, forward_seals):
     """Check every persisted child receipt, including steps reused on a retry."""
     brief_execution_argv(brief, stage='replay')
-    execution = brief.get('execution', {})
-    expected = {'initial_capital': brief.get('reference_capital', execution.get('capital', 500.0)),
-                'leverage': execution.get('leverage', 5), 'fees_pct': execution.get('fees_pct', 0.055),
-                'maker_fees_pct': execution.get('maker_fees_pct', 0.02),
-                'slippage_pct': execution.get('slippage_pct', 0.01)}
-    progress = json.loads((out / 'progress.json').read_bytes())
-    steps = progress['steps']
-    if not isinstance(steps, dict) or not steps:
-        raise ValueError('missing child metrics')
-    refs = [step['metrics'] for step in steps.values()]
+    from backend_nautilus.campaign.true_wfo import brief_initial_capital, brief_trial_economics
+    economics = brief_trial_economics(brief)
+    expected = {'initial_capital': brief_initial_capital(brief), 'leverage': economics['leverage'],
+                'fees_pct': economics['fees_pct'], 'maker_fees_pct': economics['maker_fees_pct'],
+                'slippage_pct': economics['slippage_pct']}
+    # The sealed stage references, not the resumable progress journal, are
+    # the authoritative receipts shared by commit, recovery and reporting.
+    refs = []
     for fold in evidence['folds']:
         refs.extend(fold['cribado'].values())
         refs.extend(run['metrics'] for run in fold['train'].values())
         refs.extend(fold[key]['metrics'] for key in ('legacy_train', 'forward_native', 'forward_legacy') if key in fold)
+    if evidence.get('partial') is True and evidence.get('stopped_at', {}).get('stage') == 'legacy_train':
+        if out is None:
+            raise ValueError('missing partial forward output root')
+        fold = evidence['folds'][-1]
+        point = fold['selection']['winner']['point_id']
+        window = '_'.join(fold['forward_window'])
+        for directory, role in (('native_bracket', 'native'), ('bar_close_heuristic', 'legacy_bar_exits')):
+            path = out / directory / window / point / 'metrics.json'
+            digest = forward_seals[(len(evidence['folds']) - 1, role)]
+            refs.append({'path': str(path), 'sha256': digest})
+    if not refs:
+        raise ValueError('missing child metrics')
     for ref in refs:
         raw = Path(ref['path']).read_bytes()
         if hashlib.sha256(raw).hexdigest() != ref['sha256']:
@@ -78,7 +96,7 @@ def _check_economics(out, evidence, brief):
             if key == 'maker_fees_pct' and metrics.get('result_class') == 'SCREENING':
                 continue
             actual = metrics.get(key)
-            if type(actual) not in (int, float) or not math.isfinite(actual) or actual != value:
+            if not _strict_economic_equal(actual, value):
                 raise ValueError(f'child economics mismatch: {key}')
 
 
@@ -106,6 +124,12 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
     plan, _ = build_grid_plan(grid_yaml, optimization['parameters'], optimization['max_points'], load_strategy=_load_strategy)
     identity = replay_identity(*window)
     digest = plan_digest(plan['plan_sha256'], window, identity, candidate['approved_params_sha256'])
+    from backend_nautilus.campaign.true_wfo import budget_admitted, estimate_budget
+    projected = estimate_budget(len(plan['points']), declaration['budget_margin'])
+    budget_error = f'true WFO budget exceeded: projected {projected:.1f}s exceeds --run-timeout-s {run_timeout_s}s'
+    artifact = work_dir(results_root, campaign_id, candidate_id, digest) / 'true_wfo.json'
+    if not artifact.exists() and not budget_admitted(len(plan['points']), declaration['budget_margin'], run_timeout_s):
+        return {'status': 'BLOCKED', 'state': candidate['state'], 'error': budget_error}
     blocked = preflight()
     if blocked is not None:
         return blocked
@@ -123,7 +147,7 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                 evidence = json.loads(saved)
                 if not isinstance(evidence, dict):
                     raise ValueError('invalid artifact')
-                terminal = evidence.get('verdict') in ('PASS', 'FAIL')
+                terminal = evidence.get('verdict') in ('PASS', 'FAIL', 'INCONCLUSIVE') and evidence.get('rule') == 'true-wfo-v1'
                 if not terminal and (evidence.get('rule') == 'true-wfo-v1' or 'folds' in evidence):
                     raise ValueError('existing sealed evidence is not terminal')
                 if terminal:
@@ -133,8 +157,6 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                         raise ValueError('progress identity mismatch')
                     if evidence.get('replay_identity') != identity:
                         raise ValueError('replay identity mismatch')
-                    brief = json.loads(store.get_campaign_full(campaign_id)['brief_json'])
-                    _check_economics(out, evidence, brief)
                     gate = GateResult(gate_id=GATE_ID, campaign_id=campaign_id, candidate_id=candidate_id,
                         verdict=verdict, artifact_path=str(artifact), artifact_sha256=hashlib.sha256(saved).hexdigest(),
                         details={'plan_digest': digest, 'approved_params_sha256': candidate['approved_params_sha256'],
@@ -147,10 +169,14 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                     if row['verdict'] != verdict.value:
                         raise ValueError(json.loads(row['details_json']).get('reason', 'gate verification failed'))
                     ok = True
+                    if verdict is Verdict.INCONCLUSIVE:
+                        return {'status': 'BLOCKED', 'state': candidate['state'], 'error': 'true WFO: INCONCLUSIVE'}
                     return {'status': 'ADVANCED', 'state': store.get_candidate_full(candidate_id)['state'], 'gate': GATE_ID}
             except Exception as exc:
                 return {'status': 'BLOCKED', 'state': candidate['state'],
                         'error': f'true WFO evidence recovery failed: {exc}'}
+        if not budget_admitted(len(plan['points']), declaration['budget_margin'], run_timeout_s):
+            return {'status': 'BLOCKED', 'state': candidate['state'], 'error': budget_error}
         staged = stage_validated_yaml(staging_root, staged_name, base_yaml, config['version_id'])
         read_verified_staged_yaml(staged, config['version_id'])
         out.mkdir(parents=True, exist_ok=True)
@@ -179,9 +205,7 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                 raise ValueError('wrapper did not produce fresh evidence')
             evidence = json.loads(raw)
             verdict = Verdict(evidence['verdict'])
-            if verdict in (Verdict.PASS, Verdict.FAIL):
-                brief = json.loads(store.get_campaign_full(campaign_id)['brief_json'])
-                _check_economics(out, evidence, brief)
+            if verdict in (Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE) and evidence.get('rule') == 'true-wfo-v1':
                 details['true_wfo_evidence'] = evidence
             else:
                 details['reason'] = evidence.get('reason', 'incomplete true WFO')
@@ -205,8 +229,11 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
             if (dispatch['dispatch_id'] not in previous and dispatch['candidate_id'] == candidate_id
                     and dispatch['stage'] == GATE_ID and dispatch['outcome'] is None):
                 store.record_dispatch_outcome(dispatch['dispatch_id'],
-                                              'PASS' if actual in ('PASS', 'FAIL') else 'ENGINE_ERROR', timestamp)
+                                              'PASS' if actual in ('PASS', 'FAIL', 'INCONCLUSIVE') and 'true_wfo_evidence' in details else 'ENGINE_ERROR', timestamp)
         ok = actual in ('PASS', 'FAIL')
+        if actual == 'INCONCLUSIVE' and 'true_wfo_evidence' in details:
+            ok = True
+            return {'status': 'BLOCKED', 'state': store.get_candidate_full(candidate_id)['state'], 'error': 'true WFO: INCONCLUSIVE'}
         state = store.get_candidate_full(candidate_id)['state']
         if not ok:
             return {'status': 'BLOCKED', 'state': state, 'error': f'true WFO: {actual}'}

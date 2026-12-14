@@ -72,7 +72,11 @@ def create(db: str, config_id: str, campaign_id: str, candidate_id: str, ts_ms: 
         brief = StrategyBrief(**config['brief'])
         binding = (config_id, config['version_id'], version['strategy_id'],
                    version['yaml_bytes'], brief.to_json())
+        kwargs = {}
+        if brief.wfo_policy is not None:
+            from backend_nautilus.campaign.preflight import recommend_wfo
+            kwargs['wfo_recommendation'] = recommend_wfo(brief.to_dict())
         create_campaign(store, brief, campaign_id=campaign_id, candidate_id=candidate_id,
-                        ts_ms=ts_ms, binding=binding)
+                        ts_ms=ts_ms, binding=binding, **kwargs)
         return {'campaign_id': campaign_id, 'candidate_id': candidate_id,
                 'config_id': config_id, 'state': 'IDEA', 'link_status': 'REQUESTED_UNVERIFIED'}

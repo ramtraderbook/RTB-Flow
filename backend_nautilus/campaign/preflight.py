@@ -1,6 +1,9 @@
 """Read-only readiness checks; the reserved OOS window is never accessed."""
 import json
+import logging
 import os
+import re
+import threading
 from pathlib import Path
 
 from backend_nautilus.api import _subprocess_job as jobs
@@ -52,13 +55,127 @@ def _cache(start, end):
     plan = actor_plan_with_imbalance_warmup(default_actor_plan_metadata(), enabled=False, lookback_days=0)
     context = resolve_nautilus_cache_context(symbol='btcusdt', execution_mode='compat_fixed_slippage', actor_plan=plan)
     uncovered = []
+    warmup_by_day = {}
     for day in DataLoader()._date_range(start, end):
         cached = storage.load(CacheKey.from_context(context, date=day))
         if cached is None or is_dead_day(cached.snapshots):
             uncovered.append(day)
+        else:
+            metadata = cached.metadata
+            if 'warmup_days_achieved' in metadata:
+                warmup_by_day[day] = {key: metadata.get(key) for key in (
+                    'warmup_days_requested', 'warmup_days_achieved', 'warmup_degraded', 'chunk_start_day')}
     first, final = (uncovered[0], uncovered[-1]) if uncovered else (start, end)
-    return {'uncovered_dates': uncovered,
-            'build_command': f'python scripts/build_cache_nautilus.py --from {first} --to {final}'}
+    result = {'uncovered_dates': uncovered,
+              'build_command': f'python scripts/build_cache_nautilus.py --from {first} --to {final}'}
+    if warmup_by_day:
+        result['warmup_by_day'] = warmup_by_day
+    return result
+
+
+def _kline_seed_coverage(start):
+    """Inspect dated kline files without loading or modifying production data."""
+    folder = _ROOT / 'data/btcusdt/klines_1m'
+    days = sorted(path.stem for path in folder.glob('*.parquet')
+                  if path.is_file() and _civil_day(path.stem) is not None and path.stem < start)
+    return {'available_from': days[0] if days else None, 'exists': bool(days)}
+
+
+def recommend_wfo(brief):
+    """Use read-only preflight readers and the longest continuous validated IS segment."""
+    from backend_nautilus.campaign import preflight
+    from backend_nautilus.campaign.wfo_tf_policy import resolve_wfo_policy
+    from backend_nautilus.backtest import cache as cache_module
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    selection = sorted(native_engine_selection())
+    plan = cache_module.actor_plan_with_imbalance_warmup(cache_module.default_actor_plan_metadata(), enabled=False, lookback_days=0)
+    context = cache_module.resolve_nautilus_cache_context(symbol='btcusdt', execution_mode='compat_fixed_slippage', actor_plan=plan)
+    start, end = brief['is_from'], brief['is_to']
+    days = list(_days(start, end))
+    if not days:
+        raise ValueError('invalid IS window')
+    agg = _coverage(start, end)
+    stale_dates = set()
+    stale_count = 0
+    owner = threading.get_ident()
+    class StaleFilter(logging.Filter):
+        def filter(self, record):
+            nonlocal stale_count
+            message = record.getMessage()
+            if record.thread == owner and message.startswith('Stale cache artifact rejected for nautilus_native:'):
+                stale_count += 1
+                match = re.search(r'date=(\d{4}-\d{2}-\d{2})\b.*stale_fields=\[([^]]*)\]', message)
+                if match and "'code_hash'" in match.group(2):
+                    stale_dates.add(match.group(1))
+                return False
+            return True
+    logger = logging.getLogger(cache_module.__name__)
+    stale_filter = StaleFilter()
+    logger.addFilter(stale_filter)
+    try:
+        cache = _cache(start, end)
+    finally:
+        logger.removeFilter(stale_filter)
+        if stale_count:
+            logger.warning('Cribado cache: rejected %d stale artifacts (%d dates with code_hash mismatch)', stale_count, len(stale_dates))
+    oi = _oi_coverage(start, end)
+    if (not isinstance(agg.get('complete'), bool) or not isinstance(agg.get('missing_days'), list)
+            or not isinstance(cache.get('uncovered_dates'), list) or not isinstance(oi, list)):
+        raise ValueError('coverage unavailable')
+    missing = set(agg['missing_days']) | set(cache['uncovered_dates']) | set(oi)
+    available = {day for day, _ in days}
+    if not missing <= available or agg['complete'] != (not agg['missing_days']):
+        raise ValueError('inconsistent coverage')
+    best = current = []
+    for day, _ in days:
+        if day in missing:
+            current = []
+        else:
+            current = current + [day]
+            if len(current) > len(best):
+                best = current
+    if not best:
+        result = resolve_wfo_policy(brief['timeframe'], usable_is_days=0)
+    else:
+        result = resolve_wfo_policy(brief['timeframe'], is_from=start, is_to=end,
+                                    coverage_from=best[0], coverage_to=best[-1])
+    result['cribado_engine_selection'] = selection
+    result['cribado_code_hash'] = context.code_hash
+    result['coverage_gaps'] = {'aggTrades': agg['missing_days'], 'oi': oi,
+                               'cribado': cache['uncovered_dates']}
+    # ADR-0012 is a recommendation, not an assertion about a cache build.
+    # Missing provenance is insufficient evidence, never assumed to be 60 days.
+    metadata = cache.get('warmup_by_day', {})
+    selected = {day: metadata.get(day) for day in best}
+    gaps = []
+    for day, entry in selected.items():
+        if (not isinstance(entry, dict)
+                or type(entry.get('warmup_days_achieved')) is not int
+                or entry['warmup_days_achieved'] < 60
+                or type(entry.get('warmup_days_requested')) is not int
+                or entry['warmup_days_requested'] < entry['warmup_days_achieved']
+                or _civil_day(entry.get('chunk_start_day')) is None
+                or _civil_day(day) - _civil_day(entry['chunk_start_day']) < entry['warmup_days_achieved']
+                or entry.get('warmup_degraded') is not False):
+            gaps.append(day)
+    klines = _kline_seed_coverage(best[0]) if best else {'available_from': None, 'exists': False}
+    result['warmup'] = {
+        'required_days_by_leg': {'replay_aggtrades': 0, 'cribado_recommended': 60},
+        'available_from_by_source': {'klines_1m': klines['available_from']},
+        'replay': {'aggtrades_preroll_days': 0,
+                   'kline_seeding': {**klines, 'source': 'data/btcusdt/klines_1m/*.parquet',
+                                     'method': 'pre-start 1m OHLCV bars, aggregated for seeded actors; filename presence only'},
+                   'note': 'Replay has no aggTrades pre-roll; first-fold indicators depend on kline seeding',
+                   'ok': False},
+        'cribado': {'recommended_days': 60, 'days': selected, 'gaps': gaps,
+                    'ok': bool(best) and not gaps},
+        'ok': False, 'gaps': gaps,
+    }
+    if available and set(cache['uncovered_dates']) == available and stale_dates >= available:
+        result['reason'] = ('cribado cache stale for engine selection ' + (','.join(selection) or 'python')
+                            + '; set RTB_NATIVE_ENGINE like scripts/start_lab.cmd')
+    return result
+
 
 
 def _plan(data):

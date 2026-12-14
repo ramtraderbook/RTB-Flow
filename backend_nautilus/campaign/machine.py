@@ -189,13 +189,21 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
     from backend_nautilus.campaign.true_wfo import selection_identity
 
     rows = {row['dispatch_id']: row for row in store.list_dispatches(gate_result.campaign_id)}
+    if (evidence.get('partial') is True
+            and (type(evidence.get('stopped_at', {}).get('fold')) is not int
+                 or evidence['stopped_at']['fold'] != len(evidence['folds']) - 1)):
+        raise ValueError('invalid partial stop')
     approved = {point['point_id']: point for point in grid}
     seen = set()
-    def check(ref, point, window, kind, trial_class, trades=None):
+    forward_seals = {}
+    def check(ref, point, window, kind, trial_class, trades=None, exit_model=None):
         dispatch_id = ref.get('dispatch_id')
         if type(dispatch_id) is not int or dispatch_id in seen:
             raise ValueError('missing or invalid dispatch identity reference')
+        if dispatch_id <= 0:
+            raise ValueError('missing dispatch identity row')
         seen.add(dispatch_id)
+        fold_seen.add(dispatch_id)
         row = rows.get(dispatch_id)
         if row is None:
             raise ValueError('missing dispatch identity row')
@@ -208,12 +216,17 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
             raise ValueError('dispatch replay identity mismatch or unanchored')
         if payload.pop('point_id', None) != point['point_id']:
             raise ValueError('dispatch point identity mismatch')
+        if payload.pop('exit_model', 'missing') != exit_model:
+            raise ValueError('dispatch exit model identity mismatch')
         payload.pop('plan_digest', None)
+        payload.pop('plan_bound', None)
+        payload.pop('grid_plan_sha256', None)
+        payload.pop('selection_plan_digest', None)
         if trial_class == 'selection':
             expected = json.loads(selection_identity(point, window, economics, kind))
         else:
             expected = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
-        if payload != expected:
+        if json.dumps(payload, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
             raise ValueError('dispatch trial identity mismatch')
         hashes = {'metrics': ref['sha256']}
         if trades is not None:
@@ -221,17 +234,60 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
         if store.get_dispatch_output_hashes(dispatch_id) != hashes:
             raise ValueError('dispatch replay identity mismatch or unanchored')
 
-    for fold in evidence['folds']:
+    for index, fold in enumerate(evidence['folds']):
+        fold_seen = set()
+        if ('started_dispatches' in fold and (evidence.get('partial') is not True
+                or evidence.get('stopped_at', {}).get('fold') != index)):
+            raise ValueError('invalid partial dispatches')
         train_window, forward_window = fold['train_window'], fold['forward_window']
         for point_id, ref in fold['cribado'].items():
             check(ref, approved[point_id], train_window, 'cribado', 'selection')
         for point_id, run in fold['train'].items():
-            check(run['metrics'], approved[point_id], train_window, 'replay', 'selection', run['trades'])
-        if fold['selection']['verdict'] == 'PASS':
-            winner = approved[fold['selection']['winner']['point_id']]
+            check(run['metrics'], approved[point_id], train_window, 'replay', 'selection', run['trades'], 'native')
+        selection = fold['selection']
+        if selection and selection['verdict'] == 'PASS':
+            winner = approved[selection['winner']['point_id']]
             for key, window in (('legacy_train', train_window), ('forward_native', forward_window),
                                 ('forward_legacy', forward_window)):
-                check(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'])
+                if key in fold:
+                    model = 'native' if key == 'forward_native' else 'legacy_bar_exits'
+                    check(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'], model)
+        forward_models = []
+        for ref in fold.get('started_dispatches', []):
+            dispatch_id = ref['dispatch_id']
+            if type(dispatch_id) is not int or dispatch_id <= 0:
+                raise ValueError('missing dispatch identity row')
+            row = rows.get(dispatch_id)
+            if row is None or store.get_dispatch_output_hashes(dispatch_id) != ref['output_hashes']:
+                raise ValueError('partial dispatch output seal mismatch')
+            if dispatch_id in fold_seen:
+                continue
+            if dispatch_id in seen:
+                raise ValueError('partial forward identity mismatch')
+            if not selection or selection['verdict'] != 'PASS':
+                raise ValueError('unexpected partial dispatch')
+            payload = json.loads(row['trial_identity'])
+            if (row['campaign_id'] != gate_result.campaign_id or row['candidate_id'] != gate_result.candidate_id
+                    or row['stage'] != 'true_wfo' or row['dispatch_type'] != 'replay'
+                    or row['trial_class'] != 'validation' or row['outcome'] == 'not_started'
+                    or payload.pop('replay_identity', None) != replay
+                    or payload.pop('point_id', None) != winner['point_id']):
+                raise ValueError('partial forward identity mismatch')
+            payload.pop('plan_digest', None)
+            payload.pop('plan_bound', None)
+            payload.pop('grid_plan_sha256', None)
+            payload.pop('selection_plan_digest', None)
+            model = payload.pop('exit_model', None)
+            if model not in ('native', 'legacy_bar_exits') or model in forward_models:
+                raise ValueError('partial forward identity mismatch')
+            forward_models.append(model)
+            expected = json.loads(dispatch_trial_identity(winner['yaml_sha256'], *forward_window, {'execution': economics}))
+            if json.dumps(payload, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
+                raise ValueError('partial forward identity mismatch')
+            forward_seals[(index, model)] = ref['output_hashes']['metrics']
+            seen.add(dispatch_id)
+            fold_seen.add(dispatch_id)
+    return forward_seals
 
 
 def verify_true_wfo_gate(store, gate_result):
@@ -280,21 +336,35 @@ def verify_true_wfo_gate(store, gate_result):
         raise ValueError('replay identity mismatch')
     progress_identity = json.loads(evidence['progress_identity'])
     progress_bindings = progress_identity['bindings']
-    if (progress_bindings.get('replay_identity') != current_replay
-            or progress_identity.get('points') != plan['points']
-            or progress_identity.get('declaration') != declaration
-            or progress_identity.get('is_window') != [campaign['is_from'], campaign['is_to']]
-            or any(progress_bindings.get(k) != expected[k] for k in ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256', 'base_yaml_sha256', 'shortlist_policy', 'min_trades', 'economics', 'engine_provenance'))
-            or progress_bindings.get('initial_capital') != brief_initial_capital(json.loads(campaign['brief_json']))):
+    def same_json(left, right):
+        return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+    progress_declaration = progress_identity.get('declaration')
+    progress_points = progress_identity.get('points')
+    if (not isinstance(progress_declaration, dict)
+            or any(type(progress_declaration.get(k)) is not type(declaration[k]) for k in declaration)
+            or not isinstance(progress_points, list)
+            or any(not isinstance(p, dict) or ('offsets' in p and
+                   (not isinstance(p['offsets'], list) or any(type(offset) is not int for offset in p['offsets'])))
+                   for p in progress_points)):
         raise ValueError('progress identity mismatch')
-    _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
-    if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
+    if (progress_bindings.get('replay_identity') != current_replay
+            or not same_json(progress_identity.get('points'), plan['points'])
+            or not same_json(progress_identity.get('declaration'), declaration)
+            or progress_identity.get('is_window') != [campaign['is_from'], campaign['is_to']]
+            or any(not same_json(progress_bindings.get(k), expected[k]) for k in ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256', 'base_yaml_sha256', 'shortlist_policy', 'min_trades', 'economics', 'engine_provenance'))
+            or not same_json(progress_bindings.get('initial_capital'), brief_initial_capital(json.loads(campaign['brief_json'])))):
+        raise ValueError('progress identity mismatch')
+    forward_seals = _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
+    if any(type(fold['holding_bound_days']) is not int or fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
         raise ValueError('holding bound mismatch')
     ok, derived, reason = verify_stage_evidence(evidence, expected=expected,
                                                  initial_capital=brief_initial_capital(json.loads(campaign['brief_json'])),
                                                  read_bytes=lambda path: Path(path).read_bytes())
     if not ok or derived != gate_result.verdict.value:
         raise ValueError(reason or 'recorded verdict mismatch')
+    from backend_nautilus.approval.true_wfo_checkpoint import _check_economics
+    out = Path(gate_result.artifact_path).parent if gate_result.artifact_path is not None else None
+    _check_economics(out, evidence, json.loads(campaign['brief_json']), forward_seals)
 
 
 def apply_gate_result(
@@ -349,6 +419,25 @@ def apply_gate_result(
     """
     _guard_verdict_recognized(gate_result.verdict)
     _guard_identity(store, gate_result.campaign_id, gate_result.candidate_id)
+    wfo_check = None
+    if gate_result.gate_id == 'wfo':
+        from backend_nautilus.campaign.stage_runs import _campaign_wfo_binding, _verified_wfo_recovery
+        def wfo_check(conn, result_id):
+            binding = _campaign_wfo_binding(conn, gate_result.campaign_id, gate_result.candidate_id)
+            if binding is not None and 'seal_sha256' in binding:
+                models = gate_result.to_plain_dict().get('exit_models')
+                ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))
+                candidate = conn.execute('SELECT yaml_sha256 FROM campaign_candidates WHERE candidate_id=? AND campaign_id=?',
+                                         (gate_result.candidate_id, gate_result.campaign_id)).fetchone()
+                if candidate is None or not _verified_wfo_recovery(ref, candidate['yaml_sha256'], binding):
+                    raise ValueError('WFO gate missing valid pinned evidence')
+        wfo_check(store._conn, None)
+        previous_callback = before_commit
+        def verify_wfo_before_commit(conn, result_id):
+            if previous_callback is not None:
+                previous_callback(conn, result_id)
+            wfo_check(conn, result_id)
+        before_commit = verify_wfo_before_commit
     if (gate_result.gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL)
             and 'exit_models' in gate_result.details):
         from backend_nautilus.campaign.stage_runs import verify_replay_snapshots
@@ -358,8 +447,15 @@ def apply_gate_result(
             gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
                                   details={**gate_result.to_plain_dict(),
                                            'reason': f'replay snapshot verification failed: {exc}'})
+    if (gate_result.gate_id == 'true_wfo' and gate_result.verdict is Verdict.INCONCLUSIVE
+            and 'true_wfo_evidence' in gate_result.details):
+        try:
+            verify_true_wfo_gate(store, gate_result)
+        except Exception as exc:
+            gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                                  details={**gate_result.to_plain_dict(), 'reason': f'true WFO evidence verification failed: {exc}'})
     details_json = json.dumps(gate_result.to_plain_dict())
-
+ 
     if gate_result.verdict in (Verdict.INCONCLUSIVE, Verdict.ENGINE_ERROR):
         if gate_result.gate_id not in GATE_TARGETS:
             raise GateOwnershipError(
@@ -375,6 +471,7 @@ def apply_gate_result(
             artifact_sha256=gate_result.artifact_sha256,
             details_json=details_json,
             produced_at_ms=gate_result.produced_at_ms,
+            before_commit=before_commit if gate_result.gate_id == 'wfo' else None,
         )
 
     candidate_row = store.get_candidate(gate_result.candidate_id)

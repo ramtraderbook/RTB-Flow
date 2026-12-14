@@ -37,8 +37,8 @@ def test_cribado_order_and_stability():
 
 def test_budget_admission_boundary():
     from backend_nautilus.campaign.true_wfo import budget_admitted
-    assert budget_admitted(50, 0.1, 16500)
-    assert not budget_admitted(50, 0.1, 16499)
+    assert budget_admitted(50, 0.1, 34452)
+    assert not budget_admitted(50, 0.1, 34451)
     with pytest.raises(ValueError):
         budget_admitted(51, 0.1, 16500)
 
@@ -123,7 +123,7 @@ def test_fold_geometry_and_budget():
         ('2026-01-01', '2026-01-10', '2026-01-13', '2026-01-17'),
         ('2026-01-06', '2026-01-15', '2026-01-18', '2026-01-22'),
         ('2026-01-11', '2026-01-20', '2026-01-23', '2026-01-27')]
-    assert estimate_budget(50, 0.1) == pytest.approx(16500)
+    assert estimate_budget(50, 0.1) == pytest.approx(34452)
 
 
 def test_train_selection_cannot_consume_forward_or_cribado():

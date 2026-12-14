@@ -13,6 +13,14 @@ import math
 import numpy as np
 
 
+def funding_cash_flow_total(windows):
+    """Use the ledger's left-to-right float additions, not Python's sum()."""
+    total = 0.0
+    for window in windows:
+        total += window['cash_flow']
+    return total
+
+
 def resample(values, method, rng, *, block_length=5, dropout=0.1):
     """Resample in input order; blocks wrap circularly at the sample boundary."""
     x = np.asarray(values)

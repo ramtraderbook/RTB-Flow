@@ -117,7 +117,7 @@ def _bind_progress(evidence, points, declaration):
     bindings = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': evidence['yaml_sha256'],
         'plan_sha256': evidence['plan_sha256'], 'base_yaml_sha256': evidence['base_yaml_sha256'],
         'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
-        'economics': true_wfo.brief_trial_economics({}), 'initial_capital': 500,
+        'economics': true_wfo.brief_trial_economics({}), 'initial_capital': 500.0,
         'engine_provenance': PROVENANCE, 'replay_identity': 'identity'}
     evidence['replay_identity'] = 'identity'
     evidence['progress_identity'] = json.dumps({'points': points, 'declaration': declaration,
@@ -128,12 +128,12 @@ def _bind_dispatches(store, evidence, points):
     from backend_nautilus.campaign.search_cost import dispatch_trial_identity
     approved = {p['point_id']: p for p in points}
     economics = true_wfo.brief_trial_economics({})
-    def bind(ref, point, window, kind, trial_class, trades=None):
+    def bind(ref, point, window, kind, trial_class, trades=None, exit_model=None):
         if trial_class == 'selection':
             value = json.loads(true_wfo.selection_identity(point, window, economics, kind))
         else:
             value = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
-        value.update(point_id=point['point_id'], plan_digest='fixture', replay_identity='identity')
+        value.update(point_id=point['point_id'], plan_digest='fixture', replay_identity='identity', exit_model=exit_model)
         ref['dispatch_id'] = store.record_dispatch_started('c', 'd', 'true_wfo', kind,
             json.dumps(value, sort_keys=True, separators=(',', ':')), trial_class, 0)
         hashes = {'metrics': ref['sha256']}
@@ -144,11 +144,12 @@ def _bind_dispatches(store, evidence, points):
         for point_id, ref in fold['cribado'].items():
             bind(ref, approved[point_id], fold['train_window'], 'cribado', 'selection')
         for point_id, result in fold['train'].items():
-            bind(result['metrics'], approved[point_id], fold['train_window'], 'replay', 'selection', result['trades'])
+            bind(result['metrics'], approved[point_id], fold['train_window'], 'replay', 'selection', result['trades'], 'native')
         if fold['selection']['verdict'] == 'PASS':
             winner = approved[fold['selection']['winner']['point_id']]
             for key, window in (('legacy_train', fold['train_window']), ('forward_native', fold['forward_window']), ('forward_legacy', fold['forward_window'])):
-                bind(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'])
+                bind(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'],
+                     'native' if key == 'forward_native' else 'legacy_bar_exits')
 
 
 def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
@@ -156,6 +157,9 @@ def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
               [{'point_id': 'p0000', 'yaml_sha256': hashlib.sha256(b'fixture').hexdigest(), 'params': {'x': 1}},
                {'point_id': 'p0001', 'yaml_sha256': 'b' * 64, 'params': {'x': 2}}])
     def ref(name, value):
+        if isinstance(value, dict) and 'result_class' in value:
+            value = {**value, 'initial_capital': 500.0, 'leverage': 5,
+                     'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
         raw, digest = _seal(value)
         path = tmp_path / name
         path.write_bytes(raw)

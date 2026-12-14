@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -150,6 +151,84 @@ def verified_dual_replay(store, campaign_id, candidate_id, gate_id=None, *, requ
         return False
 
 
+def wfo_policy_binding(brief):
+    if not isinstance(brief, dict):
+        raise ValueError('invalid campaign brief')
+    if 'wfo_policy' not in brief:
+        return None
+    policy = brief['wfo_policy']
+    if not isinstance(policy, dict) or not all(isinstance(policy.get(k), str) and policy[k] for k in ('version', 'usable_from', 'usable_to')):
+        raise ValueError('invalid pinned WFO policy')
+    if policy['version'] != 'btc-wfo-tf-v1':
+        raise ValueError('unknown WFO policy version')
+    encoded = json.dumps(policy, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('utf-8')
+    return {'version': policy['version'], 'sha256': hashlib.sha256(encoded).hexdigest(),
+            'usable_from': policy['usable_from'], 'usable_to': policy['usable_to']}
+
+
+def attach_wfo_policy_binding(models, binding):
+    if binding is None:
+        return models
+    return {name: {**model, 'wfo_policy_binding': binding} for name, model in models.items()}
+
+
+def campaign_wfo_seal(conn, campaign_id):
+    """Return policy and seal digest; no row retains the legacy brief behavior."""
+    row = conn.execute('SELECT brief_json FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
+    if row is None:
+        return None, None
+    brief = json.loads(row['brief_json'])
+    table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_wfo_policy_seals'").fetchone()
+    seal = conn.execute('SELECT sealed_json, sha256 FROM campaign_wfo_policy_seals WHERE campaign_id=?', (campaign_id,)).fetchone() if table else None
+    if seal is None:
+        return brief.get('wfo_policy'), None
+    raw, digest = seal['sealed_json'], seal['sha256']
+    if hashlib.sha256(raw.encode('utf-8')).hexdigest() != digest:
+        raise ValueError('WFO policy seal hash mismatch')
+    document = json.loads(raw)
+    if not isinstance(document, dict) or set(document) != {'policy'}:
+        raise ValueError('invalid WFO policy seal')
+    policy = document['policy']
+    brief_policy = json.dumps(brief.get('wfo_policy'), sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+    sealed_policy = json.dumps(policy, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+    if brief_policy != sealed_policy or (policy is None and 'wfo_policy' in brief):
+        raise ValueError('campaign WFO policy differs from immutable seal')
+    if policy is not None and (not isinstance(policy, dict) or policy.get('version') != 'btc-wfo-tf-v1'):
+        raise ValueError('unknown WFO policy version')
+    return policy, digest
+
+
+def _campaign_wfo_binding(conn, campaign_id, candidate_id):
+    policy, digest = campaign_wfo_seal(conn, campaign_id)
+    binding = wfo_policy_binding({'wfo_policy': policy}) if policy is not None else None
+    if binding is not None and digest is not None:
+        binding = {**binding, 'campaign_id': campaign_id, 'candidate_id': candidate_id, 'seal_sha256': digest, 'geometry': {key: policy[key] for key in ('n_folds', 'is_days', 'oos_days', 'purge', 'embargo')}}
+    return binding
+
+
+def _wfo_binding_matches(models, binding, payloads):
+    for name, payload in zip(('native', 'legacy'), payloads):
+        if models[name].get('wfo_policy_binding') != binding:
+            logging.getLogger(__name__).warning('WFO policy binding mismatch for %s', name)
+            return False
+        if binding is not None:
+            run = payload.get('run', {})
+            if run.get('date_from') != binding['usable_from'] or run.get('date_to') != binding['usable_to']:
+                logging.getLogger(__name__).warning('WFO policy bounds mismatch for %s', name)
+                return False
+            if 'geometry' in binding:
+                from backend_nautilus.analysis.wfo.purged_folds import generate_folds
+                geometry = binding['geometry']
+                folds = generate_folds(binding['usable_from'], binding['usable_to'],
+                    k_folds=geometry['n_folds'], is_days=geometry['is_days'], oos_days=geometry['oos_days'],
+                    purge_days=geometry['purge'], embargo_days=geometry['embargo'])
+                expected = [([fold.is_from, fold.is_to], [fold.oos_from, fold.oos_to]) for fold in folds]
+                actual = [(fold['is_window'], fold['oos_window']) for fold in payload['folds']]
+                if actual != expected:
+                    return False
+    return True
+
+
 def dual_wfo_evidence_ref(gate_result_id, models):
     encoded = json.dumps(models, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
     return f'dual-wfo-v1:{gate_result_id}:{hashlib.sha256(encoded).hexdigest()}'
@@ -208,12 +287,12 @@ def verified_dual_wfo(store, campaign_id, candidate_id, *, require_seal=True):
         if (native['artifact_path'] != row['artifact_path'] or native['artifact_sha256'] != row['artifact_sha256']
                 or native['source_path'] == legacy['source_path']):
             return False
-        return wfo_pair_matches(*payloads)
+        return wfo_pair_matches(*payloads) and _wfo_binding_matches(models, _campaign_wfo_binding(store._conn, campaign_id, candidate_id), payloads)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
 
 
-def _verified_wfo_recovery(ref, input_sha256):
+def _verified_wfo_recovery(ref, input_sha256, binding=None):
     """Validate both sealed model snapshots before reusing an interrupted run."""
     try:
         if not ref.startswith('dual-wfo-recovery-v1:'):
@@ -233,7 +312,7 @@ def _verified_wfo_recovery(ref, input_sha256):
             payloads.append(payload)
         if (models['native']['source_path'] == models['legacy']['source_path'] or
                 models['native']['artifact_path'] == models['legacy']['artifact_path'] or
-                not wfo_pair_matches(*payloads)):
+                not wfo_pair_matches(*payloads) or not _wfo_binding_matches(models, binding, payloads)):
             return None
         return models
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -335,7 +414,7 @@ class StageRunStore:
                 return ClaimResult(dict(row) if row else None, False, 'identity_unknown')
             if (row and stage == 'wfo' and row['plan_sha256'] == plan_sha256 and
                     row['input_sha256'] == input_sha256 and row['output_ref'] and
-                    _verified_wfo_recovery(row['output_ref'], input_sha256)):
+                    _verified_wfo_recovery(row['output_ref'], input_sha256, _campaign_wfo_binding(conn, campaign_id, candidate_id))):
                 proof['reused_output'] = row['output_ref']
                 conn.execute("UPDATE campaign_stage_runs SET owner_id=?, owner_pid=?, owner_created_at=?, heartbeat_at_ms=?, lease_expires_at_ms=?, deadline_at_ms=?, recovery_proof_json=? WHERE run_id=?", (owner_id, pid, identity.created_at, now, now + lease_ms, deadline_ms, json.dumps(proof, sort_keys=True), row['run_id']))
                 result = conn.execute('SELECT * FROM campaign_stage_runs WHERE run_id=?', (row['run_id'],)).fetchone()
@@ -360,6 +439,10 @@ class StageRunStore:
             attempt = conn.execute('SELECT COALESCE(MAX(attempt),0)+1 FROM campaign_stage_runs WHERE candidate_id=? AND stage=?', (candidate_id, stage)).fetchone()[0]
             run_id = uuid.uuid4().hex
             conn.execute("INSERT INTO campaign_stage_runs (run_id,campaign_id,candidate_id,stage,plan_sha256,input_sha256,status,owner_id,owner_pid,owner_created_at,heartbeat_at_ms,lease_expires_at_ms,deadline_at_ms,attempt,created_at_ms) VALUES (?,?,?,?,?,?,'SPAWNING',?,?,?,?,?,?,?,?)", (run_id, campaign_id, candidate_id, stage, plan_sha256, input_sha256, owner_id, pid, identity.created_at, now, now + lease_ms, deadline_ms, attempt, now))
+            CampaignStore._append_event_on_connection(
+                conn, campaign_id=campaign_id, candidate_id=candidate_id,
+                kind='stage_started', stage=stage, payload={'attempt': attempt}, at_ms=now,
+                stage_run_id=run_id, dedup_key='stage_started:' + run_id)
             result = conn.execute('SELECT * FROM campaign_stage_runs WHERE run_id=?', (run_id,)).fetchone()
             return ClaimResult(dict(result), True, 'acquired')
 
@@ -446,7 +529,7 @@ class StageRunStore:
         ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))
         with self._transaction() as conn:
             row = self._owned(conn, run_id, owner_id)
-            if row['stage'] != 'wfo' or not _verified_wfo_recovery(ref, row['input_sha256']):
+            if row['stage'] != 'wfo' or not _verified_wfo_recovery(ref, row['input_sha256'], _campaign_wfo_binding(conn, row['campaign_id'], row['candidate_id'])):
                 raise StageRunError('invalid dual WFO recovery evidence')
             conn.execute('UPDATE campaign_stage_runs SET output_ref=? WHERE run_id=?', (ref, run_id))
 

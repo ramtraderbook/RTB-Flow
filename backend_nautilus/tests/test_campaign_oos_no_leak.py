@@ -57,6 +57,7 @@ _NOT_A_PLAIN_READ_METHOD = frozenset({
     "close",
     "read_snapshot",  # Transaction ownership only; yields the same store, no data.
     "ensure_schema",
+    "append_event",
     "compare_and_swap_transition",
     "record_dispatch_started",
     "record_dispatch_output_hashes",
@@ -83,6 +84,7 @@ _EXPECTED_READ_METHODS = frozenset({
     "list_transitions",
     "list_gate_results",
     "list_dispatches",
+    "list_events",
     "get_dispatch_output_hashes",
     "list_campaigns",
     "list_candidates_for_campaign",
@@ -359,6 +361,7 @@ _READ_METHOD_ARGS = {
     "list_transitions": ("cand1",),
     "list_gate_results": ("cand1",),
     "list_dispatches": ("camp1",),
+    "list_events": ("camp1",),
     "get_dispatch_output_hashes": (2,),
     "list_campaigns": (),
     "list_candidates_for_campaign": ("camp1",),
@@ -399,6 +402,20 @@ def test_no_plain_read_method_leaks_oos_dates(_seeded_store, method_name):
     rendered = _flatten_to_str(result)
     assert _OOS_FROM not in rendered, f"{method_name}() leaked oos_from"
     assert _OOS_TO not in rendered, f"{method_name}() leaked oos_to"
+
+
+def test_event_payload_rejects_reserved_dates_and_secrets(_seeded_store):
+    _db_path, store = _seeded_store
+    before = store.list_events('camp1')
+    with pytest.raises(ValueError):
+        store.append_event(campaign_id='camp1', candidate_id='cand1', kind='verdict', stage='oos',
+                           payload={'verdict': 'PASS', 'contents': _OOS_FROM + ' secret'}, at_ms=123)
+    store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='oos',
+                                    verdict='ENGINE_ERROR', artifact_path=None, artifact_sha256=None,
+                                    details_json=json.dumps({'raw': _OOS_TO + ' secret'}), produced_at_ms=124)
+    events = store.list_events('camp1')
+    assert len(events) == len(before) + 1
+    assert _OOS_FROM not in str(events) and _OOS_TO not in str(events) and 'secret' not in str(events)
 
 
 def test_list_gate_results_details_json_never_carries_reserved_window_keys(_seeded_store):

@@ -40,23 +40,35 @@ class ISWindow:
             raise ValueError('robustness window is outside the frozen IS')
 
 
+def _input_window_error(passthrough, window):
+    allowed = {'--input', '--trial-definition', '--n-trials'}
+    flags = passthrough[::2]
+    for flag in flags:
+        if flag not in allowed:
+            return f'disallowed passthrough flag: {flag}'
+    if len(passthrough) % 2:
+        return 'passthrough flag missing value'
+    if len(set(flags)) != len(flags):
+        return 'duplicate passthrough flag'
+    if '--input' not in flags:
+        return 'missing --input passthrough'
+    try:
+        metrics = json.loads((Path(passthrough[passthrough.index('--input') + 1]) / 'metrics.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return 'cannot read input results metrics.json'
+    if not isinstance(metrics, dict) or not window.contains(metrics.get('date_from'), metrics.get('date_to')):
+        return 'input results window outside the IS window'
+    return None
+
+
 def _input_window_ok(passthrough, window):
     """L9(3): the replay results analysed by robustness must lie inside the frozen IS."""
-    # Only the exact flags the campaign driver passes are admissible: argparse prefix
-    # abbreviations (e.g. `--inp`) or `=` forms could smuggle a second input.
-    allowed = {'--input', '--trial-definition', '--n-trials'}
-    flags = [arg for index, arg in enumerate(passthrough) if index % 2 == 0]
-    if (len(passthrough) % 2 or any(flag not in allowed for flag in flags)
-            or len(set(flags)) != len(flags) or '--input' not in flags):
-        return False
-    index = passthrough.index('--input')
-    if index + 1 >= len(passthrough):
-        return False
-    try:
-        metrics = json.loads((Path(passthrough[index + 1]) / 'metrics.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return False
-    return isinstance(metrics, dict) and window.contains(metrics.get('date_from'), metrics.get('date_to'))
+    return _input_window_error(passthrough, window) is None
+
+
+def _error(code, reason):
+    print(f'ERROR: {reason}', file=sys.stderr)
+    return code
 
 
 class ChildBinding:
@@ -154,10 +166,11 @@ def execute(args, runner=None):
         runner = ChildBinding().run
     passthrough, job_output = _split_output(list(args.robustness_args))
     if job_output is None and args.out_dir is None:
-        return 2
+        return _error(2, 'missing --out-dir or --output')
     window = ISWindow(args.is_from, args.is_to)
-    if not _input_window_ok(passthrough, window):
-        return 2
+    input_error = _input_window_error(passthrough, window)
+    if input_error:
+        return _error(2, input_error)
     if args.out_dir:
         # A failed run must never leave a previous run's verdict behind.
         try:
@@ -171,13 +184,14 @@ def execute(args, runner=None):
     source = Path(args.candidate_yaml).read_bytes()
     yaml_hash = digest(source)
     declaration = json.loads(args.oat_json)
-    if runner([sys.executable, str(ROOT / 'scripts/run_robustness.py'), *passthrough,
-               '--output', str(robustness), '--yes']).returncode != 0:
-        return 1
+    result = runner([sys.executable, str(ROOT / 'scripts/run_robustness.py'), *passthrough,
+                     '--output', str(robustness), '--yes'])
+    if result.returncode != 0:
+        return _error(1, f'robustness child failed with exit {result.returncode}')
     payload = json.loads(robustness.read_bytes())
     name = payload.get('run', {}).get('strategy')
     if not isinstance(name, str) or not name:
-        return 1
+        return _error(1, 'robustness result missing strategy name')
     ctx = GateContext(campaign_id='wrapper', candidate_id='wrapper', strategy_name=name,
                       results_root=str(out), now_ms=0, minted_yaml_sha256=yaml_hash)
     gate = SensitivityGate(window, SensitivityThresholds(dsr_min=args.dsr_min))
@@ -186,7 +200,7 @@ def execute(args, runner=None):
         (out / 'oat.json').write_text(json.dumps({'status': 'skipped_dsr_failed' if dsr.verdict == Verdict.FAIL else 'skipped_dsr_inconclusive'}), encoding='utf-8')
         return 0
     if not 0 <= args.oat_min_robust_fraction <= 1 or not math.isfinite(args.oat_min_robust_fraction):
-        return 1
+        return _error(1, 'invalid --oat-min-robust-fraction')
     plan, files = build_plan(source, declaration, parse_strategy_dict)
     identity = replay_identity(args.is_from, args.is_to)
     binding = digest(json.dumps([plan['plan_sha256'], args.is_from, args.is_to, args.capital, args.leverage, identity], separators=(',', ':')).encode())
@@ -220,7 +234,7 @@ def execute(args, runner=None):
             # staged filename stem, validated as a plain identifier.
             strategy_name = Path(args.candidate_yaml).stem
             if not strategy_name.replace('_', '').isalnum():
-                return 2
+                return _error(2, 'unsafe strategy filename')
             (strategy_dir / f'{strategy_name}.yaml').write_bytes(files[point_id])
             command = [sys.executable, str(ROOT / 'scripts/run_backtest_nautilus.py'), '--strategy', strategy_name,
                        '--strategies-dir', str(strategy_dir), '--from', args.is_from, '--to', args.is_to]
@@ -230,11 +244,11 @@ def execute(args, runner=None):
                 command += ['--leverage', str(args.leverage)]
             result = runner(command + ['--output', str(directory), '--yes'])
             if result.returncode != 0:
-                return 1
+                return _error(1, f'replay child failed with exit {result.returncode}')
             data = metrics.read_bytes()
             item = json.loads(data)
             if item.get('strategy_yaml_sha256') != point['yaml_sha256'] or item.get('date_from') != args.is_from or item.get('date_to') != args.is_to:
-                return 1
+                return _error(1, 'replay metrics do not match point YAML or IS window')
             previous = {'yaml_sha256': point['yaml_sha256'], 'metrics_sha256': digest(data)}
             progress['points'][point_id] = previous
             temporary = progress_path.with_suffix('.tmp')
@@ -247,7 +261,7 @@ def execute(args, runner=None):
         points.append({'point_id': point_id, 'yaml_sha256': point['yaml_sha256'], 'result_dir': str(directory), 'metrics_sha256': previous['metrics_sha256']})
     evaluation = evaluate_oat(plan, result_dirs, min_trades=OAT_MIN_TRADES, retention=OAT_RETENTION)
     if replay_identity(args.is_from, args.is_to) != identity:
-        return 1  # engine or IS data changed while points were replaying
+        return _error(1, 'replay identity changed while points were replaying')
     artifact = {'status': 'complete', 'candidate_yaml_sha256': yaml_hash, 'replay_identity': identity,
                 'robustness_sha256': digest(robustness.read_bytes()), 'plan_sha256': plan['plan_sha256'], 'points': points, 'evaluation': evaluation, 'threshold': args.oat_min_robust_fraction, 'verdict': oat_verdict(evaluation, args.oat_min_robust_fraction, declaration).value}
     if 'criterion' in declaration:
@@ -257,7 +271,8 @@ def execute(args, runner=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        'Robustness passthrough requires --input, --trial-definition and --n-trials >= 2.'))
     parser.add_argument('--candidate-yaml', required=True)
     parser.add_argument('--oat-json', required=True)
     parser.add_argument('--is-from', required=True)

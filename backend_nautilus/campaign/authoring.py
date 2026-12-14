@@ -277,6 +277,7 @@ class StrategyBrief:
     parameters: Mapping[str, Any] | None = None
     logic: str | None = None
     min_trades: int | None = None
+    wfo_policy: Mapping[str, Any] | None = None
 
     def validate(self) -> None:
         """Fail-closed (spec, owner decisions): seccion faltante ->
@@ -360,7 +361,7 @@ class StrategyBrief:
     def to_dict(self) -> dict[str, Any]:
         """Forma plana JSON-serializable, persistida en
         `campaigns.brief_json` (design.md D-6)."""
-        return {
+        result = {
             "symbol": self.symbol,
             "timeframe": self.timeframe,
             "directions": self.directions,
@@ -375,6 +376,9 @@ class StrategyBrief:
             "logic": self.logic,
             "min_trades": self.min_trades,
         }
+        if self.wfo_policy is not None:
+            result['wfo_policy'] = dict(self.wfo_policy)
+        return result
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True)
@@ -530,6 +534,7 @@ def create_campaign(
     candidate_id: str,
     ts_ms: int,
     binding: tuple[str, str, str, bytes, str] | None = None,
+    wfo_recommendation: Mapping[str, Any] | None = None,
 ) -> CampaignEcho:
     """`authoring.create_campaign()` (design.md D-7 paso 1). `campaign_id`/
     `candidate_id`/`ts_ms` son SIEMPRE del caller -- este modulo no genera
@@ -549,6 +554,9 @@ def create_campaign(
     Fase 1) hasta que se registre.
     """
     brief.validate()
+    if brief.wfo_policy is not None:
+        from backend_nautilus.campaign.wfo_tf_policy import validate_pinned_policy
+        validate_pinned_policy(brief.wfo_policy, wfo_recommendation)
 
     params_json: str | None = None
     owner_approval_ts_ms: int | None = None

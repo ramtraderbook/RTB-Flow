@@ -672,6 +672,9 @@ def _recompute_verdict(
 
 def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *, candidate_id: str) -> None:
     """Bind each non-error model verdict to its hashed producer output."""
+    def same_json(left, right):
+        return json.dumps(_plain(left), sort_keys=True, allow_nan=False) == json.dumps(_plain(right), sort_keys=True, allow_nan=False)
+
     for name in ('native', 'legacy'):
         model = models[name]
         if model.get('verdict') == Verdict.ENGINE_ERROR.value:
@@ -683,7 +686,7 @@ def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *,
                 raise ValueError('artifact is not an object')
             if gate_id == 'replay':
                 evidence = _replay_evidence(payload)
-                if any(model.get(key) != value or key not in model for key, value in evidence.items()):
+                if any(key not in model or not same_json(model[key], value) for key, value in evidence.items()):
                     raise ValueError('replay classifier evidence differs')
                 verdict, _ = _replay_verdict(evidence)
                 minimum = model.get('min_trades_check')
@@ -691,6 +694,7 @@ def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *,
                     count = payload.get('total_trades')
                     threshold = minimum.get('min_trades')
                     if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
+                            or type(minimum.get('total_trades')) is not int
                             or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold)):
                         raise ValueError('minimum trade evidence differs')
                     if verdict is Verdict.PASS and count < threshold:
@@ -707,7 +711,8 @@ def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *,
                     derived['max_profitable_fold_share'] = _wfo_concentration(
                         payload.get('folds'), concentration.get('max_profitable_fold_share') if isinstance(concentration, dict) else None,
                         has_reported=isinstance(concentration, dict) and 'max_profitable_fold_share' in concentration)
-                    if model.get('folds') != derived['folds'] or model.get('max_profitable_fold_share') != derived['max_profitable_fold_share']:
+                    if (not same_json(model.get('folds'), derived['folds'])
+                            or not same_json(model.get('max_profitable_fold_share'), derived['max_profitable_fold_share'])):
                         raise ValueError('WFO concentration evidence differs')
                 verdict = _recompute_verdict('wfo', derived, candidate_id=candidate_id)
             if model.get('verdict') != verdict.value:
@@ -1192,7 +1197,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
                     'fold_windows': [{'train_window': [s.is_from, s.is_to],
                                       'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
         evidence = details['true_wfo_evidence']
-        if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
+        if any(type(fold['holding_bound_days']) is not int or fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
             raise ValueError('holding bound mismatch')
         verified_bytes = {}
         def read_bytes(path):
@@ -1209,16 +1214,17 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
         points_by_id = {point['point_id']: point for point in plan['points']}
         axes = list(config['parameters'])
         trials = set()
-        for fold in evidence['folds']:
+        for index, fold in enumerate(evidence['folds']):
             trials.update(fold['selection_identities'])
-            winner = fold['selection']['winner']
+            winner = fold['selection']['winner'] if fold['selection'] else None
             item = {'train_window': fold['train_window'], 'forward_window': fold['forward_window'],
                     'selected_point_id': winner['point_id'] if winner else None,
                     'train_objective': winner['objective'] if winner else None, 'forward': {}}
             if winner:
                 point = points_by_id[winner['point_id']]
                 winners.append(dict(zip(axes, point['offsets'])))
-                for model in ('native', 'legacy'):
+                stopped = evidence.get('partial') is True and evidence['stopped_at']['fold'] == index
+                for model in (() if stopped else ('native', 'legacy')):
                     run = fold['forward_' + model]
                     sample = run['sample']
                     metrics = json.loads(verified_bytes[run['metrics']['path']])
@@ -1229,9 +1235,12 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
             projected.append(item)
         bounds = {axis: (-spec['n_steps'], spec['n_steps']) for axis, spec in config['parameters'].items()}
         diagnostic = stability(winners, bounds) if len(winners) == 3 else None
-        return {'rule': 'true-wfo-v1', 'folds': projected, 'aggregates': dict(evidence['aggregates']),
-                'verdict': verdict, 'parameter_stability': diagnostic, 'selection_trials': len(trials),
-                'dsr': evidence['dsr']}
+        result = {'rule': 'true-wfo-v1', 'folds': projected, 'aggregates': dict(evidence.get('aggregates', {})),
+                  'verdict': verdict, 'parameter_stability': diagnostic, 'selection_trials': len(trials),
+                  'dsr': evidence.get('dsr')}
+        if evidence.get('partial') is True:
+            result.update(partial=True, stopped_at=evidence['stopped_at'], reason=evidence['reason'])
+        return result
     except Exception as exc:
         # The machine treats any binding or verifier failure as a technical error.
         raise ReportIntegrityError('invalid true WFO evidence or bindings') from exc
@@ -1388,14 +1397,24 @@ def build_candidate_status_report(
 
         integrity_checked = False
         true_wfo_public = None
-        if gate_id == 'true_wfo' and stored_verdict in (Verdict.PASS.value, Verdict.FAIL.value):
+        if gate_id == 'true_wfo' and (stored_verdict in (Verdict.PASS.value, Verdict.FAIL.value)
+                                      or stored_verdict == Verdict.INCONCLUSIVE.value and 'true_wfo_evidence' in details):
             if row['artifact_path'] is not None or row['artifact_sha256'] is not None:
                 try:
                     artifact = json.loads(_verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row))
-                    if artifact != details.get('true_wfo_evidence'):
+                    if (json.dumps(artifact, sort_keys=True, allow_nan=False) !=
+                            json.dumps(details.get('true_wfo_evidence'), sort_keys=True, allow_nan=False)):
                         raise ValueError('stage artifact differs from recorded evidence')
                 except (ValueError, TypeError, UnicodeError) as exc:
                     raise ReportIntegrityError('invalid true WFO stage artifact') from exc
+            from backend_nautilus.campaign.contracts import GateResult
+            from backend_nautilus.campaign.machine import verify_true_wfo_gate
+            try:
+                verify_true_wfo_gate(store, GateResult(gate_id=gate_id, campaign_id=campaign_id,
+                    candidate_id=candidate_id, verdict=Verdict(stored_verdict), artifact_path=row['artifact_path'],
+                    artifact_sha256=row['artifact_sha256'], details=details, produced_at_ms=row['produced_at_ms']))
+            except Exception as exc:
+                raise ReportIntegrityError('invalid true WFO dispatch evidence') from exc
             true_wfo_public = _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate_row,
                                                        details, stored_verdict)
             integrity_checked = True
@@ -1539,7 +1558,9 @@ def build_candidate_status_report(
                     minimum = native_details.get('min_trades_check')
                     if isinstance(minimum, Mapping):
                         count, threshold = payload.get('total_trades'), minimum.get('min_trades')
-                        if not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0 or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold):
+                        if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
+                                or type(minimum.get('total_trades')) is not int or minimum.get('total_trades') != count
+                                or minimum.get('below_min') is not (count < threshold)):
                             raise ValueError('minimum trades differs')
                         if verdict is Verdict.PASS and count < threshold:
                             verdict = Verdict.FAIL
@@ -1604,6 +1625,7 @@ def build_candidate_status_report(
                             if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
                                     or not isinstance(legacy_minimum, Mapping)
                                     or legacy_minimum.get('min_trades') != threshold
+                                    or type(legacy_minimum.get('total_trades')) is not int
                                     or legacy_minimum.get('total_trades') != count
                                     or legacy_minimum.get('below_min') is not (count < threshold)):
                                 raise ValueError('legacy minimum trades differs')

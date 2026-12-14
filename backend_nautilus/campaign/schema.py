@@ -152,9 +152,63 @@ CREATE TABLE IF NOT EXISTS campaign_dispatch_ledger (
 );
 """
 
+CREATE_CAMPAIGN_EVENTS = """
+CREATE TABLE IF NOT EXISTS campaign_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version INTEGER NOT NULL DEFAULT 1,
+    campaign_id TEXT NOT NULL,
+    candidate_id TEXT,
+    stage_run_id TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('campaign_started','stage_started','stage_transition',
+        'verdict','engine_error','stall_detected','stall_cleared')),
+    stage TEXT,
+    payload_json TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    dedup_key TEXT UNIQUE
+);
+"""
+
+CREATE_CAMPAIGN_EVENTS_NO_UPDATE = """
+CREATE TRIGGER IF NOT EXISTS campaign_events_no_update BEFORE UPDATE ON campaign_events
+BEGIN SELECT RAISE(ABORT, 'campaign events are append-only'); END;
+"""
+CREATE_CAMPAIGN_EVENTS_NO_DELETE = """
+CREATE TRIGGER IF NOT EXISTS campaign_events_no_delete BEFORE DELETE ON campaign_events
+BEGIN SELECT RAISE(ABORT, 'campaign events are append-only'); END;
+"""
+
+# Trusted DB boundary: a principal able to DROP TRIGGER can bypass these guards.
+CREATE_CAMPAIGN_EVENTS_NO_REPLACE = """
+CREATE TRIGGER IF NOT EXISTS campaign_events_no_replace BEFORE INSERT ON campaign_events
+WHEN EXISTS (SELECT 1 FROM campaign_events WHERE id = NEW.id OR
+             (NEW.dedup_key IS NOT NULL AND dedup_key = NEW.dedup_key))
+BEGIN SELECT RAISE(ABORT, 'campaign events are append-only'); END;
+"""
+
 # Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
 # `database.py`), asi que el orden es cosmetico -- se conserva el orden
 # logico del DDL de design.md D-6.
+CREATE_WFO_POLICY_SEALS = """
+CREATE TABLE IF NOT EXISTS campaign_wfo_policy_seals (
+    campaign_id TEXT PRIMARY KEY, sealed_json TEXT NOT NULL,
+    sha256 TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+);
+"""
+CREATE_WFO_POLICY_SEALS_NO_UPDATE = """
+CREATE TRIGGER IF NOT EXISTS campaign_wfo_seal_no_update BEFORE UPDATE ON campaign_wfo_policy_seals
+BEGIN SELECT RAISE(ABORT, 'WFO policy seal is immutable'); END;
+"""
+CREATE_WFO_POLICY_SEALS_NO_DELETE = """
+CREATE TRIGGER IF NOT EXISTS campaign_wfo_seal_no_delete BEFORE DELETE ON campaign_wfo_policy_seals
+BEGIN SELECT RAISE(ABORT, 'WFO policy seal is immutable'); END;
+"""
+
+CREATE_WFO_POLICY_SEALS_NO_REPLACE = """
+CREATE TRIGGER IF NOT EXISTS campaign_wfo_seal_no_replace BEFORE INSERT ON campaign_wfo_policy_seals
+WHEN EXISTS (SELECT 1 FROM campaign_wfo_policy_seals WHERE campaign_id = NEW.campaign_id)
+BEGIN SELECT RAISE(ABORT, 'WFO policy seal is immutable'); END;
+"""
+
 CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGNS,
     CREATE_CAMPAIGN_CANDIDATES,
@@ -168,6 +222,11 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGN_STAGE_RUNS_ACTIVE_INDEX,
     CREATE_CAMPAIGN_OPTIMIZATION_PROMOTIONS,
     CREATE_CAMPAIGN_DISPATCH_LEDGER,
+    CREATE_CAMPAIGN_EVENTS,
+    CREATE_WFO_POLICY_SEALS,
+    CREATE_WFO_POLICY_SEALS_NO_UPDATE,
+    CREATE_WFO_POLICY_SEALS_NO_DELETE,
+    CREATE_WFO_POLICY_SEALS_NO_REPLACE,
 )
 
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).

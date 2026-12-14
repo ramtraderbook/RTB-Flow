@@ -86,6 +86,7 @@ def approve_checkpoint(db, config_id, campaign_id, candidate_id, params_path, ex
                 yaml_sha256=expected_hash, approved_params_sha256=params_hash, state=state)
 
 
+from backend_nautilus.campaign.preflight import recommend_wfo
 def _positive_int(value):
     number = int(value)
     if number <= 0:
@@ -168,6 +169,12 @@ def run_candidate(args):
 def main():
     parser = argparse.ArgumentParser(description='Campaign library intake, explicit parameter checkpoint and bounded execution (no financial approval or live arming).')
     commands = parser.add_subparsers(dest='command', required=True)
+    recommend = commands.add_parser('recommend-wfo', description='Read-only fixed WFO recommendation; never executes or approves.')
+    source = recommend.add_mutually_exclusive_group(required=True)
+    source.add_argument('--brief', help='JSON brief containing timeframe, is_from and is_to.')
+    source.add_argument('--campaign-id', help='Campaign whose frozen brief supplies the IS window.')
+    source.add_argument('--config-id', help='Configuration whose brief supplies the IS window.')
+    recommend.add_argument('--db', help='Existing database; required for campaign or config.')
     intake = commands.add_parser('import-yaml', description=(
         'Registers a library request only; does not create or advance a Campaign, '
         'mint, evaluate, or grant approval.'))
@@ -254,6 +261,14 @@ def main():
     for option in ('db', 'campaign-id', 'candidate-id'):
         listing.add_argument('--' + option, required=True)
     listing.add_argument('--kind', choices=('paper', 'testnet'))
+    watchdog = commands.add_parser('watchdog', description='On-demand diagnostics only; never recovers or relaunches. Alerts do not change exit status.')
+    watchdog.add_argument('--db', required=True)
+    watchdog.add_argument('--campaign-id')
+    watchdog.add_argument('--now-ms', type=int, help='Injected UTC milliseconds; defaults to current time.')
+    watchdog.add_argument('--dry-run', action='store_true', help='Read alerts without recording episodes.')
+    events = commands.add_parser('events', description='Read campaign event history; earlier history may be incomplete.')
+    events.add_argument('--db', required=True)
+    events.add_argument('--campaign-id', required=True)
     jobs = commands.add_parser('jobs', description='List durable stage runs.')
     jobs.add_argument('--db', required=True)
     jobs.add_argument('--candidate-id')
@@ -265,7 +280,25 @@ def main():
     if args.command == 'run' and args.wfo_json_path is not None and args.wfo_workers is not None:
         run.error('--wfo-json-path cannot be combined with --wfo-workers')
     try:
-        if args.command in ('ingest-evidence', 'evidence'):
+        if args.command == 'recommend-wfo':
+            if args.brief:
+                brief = json.loads(Path(args.brief).read_text(encoding='utf-8'))
+            else:
+                if not args.db or not Path(args.db).is_file():
+                    raise ValueError('existing campaign database required')
+                with CampaignStore(args.db, read_only=True, sidecar_free=True) as store, store.read_snapshot():
+                    if args.campaign_id:
+                        campaign = store.get_campaign_full(args.campaign_id)
+                        if campaign is None:
+                            raise ValueError('campaign not found')
+                        brief = json.loads(campaign['brief_json'])
+                    else:
+                        config = get_strategy_config(store, args.config_id)
+                        if config is None:
+                            raise ValueError('config not found')
+                        brief = config['brief']
+            result = recommend_wfo(brief)
+        elif args.command in ('ingest-evidence', 'evidence'):
             if not Path(args.db).is_file():
                 raise ValueError('campaign database not found')
             from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
@@ -291,6 +324,25 @@ def main():
             result = funnels.status(args.campaign_id)
             if result['funnel'] is None:
                 raise ValueError('campaign funnel not found')
+        elif args.command in ('watchdog', 'events'):
+            if not Path(args.db).is_file():
+                raise ValueError('campaign database not found')
+            with CampaignStore(args.db, read_only=True, create=False, sidecar_free=True) as reader:
+                has_events = reader._has_events_table()
+            recording = args.command == 'watchdog' and has_events and not args.dry_run
+            with CampaignStore(args.db, read_only=not recording, create=False, sidecar_free=not recording) as store:
+                if args.command == 'events':
+                    result = store.list_events(args.campaign_id) if has_events else []
+                else:
+                    from backend_nautilus.campaign.watchdog import evaluate
+                    result = evaluate(store, now_ms=args.now_ms if args.now_ms is not None else int(time.time() * 1000),
+                                      heartbeat_ms=None, budgets={}, campaign_id=args.campaign_id, record=recording)
+                from backend_nautilus.api.campaign_routes import _redact_items
+                result = _redact_items(store, result)
+                if not has_events:
+                    note = 'absent (database predates campaign events)'
+                    result = ({'events': result, 'events_table': note} if args.command == 'events' else
+                              {'alerts': result, 'recorded': False, 'events_table': note})
         elif args.command in ('jobs', 'release-run'):
             if not Path(args.db).is_file():
                 raise ValueError('campaign database not found')
