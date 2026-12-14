@@ -267,6 +267,21 @@ class PromptBuilder:
         self._viable_archetypes = self._compute_viable_archetypes()
         self._current_archetype = self._resolve_archetype_for_next()
 
+    def _redact_excluded_oi_feedback(self, text: str) -> str:
+        """Oculta keys excluidas sin alterar el resto del feedback."""
+        if 'oi' not in self._run.catalog_snapshot.get('excluded_families', {}):
+            return text
+        import re
+        from backend.backtest.indicator_availability import generator_feed_family_matches
+
+        return re.sub(
+            r'\w+',
+            lambda match: ('indicador de OI excluido'
+                           if generator_feed_family_matches('oi', match.group())
+                           else match.group()),
+            text,
+        )
+
     def _compute_viable_archetypes(self) -> list[str]:
         """Filtra la lista de arquetipos según el catálogo semántico del run.
 
@@ -795,7 +810,7 @@ class PromptBuilder:
                 f" (indicadores: {', '.join(offending)})"
                 if offending else ""
             )
-            error_lines.append(f"- [{issue.rule_id}] {issue.message}{inds}")
+            error_lines.append(f"- [{issue.rule_id}] {self._redact_excluded_oi_feedback(issue.message)}{inds}")
 
             # Para RA01: añadir candidatos concretos del catálogo filtrado
             if issue.rule_id == "RA01" and issue.details:
@@ -1603,6 +1618,7 @@ class PromptBuilder:
             )
             iteration_instructions = self._build_fitness_guidance(last)
 
+        result_detail = self._redact_excluded_oi_feedback(result_detail)
         cross_run_note = getattr(last, 'cross_run_note', '')
         if cross_run_note:
             result_detail += f'\n\nTesis similar a una estrategia existente: {cross_run_note}.'
