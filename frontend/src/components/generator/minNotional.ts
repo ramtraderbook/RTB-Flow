@@ -3,7 +3,8 @@ export const MIN_NOTIONAL_USDT = 100
 
 export function baseNotional(config: any): number | null {
   const { initial_capital: capital, leverage, combinator: c } = config
-  const amount = c.sizing_mode === 'fixed_usd' ? c.fixed_usd_amount : capital * c.base_pct / 100
+  // AUTO uses BacktestConfig's 100% max-position cap for both sizing modes.
+  const amount = c.sizing_mode === 'fixed_usd' ? Math.min(c.fixed_usd_amount, capital) : capital * Math.min(c.base_pct, 100) / 100
   const value = amount * leverage
   return Number.isFinite(value) ? value : null
 }
