@@ -211,6 +211,70 @@ def test_batch_worker_min_notional_persisted(tmp_path):
     assert fitness["screening_evidence"]["min_notional_rejections"] == evidence
 
 
+def test_parallel_min_notional_persistence_matches_serial(tmp_path, monkeypatch):
+    import multiprocessing
+    import pickle
+    from backend_nautilus.backtest import nautilus_cache_evaluator as cache_eval
+    from backend_nautilus.backtest import nautilus_cache_parallel as parallel
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    names = [f"strat_{i}" for i in range(4)]
+    expected = [
+        {"count": count, "min_notional_usdt": 100.0,
+         "max_attempted_notional_usdt": maximum}
+        for count, maximum in [(4, 50.0), (4, 99.99), (0, 0.0), (0, 0.0)]
+    ]
+    evidence = dict(zip(names, expected))
+    observed = {}
+
+    def evaluate(strategy_names, **kwargs):
+        result = {}
+        for name in strategy_names:
+            strategy = _MockStrategy()
+            strategy._sim = _MockSim()
+            strategy._sim.min_notional_rejections = evidence[name].copy()
+            strategy.signals = []
+            result[name] = ([], _mock_metrics(), strategy)
+        return result
+
+    class Pool:
+        def __init__(self, processes):
+            assert processes == 2
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def imap_unordered(self, func, args):
+            for arg in args:
+                yield pickle.loads(pickle.dumps(func(arg)))
+
+    monkeypatch.setattr(cache_eval, "batch_evaluate_from_nautilus_cache", evaluate)
+    monkeypatch.setattr(multiprocessing, "Pool", Pool)
+    original = parallel.batch_evaluate_parallel
+
+    def capture(**kwargs):
+        result = original(**kwargs)
+        observed[kwargs["workers"]] = {name: (trades, metrics) for name, (trades, metrics, _) in result.items()}
+        return result
+
+    monkeypatch.setattr(parallel, "batch_evaluate_parallel", capture)
+    strategies = [{"name": name, "yaml": _valid_stub_yaml(name)} for name in names]
+    persisted = []
+    for workers in (1, 2):
+        db_path = str(tmp_path / f"run_{workers}.db")
+        _setup_test_db(db_path, "run", strategies, {"cribado_workers": workers})
+        _run("run", db_path, str(tmp_path / "cache"))
+        rows = _read_strategies(db_path, "run")
+        assert len(rows) == 4
+        fitness = {row["strategy_name"]: json.loads(row["fitness_json"]) for row in rows}
+        for name in names:
+            assert fitness[name]["min_notional_rejections"] == evidence[name]
+            assert fitness[name]["screening_evidence"]["min_notional_rejections"] == evidence[name]
+        persisted.append(fitness)
+    assert persisted[0] == persisted[1]
+    assert observed[1] == observed[2]
+
+
 def test_worker_happy_path(tmp_path):
     """Happy path: 2 strategies → 2 FitnessResult rows tagged SCREENING, avg_duration_minutes > 0.
 

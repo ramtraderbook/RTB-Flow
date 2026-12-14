@@ -48,7 +48,7 @@ from types import SimpleNamespace
 from typing import Any
 
 _SignalFields = tuple[str | None, int | float | None]
-_SlimPayload = tuple[list[dict], dict, list[dict], list[_SignalFields]]
+_SlimPayload = tuple[list[dict], dict, list[dict], list[_SignalFields], dict | None]
 
 _log = logging.getLogger(__name__)
 
@@ -57,12 +57,13 @@ DEFAULT_MAX_WORKERS = 8
 
 
 class _SlimSim:
-    """Inert stand-in for ``YAMLSignalStrategy._sim`` exposing only ``equity_curve``."""
+    """Inert stand-in for the simulator fields consumed by the batch worker."""
 
-    __slots__ = ("equity_curve",)
+    __slots__ = ("equity_curve", "min_notional_rejections")
 
-    def __init__(self, equity_curve: list[dict]):
+    def __init__(self, equity_curve: list[dict], min_notional_rejections: dict | None):
         self.equity_curve = equity_curve
+        self.min_notional_rejections = min_notional_rejections
 
 
 class _SlimResult:
@@ -70,8 +71,9 @@ class _SlimResult:
 
     __slots__ = ("_sim", "signals")
 
-    def __init__(self, equity_curve: list[dict], signal_fields: list[_SignalFields]):
-        self._sim = _SlimSim(equity_curve)
+    def __init__(self, equity_curve: list[dict], signal_fields: list[_SignalFields],
+                 min_notional_rejections: dict | None):
+        self._sim = _SlimSim(equity_curve, min_notional_rejections)
         # Keep the serializer responsible for accepted sides and timestamp
         # conversion; IPC carries only the two fields it actually reads.
         self.signals = [
@@ -175,7 +177,9 @@ def _partition_worker(
                  getattr(signal, "timestamp", None))
                 for signal in getattr(strategy, "signals", ())
             ]
-            slim[name] = (trades, metrics, equity_curve, signal_fields)
+            rejections = getattr(sim, "min_notional_rejections", None)
+            slim[name] = (trades, metrics, equity_curve, signal_fields,
+                          dict(rejections) if rejections is not None else None)
         return (partition_label, slim, None)
     except Exception as exc:  # noqa: BLE001 - must propagate to the parent, never swallow
         import traceback as _tb
@@ -335,8 +339,8 @@ def batch_evaluate_parallel(
             if err is not None:
                 failed_partitions.append(f"[{label}] {err}")
                 continue
-            for name, (trades, metrics, equity_curve, signal_fields) in slim_result.items():
-                merged[name] = (trades, metrics, _SlimResult(equity_curve, signal_fields))
+            for name, (trades, metrics, equity_curve, signal_fields, rejections) in slim_result.items():
+                merged[name] = (trades, metrics, _SlimResult(equity_curve, signal_fields, rejections))
 
     if failed_partitions:
         # Fail LOUDLY for the whole batch — never return a silent partial
