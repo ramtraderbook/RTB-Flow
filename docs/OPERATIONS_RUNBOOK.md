@@ -100,6 +100,12 @@ Para una actualización que no cambia Data:
 
 Si cambia código de Data, planificar su despliegue y corte por separado. La base compartida predeterminada de ambos launchers es `<raíz del repo>\rtbflow.db` (`RTB_DB_PATH` puede sobreescribirla y debe apuntar a la misma base). Ejemplo histórico del backup previo al corte: `Desktop\RTB-Flow-backups\rtbflow-pre-split-20261119T111947Z.db`; no implica que siga disponible ni que sea un backup actual.
 
+**Esquema compartido (ADR-0015):** Lab abre la base con `Database.connect_existing` y nunca migra. Si el merge agrega tablas o columnas compartidas (p. ej. `CAMPAIGN_TABLES_DDL`), reiniciar **Data primero**, con plan de captura, y después Lab. Si no se puede reiniciar Data, validar antes la base real en solo lectura comparando el DDL canónico con `PRAGMA table_info`; con backup previo, aplicar el inicializador aditivo e idempotente `CampaignStore.ensure_schema`. Si se omite, Lab sale con código 3 y `logs/lab.log` muestra `Lab database schema incomplete: … initialize with Data`. El 2026-12-14 ocurrió con `campaign_dispatch_ledger`.
+
+Los PRs que agregan tablas compartidas deben indicar «Data antes que Lab» en su descripción.
+
+**Worktrees y junctions:** nunca ejecutar `git worktree remove --force`, `rm -rf` ni `git clean` sobre un worktree con junctions (como `data/` o `frontend/node_modules`): Git en Windows sigue la junction y borra su destino. El 2026-12-13 se perdió así el histórico de `data/btcusdt`. Retirar primero solo cada enlace, por ejemplo `[System.IO.Directory]::Delete('<worktree>\data')`, y verificar cero reparse points con `Get-ChildItem -Recurse -Attributes ReparsePoint` en el worktree. Preferir rutas explícitas a junctions.
+
 ## Volver a all-in-one
 
 En ventana planificada, detener primero Lab y luego Data con sus comandos `stop`; detener también la UI Lab con Ctrl+C para liberar 5173. Luego ejecutar `python scripts\supervisor.py start`. No mantener el supervisor Lab activo durante el cambio de código. Un entorno que ya exporta `RTB_LAB_EXTERNAL=1` sigue aplicándolo: quitar ese override antes de arrancar all-in-one.
