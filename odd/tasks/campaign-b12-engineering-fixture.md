@@ -1,0 +1,249 @@
+# Campaign B12 — Engineering Fixture
+Status: active
+
+## Specs
+
+- S1: "Preparar una estrategia de diagnóstico deliberadamente adaptada al histórico, exclusivamente para recorrer todas las etapas del sistema."
+- S2: "Datos reales de Binance." "Motor Nautilus real." "Base de datos aislada."
+- S3: "Sin modificar los criterios de aprobación."
+- S4: "Sin operaciones reales." "Estrategia identificada como fixture de ingeniería, nunca promocionable."
+- S5: "No necesitamos demostrar que esa estrategia tiene edge. Necesitamos demostrar que la maquinaria funciona de principio a fin, incluyendo cálculos, transiciones, persistencia, recuperación y presentación de resultados."
+- S6: "Y si algún filtro impide completar el recorrido, debemos distinguir entre una limitación de la estrategia y un defecto del sistema. y en probar todo lo que falta de /campaings"
+- S7: «Corregir y verificar (recomendado)» «Guardar el resultado de los despachos verificados junto con la etapa, sin cambiar filtros, repetir cálculos ni reescribir campañas históricas.»
+- S8: «ok vamos soluciona todo y deja operativa todo el flujo de campaña»
+- S9: «Nueva campaña con el motor corregido (recomendado)» «Autorizás `b12-engfix-r3` / `b12-engfix-long-r3` en otra base protegida, con la misma configuración 2a4e4cde…, YAML 15e17997… y parámetros 7423232b… (DSR 0,95). Repetir desde optimización tras verificar las correcciones. Preservar r2. Sin OOS, promoción ni órdenes.»
+
+- S10: «claro, pues continua:  Mi recomendación es corregir la explicación de los rechazos y preparar una nueva estrategia de diagnóstico r4, con
+ suficiente actividad en todas las ventanas, manteniendo intactos los criterios de aprobación.»
+- S11: «esto lo ibas a hacer, ya que no tenemos una estrateiga comprobada que tenga rentabilidad, tu ibas a asumir una estrategia de papel que pase por las pruebas faltantes: Falta recorrer con datos reales sensibilidad, Monte Carlo,
+ escenarios y latencia dentro de una misma campaña. También quedan pendientes dos verificaciones independientes.»
+
+- S12: «Aprobar y ejecutar el diagnóstico aislado» to «¿Aprobás registrar y ejecutar `b12-engfix-r4` / `b12-engfix-long-r4` con la propuesta `558f84bb…`, YAML `f9956cdc…` y parámetros `06fd8b29…`? Son 500 USDT simulados, 5×, tamaño fijo 150 USDT, SL 0,40 %, TP 0,54/0,55/0,56 %, DSR > 0,95 y los demás filtros de r3 sin cambios. Las dos verificaciones independientes pendientes siguen sin certificar.» «Base nueva no promocionable. Desde optimización hasta latencia si los filtros lo permiten, con productores externos. Sin OOS, paper ni órdenes.»
+
+## Tasks
+
+- T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
+- T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7) Risk items: 1 and 3. Route: dedicated fix; blocked on independent confirmation; commit: pending (separate commit).
+- T2 [done] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6, S9) Route: parent CLI; real r3 run stopped as required at terminal rejection (L23); r2 preserved at CRIBADO_PASSED.
+- T6 [done] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Commit: `216b4f00`, integrated as `013681f7`; recheck evidence in L17.
+- T7 [done] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Independent T7 review MET; commit: `2e3b5572` in `fix/campaign-blocking-run-lifecycle`, integrated as `cbafeb12`.
+- T3 [done] Verify uncovered integration paths and recovery within the validated synthetic scope. (S5, S6) Route: integration tests; synthetic scope validated (L18), not evidence of real producers; commit: `3e04968b`.
+- T4 [done] Verify bounded presentation QA and document evidence. (S5, S6) Route: fixture QA; r2 commit `09f27caf`, r3 test tooling commit `a36324f5` (439 added lines); evidence and UI limitation in L24.
+- T8 [done] Report verified train rejection reason and observed versus required count when proven, with API/UI tests and docs, using a runtime separate from r3. (S5, S6, S10) Route: bounded worker and parent checks; commit: `d03ce852` on isolated branch `feat/campaign-b12-reasons`.
+- T9 [done] Prepare and precheck r4 real-history nonpromotable diagnostic under unchanged gates. (S1–S4, S10, S11) Route: bounded worker and parent checks; generator `745fdaab`, proposal helper `85cce4d5`; evidence in L27–L28.
+- T10 [blocked] Run the real diagnostic under the approved bindings and limits in L27 and L29. (S5, S6, S11, S12) Paused awaiting migration session release before Monte Carlo; no D:. Route: bounded worker and parent checks; commit: pending.
+
+## Log
+
+### L1 — Original request
+
+vamos tarbaja en:  ### ¿Qué deberíamos hacer?
+
+ Preparar una estrategia de diagnóstico deliberadamente adaptada al histórico, exclusivamente para recorrer todas
+ las etapas del sistema.
+
+ - Datos reales de Binance.
+ - Motor Nautilus real.
+ - Base de datos aislada.
+ - Sin modificar los criterios de aprobación.
+ - Sin operaciones reales.
+ - Estrategia identificada como fixture de ingeniería, nunca promocionable.
+
+ No necesitamos demostrar que esa estrategia tiene edge. Necesitamos demostrar que la maquinaria funciona de
+ principio a fin, incluyendo cálculos, transiciones, persistencia, recuperación y presentación de resultados.
+
+ Y si algún filtro impide completar el recorrido, debemos distinguir entre una limitación de la estrategia y un
+ defecto del sistema. y en probar todo lo que falta de /campaings
+
+### L2 — Standing constraints
+
+Prior reserved OOS was never inspected; no OOS without explicit authorization. No production writes, promotion, paper/live operation, or edits to the hashed Cribado surface.
+
+### L3 — Tracking boundary
+
+Boundary `f4ec6dca` after 114 commits up to `3f9f5e87`. Fresh isolated SQLite. Diagnostic IS limited to the already used window `2026-07-25..08-31`. No financial claims.
+
+### L4 — Verified dispatch outcomes
+
+«Corregir y verificar (recomendado)» «Guardar el resultado de los despachos verificados junto con la etapa, sin cambiar filtros, repetir cálculos ni reescribir campañas históricas.»
+
+Diagnosis: recovered true-WFO dispatches were missing persisted outcomes.
+
+### L5 — Independent guard recheck
+
+Passed 14 legal transitions and 16 denial cases, including reopen. The prior invalid top-level label was replaced by the logic prefix.
+
+### L6 — Fixture, isolation and disposable import
+
+T1 fixture and isolation are done in separate DB and generator slices: `ee044a51` (553 lines) and `7db08d93` (606 lines); review them separately at delivery. The 77 verified hindsight closes are not fills. Standalone job50 on 26 July produced one native trade: entry 64670.2, TP 65187.6.
+
+`is_promotable=true` in standalone raw metrics is not campaign approval. Protection is enforced only by verified disposable SQLite triggers; never export evidence for promotion.
+
+The parent verified a fresh disposable CLI import/create: IDEA `REQUESTED_UNVERIFIED`, config `2a4e4cde38fdd330efb062dde2b6e5a212e254b3044c873a8113dfa0d5b03a2c`; YAML `15e17997500f9c74478d88f62475436ea8bd3d5b442cf807d220ea22c149c601`; `proposal/params.json` `7423232b854e96cec4f69ad8879e50786dcd42ebfc276b58dd33f349e572c8c4`. The proposal supersedes manifest selection metadata: 20 instead of 10 and margin 0.2 instead of 0; it was not approved at the time of this entry (see L7). No OOS or promotion. T5 proof remains pending.
+
+### L7 — Diagnostic configuration decision
+
+«Aprobar esta configuración de diagnóstico» for `b12-engfix-r2` / `b12-engfix-long-15e17997`, bound to the config, YAML and proposal hashes in L6. Approval is conditional on the verified fix, limited to `2026-07-25..08-31`, with DSR 0.95. No OOS, promotion or orders.
+
+### L8 — Synthetic probes and pending proof
+
+T3: synthetic probe starting at `CRIBADO_PASSED`; reopen API coverage partial in `448fcc67`. T4: synthetic tooling in `6238bf83`; the parent browser rerun passed with HTTP 200 and 409 while blocking both app sockets after harness fixes. These are preliminary synthetic probes, not completion of T3 or T4. T2 remains pending and has not run. T5 historical backfill was reproduced and then fixed; verification remains pending.
+
+### L9 — S7 verification boundary
+
+The historical missing-ledger backfill test failed then passed, verifying the exact committed `INCONCLUSIVE` receipt and no duplicate. Parent job58: 58 tests passed. Parent job60 expanded regression: 351 passed, 15 deprecation warnings, exit 0 in 99.41s; this overlaps job58 and is not additive. This does not change the independent verification blocker. The human authorized «Sí, solo código y pruebas (recomendado)» for minimal Git preparation.
+
+The T5 independent recheck setup stopped with `source/index changed or copied index differs; no probes permitted`, exit 1, with zero independent probes. Static review found no new blocker; no retries. Independent verification is incomplete: T5 is blocked on confirmation, and the conditionally approved T2 run remains blocked behind T5.
+
+### L10 — Updated diagnostic authorization
+
+«continúa pyes, porque te detiene»
+
+«Sí, ejecutar el diagnóstico aislado» «Usar exclusivamente la configuración aprobada 7423232b…, sin OOS, promoción ni órdenes. La corrección seguirá sin certificación independiente.»
+
+The owner updated authorization for T2 based on local evidence. No results were available at this point; see L11. T5 remains blocked on independent confirmation; L9 records the prior boundary.
+
+### L11 — Campaign flow and diagnostic progress
+
+«ok vamos soluciona todo y deja operativa todo el flujo de campaña»
+
+T2: job61 registration, hashes and preflight OK. Job62 rejected invalid intraday acceptance bounds at IDEA; corrected via `116aaf10`. Job63 is ongoing. The first 38-day p0000 native run produced 77/77 timed entries, 63 TP and 14 SL, net 292.76666917854254 and haircut-adjusted 280.95381743854256. Maximum per-trade price-vs-gross discrepancy is 0.0008 and remains under investigation; this is not promotion evidence.
+
+Confirmed jobs remain `SPAWNING`, stale for 1418142 ms, with no child recorded despite active descendant Python processes. T6 tracks the observable blocking stage ownership and heartbeat fix in a separate worktree.
+
+### L12 — Multi-fill price discrepancy
+
+Trade #30: entry 64477.29166666667, quantity 0.012, exit 64219.2, gross -3.0963 versus arithmetic -3.0971. The hypothesis at this point was that the exported exit price is the last slice rather than the per-leg VWAP; see L13 for reproduction. T7 tracks diagnosis and correction only if proven. T2 remains in flight.
+
+### L13 — Native multi-fill reproduction
+
+Verified fresh standalone August 6 native job65 raw events: exit at 1786058528187 ms, same order, 0.008@64219.3 and 0.004@64219.2. `PositionClosed` reports `last_px` 64219.2 and `avg_px_close` 64219.26666666667. The export uses the last price, not VWAP; gross -3.0963 is correct. T7 reproduction is established; correction and verification remain pending.
+
+The parent directly ran an MC `_adapt` diagnostic on the unmodified optimizer replay p0000, 77 rows: ambiguous liquidity side only for #30, rate 0.0005500005709611248. This is not an official MC gate.
+
+### L14 — Lifecycle and native price fixes: local evidence
+
+In isolated worktree `campaign-b12-lifecycle`, T6 uses the original deadline with synchronous heartbeats, a controlled timeout regression and real child cleanup. Suites of 156 and 53 passed; the parent focused run passed 7. T7 passed 14 tests including deferred, stashed, invalid and overflow cases.
+
+Fresh August 6 jobs65/66 matched the same slices; fixed price 64219.26666666667. Six rows were unchanged except `exit_price`, `exit_fill_delta`, `exit_signal_fill_delta` and `haircut_cost_usdt`, with the latter verified against notional; equity bytes were identical. Net -14.245571905351937; funding -0.066505205352. The adapter changed from ambiguous to accepted; this is not an MC verdict. Job67, a corrected fresh 38-day comparison, was in flight at this point; see L15. Separate isolated review of T6 and T7 was pending at this point; see L15.
+
+### L15 — r2 results and fix verification
+
+Job63 COMPLETE: optimization winner `p0000`; all five metric hashes verified; `p0000` = `p0001`, 77 trades. Static, smoke, both semantic checks, mint `YAML_HASH_MATCH`, and Cribado PASS including integrity and transition binding. r2 is preserved at `CRIBADO_PASSED`.
+
+T7 is done in `2e3b5572` on `fix/campaign-blocking-run-lifecycle`; independent T7 review MET. Job67's corrected fresh 38-day IS differential had identical equity bytes and 77 net, fee, funding and other records; only stop exits 7, 26, 30, 33, 36, 40 and 48 and associated deltas/haircut changed. Net 292.76666917854254, funding -0.939986041458, corrected adjusted 280.95381718854253. The MC adapter accepts all 77; this is not an MC gate.
+
+T6's initial independent review found a blocker: cleanup failure allowing retry. The local fix passed 24 tests; recheck remains pending.
+
+### L16 — New corrected-engine campaign decision
+
+«Nueva campaña con el motor corregido (recomendado)» «Autorizás `b12-engfix-r3` / `b12-engfix-long-r3` en otra base protegida, con la misma configuración 2a4e4cde…, YAML 15e17997… y parámetros 7423232b… (DSR 0,95). Repetir desde optimización tras verificar las correcciones. Preservar r2. Sin OOS, promoción ni órdenes.»
+
+### L17 — Integrated lifecycle and runtime identity
+
+T6 is done in `216b4f00`, integrated as `013681f7`; T7 was integrated as `cbafeb12`. The T6 recheck passed 112 tests and six independent probes; the prior baseline had four failed and two passed. Persisted `cleanup_unconfirmed` prevents a replacement claim after wrapper and owner death; a clean timeout permits retry. The probes used sequential real Windows children.
+
+The r3 runtime is `013681f7` plus the existing uncommitted T5 product diff. `git diff -- backend_nautilus/approval/true_wfo_checkpoint.py backend_nautilus/campaign/machine.py | sha256sum` = `73c76867a206050c435398eeec2723a2b2c354be656212a32f409bb07729c8ab`. T5 remains independently unverified under L10.
+
+### L18 — r3 progress and synthetic integration scope
+
+r3 job75 verified the exact approved binding and preflight; job74 passed 112 integration tests. Job76 is running optimization: its first real `RUNNING` state verified the owner/child relationship and age 14476 ms. Job77 frontend passed 187 tests across 27 files.
+
+T3 synthetic scope was validated using existing `448fcc67` and new `test_campaign_engineering_post_mc.py` (parent: 2 passed): temporary synthetic receipts for scenarios ROBUST and latency PASS/FAIL, reopen transition hashes and no extra dispatch through `LATENCY_PASSED` or `CANDIDATE_REJECTED`, with no OOS. This is not evidence of real producers. Commit remains pending until r3 runtime is stable. T4 real UI verification was pending at this point; see L19.
+
+### L19 — Intermediate real r2 presentation
+
+The parent observed a real pre-Replay r2 SQLite backup with `quick_check` OK; six reader tests passed. API report, run-report and transitions returned HTTP 200 on the redacted r2 copy, with no performance claimed. The browser harness initially failed on a duplicate hash locator; after scoping it, the rerun passed for the real r2 `CRIBADO_PASSED` state, optimization winner, state, YAML, transition cells and unavailable performance offline. Vite was stopped. This is distinct from the synthetic HTTP 200/409 checks in L8.
+
+Intermediate T4 presentation is checked; r3 final presentation and campaign results remain pending. If reached, external operator scenarios and latency producers must be run separately per the runbook. No OOS.
+
+### L20 — r3 optimization and Cribado
+
+Job76 completed optimization in 42m34s: COMPLETE, PASS, winner `p0000`. All five metric hashes were verified. Both fresh Replay points had 77 trades, adjusted 280.95381718854253 and `max_drawdown_abs` 18.212369935351944; the full `p0000` ledger equals the corrected standalone. Engineering only, not promotion evidence.
+
+Job79 performed six individual transitions through `CRIBADO_PASSED`; all present gates PASS. Static and smoke were linked, not integrity reverified. `YAML_HASH_MATCH`, barrier and bindings were checked, and the T5 product diff was unchanged. Job80 launched fresh dual Replay; no verdict yet.
+
+### L21 — Fresh dual Replay
+
+Job80 completed fresh dual Replay in 36m41s: PASS, integrity checked and transition linked, with `YAML_HASH_MATCH` and barrier verified. Both models had 77 entries with identical times and prices, 63 TP1 and 14 SL each; all 77 exit prices and times differed. The native full ledger matches `p0000`; adjusted native 280.95381718854253 versus legacy 251.14592402854183. Engineering only, not promotion evidence.
+
+Job81 fixed WFO is running; no verdict recorded yet.
+
+### L22 — Fixed WFO
+
+Job-81 completed in 46m53s at `WFO_PASSED`; gate integrity, transition link, both artifact hashes, approved YAML and guard were verified. Each model had 3/3 positive internal validation windows within the approved IS, with 12/16/13 trades. Native results were 17.2493/75.8825/69.7156 USDT and legacy results were 12.2375/69.7055/72.4654 USDT. Engineering evidence only, not promotion evidence.
+
+Job-82 True WFO launched; no verdict yet.
+
+### L23 — True WFO terminal rejection
+
+Job82 completed in 30m35s: `true_wfo` FAIL, job COMPLETE and `CANDIDATE_REJECTED`. Integrity, transition, DB guard and YAML were verified; the copy `quick_check` was OK. The real run stopped as required at terminal rejection.
+
+All three first-train Cribado points had 16 trades; only mandatory `p0000` Replay was VALIDATED, with 16 trades below the approved 20 despite +76.4338 adjusted. See `optimization_policy.py:158–187` and `true_wfo.py:299–327`. Folds 2/3 `p0000` had 25/27 train and 10/12 forward trades per model. The missing first winner makes both model aggregates INCONCLUSIVE and the overall verdict FAIL; DSR .934984 was not the cause.
+
+Fourteen selection and six validation dispatch outcomes were PASS (accepted executions, not campaign verdicts); nine train/forward and three first-screen metric hashes were checked. This is not T5 independent certification. No retry, promotion or OOS.
+
+Delivery review burden is approximately 18k lines across 129 commits. Preserve slice boundaries for the delivery decision; no publishing.
+
+### L24 — Bounded r3 presentation QA
+
+On isolated real r3 redacted data, three GETs returned HTTP 200 and 13 reader checks passed after resolving 409 harness-only provenance reads via an exact caller/window/path guard. Chromium offline PASS, with performance blocked; Vite was stopped. Confirmed `CANDIDATE_REJECTED`, FAIL with no first-fold winner, `p0000` in each of the latter two folds, 14 selection trials, eight DB-wide validation runs (six True WFO), 22 returns and DSR 0.9350. No live or OOS.
+
+UI limitation: the first fold shows FAIL and unavailable but does not expose 16 versus 20; that cause was determined separately from evidence. T4 bounded presentation QA is done in `a36324f5` (439 added lines of test tooling). T5 and the prior integrated verifier remain blocked.
+
+Current slice boundary: 18412 authored lines across 130 commits as of `a36324f5`. Preserve slice boundaries for delivery; no push.
+
+### L25 — User request
+
+esto lo ibas a hacer, ya que no tenemos una estrateiga comprobada que tenga rentabilidad, tu ibas a asumir una estrategia de papel que pase por las pruebas faltantes: Falta recorrer con datos reales sensibilidad, Monte Carlo,
+ escenarios y latencia dentro de una misma campaña. También quedan pendientes dos verificaciones independientes.
+claro, pues continua:  Mi recomendación es corregir la explicación de los rechazos y preparar una nueva estrategia de diagnóstico r4, con
+ suficiente actividad en todas las ventanas, manteniendo intactos los criterios de aprobación.
+
+No new verifier attempts are authorized by this wording.
+
+### L26 — Rejection explanation and r4 precheck
+
+T8 is done in `d03ce852` on isolated branch `feat/campaign-b12-reasons`. The public synthetic `/report` covered positive PnL with 16 versus 20 and absence of a reason for PnL-only rejection; 170 pytest passed with one warning. The parent differential checked the old/new verified panel on seven cases: six projections were identical after removing the additive field; 189 Vitest passed. Frozen r3 was not recertified under another source identity.
+
+Job85: r4 fixture `65d860c4`, actual Cribado 223 signals. Fixed-window counts: 59/18, 48/73, 57/55; true-WFO counts: 42/15, 43/12, 38/39. No PnL was used. A more balanced alternative is being explored; no configuration is approved.
+
+### L27 — Balanced r4 proposal
+
+T9 generator `745fdaab`; proposal helper `85cce4d5`; balanced output `results/b12-engineering/r4/balanced`. Job86 produced 133 real Cribado signals (no economics): fixed counts 38/18, 41/31, 39/32; true-WFO counts 25/15, 32/12, 34/21. Jobs 87/89/90 fresh standalone native one-day runs had three identical entries and distinct TP prices across .54/.55/.56 for all three; YAML hashes were verified. Job88 standalone 38-day run is pending.
+
+Only proposed parameter changes versus r3: optimization/OAT axis `take_profit.value` ±.01; empty `parameters` preserved, brief logic updated. Proposed, not approved: config `558f84bb8eaa651c57e30063a91f4422e85d0140de79566beadbad52ed7c71ba`, YAML `f9956cdc5f96fea78f608f13bce5e7fc9f5469cbebc24aa5116b8519ddd9e350`, params `06fd8b29604bd4d2420651aede86b80f4c985604eb3c89eea4b0ab949960724a`.
+
+### L28 — Standalone r4 precheck
+
+Job88 standalone 38-day native Replay completed in 17m51s, VALIDATED, with matching YAML hash. It produced 133 closed rows: 125 TP1 and 8 SL; each gross reconciled. The adapter accepted the rows; this is not an MC verdict. Counts in L27 were confirmed across 12 internal segments in one continuous Replay, not independent fold runs. The initial diagnostic used milliseconds; actual native `entry_time` is in nanoseconds, and the checking was corrected. No edge or campaign verdict is established.
+
+### L29 — Isolated r4 authorization
+
+«Aprobar y ejecutar el diagnóstico aislado» to «¿Aprobás registrar y ejecutar `b12-engfix-r4` / `b12-engfix-long-r4` con la propuesta `558f84bb…`, YAML `f9956cdc…` y parámetros `06fd8b29…`? Son 500 USDT simulados, 5×, tamaño fijo 150 USDT, SL 0,40 %, TP 0,54/0,55/0,56 %, DSR > 0,95 y los demás filtros de r3 sin cambios. Las dos verificaciones independientes pendientes siguen sin certificar.» «Base nueva no promocionable. Desde optimización hasta latencia si los filtros lo permiten, con productores externos. Sin OOS, paper ni órdenes.»
+
+### L30 — r4 registration, optimization and Cribado
+
+Job91 explicitly registered r4 in protected DB `b12-fixture-r4.db`; preflight and approval hashes matched exactly. Job92 COMPLETE PASS in 41m21s; five metrics hashes checked. Replay `p0000` had 133 trades, adjusted 401.06890294168005, with an exact native ledger match versus the independent run; `p0001` had 133 trades, adjusted 391.52626661168114. Winner `p0000`, no config switch. Engineering only, not promotion evidence.
+
+Job93 checked six individual transitions through `CRIBADO_PASSED`, `YAML_HASH_MATCH`, and Cribado integrity/link. Static and smoke were linked, not integrity reverified. Job94 dual Replay launched.
+
+Correction to L20–L23: the earlier reusable guard command referred to the r2 DB rather than r3. The actual `b12-fixture-r3.db` guard was successfully rechecked after r3 rejection; r4 uses a DB argument and verifies the exact filename.
+
+### L31 — r4 dual Replay and fixed WFO
+
+Job94 dual Replay PASS in 35m31s. Both models had 133 trades, 125 TP and 8 SL, with identical entries and all exit times and prices different. The native ledger matches the standalone run. The MC adapter accepted both; this is not an MC verdict.
+
+Job95 fixed WFO completed in 53m50s; both hashes, integrity/link and guard were verified. Both models had 3/3 positive validation windows with 18/31/32 trades: native 40.09/107.26/109.91 and legacy 29.63/104.21/102.09. Job96 true WFO launched.
+
+### L32 — r4 True WFO
+
+Job96 reached `TRUE_WFO_PASSED` in 45m03s. Both aggregates PASS; `p0000` was selected in each fold, achieving 25/15, 32/12 and 34/21 train/forward trades. DSR 0.9914868349273869, 48 returns, 15 trials. Fifteen Replay metrics hashes were verified; SQLite recorded 15 selection and 9 validation outcomes as PASS; guard and link OK. This is not independent T5 certification.
+
+The migration peer was notified before job97 sensitivity/OAT in the same C: environment. No sensitivity verdict yet.
+
+### L33 — r4 sensitivity and pause
+
+Job97 reached `SENSITIVITY_PASSED` in 1h03m. Integrity/link and sealed artifact hash were checked; guard and bindings OK. DSR 0.9999894480232207 with 18 trials from the ledger (> approved 0.95). OAT PASS at threshold 0.5: 2/2 robust neighbours, 0 invalid. `p0000`: 133 trades, 401.0689; TP .54: 133 trades, 391.5263; TP .56: 130 trades, 383.6761. Bootstrap PnL median 401.49, CI 356.36–438.89; what-if high fee 362.31, missed signal 378.26. Engineering only, not promotion evidence.
+
+No campaign subprocess remains. T10 is paused awaiting migration session release before Monte Carlo; no D:.

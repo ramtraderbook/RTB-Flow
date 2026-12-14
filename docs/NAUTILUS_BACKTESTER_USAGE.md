@@ -545,6 +545,14 @@ per-run (no `max_drawdown_pct_haircut` key is emitted).
 
 > The legacy `native_avg_entry_fill_delta` / `native_avg_exit_fill_delta` (raw USD price deltas) are kept for back-compat but are sign-naive — they mix long/short adversity and cancel it out. Prefer the direction-aware bps block. These metrics do **not** apply to Cribado/screening (`SCREENING`) reports, which never claim execution fidelity.
 
+For a native closed leg with multiple recorded fills on one exit order, the
+exported `exit_price` and exit slippage deltas use that order's quantity-weighted
+fill price when its recorded quantity matches the leg. This includes fills sharing
+one timestamp and keeps partial legs separate. Single fills and cases without a
+complete matching fill set retain the existing position-event fallback. Fees and
+realized PnL remain the Nautilus ledger values; the export does not alter fills.
+Haircut and Campaign Monte Carlo consume the exported price for exit notional.
+
 ### trades.json schema
 
 ```json

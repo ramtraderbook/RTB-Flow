@@ -16,6 +16,7 @@ from backend.signals.campaign_static_validation_adapter import validate_static
 from backend_nautilus.api._subprocess_job import JobManager, PROJECT_ROOT
 from backend_nautilus.approval.bounded_job_process import BoundedJobProcessFactory
 from backend_nautilus.approval.bounded_subprocess import BoundedSubprocessRunner
+from backend_nautilus.approval.windows_process import ProcessCleanupError
 from backend_nautilus.approval.bridge import read_verified_staged_yaml, stage_validated_yaml, validate_staging_input
 from backend_nautilus.approval.semantic_reproducer import NautilusReproductionRunner
 from backend_nautilus.approval.contracts import ApprovalError
@@ -84,14 +85,43 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
             BoundedJobProcessFactory(run_timeout_s=override, cleanup_timeout_s=cleanup_timeout_s)
     bounded_runner = BoundedSubprocessRunner(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
     cleanup_proven = [True]
+    active_blocking = {}
 
     def run_bounded(selected_runner, *args, **kwargs):
+        if active_blocking:
+            runs, run_id = active_blocking['runs'], active_blocking['run_id']
+            if active_blocking.get('spawned'):
+                runs.prepare_next_child(run_id, owner_id)
+            def on_spawn(pid):
+                identity = runs.probe.identity(pid)
+                if not identity.alive or identity.created_at is None:
+                    raise ValueError('blocking child identity unavailable')
+                runs.mark_spawned(run_id, owner_id, pid, identity.created_at)
+                active_blocking['spawned'] = True
+            kwargs.update(on_spawn=on_spawn, on_heartbeat=lambda: runs.heartbeat(run_id, owner_id, 60_000))
         cleanup_proven[0] = False
         try:
             result = selected_runner(*args, **kwargs)
-        except subprocess.TimeoutExpired:
-            # The bounded runner raises this only after confirming tree cleanup.
-            cleanup_proven[0] = True
+        except BaseException as exc:
+            # Cleanup errors may be wrapped by a runner or context manager. A dead
+            # wrapper alone is not proof that its descendants are gone.
+            pending, seen, uncertain = [exc], set(), False
+            while pending:
+                current = pending.pop()
+                if current is None or id(current) in seen:
+                    continue
+                seen.add(id(current))
+                uncertain |= isinstance(current, ProcessCleanupError)
+                pending.extend((current.__cause__, current.__context__))
+                pending.extend(getattr(current, 'exceptions', ()))
+            if uncertain:
+                if active_blocking:
+                    runs.mark_cleanup_unconfirmed(run_id, owner_id)
+                if not isinstance(exc, ProcessCleanupError):
+                    raise ProcessCleanupError('owned process cleanup unconfirmed') from exc
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                # The bounded runner raises this only after confirming tree cleanup.
+                cleanup_proven[0] = True
             raise
         cleanup_proven[0] = True
         return result
@@ -275,7 +305,9 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                             return {'status': 'BUSY', 'reason': attempt.reason,
                                     'run_id': (attempt.run or {}).get('run_id'), 'stage': 'optimization'}
 
+                        active_blocking.update(runs=opt_runs, run_id=attempt.run['run_id'])
                         def release(ok):
+                            active_blocking.clear()
                             if not cleanup_proven[0]:
                                 return
                             if ok:
@@ -349,6 +381,7 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                             return {'status': 'BUSY', 'reason': attempt.reason,
                                     'run_id': (attempt.run or {}).get('run_id'), 'stage': stage}
                         claim = attempt
+                        active_blocking.update(runs=runs, run_id=attempt.run['run_id'])
                         return None
                     cleanup_proven[0] = True
                     try:
@@ -369,6 +402,7 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                     # A returned bounded runner has confirmed containment cleanup.
                     # An exception during the runner leaves child absence unknown,
                     # so retain SPAWNING for conservative operator recovery.
+                    active_blocking.clear()
                     if claim and cleanup_proven[0]:
                         if outcome['status'] == 'ADVANCED':
                             runs.complete(claim.run['run_id'], owner_id)
@@ -409,7 +443,6 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                                                    providers=preflight_providers)
                             if not report['ok']:
                                 return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
-                        active_true_wfo = {}
                         def true_wfo_claim(digest):
                             runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
                             attempt = runs.claim(campaign_id, candidate_id, 'true_wfo', digest,
@@ -419,8 +452,9 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                             if not attempt.acquired:
                                 return {'status': 'BUSY', 'reason': attempt.reason,
                                         'run_id': (attempt.run or {}).get('run_id'), 'stage': 'true_wfo'}
-                            active_true_wfo.update(runs=runs, run_id=attempt.run['run_id'])
+                            active_blocking.update(runs=runs, run_id=attempt.run['run_id'])
                             def release(ok):
+                                active_blocking.clear()
                                 if cleanup_proven[0]:
                                     if ok:
                                         runs.complete(attempt.run['run_id'], owner_id)
@@ -429,13 +463,7 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                             return attempt, release
 
                         def true_wfo_runner(*args, **kwargs):
-                            def on_spawn(pid):
-                                runs = active_true_wfo['runs']
-                                identity = runs.probe.identity(pid)
-                                if not identity.alive or identity.created_at is None:
-                                    raise ValueError('true WFO child identity unavailable')
-                                runs.mark_spawned(active_true_wfo['run_id'], owner_id, pid, identity.created_at)
-                            return run_bounded(bounded_runner, *args, **kwargs, on_spawn=on_spawn)
+                            return run_bounded(bounded_runner, *args, **kwargs)
 
                         cleanup_proven[0] = True
                         try:

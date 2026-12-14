@@ -1091,7 +1091,41 @@ class YAMLSignalStrategy(Strategy):
         the ledger auditable without pretending parity is complete.
         """
         exported: List[dict] = []
+        # Index real fills by order identity, not timestamp: several fills can
+        # legitimately share the same exchange timestamp. Never infer prices
+        # from realized PnL or use a position-wide average after a partial.
+        fills_by_order: dict = {}
+        for fill in self.native_order_events:
+            cid = fill.get("client_order_id")
+            if cid is not None and fill.get("event_type") == "order_filled":
+                fills_by_order.setdefault(str(cid), []).append(fill)
         for trade in self.native_trade_history:
+            exit_price = trade.get("exit_price")
+            fill_price = trade.get("exit_fill_price") or exit_price
+            cid = trade.get("exit_client_order_id")
+            fills = fills_by_order.get(str(cid), []) if cid is not None else []
+            if (trade.get("status") == "CLOSED" and len(fills) > 1
+                    and trade.get("exit_source") in ("nautilus_position_closed", "nautilus_position_changed", "nautilus_deferred_partial_before_full_close")):
+                quantities = [self._native_float(f.get("quantity")) for f in fills]
+                prices = [self._native_float(f.get("price")) for f in fills]
+                leg_qty = self._native_float(trade.get("entry_quantity"))
+                if (math.isfinite(leg_qty) and leg_qty > 0
+                        and all(math.isfinite(q) and q > 0 for q in quantities)
+                        and all(math.isfinite(p) and p > 0 for p in prices)
+                        and any(p != prices[0] for p in prices[1:])):
+                    try:
+                        total = math.fsum(quantities)
+                        notionals = [p * q for p, q in zip(prices, quantities)]
+                        if (math.isfinite(total) and total > 0
+                                and math.isclose(total, leg_qty, rel_tol=1e-9, abs_tol=1e-12)
+                                and all(math.isfinite(n) and n > 0 for n in notionals)):
+                            notional = math.fsum(notionals)
+                            if math.isfinite(notional) and notional > 0:
+                                vwap = notional / total
+                                if math.isfinite(vwap) and vwap > 0:
+                                    exit_price = fill_price = vwap
+                    except OverflowError:
+                        pass  # Untrusted fills retain the position-event fallback.
             entry_time = trade.get("entry_time")
             exit_time = trade.get("exit_time")
             duration = None
@@ -1121,10 +1155,10 @@ class YAMLSignalStrategy(Strategy):
                     "exit_decision_ms": (int(trade.get("exit_intended_time") if trade.get("exit_intended_time") is not None else trade["eod_exit_decision_ms"])
                                          if trade.get("exit_reason") in ("max_hold_time", "exit_condition", "context_invalidation", "tape_exhaustion", "end_of_data_force_close", "END_OF_DATA")
                                          and (trade.get("exit_intended_time") is not None or trade.get("eod_exit_decision_ms") is not None) else None),
-                    "exit_price": trade.get("exit_price"),
+                    "exit_price": exit_price,
                     "exit_intended_price": trade.get("exit_intended_price"),
                     "exit_fill_delta": self._native_price_delta(
-                        trade.get("exit_fill_price") or trade.get("exit_price"),
+                        fill_price,
                         trade.get("exit_intended_price"),
                     ),
                     # FIX H (audit honesty): also surface the true SIGNAL LEVEL
@@ -1136,7 +1170,7 @@ class YAMLSignalStrategy(Strategy):
                     # Position.realized_pnl above, untouched).
                     "exit_signal_price": trade.get("exit_signal_price"),
                     "exit_signal_fill_delta": self._native_price_delta(
-                        trade.get("exit_fill_price") or trade.get("exit_price"),
+                        fill_price,
                         trade.get("exit_signal_price"),
                     ),
                     "exit_reason": trade.get("exit_reason") or trade.get("exit_source"),
