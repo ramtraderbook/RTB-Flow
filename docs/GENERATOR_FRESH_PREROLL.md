@@ -61,4 +61,7 @@ a missing OI day demotes the result to `EXPERIMENTAL`, which Fresh verification
 rejects because it is not `VALIDATED`. This filename check is not proof of readable
 contents or actual consumption. Admission checks all 21 days (14 pre-roll plus the
 7-day holdout), requiring both OI and aggTrades filenames; missing inputs are
-reported before admission. Filename presence does not establish readability.
+reported before admission even when OI indicators are excluded from the LLM
+catalog. The default macro entry gate still consumes OI-derived market context,
+so catalog exclusion does not eliminate Replay's OI dependency. Filename
+presence does not establish readability.

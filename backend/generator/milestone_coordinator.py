@@ -141,7 +141,15 @@ class MilestoneCoordinator:
                 attempt = await self._storage.get_active_validation_attempt(run_id)
                 if not isinstance(attempt, dict):
                     return milestone
-                recovered = await _resolve(self._recovery(attempt))
+                try:
+                    recovered = await _resolve(self._recovery(attempt))
+                except Exception as exc:
+                    if type(exc).__name__ in {"FreshReplayInterrupted", "FreshDispatchOrphaned"}:
+                        await self._storage.interrupt_validation_attempt(
+                            attempt, {"interrupted": True, "message": str(exc)}
+                        )
+                        return (await self._storage.get_milestone(run_id)) or {}
+                    raise
                 if recovered is None:
                     return milestone
                 claimed = await self._storage.claim_active_validation_dispatch(

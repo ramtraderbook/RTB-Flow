@@ -1417,13 +1417,13 @@ async def test_stale_evidence_does_not_claim_dispatching_attempt():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("completed", [False, True])
-async def test_stale_dispatch_recovers_existing_artifacts(prepared_storage, monkeypatch, completed):
+@pytest.mark.parametrize("completed,dead", [(False, False), (True, False), (False, True)])
+async def test_stale_dispatch_recovers_existing_artifacts(prepared_storage, monkeypatch, completed, dead):
     from backend_nautilus.api import backtest_routes, fresh_run_artifacts as artifacts
 
     storage, _, tmp_path = prepared_storage
     monkeypatch.setattr(backtest_routes, "_RESULTS_DIR", tmp_path)
-    monkeypatch.setattr(artifacts, "_pid_is_alive", lambda *args, **kwargs: artifacts.ProcessLiveness.ALIVE)
+    monkeypatch.setattr(artifacts, "_pid_is_alive", lambda *args, **kwargs: artifacts.ProcessLiveness.DEAD if dead else artifacts.ProcessLiveness.ALIVE)
     await MilestoneCoordinator(storage, launcher=None, verifier=None).tick("milestone_run")
     async def spawned(binding, yaml_content):
         run_id = f"naut_{binding['dispatch_id']}"
@@ -1447,8 +1447,14 @@ async def test_stale_dispatch_recovers_existing_artifacts(prepared_storage, monk
     verifier = MagicMock(return_value=None)
     restarted = MilestoneCoordinator(storage, launcher=launcher, verifier=verifier,
         recovery=recover_fresh_attempt, fresh_ready=lambda: False, dispatch_lease_seconds=0)
-    assert (await restarted.tick("milestone_run"))["state"] == "VALIDATING"
+    state = await restarted.tick("milestone_run")
     attempts = await storage.get_validation_attempts("milestone_run")
+    if dead:
+        assert state["state"] == "SHORTLISTED"
+        assert len(attempts) == 1 and attempts[0]["status"] == "INTERRUPTED"
+        launcher.assert_not_awaited()
+        return
+    assert state["state"] == "VALIDATING"
     assert len(attempts) == 1 and attempts[0]["status"] == "RUNNING"
     assert (await restarted.tick("milestone_run"))["state"] == "VALIDATING"
     assert verifier.call_count == int(completed)

@@ -7,6 +7,11 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def disable_fidelity_auto_refresh(monkeypatch):
+    monkeypatch.setenv('RTB_LAB_FIDELITY_AUTO_REFRESH', '0')
+
+
 @pytest.fixture
 def lab(monkeypatch, tmp_path):
     monkeypatch.setenv('RTB_LAB_SUPERVISOR_LOGS_DIR', str(tmp_path))

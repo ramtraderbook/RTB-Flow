@@ -19,13 +19,14 @@ async def test_slow_coverage_keeps_health_responsive_and_guards_admission(monkey
     entered, release = threading.Event(), threading.Event()
     def coverage(*args, **kwargs):
         entered.set()
-        release.wait(1)
+        release.wait(10)
         if fails:
             raise HTTPException(400, detail={'error': 'NAUTILUS_CACHE_COVERAGE_INCOMPLETE'})
 
     storage = MagicMock()
     storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     storage.get_running_batch_run = AsyncMock(return_value=None)
+    storage.get_milestone = AsyncMock(return_value=None)
     storage.find_idempotent_request = AsyncMock(return_value=('reserved', 'request') if lane == 'staged' else None)
     existing = MagicMock(status='staged', catalog_snapshot={}, holdout_window=None)
     storage.get_llm_run_config = AsyncMock(return_value=existing)
@@ -53,6 +54,11 @@ async def test_slow_coverage_keeps_health_responsive_and_guards_admission(monkey
     seed_holdout_oi(monkeypatch, oi.parent.parent, '2026-03-31')
     if lane == 'milestone_relative':
         monkeypatch.setattr(backtest_routes, '_DATA_DIR', Path('relative-data'))
+    loop_thread = threading.get_ident()
+    def assert_feed_off_loop(*args, **kwargs):
+        assert threading.get_ident() != loop_thread, 'feed scan blocked the event loop'
+        return {}
+    monkeypatch.setattr(routes, '_feed_exclusions', assert_feed_off_loop)
     engine = MagicMock(data_dir=str(tmp_path))
     process = MagicMock(pid=1234)
     process.poll.return_value = None
@@ -85,8 +91,7 @@ async def test_slow_coverage_keeps_health_responsive_and_guards_admission(monkey
     url = '/api/generator/llm/milestones' if lane in ('milestone', 'milestone_relative') else '/api/generator/llm/runs'
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
         first = asyncio.create_task(client.post(url, json=payload))
-        await asyncio.sleep(.05)
-        assert entered.is_set()
+        assert await asyncio.to_thread(entered.wait, 5), 'cache coverage did not start'
         health_response = await client.get('/health')
         responsive = not first.done()
         second = asyncio.create_task(client.post('/api/generator/llm/runs', json={
