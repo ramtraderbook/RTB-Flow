@@ -34,6 +34,7 @@ export default function ResultsSummary({ mode, status, run, funnel }: Props) {
     const missing = 'Sin datos · requiere backend'
     const actualWindow = data.config ?? data
     const window = windowLabel(actualWindow)
+    const inconsistent = iterations != null && iterations > 0 && (max == null || max < iterations)
     const filters = data.config
     const filterNames: [string, string][] = [['min_profit_factor', 'MIN PF'], ['max_drawdown_pct', 'MAX DD'], ['min_trades', 'MIN TRADES'], ['min_win_rate', 'MIN WR'], ['max_consecutive_losses', 'MAX CONSEC'], ['max_stagnation_pct', 'MAX STAG'], ['min_avg_trade_pnl', 'MIN AVG PNL'], ['min_payout_ratio', 'MIN PAYOUT']]
     const entries = filterNames.filter(([key]) => typeof filters?.[key] === 'number' && Number.isFinite(filters[key]))
@@ -42,8 +43,8 @@ export default function ResultsSummary({ mode, status, run, funnel }: Props) {
       {entries.length > 0 && <p>Replay · {entries.map(([key, label]) => `${label}: ${formatNumber(filters[key], 2)}`).join(' · ')}</p>}
       <div className="auto-results-summary-strip">
         <div><span>Run ID</span><strong>{data.run_id ?? missing}</strong></div>
-        <div><span>Estado</span><strong>{status ?? data.status ?? missing}</strong></div>
-        <div><span>Estrategias</span><strong>{iterations == null && max == null ? missing : `${iterations ?? '—'} / ${max ?? '—'}`}</strong>{candidates != null && <small>{candidates} pasaron</small>}</div>
+        <div><span>Estado</span><strong>{status || data.status ? resolved.label : missing}</strong></div>
+        <div><span>Estrategias</span><strong>{inconsistent ? `${iterations} testeadas` : iterations == null && max == null ? missing : `${iterations ?? '—'} / ${max ?? '—'}`}</strong>{inconsistent && <small>Generadas: {max == null || max === 0 ? missing : max}</small>}{candidates != null && <small>{candidates} pasaron</small>}</div>
         <div><span>Ventana</span><strong>{window === 'no disponible' ? missing : window}</strong></div>
         <div><span>Duración</span><strong>{elapsed == null ? missing : formatElapsed(elapsed)}</strong></div>
       </div>

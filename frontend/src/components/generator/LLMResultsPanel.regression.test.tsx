@@ -9,6 +9,15 @@ const ok = (data: unknown) => ({ ok: true, status: 200, json: async () => data }
 
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
+it('hides live controls for a failed run', () => {
+  useGeneratorStore.setState({ ...initial, runId: 'old', runType: 'llm', status: 'error', loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok([])))
+  render(<LLMResultsPanel section="live" />)
+  const strip = screen.getByRole('region', { name: 'Estado de la corrida' })
+  expect(within(strip).queryByRole('button', { name: 'Detener' })).not.toBeInTheDocument()
+  expect(within(strip).queryByRole('button', { name: 'Pausar' })).not.toBeInTheDocument()
+})
+
 it('lists all eligible iterations independently of top five and financial scores', async () => {
   const iterations = Array.from({ length: 6 }, (_, index) => ({ id: index + 1, run_id: 'classic-1', iteration: index + 1, strategy_id: index + 101, passes_filters: 1, outcome: 'pass', strategy_name: `Candidate ${index + 1}`, profit_factor: index, fitness_score: index }))
   useGeneratorStore.setState({ ...initial, runId: 'classic-1', runType: 'llm', status: 'completed', llmIterations: [...iterations, { id: 10, run_id: 'other', iteration: 0, strategy_id: 999, passes_filters: 1, outcome: 'pass', strategy_name: 'Other run' }, { id: 11, run_id: 'classic-1', iteration: 7, strategy_id: null, passes_filters: 0, outcome: 'rejected', strategy_name: 'Draft' }], llmTopResults: iterations.slice(1).reverse(), loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)

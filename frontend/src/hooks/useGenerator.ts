@@ -664,8 +664,13 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       }
     } catch (_) { /* ignore */ }
 
+    // An inactive milestone cannot displace an AUTO selection, but general status
+    // may still have fresh progress for that selection.
+    const current = get()
+    const preserveAuto = !backendActive && current.runType === 'auto' && !!current.runId
+
     const backendIsMilestone = String(backendStatus).startsWith('milestone:')
-    if (backendRunId && backendIsMilestone) {
+    if (backendRunId && backendIsMilestone && !preserveAuto) {
       const milestoneState = backendMilestoneState || String(backendStatus).slice('milestone:'.length)
       const completed = ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE'].includes(milestoneState)
       if (backendActive) { try { localStorage.setItem(LS_KEY, backendRunId) } catch (_) { /* ignore */ } }
@@ -707,9 +712,17 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
 
     // 4. Fallback: consultar status general (para runs auto/manual activos)
     try {
+      const beforeStatus = get()
       const res = await fetch(`${API}/status`)
       if (!res.ok) return
       const data = await res.json()
+      const now = get()
+      if (now.runType === 'auto' && now.runId) {
+        // Ignore responses initiated before this selection or superseded by progress.
+        if (beforeStatus.runId !== now.runId || beforeStatus.runType !== 'auto' ||
+            beforeStatus.progress !== now.progress || data.progress?.run_id !== now.runId ||
+            !['running', 'backtesting', 'paused', 'generating'].includes(data.status)) return
+      }
       const ACTIVE_STATUSES = ['running', 'backtesting', 'paused', 'generating']
       if (ACTIVE_STATUSES.includes(data.status) && data.progress) {
         const p = data.progress

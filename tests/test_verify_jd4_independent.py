@@ -1,6 +1,7 @@
 """Independent S1/S2/S6, JD4 fix-line probes; synthetic IO and mocked spawn only."""
 import asyncio
 import json
+import os
 import threading
 from unittest.mock import AsyncMock, MagicMock
 import pytest
@@ -77,6 +78,45 @@ def test_restart_reuses_bound_fresh_artifacts(launches, monkeypatch, tmp_path, c
     result = asyncio.run(r.run_backtest(body, Response()))
     assert result == {"run_id": rid, "status": "running", "recovered": True,
                       "fresh_artifact_dir": str(directory)}
+    assert hashes(tmp_path) == before
+    spawn.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process API")
+@pytest.mark.parametrize("outcome", ["denied", "invalid", "completion"])
+def test_active_launcher_probes_manifest_child(launches, monkeypatch, tmp_path, outcome):
+    _, spawn = launches
+    body = fresh_body("9")
+    rid = "naut_" + body.expected_binding["dispatch_id"]
+    child_pid = 123456
+    directory = f.prepare_fresh_artifacts(
+        result_root=tmp_path / "fresh-artifacts", nautilus_run_id=rid,
+        expected_binding=body.expected_binding, yaml_content=body.yaml_content,
+        argv=["synthetic"], process_identity={"pid": child_pid, "started_at_ns": 1},
+    )
+    if outcome == "completion":
+        f.finalize_fresh_artifacts(directory, status="done", metrics={}, fidelity_gate={},
+                                   process_identity={"pid": child_pid, "started_at_ns": 1})
+    active = MagicMock()
+    active.proc.pid = child_pid + 1
+    active.to_status_dict.return_value = {"run_id": rid, "status": "running"}
+    r._RUNS[rid] = active
+    opened = []
+    def open_process(pid):
+        opened.append(pid)
+        return None, 87 if outcome == "invalid" else 5
+    monkeypatch.setattr(f, "_open_windows_process", open_process)
+    before = hashes(tmp_path)
+    if outcome == "invalid":
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(r.run_backtest(body, Response()))
+        assert error.value.status_code == 409
+        assert error.value.detail == "Fresh dispatch process is no longer active and has no completion artifact"
+    else:
+        assert asyncio.run(r.run_backtest(body, Response())) == {
+            "run_id": rid, "status": "running", "fresh_artifact_dir": str(directory),
+        }
+    assert opened == ([] if outcome == "completion" else [child_pid])
     assert hashes(tmp_path) == before
     spawn.assert_not_called()
 

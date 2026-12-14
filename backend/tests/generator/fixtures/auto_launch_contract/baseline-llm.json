@@ -1,0 +1,74 @@
+{
+  "id_prefix": "llm_",
+  "list": {
+    "backtest_mode": "precise",
+    "best_fitness": 0.625,
+    "date_from": "2026-09-01",
+    "date_to": "2026-09-30",
+    "direction": "BOTH",
+    "elapsed_seconds": 87.29,
+    "failed_count": 8,
+    "id": 1,
+    "mode": "manual",
+    "passed_count": 2,
+    "run_id": "<run>",
+    "run_type": "llm",
+    "source": "web",
+    "status": "completed",
+    "total_failed": 8,
+    "total_generated": 13,
+    "total_passed": 2,
+    "total_tested": 10
+  },
+  "row": {
+    "backtest_mode": "precise",
+    "date_from": "2026-09-01",
+    "date_to": "2026-09-30",
+    "mode": "manual",
+    "run_type": "llm",
+    "total_failed": 0,
+    "total_passed": 0,
+    "total_tested": 0
+  },
+  "screening_config": {
+    "effective_fitness_targets": {
+      "max_consec_loss": 15,
+      "max_dd": 15.0,
+      "max_stagnation": 30.0,
+      "min_avg_pnl": 0.0,
+      "min_avg_pnl_enabled": true,
+      "min_payout": 0.0,
+      "min_pf": 1.0,
+      "min_trades": 10,
+      "min_win_rate": 40.0
+    },
+    "fitness_targets": {
+      "target_passed": 1
+    },
+    "use_nautilus": true
+  },
+  "status": {
+    "progress": {
+      "current_strategy": "",
+      "elapsed_seconds": 0.0,
+      "estimated_remaining_seconds": 0,
+      "failed": 0,
+      "passed": 0,
+      "run_id": "<run>",
+      "run_type": "llm",
+      "status": "in_progress",
+      "tested": 0,
+      "total_strategies": 0
+    },
+    "status": "running"
+  },
+  "ws": {
+    "best_fitness": 0.625,
+    "failed": 8,
+    "passed": 2,
+    "run_id": "<run>",
+    "run_type": "llm",
+    "status": "completed",
+    "stop_reason": null
+  }
+}

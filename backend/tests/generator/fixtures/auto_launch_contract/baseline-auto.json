@@ -1,0 +1,134 @@
+{
+  "id_prefix": "gen_",
+  "list": {
+    "backtest_mode": "precise",
+    "best_fitness": 0.625,
+    "date_from": "2026-09-01",
+    "date_to": "2026-09-30",
+    "direction": null,
+    "elapsed_seconds": 87.29,
+    "failed_count": 8,
+    "id": 1,
+    "mode": "manual",
+    "passed_count": 2,
+    "run_id": "<run>",
+    "run_type": "manual",
+    "source": "web",
+    "status": "completed",
+    "total_failed": 8,
+    "total_generated": 13,
+    "total_passed": 2,
+    "total_tested": 10
+  },
+  "row": {
+    "backtest_mode": "precise",
+    "date_from": "2026-09-01",
+    "date_to": "2026-09-30",
+    "mode": "manual",
+    "run_type": "manual",
+    "total_failed": 0,
+    "total_passed": 0,
+    "total_tested": 0
+  },
+  "screening_config": {
+    "cache_mode": "nautilus_native",
+    "cache_source": "nautilus_native",
+    "combinator": {
+      "allowed_market_modes": [
+        "TRENDING_BULLISH",
+        "RANGE"
+      ],
+      "backtest_mode": "precise",
+      "base_pct": 1.0,
+      "direction": "LONG",
+      "fixed_usd_amount": 250.0,
+      "max_hold_range": [
+        1200,
+        3600
+      ],
+      "max_pct": 2.5,
+      "max_strategies": 10,
+      "modules": [
+        "orderflow",
+        "depth",
+        "general"
+      ],
+      "num_indicators": [
+        2,
+        3
+      ],
+      "per_extra_optional": 0.25,
+      "sizing_mode": "convergence",
+      "sl_range": [
+        0.3,
+        0.8
+      ],
+      "sl_step": 0.1,
+      "timeframes": [
+        "5m",
+        "15m"
+      ],
+      "tp1_range": [
+        1.0,
+        2.0
+      ],
+      "tp2_range": [
+        2.0,
+        3.5
+      ],
+      "tp_type": "rr_ratio",
+      "trailing_enabled": true,
+      "trailing_type": "structure"
+    },
+    "fees_pct": 0.055,
+    "generated_strategies": [
+      {
+        "name": "Fixture",
+        "yaml": "direction: LONG\nname: Fixture\n"
+      }
+    ],
+    "max_consecutive_losses": 15,
+    "max_drawdown_pct": 15.0,
+    "max_stagnation_pct": 30.0,
+    "min_avg_trade_pnl": 0.0,
+    "min_avg_trade_pnl_enabled": true,
+    "min_profit_factor": 1.0,
+    "min_trades": 10,
+    "min_win_rate": 40.0,
+    "mode": "auto",
+    "result_class": "SCREENING",
+    "result_usage": "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED",
+    "screening_gates": {
+      "enabled": true,
+      "financial_prefilter": true,
+      "min_trades": 10
+    }
+  },
+  "status": {
+    "progress": {
+      "current_strategy": "",
+      "elapsed_seconds": 0.0,
+      "estimated_remaining_seconds": 0,
+      "failed": 0,
+      "passed": 0,
+      "run_id": "<run>",
+      "run_type": "auto",
+      "status": "pending",
+      "tested": 0,
+      "total_strategies": 0
+    },
+    "status": "running"
+  },
+  "ws": {
+    "current_strategy": "",
+    "elapsed_seconds": 87.29,
+    "estimated_remaining_seconds": 0,
+    "failed": 8,
+    "passed": 2,
+    "run_id": "<run>",
+    "run_type": "auto",
+    "status": "completed",
+    "tested": 10,
+    "total_strategies": 13
+  }
+}

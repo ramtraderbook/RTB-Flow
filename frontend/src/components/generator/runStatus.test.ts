@@ -24,6 +24,9 @@ describe('resolveRunStatus', () => {
     [{ status: 'completed', milestone_state: 'COMPLETED_NO_VALIDATED_CANDIDATE', active: false }, 'Sin candidata validada', 'warning'],
     [{ status: 'failed', milestone_state: 'FAILED', active: false }, 'Fallida', 'negative'],
     [{ status: 'paused', active: true }, 'Pausada', 'warning'],
+    ...['pending', 'in_progress', 'running', 'backtesting'].map(status => [{ status, run_type: 'auto' }, 'Generando', 'info'] as const),
+    [{ status: 'completed', run_type: 'auto' }, 'Completada', 'positive'],
+    [{ status: 'error', run_type: 'manual' }, 'Fallida', 'negative'],
     [{ status: 'generating', active: false }, 'Detenida', 'warning'],
     [{ status: 'completed', milestone_state: 'FUTURE_STATE', active: false }, 'Desconocido', 'neutral'],
   ] as const)('maps %o', (input, label, tone) => {

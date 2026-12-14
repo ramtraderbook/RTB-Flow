@@ -4,10 +4,11 @@ import { playGeneratorDoneSound } from '../../utils/generatorSound'
 import { formatNumber } from '../../utils/format'
 import './ProgressPanel.css'
 import HelpPopover from './HelpPopover'
+import { resolveRunStatus } from './runStatus'
 
 // ── Constantes de estado ──────────────────────────────────────────────────────
 
-const ACTIVE_STATES = new Set(['started', 'generating', 'backtesting'])
+const ACTIVE_STATES = new Set(['started', 'pending', 'in_progress', 'running', 'generating', 'backtesting'])
 const ALERT_STATES = new Set(['completed', 'failed', 'error'])
 
 const STATUS_COLOR = {
@@ -213,7 +214,7 @@ function Led({ color, pulse = false }) {
 }
 
 // Badge de estado
-function StatusBadge({ status }) {
+function StatusBadge({ status, localized = false }) {
   return (
     <div style={{
       padding: '2px 10px',
@@ -224,7 +225,7 @@ function StatusBadge({ status }) {
       background: STATUS_BG[status] || 'var(--color-panel-alt)',
       color: STATUS_COLOR[status] || 'var(--color-neutral)',
     }}>
-      {STATUS_LABEL[status] || status.toUpperCase()}
+      {localized ? resolveRunStatus({ status }).label : STATUS_LABEL[status] || status.toUpperCase()}
     </div>
   )
 }
@@ -381,10 +382,10 @@ function ManualPanel({ status, progress, elapsed }) {
   const p = progress || {}
   const phase = detectManualPhase(status, p.current_strategy)
 
-  const total  = p.total_strategies || 1
-  const tested = p.tested  || 0
-  const passed = p.passed  || 0
-  const failed = p.failed  || 0
+  const total  = p.total_strategies ?? p.total_tested ?? 1
+  const tested = p.tested ?? p.total_tested ?? 0
+  const passed = p.passed ?? p.total_passed ?? 0
+  const failed = p.failed ?? p.total_failed ?? 0
   const pct    = total > 0 ? Math.round((tested / total) * 100) : (status === 'completed' ? 100 : 0)
 
   // Mensaje de actividad según fase
@@ -642,29 +643,29 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
   const tested = p.tested ?? null
   const passed = p.passed ?? null
   const failed = p.failed ?? null
-  const pct = total != null && tested != null && total > 0 ? Math.round(tested / total * 100) : null
+  const inconsistent = tested != null && tested > 0 && (total == null || total < tested)
+  const pct = !inconsistent && total != null && tested != null && total > 0 ? Math.round(tested / total * 100) : null
   const terminal = status === 'completed' || status === 'stopped'
   const rows = terminal && selectedRunId === runId ? allResults : []
   const phase = status === 'backtesting' || tested > 0 ? 1 : 0
   const labels = ['Generando estrategias', 'Backtesting', 'Ranking / fitness']
   const fmt = (v: any, digits = 2) => v == null ? '—' : formatNumber(v, digits)
-  const configLabels = ['Universo', 'Dirección', 'Timeframes', 'Modos de mercado', 'Salidas', 'Tamaño de posición', 'Ventana y capital', 'Filtros de fitness']
+  const configLabels = ['Universo', 'Dirección', 'Timeframes', 'Modos de mercado', 'Salidas', 'Tamaño de posición', 'Ventana y capital', 'Modo de backtest', 'Filtros de fitness']
   return <div className="auto-live">
     <section className="auto-live-panel auto-live-header" aria-label="Estado de la corrida">
-      <strong>GENERADOR AUTO</strong><span>{runId}</span><StatusBadge status={status} />
+      <strong>GENERADOR AUTO</strong><span>{runId}</span><StatusBadge status={status} localized />
       <span>Transcurrido: {fmtSeconds(elapsed)}</span>
       {active && <div className="auto-live-controls">
-        <button type="button" disabled title="Pausar no está disponible para AUTO">Pausar</button>
-        <button type="button" disabled title="Reanudar no está disponible para AUTO">Reanudar</button>
         <button type="button" onClick={stopRun}>Detener</button>
       </div>}
     </section>
     <section className="auto-live-panel">
       <div className="auto-live-title"><strong>Etapas de la búsqueda</strong><span>Estado inferido<HelpPopover label="Ayuda: Estado inferido">Estado inferido del progreso recibido</HelpPopover></span><span>Último evento: Sin datos · requiere backend</span></div>
       <div className="auto-live-hero">
-        <div><span>Progreso · testeadas / generadas</span><div className="auto-live-count">{tested == null ? '—' : fmtNum(tested)} de {total == null ? '—' : fmtNum(total)} estrategias · {pct == null ? '—' : fmtNum(pct) + '%'}</div>
+        <div><span>Progreso · testeadas / generadas</span><div className="auto-live-count">{inconsistent ? `${fmtNum(tested)} testeadas` : `${tested == null ? '—' : fmtNum(tested)} de ${total == null ? '—' : fmtNum(total)} estrategias · ${pct == null ? '—' : fmtNum(pct) + '%'}`}</div>
+          {inconsistent && <p>Generadas: {total == null || total === 0 ? 'Sin datos · requiere backend' : fmtNum(total)}</p>}
           <div className="auto-live-bar" role="progressbar" aria-label="Estrategias testeadas" aria-valuemin={0} aria-valuemax={total != null && total > 0 ? total : 1} aria-valuenow={pct == null ? undefined : Math.min(tested, total)}><div style={{ width: `${Math.min(100, Math.max(0, pct ?? 0))}%` }} /></div>
-          <p>{active ? (p.current_strategy ? `Testeando: ${p.current_strategy}` : status === 'generating' && !total ? 'Generando combinaciones de estrategias...' : 'Preparando backtest...') : status === 'completed' ? `${passed ?? '—'} de ${total ?? '—'} estrategias pasaron los filtros` : status === 'stopped' ? 'Run detenido manualmente' : ''}</p>
+          <p>{active ? (p.current_strategy ? `Testeando: ${p.current_strategy}` : status === 'generating' && !total ? 'Generando combinaciones de estrategias...' : 'Preparando backtest...') : status === 'completed' ? `${passed ?? '—'} de ${tested ?? '—'} testeadas pasaron los filtros` : status === 'stopped' ? 'Run detenido manualmente' : ''}</p>
           {active && p.estimated_remaining_seconds > 0 && <p>~{fmtSeconds(p.estimated_remaining_seconds)} restantes</p>}
           <div className="auto-live-breakdown"><div>Pasaron <strong>{passed == null ? '—' : fmtNum(passed)}</strong></div><div>Fallaron <strong>{failed == null ? '—' : fmtNum(failed)}</strong></div></div>
         </div>
@@ -672,10 +673,10 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
       </div>
       {p.error_message && <ErrorBox msg={p.error_message} />}
     </section>
-    <section className="auto-live-panel"><div className="auto-live-title"><strong>Configuración de esta corrida</strong><span>Solo lectura</span></div><div className="auto-live-config">{configLabels.map(label => <div key={label}><span>{label}</span><small>Sin datos · requiere backend</small></div>)}</div></section>
+    <section className="auto-live-panel"><div className="auto-live-title"><strong>Configuración de esta corrida</strong><span>Solo lectura</span></div><div className="auto-live-config">{configLabels.map(label => <div key={label}><span>{label}</span><small>{label === 'Ventana y capital' && (p.date_from || p.date_to) ? `${p.date_from || '—'} → ${p.date_to || '—'}` : label === 'Modo de backtest' && p.backtest_mode ? p.backtest_mode : 'Sin datos · requiere backend'}</small></div>)}</div></section>
     <section className="auto-live-panel auto-live-results"><div className="auto-live-title"><strong>Estrategias evaluadas</strong><span>Cribado aprox. · no es aprobación · Replay Nautilus separado</span>{terminal && <a href="?tab=results" onClick={event => { const tab = document.getElementById('gen-tab-results'); if (tab) { event.preventDefault(); tab.click() } }}>Ver en Resultados →</a>}</div>
-      <div className="auto-live-scroll"><table><thead><tr>{['Estrategia', 'Dirección', 'PF aprox.', 'WR aprox.', 'Max DD aprox.', 'Trades aprox.', 'Ret/DD aprox.', 'Stag aprox.', 'Fitness aprox.'].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>
-        {rows.length ? rows.map((row: any, i: number) => { const screening = row.result_class === 'SCREENING' || row.used_cache === true || row.used_cache === 1; const metric = (value: any, digits = 2) => screening ? fmt(value, digits) : '—'; return <tr key={row.strategy_id || i}><td>{row.strategy_name || '—'}</td><td>{row.direction || '—'}</td><td>{metric(row.profit_factor)}</td><td>{metric(row.win_rate, 1)}</td><td>{metric(row.max_drawdown_pct, 1)}</td><td>{metric(row.total_trades, 0)}</td><td>{metric(row.ret_dd_ratio)}</td><td>{metric(row.stagnation_pct, 1)}</td><td>{metric(row.fitness_score, 3)}</td></tr> }) : <tr><td colSpan={9} className="auto-live-empty">{active ? 'Los resultados se cargan al terminar la corrida' : 'Sin resultados disponibles'}</td></tr>}
+      <div className="auto-live-scroll"><table style={{ fontFamily: 'system-ui, sans-serif', fontSize: 13 }}><thead><tr>{['Estrategia', 'Dirección', 'PF aprox.', 'WR aprox.', 'Max DD aprox.', 'Trades aprox.', 'Ret/DD aprox.', 'Stag aprox.', 'Fitness aprox.'].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>
+        {rows.length ? rows.map((row: any, i: number) => { const screening = row.result_class === 'SCREENING' || row.used_cache === true || row.used_cache === 1; const metric = (value: any, digits = 2) => screening ? fmt(value, digits) : '—'; const noTrades = screening && (row.total_trades == null || row.total_trades === 0); const tradeMetric = (value: any, digits = 2) => noTrades ? <span title="sin trades" aria-label="sin trades">—</span> : metric(value, digits); return <tr key={row.strategy_id || i}><td>{row.strategy_name || '—'}</td><td>{row.direction || '—'}</td><td>{tradeMetric(row.profit_factor)}</td><td>{tradeMetric(row.win_rate, 1)}</td><td>{tradeMetric(row.max_drawdown_pct, 1)}</td><td>{metric(row.total_trades, 0)}</td><td>{tradeMetric(row.ret_dd_ratio)}</td><td>{tradeMetric(row.stagnation_pct, 1)}</td><td>{metric(row.fitness_score, 3)}</td></tr> }) : <tr><td colSpan={9} className="auto-live-empty">{active ? 'Los resultados se cargan al terminar la corrida' : 'Sin resultados disponibles'}</td></tr>}
       </tbody></table></div>
     </section>
     <p className="auto-live-requires">Historial de eventos: Sin datos · requiere backend<HelpPopover label="Ayuda: Historial de eventos">Historial de eventos · heartbeat · duración de etapas: Sin datos · requiere backend</HelpPopover></p>{children}
@@ -913,8 +914,8 @@ export default function ProgressPanel({ children = null, terminalElapsedSeconds 
   }, [status, runId, notificationSoundEnabled])
 
   const backendElapsed = progress?.elapsed_seconds || 0
-  const elapsed = !ACTIVE_STATES.has(status) && status !== 'paused' && terminalElapsedSeconds != null
-    ? Math.round(terminalElapsedSeconds)
+  const elapsed = !ACTIVE_STATES.has(status) && status !== 'paused'
+    ? Math.round(terminalElapsedSeconds ?? progress?.elapsed_seconds ?? 0)
     : Math.round(backendElapsed > localElapsed ? backendElapsed : localElapsed)
 
   // No mostrar nada si está idle y sin datos
