@@ -161,6 +161,12 @@ class TradeSimulator:
         self.current_drawdown_pct = 0.0
         self.position_open = False
         self.current_price: float = 0.0
+        from backend_nautilus.data.catalog_helpers import min_notional_usdt
+        self.min_notional_rejections = {
+            "count": 0,
+            "min_notional_usdt": min_notional_usdt(),
+            "max_attempted_notional_usdt": None,
+        }
 
         # Notional remanente — se reduce con cierres parciales.
         # Inicializado en _open_position(), reducido en _partial_close().
@@ -414,6 +420,11 @@ class TradeSimulator:
         from backend_nautilus.data.catalog_helpers import min_notional_usdt
         min_notional = min_notional_usdt()
         if min_notional > 0.0 and notional < min_notional:
+            evidence = self.min_notional_rejections
+            evidence["count"] += 1
+            evidence["min_notional_usdt"] = min_notional
+            previous_max = evidence["max_attempted_notional_usdt"]
+            evidence["max_attempted_notional_usdt"] = max(previous_max, notional) if previous_max is not None else notional
             self.logger.warning(
                 "SKIP entry %s: notional %.2f USDT < min_notional %.2f USDT "
                 "(venue would reject; no trade opened)",

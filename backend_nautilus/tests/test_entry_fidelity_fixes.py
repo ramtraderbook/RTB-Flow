@@ -322,6 +322,18 @@ def test_b1_native_entry_at_or_above_min_notional_passes() -> None:
     assert strat.submit_order.called
 
 
+def test_min_notional_rejection_evidence_compat() -> None:
+    cfg = BacktestConfig(strategy_file="", initial_capital=1_000.0, leverage=1)
+    sim = TradeSimulator(cfg)
+    sig = SimpleNamespace(type="LONG", strategy_name="s", position_size_pct=5.0, convergence_score=0, market_mode="")
+    assert sim.on_signal(sig, 100_000.0, 1000) is None
+    assert sim.trade_history == [] and sim.trade_counter == 0 and not sim.position_open
+    assert sim.min_notional_rejections == {"count": 1, "min_notional_usdt": 100.0, "max_attempted_notional_usdt": 50.0}
+    sig.position_size_pct = 4.0
+    assert sim.on_signal(sig, 100_000.0, 2000) is None
+    assert sim.min_notional_rejections == {"count": 2, "min_notional_usdt": 100.0, "max_attempted_notional_usdt": 50.0}
+
+
 def test_b1_compat_entry_below_min_notional_rejected() -> None:
     cfg = BacktestConfig(strategy_file="", initial_capital=1_000.0, leverage=1)
     sim = TradeSimulator(cfg)

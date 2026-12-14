@@ -162,6 +162,9 @@ def _save_results(
         capture = (llm_capture or {}).get(r.strategy_name)
         if capture is not None:
             fitness_d["_llm_evidence_v1"] = capture["evidence"]
+        rejection_evidence = getattr(r, "min_notional_rejections", None)
+        if rejection_evidence is not None:
+            fitness_d["min_notional_rejections"] = rejection_evidence
         screening_evidence = getattr(r, "screening_evidence", None)
         if screening_evidence is not None:
             fitness_d["screening_evidence"] = screening_evidence
@@ -926,6 +929,10 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
                 _build_activity_gate(config, metrics),
                 financial_prefilter,
             )
+            rejection_evidence = getattr(sim, "min_notional_rejections", None)
+            if rejection_evidence is not None:
+                result.min_notional_rejections = dict(rejection_evidence)
+                result.screening_evidence["min_notional_rejections"] = dict(rejection_evidence)
 
             fitness_results.append(result)
 

@@ -192,6 +192,25 @@ class _MockStrategy:
 # ─── Phase 2 tests ────────────────────────────────────────────────────────────
 
 
+def test_batch_worker_min_notional_persisted(tmp_path):
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_min.db")
+    _setup_test_db(db_path, "run_min", [{"name": "strat_min", "yaml": _valid_stub_yaml("strat_min")}])
+    evidence = {"count": 1, "min_notional_usdt": 100.0, "max_attempted_notional_usdt": 50.0}
+    strategy = _MockStrategy()
+    strategy._sim = _MockSim()
+    strategy._sim.min_notional_rejections = evidence
+    with patch("backend_nautilus.backtest.nautilus_cache_parallel.batch_evaluate_parallel",
+               return_value={"strat_min": ([], _mock_metrics(), strategy)}):
+        _run("run_min", db_path, str(tmp_path / "cache"))
+    rows = _read_strategies(db_path, "run_min")
+    assert len(rows) == 1
+    fitness = json.loads(rows[0]["fitness_json"])
+    assert fitness["min_notional_rejections"] == evidence
+    assert fitness["screening_evidence"]["min_notional_rejections"] == evidence
+
+
 def test_worker_happy_path(tmp_path):
     """Happy path: 2 strategies → 2 FitnessResult rows tagged SCREENING, avg_duration_minutes > 0.
 

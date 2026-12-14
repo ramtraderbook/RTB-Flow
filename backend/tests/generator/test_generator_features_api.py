@@ -38,6 +38,37 @@ async def client_storage(tmp_path, monkeypatch):
     await db.close()
 
 
+@pytest.mark.asyncio
+async def test_min_notional_evidence_list_and_detail_api(monkeypatch):
+    evidence = {'count': 1, 'min_notional_usdt': 100.0, 'max_attempted_notional_usdt': 50.0}
+    storage = MagicMock()
+    storage.get_run_detail = AsyncMock(return_value={'strategies': [
+        {'id': 1, 'fitness_json': json.dumps({'min_notional_rejections': evidence})},
+        {'id': 2, 'fitness_json': '{}'},
+    ]})
+    storage.get_strategy_detail = AsyncMock(side_effect=[
+        {'id': 1, 'fitness_json': {'min_notional_rejections': evidence}},
+        {'id': 2, 'fitness_json': {}},
+    ])
+    monkeypatch.setattr(routes, '_storage', storage)
+    app = FastAPI()
+    app.include_router(routes.router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        response = await client.get('/api/generator/runs/run/strategies?passed_only=false')
+        assert response.status_code == 200
+        rows = response.json()
+        assert json.loads(rows[0]['fitness_json'])['min_notional_rejections'] == evidence
+        assert 'min_notional_rejections' not in json.loads(rows[1]['fitness_json'])
+        for strategy_id in (1, 2):
+            detail = await client.get(f'/api/generator/strategies/{strategy_id}')
+            assert detail.status_code == 200
+            fitness = detail.json()['fitness_json']
+            if strategy_id == 1:
+                assert fitness['min_notional_rejections'] == evidence
+            else:
+                assert 'min_notional_rejections' not in fitness
+
+
 async def reconstructed(config_json, monkeypatch):
     from backend.generator import worker
     conn = MagicMock()
