@@ -5,6 +5,7 @@ import { formatNumber } from '../../utils/format'
 import './ProgressPanel.css'
 import HelpPopover from './HelpPopover'
 import { resolveRunStatus } from './runStatus'
+import { totalRejections } from './minNotional'
 
 // ── Constantes de estado ──────────────────────────────────────────────────────
 
@@ -647,6 +648,7 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
   const pct = !inconsistent && total != null && tested != null && total > 0 ? Math.round(tested / total * 100) : null
   const terminal = status === 'completed' || status === 'stopped'
   const rows = terminal && selectedRunId === runId ? allResults : []
+  const rejectionTotal = totalRejections(rows)
   const phase = status === 'backtesting' || tested > 0 ? 1 : 0
   const labels = ['Generando estrategias', 'Backtesting', 'Ranking / fitness']
   const fmt = (v: any, digits = 2) => v == null ? '—' : formatNumber(v, digits)
@@ -674,7 +676,7 @@ function AutoLiveView({ status, progress, elapsed, runId, children }: any) {
       {p.error_message && <ErrorBox msg={p.error_message} />}
     </section>
     <section className="auto-live-panel"><div className="auto-live-title"><strong>Configuración de esta corrida</strong><span>Solo lectura</span></div><div className="auto-live-config">{configLabels.map(label => <div key={label}><span>{label}</span><small>{label === 'Ventana y capital' && (p.date_from || p.date_to) ? `${p.date_from || '—'} → ${p.date_to || '—'}` : label === 'Modo de backtest' && p.backtest_mode ? p.backtest_mode : 'Sin datos · requiere backend'}</small></div>)}</div></section>
-    <section className="auto-live-panel auto-live-results"><div className="auto-live-title"><strong>Estrategias evaluadas</strong><span>Cribado aprox. · no es aprobación · Replay Nautilus separado</span>{terminal && <a href="?tab=results" onClick={event => { const tab = document.getElementById('gen-tab-results'); if (tab) { event.preventDefault(); tab.click() } }}>Ver en Resultados →</a>}</div>
+    <section className="auto-live-panel auto-live-results">{rejectionTotal != null && <p>Entradas rechazadas por mínimo nocional: {rejectionTotal.toLocaleString('es-AR')}</p>}<div className="auto-live-title"><strong>Estrategias evaluadas</strong><span>Cribado aprox. · no es aprobación · Replay Nautilus separado</span>{terminal && <a href="?tab=results" onClick={event => { const tab = document.getElementById('gen-tab-results'); if (tab) { event.preventDefault(); tab.click() } }}>Ver en Resultados →</a>}</div>
       <div className="auto-live-scroll"><table style={{ fontFamily: 'system-ui, sans-serif', fontSize: 13 }}><thead><tr>{['Estrategia', 'Dirección', 'PF aprox.', 'WR aprox.', 'Max DD aprox.', 'Trades aprox.', 'Ret/DD aprox.', 'Stag aprox.', 'Fitness aprox.'].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>
         {rows.length ? rows.map((row: any, i: number) => { const screening = row.result_class === 'SCREENING' || row.used_cache === true || row.used_cache === 1; const metric = (value: any, digits = 2) => screening ? fmt(value, digits) : '—'; const noTrades = screening && (row.total_trades == null || row.total_trades === 0); const tradeMetric = (value: any, digits = 2) => noTrades ? <span title="sin trades" aria-label="sin trades">—</span> : metric(value, digits); return <tr key={row.strategy_id || i}><td>{row.strategy_name || '—'}</td><td>{row.direction || '—'}</td><td>{tradeMetric(row.profit_factor)}</td><td>{tradeMetric(row.win_rate, 1)}</td><td>{tradeMetric(row.max_drawdown_pct, 1)}</td><td>{metric(row.total_trades, 0)}</td><td>{tradeMetric(row.ret_dd_ratio)}</td><td>{tradeMetric(row.stagnation_pct, 1)}</td><td>{metric(row.fitness_score, 3)}</td></tr> }) : <tr><td colSpan={9} className="auto-live-empty">{active ? 'Los resultados se cargan al terminar la corrida' : 'Sin resultados disponibles'}</td></tr>}
       </tbody></table></div>

@@ -1,9 +1,11 @@
 import DecimalInput from '../DecimalInput'
 import HelpPopover from '../../HelpPopover'
+import MinNotionalWarning from './MinNotionalWarning'
 
-export default function SizingSection({ c, setCombinator, S , count }: any) {
+export default function SizingSection({ c, setCombinator, S , count, config }: any) {
   return <section className="gen-form-section" aria-label="Tamaño de posición">
     <h2 className="gen-section-title">Tamaño de posición <span className="gen-group-count">{count}</span></h2>
+    {config && <MinNotionalWarning config={config} />}
           {/* Position Sizing */}
           <div style={S.section}>POSITION SIZING</div>
           <div style={{ marginBottom: 8 }}>

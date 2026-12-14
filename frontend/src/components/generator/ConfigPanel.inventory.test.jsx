@@ -59,6 +59,8 @@ describe('inventario de controles existentes', () => {
       "button:button:Ayuda: Caché y gates",
       "button:button:Ayuda: Depth en Cribado",
       "button:button:Ayuda: Métricas de Cribado",
+      "button:button:Ayuda: Mínimo nocional",
+      "button:button:Ayuda: Mínimo nocional",
       "button:button:Ayuda: Piso PF del Cribado",
       "button:button:PROBAR",
       "button:button:Restablecer valores iniciales",

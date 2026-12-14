@@ -11,6 +11,7 @@ import { tfColor } from '../../utils/colors'
 import { ReplayApprovalTable } from './ReplayApprovalPanel'
 import StrategyTradesPanel from './StrategyTradesPanel'
 import HelpPopover from './HelpPopover'
+import { rejectionCount, MIN_NOTIONAL_USDT } from './minNotional'
 
 // ── Utilidades ────────────────────────────────────────────────────────────────
 // Infinite-metric handling (fmtRatio / pfColor / isInfMetric) and the LIQUIDATED
@@ -506,6 +507,7 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500, s
       <section className="gen-detail-card gen-auto-metrics auto-metrics" aria-label={isScreening ? 'Cribado (aproximado)' : 'Métricas'}>
         <SectionHeader title={isScreening ? 'Cribado (aproximado) · aprox. (Cribado)' : 'Métricas'} />
         {isScreening && <p>Cribado aprox. · no es aprobación financiera.<HelpPopover label="Ayuda: Cribado aproximado">Las métricas del Cribado son aproximadas y no constituyen aprobación financiera.</HelpPopover></p>}
+        {auto && (rejectionCount(strategy) ?? 0) > 0 && <p>{rejectionCount(strategy)?.toLocaleString('es-AR')} entradas rechazadas por mínimo de {MIN_NOTIONAL_USDT} USDT</p>}
         <MetricsGrid s={strategy} fit={fit} auto={auto} />
       </section>
 

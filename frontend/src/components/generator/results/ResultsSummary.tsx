@@ -2,7 +2,7 @@ import { formatNumber } from '../../../utils/format'
 import { formatElapsed, terminalElapsed } from '../live/LiveKpis'
 import { resolveRunStatus } from '../runStatus'
 
-type Props = { mode: 'auto' | 'milestone' | 'llm'; status?: string; run?: any; funnel?: any }
+type Props = { mode: 'auto' | 'milestone' | 'llm'; status?: string; run?: any; funnel?: any; rejectionTotal?: number | null }
 const value = (v: any) => v == null ? 'no disponible' : String(v)
 const windowLabel = (window: any) => {
   const from = window?.from ?? window?.date_from
@@ -10,7 +10,7 @@ const windowLabel = (window: any) => {
   return from && to ? `${from} → ${to}` : 'no disponible'
 }
 
-export default function ResultsSummary({ mode, status, run, funnel }: Props) {
+export default function ResultsSummary({ mode, status, run, funnel, rejectionTotal }: Props) {
   const data = run || {}
   const milestone = mode === 'milestone'
   const resolved = resolveRunStatus({ ...data, status: status ?? data.status })
@@ -40,6 +40,7 @@ export default function ResultsSummary({ mode, status, run, funnel }: Props) {
     const entries = filterNames.filter(([key]) => typeof filters?.[key] === 'number' && Number.isFinite(filters[key]))
     return <section className="auto-results-summary" aria-label="Resumen de la corrida">
       <h2>{title}</h2>
+      {rejectionTotal != null && <p>Entradas rechazadas por mínimo nocional: {rejectionTotal.toLocaleString('es-AR')}</p>}
       {entries.length > 0 && <p>Replay · {entries.map(([key, label]) => `${label}: ${formatNumber(filters[key], 2)}`).join(' · ')}</p>}
       <div className="auto-results-summary-strip">
         <div><span>Run ID</span><strong>{data.run_id ?? missing}</strong></div>

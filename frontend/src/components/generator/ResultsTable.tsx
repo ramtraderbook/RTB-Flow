@@ -4,6 +4,7 @@ import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor, isLiquidated } from '../../utils/metricFormat'
 import { validateWithFreshReplay, failedReplayFilters } from '../../utils/freshReplayValidation'
 import HelpPopover from './HelpPopover'
+import { rejectionCount, MIN_NOTIONAL_USDT } from './minNotional'
 import DetailPanel from './DetailPanel'
 import CandidateDetailPanel from './CandidateDetailPanel'
 import StrategyTradesPanel from './StrategyTradesPanel'
@@ -593,6 +594,7 @@ export default function ResultsTable() {
                       }}>
                         {s.strategy_name || '—'}
                       </span>
+                      {runType === 'auto' && (rejectionCount(s) ?? 0) > 0 && <span style={{ display: 'block', color: 'var(--color-warning)', whiteSpace: 'normal' }}>{rejectionCount(s)?.toLocaleString('es-AR')} entradas rechazadas por mínimo de {MIN_NOTIONAL_USDT} USDT</span>}
                       {s.result_class === 'SCREENING' && (
                         <span
                           style={{

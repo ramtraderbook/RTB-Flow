@@ -70,6 +70,15 @@ it('marks undefined no-trade metrics in the detail panel while retaining fitness
   expect(screening).toHaveTextContent('0,000')
 })
 
+it('shows AUTO rejection evidence and hides absent or zero counts', () => {
+  const { rerender } = render(<DetailPanel auto strategy={{ ...strategy, fitness_json: { min_notional_rejections: { count: 14, min_notional_usdt: 100, max_attempted_notional_usdt: 50 } } }} />)
+  expect(screen.getByText('14 entradas rechazadas por mínimo de 100 USDT')).toBeVisible()
+  rerender(<DetailPanel auto strategy={{ ...strategy, fitness_json: { min_notional_rejections: { count: 0 } } }} />)
+  expect(screen.queryByText(/entradas rechazadas por mínimo/)).not.toBeInTheDocument()
+  rerender(<DetailPanel auto strategy={strategy} />)
+  expect(screen.queryByText(/entradas rechazadas por mínimo/)).not.toBeInTheDocument()
+})
+
 it('shows missing backend data for absent equity, exits and YAML', () => {
   render(<DetailPanel strategy={{ ...strategy, yaml_content: null }} />)
   for (const name of ['Equity Curve', 'Exit Reasons', 'Estrategia YAML']) {
