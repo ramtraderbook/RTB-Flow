@@ -882,6 +882,8 @@ class CandidateStatusReport:
     candidate_id: str
     current_state: str
     stages: tuple[StagePanel, ...]
+    wfo_policy: Optional[Mapping[str, Any]] = None
+    observability: Optional[Mapping[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -922,6 +924,43 @@ class RunReport:
     minted_yaml_sha256: Optional[str]
     search_cost: Mapping[str, Any]
     monte_carlo: Optional[Mapping[str, Any]] = None
+    wfo_policy: Optional[Mapping[str, Any]] = None
+    observability: Optional[Mapping[str, Any]] = None
+
+
+def _dossier_context(store, campaign_id, now_ms):
+    from backend_nautilus.campaign.stage_runs import campaign_wfo_seal
+    from backend_nautilus.campaign.watchdog import evaluate
+
+    try:
+        policy, digest = campaign_wfo_seal(store._conn, campaign_id)
+        if digest is None:
+            public_policy = {'status': 'unsealed_legacy'}
+        elif policy is None:
+            public_policy = {'status': 'sealed_no_policy', 'seal_sha256': digest}
+        else:
+            keys = ('version', 'timeframe', 'mode', 'n_folds', 'is_days', 'oos_days',
+                    'purge', 'embargo', 'usable_from', 'usable_to', 'fallback',
+                    'reason', 'override_reason')
+            public_policy = {key: policy[key] for key in keys if key in policy}
+            public_policy['seal_sha256'] = digest
+        has_events = store._has_events_table()
+        observability = {'events': store.list_events(campaign_id) if has_events else []}
+        if now_ms is None:
+            observability['alerts'] = None
+        else:
+            observability['alerts'] = evaluate(store, now_ms=now_ms, heartbeat_ms=None,
+                                                budgets={}, campaign_id=campaign_id, record=False)
+        if not has_events:
+            observability['events_table'] = 'absent (database predates campaign events)'
+        from backend_nautilus.campaign.public_redaction import redact_reserved
+        reserved = store._conn.execute(
+            'SELECT oos_from, oos_to FROM campaigns WHERE campaign_id=?', (campaign_id,)
+        ).fetchone()
+        return (redact_reserved(public_policy, reserved['oos_from'], reserved['oos_to']),
+                redact_reserved(observability, reserved['oos_from'], reserved['oos_to']))
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ReportIntegrityError('campaign dossier integrity check failed') from exc
 
 
 def _approved_parameters(candidate_row: Mapping[str, Any]) -> tuple[bool, Any]:
@@ -1163,7 +1202,7 @@ def _public_details(details, gate_id, verdict):
 def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, details, stored_verdict):
     """Rebuild the machine's approved bindings before projecting any fold data."""
     from backend_nautilus.campaign.authoring import compute_params_sha256
-    from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
+    from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration, objective
     from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, stability, brief_initial_capital, brief_trial_economics, pre_mint_base_yaml
     from backend_nautilus.analysis.optimization_grid import build_grid_plan
     from backend_nautilus.signals.strategy_loader import parse_strategy_dict
@@ -1219,10 +1258,23 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
             winner = fold['selection']['winner'] if fold['selection'] else None
             item = {'train_window': fold['train_window'], 'forward_window': fold['forward_window'],
                     'selected_point_id': winner['point_id'] if winner else None,
-                    'train_objective': winner['objective'] if winner else None, 'forward': {}}
+                    'train_objective': winner['objective'] if winner else None,
+                    'train_selection_verdict': fold['selection']['verdict'] if fold['selection'] else None,
+                    'train': {}, 'forward': {}}
             if winner:
                 point = points_by_id[winner['point_id']]
                 winners.append(dict(zip(axes, point['offsets'])))
+                for model, run in (('native', fold['train'][winner['point_id']]),
+                                   ('legacy', fold.get('legacy_train'))):
+                    if run is None:
+                        continue
+                    metrics = json.loads(verified_bytes[run['metrics']['path']])
+                    trades, pnl = metrics.get('total_trades'), metrics.get('total_pnl_haircut')
+                    item['train'][model] = {
+                        'trades': trades if type(trades) is int and trades >= 0 else None,
+                        'pnl_haircut': pnl if type(pnl) in (int, float) and math.isfinite(pnl) else None,
+                        'objective': objective(metrics, config['min_trades']),
+                    }
                 stopped = evidence.get('partial') is True and evidence['stopped_at']['fold'] == index
                 for model in (() if stopped else ('native', 'legacy')):
                     run = fold['forward_' + model]
@@ -1247,7 +1299,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
 
 
 def build_candidate_status_report(
-    store: CampaignStore, *, campaign_id: str, candidate_id: str
+    store: CampaignStore, *, campaign_id: str, candidate_id: str, now_ms: Optional[int] = None
 ) -> CandidateStatusReport:
     """Construye el reporte de estado fail-closed de un candidato.
 
@@ -1730,7 +1782,10 @@ def build_candidate_status_report(
                 f"nunca se renderiza sin evidencia trazable"
             )
 
+    wfo_policy, observability = _dossier_context(store, campaign_id, now_ms)
     return CandidateStatusReport(
+        wfo_policy=wfo_policy,
+        observability=observability,
         campaign_id=campaign_id,
         candidate_id=candidate_id,
         current_state=current_state,
@@ -1739,7 +1794,7 @@ def build_candidate_status_report(
 
 
 def build_run_report(
-    store: CampaignStore, *, campaign_id: str, candidate_id: str
+    store: CampaignStore, *, campaign_id: str, candidate_id: str, now_ms: Optional[int] = None
 ) -> RunReport:
     """Construye el reporte de un run autoria-hasta-backtest (design.md D-7,
     ultimo parrafo): campaign_id + la ventana in-sample congelada, EL ESTADO
@@ -1833,7 +1888,10 @@ def build_run_report(
         status = build_candidate_status_report(store, campaign_id=campaign_id, candidate_id=candidate_id)
         panel = next(stage for stage in status.stages if stage.gate_id == 'monte_carlo')
         mc_public = panel.details.get('monte_carlo') if panel.details else None
+    wfo_policy, observability = _dossier_context(store, campaign_id, now_ms)
     return RunReport(
+        wfo_policy=wfo_policy,
+        observability=observability,
         monte_carlo=mc_public,
         search_cost=search_cost,
         campaign_id=campaign_id,

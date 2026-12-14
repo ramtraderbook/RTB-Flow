@@ -5,6 +5,10 @@ import { useCandidateArtifacts } from '../components/campaign/useCampaignData'
 import StatusReportPanel from '../components/campaign/StatusReportPanel'
 import PerformanceReport from '../components/campaign/report/PerformanceReport'
 import StageInsights from '../components/campaign/report/StageInsights'
+import WfoPolicyPanel from '../components/campaign/report/WfoPolicyPanel'
+import MonteCarloPanel, { type MonteCarloEvidence } from '../components/campaign/report/MonteCarloPanel'
+import ObservabilityPanel, { type Observability } from '../components/campaign/report/ObservabilityPanel'
+import TrueWfoPanel, { type TrueWfoEvidence, type SearchCost } from '../components/campaign/report/TrueWfoPanel'
 import { formatNumber } from '../utils/formatNumber'
 import { ACCENT, BORDER, PANEL, TEXT_PRIMARY, TEXT_SECONDARY, verdictChrome } from '../components/campaign/campaignTheme'
 import type { CSSProperties } from 'react'
@@ -18,6 +22,7 @@ const sections = [
   { id: 'balance', title: 'Balance' }, { id: 'metrics', title: 'Métricas' },
   { id: 'breakdowns', title: 'Desglose' }, { id: 'operation', title: 'Cómo opera' },
   { id: 'trades', title: 'Operaciones' }, { id: 'wfo', title: 'Walk-forward' },
+  { id: 'true-wfo', title: 'True WFO' }, { id: 'wfo-policy', title: 'Política WFO' }, { id: 'monte-carlo', title: 'Monte Carlo' }, { id: 'observability', title: 'Observabilidad' },
   { id: 'sensitivity', title: 'Sensibilidad' }, { id: 'scenarios', title: 'Escenarios' },
   { id: 'oos', title: 'OOS' }, { id: 'history', title: 'Evidencia' },
 ]
@@ -42,6 +47,8 @@ function ReportBody({ campaignId, candidateId, search }: { campaignId: string; c
   const run = runMismatch ? { data: null, loading: false, error: {
     status: 409, detail: 'La identidad del run no corresponde a esta evaluación.',
   } } : artifacts.runReport
+  const trueWfo = report.data?.stages.find(stage => stage.gate_id === 'true_wfo')
+  const trueWfoDetails = trueWfo?.details as TrueWfoEvidence | null | undefined
   const replay = performanceMismatch ? null : artifacts.performance.data?.replay
   const chrome = verdictChrome(replay?.verdict)
   const kpis: [string, string][] = [['PnL neto', 'total_pnl'], ['PnL c/haircut', 'total_pnl_haircut'], ['PF', 'profit_factor'], ['WR %', 'win_rate'], ['DD máx %', 'max_drawdown_pct'], ['Trades', 'total_trades'], ['Sharpe', 'sharpe_ratio']]
@@ -73,6 +80,10 @@ function ReportBody({ campaignId, candidateId, search }: { campaignId: string; c
     {artifacts.performance.loading && <p role="status">Cargando rendimiento…</p>}
     {artifacts.performance.error && <ApiErrorBanner error={artifacts.performance.error} />}
     {!performanceMismatch && artifacts.performance.data && <PerformanceReport data={artifacts.performance.data} oosStatus={run.data?.oos_status} />}
+    <TrueWfoPanel data={trueWfo?.present && trueWfoDetails?.rule === 'true-wfo-v1' ? trueWfoDetails : null} searchCost={(run.data as (typeof run.data & { search_cost?: SearchCost }))?.search_cost} error={!!report.error} loading={report.loading} />
+    <WfoPolicyPanel policy={(run.data as (typeof run.data & { wfo_policy?: Record<string, unknown> }))?.wfo_policy} />
+    <MonteCarloPanel data={(run.data as (typeof run.data & { monte_carlo?: MonteCarloEvidence }))?.monte_carlo} error={!!run.error} loading={run.loading} />
+    <ObservabilityPanel data={(run.data as (typeof run.data & { observability?: Observability }))?.observability} error={!!run.error} loading={run.loading} />
     <StageInsights sensitivity={report.data?.stages.find(stage => stage.gate_id === 'sensitivity')} scenarios={report.data?.stages.find(stage => stage.gate_id === 'scenarios')} />
     <section id="report-history"><h2>Evidencia y límites de lectura</h2>
       <p><strong>Ausencia explícita, no ceros.</strong> Los datos no disponibles no representan resultados nulos ni aprobación.</p>

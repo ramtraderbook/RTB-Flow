@@ -404,6 +404,30 @@ def test_no_plain_read_method_leaks_oos_dates(_seeded_store, method_name):
     assert _OOS_TO not in rendered, f"{method_name}() leaked oos_to"
 
 
+def test_dossier_new_fields_redact_reserved_dates(_seeded_store):
+    import dataclasses
+    from backend_nautilus.campaign.reporting import build_candidate_status_report, build_run_report
+    _db_path, store = _seeded_store
+    policy = {'version': 'btc-wfo-tf-v1', 'timeframe': '5m', 'mode': 'rolling',
+              'n_folds': 3, 'is_days': 10, 'oos_days': 5, 'purge': 1, 'embargo': 1,
+              'usable_from': _IS_FROM, 'usable_to': _IS_TO, 'fallback': True,
+              'reason': 'reason ' + _OOS_FROM, 'override_reason': 'override ' + _OOS_TO}
+    store._conn.execute('UPDATE campaigns SET brief_json=? WHERE campaign_id=?',
+                        (json.dumps({'wfo_policy': policy}), 'camp1'))
+    raw = json.dumps({'policy': policy}, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    store._conn.execute('INSERT INTO campaign_wfo_policy_seals VALUES (?,?,?,0)',
+                        ('camp1', raw, hashlib.sha256(raw.encode()).hexdigest()))
+    store.append_event(campaign_id='camp1', candidate_id='cand1', kind='verdict', stage='oos',
+                       payload={'verdict': 'PASS'}, at_ms=123, dedup_key='private-dedup')
+    for builder in (build_candidate_status_report, build_run_report):
+        report = dataclasses.asdict(builder(store, campaign_id='camp1', candidate_id='cand1', now_ms=1000))
+        assert report['wfo_policy']['seal_sha256']
+        assert report['observability']['events']
+        rendered = json.dumps(report)
+        assert _OOS_FROM not in rendered and _OOS_TO not in rendered
+        assert 'private-dedup' not in rendered
+
+
 def test_event_payload_rejects_reserved_dates_and_secrets(_seeded_store):
     _db_path, store = _seeded_store
     before = store.list_events('camp1')
@@ -520,6 +544,12 @@ def test_no_http_response_body_leaks_oos_dates(tmp_path, monkeypatch):
 
     for resp in responses:
         assert resp.status_code == 200, resp.text
+        if resp.request.url.path.endswith(('/report', '/run-report')):
+            body = resp.json()
+            assert body['wfo_policy'] == {'status': 'unsealed_legacy'}
+            assert 'events' in body['observability'] and 'alerts' in body['observability']
+            if resp.request.url.path.endswith('/run-report'):
+                assert 'monte_carlo' in body
         body_text = resp.text
         assert _OOS_FROM not in body_text, f"{resp.request.url} leaked oos_from"
         assert _OOS_TO not in body_text, f"{resp.request.url} leaked oos_to"

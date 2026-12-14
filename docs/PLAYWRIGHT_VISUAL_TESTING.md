@@ -56,6 +56,18 @@ Output esperado:
   - `03_nautilus_live.png`
 - Resumen JSON en `/tmp/playwright_screens/summary.json`
 
+## Campaign dossier
+
+Con Vite ya iniciado (sin backend), desde la raíz del repo:
+
+```bash
+"C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe" backend_nautilus/tests/_playwright_campaign_dossier.py --base-url http://localhost:5173 --out-dir /tmp/campaign-dossier-qa
+```
+
+Intercepta las APIs con fixtures locales y bloquea solicitudes inesperadas;
+guarda screenshots full-page y `summary.json` con cada check. Exit 0 exige
+que todos pasen. El servidor Vite debe estar iniciado por separado.
+
 ## Qué valida el test
 
 | Page | Selectores validados |

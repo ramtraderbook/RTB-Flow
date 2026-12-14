@@ -1,41 +1,48 @@
 # Informe por evaluación
 
-Abrí **Informe completo** desde Ejecuciones, Resultados o una evaluación de
-Biblioteca. La URL identifica campaña y candidato:
-`/campaigns/:campaignId/candidates/:candidateId/report`.
-La asociación a una configuración no hereda aprobación de otras evaluaciones.
+Abrí **Informe completo** desde Ejecuciones, Resultados o Biblioteca:
+`/campaigns/:campaignId/candidates/:candidateId/report`. La evidencia pertenece
+al candidato y a su YAML, no a todas las evaluaciones de la estrategia.
+Es diagnóstico de solo lectura, nunca promoción ni armado de órdenes.
 
-## Qué muestra
+## Fuentes y paneles
 
-- Resumen: estado registrado, identidad YAML disponible y reporte IS existente.
-- Backtesting IS: Smoke, Cribado y Replay, sin confundir actividad con PnL validado.
-- Walk-forward: evidencia persistida; no hay contrato público de series de folds.
-- Sensibilidad y Monte Carlo: detalles del gate; diagnósticos no son aprobación.
-- Escenarios de robustez y OOS: evidencia disponible y ausencias explícitas.
-- Etapas adicionales e historial: sin descartar gates no incluidos en las secciones anteriores.
+Las lecturas independientes bajo `/api/campaigns/{campaign_id}/candidates/{candidate_id}`
+son `/report` (estado y etapas), `/run-report` (run, política y observabilidad),
+`/performance` (rendimiento) y `/transitions` (historial). **Actualizar informe**
+repite las lecturas, sin polling ni ejecución. Un error no oculta las otras lecturas.
 
-Cada sección reutiliza los paneles existentes. La integridad re-verificada se
-distingue de evidencia sin re-verificar. Un rechazo temprano no significa que
-se ejecutaron las etapas restantes. Los reportes de estado, run y transiciones
-se consultan por separado: un error no oculta las otras lecturas.
-Si la identidad devuelta no coincide con la URL, ese reporte se rehúsa.
+- Resumen y rendimiento: Replay IS verificado, KPIs, balance/equity, métricas,
+  desgloses, ejecución y operaciones cuando hay evidencia disponible. Los
+  artefactos con solo hash verificado no se presentan como vinculados al Replay.
+  Las métricas IS de `/run-report` son del último Smoke, no del Replay.
+- Walk-forward: verdict dual native/legacy y folds disponibles. True WFO muestra
+  por fold `train_selection_verdict`, punto elegido, métricas train por modelo y
+  resultados forward; el verdict forward es agregado, no un verdict por fold.
+  Una ejecución parcial declara dónde se detuvo.
+- Sensibilidad: criterios, DSR/PBO diagnóstico, puntos OAT y estrés disponibles;
+  optimización y su selección aparecen en el detalle de etapas. El costo de
+  búsqueda y DSR distinguen selección de validación y su alcance es esta base.
+- Monte Carlo: configuración, percentiles y diagnóstico IID por modelo; muestra
+  `funding_stress` aplicado o no aplicado y su motivo, sin inferir exposición.
+- Escenarios, latencia y OOS: evidencia disponible en rendimiento o etapas;
+  OOS muestra estado y métricas publicadas, nunca fechas reservadas.
+- Política WFO: geometría y sello verificado, o `unsealed_legacy` si corresponde.
+  Eventos y alertas de observabilidad son lecturas diagnósticas; las alertas se
+  calculan al consultar y no cambian estados ni reinician procesos. Una base
+  anterior a eventos se señala explícitamente.
 
-## Límites importantes
+`CampaignReportPage.tsx` compone `PerformanceReport`, `TrueWfoPanel`,
+`WfoPolicyPanel`, `MonteCarloPanel`, `ObservabilityPanel` y `StageInsights`,
+más estado, run y transiciones desplegables. Las etapas distinguen evidencia
+re-verificada de evidencia sin re-verificar; ausencia no significa cero ni PASS.
 
-El reporte IS existente contiene métricas de **Smoke**, no un resumen financiero
-de Replay. Los detalles de Replay están en su propio gate. Las APIs actuales no
-exponen series tipadas de operaciones/equity, folds ni muestras/distribuciones
-Monte Carlo: no se fabrican curvas para suplirlas. El OOS reservado sigue oculto.
+## Integridad y límites
 
-Los paneles muestran el estado y la evidencia de etapa actuales del candidato;
-un enlace desde un intento histórico no reconstruye un informe histórico de
-ese intento. La lista lo advierte expresamente. Esto no arma paper, testnet ni real.
-
-## Navegación y lecturas
-
-Los enlaces a secciones y el regreso a `/campaigns?view=results` funcionan por
-teclado. La URL del informe puede abrirse directamente o en otra pestaña.
-**Actualizar informe** repite sólo las tres lecturas del candidato. No hay
-polling ni comandos de ejecución. **Vista rápida** conserva el detalle inline.
-
-IDs containing `/` or `\\`, and the IDs `.` and `..`, cannot be created, so every evaluation the CLI admits has an addressable report URL.
+La API rehúsa evidencia inconsistente o redacción fallida (409); identidad
+incompatible con la URL también se rehúsa en la UI. Schema ausente o incompleto
+produce 503, sin migración desde la lectura. Los artefactos y enlaces verificables
+se vuelven a comprobar; no se fabrican folds, curvas ni distribuciones faltantes.
+Un rechazo temprano no implica que las etapas posteriores corrieron. El informe
+muestra el estado actual, no reconstruye un intento histórico. La ventana OOS
+reservada permanece oculta. Nada de esto habilita paper, testnet ni real.

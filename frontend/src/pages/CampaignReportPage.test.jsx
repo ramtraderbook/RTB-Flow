@@ -40,6 +40,16 @@ it('loads the exact evaluation by shareable URL and organizes real evidence with
   expect(fetch.mock.calls.every(([, options]) => !options || options.method === 'GET')).toBe(true)
 })
 
+it('connects dossier navigation and the real report projections', async () => {
+  setup({ report: { ...report, stages: [{ ...stage, gate_id: 'true_wfo', details: { rule: 'true-wfo-v1', verdict: 'PASS', selection_trials: 4, folds: [{ train_window: ['2020-01-01', '2020-01-10'], forward_window: ['2020-01-11', '2020-01-15'], selected_point_id: 'p0001', forward: {} }] } }] },
+    'run-report': { ...run, search_cost: { validation_runs: 3 }, monte_carlo: { method: 'moving_block', models: { native: { verdict: 'PASS', funding_stress: 'applied', stats: {} } } }, observability: { events: [{ kind: 'verdict', stage: 'replay', payload: { reason: 'complete' }, at_ms: 1000 }], alerts: [] } } })
+  await screen.findAllByText('p0001')
+  expect(document.querySelector('#report-true-wfo')).toHaveTextContent('p0001')
+  expect(document.querySelector('#report-monte-carlo')).toHaveTextContent('moving_block')
+  expect(document.querySelector('#report-observability')).toHaveTextContent('complete')
+  for (const [title, id] of [['True WFO', 'true-wfo'], ['Monte Carlo', 'monte-carlo'], ['Observabilidad', 'observability']]) expect(screen.getByRole('link', { name: title })).toHaveAttribute('href', `#report-${id}`)
+})
+
 it('preserves table layout when returning to results', async () => {
   setup({}, '?layout=table')
   expect(screen.getByRole('link', { name: 'Volver a resultados' })).toHaveAttribute('href', '/campaigns?view=results&layout=table')
