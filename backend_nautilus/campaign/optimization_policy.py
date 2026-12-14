@@ -21,7 +21,7 @@ def validate_declaration(declaration, *, for_approval=False):
     """`for_approval` applies rules for NEW approvals only (shortlist_k >= 2 so a
     neighbour can be replayed); verification of recorded evidence accepts every
     declaration that was valid when it was approved (JD-A-201 round 2)."""
-    if not isinstance(declaration, dict) or set(declaration) - {'parameters', 'max_points', 'shortlist_k', 'min_trades'}:
+    if not isinstance(declaration, dict) or set(declaration) - {'parameters', 'max_points', 'shortlist_k', 'min_trades', 'shortlist_policy'}:
         raise ValueError('invalid optimization declaration')
     parameters = declaration.get('parameters')
     if not isinstance(parameters, dict):
@@ -39,7 +39,12 @@ def validate_declaration(declaration, *, for_approval=False):
     minimum = declaration.get('min_trades', 10)
     if type(maximum) is not int or not 1 <= maximum <= 2000 or type(k) is not int or not (2 if for_approval else 1) <= k <= 3 or type(minimum) is not int or minimum < 0:
         raise ValueError('invalid optimization thresholds')
-    return {'parameters': parameters, 'max_points': maximum, 'shortlist_k': k, 'min_trades': minimum}
+    result = {'parameters': parameters, 'max_points': maximum, 'shortlist_k': k, 'min_trades': minimum}
+    if 'shortlist_policy' in declaration:
+        if declaration['shortlist_policy'] not in ('cribado-rank-v2', 'cribado-plateau-v1'):
+            raise ValueError('invalid shortlist policy')
+        result['shortlist_policy'] = declaration['shortlist_policy']
+    return result
 
 
 def _trades_pnl(metrics, *, cribado=False):
@@ -120,6 +125,34 @@ def verdict(shortlisted_points, metrics_by_id, min_trades=10):
     return Verdict.INCONCLUSIVE
 
 
+def _civil_day(value):
+    """Return a Gregorian ordinal for a strict YYYY-MM-DD, or None."""
+    if (not isinstance(value, str) or len(value) != 10 or value[4] != '-' or value[7] != '-'
+            or any(c not in '0123456789' for c in value[:4] + value[5:7] + value[8:])):
+        return None
+    year, month, day = int(value[:4]), int(value[5:7]), int(value[8:])
+    if year < 1 or not 1 <= month <= 12:
+        return None
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    lengths = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    if not 1 <= day <= lengths[month - 1]:
+        return None
+    previous_year = year - 1
+    return (365 * previous_year + previous_year // 4 - previous_year // 100
+            + previous_year // 400 + sum(lengths[:month - 1]) + day)
+
+
+def complete_cribado(metrics, date_from, date_to):
+    start, end = _civil_day(date_from), _civil_day(date_to)
+    if not isinstance(metrics, dict) or start is None or end is None or end < start:
+        return False
+    requested = end - start + 1
+    return (metrics.get('result_class') == 'SCREENING'
+            and type(metrics.get('days_requested')) is int and metrics['days_requested'] == requested
+            and type(metrics.get('days_covered')) is int and metrics['days_covered'] == requested
+            and metrics.get('days_missing') == [])
+
+
 def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, is_window, expected_replay_identity,
                                  artifact_bytes=None):
     """Recompute every decision from hash-bound metrics, read once per entry."""
@@ -168,10 +201,14 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
             return metrics
 
         kept = {}
+        cribado_metrics = {}
         for point in stored:
             entry = point.get('cribado')
             metrics = read_metrics(entry, point, 'compat_fixed_slippage')
             values = _trades_pnl(metrics, cribado=True)
+            if config.get('shortlist_policy') == 'cribado-plateau-v1' and not complete_cribado(metrics, *is_window):
+                raise ValueError('incomplete or invalid cribado coverage')
+            cribado_metrics[point['point_id']] = metrics
             keep = prefilter(metrics, config['min_trades'])
             if entry.get('trades') != (values[0] if values else None) or entry.get('pnl') != (values[1] if values else None) or entry.get('kept') is not keep:
                 raise ValueError('cribado evaluation mismatch')
@@ -180,9 +217,16 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
         # JD-A-201: artifacts carry the shortlist policy that produced them; legacy
         # artifacts (no field) are re-derived with the rule they were written under.
         policy = artifact.get('shortlist_policy')
-        if policy == SHORTLIST_POLICY:
+        declared_policy = config.get('shortlist_policy', SHORTLIST_POLICY)
+        if policy == 'cribado-plateau-v1' and declared_policy == policy:
+            from backend_nautilus.campaign.plateau import select_plateau
+            diagnostics = select_plateau(plan['points'], cribado_metrics, config['shortlist_k'], config['min_trades'])
+            if artifact.get('selection_diagnostics') != diagnostics:
+                raise ValueError('selection diagnostics mismatch')
+            chosen = diagnostics['shortlist']
+        elif policy == SHORTLIST_POLICY and declared_policy == SHORTLIST_POLICY:
             chosen = shortlist(plan['points'], kept, config['shortlist_k'])
-        elif policy is None:
+        elif policy is None and 'shortlist_policy' not in config:
             chosen = shortlist_grid_order_v1(plan['points'], set(kept), config['shortlist_k'])
         else:
             raise ValueError('unknown shortlist policy')

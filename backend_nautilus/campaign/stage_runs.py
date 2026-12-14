@@ -51,6 +51,38 @@ def verify_replay_snapshots(models):
     return payloads
 
 
+def verify_dual_pair(stage, models):
+    """Verify both sealed snapshots and their common run identity."""
+    if not isinstance(models, dict) or set(models) != {'native', 'legacy'}:
+        raise ValueError('invalid dual models')
+    source_key = 'source_results_dir' if stage == 'replay' else 'source_path'
+    native, legacy = models['native'], models['legacy']
+    if not native.get(source_key) or not legacy.get(source_key) or native[source_key] == legacy[source_key]:
+        raise ValueError('exit model outputs share or lack a source path')
+    if stage == 'replay':
+        payloads = verify_replay_snapshots(models)
+        keys = ('strategy', 'strategy_yaml_sha256', 'date_from', 'date_to',
+                'execution_mode', 'capital', 'leverage', 'slippage_pct', 'fees_pct')
+        mismatch = [key for key in keys if payloads[0].get(key) != payloads[1].get(key)]
+        if mismatch:
+            raise ValueError(f'replay identity mismatch: {", ".join(mismatch)}')
+        return
+    if stage != 'wfo':
+        raise ValueError('invalid dual stage')
+    payloads = []
+    for name, tag in (('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')):
+        model = models[name]
+        raw = Path(model['artifact_path']).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != model['artifact_sha256']:
+            raise ValueError(f'{name} snapshot digest mismatch')
+        payload = json.loads(raw)
+        if not wfo_exit_model_matches(payload, tag):
+            raise ValueError(f'{name} snapshot exit model mismatch')
+        payloads.append(payload)
+    if not wfo_pair_matches(*payloads) or payloads[0].get('strategy_yaml_sha256') != payloads[1].get('strategy_yaml_sha256'):
+        raise ValueError('WFO run identity or fold windows mismatch')
+
+
 def verified_dual_replay(store, campaign_id, candidate_id, gate_id=None, *, require_seal=True):
     """Require a sealed, transition-backed PASS and revalidate its evidence."""
     conn = store._conn

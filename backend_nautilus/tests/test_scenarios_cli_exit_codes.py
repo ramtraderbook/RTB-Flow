@@ -5,8 +5,11 @@ monkeypatch-eado a nivel de modulo CLI, sin subprocess real."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -39,12 +42,28 @@ def _seg(total_pnl: float, total_trades: int = 5):
     )
 
 
+def _write_stub_cell_metrics(tmp_path, cli, output_root, specs):
+    strategies = tmp_path / 'backend' / 'signals' / 'strategies'
+    strategies.mkdir(parents=True, exist_ok=True)
+    yaml = strategies / 'momentum_long.yaml'
+    yaml.write_bytes(b'name: momentum_long\n')
+    digest = hashlib.sha256(yaml.read_bytes()).hexdigest()
+    for name in ['baseline'] + [cli._scenario_dir_name(spec) for spec in specs]:
+        target = Path(output_root) / name
+        target.mkdir(parents=True, exist_ok=True)
+        (target / 'metrics.json').write_text(json.dumps({'strategy_yaml_sha256': digest}))
+
+
 def _run_cli_with_stubbed_pipeline(monkeypatch, tmp_path, baseline_pnl, stressed_pnls, baseline_trades=5):
     cli = _load_cli_module()
     monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
     monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
 
+    strategies = tmp_path / 'backend' / 'signals' / 'strategies'
+    strategies.mkdir(parents=True)
+    (strategies / 'momentum_long.yaml').write_bytes(b'name: momentum_long\n')
     def fake_run_all_scenarios(identity, specs, output_root, **kwargs):
+        _write_stub_cell_metrics(tmp_path, cli, output_root, specs)
         baseline_metrics = _seg(baseline_pnl, total_trades=baseline_trades)
         results = [(spec, _seg(pnl)) for spec, pnl in zip(specs, stressed_pnls)]
         return baseline_metrics, results
@@ -261,7 +280,11 @@ def test_output_in_missing_directory_is_created(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
     monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
 
+    strategies = tmp_path / 'backend' / 'signals' / 'strategies'
+    strategies.mkdir(parents=True)
+    (strategies / 'momentum_long.yaml').write_bytes(b'name: momentum_long\n')
     def fake_run_all_scenarios(identity, specs, output_root, **kwargs):
+        _write_stub_cell_metrics(tmp_path, cli, output_root, specs)
         return _seg(10.0, total_trades=5), [(spec, _seg(9.0)) for spec in specs]
 
     monkeypatch.setattr(cli, "run_all_scenarios", fake_run_all_scenarios)

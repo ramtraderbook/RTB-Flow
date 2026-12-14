@@ -81,7 +81,8 @@ from backend_nautilus.campaign.errors import (
     ReportIntegrityError,
 )
 from backend_nautilus.campaign.store import CampaignStore
-from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count, _replay_verdict
+from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count, _replay_evidence, _replay_verdict
+from backend_nautilus.campaign.verdicts import worst_verdict
 from backend_nautilus.campaign.gates.base import assert_content_bound
 from backend_nautilus.campaign.gates.analysis_gates import _wfo_concentration
 from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_summary, oat_verdict
@@ -343,6 +344,36 @@ def _recompute_verdict(
             return Verdict.PASS
         return Verdict.FAIL
 
+    if gate_id in ('replay', 'wfo') and details.get('exit_models') is not None:
+        models = details['exit_models']
+        if not isinstance(models, Mapping) or set(models) != {'native', 'legacy'}:
+            raise ReportIntegrityError('invalid dual model evidence')
+        rule = details.get('dual_verdict_rule')
+        if rule not in (None, 'severity-v1'):
+            raise ReportIntegrityError('unknown dual verdict rule')
+        if rule == 'severity-v1':
+            from backend_nautilus.campaign.stage_runs import verify_dual_pair
+            try:
+                verify_dual_pair(gate_id, dict(models))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return Verdict.ENGINE_ERROR
+        verdicts = []
+        for name in ('native', 'legacy'):
+            model = models[name]
+            if not isinstance(model, Mapping):
+                raise ReportIntegrityError('invalid dual model')
+            if model.get('verdict') == Verdict.ENGINE_ERROR.value:
+                if not isinstance(model.get('reason'), str) or not model['reason'].strip():
+                    raise ReportIntegrityError('dual engine error lacks reason')
+                verdict = Verdict.ENGINE_ERROR
+            else:
+                verdict = _recompute_verdict(gate_id, model, candidate_id=candidate_id)
+            if model.get('verdict') != verdict.value:
+                raise ReportIntegrityError('dual model verdict disagrees')
+            verdicts.append(verdict)
+        return (worst_verdict(verdicts) if rule == 'severity-v1' else
+                next((v for v in verdicts if v is not Verdict.PASS), Verdict.PASS))
+
     if gate_id in ("replay", "oos"):
         # ReplayGate/OosGate.evaluate(): `verdict = PASS if result_class ==
         # VALIDATED else FAIL`. La clave SIEMPRE esta estampada por ambos
@@ -366,19 +397,6 @@ def _recompute_verdict(
         return verdict
 
     if gate_id == "wfo":
-        models = details.get('exit_models')
-        if models is not None:
-            if not isinstance(models, Mapping) or set(models) != {'native', 'legacy'}:
-                raise ReportIntegrityError('invalid dual WFO evidence')
-            verdicts = []
-            for model in models.values():
-                if not isinstance(model, Mapping):
-                    raise ReportIntegrityError('invalid dual WFO model')
-                verdict = _recompute_verdict('wfo', model, candidate_id=candidate_id)
-                if model.get('verdict') != verdict.value:
-                    raise ReportIntegrityError('dual WFO model verdict disagrees')
-                verdicts.append(verdict)
-            return next((v for v in verdicts if v is not Verdict.PASS), Verdict.PASS)
         # WfoGate.evaluate(): PASS si wfo_verdict=="PASS"; WARNING mapea a
         # PASS SOLO con accept_warning_opt_in (estampado en la MISMA fila);
         # FAIL mapea a FAIL. Cualquier otro valor de wfo_verdict nunca
@@ -650,6 +668,52 @@ def _recompute_verdict(
         f"caso de evidencia de usuario"
     )
     return None
+
+
+def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *, candidate_id: str) -> None:
+    """Bind each non-error model verdict to its hashed producer output."""
+    for name in ('native', 'legacy'):
+        model = models[name]
+        if model.get('verdict') == Verdict.ENGINE_ERROR.value:
+            continue  # Execution errors can occur outside the artifact classifier.
+        raw = _verify_artifact_hash(candidate_id=candidate_id, gate_id=f'{gate_id}:{name}', row=model)
+        try:
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError('artifact is not an object')
+            if gate_id == 'replay':
+                evidence = _replay_evidence(payload)
+                if any(model.get(key) != value or key not in model for key, value in evidence.items()):
+                    raise ValueError('replay classifier evidence differs')
+                verdict, _ = _replay_verdict(evidence)
+                minimum = model.get('min_trades_check')
+                if minimum is not None:
+                    count = payload.get('total_trades')
+                    threshold = minimum.get('min_trades')
+                    if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
+                            or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold)):
+                        raise ValueError('minimum trade evidence differs')
+                    if verdict is Verdict.PASS and count < threshold:
+                        verdict = Verdict.FAIL
+            else:
+                if model.get('wfo_verdict') != payload.get('verdict'):
+                    raise ValueError('WFO verdict evidence differs')
+                derived = dict(model)
+                derived['wfo_verdict'] = payload.get('verdict')
+                if model.get('max_fold_profit_share') is not None:
+                    derived['folds'] = [{'oos_metrics': {'total_pnl': fold['oos_metrics']['total_pnl']}}
+                                        for fold in payload['folds']]
+                    concentration = payload.get('fold_profit_concentration')
+                    derived['max_profitable_fold_share'] = _wfo_concentration(
+                        payload.get('folds'), concentration.get('max_profitable_fold_share') if isinstance(concentration, dict) else None,
+                        has_reported=isinstance(concentration, dict) and 'max_profitable_fold_share' in concentration)
+                    if model.get('folds') != derived['folds'] or model.get('max_profitable_fold_share') != derived['max_profitable_fold_share']:
+                        raise ValueError('WFO concentration evidence differs')
+                verdict = _recompute_verdict('wfo', derived, candidate_id=candidate_id)
+            if model.get('verdict') != verdict.value:
+                raise ValueError('model verdict differs from artifact')
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ReportIntegrityError(f'{gate_id} {name} model evidence disagrees') from exc
 
 
 def _verify_artifact_hash(*, candidate_id: str, gate_id: str, row: Mapping[str, Any]) -> bytes:
@@ -1119,6 +1183,21 @@ def build_candidate_status_report(
     gate_rows = store.list_gate_results(candidate_id)
     rows_by_id: dict[int, Any] = {row["id"]: row for row in gate_rows}
     transition_rows = store.list_transitions(candidate_id)
+    # Check every linked dual row, not only the latest row selected for display.
+    for gate_row in gate_rows:
+        if gate_row['gate_id'] not in ('replay', 'wfo'):
+            continue
+        dual_details = _parse_details_json(candidate_id=candidate_id, gate_id=gate_row['gate_id'],
+                                           details_json=gate_row['details_json'])
+        if dual_details.get('exit_models') is None:
+            continue
+        for transition in transition_rows:
+            if transition['gate_result_id'] != gate_row['id']:
+                continue
+            expected = ('FAIL' if transition['to_state'] == 'CANDIDATE_REJECTED' else
+                        'PASS' if transition['to_state'] == GATE_TARGETS[gate_row['gate_id']] else None)
+            if expected is None or gate_row['verdict'] != expected:
+                raise ReportIntegrityError('dual verdict disagrees with linked transition')
 
     linked_gate_result_ids: set[int] = {
         row["gate_result_id"]
@@ -1201,7 +1280,25 @@ def build_candidate_status_report(
             # recomputable por diseno, pero SI es domain-checkable).
             _check_smoke_verdict_domain(candidate_id=candidate_id, stored_verdict=stored_verdict)
 
+        if (gate_id in ('replay', 'wfo') and details.get('dual_verdict_rule') == 'severity-v1'
+                and isinstance(details.get('exit_models'), Mapping)):
+            from backend_nautilus.campaign.stage_runs import verify_dual_pair
+            models = details['exit_models']
+            try:
+                verify_dual_pair(gate_id, dict(models))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                if stored_verdict != Verdict.ENGINE_ERROR.value:
+                    raise ReportIntegrityError('invalid dual model evidence')
+            else:
+                _verify_versioned_model_verdicts(gate_id, models, candidate_id=candidate_id)
+
         integrity_checked = False
+        if (gate_id in ('replay', 'wfo') and details.get('dual_verdict_rule') == 'severity-v1'
+                and details.get('exit_models') is not None):
+            recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
+            if recomputed.value != stored_verdict:
+                raise ReportIntegrityError('dual verdict disagrees with model evidence')
+            integrity_checked = True
         if gate_id == "optimization" and stored_verdict in (Verdict.PASS.value, Verdict.FAIL.value):
             from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config, list_optimization_promotions
             from backend_nautilus.campaign.optimization_policy import verify_optimization_artifact
@@ -1269,13 +1366,16 @@ def build_candidate_status_report(
                     if not isinstance(payload, Mapping):
                         raise ValueError('invalid replay artifact')
                     assert_content_bound(artifact_path=row['artifact_path'], stored_hash=payload.get('strategy_yaml_sha256'), expected_yaml_sha256=candidate_row['yaml_sha256'])
-                    if details.get('result_class') != payload.get('result_class'):
+                    models = details.get('exit_models')
+                    versioned = details.get('dual_verdict_rule') == 'severity-v1' and isinstance(models, Mapping)
+                    native_details = models.get('native', {}) if versioned else details
+                    if native_details.get('verdict') != 'ENGINE_ERROR' and native_details.get('result_class') != payload.get('result_class'):
                         raise ValueError('replay classification differs')
                     for key in ('execution_mode', 'total_trades', 'validation_status', 'is_promotable', 'gate_status'):
-                        if key in details and details[key] != payload.get(key):
+                        if key in native_details and native_details[key] != payload.get(key):
                             raise ValueError('replay evidence differs')
                     verdict, _ = _replay_verdict(payload)
-                    minimum = details.get('min_trades_check')
+                    minimum = native_details.get('min_trades_check')
                     if isinstance(minimum, Mapping):
                         count, threshold = payload.get('total_trades'), minimum.get('min_trades')
                         if not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0 or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold):
@@ -1294,7 +1394,7 @@ def build_candidate_status_report(
                         from backend_nautilus.campaign.stage_runs import dual_replay_evidence_ref
                         if models is None or seal['evidence_ref'] != dual_replay_evidence_ref(row['id'], models):
                             raise ValueError('dual replay receipt seal differs')
-                    elif models is not None:
+                    elif models is not None and (not versioned or stored_verdict == Verdict.PASS.value):
                         raise ValueError('dual replay receipt lacks independent seal')
                     if models is not None:
                         if not isinstance(models, Mapping) or set(models) != {'native', 'legacy'}:
@@ -1328,11 +1428,20 @@ def build_candidate_status_report(
                                 or legacy_path == row['artifact_path']):
                             raise ValueError('legacy replay identity differs')
                         assert_content_bound(artifact_path=legacy_path, stored_hash=other.get('strategy_yaml_sha256'), expected_yaml_sha256=candidate_row['yaml_sha256'])
+                        if versioned and legacy.get('verdict') != 'ENGINE_ERROR':
+                            for key in ('result_class', 'execution_mode', 'total_trades', 'validation_status', 'is_promotable', 'gate_status'):
+                                if key in legacy and legacy[key] != other.get(key):
+                                    raise ValueError('legacy replay evidence differs')
                         legacy_verdict, _ = _replay_verdict(other)
                         legacy_minimum = legacy.get('min_trades_check')
-                        if isinstance(minimum, Mapping):
-                            count, threshold = other.get('total_trades'), minimum.get('min_trades')
-                            if (not _is_integer_count(count) or not isinstance(legacy_minimum, Mapping)
+                        if (versioned and isinstance(minimum, Mapping) and isinstance(legacy_minimum, Mapping)
+                                and minimum.get('min_trades') != legacy_minimum.get('min_trades')):
+                            raise ValueError('minimum thresholds differ')
+                        if isinstance(legacy_minimum if versioned else minimum, Mapping):
+                            count = other.get('total_trades')
+                            threshold = (legacy_minimum if versioned else minimum).get('min_trades')
+                            if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
+                                    or not isinstance(legacy_minimum, Mapping)
                                     or legacy_minimum.get('min_trades') != threshold
                                     or legacy_minimum.get('total_trades') != count
                                     or legacy_minimum.get('below_min') is not (count < threshold)):
@@ -1363,7 +1472,8 @@ def build_candidate_status_report(
                 raise ReportIntegrityError("paper inconclusive reason is malformed")
             # A reason alone cannot independently re-derive the verdict.
         elif (stored_verdict != Verdict.ENGINE_ERROR.value and gate_id != "optimization"
-              and not (gate_id == "replay" and stored_verdict != Verdict.PASS.value)):
+              and not (gate_id == "replay" and stored_verdict != Verdict.PASS.value
+                       and details.get('dual_verdict_rule') != 'severity-v1')):
             # Historical non-PASS replay decisions are not reclassified by today's gate.
             recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
             if recomputed is not None:

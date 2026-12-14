@@ -44,22 +44,17 @@ from typing import Any, Optional
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PYTHON = ROOT / ".venv-nautilus" / "Scripts" / "python.exe"
 RUNNER = ROOT / "scripts" / "run_backtest_nautilus.py"
-# Default strategies dir -- mirrors run_live_nautilus.py's `--strategies-dir`
-# default (backend/signals/strategies/). This sweep does not accept a custom
-# strategies dir itself (it always runs the default-resolved YAML via
-# run_backtest_nautilus.py's own default), so resolving here for the R-05
-# content-bind hash uses the SAME default path.
 DEFAULT_STRATEGIES_DIR = ROOT / "backend" / "signals" / "strategies"
 
 
-def _resolve_strategy_yaml_path(strategy_name: str) -> Optional[Path]:
+def _resolve_strategy_yaml_path(strategy_name: str, strategies_dir: Optional[Path] = None) -> Optional[Path]:
     """Return the strategy YAML path for `strategy_name`, or `None` if absent.
 
     Checks `.yaml` then `.yml` under `DEFAULT_STRATEGIES_DIR`, mirroring
     `run_live_nautilus.py::_find_strategy_file`'s extension-preference order.
     """
     for ext in (".yaml", ".yml"):
-        candidate = DEFAULT_STRATEGIES_DIR / f"{strategy_name}{ext}"
+        candidate = (strategies_dir or DEFAULT_STRATEGIES_DIR) / f"{strategy_name}{ext}"
         if candidate.is_file():
             return candidate
     return None
@@ -85,6 +80,7 @@ def _parse_args() -> argparse.Namespace:
         description="Latency stress sweep over a single finalist strategy (fresh native replay, no cache).",
     )
     p.add_argument("--strategy", required=True, help="Strategy name (YAML stem).")
+    p.add_argument("--strategies-dir", default=None, help="Directory containing the strategy YAML (forwarded to Replay).")
     p.add_argument("--from", dest="date_from", required=True, help="Start date YYYY-MM-DD.")
     p.add_argument("--to", dest="date_to", required=True, help="End date YYYY-MM-DD.")
     p.add_argument(
@@ -144,6 +140,8 @@ def _run_cell(args: argparse.Namespace, latency_ms: float, out_dir: Path) -> Non
         cmd.append("--native-bracket-exits")
     else:
         cmd.append("--legacy-bar-exits")
+    if getattr(args, "strategies_dir", None) is not None:
+        cmd += ["--strategies-dir", args.strategies_dir]
     if args.capital is not None:
         cmd += ["--capital", str(args.capital)]
     if args.leverage is not None:
@@ -366,10 +364,22 @@ def _verdict(base: dict[str, Any], cells: list[dict[str, Any]], degr: dict[float
 
 
 def _write_summary(base_dir: Path, meta: dict[str, Any], cells: list[dict[str, Any]],
-                   degr: dict[float, dict[str, Any]], verdict: Optional[dict[str, Any]]) -> None:
+                   degr: dict[float, dict[str, Any]], verdict: Optional[dict[str, Any]],
+                   *, atomic: bool = False) -> None:
     summary = {"meta": meta, "cells": cells, "degradation": {str(k): v for k, v in degr.items()}, "verdict": verdict}
-    (base_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    (base_dir / "SUMMARY.md").write_text(_render_md(meta, cells, degr, verdict), encoding="utf-8")
+    if atomic:
+        # Publish the gate-visible file last; a failed markdown write must not
+        # leave a receipt behind. The temporary name is not a gate glob match.
+        (base_dir / "SUMMARY.md").write_text(_render_md(meta, cells, degr, verdict), encoding="utf-8")
+        temporary = base_dir / "summary.json.tmp"
+        try:
+            temporary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            temporary.replace(base_dir / "summary.json")
+        finally:
+            temporary.unlink(missing_ok=True)
+    else:
+        (base_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        (base_dir / "SUMMARY.md").write_text(_render_md(meta, cells, degr, verdict), encoding="utf-8")
 
 
 def _fmt(v: Any, spec: str = "") -> str:
@@ -460,6 +470,12 @@ def main() -> int:
     except (AttributeError, ValueError):
         pass
     args = _parse_args()
+    if args.strategies_dir and not Path(args.strategies_dir).is_dir():
+        print(f"ERROR: --strategies-dir is not a directory: {args.strategies_dir}", file=sys.stderr)
+        return 2
+    if args.strategies_dir and (args.skip_existing or not _resolve_strategy_yaml_path(args.strategy, Path(args.strategies_dir))):
+        print("ERROR: --strategies-dir requires an existing YAML and cannot be combined with --skip-existing.", file=sys.stderr)
+        return 2
     latencies = [float(x.strip()) for x in args.latencies.split(",") if x.strip() != ""]
     if 0.0 not in latencies:
         print("ERROR: --latencies must include 0 (the zero-latency baseline).", file=sys.stderr)
@@ -487,13 +503,16 @@ def main() -> int:
         return 2
     latencies = sorted(set(latencies))
 
+    if args.strategies_dir:
+        args.strategies_dir = str(Path(args.strategies_dir).resolve())
+
     suffix = "_bracket" if args.native_bracket_exits else ""
     base_dir = Path(args.output_base) if args.output_base else (
         ROOT / "results" / "latency_stress" / f"{args.strategy}_{args.date_from}_{args.date_to}{suffix}"
     )
     base_dir.mkdir(parents=True, exist_ok=True)
 
-    _strategy_yaml_path = _resolve_strategy_yaml_path(args.strategy)
+    _strategy_yaml_path = _resolve_strategy_yaml_path(args.strategy, Path(args.strategies_dir) if args.strategies_dir else None)
     meta = {
         "strategy": args.strategy,
         "date_from": args.date_from,
@@ -518,6 +537,12 @@ def main() -> int:
         "strategy_yaml_sha256": _sha256_file(_strategy_yaml_path) if _strategy_yaml_path else None,
     }
 
+    if args.strategies_dir and not meta["strategy_yaml_sha256"]:
+        print("ERROR: staged strategy YAML unavailable.", file=sys.stderr)
+        return 2
+    if args.strategies_dir:
+        (base_dir / "summary.json").unlink(missing_ok=True)
+
     cells: list[dict[str, Any]] = []
     raw_by_lat: dict[float, dict[str, Any]] = {}
     for lm in latencies:
@@ -539,7 +564,13 @@ def main() -> int:
         if not reused:
             out_dir.mkdir(parents=True, exist_ok=True)
             _run_cell(args, lm, out_dir)
+        if args.strategies_dir and _sha256_file(_strategy_yaml_path) != meta["strategy_yaml_sha256"]:
+            print("ERROR: staged strategy YAML changed during the sweep; receipt not written.", file=sys.stderr)
+            return 2
         m = _load_metrics(out_dir)
+        if args.strategies_dir and m.get("strategy_yaml_sha256") != meta["strategy_yaml_sha256"]:
+            print("ERROR: replay strategy digest mismatch; receipt not written.", file=sys.stderr)
+            return 2
         raw_by_lat[lm] = m
         cell = _cell_view(lm, m)
         cells.append(cell)
@@ -550,12 +581,20 @@ def main() -> int:
         # Incremental summary write so an interrupted sweep keeps completed cells.
         base_cell = _cell_view(0.0, raw_by_lat[0.0]) if 0.0 in raw_by_lat else None
         degr = {c["latency_ms"]: _degradation(base_cell, c) for c in cells if c["latency_ms"] != 0} if base_cell else {}
-        _write_summary(base_dir, meta, cells, degr, None)
+        if not args.strategies_dir:
+            _write_summary(base_dir, meta, cells, degr, None)
 
     base_cell = _cell_view(0.0, raw_by_lat[0.0])
     degr = {c["latency_ms"]: _degradation(base_cell, c) for c in cells if c["latency_ms"] != 0}
     verdict = _verdict(base_cell, cells, degr)
-    _write_summary(base_dir, meta, cells, degr, verdict)
+    if args.strategies_dir and any(not _is_promotable(c) for c in cells):
+        verdict["passes_latency_gate"] = False
+        verdict["inconclusive"] = False
+        verdict["fail_reasons"].append("non-promotable replay cells")
+    if args.strategies_dir:
+        _write_summary(base_dir, meta, cells, degr, verdict, atomic=True)
+    else:
+        _write_summary(base_dir, meta, cells, degr, verdict)
 
     print("\n" + (base_dir / "SUMMARY.md").read_text(encoding="utf-8"), flush=True)
     print(f"[sweep] summary -> {base_dir / 'summary.json'}", flush=True)

@@ -169,6 +169,7 @@ from backend_nautilus.api._subprocess_job import (
 )
 from backend_nautilus.campaign import authoring
 from backend_nautilus.campaign.contracts import GateResult, Verdict
+from backend_nautilus.campaign.verdicts import worst_verdict
 from backend_nautilus.campaign.errors import (
     CacheFlagRefusedError,
     CampaignNotFound,
@@ -909,29 +910,13 @@ class CampaignDriver:
                                                              'stage_run_id': self._active_run['run_id']})
             before_commit = None
             atomic_dual = (self._active_run and gate_id in ('replay', 'wfo')
-                           and gate_result.verdict == Verdict.PASS)
+                           and gate_result.verdict in (Verdict.PASS, Verdict.FAIL))
             if atomic_dual:
                 models = gate_result.to_plain_dict()['exit_models']
                 def before_commit(conn, result_id):
-                    from backend_nautilus.campaign.stage_runs import (
-                        verify_replay_snapshots, wfo_pair_matches, wfo_exit_model_matches,
-                    )
+                    from backend_nautilus.campaign.stage_runs import verify_dual_pair
                     try:
-                        if gate_id == 'replay':
-                            verify_replay_snapshots(models)
-                        else:
-                            payloads = []
-                            for name, tag in (('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')):
-                                item = models[name]
-                                raw = Path(item['artifact_path']).read_bytes()
-                                if hashlib.sha256(raw).hexdigest() != item['artifact_sha256']:
-                                    raise ValueError(f'{name} snapshot digest mismatch')
-                                payload = json.loads(raw)
-                                if not wfo_exit_model_matches(payload, tag):
-                                    raise ValueError(f'{name} snapshot exit model mismatch')
-                                payloads.append(payload)
-                            if not wfo_pair_matches(*payloads):
-                                raise ValueError('WFO snapshot pair mismatch')
+                        verify_dual_pair(gate_id, models)
                     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                         raise SnapshotVerificationError(f'{gate_id} snapshot verification failed: {exc}') from exc
                     self._stage_runs._owned(conn, self._active_run['run_id'], self._owner_id)
@@ -944,7 +929,7 @@ class CampaignDriver:
             if stored_result['verdict'] != gate_result.verdict.value:
                 gate_result = replace(gate_result, verdict=Verdict(stored_result['verdict']),
                                       details=json.loads(stored_result['details_json']))
-            if atomic_dual and gate_result.verdict == Verdict.PASS:
+            if atomic_dual and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
                 self._active_run = None
             if self._active_run and gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
                 evidence_ref = dual_replay_evidence_ref(gate_result_id, gate_result.to_plain_dict()['exit_models'])
@@ -1108,33 +1093,20 @@ class CampaignDriver:
                 models[name] = {**result.to_plain_dict(), 'verdict': result.verdict.value,
                                 'artifact_path': result.artifact_path,
                                 'artifact_sha256': result.artifact_sha256}
-            failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
-                           if result.verdict != Verdict.PASS), None)
-            if (native.details.get('source_results_dir') is not None and
-                    native.details.get('source_results_dir') == legacy.details.get('source_results_dir')):
-                failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx,
-                          artifact_path=None, artifact_sha256=None, reason='exit model outputs share a directory'))
-            if not failed:
-                try:
-                    payloads = [json.loads(Path(result.artifact_path).read_bytes()) for result in (native, legacy)]
-                    keys = ('strategy', 'strategy_yaml_sha256', 'date_from', 'date_to',
-                            'execution_mode', 'capital', 'leverage', 'slippage_pct', 'fees_pct')
-                    mismatch = [key for key in keys if payloads[0].get(key) != payloads[1].get(key)]
-                    if mismatch:
-                        raise ValueError(f'replay identity mismatch: {", ".join(mismatch)}')
-                    from backend_nautilus.campaign.stage_runs import verify_replay_snapshots
-                    try:
-                        verify_replay_snapshots(models)
-                    except ValueError as exc:
-                        if str(exc).startswith('legacy exit model failed:'):
-                            failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx,
-                                artifact_path=None, artifact_sha256=None, reason=str(exc)))
-                        else:
-                            raise
-                except (OSError, ValueError, TypeError, AttributeError) as exc:
-                    failed = ('pair', engine_error_result(gate_id=gate_id, ctx=ctx,
+            from backend_nautilus.campaign.stage_runs import verify_dual_pair
+            try:
+                verify_dual_pair(gate_id, models)
+                worst = worst_verdict((native.verdict, legacy.verdict))
+                failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
+                               if result.verdict == worst and worst != Verdict.PASS), None)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                name = 'legacy' if str(exc).startswith('legacy exit model failed:') else 'pair'
+                failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
+                               if result.verdict == Verdict.ENGINE_ERROR), None)
+                if failed is None:
+                    failed = (name, engine_error_result(gate_id=gate_id, ctx=ctx,
                         artifact_path=None, artifact_sha256=None, reason=str(exc)))
-            details = {**native.to_plain_dict(), 'exit_models': models}
+            details = {**native.to_plain_dict(), 'exit_models': models, 'dual_verdict_rule': 'severity-v1'}
             if failed:
                 details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
             return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
@@ -1163,21 +1135,19 @@ class CampaignDriver:
             models = {name: {**result.to_plain_dict(), 'verdict': result.verdict.value,
                              'artifact_path': result.artifact_path, 'artifact_sha256': result.artifact_sha256}
                       for name, result in (('native', native), ('legacy', legacy))}
-            failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
-                           if result.verdict != Verdict.PASS), None)
-            if native.details.get('source_path') and native.details.get('source_path') == legacy.details.get('source_path'):
-                failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=None,
-                                                       artifact_sha256=None, reason='exit model outputs share a path'))
-            if not failed:
-                try:
-                    payloads = [json.loads(Path(result.artifact_path).read_bytes()) for result in (native, legacy)]
-                    from backend_nautilus.campaign.stage_runs import wfo_pair_matches
-                    if not wfo_pair_matches(*payloads):
-                        raise ValueError('WFO run identity or fold windows mismatch')
-                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            from backend_nautilus.campaign.stage_runs import verify_dual_pair
+            try:
+                verify_dual_pair(gate_id, models)
+                worst = worst_verdict((native.verdict, legacy.verdict))
+                failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
+                               if result.verdict == worst and worst != Verdict.PASS), None)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
+                               if result.verdict == Verdict.ENGINE_ERROR), None)
+                if failed is None:
                     failed = ('pair', engine_error_result(gate_id=gate_id, ctx=ctx,
                         artifact_path=None, artifact_sha256=None, reason=str(exc)))
-            details = {**native.to_plain_dict(), 'exit_models': models}
+            details = {**native.to_plain_dict(), 'exit_models': models, 'dual_verdict_rule': 'severity-v1'}
             if failed:
                 details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
             return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
