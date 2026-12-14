@@ -1618,7 +1618,6 @@ class PromptBuilder:
             )
             iteration_instructions = self._build_fitness_guidance(last)
 
-        result_detail = self._redact_excluded_oi_feedback(result_detail)
         cross_run_note = getattr(last, 'cross_run_note', '')
         if cross_run_note:
             result_detail += f'\n\nTesis similar a una estrategia existente: {cross_run_note}.'
@@ -1817,8 +1816,8 @@ class PromptBuilder:
             ),
             metrics_text=metrics_text,
             result_header=result_header,
-            result_detail=result_detail,
-            iteration_instructions=iteration_instructions,
+            result_detail=self._redact_excluded_oi_feedback(result_detail),
+            iteration_instructions=self._redact_excluded_oi_feedback(iteration_instructions),
         )
 
     # ── Helpers de formato ────────────────────────────────────────────────────
