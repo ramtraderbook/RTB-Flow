@@ -1386,3 +1386,45 @@ async def test_orphaned_fresh_recovery_replays_the_same_bound_candidate(prepared
     assert replay["expected_binding"] | {"dispatch_id": None} == binding | {"dispatch_id": None}
     assert replay["expected_binding"]["dispatch_id"] != binding["dispatch_id"]
 
+
+
+@pytest.mark.asyncio
+async def test_stale_evidence_reconciles_but_never_claims_fresh(prepared_storage):
+    storage, _, _ = prepared_storage
+    ready = False
+    launcher = AsyncMock(return_value={"nautilus_run_id": "r", "artifact_dir": "a"})
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, fresh_ready=lambda: ready)
+    # Completed Generator can build a shortlist even while evidence is stale.
+    assert (await coordinator.tick("milestone_run"))["state"] == "SHORTLISTED"
+    before = await storage.get_milestone("milestone_run")
+    for _ in range(3):
+        assert await coordinator.tick("milestone_run") == before
+    assert await storage.get_validation_attempts("milestone_run") == []
+    launcher.assert_not_called()
+    ready = True
+    await coordinator.tick("milestone_run")
+    launcher.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stale_evidence_does_not_claim_dispatching_attempt():
+    storage = MagicMock()
+    storage.get_milestone = AsyncMock(return_value={"state": "DISPATCHING"})
+    storage.claim_active_validation_dispatch = AsyncMock()
+    coordinator = MilestoneCoordinator(storage, launcher=AsyncMock(), verifier=None, fresh_ready=lambda: False)
+    assert (await coordinator.tick("r"))["state"] == "DISPATCHING"
+    storage.claim_active_validation_dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stale_evidence_reconciles_failed_generator():
+    from types import SimpleNamespace
+    storage = MagicMock()
+    storage.get_milestone = AsyncMock(side_effect=[{"state": "GENERATING"}, {"state": "EXHAUSTED"}])
+    storage.get_llm_run_config = AsyncMock(return_value=SimpleNamespace(status="error"))
+    storage.mark_milestone_exhausted = AsyncMock()
+    launcher = AsyncMock()
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, fresh_ready=lambda: False)
+    assert (await coordinator.tick("r"))["state"] == "EXHAUSTED"
+    storage.mark_milestone_exhausted.assert_awaited_once_with("r", "generator_error")
+    launcher.assert_not_called()

@@ -1,5 +1,7 @@
 # Generator Replay recovery
 
+A Fresh child classifies and seals the digest of the same fidelity summary bytes read at startup. A later refresh cannot change that receipt; an unpassed or mismatched startup digest fails closed. Current authority is still independently verified.
+
 Associated fresh Replay runs write a launch record and a terminal receipt in the
 Nautilus results tracking area. After restart an intact terminal receipt permits
 status/result reconstruction; promotion still passes the existing generator gates.

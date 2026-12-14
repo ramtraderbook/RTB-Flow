@@ -629,7 +629,7 @@ def _append_observational_day_checkpoint(day_index: int, day_str: str, strategy)
     )
 
 
-def _publish_fresh_child_completion(output_dir: str) -> None:
+def _publish_fresh_child_completion(output_dir: str, fidelity_hash: str = "", fidelity_passed: bool = False) -> None:
     """Publish the child-owned completion before its short-lived host can exit."""
     artifact_dir = os.environ.get("RTB_FRESH_ARTIFACT_DIR")
     if not artifact_dir:
@@ -639,17 +639,12 @@ def _publish_fresh_child_completion(output_dir: str) -> None:
     binding = _read_json(Path(artifact_dir) / "request.json", "request").get(
         "expected_binding", {}
     )
-    fidelity_path = Path(_fidelity_summary_path(PROJECT_ROOT))
-    fidelity_hash = (
-        hashlib.sha256(fidelity_path.read_bytes()).hexdigest()
-        if fidelity_path.is_file() else ""
-    )
     publish_fresh_completion_from_output(
         artifact_dir,
         output_dir,
         fidelity_gate={
             "sha256": fidelity_hash,
-            "status": "passed" if fidelity_hash == binding.get("fidelity_gate_sha256") else "failed",
+            "status": "passed" if fidelity_passed and fidelity_hash == binding.get("fidelity_gate_sha256") else "failed",
         },
     )
 
@@ -679,21 +674,21 @@ def _same_python_environment(recorded: object) -> bool:
         return False
 
 
-def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY) -> dict:
+def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY, *, summary_bytes: bytes | None = None) -> dict:
     """Return native fidelity gate state from the gate summary file.
 
     Missing, unreadable, legacy, or wrong-environment summaries are `untested`:
     native mode can run with explicit metadata, but cannot claim promotion.
     """
     path = Path(summary_path)
-    if not path.exists():
+    if summary_bytes is None and not path.exists():
         return {
             "gate_status": "untested",
             "failed_gates": [],
             "untested_gates": EXPECTED_FIDELITY_GATES.copy(),
         }
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(summary_bytes.decode("utf-8") if summary_bytes is not None else path.read_text(encoding="utf-8"))
     except Exception as exc:
         return {
             "gate_status": "untested",
@@ -2408,7 +2403,7 @@ def _compat_baseline_env(source: dict[str, str] | None = None) -> dict[str, str]
 
 def _parity_baseline_timeout(args: argparse.Namespace) -> float:
     """Budget the full inclusive UTC replay window, including preroll."""
-    days = (datetime.fromisoformat(args.date_to).date() - datetime.fromisoformat(args.date_from).date()).days + 1
+    days = (datetime.strptime(args.date_to, "%Y-%m-%d").date() - datetime.strptime(args.date_from, "%Y-%m-%d").date()).days + 1
     timeout = max(3600, days * 600)
     override = os.environ.get("RTB_PARITY_BASELINE_TIMEOUT_S")
     if override is not None:
@@ -3107,7 +3102,16 @@ def main() -> None:
         )
         sys.exit(1)
 
-    native_gate_status = get_gate_status(_fidelity_summary_path(PROJECT_ROOT))
+    # Snapshot the same bytes used for classification before refresh can replace them.
+    fresh_fidelity_hash = ""
+    summary_bytes = None
+    if os.environ.get("RTB_FRESH_ARTIFACT_DIR"):
+        try:
+            summary_bytes = Path(_fidelity_summary_path(PROJECT_ROOT)).read_bytes()
+            fresh_fidelity_hash = hashlib.sha256(summary_bytes).hexdigest()
+        except OSError:
+            summary_bytes = b""
+    native_gate_status = get_gate_status(_fidelity_summary_path(PROJECT_ROOT), summary_bytes=summary_bytes)
     if config.execution_mode == "nautilus_trade_fill" and native_gate_status["gate_status"] == "failed":
         failed = ", ".join(native_gate_status.get("failed_gates") or ["unknown"])
         print(
@@ -3243,7 +3247,7 @@ def main() -> None:
                       strategies_dir=args.strategies_dir,
                       strategy_yaml_sha256=_strategy_yaml_sha256_at_load,
                       signal_strategy=strategy)
-        _publish_fresh_child_completion(out_dir)
+        _publish_fresh_child_completion(out_dir, fresh_fidelity_hash, native_gate_status["gate_status"] == "passed" and not native_gate_status.get("untested_gates") and not native_gate_status.get("failed_gates"))
 
         m = metrics
         days_n = len(days)
@@ -4051,7 +4055,7 @@ def main() -> None:
         write_execution_evidence(out_dir, evidence)
     except Exception as exc:
         logger.warning("Could not write execution evidence: %s", exc)
-    _publish_fresh_child_completion(out_dir)
+    _publish_fresh_child_completion(out_dir, fresh_fidelity_hash, native_gate_status["gate_status"] == "passed" and not native_gate_status.get("untested_gates") and not native_gate_status.get("failed_gates"))
 
     # ── Summary ───────────────────────────────────────────────────────────────
     m = metrics

@@ -48,6 +48,7 @@ class MilestoneCoordinator:
         verifier: Callable[[str, dict[str, Any]], Any] | None,
         fidelity_gate_sha256: str = "0" * 64,
         fidelity_gate_sha256_provider: Callable[[], str] | None = None,
+        fresh_ready: Callable[[], Any] | None = None,
         planner_mode: str = "strict",
         bounded_profile: bool = False,
         bounded_preflight: Callable[[dict[str, Any], Any], Any] | None = None,
@@ -60,6 +61,7 @@ class MilestoneCoordinator:
         self._verifier = verifier
         self._fidelity_gate_sha256 = fidelity_gate_sha256
         self._fidelity_gate_sha256_provider = fidelity_gate_sha256_provider
+        self._fresh_ready = fresh_ready
         self._planner_mode = planner_mode
         self._bounded_profile = bounded_profile
         self._bounded_preflight = bounded_preflight
@@ -129,6 +131,12 @@ class MilestoneCoordinator:
             candidates = await self._storage.list_screening_candidates(run_id)
             ranked = rank_screening_candidates(candidates)
             return await self._storage.persist_shortlist(run_id, ranked)
+
+        # Recovery may reconcile old work with stale evidence, but must not
+        # claim or dispatch a new Fresh attempt until the authority is current.
+        if state in {"SHORTLISTED", "DISPATCHING"} and self._fresh_ready is not None:
+            if not await _resolve(self._fresh_ready()):
+                return milestone
 
         if state == "SHORTLISTED":
             shortlist = await self._storage.get_shortlist(run_id)

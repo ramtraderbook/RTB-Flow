@@ -2727,9 +2727,8 @@ def _replay_unvalidatable_indicators(yaml_content: str) -> list[str]:
 
 async def _fidelity_state(*, start: bool = False) -> dict:
     from backend.generator.fidelity_refresh import request_status
-    from backend_nautilus.api.backtest_routes import _resolve_nautilus_python
     try:
-        return await asyncio.to_thread(request_status, _resolve_nautilus_python(), start=start)
+        return await asyncio.to_thread(request_status, _replay_python(), start=start)
     except Exception:
         logger.exception("Generator fidelity preparation unavailable")
         raise HTTPException(status_code=503, detail="Fidelity preparation unavailable; check the Nautilus environment and server log")
@@ -3402,10 +3401,15 @@ def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
 _FIDELITY_NOT_READY = "Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py"
 
 
+def _replay_python() -> str:
+    from backend_nautilus.api.backtest_routes import _resolve_nautilus_python
+    return _resolve_nautilus_python()
+
+
 def _fidelity_gate_ready() -> bool:
     """Use the Replay environment and its canonical read-only authority checker."""
     try:
-        python = _get_nautilus_venv_python()
+        python = _replay_python()
         summary = os.environ.get("RTB_FIDELITY_GATES_SUMMARY", str(_PROJECT_ROOT / "fidelity_gates_summary.json"))
         result = subprocess.run(
             [str(python), "-B", "-c", "import json,sys; from pathlib import Path; from backend.generator.fidelity_refresh import check_evidence; print(json.dumps(check_evidence(Path(sys.argv[1]))))", summary],
@@ -3422,7 +3426,7 @@ def _llm_fidelity_status(ready: bool) -> dict:
         return {'status': 'ready', 'message_es': 'Verificación de fidelidad aprobada.'}
     try:
         from backend.generator.fidelity_refresh import request_status
-        state = request_status(str(_get_nautilus_venv_python()))
+        state = request_status(_replay_python())
     except Exception:
         logger.exception('No se pudo consultar la verificación de fidelidad')
         return {'status': 'failed', 'message_es': 'No se pudo consultar la verificación de fidelidad. Revisá el registro del servidor.'}
@@ -3435,18 +3439,19 @@ def _llm_fidelity_status(ready: bool) -> dict:
 
 
 def _ensure_milestone_coordinator() -> bool:
-    """Bind once after verified evidence exists, never during an active run."""
+    """Bind when a summary exists; launch still requires current passing evidence."""
     global _milestone_coordinator
     with _coordinator_lock:
         if _milestone_coordinator is not None:
             return True
-        if _storage is None or _current_run_id is not None or not _fidelity_gate_ready():
+        if _storage is None or _current_run_id is not None:
             return False
         try:
             from backend.generator.milestone_runtime import build_productive_coordinator
-            coordinator = build_productive_coordinator(_storage, Path(__file__).resolve().parents[2])
-            if not _fidelity_gate_ready():
-                return False
+            coordinator = build_productive_coordinator(
+                _storage, Path(__file__).resolve().parents[2],
+                fresh_ready=lambda: asyncio.to_thread(_fidelity_gate_ready),
+            )
             _milestone_coordinator = coordinator
             return True
         except Exception:

@@ -59,7 +59,20 @@ def test_reused_pid_is_dead(tmp_path, monkeypatch):
     run_dir, binding = _attempt(tmp_path, os.getpid(), started)
     monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("Windows must not call os.kill"))
     monkeypatch.setattr(artifacts, "_windows_creation_ns", lambda *_: started + 6_000_000_000)
-    assert artifacts._pid_is_alive(os.getpid(), started) is artifacts.ProcessLiveness.DEAD
+    assert artifacts._pid_is_alive(os.getpid(), started) is artifacts.ProcessLiveness.UNKNOWN
+    assert artifacts.recover_fresh_dispatch(tmp_path, run_dir.name, binding)['recovered'] is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process API")
+def test_self_binding_uses_child_creation_after_slow_artifact_writes(tmp_path, monkeypatch):
+    started = time.time_ns() - 60_000_000_000
+    run_dir, binding = _attempt(tmp_path, 0, started)
+    creation = started + 30_000_000_000
+    monkeypatch.setattr(artifacts, "_process_creation_ns", lambda pid: creation)
+    monkeypatch.setattr(artifacts, "_windows_creation_ns", lambda *_: creation)
+    artifacts.self_bind_fresh_process_identity(environ={"RTB_FRESH_ARTIFACT_DIR": str(run_dir), "RTB_FRESH_STARTED_AT_NS": str(started)}, pid=os.getpid())
+    assert artifacts.recover_fresh_dispatch(tmp_path, run_dir.name, binding)["recovered"] is True
+    monkeypatch.setattr(artifacts, "_windows_creation_ns", lambda *_: creation + 100)
     with pytest.raises(artifacts.FreshDispatchOrphaned):
         artifacts.recover_fresh_dispatch(tmp_path, run_dir.name, binding)
 
@@ -97,12 +110,8 @@ def test_pid_reuse_boundary(tmp_path, monkeypatch, offset, dead):
     monkeypatch.setattr(artifacts, "_windows_creation_ns", lambda *_: started + offset)
     monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("Windows must not call os.kill"))
     before = {p.name: p.read_bytes() for p in run_dir.iterdir()}
-    if dead:
-        with pytest.raises(artifacts.FreshDispatchOrphaned) as error:
-            artifacts.recover_fresh_dispatch(tmp_path, run_dir.name, binding)
-        assert str(error.value) == "Fresh dispatch process is no longer active and has no completion artifact"
-    else:
-        assert artifacts.recover_fresh_dispatch(tmp_path, run_dir.name, binding) == {
-            "nautilus_run_id": run_dir.name, "artifact_dir": str(run_dir), "recovered": True,
-        }
+    assert artifacts._pid_is_alive(os.getpid(), started) is (artifacts.ProcessLiveness.UNKNOWN if dead else artifacts.ProcessLiveness.ALIVE)
+    assert artifacts.recover_fresh_dispatch(tmp_path, run_dir.name, binding) == {
+        "nautilus_run_id": run_dir.name, "artifact_dir": str(run_dir), "recovered": True,
+    }
     assert {p.name: p.read_bytes() for p in run_dir.iterdir()} == before

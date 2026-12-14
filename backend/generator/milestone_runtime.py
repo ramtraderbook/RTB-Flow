@@ -91,7 +91,7 @@ class MissingSignalLedgerError(TypeError):
     """Persisted shortlist evidence can never pass the bounded preflight: not transient."""
 
 
-def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneCoordinator:
+def build_productive_coordinator(storage: Any, project_root: Path, *, fresh_ready=None) -> MilestoneCoordinator:
     def bounded_preflight(row: dict[str, Any], intent: Any, windows: dict[str, Any] | None = None) -> dict[str, Any]:
         import yaml
 
@@ -235,6 +235,7 @@ def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneC
         verifier=verify_fresh_artifacts,
         fidelity_gate_sha256=fidelity_summary_sha256(project_root),
         fidelity_gate_sha256_provider=lambda: fidelity_summary_sha256(project_root),
+        fresh_ready=fresh_ready,
         planner_mode="strict",
         bounded_profile=True,
         bounded_preflight=bounded_preflight,

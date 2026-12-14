@@ -24,6 +24,34 @@ def test_timeout_scales_with_inclusive_replay_days(monkeypatch, caplog, end, exp
     assert str(expected) in caplog.text
 
 
+def test_unpadded_dates_use_cli_date_parser(monkeypatch):
+    monkeypatch.delenv("RTB_PARITY_BASELINE_TIMEOUT_S", raising=False)
+    observed = []
+    monkeypatch.setattr(runner.subprocess, "run", lambda cmd, **kw: observed.append(kw["timeout"]) or SimpleNamespace(returncode=1, stdout="", stderr=""))
+    runner._run_compat_baseline_for_parity(runner._parse_args(["--strategy", "test", "--from", "2026-3-1", "--to", "2026-3-7"]))
+    assert observed == [4200]
+
+
+def test_fresh_completion_uses_startup_evidence_not_replaced_file(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import os
+    summary = tmp_path / 'summary.json'
+    old = b'{"gate_status":"passed"}'
+    summary.write_bytes(old)
+    digest = hashlib.sha256(old).hexdigest()
+    (tmp_path / 'request.json').write_text(json.dumps({'expected_binding': {'fidelity_gate_sha256': digest}}))
+    monkeypatch.setenv('RTB_FRESH_ARTIFACT_DIR', str(tmp_path))
+    monkeypatch.setenv('RTB_FIDELITY_GATES_SUMMARY', str(summary))
+    published = []
+    monkeypatch.setattr(runner, 'publish_fresh_completion_from_output', lambda *args, **kwargs: published.append(kwargs['fidelity_gate']))
+    summary.write_bytes(b'new summary')
+    runner._publish_fresh_child_completion('output', digest, True)
+    assert published == [{'sha256': digest, 'status': 'passed'}]
+    runner._publish_fresh_child_completion('output', digest, False)
+    assert published[-1]['status'] == 'failed'
+
+
 def test_positive_override(monkeypatch):
     monkeypatch.setenv("RTB_PARITY_BASELINE_TIMEOUT_S", "12.5")
     observed = []

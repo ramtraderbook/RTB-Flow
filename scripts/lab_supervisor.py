@@ -304,9 +304,11 @@ def start_fidelity_refresh():
             if str(ROOT) not in sys.path:
                 sys.path.insert(0, str(ROOT))
             from backend.generator.fidelity_refresh import request_status
-            state = request_status(sys.executable)
+            from backend_nautilus.api.backtest_routes import _resolve_nautilus_python
+            python = _resolve_nautilus_python()
+            state = request_status(python)
             if state.get('status') == 'needed':
-                state = request_status(sys.executable, start=True)
+                state = request_status(python, start=True)
             if state.get('status') in {'failed', 'interrupted'}:
                 logging.error('Lab fidelity auto-refresh: %s', state.get('message', state['status']))
             else:
