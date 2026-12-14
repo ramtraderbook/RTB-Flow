@@ -69,7 +69,11 @@ allows normal startup latency. On POSIX a permission error indicates an existing
 process. Unknown liveness is logged at a limited rate and remains recovered/running
 for the next check: it does not mark the attempt orphaned or consume a retry.
 A definitely dead process without a completion artifact remains orphaned.
-Artifact binding and completion verification remain unchanged.
+Artifact binding and completion verification remain unchanged. When fidelity
+summary evidence is stale, a previously launched DISPATCHING attempt is still
+recovered by dispatch ID and its completion can be verified against its sealed
+digest. A dispatch without existing artifacts waits for current passing evidence;
+waiting does not launch a child or consume a retry.
 
 ## Deduplication cost and tracking retention
 

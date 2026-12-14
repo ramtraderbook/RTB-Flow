@@ -136,7 +136,26 @@ class MilestoneCoordinator:
         # claim or dispatch a new Fresh attempt until the authority is current.
         if state in {"SHORTLISTED", "DISPATCHING"} and self._fresh_ready is not None:
             if not await _resolve(self._fresh_ready()):
-                return milestone
+                if state != "DISPATCHING" or self._recovery is None:
+                    return milestone
+                attempt = await self._storage.get_active_validation_attempt(run_id)
+                if not isinstance(attempt, dict):
+                    return milestone
+                recovered = await _resolve(self._recovery(attempt))
+                if recovered is None:
+                    return milestone
+                claimed = await self._storage.claim_active_validation_dispatch(
+                    run_id, owner=self._dispatch_owner,
+                    lease_seconds=self._dispatch_lease_seconds,
+                )
+                if not claimed or not claimed.get("dispatch_claimed"):
+                    return milestone
+                if claimed["attempt_id"] != attempt["attempt_id"]:
+                    raise RuntimeError("active Fresh dispatch changed during recovery")
+                await self._storage.record_attempt_dispatch(
+                    claimed["attempt_id"], recovered["nautilus_run_id"], recovered["artifact_dir"]
+                )
+                return (await self._storage.get_milestone(run_id)) or {}
 
         if state == "SHORTLISTED":
             shortlist = await self._storage.get_shortlist(run_id)

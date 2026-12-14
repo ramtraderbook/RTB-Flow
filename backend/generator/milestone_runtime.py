@@ -75,7 +75,14 @@ def recover_fresh_attempt(attempt: dict[str, Any]) -> dict[str, Any] | None:
     artifact_dir = attempt.get("artifact_dir")
     nautilus_run_id = attempt.get("nautilus_run_id")
     if not artifact_dir or not nautilus_run_id:
-        return None
+        dispatch_id = attempt.get("dispatch_id")
+        if not dispatch_id:
+            return None
+        # Use the same result root and deterministic identity as run_backtest.
+        from backend_nautilus.api import backtest_routes
+
+        nautilus_run_id = f"naut_{dispatch_id}"
+        artifact_dir = backtest_routes._RESULTS_DIR / "fresh-artifacts" / nautilus_run_id
     run_dir = Path(artifact_dir)
     recovered = recover_fresh_dispatch(
         run_dir.parent,
