@@ -13,6 +13,8 @@ import {
   fetchCampaigns,
   fetchCandidateReport,
   fetchCandidatePerformance,
+  fetchStressDetails,
+  type StressDetails,
   type CandidatePerformance,
   fetchCandidates,
   fetchRunReport,
@@ -133,6 +135,7 @@ export interface UseCandidateArtifactsResult {
   runReport: FetchState<RunReport>
   transitions: FetchState<Transition[]>
   performance: FetchState<CandidatePerformance>
+  stress: FetchState<StressDetails>
   refresh: () => void
 }
 
@@ -146,13 +149,15 @@ const EMPTY_STATE = { data: null, loading: false, error: null }
 export function useCandidateArtifacts(
   campaignId: string | null,
   candidateId: string | null,
-  options: { performance?: boolean } = {},
+  options: { performance?: boolean; stress?: boolean } = {},
 ): UseCandidateArtifactsResult {
   const includePerformance = options.performance === true
+  const includeStress = options.stress === true
   const [report, setReport] = useState<FetchState<CandidateStatusReport>>(EMPTY_STATE)
   const [runReport, setRunReport] = useState<FetchState<RunReport>>(EMPTY_STATE)
   const [transitions, setTransitions] = useState<FetchState<Transition[]>>(EMPTY_STATE)
   const [performance, setPerformance] = useState<FetchState<CandidatePerformance>>(EMPTY_STATE)
+  const [stress, setStress] = useState<FetchState<StressDetails>>(EMPTY_STATE)
   const mountedRef = useRef(true)
   // Bumped on every `load()` call so a response belonging to a SUPERSEDED
   // candidate selection can never overwrite the state of a newer selection
@@ -169,8 +174,15 @@ export function useCandidateArtifacts(
       setRunReport(EMPTY_STATE)
       setTransitions(EMPTY_STATE)
       setPerformance(EMPTY_STATE)
+      setStress(EMPTY_STATE)
       return
     }
+    if (includeStress) {
+      setStress({ data: null, loading: true, error: null })
+      fetchStressDetails(campaignId, candidateId)
+        .then(data => { if (mountedRef.current && requestIdRef.current === requestId) setStress({ data, loading: false, error: null }) })
+        .catch(exc => { if (mountedRef.current && requestIdRef.current === requestId) setStress({ data: null, loading: false, error: toApiError(exc) }) })
+    } else setStress(EMPTY_STATE)
     setReport({ data: null, loading: true, error: null })
     setRunReport({ data: null, loading: true, error: null })
     setTransitions({ data: null, loading: true, error: null })
@@ -216,7 +228,7 @@ export function useCandidateArtifacts(
           setTransitions({ data: null, loading: false, error: toApiError(exc) })
         }
       })
-  }, [campaignId, candidateId, includePerformance])
+  }, [campaignId, candidateId, includePerformance, includeStress])
 
   useEffect(() => {
     mountedRef.current = true
@@ -226,5 +238,5 @@ export function useCandidateArtifacts(
     }
   }, [load])
 
-  return { report, runReport, transitions, performance, refresh: load }
+  return { report, runReport, transitions, performance, stress, refresh: load }
 }

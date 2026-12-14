@@ -284,13 +284,13 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
             expected = json.loads(dispatch_trial_identity(winner['yaml_sha256'], *forward_window, {'execution': economics}))
             if json.dumps(payload, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
                 raise ValueError('partial forward identity mismatch')
-            forward_seals[(index, model)] = ref['output_hashes']['metrics']
+            forward_seals[(index, model)] = ref['output_hashes']
             seen.add(dispatch_id)
             fold_seen.add(dispatch_id)
-    return forward_seals
+    return forward_seals, seen
 
 
-def verify_true_wfo_gate(store, gate_result):
+def verify_true_wfo_gate(store, gate_result, *, capture=None):
     """Reconstruct and verify the machine's true-WFO evidence bindings."""
     from pathlib import Path
     from backend_nautilus.campaign.authoring import compute_params_sha256
@@ -299,6 +299,25 @@ def verify_true_wfo_gate(store, gate_result):
     from backend_nautilus.analysis.optimization_grid import build_grid_plan
     from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
+    seals = {}
+    def read_verified(path):
+        path = Path(path)
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if path in seals and seals[path] != digest:
+            raise ValueError('verified file changed during verification')
+        seals[path] = digest
+        return raw
+
+    def dispatch_snapshot():
+        return {row['dispatch_id']: (dict(row), store.get_dispatch_output_hashes(row['dispatch_id']))
+                for row in store.list_dispatches(gate_result.campaign_id)}
+
+    bindings = dispatch_snapshot() if capture is not None else None
+    if capture is not None and gate_result.artifact_path is not None:
+        raw = read_verified(gate_result.artifact_path)
+        if hashlib.sha256(raw).hexdigest() != gate_result.artifact_sha256:
+            raise ValueError('true WFO artifact hash mismatch')
     full = store.get_candidate_full(gate_result.candidate_id)
     campaign = store.get_campaign_full(gate_result.campaign_id)
     params_json = full['params_json']
@@ -310,7 +329,7 @@ def verify_true_wfo_gate(store, gate_result):
     validate_true_wfo(declaration, params['optimization'])
     config = validate_declaration({**params['optimization'], 'shortlist_k': params['optimization'].get('shortlist_k', 2)})
     version = store.get_strategy_version(full['yaml_sha256'])
-    source = version['yaml_bytes'] if version is not None else Path(full['yaml_path']).read_bytes()
+    source = version['yaml_bytes'] if version is not None else read_verified(full['yaml_path'])
     if hashlib.sha256(source).hexdigest() != full['yaml_sha256']:
         raise ValueError('minted YAML mismatch')
     grid_source = pre_mint_base_yaml(store, gate_result.campaign_id, gate_result.candidate_id, source, full['yaml_sha256'])
@@ -354,17 +373,24 @@ def verify_true_wfo_gate(store, gate_result):
             or any(not same_json(progress_bindings.get(k), expected[k]) for k in ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256', 'base_yaml_sha256', 'shortlist_policy', 'min_trades', 'economics', 'engine_provenance'))
             or not same_json(progress_bindings.get('initial_capital'), brief_initial_capital(json.loads(campaign['brief_json'])))):
         raise ValueError('progress identity mismatch')
-    forward_seals = _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
+    forward_seals, dispatch_ids = _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
     if any(type(fold['holding_bound_days']) is not int or fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
         raise ValueError('holding bound mismatch')
     ok, derived, reason = verify_stage_evidence(evidence, expected=expected,
                                                  initial_capital=brief_initial_capital(json.loads(campaign['brief_json'])),
-                                                 read_bytes=lambda path: Path(path).read_bytes())
+                                                 read_bytes=read_verified)
     if not ok or derived != gate_result.verdict.value:
         raise ValueError(reason or 'recorded verdict mismatch')
     from backend_nautilus.approval.true_wfo_checkpoint import _check_economics
     out = Path(gate_result.artifact_path).parent if gate_result.artifact_path is not None else None
-    _check_economics(out, evidence, json.loads(campaign['brief_json']), forward_seals)
+    _check_economics(out, evidence, json.loads(campaign['brief_json']), forward_seals, read_bytes=read_verified)
+    if capture is not None:
+        current = dispatch_snapshot()
+        bindings = {ident: bindings[ident] for ident in dispatch_ids}
+        if any(current.get(ident) != binding for ident, binding in bindings.items()):
+            raise ValueError('dispatch binding changed during verification')
+        capture.update(seals=seals, bindings=bindings)
+    return dispatch_ids
 
 
 def apply_gate_result(
@@ -447,10 +473,29 @@ def apply_gate_result(
             gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
                                   details={**gate_result.to_plain_dict(),
                                            'reason': f'replay snapshot verification failed: {exc}'})
+    def finalizer(dispatch_ids, capture, previous_callback):
+        def finalize_true_wfo(conn, result_id):
+            from pathlib import Path
+            for path, digest in capture['seals'].items():
+                if hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest:
+                    raise ValueError('verified file seal changed before commit')
+            rows = {row['dispatch_id']: row for row in store.list_dispatches(gate_result.campaign_id)}
+            for ident, binding in capture['bindings'].items():
+                if (ident not in rows or (dict(rows[ident]), store.get_dispatch_output_hashes(ident)) != binding):
+                    raise ValueError('dispatch binding changed before commit')
+            for dispatch_id in sorted(dispatch_ids):
+                if rows[dispatch_id]['outcome'] is None:
+                    store.record_dispatch_outcome(dispatch_id, 'PASS', ts_ms)
+            if previous_callback is not None:
+                previous_callback(conn, result_id)
+        return finalize_true_wfo
+
     if (gate_result.gate_id == 'true_wfo' and gate_result.verdict is Verdict.INCONCLUSIVE
             and 'true_wfo_evidence' in gate_result.details):
         try:
-            verify_true_wfo_gate(store, gate_result)
+            capture = {}
+            dispatch_ids = verify_true_wfo_gate(store, gate_result, capture=capture)
+            before_commit = finalizer(dispatch_ids, capture, before_commit)
         except Exception as exc:
             gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
                                   details={**gate_result.to_plain_dict(), 'reason': f'true WFO evidence verification failed: {exc}'})
@@ -471,7 +516,7 @@ def apply_gate_result(
             artifact_sha256=gate_result.artifact_sha256,
             details_json=details_json,
             produced_at_ms=gate_result.produced_at_ms,
-            before_commit=before_commit if gate_result.gate_id == 'wfo' else None,
+            before_commit=before_commit if gate_result.gate_id in ('wfo', 'true_wfo') else None,
         )
 
     candidate_row = store.get_candidate(gate_result.candidate_id)
@@ -560,7 +605,10 @@ def apply_gate_result(
 
     if gate_result.gate_id == 'true_wfo':
         try:
-            verify_true_wfo_gate(store, gate_result)
+            capture = {}
+            dispatch_ids = verify_true_wfo_gate(store, gate_result, capture=capture)
+            if 'true_wfo_evidence' in gate_result.details:
+                before_commit = finalizer(dispatch_ids, capture, before_commit)
         except Exception as exc:
             error = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
                             details={**gate_result.to_plain_dict(),

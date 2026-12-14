@@ -149,6 +149,7 @@ def run_candidate(args):
         sensitivity_n_trials=args.sensitivity_n_trials,
         sensitivity_thresholds=None if args.dsr_min is None else SensitivityThresholds(dsr_min=args.dsr_min),
         oat_min_robust_fraction=getattr(args, 'oat_min_robust_fraction', 0.5),
+        accept_scenarios_caution=getattr(args, 'accept_scenarios_caution', False),
         results_root=absolute(args.results_root if args.scenarios_results_root is None else args.scenarios_results_root),
         latency_results_root=absolute(args.results_root if args.latency_results_root is None else args.latency_results_root))
     return asyncio.run(execute_library(
@@ -166,9 +167,19 @@ def run_candidate(args):
            if value is not None}))
 
 
+class _CampaignArgumentParser(argparse.ArgumentParser):
+    def _get_option_tuples(self, option_string):
+        matches = super()._get_option_tuples(option_string)
+        # Exclude only the new safety opt-in from abbreviation matching, so
+        # existing options retain their previous unique and ambiguous prefixes.
+        if option_string.partition('=')[0] != '--accept-scenarios-caution':
+            return [match for match in matches if match[1] != '--accept-scenarios-caution']
+        return matches
+
+
 def main():
     parser = argparse.ArgumentParser(description='Campaign library intake, explicit parameter checkpoint and bounded execution (no financial approval or live arming).')
-    commands = parser.add_subparsers(dest='command', required=True)
+    commands = parser.add_subparsers(dest='command', required=True, parser_class=_CampaignArgumentParser)
     recommend = commands.add_parser('recommend-wfo', description='Read-only fixed WFO recommendation; never executes or approves.')
     source = recommend.add_mutually_exclusive_group(required=True)
     source.add_argument('--brief', help='JSON brief containing timeframe, is_from and is_to.')
@@ -228,6 +239,7 @@ def main():
     policy_help = 'required to evaluate the testnet gate; project policy suggests 20 / 30 (MAINNET_MIN_TESTNET_SESSIONS / MAINNET_EVIDENCE_MAX_AGE_DAYS)'
     run.add_argument('--testnet-min-sessions', type=_positive_int, help=policy_help)
     run.add_argument('--testnet-max-age-days', type=_nonnegative_int, help=policy_help)
+    run.add_argument('--accept-scenarios-caution', action='store_true', help='Explicitly accept a bound fresh scenarios CAUTION (full flag spelling required); repeat when scenarios are re-evaluated. Does not change thresholds.')
     run.add_argument('--allow-real-approval-evidence', action='store_true', help='records APPROVED_FOR_REAL evidence only; never arms mainnet')
     preflight = commands.add_parser('preflight', description='Read-only readiness report. Exit 0 if ready, 4 if blocked; OOS coverage is deferred.')
     for option in ('db', 'campaign-id', 'candidate-id'):

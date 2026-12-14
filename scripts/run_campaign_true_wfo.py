@@ -193,6 +193,9 @@ def execute(args, runner=None):
                 active['not_started'] = True
                 raise
             if child.returncode != 0:
+                if context[0] is not None:
+                    with CampaignStore(context[0], create=False) as store:
+                        store.record_dispatch_outcome(active['id'], 'ENGINE_ERROR', context[3])
                 raise ValueError('child failed')
             raw = metrics_path.read_bytes()
             metrics = json.loads(raw)

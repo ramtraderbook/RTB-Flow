@@ -1,11 +1,10 @@
 import type { OatSummary, StagePanel } from '../campaignApi'
-import DetailsBlock from '../DetailsBlock'
 import { redactReservedWindowKeys } from '../reservedWindowGuard'
 import { formatNumber, formatFractionPct } from '../../../utils/formatNumber'
 
 const safe = (v: unknown) => typeof v === 'string' ? redactReservedWindowKeys(v).value : 'No disponible'
 const fmt = (v: unknown, decimals = 2) => typeof v === 'number' && Number.isFinite(v) ? formatNumber(v, decimals) : 'No disponible'
-export default function StageInsights({ sensitivity, scenarios }: { sensitivity?: StagePanel; scenarios?: StagePanel }) {
+export default function StageInsights({ sensitivity }: { sensitivity?: StagePanel }) {
   const oat = sensitivity?.present ? sensitivity.details?.oat as OatSummary | undefined : undefined
   const points = Array.isArray(oat?.points) ? oat.points : []
   const magnitude = Math.max(1, ...points.map(p => typeof p.pnl === 'number' && Number.isFinite(p.pnl) ? Math.abs(p.pnl) : 0))
@@ -17,6 +16,5 @@ export default function StageInsights({ sensitivity, scenarios }: { sensitivity?
       <h3>Monte Carlo estrés</h3>{mc ? <table><tbody>{fields.map(([label,key]) => <tr key={key}><th>{label}</th><td>{fmt(mc[key], key === 'n_sims' ? 0 : 2)}</td></tr>)}<tr><th>Riesgo de ruina</th><td>{typeof mc.risk_of_ruin === 'number' && Number.isFinite(mc.risk_of_ruin) ? formatFractionPct(mc.risk_of_ruin).replace(/^\+/, '') : 'No disponible'}</td></tr></tbody></table> : <p>No disponible</p>}
       <p className="campaign-report-note">Diagnósticos de solo lectura; no constituyen aprobación.</p></>}
     </section>
-    <section id="report-scenarios"><h2>Escenarios de robustez</h2>{scenarios?.present && scenarios.details ? <DetailsBlock details={scenarios.details} /> : <p>No disponible</p>}</section>
   </>
 }

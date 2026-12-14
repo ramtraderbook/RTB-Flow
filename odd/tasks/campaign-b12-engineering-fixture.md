@@ -20,10 +20,22 @@ Status: active
 
 - S12: «Aprobar y ejecutar el diagnóstico aislado» to «¿Aprobás registrar y ejecutar `b12-engfix-r4` / `b12-engfix-long-r4` con la propuesta `558f84bb…`, YAML `f9956cdc…` y parámetros `06fd8b29…`? Son 500 USDT simulados, 5×, tamaño fijo 150 USDT, SL 0,40 %, TP 0,54/0,55/0,56 %, DSR > 0,95 y los demás filtros de r3 sin cambios. Las dos verificaciones independientes pendientes siguen sin certificar.» «Base nueva no promocionable. Desde optimización hasta latencia si los filtros lo permiten, con productores externos. Sin OOS, paper ni órdenes.»
 
+- S13: «Agregar la opción y aceptar CAUTION (recomendado)» «Agrego `--accept-scenarios-caution` a la CLI, con pruebas y docs, sin cambiar umbrales. Después registro Escenarios en r4 con tu aceptación explícita, que queda en el recibo, y corro Latencia real 0/30/80 ms. Sin OOS ni órdenes.»
+
+- S14: «continua!! resuelve:  ### Qué queda pendiente
+
+ 1. T5 — Persistencia y recuperación de despachos: continúa bloqueada, sin nuevos intentos autorizados.
+ 2. Completar la presentación detallada de Escenarios y Latencia.
+ 3. Verificar Performance por separado.
+ 4. Resolver la indisponibilidad de la revisión nativa RDD.
+el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana este perfecto funcionando al 100%!!!» «Sí, una verificación aislada (recomendado)» «Comparar los archivos con el commit base, probar persistencia y recuperación con SQLite temporal y detenerse si no hay veredicto.»
+
+- S15: «continua!!necesito tener el flujo campana operativo en su totalidad!!» «Correr OOS real de r4 (recomendado)» «Un Replay Nautilus fresco sobre la ventana reservada, registrado con --max-steps 1. Luego compruebo que el paso a paper queda rechazado por diseño. Sin órdenes.» «Campaña sintética hasta APPROVED_FOR_REAL (recomendado)» «Base aislada, evidencia simulada y gates reales hasta APPROVED_FOR_REAL. Sin procesos live, sin órdenes y mainnet sigue apagado.»
+
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
-- T5 [blocked] Persist the verified dispatch outcome atomically with the stage. (S7) Risk items: 1 and 3. Route: dedicated fix; blocked on independent confirmation; commit: pending (separate commit).
+- T5 [done] Persist the verified dispatch outcome atomically with the stage within the verified backend scope. (S7, S14) Risk items: 1 and 3. The earlier isolated verification returned no S7 verdict (L49); bounded correction and integrated verification are recorded in L53–L55. Feature commits: `111d5f2a`, `6761966f`. Historical r4 source remains an anchor, not certification (L52).
 - T2 [done] Validate the real campaign and classify gate outcomes. (S2, S3, S5, S6, S9) Route: parent CLI; real r3 run stopped as required at terminal rejection (L23); r2 preserved at CRIBADO_PASSED.
 - T6 [done] Fix observable blocking stage ownership and heartbeat in a separate worktree. (S5, S8) Risk items: 3 and 4. Commit: `216b4f00`, integrated as `013681f7`; recheck evidence in L17.
 - T7 [done] Diagnose and, if proven, correct native multi-fill exit price export and downstream calculations without changing gates. (S5, S8) Independent T7 review MET; commit: `2e3b5572` in `fix/campaign-blocking-run-lifecycle`, integrated as `cbafeb12`.
@@ -31,7 +43,18 @@ Status: active
 - T4 [done] Verify bounded presentation QA and document evidence. (S5, S6) Route: fixture QA; r2 commit `09f27caf`, r3 test tooling commit `a36324f5` (439 added lines); evidence and UI limitation in L24.
 - T8 [done] Report verified train rejection reason and observed versus required count when proven, with API/UI tests and docs, using a runtime separate from r3. (S5, S6, S10) Route: bounded worker and parent checks; commit: `d03ce852` on isolated branch `feat/campaign-b12-reasons`.
 - T9 [done] Prepare and precheck r4 real-history nonpromotable diagnostic under unchanged gates. (S1–S4, S10, S11) Route: bounded worker and parent checks; generator `745fdaab`, proposal helper `85cce4d5`; evidence in L27–L28.
-- T10 [blocked] Run the real diagnostic under the approved bindings and limits in L27 and L29. (S5, S6, S11, S12) Paused awaiting migration session release before Monte Carlo; no D:. Route: bounded worker and parent checks; commit: pending.
+- T10 [done] Run the real diagnostic under the approved bindings and limits in L27 and L29. (S5, S6, S11, S12, S13) Scenarios PASS with explicit CAUTION acceptance; latency PASS (L43). Bounded offline presentation verified with limitations (L47). Route: bounded worker and parent checks; QA commit: `65edb319`.
+
+- T11 [done] Expose the existing operator scenarios CAUTION opt-in in the campaign CLI. (S13) Risk: item 2 (promotion gate opt-in). Route: bounded worker; commits: `f851a987` (test(nautilus): one-line test-double fix for test_on_stop_force_closes_native_open_position) and `6a39628f` (feat(campaign): --accept-scenarios-caution; 206 insertions / 1 deletion across `scripts/run_campaign.py`, `docs/STRATEGY_PROMOTION_WORKFLOW.md`, and new `backend_nautilus/tests/test_run_campaign_accept_caution_cli.py`).
+
+- T12 [done] Verify Performance backend separately. (S14) Backend `/performance` verification evidence in L49; route: parent checks; evidence commit: `20d40711`.
+- T13 [deferred] Native RDD review unavailability remains unresolved; no RDD operations for now. The native path has inherited ACLs and the elevated Windows PowerShell 5.1 could not perform the required non-elevated repair; no permissions changed (L49). Judgment Day is not an RDD receipt.
+- T14 [done] Complete backend reporting details for Scenarios and Latency. (S14) Functional backend checks and integration verified (L50–L51); commit: `9a4b476a`.
+- T16 [done] Fix Lab DB schema validation at startup with a read-only validator, never modifying the actual DB or T5. (S5, S6, S14) Risk item 3: shared contract. Functional backend checks verified (L51); separate commit: `92506ecb`. Native review remains unavailable.
+- T17 [done] Correct the single failing paper test fixture and verify the filtered synthetic regression suite within the verified backend scope; no frontend, live or OOS execution. (S5, S6, S14) Fixture commit `bd4b779b`, test-double repair in `111d5f2a`; integrated verification in L55.
+- T18 [done] Run real r4 OOS once and confirm paper refusal by the engineering guard (S15) Risk: item 1 (consumes the single OOS look, irreversible). Evidence: L57.
+- T19 [done] Synthetic end-to-end campaign through APPROVED_FOR_REAL with real gates, no live processes or orders (S15) Risk: item 2/3. Commit: `6fe87c72`; verifier MET after one correction (L57).
+- T15 [done] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14, S15) Frontend feature commit `09914df7`; offline Chromium harness commit `1d18f2bb`; evidence in L58.
 
 ## Log
 
@@ -247,3 +270,183 @@ The migration peer was notified before job97 sensitivity/OAT in the same C: envi
 Job97 reached `SENSITIVITY_PASSED` in 1h03m. Integrity/link and sealed artifact hash were checked; guard and bindings OK. DSR 0.9999894480232207 with 18 trials from the ledger (> approved 0.95). OAT PASS at threshold 0.5: 2/2 robust neighbours, 0 invalid. `p0000`: 133 trades, 401.0689; TP .54: 133 trades, 391.5263; TP .56: 130 trades, 383.6761. Bootstrap PnL median 401.49, CI 356.36–438.89; what-if high fee 362.31, missed signal 378.26. Engineering only, not promotion evidence.
 
 No campaign subprocess remains. T10 is paused awaiting migration session release before Monte Carlo; no D:.
+
+### L34 — Migration and Monte Carlo
+
+Migration: common Git `D:/RTB-Flow/.git`, same worktree `feat/campaign-post-wfo-e2e` at `541f70ab`; Python `D:/RTB-Flow/.venv-nautilus/Scripts/python.exe` with Nautilus 1.231.0. The 27-slot hash `c8a6bfa8ef1f62c8`, replay identity and engine provenance matched sealed True WFO. The five pre-existing T5 files were preserved; no independent verdict, retry or commit was authorized.
+
+Job-98 official dual Monte Carlo PASS in ~9s: 133 trades per model, `MONTE_CARLO_PASSED`, DSR minimum 0.95. Snapshot seal `cbeee494c8e44650d091577898479d397d08e8a660eaa97f0f528bc488823c40` verified.
+
+### L35 — Scenario and fidelity blocker
+
+Job-99 real scenarios aborted at baseline with exit 5 after 25m47s: `summary_environment_mismatch` referred to the old Python path. No receipt or gate verdict; preserve outputs. Job-100 replacement PR fidelity summary `r4/fidelity-post-migration.json` failed with exit 1: 189 passed, 1 failed, 18 deselected. `test_on_stop_force_closes_native_open_position` lacked `_last_bar_close_ms` on its test double. No production edit; test-only correction and full gate rerun remain pending. No Escenarios retry until fidelity is green; no promotion or real/paper/testnet orders.
+
+Owner resumed: «con mi autorizacion inicia!!!»
+
+### L36 — Fidelity correction and gate rerun
+
+A one-line test-double-only fix initialized `_last_bar_close_ms=0.0`. RED: `AttributeError`; GREEN: 5 passed. Differential: 4 before/after. Job-1 PR fidelity: 190 passed, 18 deselected, 11 warnings, exit 0; `get_gate_status` passed without forced CI data.
+
+### L37 — Real scenarios and stop
+
+Job-2 ran three fresh real Replays with approved bindings in 1h, validation `VALIDATED`, native. Baseline adjusted 401.0689; fee shock 341.87 (85.24%); 5x slippage 319.63 (79.70%). Both scenarios passed the 50% floor (2 passed, 0 failed), but the latter was below the 80% ROBUST requirement: valid `CAUTION`, exit 4.
+
+Receipt `r4/results/scenarios_campaign_458bcd4a31a73ee716c4fcf3ac55d2076b8116e01eccd17d9dddb6129ffed68e_fidelity01/scenarios.json`, SHA256 `32b27fe9f4f52b7b745daed9c2e049e35f9132526bfe462f6dd775663dacb262`, matches the approved YAML, window and economics. SQLite remains `MONTE_CARLO_PASSED`, with no persisted scenario or latency runs. Stopped under authorization pending owner direction: no latency, OOS, gate changes or retries. This is diagnostic evidence, not promotion evidence.
+
+### L38 — CLI acceptance diagnosis and owner choice
+
+`StageInputs.accept_scenarios_caution` (backend_nautilus/campaign/driver.py:491, used at :1763/:1772 by ScenariosGate, recorded as details.accept_caution_opt_in) exists but scripts/run_campaign.py builds StageInputs (~line 137) without any way to set it, so a bound fresh CAUTION receipt can only map to FAIL from the CLI.
+
+«Agregar la opción y aceptar CAUTION (recomendado)» «Agrego `--accept-scenarios-caution` a la CLI, con pruebas y docs, sin cambiar umbrales. Después registro Escenarios en r4 con tu aceptación explícita, que queda en el recibo, y corro Latencia real 0/30/80 ms. Sin OOS ni órdenes.»
+
+### L39 — Exact CLI opt-in spelling
+
+Independent verification found argparse accepted abbreviated CAUTION opt-ins and could persist PASS without the full explicit flag; baseline rejected them. The CLI now rejects uniquely resolving partial spellings while preserving other option abbreviations. Focused tests cover rejection without execution or SQLite/receipt mutation. T11 remains in progress pending independent disposition. Advisory follow-up outside this slice: `backend_nautilus/live/robustness_gate.py:469` warns that the environment variable is set even when acceptance came from the CLI.
+
+### L40 — Approval resume compatibility
+
+Independent verification found that strategy approval resume forwards a namespace without `accept_scenarios_caution`, causing `AttributeError` in `run_candidate`; the same case passed on baseline `541f70ab`. The adapter now defaults an absent attribute to `False`, without adding an approval CLI flag. A stubbed regression verifies the default. Locally the approval CLI changed from 17 passed/1 failed to 18 passed; the five-file regression changed from 295 passed/1 failed to 297 passed (one new test). T11 remained in progress pending independent disposition at this point; no campaign was run.
+
+### L41 — T11 independent verification
+
+Round 1 found abbreviation `--accept-scenarios-cautio` opting in (fixed, L39); round 2 found the approval-resume caller crash (fixed, L40). Round 3 in a clean worktree at `541f70ab` with only T11 applied: claims 1–5 MET. Compatibility includes approval resume with `accept_scenarios_caution` False; CAUTION passes only with the full flag and recorded `accept_caution_opt_in` true, and fails without it; REJECT and INCONCLUSIVE never pass. Exact spelling and existing abbreviation parity hold across all subcommands; thresholds, identities and Cribado hashes are unchanged; docs are accurate. Parent baseline RED: 5 failed, 2 passed; candidate: 297 passed across five campaign/approval test files.
+
+Advisories: the private argparse hook works on Python 3.14.4 but is not a public contract; recheck on Python upgrades. `backend_nautilus/live/robustness_gate.py:469` names `ROBUSTNESS_GATE_ACCEPT_CAUTION` even when acceptance came from the CLI (follow-up; frozen during r4). Native review (RDD) was unavailable: `gentle-ai review mode status` reported the clone-local review mode path unsafe (ACL) after migration; not fixed.
+
+### L42 — r4 Scenarios registration
+
+Protected SQLite backup `r4/backups/pre-scenarios-step.db` had `quick_check` OK before the step. One official `run_campaign.py run ... --max-steps 1 --dsr-min 0.95 --accept-scenarios-caution` advanced r4 to `SCENARIOS_PASSED`; status shows scenarios present, integrity_checked, linked_to_transition, verdict PASS. Gate artifact SHA256 `32b27fe9f4f52b7b745daed9c2e049e35f9132526bfe462f6dd775663dacb262`, details `{"accept_caution_opt_in": true}`. Owner explicitly accepted CAUTION (S13).
+
+Real latency sweep 0/30/80 ms (legacy bar exits, 500 USDT, 5x, same IS window and staged YAML) launched to `r4/results/<staged>_latency01`; no latency verdict yet. T5 product diff hash unchanged `73c76867...`. Slice boundary: 19,283 authored changed lines in 138 commits on `feat/campaign-post-wfo-e2e` since `origin/master`; delivery shape to be chosen with the owner, no push.
+
+### L43 — r4 latency and preliminary presentation QA
+
+Parent-reported real latency registration: one official step exit 0 `STEP_LIMIT`, state `LATENCY_PASSED`; `pre-latency-step.db` quick_check OK; latency receipt SHA256 `e5fbbc4187e42de60c1b235bce3097e21b3f31ab42ba3631d3278a7d64903fa7`, integrity_checked and linked_to_transition true, six guards present. T10 execution is done; presentation remains pending.
+
+The protected r4 SQLite backup had quick_check OK; source SHA256 `fcf83505d34c975ca4bd13dc0b752740fd9553fe44c6b5d9048127c0e00e78a7` was unchanged before and after. Source `-wal` and `-shm` sidecars were present afterward and were not removed; their prior presence was not checked. r2/r3 preservation checks passed before and after (6 + 7 tests each).
+
+The first bounded r4 reader attempt reached transitions HTTP 200, but report and run-report returned HTTP 409: `invalid true WFO dispatch evidence`, caused by `progress identity mismatch` (`backend_nautilus/campaign/machine.py:341–356`). The cause of the mismatch is not yet isolated; this may reflect the QA runtime rather than corrupted evidence. No successful bundle or browser presentation is claimed, and no Vite server was started.
+
+### L44 — r4 presentation diagnosis, incomplete
+
+With the authorized Rust runtime, a sanitized in-memory diagnostic observed all three GETs HTTP 200, followed by fail-closed `forbidden read attempted` and no bundle. The rejected read originates in Monte Carlo evaluation via `funding_rates.table_meta()` → `load_table()` (`backend_nautilus/backtest/funding_rates.py:135`): that loader reads the whole funding table, whose date coverage was not inspected under the no-OOS boundary. It was not preloaded to evade the observer. The temporary exception-reporting patch was removed; no browser verification is claimed. Reader tests: r4 1 passed; r2+r3 13 passed. Presentation, redaction and stage-detail verification remain pending.
+
+### L45 — Unavailable-funding presentation capture, browser pending
+
+Owner approved an isolated presentation-only absent-funding path, without changing observer, identity or gate checks. The real loader used a verified nonexistent QA-local path and restored its singleton. With the Rust 27 runtime, real report, run-report and transitions returned HTTP 200; the observer completed without a violation and emitted a redacted bundle. This is unavailable-funding presentation evidence only, not a funding assessment. The report shows LATENCY_PASSED, 12 PASS gates and scenarios `accept_caution_opt_in=true`; later promotion gates are absent. MC reports funding stress not applied for lack of verified exposure. R4 tests: 3 passed; r2+r3: 13 passed. Initial test-first run failed at collection because the new helper did not exist, not a behavioral RED.
+
+Offline browser remains unverified: the authorized Python lacks Playwright (`ModuleNotFoundError`). The attempted Vite process exited because port 5199 was already occupied by another process; the readiness response belonged to that existing server, which was not stopped. The failed Vite log also announced dependency re-optimization before the port error; any Vite-owned cache effect was not inspected or removed. No screenshot or UI omission finding is claimed. No OOS or promotion was performed.
+
+### L46 — Reader preservation check; browser still pending
+
+`D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B -m pytest -p no:cacheprovider --tb=short backend_nautilus/tests/test_engineering_r4_reader.py` exited 0: 3 passed. The programmatic Vite/Node harness, browser assertions, screenshot, UI omission assessment and port-closure check remain pending; no browser presentation is claimed.
+
+### L47 — Bounded r4 offline presentation verified
+
+Superseding the pending presentation notes in L43–L46: parent job-4 Node Playwright Chromium passed against isolated programmatic Vite at `127.0.0.1:15249`, exit 0, with the port closed afterward. An independent verifier PASS covered the recorded offline presentation. Reader checks: r4 3 passed, r2/r3 13 passed; Node 6 passed. Three redacted responses were HTTP 200: `LATENCY_PASSED`, 12 PASS gates and 13 transitions, `p0000` and the correct minted hash. Static and smoke were not integrity reverified.
+
+Monte Carlo shows both models PASS, 133 trades each and 1000 simulations; funding stress was not applied. The unavailable funding loader was presentation-only: `replay_identity` still hashes the whole funding file, so this is not proof of byte isolation. Scenarios show PASS and opt-in true; Latency shows PASS and age_days only. The API omits the original CAUTION, individual scenarios and 0/30/80 metrics. The latency sweep used `bar_close_heuristic`, not native. Performance, websockets and external fonts were deliberately blocked. `results/b12-engineering-ui/r4/campaign-r4.png` shows IS/transition panels only.
+
+QA tooling commit `65edb319` is a separate 365-line slice; immediately after it, 19,648 authored changed lines in 139 commits lay since `origin/master`. Preserve slice boundaries; no publish. This is neither promotion nor T5 proof; no OOS execution.
+
+### L48 — User request and isolated verification choice
+
+continua!! resuelve:  ### Qué queda pendiente
+
+ 1. T5 — Persistencia y recuperación de despachos: continúa bloqueada, sin nuevos intentos autorizados.
+ 2. Completar la presentación detallada de Escenarios y Latencia.
+ 3. Verificar Performance por separado.
+ 4. Resolver la indisponibilidad de la revisión nativa RDD.
+el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana este perfecto funcionando al 100%!!!
+
+«Sí, una verificación aislada (recomendado)» «Comparar los archivos con el commit base, probar persistencia y recuperación con SQLite temporal y detenerse si no hay veredicto.»
+
+Exactly one new independent isolated T5 verification is authorized for the current five changes, using file contents at `79fd6244` as baseline, not the mutable Git index. Stop if no verdict. T12–T15 track the remaining work; frontend is last after the workflow is verified. RDD requires non-elevated Windows PowerShell 5.1; the current session is elevated. No new OOS or production authorization; routes and commits remain pending.
+
+### L49 — Verification and backend Performance
+
+The single T5 verification `mxm0fro4-10-ousd` was marked completed but delivered only: 'Verification is still running. No S7 verdict yet.' T5 is blocked: no relaunch, no proof and no T5 commit.
+
+Backend `/performance` was verified separately: pytest on `test_campaign_performance.py`, `test_campaign_performance_hardening.py` and `test_campaign_jd4_performance.py` passed 91 tests with one Starlette deprecation warning. A minimal TestClient used the protected r4 snapshot with its hash unchanged, the r4 inventory guard, r2 `observe_reads` only, and `campaign_actions._RESULTS_ROOT` set to r4 results. GET `/performance` returned HTTP 200; no OOS verdict. Replay and WFO were PASS, with three WFO folds.
+
+The native-bracket `nautilus_trade_fill` run used 500 USDT and 5×. `snapshot_verified` rows: 133 (125 winners); equity points: 449; `total_pnl` 421.42742215168; `total_pnl_pct` 84.28548443033601; WR 93.98496240601504; last equity 921.42742215168; residual 5.68e-14. All entry and exit prices and quantities were positive, exits were at or after entries, and equity was ordered. This is separate from the legacy latency sweep and is not promotion evidence.
+
+T13 remains blocked: the native path has inherited ACLs; elevated Windows PowerShell 5.1 cannot run the required non-elevated repair. No permission changes were made. T14 is investigating; T15 remains deferred.
+
+### L50 — Stress details and Lab schema validation
+
+T14 targeted implementation: initial RED had 11 failures from the missing route and 12 passes. Independent checks found three false HTTP 409s: custom multiplier names, nullable inconclusive latency, and INCONCLUSIVE without a transition. Correction RED: 4 failed; GREEN: 29 passed. Performance preservation: 48 passed. Independent rechecks: 3/3 MET. Integration remains pending.
+
+Protected r4 GET `/stress-details` returned HTTP 200 with the snapshot unchanged. Scenarios CAUTION was separate from gate PASS, with opt-in true and ratios 0.8523852492782029 and 0.7969573900077677. Latency used bar-close at 0/30/80 ms, 133 trades each, with 80 ms judged.
+
+Combined Lab check: 125 passed, 2 failed. At `backend/storage/database.py:700`, startup reported `Lab database schema incomplete: campaign_dispatch_ledger missing columns: (outcome, CHECK; initialize with Data`. T16 tracks the read-only validator fix; never modify the actual DB or T5. Separate commit pending.
+
+### L51 — T14 and T16 functional backend verification
+
+T16 RED: 3 failed, 8 passed; GREEN: 11 passed. The first independent setup excluded T14 but found Lab import drift and ran zero probes. A fresh isolated `D:/RTB-Flow/.worktrees/b12-t16-check` used only the two T16 files on `20d40711`, byte-compared: independent baseline 4 failed/4 passed versus candidate 8 passed; suite 11 passed. No migrations; usual WAL was preserved. Existing DELETE-to-WAL behavior remains.
+
+Combined integration now passed 131 tests with one Starlette deprecation warning. T14 functional backend commit `9a4b476a` and T16 commit `92506ecb` are separate slices, 444 and 56 diff lines respectively. T12 evidence commit is `20d40711`.
+
+Native T16 assess was high; inspect was blocked `authority-unavailable` by unsafe clone-local ACL. No mutation or automatic retry; supported non-elevated repair is required. Before the tracker, there were 20,267 lines in 143 commits. No push, no T5 verification, frontend unchanged.
+
+### L52 — Owner direction, historical anchor and remaining corrections
+
+resuelve lo que sea competncia de nuestro proyecto!!! si no funciona rdd por el momento, pues dejlo ahi.... para eso tenemos agrente verify y la skill dia del juicio!!! que mas falta o ya esta todo 100% funcional?
+
+Owner choices: «Anclar r4 y corregir T5 (recomendado)» and «Aceptarlo como diseño (recomendado)». The archive `archive/b12-r4-replay` at commit `86bf234c84fb4424a74e41ebce87085eaab30012` and frozen source diff SHA256 `73c76867a206050c435398eeec2723a2b2c354be656212a32f409bb07729c8ab` are a historical reproducibility anchor only, not a pass or independent T5 certification. T5 remains in progress; T13 is deferred, with no RDD operations. Judgment Day is not an RDD receipt.
+
+Judgment Day A-001/B-001 identity incompatibility was explicitly accepted unchanged. A-002 unverified forward trades and B-002 repeated DSR under the writer lock belong to the first correction batch. A-004/B-003 missing ENGINE_ERROR warning was not part of that Judgment Day batch; it was separately authorized in the previous choice description. A-003 is a duplicate lower-severity observation. None of these statements marks a correction or check done.
+
+Job-8 filtered synthetic regression summary: 2967 passed, 1 failed, 4 skipped, 8306 deselected, 380 warnings; shell tail masked the pytest failure. Isolated selector `backend_nautilus/tests/test_paper_smoke.py::TestMoneyStringRegression::test_native_trades_for_metrics_converts_money_strings` exited 1: the `SimpleNamespace` fixture is missing `native_order_events` in `native_trades_for_metrics`. T17 tracks the fixture correction and filtered synthetic regression; neither was verified at this point (see L53). No frontend, live or OOS execution is authorized by T17.
+
+### L53 — Bounded Judgment Day corrections and Paper fixture
+
+Round 1: RED three failed, then 30 passed. Both judges verified JD-A-002; for JD-B-002 Judge A verified but Judge B found a regression: a sealed artifact could change while waiting for the writer lock. Round 2 reproduced synthetic tampering and deletion. The isolated fix rechecks verified digests and dispatch bindings at finalization without DSR under the lock; both judges verified JD-B-002. Final parent job-9: 42 passed, exit 0.
+
+JUDGMENT: APPROVED for the bounded fixes on `976f8c24e888212c8736b8fa42c6bf3be9c5875d`, not for cross-revision compatibility or ENGINE_ERROR. Filesystem mutation after the final recheck is outside the SQLite guarantee. The owner accepted the Replay policy limitation; historical anchor `86bf234c84fb4424a74e41ebce87085eaab30012` is retained. The separate ENGINE_ERROR correction is in progress; T5 is not done.
+
+T17 fixture fix: `bd4b779b`. The exact selector in L52 was RED with exit 1 / 1 failed and GREEN with exit 0 / 1 passed; the parent verified the full synthetic Paper file with 26 passed and 2 warnings. The filtered synthetic suite remains pending on the final combined candidate. No RDD, frontend, actual OOS or promotion.
+
+### L54 — ENGINE_ERROR follow-up and combined regression
+
+ENGINE_ERROR follow-up `f8c41cde` was verified in isolation: a confirmed nonzero persisted and was preserved after reopen/retry; unknown stayed unset; the logical invocation timestamp was preserved (injected `123456789`). Verify recheck: 2 passed. Seven files were integrated byte-identically onto the campaign feature branch at `bd4b779b`; archive `86bf234c` remains intact.
+
+Job-10 filtered synthetic regression: 2985 passed, 1 failed, 4 skipped, 8306 deselected, 380 warnings; pytest exit 1. Its only failure was `test_campaign_events.py::test_checkpoint_event_and_gate_are_atomic[PASS-true_wfo-WFO_PASSED]`: DID NOT RAISE `IntegrityError` because the test double lacked the capture keyword. A one-line test-double-only fix retained identical assertions; the exact selector was RED then GREEN, and the parent checked 22 event tests passed.
+
+Job-11 filtered synthetic regression is running; no verdict yet. T5 and T17 are not done. No RDD, frontend, actual OOS or promotion.
+
+### L55 — Integrated backend verification and slice boundaries
+
+Job-11 integrated filtered synthetic suite: 2986 passed, 4 skipped, 8306 deselected, 380 warnings in 566.88s; actual pytest exit 0. T5 and T17 are done for the verified backend scope.
+
+Feature slice `111d5f2a`: 301 insertions / 23 deletions, atomic verification including the event test double. Feature slice `6761966f`: 58 insertions / 1 deletion, confirmed failures and contract. Seven files match verified `f8c41cde` byte-for-byte, with the additional test-only signature repair. T17's fixture is in `bd4b779b` and its test-double repair in `111d5f2a`. Preserve these slice boundaries. Before this tracker, the feature branch contained 20620 authored changed lines across 147 commits; no push.
+
+Historical archive `86bf234c` and the accepted policy remain unchanged: previous revisions are not valid on newer Replay code. T13 remains deferred and T15 pending. No actual OOS, paper, testnet, promotion or market executions, nor builds, were performed as part of this final verification.
+
+### L56 — Full campaign flow and bounded owner choices
+
+«continua!!necesito tener el flujo campana operativo en su totalidad!!»
+
+«Correr OOS real de r4 (recomendado)» «Un Replay Nautilus fresco sobre la ventana reservada, registrado con --max-steps 1. Luego compruebo que el paso a paper queda rechazado por diseño. Sin órdenes.»
+
+«Campaña sintética hasta APPROVED_FOR_REAL (recomendado)» «Base aislada, evidencia simulada y gates reales hasta APPROVED_FOR_REAL. Sin procesos live, sin órdenes y mainnet sigue apagado.»
+
+The six `b12_eng_*` triggers refuse `APPROVED_FOR_PAPER` and later states by design (S4). This supersedes the earlier no-OOS constraint only for r4's single real OOS look. No paper, testnet or mainnet execution and no orders are authorized. T18 and T19 are pending; T15 remains last.
+
+### L57 — Real OOS and synthetic full ladder
+
+The r4 OOS ran from anchor worktree `D:/RTB-Flow/.worktrees/b12-r4-anchor` at `86bf234c`; replay identity equal to r4 true WFO evidence: True. Data coverage was 56/56 days for aggTrades, klines, OI and liquidations. Backup `pre-oos-step.db` had `quick_check` ok. One official step exited 0 with `STEP_LIMIT`, advancing to `OOS_PASSED`: gate id 13 PASS, artifact SHA verified, transition `LATENCY_PASSED` -> `OOS_PASSED` linked, and the OOS look consumed with verdict PASS and `gate_result_id` 13.
+
+The validated native-bracket `nautilus_trade_fill` Replay used 500 USDT and 5x: 8 trades, total PnL -1.139 USDT (-0.228%), win rate 50%, PF 0.927 and max drawdown 1.595%. FINDING (owner decision, not changed): `OosGate` passes on VALIDATED classification without a profitability threshold, so a losing OOS still yields `OOS_PASSED`. IS 133 trades +84% versus OOS 8 trades -0.23% shows the hindsight fixture has no edge, as declared.
+
+On protected copy `paper-guard-probe.db`, the paper guard probe with `--accept-scenarios-caution` evaluated `approved_for_paper`; the trigger aborted with `engineering database refuses paper-or-later advancement`, exit 2. State remained `OOS_PASSED`, with no new gate row or transition (14). Backup `post-oos-step.db` was ok.
+
+T19 synthetic ladder commit `6fe87c72`: verifier MET after one correction. Unsigned/legacy evidence through `execute_library` leaves DB/WAL unchanged; the signed ladder reaches `APPROVED_FOR_REAL`; the mainnet guard refuses with exit 2. Advisory: the low-level driver accepts unsigned testnet manifests only from internal callers, not CLI/API (`driver.py:1238-1246`). T15 is now in progress.
+
+### L58 — Frontend stress presentation
+
+T15 is done: frontend `campaignApi`, `useCampaignData`, `StressPanel`, `CampaignReportPage` and tests are in `09914df7`; the offline Chromium harness is in `1d18f2bb`. Focused Vitest RED: 7 failed, 183 passed; GREEN: 190 passed. Broad campaign and pages: 255 passed after the identity test was updated to assert that the fifth `stress-details` request uses the same encoded IDs. Full frontend Vitest: 155 files, 1412 passed.
+
+Real r4 `stress-details` captured from the protected snapshot returned HTTP 200; snapshot SHA remained unchanged (`c066e4fe...`). Offline Chromium using programmatic Vite at `127.0.0.1:15249`, deny-by-default with websockets and performance blocked: 7/7 unit tests and browser PASS. Screenshot `campaign-r4-stress.png` shows gate PASS versus receipt CAUTION, opt-in Sí, fee_shock 85,24% and slippage_5x 79,70% (project format, no space before %); latency 0/30/80 ms, 133 trades, `bar_close_heuristic`, judged 80 ms. The initial browser failure was a wrong parent expectation of a space before %, not a UI defect.
+
+Open owner decisions: an OOS profitability floor (`OosGate` passes losing OOS); the low-level driver's acceptance of unsigned testnet manifests from internal callers only; RDD remains deferred; and delivery shape for 21072 authored lines across 153 commits. No push.

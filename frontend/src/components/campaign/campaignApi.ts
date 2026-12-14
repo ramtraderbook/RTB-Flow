@@ -267,6 +267,13 @@ export interface CandidatePerformance {
   oos: null | { gate_result_id: number; verdict: string; status: string; metrics: Metrics }
   wfo: null | { gate_result_id: number; verdict: string; summary: Record<string, number | string>; folds: { fold_id: string | number; decay_pct: number | null; decay_scoreable?: boolean; is_metrics: Metrics; oos_metrics: Metrics }[] }
 }
+export interface StressDetails {
+  scenarios: null | { gate_verdict: string; receipt_verdict: string; accept_caution_opt_in: boolean; rows: { name: string; baseline_pnl: number; stressed_pnl: number; retention_ratio: number; passed: boolean }[] }
+  latency: null | { gate_verdict: string; exit_model: string; judged_tier_ms: number | null; receipt_passed: boolean | null; cells: { latency_ms: number; total_pnl: number; total_trades: number; win_rate: number; max_drawdown_pct: number }[] }
+}
+export const fetchStressDetails = (campaignId: string, candidateId: string) =>
+  getJson<StressDetails>(`${candidatePath(campaignId, candidateId)}/stress-details`)
+
 export const fetchCandidatePerformance = (campaignId: string, candidateId: string) =>
   getJson<CandidatePerformance>(`${candidatePath(campaignId, candidateId)}/performance`)
 

@@ -14,6 +14,7 @@ def _bare_strategy() -> YAMLSignalStrategy:
     strat._native_submitted_client_ids = set()
     strat._pending_native_exit_reason = None
     strat._pending_native_exit = None
+    strat._last_bar_close_ms = 0.0
     # __new__ bypasses __init__, so attributes the exercised exit paths read must
     # be set explicitly. The native exit path reads _config.execution_gate
     # (_submit_native_exit) and _config.execution_mode/live_mode

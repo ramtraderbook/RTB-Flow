@@ -5,6 +5,7 @@ import { useCandidateArtifacts } from '../components/campaign/useCampaignData'
 import StatusReportPanel from '../components/campaign/StatusReportPanel'
 import PerformanceReport from '../components/campaign/report/PerformanceReport'
 import StageInsights from '../components/campaign/report/StageInsights'
+import StressPanel from '../components/campaign/report/StressPanel'
 import WfoPolicyPanel from '../components/campaign/report/WfoPolicyPanel'
 import MonteCarloPanel, { type MonteCarloEvidence } from '../components/campaign/report/MonteCarloPanel'
 import ObservabilityPanel, { type Observability } from '../components/campaign/report/ObservabilityPanel'
@@ -23,13 +24,13 @@ const sections = [
   { id: 'breakdowns', title: 'Desglose' }, { id: 'operation', title: 'Cómo opera' },
   { id: 'trades', title: 'Operaciones' }, { id: 'wfo', title: 'Walk-forward' },
   { id: 'true-wfo', title: 'True WFO' }, { id: 'wfo-policy', title: 'Política WFO' }, { id: 'monte-carlo', title: 'Monte Carlo' }, { id: 'observability', title: 'Observabilidad' },
-  { id: 'sensitivity', title: 'Sensibilidad' }, { id: 'scenarios', title: 'Escenarios' },
+  { id: 'sensitivity', title: 'Sensibilidad' }, { id: 'scenarios', title: 'Escenarios' }, { id: 'latency', title: 'Latencia' },
   { id: 'oos', title: 'OOS' }, { id: 'history', title: 'Evidencia' },
 ]
 const text = (value: string) => redactReservedWindowKeys(value).value
 
 function ReportBody({ campaignId, candidateId, search }: { campaignId: string; candidateId: string; search: string }) {
-  const artifacts = useCandidateArtifacts(campaignId, candidateId, { performance: true })
+  const artifacts = useCandidateArtifacts(campaignId, candidateId, { performance: true, stress: true })
   const requestedLayout = new URLSearchParams(search).get('layout')
   let referrerLayout: string | null = null
   try { const referrer = new URL(document.referrer); if (referrer.origin === window.location.origin && referrer.pathname === '/campaigns') referrerLayout = referrer.searchParams.get('layout') } catch { /* no usable referrer */ }
@@ -84,7 +85,8 @@ function ReportBody({ campaignId, candidateId, search }: { campaignId: string; c
     <WfoPolicyPanel policy={(run.data as (typeof run.data & { wfo_policy?: Record<string, unknown> }))?.wfo_policy} />
     <MonteCarloPanel data={(run.data as (typeof run.data & { monte_carlo?: MonteCarloEvidence }))?.monte_carlo} error={!!run.error} loading={run.loading} />
     <ObservabilityPanel data={(run.data as (typeof run.data & { observability?: Observability }))?.observability} error={!!run.error} loading={run.loading} />
-    <StageInsights sensitivity={report.data?.stages.find(stage => stage.gate_id === 'sensitivity')} scenarios={report.data?.stages.find(stage => stage.gate_id === 'scenarios')} />
+    <StageInsights sensitivity={report.data?.stages.find(stage => stage.gate_id === 'sensitivity')} />
+    <StressPanel state={artifacts.stress} />
     <section id="report-history"><h2>Evidencia y límites de lectura</h2>
       <p><strong>Ausencia explícita, no ceros.</strong> Los datos no disponibles no representan resultados nulos ni aprobación.</p>
       <details><summary>Reporte de estado y etapas</summary><StatusReportPanel state={report} /></details>

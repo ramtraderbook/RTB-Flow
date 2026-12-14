@@ -59,7 +59,7 @@ def _strict_economic_equal(actual, expected):
             and actual == expected)
 
 
-def _check_economics(out, evidence, brief, forward_seals):
+def _check_economics(out, evidence, brief, forward_seals, *, read_bytes=lambda path: Path(path).read_bytes()):
     """Check every persisted child receipt, including steps reused on a retry."""
     brief_execution_argv(brief, stage='replay')
     from backend_nautilus.campaign.true_wfo import brief_initial_capital, brief_trial_economics
@@ -82,12 +82,15 @@ def _check_economics(out, evidence, brief, forward_seals):
         window = '_'.join(fold['forward_window'])
         for directory, role in (('native_bracket', 'native'), ('bar_close_heuristic', 'legacy_bar_exits')):
             path = out / directory / window / point / 'metrics.json'
-            digest = forward_seals[(len(evidence['folds']) - 1, role)]
-            refs.append({'path': str(path), 'sha256': digest})
+            seals = forward_seals[(len(evidence['folds']) - 1, role)]
+            trades = read_bytes(path.with_name('trades.json'))
+            if hashlib.sha256(trades).hexdigest() != seals['trades']:
+                raise ValueError('child trades hash mismatch')
+            refs.append({'path': str(path), 'sha256': seals['metrics']})
     if not refs:
         raise ValueError('missing child metrics')
     for ref in refs:
-        raw = Path(ref['path']).read_bytes()
+        raw = read_bytes(ref['path'])
         if hashlib.sha256(raw).hexdigest() != ref['sha256']:
             raise ValueError('child metrics hash mismatch')
         metrics = json.loads(raw)
@@ -164,6 +167,17 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                     verify_true_wfo_gate(store, gate)
                     if artifact.read_bytes() != saved:
                         raise ValueError('artifact changed during verification')
+                    # A previously committed evidence-only receipt is historical:
+                    # verify it, but never backfill its dispatches or duplicate it.
+                    if verdict is Verdict.INCONCLUSIVE:
+                        for row in store.list_gate_results(candidate_id):
+                            if (row['campaign_id'] == campaign_id and row['candidate_id'] == candidate_id
+                                    and row['gate_id'] == GATE_ID and row['verdict'] == verdict.value
+                                    and row['artifact_path'] == str(artifact)
+                                    and row['artifact_sha256'] == gate.artifact_sha256
+                                    and json.loads(row['details_json']) == gate.to_plain_dict()):
+                                ok = True
+                                return {'status': 'BLOCKED', 'state': candidate['state'], 'error': 'true WFO: INCONCLUSIVE'}
                     gate_id = apply_gate_result(store, gate, ts_ms=timestamp)
                     row = next(row for row in store.list_gate_results(candidate_id) if row['id'] == gate_id)
                     if row['verdict'] != verdict.value:
@@ -182,7 +196,6 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
         out.mkdir(parents=True, exist_ok=True)
         # Preserve previous evidence; an unchanged artifact cannot certify this invocation.
         previous_artifact = artifact.read_bytes() if artifact.exists() else None
-        previous = {row['dispatch_id'] for row in store.list_dispatches(campaign_id)}
         try:
             result = runner([sys.executable, str(_PROJECT_ROOT / 'scripts' / 'run_campaign_true_wfo.py'),
                 '--yaml', str(staged), '--opt-json', json.dumps(optimization, sort_keys=True, separators=(',', ':')),
@@ -225,11 +238,6 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
         gate_id = apply_gate_result(store, gate, ts_ms=timestamp)
         row = next(row for row in store.list_gate_results(candidate_id) if row['id'] == gate_id)
         actual = row['verdict']
-        for dispatch in store.list_dispatches(campaign_id):
-            if (dispatch['dispatch_id'] not in previous and dispatch['candidate_id'] == candidate_id
-                    and dispatch['stage'] == GATE_ID and dispatch['outcome'] is None):
-                store.record_dispatch_outcome(dispatch['dispatch_id'],
-                                              'PASS' if actual in ('PASS', 'FAIL', 'INCONCLUSIVE') and 'true_wfo_evidence' in details else 'ENGINE_ERROR', timestamp)
         ok = actual in ('PASS', 'FAIL')
         if actual == 'INCONCLUSIVE' and 'true_wfo_evidence' in details:
             ok = True

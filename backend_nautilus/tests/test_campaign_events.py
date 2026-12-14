@@ -157,7 +157,7 @@ def test_stub_ladder_records_ordered_events(monkeypatch):
 @pytest.mark.parametrize('verdict', [Verdict.PASS, Verdict.ENGINE_ERROR])
 def test_checkpoint_event_and_gate_are_atomic(gate, state, verdict, monkeypatch):
     from backend_nautilus.campaign import machine, monte_carlo
-    monkeypatch.setattr(machine, 'verify_true_wfo_gate', lambda *args: None)
+    monkeypatch.setattr(machine, 'verify_true_wfo_gate', lambda *args, **kwargs: None)
     evidence = {'verdict': 'PASS', 'stats': 1}
     monkeypatch.setattr(monte_carlo, 'approved_parameters', lambda *args: {'monte_carlo': {}})
     monkeypatch.setattr(monte_carlo, 'evaluate_candidate', lambda *args: evidence)

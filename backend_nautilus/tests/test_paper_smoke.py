@@ -282,6 +282,7 @@ class TestMoneyStringRegression:
         # All helpers called inside the method are @staticmethod on YAMLSignalStrategy —
         # attach them directly so the unbound call resolves them correctly.
         fake_self = _NS(
+            native_order_events=[],
             native_trade_history=[
                 {
                     "id": 2,

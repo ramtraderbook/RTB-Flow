@@ -49,6 +49,8 @@ def create_lab_app():
     db_path = os.environ.get("RTB_DB_PATH")
     if nautilus_campaign_router in routers:
         from backend_nautilus.api.campaign_routes import lab_db_path
+        from backend.api.campaign_stress_details import router as campaign_stress_details_router
+        app.include_router(campaign_stress_details_router)
 
         @app.middleware("http")
         async def campaign_database_context(request, call_next):
