@@ -67,6 +67,9 @@ def approve_checkpoint(db, config_id, campaign_id, candidate_id, params_path, ex
             raise ValueError('invalid version')
         version = store.get_strategy_version(config['version_id'])
         document = yaml.safe_load(version['yaml_bytes'])
+        if 'true_wfo' in parsed:
+            from backend_nautilus.campaign.optimization_policy import validate_true_wfo
+            validate_true_wfo(parsed['true_wfo'], parsed.get('optimization'), document)
         if isinstance(document, dict) and isinstance(document.get('parameters'), dict):
             embedded = json.dumps(document['parameters'], allow_nan=False, sort_keys=True)
             if compute_params_sha256(embedded) != params_hash:
@@ -222,6 +225,8 @@ def main():
     preflight = commands.add_parser('preflight', description='Read-only readiness report. Exit 0 if ready, 4 if blocked; OOS coverage is deferred.')
     for option in ('db', 'campaign-id', 'candidate-id'):
         preflight.add_argument('--' + option, required=True)
+    preflight.add_argument('--smoke-from', help='Optional inclusive smoke start day; requires --smoke-to.')
+    preflight.add_argument('--smoke-to', help='Optional inclusive smoke end day; requires --smoke-from.')
     preflight.add_argument('--stage', choices=('cribado', 'replay', 'wfo', 'sensitivity', 'scenarios', 'latency', 'oos', 'approved_for_paper'))
     funnel = commands.add_parser('funnel', description='Manage a frozen Replay shortlist; no financial approval.')
     funnel_commands = funnel.add_subparsers(dest='funnel_command', required=True)
@@ -303,7 +308,8 @@ def main():
             result = run_candidate(args)
         elif args.command == 'preflight':
             from backend_nautilus.campaign.preflight import run_preflight
-            result = run_preflight(args.db, args.campaign_id, args.candidate_id, stage=args.stage)
+            result = run_preflight(args.db, args.campaign_id, args.candidate_id, stage=args.stage,
+                                   smoke_from=args.smoke_from, smoke_to=args.smoke_to)
         elif args.command == 'approve-parameters':
             try:
                 result = approve_checkpoint(args.db, args.config_id, args.campaign_id,

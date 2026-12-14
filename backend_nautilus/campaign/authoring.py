@@ -455,6 +455,18 @@ def _canonicalize_params_json(params_json: str) -> str:
             f"params_json debe serializar un objeto JSON (dict); recibido "
             f"{type(parsed).__name__}"
         )
+    if "monte_carlo" in parsed:
+        from backend_nautilus.campaign.optimization_policy import validate_monte_carlo
+        try:
+            validate_monte_carlo(parsed['monte_carlo'])
+        except (ValueError, TypeError) as exc:
+            raise InvalidApprovedParametersError(f'invalid monte_carlo declaration: {exc}') from exc
+    if "true_wfo" in parsed:
+        from backend_nautilus.campaign.optimization_policy import validate_true_wfo
+        try:
+            validate_true_wfo(parsed['true_wfo'], parsed.get('optimization'))
+        except (ValueError, TypeError) as exc:
+            raise InvalidApprovedParametersError(f'invalid true_wfo declaration: {exc}') from exc
     if "optimization" in parsed:
         from backend_nautilus.campaign.optimization_policy import validate_declaration
         try:
@@ -637,6 +649,25 @@ def approve_parameters(
             f"ninguna fila mutada"
         )
     canonical_params_json = _canonicalize_params_json(params_json)
+    parsed = json.loads(canonical_params_json)
+    if 'true_wfo' in parsed:
+        # The library link supplies the immutable, hash-verified strategy bytes.
+        # An unlinked authoring candidate has no trustworthy YAML and cannot opt in.
+        try:
+            from backend_nautilus.campaign import library
+            from backend_nautilus.campaign.optimization_policy import validate_true_wfo
+            links = [link for link in library.list_strategy_links(store)
+                     if link['campaign_id'] == campaign_id and link['candidate_id'] == candidate_id]
+            if len(links) != 1:
+                raise ValueError('verified candidate YAML unavailable')
+            config = library.get_strategy_config(store, links[0]['config_id'])
+            version = store.get_strategy_version(config['version_id'])
+            document = library.yaml.safe_load(version['yaml_bytes'])
+            if not isinstance(document, dict):
+                raise ValueError('invalid candidate YAML')
+            validate_true_wfo(parsed['true_wfo'], parsed.get('optimization'), document)
+        except (AttributeError, KeyError, TypeError, ValueError, library.yaml.YAMLError) as exc:
+            raise InvalidApprovedParametersError(f'invalid true_wfo candidate YAML: {exc}') from exc
     # JD-A-108: the pre-mint optimization only runs in IDEA/GENERATED, so a new or
     # changed `optimization` declaration is refused once static validation started.
     full_row = store.get_candidate_full(candidate_id)

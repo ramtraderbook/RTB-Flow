@@ -58,6 +58,9 @@ _NOT_A_PLAIN_READ_METHOD = frozenset({
     "read_snapshot",  # Transaction ownership only; yields the same store, no data.
     "ensure_schema",
     "compare_and_swap_transition",
+    "record_dispatch_started",
+    "record_dispatch_output_hashes",
+    "record_dispatch_outcome",
     "record_gate_evidence_only",
     "apply_gate_evidence_and_transition",
     "mint_candidate",
@@ -79,6 +82,8 @@ _EXPECTED_READ_METHODS = frozenset({
     "get_candidate_full",
     "list_transitions",
     "list_gate_results",
+    "list_dispatches",
+    "get_dispatch_output_hashes",
     "list_campaigns",
     "list_candidates_for_campaign",
     "get_oos_status",
@@ -319,6 +324,11 @@ def _seeded_store(tmp_path):
         from_state="MINTED", to_state="CRIBADO_PASSED", gate_result_id=gate_result_id,
     )
 
+    store.record_dispatch_started('camp1', 'cand1', 'replay', 'native', 'identity', 'selection', 0)
+    sealed_dispatch = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'cribado', 'identity', 'selection', 0)
+    assert sealed_dispatch == 2
+    store.record_dispatch_output_hashes(sealed_dispatch, {'metrics': 'a' * 64})
+
     # Reveal AND consume the OOS look -- the dates are now persisted inside
     # `campaign_oos_looks` too, the maximal-exposure scenario.
     revealed_from, revealed_to = store.reveal_oos_window(
@@ -348,6 +358,8 @@ _READ_METHOD_ARGS = {
     "get_candidate_full": ("cand1",),
     "list_transitions": ("cand1",),
     "list_gate_results": ("cand1",),
+    "list_dispatches": ("camp1",),
+    "get_dispatch_output_hashes": (2,),
     "list_campaigns": (),
     "list_candidates_for_campaign": ("camp1",),
     "get_oos_status": ("camp1",),
@@ -380,9 +392,9 @@ def test_no_plain_read_method_leaks_oos_dates(_seeded_store, method_name):
             result = reader.select_campaign_page(**kwargs)
     else:
         result = getattr(store, method_name)(*args, **kwargs)
-    if method_name in {'get_strategy_version', 'list_strategies', 'list_strategy_versions'}:
+    if method_name in {'get_strategy_version', 'list_strategies', 'list_strategy_versions', 'get_dispatch_output_hashes'}:
         assert result, 'library read must be exercised with a real stored version'
-    if method_name in {'select_campaign_page', 'first_invalid_index_metadata', 'latest_gate_metadata'}:
+    if method_name in {'select_campaign_page', 'first_invalid_index_metadata', 'latest_gate_metadata', 'list_dispatches'}:
         assert result is not None and _flatten_to_str(result), 'index read must return real rows'
     rendered = _flatten_to_str(result)
     assert _OOS_FROM not in rendered, f"{method_name}() leaked oos_from"

@@ -13,7 +13,7 @@ def test_step_timeout_blocks_without_echoing_the_command(inputs, monkeypatch):
         raise subprocess.TimeoutExpired(['replay', '--from', '2024-03-01', '--to', '2024-04-01'], 1)
     monkeypatch.setattr(library_execution, 'advance_library_step', timed_out)
     result = asyncio.run(library_execution.execute_library(**inputs))
-    assert result == {'status': 'BLOCKED', 'state': 'IDEA', 'steps': 0, 'error': 'step timed out'}
+    assert result == {'status': 'BLOCKED', 'state': 'IDEA', 'steps': 0, 'error': 'step timed out', 'advisories': []}
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         assert store.get_candidate_full('d')['state'] == 'IDEA'
         assert store.list_gate_results('d') == [] and store.list_transitions('d') == []

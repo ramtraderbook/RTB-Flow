@@ -6,12 +6,14 @@ from pathlib import Path
 from backend_nautilus.api import _subprocess_job as jobs
 
 from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.campaign.optimization_policy import _civil_day
 
 _ROOT = Path(__file__).resolve().parents[2]
-_STAGES = {'cribado', 'replay', 'wfo', 'sensitivity', 'scenarios', 'latency', 'oos', 'approved_for_paper'}
+_STAGES = {'cribado', 'replay', 'wfo', 'sensitivity', 'monte_carlo', 'scenarios', 'latency', 'oos', 'approved_for_paper'}
 _IS_SPAWNING = {'cribado', 'replay', 'wfo', 'sensitivity'}
 _NEXT = {'MINTED': 'cribado', 'CRIBADO_PASSED': 'replay', 'REPLAY_PASSED': 'wfo',
-         'WFO_PASSED': 'sensitivity', 'SENSITIVITY_PASSED': 'scenarios',
+         'WFO_PASSED': 'sensitivity', 'TRUE_WFO_PASSED': 'sensitivity', 'SENSITIVITY_PASSED': 'scenarios',
+         'MONTE_CARLO_PASSED': 'scenarios',
          'SCENARIOS_PASSED': 'latency', 'LATENCY_PASSED': 'oos',
          'OOS_PASSED': 'approved_for_paper'}
 
@@ -85,6 +87,45 @@ def _funding():
     return (_ROOT / 'data/btcusdt/funding_rate/funding_rates.json').is_file()
 
 
+def _days(start, end):
+    """Iterate strict Gregorian UTC dates without a clock dependency."""
+    first, last = _civil_day(start), _civil_day(end)
+    if first is None or last is None:
+        raise ValueError('invalid date')
+    year, month, day = int(start[:4]), int(start[5:7]), int(start[8:])
+    for ordinal in range(first, last + 1):
+        yield f'{year:04d}-{month:02d}-{day:02d}', ordinal
+        leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+        lengths = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        day += 1
+        if day > lengths[month - 1]:
+            day = 1
+            month += 1
+            if month == 13:
+                month = 1
+                year += 1
+
+
+def _funding_coverage(start, end):
+    from backend_nautilus.backtest.funding_rates import FUNDING_GRID_MS, load_table
+    table = load_table(str(_ROOT / 'data/btcusdt/funding_rate/funding_rates.json'))
+    rates = table.rates if table else {}
+    epoch = _civil_day('1970-01-01')
+    return [f'{day}T{hour:02d}:00Z'
+            for day, ordinal in _days(start, end)
+            for hour in range(0, 24, FUNDING_GRID_MS // 3_600_000)
+            if (ordinal - epoch) * 86_400_000 + hour * 3_600_000 not in rates]
+
+
+def _oi_details(start, end):
+    folder = _ROOT / 'data/btcusdt/oi_history'
+    days = {path.stem for path in folder.glob('*.parquet')
+            if _civil_day(path.stem) is not None and path.is_file() and path.stem <= end}
+    first = min(days) if days else None
+    missing = [day for day, _ in _days(start, end) if day not in days]
+    return first, missing
+
+
 def _fidelity(*, clock=jobs._utc_iso):
     """Read the summary without importing the executable or binding a Fresh run."""
     path = os.environ.get('RTB_FIDELITY_GATES_SUMMARY', str(_ROOT / 'fidelity_gates_summary.json'))
@@ -115,11 +156,28 @@ def _oi_coverage(start, end):
     return historical_feed_coverage(str(_ROOT / 'data'), 'btcusdt', start, end)['feeds']['oi_history']['missing_dates']
 
 
-def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, providers=None):
+# Fixed public messages avoid leaking provider details, paths or reserved dates.
+ADVISORY_MESSAGES = {
+    'aggtrades_coverage_is': 'In-sample aggTrades coverage is incomplete or unavailable.',
+    'depth_routing': 'Fresh Replay Nautilus is required for depth routing.',
+    'oi_window': 'In-sample OI history is incomplete or unavailable.',
+    'funding_table': 'Funding coverage is incomplete or unavailable.',
+    'smoke_window': 'A short smoke window with zero trades is inconclusive.',
+    'oi_history_coverage': 'In-sample OI history is incomplete or unavailable.',
+}
+
+
+def preflight_advisories(report):
+    return [dict(id=item['id'], severity='advisory', message=ADVISORY_MESSAGES[item['id']])
+            for item in report['items'] if item.get('severity') == 'advisory'
+            and item.get('status') in ('fail', 'unknown') and item.get('id') in ADVISORY_MESSAGES]
+
+
+def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, providers=None, smoke_from=None, smoke_to=None):
     """Return deterministic JSON-ready readiness evidence, without any writes."""
     if not isinstance(db_path_or_store, CampaignStore):
         with CampaignStore(str(db_path_or_store), read_only=True) as store:
-            return run_preflight(store, campaign_id, candidate_id, stage=stage, providers=providers)
+            return run_preflight(store, campaign_id, candidate_id, stage=stage, providers=providers, smoke_from=smoke_from, smoke_to=smoke_to)
     store = db_path_or_store
     candidate = store.get_candidate(candidate_id)
     if candidate is None or candidate['campaign_id'] != campaign_id:
@@ -147,7 +205,8 @@ def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, pr
     supplied = providers or {}
     defaults = {'aggtrades_coverage_is': _coverage, 'cribado_cache_coverage': _cache,
                 'depth_routing': _depth, 'oi_window': _oi, 'funding_table': _funding,
-                'fidelity_gate_fresh': _fidelity, 'oi_history_coverage': _oi_coverage}
+                'fidelity_gate_fresh': _fidelity, 'oi_history_coverage': _oi_coverage,
+                'oi_details': _oi_details, 'funding_coverage': _funding_coverage}
     items = []
 
     def item(key, severity, scope, action):
@@ -182,15 +241,32 @@ def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, pr
         found = fn(data)
         if not isinstance(found, bool):
             raise ValueError('invalid OI result')
-        warn = found and start < '2026-02-13'
-        return ('fail' if warn else 'pass', 'OI under-seeded before 2026-02-13' if warn else 'no OI window warning')
+        if not found:
+            return 'pass', 'no OI window warning'
+        first, missing = supplied.get('oi_details', defaults['oi_details'])(start, end)
+        return ('fail' if missing else 'pass',
+                f"first covered date: {first or 'none'}; IS OI missing dates: {', '.join(missing) if missing else 'none'}")
     item('oi_window', 'advisory', 'IS', oi)
     def funding(fn):
         found = fn()
         if not isinstance(found, bool):
             raise ValueError('invalid funding result')
-        return ('pass' if found else 'fail', 'funding table present' if found else 'funding table absent')
+        missing = supplied.get('funding_coverage', defaults['funding_coverage'])(start, end)
+        return ('fail' if missing or not found else 'pass',
+                ('funding table absent; ' if not found else '') +
+                f"missing IS funding settlements: {len(missing)}" +
+                (f'; range: {missing[0]} to {missing[-1]}' if missing else ''))
     item('funding_table', 'advisory', 'IS', funding)
+    if smoke_from is not None or smoke_to is not None:
+        if smoke_from is None or smoke_to is None:
+            raise ValueError('both smoke dates are required')
+        first, last = _civil_day(smoke_from), _civil_day(smoke_to)
+        if first is None or last is None or first > last:
+            raise ValueError('invalid smoke window')
+        store.assert_window_is_in_sample(campaign_id=campaign_id, window_from=smoke_from, window_to=smoke_to)
+        short = last - first + 1 < 3
+        items.append(dict(id='smoke_window', severity='advisory', status='fail' if short else 'pass',
+                          detail='zero trades on a short smoke is inconclusive; use a multi-day window' if short else 'smoke window is at least three days', stage_scope='smoke'))
     def fidelity(fn):
         if stage not in {'replay', 'oos', 'wfo'}:
             return 'deferred', 'only required for Replay, OOS and WFO'

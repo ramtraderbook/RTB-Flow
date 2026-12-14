@@ -33,6 +33,19 @@ def execute(args, runner=None):
     artifact_path.write_text('{"status":"running"}', encoding='utf-8')
     (out / 'winner.yaml').write_bytes(b'')
     try:
+        context = [getattr(args, key, None) for key in ('db_path', 'campaign_id', 'candidate_id', 'timestamp')]
+        if any(value is not None for value in context) and any(value is None for value in context):
+            raise ValueError('incomplete campaign ledger context')
+        brief = None
+        if all(value is None for value in context):
+            print('No campaign database context; dispatch ledger recording skipped.', file=sys.stderr)
+        else:
+            from backend_nautilus.campaign.store import CampaignStore
+            with CampaignStore(context[0], read_only=True) as ledger:
+                campaign = ledger.get_campaign_full(context[1])
+                if campaign is None:
+                    raise ValueError('campaign not found')
+                brief = json.loads(campaign['brief_json'])
         name = Path(args.yaml).stem
         if not name.isascii() or not name.replace('_', '').isalnum():
             return 2
@@ -82,18 +95,49 @@ def execute(args, runner=None):
                 # exits successfully without writing cannot reuse stale evidence.
                 metrics_path.write_bytes(b'{}')
                 command = [sys.executable, str(ROOT / 'scripts/run_backtest_nautilus.py'), '--strategy', name, '--strategies-dir', str(strategy_dir), '--from', args.is_from, '--to', args.is_to]
-                if args.capital is not None:
-                    command += ['--capital', str(args.capital)]
-                if args.leverage is not None:
-                    command += ['--leverage', str(args.leverage)]
+                if brief is not None:
+                    from backend_nautilus.campaign.driver import brief_execution_argv
+                    command += brief_execution_argv(brief, stage=stage)
+                else:
+                    if args.capital is not None:
+                        command += ['--capital', str(args.capital)]
+                    if args.leverage is not None:
+                        command += ['--leverage', str(args.leverage)]
                 if stage == 'cribado':
                     command += ['--use-nautilus-cache', '--execution-mode', 'compat_fixed_slippage']
                 command += ['--output', str(directory), '--yes']
                 # JD-A-106: mark the dispatch BEFORE running so an interrupted point is
                 # still counted as a DSR trial by the parent.
-                progress.setdefault('dispatched', {})[key] = point['yaml_sha256']
+                dispatched = progress.setdefault('dispatched', {})
+                previous_dispatch = dispatched.get(key)
+                dispatched[key] = point['yaml_sha256']
                 progress_path.write_text(json.dumps(progress, sort_keys=True), encoding='utf-8')
-                if runner(command).returncode != 0:
+                dispatch_id = None
+                if context[0] is not None:
+                    from backend_nautilus.campaign.store import CampaignStore
+                    from backend_nautilus.campaign.search_cost import dispatch_trial_identity
+                    trial = dispatch_trial_identity(point['yaml_sha256'], args.is_from, args.is_to, brief)
+                    plan_digest = getattr(args, 'plan_digest', None)
+                    if plan_digest is not None:
+                        if not isinstance(plan_digest, str) or not plan_digest:
+                            raise ValueError('invalid plan digest')
+                        trial = json.dumps({**json.loads(trial), 'plan_digest': plan_digest}, sort_keys=True, separators=(',', ':'))
+                    with CampaignStore(context[0], create=False) as ledger:
+                        dispatch_id = ledger.record_dispatch_started(context[1], context[2], 'optimization', stage,
+                                                                     trial, 'selection', context[3])
+                try:
+                    child = runner(command)
+                except OSError:
+                    if dispatch_id is not None:
+                        with CampaignStore(context[0], create=False) as ledger:
+                            ledger.record_dispatch_outcome(dispatch_id, 'not_started', context[3])
+                    if previous_dispatch is None:
+                        dispatched.pop(key, None)
+                    else:
+                        dispatched[key] = previous_dispatch
+                    progress_path.write_text(json.dumps(progress, sort_keys=True), encoding='utf-8')
+                    raise
+                if child.returncode != 0:
                     raise ValueError('child failed')
                 data, item = read_valid()
                 progress['points'][key] = {'yaml_sha256': point['yaml_sha256'], 'metrics_sha256': _digest(data)}
@@ -154,6 +198,11 @@ def main():
     parser.add_argument('--out-dir', required=True)
     parser.add_argument('--capital', type=float, default=None)
     parser.add_argument('--leverage', type=int, default=None)
+    parser.add_argument('--db-path', help='Campaign database for dispatch accounting')
+    parser.add_argument('--campaign-id', help='Campaign owning the dispatches')
+    parser.add_argument('--candidate-id', help='Candidate owning the dispatches')
+    parser.add_argument('--timestamp', type=int, help='Caller-supplied dispatch timestamp in milliseconds')
+    parser.add_argument('--plan-digest', help='Optimization plan identity for dispatch accounting')
     # JobManager appends these arguments to every spawned CLI. The evidence is
     # written under --out-dir; its generic output path is deliberately unused.
     parser.add_argument('--output', help=argparse.SUPPRESS)

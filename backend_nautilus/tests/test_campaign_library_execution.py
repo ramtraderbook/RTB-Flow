@@ -54,10 +54,284 @@ position_size:
             'aggtrades_coverage_is': lambda *a: {'complete': True, 'missing_days': []},
             'cribado_cache_coverage': lambda *a: {'uncovered_dates': [], 'build_command': 'build'},
             'depth_routing': lambda *a: False, 'oi_window': lambda *a: False,
-            'funding_table': lambda: True,
+            'funding_table': lambda: True, 'funding_coverage': lambda *a: [],
             'fidelity_gate_fresh': lambda: True,
             'oi_history_coverage': lambda *a: [],
         })
+
+
+def test_successful_preflight_advisories_survive_execution(inputs, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.contracts import Verdict
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=?", (version,))
+    inputs['preflight_providers']['funding_table'] = lambda: False
+    class Driver:
+        def __init__(self, store, **kwargs): self.store = store
+        async def resume(self, **kwargs):
+            self.store._conn.execute("UPDATE campaign_candidates SET state='CRIBADO_PASSED' WHERE candidate_id='d'")
+            return SimpleNamespace(verdict=Verdict.PASS)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'STEP_LIMIT' and result['state'] == 'CRIBADO_PASSED'
+    assert any(item['id'] == 'funding_table' and item['severity'] == 'advisory' for item in result['advisories'])
+    assert all(set(item) == {'id', 'severity', 'message'} for item in result['advisories'])
+    assert '2024-03-01' not in str(result['advisories']) and str(inputs['db_path']) not in str(result['advisories'])
+
+
+@pytest.mark.parametrize('declared,expected', [(True, ['cribado', 'replay']), (False, ['sensitivity'])])
+def test_wfo_passed_selects_preflight_and_propagates_original_timeout(inputs, monkeypatch, declared, expected):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
+    from backend_nautilus.campaign.contracts import Verdict
+
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    params = {'oat': {'parameters': {'x': {'n_steps': 1}}}}
+    if declared:
+        params['true_wfo'] = {}
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?",
+                   (version, json.dumps(params)))
+    seen, calls = [], []
+    def preflight(*args, **kwargs):
+        seen.append(kwargs['stage'])
+        return {'ok': True, 'items': []}
+    class Driver:
+        def __init__(self, store, **kwargs):
+            calls.append(kwargs)
+        async def resume(self, **kwargs):
+            return SimpleNamespace(verdict=Verdict.INCONCLUSIVE)
+    monkeypatch.setattr(execution, 'run_preflight', preflight)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    monkeypatch.setattr(execution.true_wfo_checkpoint, 'run_checkpoint',
+                        lambda **kwargs: {'status': 'BLOCKED', 'state': 'WFO_PASSED', 'error': 'ENGINE_ERROR'})
+    inputs.update(run_timeout_s=17, sensitivity_timeout_s=91)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BLOCKED'
+    assert seen == expected
+    if not declared:
+        assert calls[0]['run_timeout_s'] == 17
+        assert calls[0]['job_manager'].process_factory.run_timeout_s == 91
+    else:
+        assert calls == []
+
+
+@pytest.mark.parametrize('failed', ['cribado', 'replay'])
+def test_true_wfo_failed_preflight_blocks_dispatch(inputs, monkeypatch, failed):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?",
+                   (version, json.dumps({'true_wfo': {}})))
+    seen = []
+    def preflight(*args, **kwargs):
+        stage = kwargs['stage']
+        seen.append(stage)
+        return {'ok': stage != failed, 'items': []}
+    monkeypatch.setattr(execution, 'run_preflight', preflight)
+    class Driver:
+        def __init__(self, *args, **kwargs):
+            pytest.fail('must not dispatch')
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'PREFLIGHT_BLOCKED'
+    assert seen == (['cribado'] if failed == 'cribado' else ['cribado', 'replay'])
+    assert not inputs['staging_root'].exists() and not inputs['results_root'].exists()
+    with sqlite3.connect(inputs['db_path']) as db:
+        assert db.execute('SELECT state FROM campaign_candidates').fetchone()[0] == 'WFO_PASSED'
+        assert db.execute('SELECT count(*) FROM campaign_stage_runs').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('recoverable', [True, False])
+def test_true_wfo_recovers_fixed_seal_before_dispatch(inputs, monkeypatch, recoverable):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?",
+                   (version, json.dumps({'true_wfo': {}})))
+    calls = []
+    state = {'sealed': False}
+    def verify(*args):
+        calls.append('verify')
+        return state['sealed']
+    class Runs:
+        def __init__(self, *args): pass
+        def recover_committed(self, campaign, candidate, stage):
+            calls.append('recover')
+            assert (campaign, candidate, stage) == ('c', 'd', 'wfo')
+            state['sealed'] = recoverable
+    def checkpoint(**kwargs):
+        calls.append('checkpoint')
+        return {'status': 'BLOCKED', 'state': 'WFO_PASSED', 'error': 'test'}
+    monkeypatch.setattr(execution, 'verified_dual_wfo', verify)
+    monkeypatch.setattr(execution, 'StageRunStore', Runs)
+    monkeypatch.setattr(execution, 'run_preflight', lambda *args, **kwargs: {'ok': True, 'items': []})
+    monkeypatch.setattr(execution.true_wfo_checkpoint, 'run_checkpoint', checkpoint)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BLOCKED'
+    assert calls == ['verify', 'recover', 'verify'] + (['checkpoint'] if recoverable else [])
+
+
+@pytest.mark.parametrize('engine_error', [False, True])
+def test_true_wfo_checkpoint_runs_before_sensitivity(inputs, monkeypatch, engine_error):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.contracts import Verdict
+
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    params = json.dumps({'true_wfo': {'holding_bound_days': 1, 'purge_days': 1,
+                                     'embargo_days': 1, 'budget_margin': 0.1},
+                         'optimization': {'parameters': {'exit_config.stop_loss.value': {'step': 0.1, 'n_steps': 1}},
+                                          'max_points': 3, 'shortlist_k': 2}})
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?, "
+                   "approved_params_sha256=?, owner_approval_ts_ms=1", (version, params, compute_params_sha256(params)))
+    preflights, calls = [], []
+    def preflight(*args, **kwargs):
+        preflights.append(kwargs['stage'])
+        return {'ok': True, 'items': []}
+    def checkpoint(**kwargs):
+        calls.append('checkpoint')
+        assert preflights == ['cribado', 'replay']
+        assert kwargs['preflight']() is None
+        if engine_error:
+            return {'status': 'BLOCKED', 'state': 'WFO_PASSED', 'error': 'true WFO: ENGINE_ERROR'}
+        kwargs['store']._conn.execute("UPDATE campaign_candidates SET state='TRUE_WFO_PASSED' WHERE candidate_id='d'")
+        return {'status': 'ADVANCED', 'state': 'TRUE_WFO_PASSED', 'gate': 'true_wfo'}
+    class Driver:
+        def __init__(self, store, **kwargs):
+            self.store = store
+        async def resume(self, **kwargs):
+            assert self.store.get_candidate('d')['state'] == 'TRUE_WFO_PASSED'
+            calls.append('sensitivity')
+            self.store._conn.execute("UPDATE campaign_candidates SET state='SENSITIVITY_PASSED' WHERE candidate_id='d'")
+            return SimpleNamespace(verdict=Verdict.PASS)
+    monkeypatch.setattr(execution, 'run_preflight', preflight)
+    monkeypatch.setattr(execution.true_wfo_checkpoint, 'run_checkpoint', checkpoint)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    inputs['max_steps'] = 2
+    result = asyncio.run(execute_library(**inputs))
+    if engine_error:
+        assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
+        assert result['steps'] == 1 and 'ENGINE_ERROR' in result['error']
+        assert calls == ['checkpoint']
+    else:
+        assert result['status'] == 'STEP_LIMIT' and result['state'] == 'SENSITIVITY_PASSED'
+        assert result['steps'] == 2 and calls == ['checkpoint', 'sensitivity']
+        assert preflights == ['cribado', 'replay', 'sensitivity']
+
+
+def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.contracts import Verdict
+    from argparse import Namespace
+    from pathlib import Path
+    from scripts import run_campaign_true_wfo as wrapper
+
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    params = json.dumps({'true_wfo': {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1},
+                         'optimization': {'parameters': {'exit_config.stop_loss.value': {'step': 0.1, 'n_steps': 1}},
+                                          'max_points': 3, 'shortlist_k': 2}})
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?, "
+                   "approved_params_sha256=?, owner_approval_ts_ms=1", (version, params, compute_params_sha256(params)))
+    monkeypatch.setattr(execution.true_wfo_checkpoint, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
+                  'cache_code_hash': 'hash', 'nautilus_version': 'test'}
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: provenance)
+    monkeypatch.setattr('backend_nautilus.campaign.true_wfo.runtime_engine_provenance', lambda: provenance)
+    calls = []
+    class Runner:
+        def __init__(self, **kwargs): pass
+        def __call__(self, args, **kwargs):
+            get = lambda flag: args[args.index(flag) + 1]
+            parsed = Namespace(**{key.replace('-', '_'): get('--' + key) for key in
+                ('yaml', 'opt-json', 'true-wfo-json', 'is-from', 'is-to', 'out-dir', 'db-path',
+                 'campaign-id', 'candidate-id', 'plan-digest')}, timestamp=int(get('--timestamp')),
+                run_timeout_s=float(get('--run-timeout-s')), capital=None, leverage=None)
+            def backtest(cmd):
+                calls.append(cmd)
+                g = lambda flag: cmd[cmd.index(flag) + 1]
+                source = (Path(g('--strategies-dir')) / (g('--strategy') + '.yaml')).read_bytes()
+                crib = '--use-nautilus-cache' in cmd
+                metrics = {'strategy_yaml_sha256': hashlib.sha256(source).hexdigest(),
+                    'date_from': g('--from'), 'date_to': g('--to'), 'total_trades': 10,
+                    'total_pnl': 10, 'total_pnl_haircut': 10, 'total_pnl_pct_haircut': 10,
+                    'max_drawdown_abs': 1, 'result_class': 'SCREENING' if crib else 'VALIDATED',
+                    'execution_mode': 'compat_fixed_slippage' if crib else 'nautilus_trade_fill',
+                    'exit_model': 'bar_close_heuristic' if '--legacy-bar-exits' in cmd else 'native_bracket',
+                    'native_open_trades': 0, 'initial_capital': 1000, 'leverage': 5,
+                    'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
+                provenance = wrapper.engine_identity()
+                metrics['indicator_engine'] = provenance['indicator_engine']
+                metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
+                if crib:
+                    metrics.update(days_requested=10, days_covered=10, days_missing=[])
+                out = Path(g('--output'))
+                from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
+                timestamp = _date_str_to_epoch_ms(g('--from'))
+                trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000, 'pnl_net': 1.0}] * 10).encode()
+                (out / 'trades.json').write_bytes(trades)
+                metrics['companion_sha256'] = {'trades': hashlib.sha256(trades).hexdigest()}
+                (out / 'metrics.json').write_text(json.dumps(metrics))
+                return SimpleNamespace(returncode=0)
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                code = pool.submit(wrapper.execute, parsed, backtest).result()
+            return SimpleNamespace(returncode=code)
+    class Driver:
+        def __init__(self, store, **kwargs): self.store = store
+        async def resume(self, **kwargs):
+            assert self.store.get_candidate('d')['state'] == 'TRUE_WFO_PASSED'
+            self.store._conn.execute("UPDATE campaign_candidates SET state='SENSITIVITY_PASSED' WHERE candidate_id='d'")
+            return SimpleNamespace(verdict=Verdict.PASS)
+    monkeypatch.setattr(execution, 'BoundedSubprocessRunner', Runner)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    monkeypatch.setattr(execution, 'run_preflight', lambda *a, **kw: {'ok': True, 'items': []})
+    inputs.update(max_steps=2, run_timeout_s=20000)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'STEP_LIMIT' and result['state'] == 'SENSITIVITY_PASSED'
+    assert len(calls) == 24
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        assert store.list_gate_results('d')[-1]['verdict'] == 'PASS'
+
+
+def test_smoke_preflight_receives_window(inputs, monkeypatch):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='STATIC_VALIDATED'")
+    seen = []
+    def preflight(*args, **kwargs):
+        seen.append((kwargs.get('smoke_from'), kwargs.get('smoke_to')))
+        return {'ok': False, 'items': []}
+    monkeypatch.setattr(execution, 'run_preflight', preflight)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'PREFLIGHT_BLOCKED'
+    assert seen == [('2024-01-01', '2024-01-01')]
 
 
 def test_preflight_blocks_before_stage_claim_or_spawn(inputs, monkeypatch):
@@ -110,7 +384,7 @@ def test_testnet_rejected_evidence_is_blocked(inputs, monkeypatch):
     def reject(*args):
         raise EvidenceRejected('testnet digest mismatch')
     monkeypatch.setattr(execution.EvidenceIngestStore, 'testnet_evidence_file', reject)
-    assert asyncio.run(execute_library(**inputs)) == {'status': 'BLOCKED', 'state': 'PAPER_PASSED', 'steps': 0, 'error': 'testnet digest mismatch'}
+    assert asyncio.run(execute_library(**inputs)) == {'status': 'BLOCKED', 'state': 'PAPER_PASSED', 'steps': 0, 'error': 'testnet digest mismatch', 'advisories': []}
 
 
 def test_writable_store_is_existing_only_and_rechecked(inputs, monkeypatch):

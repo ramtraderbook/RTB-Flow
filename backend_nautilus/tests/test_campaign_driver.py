@@ -97,15 +97,16 @@ def _seed_candidate_at(
     yaml_sha256: str | None = _MINTED_HASH,
     owner_approval_ts_ms: int | None = None,
     approved_params_sha256: str | None = None,
+    params_json: str | None = None,
 ) -> None:
     con = sqlite3.connect(db_path)
     con.execute(
         "INSERT INTO campaign_candidates (candidate_id, campaign_id, state, "
-        "yaml_sha256, owner_approval_ts_ms, approved_params_sha256, "
-        "created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 0)",
+        "yaml_sha256, owner_approval_ts_ms, approved_params_sha256, params_json, "
+        "created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)",
         (
             candidate_id, campaign_id, state, yaml_sha256,
-            owner_approval_ts_ms, approved_params_sha256,
+            owner_approval_ts_ms, approved_params_sha256, params_json,
         ),
     )
     con.commit()
@@ -394,6 +395,9 @@ def _seed_dual_wfo_proof(store, tmp_path, *, campaign_id='camp1', candidate_id='
 # ---------------------------------------------------------------------
 def _seed_post_replay(store, tmp_path, db_path, campaign_id, candidate_id, state, **kwargs):
     """Produce verified Replay proof before restoring a later fixture state."""
+    kwargs.setdefault("params_json", "{}")
+    kwargs.setdefault("owner_approval_ts_ms", _NOW_MS)
+    kwargs.setdefault("approved_params_sha256", authoring.compute_params_sha256(kwargs["params_json"]))
     _seed_candidate_at(db_path, campaign_id, candidate_id, "CRIBADO_PASSED", **kwargs)
     _seed_dual_replay_proof(store, tmp_path, campaign_id=campaign_id, candidate_id=candidate_id)
     if state != "REPLAY_PASSED":
@@ -1435,11 +1439,28 @@ class TestOosNeverReSpentOnRestart:
 # ---------------------------------------------------------------------
 
 
+def test_production_dispatch_is_recorded_and_missing_context_fails_closed(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, 'camp1')
+    _seed_candidate_at(db_path, 'camp1', 'cand1', 'MINTED')
+    jobs = _FakeJobManager([lambda: (str(tmp_path / 'out'), 'done', None)])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    _run(driver._spawn_backtest(gate_id='replay', date_from=_IS_FROM, date_to=_IS_TO, poll_interval_s=0))
+    rows = store.list_dispatches('camp1')
+    assert len(rows) == 1 and rows[0]['candidate_id'] == 'cand1' and rows[0]['stage'] == 'replay'
+    missing = _make_driver(store, tmp_path, job_manager=jobs, candidate_id='missing')
+    with pytest.raises(ValueError, match='context unavailable'):
+        _run(missing._spawn_backtest(gate_id='replay', date_from=_IS_FROM, date_to=_IS_TO, poll_interval_s=0))
+    assert len(store.list_dispatches('camp1')) == 1
+    assert len(jobs.spawn_calls) == 1
+
+
 class TestAntiCacheGuardForReplay:
     def test_spawn_backtest_never_includes_cache_flag_for_replay(self, tmp_path):
         db_path, store = _make_store(tmp_path)
-        # Spawns read the persisted brief's economics; a campaign row is required.
+        # Spawns read the persisted brief and record a candidate-bound dispatch.
         _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
         jobs = _FakeJobManager([lambda: (str(tmp_path / "replay_out"), "done", None)])
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         _run(
@@ -1453,6 +1474,7 @@ class TestAntiCacheGuardForReplay:
     def test_spawn_backtest_includes_cache_flag_only_for_cribado(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
         jobs = _FakeJobManager([lambda: (str(tmp_path / "cribado_out"), "done", None)])
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         _run(

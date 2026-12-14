@@ -30,10 +30,10 @@ from backend_nautilus.campaign.library_runner import advance_library_step, stage
 from backend_nautilus.campaign.semantic_inputs import load_semantic_inputs
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
-from backend_nautilus.campaign.stage_runs import StageRunStore
+from backend_nautilus.campaign.stage_runs import StageRunStore, verified_dual_wfo
 from backend_nautilus.campaign.process_identity import SystemProcessProbe, ProbeError
-from backend_nautilus.campaign.preflight import run_preflight
-from backend_nautilus.approval import optimization_checkpoint
+from backend_nautilus.campaign.preflight import run_preflight, preflight_advisories
+from backend_nautilus.approval import optimization_checkpoint, true_wfo_checkpoint
 
 
 def compute_stage_budgets(run_timeout_s, approved_params_json, sensitivity_override=None, optimization_override=None):
@@ -54,15 +54,28 @@ def compute_stage_budgets(run_timeout_s, approved_params_json, sensitivity_overr
     return sensitivity, optimization
 
 
-async def execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
+async def execute_library(**kwargs):
+    advisories = []
+    result = await _execute_library(**kwargs, _advisories=advisories)
+    return {**result, 'advisories': advisories}
+
+
+async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
                           results_root, examples_path, smoke_from, smoke_to, run_timeout_s,
                           cleanup_timeout_s, max_steps, now_ms, actor, stage_inputs=None, clock=None,
                           preflight_providers=None, allow_real_approval_evidence=False,
-                          sensitivity_timeout_s=None, optimization_timeout_s=None):
+                          sensitivity_timeout_s=None, optimization_timeout_s=None, _advisories=None):
     """Advance at most max_steps, evaluating post-paper evidence only.
 
     Time is supplied by the caller; budgets apply per process, not globally.
     """
+    def collect_preflight(*args, **kwargs):
+        report = run_preflight(*args, **kwargs)
+        for advisory in preflight_advisories({**report, 'items': report.get('items', [])}):
+            if advisory not in _advisories:
+                _advisories.append(advisory)
+        return report
+
     if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
         raise ValueError('max_steps must be a positive integer')
     factory = BoundedJobProcessFactory(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
@@ -246,7 +259,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         # JD-A-113: the wrapper runs both Cribado and fresh Replay, so both
                         # preflights (incl. Replay fidelity freshness and IS OI coverage) gate it.
                         for stage_name in ('cribado', 'replay'):
-                            report = run_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
+                            report = collect_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
                                                    providers=preflight_providers)
                             if not report['ok']:
                                 return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
@@ -294,8 +307,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         remaining = max_steps - steps - 1
                         if remaining < 1:
                             return {**optimized, 'next_action': f"rerun with --config-id {optimized['config_id']}"}
-                        return await execute_library(
-                            db_path=db_path, config_id=optimized['config_id'], campaign_id=campaign_id,
+                        return await _execute_library(
+                            _advisories=_advisories, db_path=db_path, config_id=optimized['config_id'], campaign_id=campaign_id,
                             candidate_id=candidate_id, staging_root=staging_root, results_root=results_root,
                             examples_path=examples_path, smoke_from=smoke_from, smoke_to=smoke_to,
                             run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s, max_steps=remaining,
@@ -322,7 +335,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                             return {'complete': all(r['complete'] for r in results),
                                     'missing_days': [day for r in results for day in r['missing_days']]}
                         providers['aggtrades_coverage_is'] = selected_coverage
-                        report = run_preflight(db_path, campaign_id, candidate_id, stage='replay', providers=providers)
+                        report = collect_preflight(db_path, campaign_id, candidate_id, stage='replay', providers=providers,
+                                               smoke_from=smoke_from, smoke_to=smoke_to)
                         if not report['ok']:
                             return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
                         runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
@@ -369,11 +383,78 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         CampaignState.CRIBADO_PASSED: ('replay', stage_inputs.replay_results_dir),
                         CampaignState.REPLAY_PASSED: ('wfo', stage_inputs.wfo_json_path),
                         CampaignState.WFO_PASSED: ('sensitivity', stage_inputs.robustness_json_path),
+                        CampaignState.TRUE_WFO_PASSED: ('sensitivity', stage_inputs.robustness_json_path),
                         CampaignState.LATENCY_PASSED: ('oos', stage_inputs.oos_results_dir),
                     }
                     planned = spawning.get(state)
+                    try:
+                        params = json.loads(row['params_json']) if row['params_json'] else {}
+                    except (ValueError, TypeError):
+                        params = {}
+                    true_wfo = (state == CampaignState.WFO_PASSED and isinstance(params, dict)
+                                and 'true_wfo' in params)
+                    if true_wfo:
+                        try:
+                            if not verified_dual_wfo(store, campaign_id, candidate_id):
+                                StageRunStore(db_path, stage_clock, SystemProcessProbe()).recover_committed(
+                                    campaign_id, candidate_id, 'wfo')
+                            if not verified_dual_wfo(store, campaign_id, candidate_id):
+                                return {'status': 'BLOCKED', 'state': state.value, 'steps': steps,
+                                        'error': 'dual_wfo_required'}
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            return {'status': 'BLOCKED', 'state': state.value, 'steps': steps,
+                                    'error': f'dual_wfo_required: {exc}'}
+                        for stage_name in ('cribado', 'replay'):
+                            report = collect_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
+                                                   providers=preflight_providers)
+                            if not report['ok']:
+                                return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
+                        active_true_wfo = {}
+                        def true_wfo_claim(digest):
+                            runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
+                            attempt = runs.claim(campaign_id, candidate_id, 'true_wfo', digest,
+                                config['version_id'], owner_id, 60_000,
+                                stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000),
+                                expected_state=state.value)
+                            if not attempt.acquired:
+                                return {'status': 'BUSY', 'reason': attempt.reason,
+                                        'run_id': (attempt.run or {}).get('run_id'), 'stage': 'true_wfo'}
+                            active_true_wfo.update(runs=runs, run_id=attempt.run['run_id'])
+                            def release(ok):
+                                if cleanup_proven[0]:
+                                    if ok:
+                                        runs.complete(attempt.run['run_id'], owner_id)
+                                    else:
+                                        runs.fail(attempt.run['run_id'], owner_id)
+                            return attempt, release
+
+                        def true_wfo_runner(*args, **kwargs):
+                            def on_spawn(pid):
+                                runs = active_true_wfo['runs']
+                                identity = runs.probe.identity(pid)
+                                if not identity.alive or identity.created_at is None:
+                                    raise ValueError('true WFO child identity unavailable')
+                                runs.mark_spawned(active_true_wfo['run_id'], owner_id, pid, identity.created_at)
+                            return run_bounded(bounded_runner, *args, **kwargs, on_spawn=on_spawn)
+
+                        cleanup_proven[0] = True
+                        try:
+                            outcome = true_wfo_checkpoint.run_checkpoint(
+                                store=store, db_path=db_path, campaign_id=campaign_id, candidate_id=candidate_id,
+                                config_id=config_id, config=config, base_yaml=data, staging_root=staging_root,
+                                results_root=results_root, staged_name=name, runner=true_wfo_runner, timestamp=timestamp,
+                                actor=actor, preflight=lambda: None, claim_run=true_wfo_claim,
+                                run_timeout_s=run_timeout_s)
+                        except (OSError, ValueError, RuntimeError, ApprovalError) as exc:
+                            return {'status': 'BLOCKED', 'state': state.value, 'steps': steps,
+                                    'error': f'true WFO: {exc}'}
+                        if outcome is not None:
+                            if outcome['status'] != 'ADVANCED':
+                                return {**outcome, 'steps': steps + (outcome['status'] == 'BLOCKED')}
+                            steps += 1
+                            continue
                     if planned and (planned[1] is None or planned[0] == 'cribado'):
-                        report = run_preflight(db_path, campaign_id, candidate_id, stage=planned[0],
+                        report = collect_preflight(db_path, campaign_id, candidate_id, stage=planned[0],
                                                providers=preflight_providers)
                         if planned[1] is None:
                             blocked = not report['ok']
@@ -419,7 +500,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                             return {'status': 'BUSY', 'reason': paper_claim.reason,
                                     'run_id': (paper_claim.run or {}).get('run_id'), 'stage': 'paper'}
 
-                    stage_budget = sensitivity_budget if state == CampaignState.WFO_PASSED else run_timeout_s
+                    stage_budget = sensitivity_budget if state in {CampaignState.WFO_PASSED, CampaignState.TRUE_WFO_PASSED} else run_timeout_s
                     factory.run_timeout_s = BoundedJobProcessFactory(
                         run_timeout_s=stage_budget, cleanup_timeout_s=cleanup_timeout_s).run_timeout_s
                     driver = CheckedDriver(store, campaign_id=campaign_id, candidate_id=candidate_id,
@@ -428,7 +509,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         owner_id=owner_id, clock=stage_clock,
                         stage_runs=CheckedStageRuns(db_path, stage_clock, SystemProcessProbe()),
                         stage_deadline_ms=stage_clock() + int((stage_budget + cleanup_timeout_s) * 1000),
-                        defer_job_cleanup=True)
+                        run_timeout_s=run_timeout_s, defer_job_cleanup=True)
                     paper_finished = False
                     try:
                         approval_option = {'allow_approved_for_real': True} if initial_real_opt_in else {}

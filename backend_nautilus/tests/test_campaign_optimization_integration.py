@@ -120,16 +120,27 @@ class _Child:
         self.kwargs = kwargs
         get = lambda flag: command[command.index(flag) + 1]
         args = Namespace(yaml=get('--yaml'), opt_json=get('--opt-json'), is_from=get('--is-from'),
-                         is_to=get('--is-to'), out_dir=get('--out-dir'), capital=None, leverage=None)
+                         is_to=get('--is-to'), out_dir=get('--out-dir'), capital=None, leverage=None,
+                         db_path=get('--db-path'), campaign_id=get('--campaign-id'),
+                         candidate_id=get('--candidate-id'), timestamp=int(get('--timestamp')),
+                         plan_digest=get('--plan-digest'))
 
         def backtest(cmd):
+            with CampaignStore(args.db_path) as ledger:
+                rows = ledger.list_dispatches(args.campaign_id)
+                assert rows and rows[-1]['outcome'] is None
+                assert rows[-1]['trial_class'] == 'selection'
             g = lambda flag: cmd[cmd.index(flag) + 1]
+            assert float(g('--capital')) == 1000
+            ledger_identity = json.loads(rows[-1]['trial_identity'])
+            assert ledger_identity['execution_config']['capital'] == 1000
+            assert ledger_identity['plan_digest'] == get('--plan-digest')
             out = Path(g('--output'))
             crib = '--use-nautilus-cache' in cmd
             data = (Path(g('--strategies-dir')) / (g('--strategy') + '.yaml')).read_bytes()
             metrics = {'strategy_yaml_sha256': _sha(data), 'date_from': g('--from'), 'date_to': g('--to'),
                        'total_trades': 20, 'total_pnl_haircut': 10 if crib else self.replay_pnl(data),
-                       'max_drawdown_abs': 2, 'initial_capital': 500.0, 'leverage': 5, 'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01, 'result_class': 'SCREENING' if crib else 'VALIDATED',
+                       'max_drawdown_abs': 2, 'initial_capital': 1000.0, 'leverage': 5, 'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01, 'result_class': 'SCREENING' if crib else 'VALIDATED',
                        'execution_mode': 'compat_fixed_slippage' if crib else 'nautilus_trade_fill'}
             out.mkdir(parents=True, exist_ok=True)
             (out / 'metrics.json').write_text(json.dumps(metrics))
@@ -164,6 +175,52 @@ def _run(env, store, config, runner, released):
         claim_run=lambda digest: (None, released.append))
 
 
+@pytest.mark.parametrize('refused,expected', [(True, 0), (False, 1)])
+def test_optimizer_counts_failed_start_only_once(opt_env, refused, expected):
+    db, store, config, _ = _opt_store(opt_env)
+    def wrapper_runner(command, **kwargs):
+        get = lambda flag: command[command.index(flag) + 1]
+        args = Namespace(yaml=get('--yaml'), opt_json=get('--opt-json'), is_from=get('--is-from'),
+            is_to=get('--is-to'), out_dir=get('--out-dir'), capital=None, leverage=None,
+            db_path=get('--db-path'), campaign_id=get('--campaign-id'),
+            candidate_id=get('--candidate-id'), timestamp=int(get('--timestamp')),
+            plan_digest=get('--plan-digest'))
+        def child(cmd):
+            if refused:
+                raise OSError('refused')
+            return SimpleNamespace(returncode=1)
+        return SimpleNamespace(returncode=opt_wrapper.execute(args, child), stdout='', stderr='')
+    assert _run(opt_env, store, config, wrapper_runner, [])['status'] == 'BLOCKED'
+    row = store.list_dispatches('c')[0]
+    assert row['outcome'] == ('not_started' if refused else 'ENGINE_ERROR')
+    assert search_cost.SearchCostStore(db).count_trials('c') == expected
+
+
+def test_optimizer_keeps_started_trials_visible_before_gate_commit(opt_env, monkeypatch):
+    db, store, config, _ = _opt_store(opt_env)
+    original = store.record_gate_evidence_only
+    def check(*args, **kwargs):
+        rows = store.list_dispatches('c')
+        assert rows and all(row['outcome'] is None for row in rows)
+        assert search_cost.SearchCostStore(db).count_trials('c') > 0
+        return original(*args, **kwargs)
+    monkeypatch.setattr(store, 'record_gate_evidence_only', check)
+    assert _run(opt_env, store, config, _Child(lambda data: 10), [])['status'] == 'OPTIMIZED'
+
+
+def test_optimizer_gate_commit_failure_leaves_trials_countable(opt_env, monkeypatch):
+    db, store, config, _ = _opt_store(opt_env)
+    def fail_commit(*args, **kwargs):
+        raise RuntimeError('gate commit failed')
+    monkeypatch.setattr(store, 'record_gate_evidence_only', fail_commit)
+    with pytest.raises(RuntimeError, match='gate commit failed'):
+        _run(opt_env, store, config, _Child(lambda data: 10), [])
+    rows = store.list_dispatches('c')
+    assert rows and all(row['outcome'] is None for row in rows)
+    assert search_cost.SearchCostStore(db).count_trials('c') > 0
+    assert store.list_gate_results('d') == []
+
+
 def test_checkpoint_undeclared_does_nothing(opt_env):
     db, store, config, _ = _opt_store(opt_env, declare=False)
     runner = _Child(lambda data: 10)
@@ -187,6 +244,9 @@ def test_checkpoint_promotes_winner_counts_trials_and_skips_on_resume(opt_env):
     assert len(rows) == 1 and rows[0]['verdict'] == 'PASS'
     dispatches = json.loads(rows[0]['details_json'])['dispatches']
     assert {d['phase'] for d in dispatches} == {'cribado', 'replay'}
+    ledger_rows = store.list_dispatches('c')
+    assert len(ledger_rows) == len(dispatches)
+    assert all(row['outcome'] == 'PASS' for row in ledger_rows)
     assert len([d for d in dispatches if d['phase'] == 'cribado']) == 3
     # Resume on the promoted version never re-optimizes around its own winner.
     again = checkpoint.run_checkpoint(

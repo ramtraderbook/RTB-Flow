@@ -38,7 +38,7 @@ def mint_fixture(inputs):
     with CampaignStore(str(inputs['db_path']), create=False) as store:
         approve_parameters(store, campaign_id='c', candidate_id='d', params_json='{}', ts_ms=0)
     assert asyncio.run(execution.execute_library(**inputs)) == {
-        'status': 'STEP_LIMIT', 'state': 'MINTED', 'steps': 1}
+        'status': 'STEP_LIMIT', 'state': 'MINTED', 'steps': 1, 'advisories': []}
     staged, = inputs['staging_root'].glob('*.yaml')
     return staged.stem, hashlib.sha256(staged.read_bytes()).hexdigest()
 
@@ -74,7 +74,7 @@ def test_service_real_oos_one_look(inputs, tmp_path, monkeypatch, missing_first)
                         lambda *a, **kw: pytest.fail('provided evidence must not spawn'))
     if missing_first:
         assert asyncio.run(execution.execute_library(**inputs)) == {
-            'status': 'BLOCKED', 'state': 'LATENCY_PASSED', 'steps': 1}
+            'status': 'BLOCKED', 'state': 'LATENCY_PASSED', 'steps': 1, 'advisories': []}
         with CampaignStore(str(inputs['db_path']), read_only=True) as store:
             assert store.get_oos_status('c') == (True, False)
             assert store.list_gate_results('d')[-1]['verdict'] == 'ENGINE_ERROR'
@@ -84,7 +84,7 @@ def test_service_real_oos_one_look(inputs, tmp_path, monkeypatch, missing_first)
         'date_from': '2024-03-01', 'date_to': '2024-04-01',
         'result_class': 'VALIDATED', 'total_trades': 1}), encoding='utf-8')
     assert asyncio.run(execution.execute_library(**inputs)) == {
-        'status': 'STEP_LIMIT', 'state': 'OOS_PASSED', 'steps': 1}
+        'status': 'STEP_LIMIT', 'state': 'OOS_PASSED', 'steps': 1, 'advisories': []}
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         assert store.get_oos_status('c') == (True, True)
         passed, = [r for r in store.list_gate_results('d')
@@ -95,7 +95,7 @@ def test_service_real_oos_one_look(inputs, tmp_path, monkeypatch, missing_first)
     reveal_count = len(reveals)
     # Missing external promotion evidence must stop, not rerun or spend OOS again.
     assert asyncio.run(execution.execute_library(**inputs)) == {
-        'status': 'BLOCKED', 'state': 'OOS_PASSED', 'steps': 1}
+        'status': 'BLOCKED', 'state': 'OOS_PASSED', 'steps': 1, 'advisories': []}
     assert len(reveals) == reveal_count == (2 if missing_first else 1)
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         assert store.get_oos_status('c') == (True, True)
@@ -111,7 +111,7 @@ def test_missing_external_evidence_stops_real_driver(inputs, monkeypatch, state,
     monkeypatch.setattr(execution.BoundedJobProcessFactory, '__call__',
                         lambda *a, **kw: pytest.fail('external stage must not spawn'))
     assert asyncio.run(execution.execute_library(**inputs)) == {
-        'status': 'BLOCKED', 'state': state, 'steps': 1}
+        'status': 'BLOCKED', 'state': state, 'steps': 1, 'advisories': []}
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         result, = [r for r in store.list_gate_results('d') if r['gate_id'] == gate]
         assert (result['gate_id'], result['verdict']) == (gate, 'INCONCLUSIVE')
@@ -153,7 +153,7 @@ def test_real_job_report_exit_contract(inputs, tmp_path, monkeypatch, exit_code,
         + f"sys.exit({exit_code})\n")
     result = asyncio.run(execution.execute_library(**inputs))
     assert result == {'status': 'STEP_LIMIT' if report else 'BLOCKED',
-                      'state': 'CRIBADO_PASSED' if report else 'MINTED', 'steps': 1}
+                      'state': 'CRIBADO_PASSED' if report else 'MINTED', 'steps': 1, 'advisories': []}
     job, = managers[0].list_jobs()
     status = managers[0].get_status(job['job_id'])
     # Exit zero completes the process; missing evidence is rejected by the gate.
@@ -239,14 +239,14 @@ def test_oos_failure_consumes_once_and_resume_stops(inputs, tmp_path):
         'result_class': 'SCREENING', 'total_trades': 1, 'validation_status': 'WARNING'}), encoding='utf-8')
     inputs['stage_inputs'] = StageInputs(oos_results_dir=str(output))
     assert asyncio.run(execution.execute_library(**inputs)) == {
-        'status': 'STEP_LIMIT', 'state': 'CANDIDATE_REJECTED', 'steps': 1}
+        'status': 'STEP_LIMIT', 'state': 'CANDIDATE_REJECTED', 'steps': 1, 'advisories': []}
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         assert store.get_oos_status('c') == (True, True)
         evidence = [dict(row) for row in store.list_gate_results('d')]
         assert evidence[-1]['verdict'] == 'FAIL'
     receipt_bytes = metrics.read_bytes()
     assert asyncio.run(execution.execute_library(**inputs)) == {
-        'status': 'STOPPED', 'state': 'CANDIDATE_REJECTED', 'steps': 0}
+        'status': 'STOPPED', 'state': 'CANDIDATE_REJECTED', 'steps': 0, 'advisories': []}
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         assert store.get_oos_status('c') == (True, True)
         assert [dict(row) for row in store.list_gate_results('d')] == evidence

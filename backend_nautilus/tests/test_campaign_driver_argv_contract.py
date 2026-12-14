@@ -86,6 +86,7 @@ def _seed_campaign(db_path: str, campaign_id: str) -> None:
         "is_from, is_to, oos_from, oos_to) VALUES (?, 0, 'BTCUSDT', '{}', ?, ?, ?, ?)",
         (campaign_id, _IS_FROM, _IS_TO, "2026-05-01", "2026-05-31"),
     )
+    con.execute("INSERT INTO campaign_candidates (candidate_id, campaign_id, state, yaml_sha256, created_at_ms, updated_at_ms) VALUES ('cand1', ?, 'MINTED', 'fixture-hash', 0, 0)", (campaign_id,))
     con.commit()
     con.close()
 

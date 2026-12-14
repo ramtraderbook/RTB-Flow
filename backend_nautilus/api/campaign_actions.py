@@ -25,7 +25,7 @@ from backend_nautilus.campaign.funnel import FunnelNotReady, FunnelStore
 from backend_nautilus.campaign.intake import add_variant, create
 from backend_nautilus.campaign.library import get_strategy_config, list_strategy_links
 from backend_nautilus.approval.windows_process import WindowsJobProcess
-from backend_nautilus.campaign.preflight import run_preflight
+from backend_nautilus.campaign.preflight import run_preflight, ADVISORY_MESSAGES
 from backend_nautilus.campaign.store import CampaignStore, _open_db
 from scripts.run_campaign import approve_checkpoint
 
@@ -249,6 +249,15 @@ def _public_job(record):
             value = result.get(key)
             if type(value) is int and 0 <= value <= 2**31 - 1:
                 projected[key] = value
+        advisories = result.get('advisories')
+        if isinstance(advisories, list):
+            projected['advisories'] = [
+                {'id': item['id'], 'severity': 'advisory', 'message': ADVISORY_MESSAGES[item['id']]}
+                for item in advisories if isinstance(item, dict)
+                and isinstance(item.get('id'), str) and item['id'] in ADVISORY_MESSAGES
+                and item.get('severity') == 'advisory'
+                and item.get('message') == ADVISORY_MESSAGES[item['id']]
+            ]
         result = projected
     else:
         result = None

@@ -217,10 +217,22 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
         # JD-A-111: a previous artifact can never stand in for this invocation.
         if artifact_path.exists():
             artifact_path.unlink()
+        prior_dispatch_ids = {row['dispatch_id'] for row in store.list_dispatches(campaign_id)}
+
+        def finalize_dispatches(outcome):
+            # The gate write must have returned successfully before this runs.
+            # Only rows created by this invocation belong to this checkpoint.
+            for row in store.list_dispatches(campaign_id):
+                if (row['dispatch_id'] not in prior_dispatch_ids and row['candidate_id'] == candidate_id
+                        and row['stage'] == GATE_ID and row['outcome'] is None):
+                    store.record_dispatch_outcome(row['dispatch_id'], outcome, timestamp)
+
         try:
             result = runner([sys.executable, str(_PROJECT_ROOT / 'scripts' / 'run_campaign_optimization.py'),
                              '--yaml', str(staged), '--opt-json', json.dumps(declaration, sort_keys=True, separators=(',', ':')),
-                             '--is-from', is_window[0], '--is-to', is_window[1], '--out-dir', str(out)],
+                             '--is-from', is_window[0], '--is-to', is_window[1], '--out-dir', str(out),
+                             '--db-path', str(db_path or store._db_path), '--campaign-id', campaign_id,
+                             '--candidate-id', candidate_id, '--timestamp', str(timestamp), '--plan-digest', digest],
                             cwd=_PROJECT_ROOT, text=True, capture_output=True, check=False)
             returncode = result.returncode
         except subprocess.TimeoutExpired:
@@ -240,6 +252,7 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                        'dispatches': _progress_dispatches(out, is_window)}
             store.record_gate_evidence_only(**common, verdict=verdict.value, artifact_path=None, artifact_sha256=None,
                                             details_json=json.dumps(details, sort_keys=True, separators=(',', ':')))
+            finalize_dispatches('ENGINE_ERROR')
             # JD-A-106/B-104: the claim is FAILED (not completed) so the same plan can retry.
             return {'status': 'BLOCKED', 'state': candidate['state'], 'error': f'optimization: {reason}'}
         artifact = json.loads(raw)
@@ -261,6 +274,7 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
             store.record_gate_evidence_only(**common, verdict=Verdict.INCONCLUSIVE.value, artifact_path=None,
                                             artifact_sha256=None,
                                             details_json=json.dumps(stale, sort_keys=True, separators=(',', ':')))
+            finalize_dispatches('ENGINE_ERROR')
             return {'status': 'BLOCKED', 'state': candidate['state'],
                     'error': 'optimization: approval or state changed during the run'}
         if verdict == Verdict.FAIL:
@@ -280,8 +294,10 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                 store.record_gate_evidence_only(**common, verdict=Verdict.INCONCLUSIVE.value, artifact_path=None,
                                                 artifact_sha256=None,
                                                 details_json=json.dumps(stale, sort_keys=True, separators=(',', ':')))
+                finalize_dispatches('ENGINE_ERROR')
                 return {'status': 'BLOCKED', 'state': candidate['state'],
                         'error': 'optimization: candidate changed during the run'}
+            finalize_dispatches('PASS')
             ok = True
             return {'status': 'ADVANCED', 'state': CampaignState.CANDIDATE_REJECTED.value, 'gate': GATE_ID}
         winner_bytes = files[winner['point_id']]
@@ -302,6 +318,7 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                 expected_state=candidate['state'], expected_approved_params_sha256=candidate['approved_params_sha256'],
                 gate_evidence=dict(evidence, details_json=json.dumps(details, sort_keys=True, separators=(',', ':'))))
             new_config = promoted['config_id']
+        finalize_dispatches('PASS')
         ok = True
         return {'status': 'OPTIMIZED', 'state': candidate['state'], 'gate': GATE_ID,
                 'winner': winner['point_id'], 'config_id': new_config}

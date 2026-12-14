@@ -43,6 +43,22 @@ def test_explicit_finite_budgets_reject_before_effects(monkeypatch, field, value
         runner(module, **{field: value})
 
 
+def test_optional_spawn_callback_receives_child_before_wait(tmp_path, monkeypatch):
+    module = target()
+    events = []
+    class Process:
+        pid = 123
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): events.append('closed')
+        def wait(self): events.append('wait'); return 0
+    monkeypatch.setattr(module, 'WindowsJobProcess', Process)
+    result = runner(module)(['fixture'], cwd=tmp_path, text=True, capture_output=True,
+                            check=False, on_spawn=lambda pid: events.append(pid))
+    assert result.returncode == 0
+    assert events == [123, 'wait', 'closed']
+
+
 def test_both_budgets_are_required():
     with pytest.raises(TypeError):
         target().BoundedSubprocessRunner()

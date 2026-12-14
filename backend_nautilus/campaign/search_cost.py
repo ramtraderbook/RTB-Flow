@@ -12,7 +12,7 @@ IDENTITY_VERSION = 2
 
 # The YAML digest covers strategy parameters; campaign symbol scopes the query.
 # Economics are candidate settings, not execution-producer metadata.
-_CANDIDATE_ECONOMICS = ('capital', 'leverage', 'fees_pct', 'slippage_pct')
+_CANDIDATE_ECONOMICS = ('capital', 'leverage', 'fees_pct', 'maker_fees_pct', 'slippage_pct')
 
 _DDL = '''CREATE TABLE IF NOT EXISTS campaign_search_attempts (
     attempt_id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
@@ -24,7 +24,25 @@ _DDL = '''CREATE TABLE IF NOT EXISTS campaign_search_attempts (
 
 def execution_config_from_metrics(payload):
     """Project only candidate-defining economics, never producer metadata."""
-    return {key: payload[key] for key in _CANDIDATE_ECONOMICS if key in payload}
+    config = {key: float(payload[key]) if isinstance(payload[key], (int, float)) and not isinstance(payload[key], bool) else payload[key]
+              for key in _CANDIDATE_ECONOMICS if key in payload}
+    config.setdefault('maker_fees_pct', 0.02)
+    return config
+
+def dispatch_trial_identity(yaml_sha256, window_from, window_to, brief):
+    """Canonical dispatch identity from the approved brief, not producer metadata."""
+    if not isinstance(brief, dict) or not isinstance(brief.get('execution', {}), dict):
+        raise ValueError('invalid execution brief')
+    execution = brief.get('execution', {})
+    config = execution_config_from_metrics(execution)
+    if brief.get('reference_capital') is not None:
+        if 'capital' in config and config['capital'] != brief['reference_capital']:
+            raise ValueError('conflicting capital declarations')
+        config['capital'] = float(brief['reference_capital'])
+    return json.dumps({'yaml_sha256': yaml_sha256, 'window_from': window_from,
+                       'window_to': window_to, 'execution_config': config},
+                      sort_keys=True, separators=(',', ':'), allow_nan=False)
+
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
@@ -82,7 +100,30 @@ def _attempts(conn, campaign_id):
              OR g.gate_id = 'optimization') ORDER BY g.id''', (campaign_id,))
     for row in rows:
         if row['gate_id'] == 'optimization':
-            yield from _optimization_attempts(row)
+            # A ledger supersedes only receipts bound to the same candidate and
+            # plan. Older unbound evidence remains conservatively countable.
+            try:
+                details = json.loads(row['details_json'])
+                plan = details.get('plan_digest') if isinstance(details, dict) else None
+            except (TypeError, ValueError):
+                plan = None
+            has_ledger = False
+            if isinstance(plan, str) and plan:
+                ledger_rows = conn.execute(
+                    "SELECT trial_identity FROM campaign_dispatch_ledger WHERE campaign_id=? AND candidate_id=? "
+                    "AND stage='optimization' AND (outcome IS NULL OR outcome != 'not_started')",
+                    (row['campaign_id'], row['candidate_id']),
+                )
+                for ledger_row in ledger_rows:
+                    try:
+                        identity = json.loads(ledger_row['trial_identity'])
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(identity, dict) and identity.get('plan_digest') == plan:
+                        has_ledger = True
+                        break
+            if not has_ledger:
+                yield from _optimization_attempts(row)
             continue
         try:
             details = json.loads(row['details_json'])
@@ -126,9 +167,46 @@ def _attempts(conn, campaign_id):
 
 def projection(conn, campaign_id):
     """Calculate the same projection from atomic evidence without writing in read snapshots."""
-    attempts = list(_attempts(conn, campaign_id))
-    by_stage = {stage: len({a[3] for a in attempts if a[4] == stage}) for stage in ('cribado', 'replay')}
-    return {'trials': len({a[3] for a in attempts}), 'by_stage_family': by_stage}
+    campaigns = conn.execute('''SELECT p.campaign_id FROM campaigns p
+        JOIN campaigns target ON target.campaign_id=? AND target.symbol=p.symbol
+        WHERE p.is_from <= target.is_to AND p.is_to >= target.is_from
+        ORDER BY p.campaign_id''', (campaign_id,)).fetchall()
+    sources = {}
+    historical = list(_attempts(conn, campaign_id))
+    identities = {attempt[3] for attempt in historical}
+    stages = {stage: {attempt[3] for attempt in historical if attempt[4] == stage}
+              for stage in ('cribado', 'replay')}
+    validation_runs = 0
+    for campaign in campaigns:
+        cid = campaign['campaign_id']
+        rows = conn.execute('SELECT * FROM campaign_dispatch_ledger WHERE campaign_id=?', (cid,)).fetchall()
+        sources[cid] = 'ledger+historical' if rows else 'historical'
+        for row in rows:
+            outcome = row['outcome']
+            if outcome == 'not_started':
+                continue
+            if row['trial_class'] == 'validation':
+                validation_runs += 1
+                continue
+            # Count successful gate outcomes through their historical receipt only.
+            # Crashed/ENGINE_ERROR work has no countable receipt: union its canonical
+            # identity with historical hashes, including across campaigns.
+            if row['stage'] not in ('optimization', 'true_wfo') and outcome not in (None, 'ENGINE_ERROR'):
+                continue
+            if row['trial_identity'].startswith('{'):
+                payload = json.loads(row['trial_identity'])
+                if row['stage'] == 'optimization' and isinstance(payload, dict):
+                    payload.pop('plan_digest', None)
+                identity = _digest(payload)
+            else:
+                identity = _digest(row['trial_identity'])
+            identities.add(identity)
+            if row['stage'] in stages:
+                stages[row['stage']].add(identity)
+    return {'trials': len(identities), 'selection_trials': len(identities),
+            'validation_runs': validation_runs, 'sources': sources,
+            'scope_note': 'search cost counts this database only',
+            'by_stage_family': {stage: len(values) for stage, values in stages.items()}}
 
 
 class SearchCostStore:

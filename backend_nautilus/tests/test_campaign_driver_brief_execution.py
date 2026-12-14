@@ -61,6 +61,7 @@ def _driver(tmp_path, brief: dict) -> tuple[CampaignDriver, _Capture]:
         "is_from, is_to, oos_from, oos_to) VALUES ('camp1', 0, 'BTCUSDT', ?, ?, ?, ?, ?)",
         (json.dumps(brief), _IS_FROM, _IS_TO, "2026-05-01", "2026-05-31"),
     )
+    con.execute("INSERT INTO campaign_candidates (candidate_id, campaign_id, state, yaml_sha256, created_at_ms, updated_at_ms) VALUES ('cand1', 'camp1', 'MINTED', 'fixture-hash', 0, 0)")
     con.commit()
     con.close()
     jobs = _Capture(tmp_path / "out" / "job.json")

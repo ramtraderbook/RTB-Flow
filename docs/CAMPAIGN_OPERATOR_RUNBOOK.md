@@ -1,6 +1,21 @@
 # Campaign: guía de operación
 
-Campaign no lanza sesiones paper ni testnet, no arma mainnet y nunca ordena por PnL/WR de Cribado. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
+Campaign no lanza sesiones paper ni testnet y no arma mainnet. El PnL de Cribado solo puede ordenar qué puntos reciben Replay en la optimización pre-mint y dentro de cada train de true WFO; nunca decide aprobación ni verdict. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
+
+## Monte Carlo opcional
+
+Si el brief omite `maker_fees_pct` o `fees_pct`, Monte Carlo usa la tasa correspondiente registrada en `metrics.json` del Replay; si falta allí también, el resultado es INCONCLUSIVE. Una tasa declarada debe coincidir con la del Replay.
+
+Agregar al JSON de `approve-parameters` un objeto `monte_carlo` antes de correr; sustituya las cifras ilustrativas y la fuente por supuestos documentados del operador, no son calibración BTC:
+
+```json
+{"monte_carlo":{"seed":7,"n_sims":1000,"dropout":0.1,"method":"moving_block","block_length":5,"cost_ranges":{"source":"supuesto ilustrativo del operador; sustituir por fuente y fecha","maker_fee":[0,0],"taker_fee":[0,0],"slippage":[0,0]},"policy":{"version":"pilot-v1","min_trades":30,"drawdown_percentile":90,"max_drawdown_pct":30,"min_profit_p10_pct":0}}}
+```
+
+Los rangos son tasas adicionales por notional y por leg. Declarar `funding` requiere exposición por settlement verificable, hoy ausente; sin ella el resultado es INCONCLUSIVE. Sin `funding`, el stress de funding no se aplica. El cómputo esperado es de segundos, no medido como garantía, y no ejecuta Replays adicionales; depende de trades y simulaciones. Ver [pipeline](CAMPAIGN_PIPELINE.md).
+
+
+Preflight deriva el primer día de OI de los archivos locales e informa los días IS faltantes; no revela fechas OOS. Comprueba también cada liquidación de funding de 8 horas en IS y advierte el número y rango de las faltantes. Ambos avisos conservan los gates existentes. Para evaluar el smoke agregue `--smoke-from YYYY-MM-DD --smoke-to YYYY-MM-DD` a `preflight`: menos de tres días genera un aviso porque cero trades no es concluyente; prefiera una ventana de varios días dentro de IS.
 
 Antes de Replay, OOS o WFO, el checkout que ejecuta Campaign necesita un resumen de fidelity gates vigente y aprobado: `scripts/run_fidelity_gates.py --gate-scope pr`. Asegure cobertura `oi_history` para las ventanas IS y OOS; preflight revisa solo IS y no revela OOS. Un resumen ausente, obsoleto o fallido bloquea preflight.
 
@@ -11,6 +26,20 @@ Incluya en el JSON de `approve-parameters` por ejemplo `{"optimization":{"parame
 Para optar por mesetas, agregue al objeto `optimization` el campo `"shortlist_policy":"cribado-plateau-v1"`, por ejemplo `{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"shortlist_policy":"cribado-plateau-v1","shortlist_k":3}}`. Sin ese campo se conserva `cribado-rank-v2`. La meseta solo ordena Replays; puede devolver menos de K y registra el fallback cuando no hay centros. Consulte el pipeline para sus diagnósticos y distancia.
 
 El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortlist_k + 1 + ceil(puntos de grilla / 10))`. Con OAT, el wrapper de sensibilidad recibe `--run-timeout-s × (puntos OAT + 1)` (puntos OAT excluye la baseline). Para ajustar estos presupuestos sin cambiar los demás procesos, use respectivamente `--optimization-timeout-s` y `--sensitivity-timeout-s`, positivos y en segundos. Sin la declaración correspondiente se mantiene el presupuesto original. Consulte [pipeline](CAMPAIGN_PIPELINE.md).
+
+## True WFO opt-in
+
+El ledger de despachos es estado confiable de la base de datos y no es evidencia independiente contra manipulación: quien pueda editar la base y los archivos puede falsificar una aceptación.
+
+Para añadir true WFO después del WFO dual fijo, apruebe ambas secciones juntas en `PARAMS`, por ejemplo:
+
+```json
+{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":50,"shortlist_k":2,"min_trades":10},"true_wfo":{"holding_bound_days":1,"purge_days":1,"embargo_days":1,"budget_margin":0.2}}
+```
+
+La grilla real debe caber en 50 puntos; `shortlist_k` es 2, `embargo_days >= holding_bound_days`, y el holding máximo declarado en el YAML no puede exceder ese bound. Train/forward son ventanas IS, no el OOS reservado. El presupuesto total del wrapper es `--run-timeout-s` del comando `run`; antes de despachar se exige al menos `3 × (puntos × 20 + 40 × 100) × (1 + budget_margin)` segundos. Las referencias Rust (~100 s por día Replay y ~20 s por punto Cribado de 30 días) son aproximadas y dependen de la máquina, datos y warmup: deje margen y no las trate como SLA. El presupuesto también afecta otros procesos del comando.
+
+Cada forward se comprueba por hash y duración de trades; una posición abierta al final no puede validarse porque su hora de entrada no se exporta. Ante interrupción, revise y reanude con el mismo plan e identidad: `progress.json` bajo el directorio `_campaign_true_wfo` de `RESULTS` conserva los pasos y solo reutiliza evidencia cuyo hash y bindings verifican. Antes de reintentar confirme que no quedan procesos hijos activos; el progreso no prueba por sí mismo que hayan terminado. Véase [pipeline](CAMPAIGN_PIPELINE.md) para verdicts y contabilidad.
 
 ## Un candidato
 
@@ -33,7 +62,7 @@ Ejecute/reanude el siguiente comando, inspeccionando `status` y `state` en cada 
 "$PY" -B scripts/run_campaign.py run --db "$DB" --config-id "$CONFIG" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --staging-root "$STAGING" --results-root "$RESULTS" --examples "$EXAMPLES" --smoke-from "$FROM" --smoke-to "$TO" --actor operator --run-timeout-s "$RUN_TIMEOUT" --cleanup-timeout-s "$CLEANUP_TIMEOUT" --max-steps 20 --dsr-min "$DSR_MIN"
 ```
 
-El recorrido es validación estática, smoke, semántica y mint → Cribado → Replay fresco → WFO → sensibilidad → escenarios → latencia → OOS → `APPROVED_FOR_PAPER`. Escenarios y latencia requieren evidencia existente; no se fabrica. Preflight se repite antes de cada spawn IS, incluido smoke/semántica; cobertura OOS se difiere al gate de una sola mirada. Si hace falta, agregue al comando `--wfo-max-fold-profit-share "$MAX_SHARE"`. Si los replays del WFO abortan por timeout (`replay timed out after ...`, ENGINE_ERROR no terminal), agregue `--wfo-seconds-per-day` y `--wfo-fixed-overhead-s` (solo amplian el tiempo de espera de `run_wfo_nautilus.py`; nunca cambian el veredicto). Referencia medida 2026-11-23: ~340 s por dia de replay y >2.000 s de arranque por replay; por ejemplo `--wfo-seconds-per-day 450 --wfo-fixed-overhead-s 2400`.
+El recorrido es validación estática, smoke, semántica y mint → Cribado → Replay fresco → WFO → true WFO (si declarado) → sensibilidad → Monte Carlo (si declarado) → escenarios → latencia → OOS → `APPROVED_FOR_PAPER`. Escenarios y latencia requieren evidencia existente; no se fabrica. Preflight se repite antes de cada spawn IS, incluido smoke/semántica; cobertura OOS se difiere al gate de una sola mirada. Si hace falta, agregue al comando `--wfo-max-fold-profit-share "$MAX_SHARE"`. Si los replays del WFO abortan por timeout (`replay timed out after ...`, ENGINE_ERROR no terminal), agregue `--wfo-seconds-per-day` y `--wfo-fixed-overhead-s` (solo amplian el tiempo de espera de `run_wfo_nautilus.py`; nunca cambian el veredicto). Referencia medida 2026-11-23: ~340 s por dia de replay y >2.000 s de arranque por replay; por ejemplo `--wfo-seconds-per-day 450 --wfo-fixed-overhead-s 2400`.
 
 Para producir evidencia del candidato minted, obtenga `STAGED_NAME` del campo `staged_strategy_name` de `run_campaign.py status` y use `STAGED_DIR`, el directorio que contiene su YAML. Con el `--results-root "$RESULTS"` del comando anterior, ambos gates buscan allí por defecto: escenarios en `scenarios_<STAGED_NAME>_*/scenarios.json` y latencia en `<STAGED_NAME>_*/summary.json`. Si usa `--scenarios-results-root` o `--latency-results-root`, sustituya la raíz correspondiente. Elija un sufijo único `SUFFIX` y un `SCENARIO_WORK` vacío o previamente propiedad de la herramienta:
 

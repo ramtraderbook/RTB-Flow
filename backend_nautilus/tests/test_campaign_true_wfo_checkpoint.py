@@ -1,0 +1,244 @@
+import hashlib
+import json
+from argparse import Namespace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from backend_nautilus.approval import true_wfo_checkpoint as checkpoint
+from backend_nautilus.campaign.authoring import compute_params_sha256
+from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+from scripts import run_campaign_true_wfo as wrapper
+
+SOURCE = b'name: fixture\ncooldown_seconds: 300\nmax_daily_trades: 10\n'
+PARAMS = {'optimization': {'parameters': {'cooldown_seconds': {'step': 1, 'n_steps': 1}},
+                           'max_points': 3, 'shortlist_k': 2},
+          'true_wfo': {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}}
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'c')
+    params = json.dumps(PARAMS)
+    sha = hashlib.sha256(SOURCE).hexdigest()
+    _seed_candidate_at(db, 'c', 'd', 'WFO_PASSED', yaml_sha256=sha, owner_approval_ts_ms=1,
+                       approved_params_sha256=compute_params_sha256(params))
+    minted = tmp_path / 'minted.yaml'
+    minted.write_bytes(SOURCE)
+    store._conn.execute('UPDATE campaign_candidates SET params_json=?, yaml_path=? WHERE candidate_id=?',
+                        (params, str(minted), 'd'))
+    store._conn.commit()
+    monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
+                  'cache_code_hash': 'hash', 'nautilus_version': 'test'}
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: provenance)
+    monkeypatch.setattr('backend_nautilus.campaign.true_wfo.runtime_engine_provenance', lambda: provenance)
+    def stage(root, name, data, version):
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / (name + '.yaml')
+        path.write_bytes(data)
+        return path
+    monkeypatch.setattr(checkpoint, 'stage_validated_yaml', stage)
+    monkeypatch.setattr(checkpoint, 'read_verified_staged_yaml', lambda *args: None)
+    yield tmp_path, db, store, sha
+    store.close()
+
+
+class WrapperRunner:
+    def __init__(self, *, pnl=10, mismatch=False, interrupt=False):
+        self.pnl, self.mismatch, self.interrupt = pnl, mismatch, interrupt
+        self.children = 0
+
+    def __call__(self, command, **kwargs):
+        get = lambda flag: command[command.index(flag) + 1]
+        args = Namespace(**{key.replace('-', '_'): get('--' + key) for key in
+            ('yaml', 'opt-json', 'true-wfo-json', 'is-from', 'is-to', 'out-dir', 'db-path',
+             'campaign-id', 'candidate-id', 'plan-digest')}, timestamp=int(get('--timestamp')),
+            run_timeout_s=float(get('--run-timeout-s')), capital=None, leverage=None)
+        def child(cmd):
+            self.children += 1
+            if self.interrupt and self.children == 2:
+                return SimpleNamespace(returncode=1)
+            g = lambda flag: cmd[cmd.index(flag) + 1]
+            source = (Path(g('--strategies-dir')) / (g('--strategy') + '.yaml')).read_bytes()
+            crib = '--use-nautilus-cache' in cmd
+            model = 'bar_close_heuristic' if '--legacy-bar-exits' in cmd else 'native_bracket'
+            metrics = {'strategy_yaml_sha256': hashlib.sha256(source).hexdigest(),
+                       'date_from': g('--from'), 'date_to': g('--to'), 'total_trades': 10,
+                       'total_pnl': 10, 'total_pnl_haircut': 10 if crib else self.pnl,
+                       'total_pnl_pct_haircut': 10, 'max_drawdown_abs': 1,
+                       'result_class': 'SCREENING' if crib else 'VALIDATED',
+                       'execution_mode': 'compat_fixed_slippage' if crib else 'nautilus_trade_fill',
+                       'exit_model': model, 'native_open_trades': 0,
+                       'initial_capital': 501 if self.mismatch else 500, 'leverage': 5,
+                       'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
+            provenance = wrapper.engine_identity()
+            metrics['indicator_engine'] = provenance['indicator_engine']
+            metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
+            if crib:
+                metrics.update(days_requested=10, days_covered=10, days_missing=[])
+                for key in ('maker_fees_pct', 'exit_model', 'native_open_trades'):
+                    metrics.pop(key)
+            out = Path(g('--output'))
+            from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
+            timestamp = _date_str_to_epoch_ms(g('--from'))
+            trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000, 'pnl_net': 1.0}] * 10).encode()
+            (out / 'trades.json').write_bytes(trades)
+            metrics['companion_sha256'] = {'trades': hashlib.sha256(trades).hexdigest()}
+            (out / 'metrics.json').write_text(json.dumps(metrics))
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=wrapper.execute(args, child))
+
+
+def run(env, runner, released):
+    root, db, store, sha = env
+    return checkpoint.run_checkpoint(store=store, db_path=db, campaign_id='c', candidate_id='d',
+        config_id='config', config={'version_id': sha}, base_yaml=SOURCE,
+        staging_root=root / 'staging', results_root=root / 'results', staged_name='campaign_x',
+        runner=runner, timestamp=5, actor='test', preflight=lambda: None,
+        claim_run=lambda digest: (None, released.append), run_timeout_s=20000)
+
+
+@pytest.mark.parametrize('pnl,expected', [(10, 'TRUE_WFO_PASSED'), (-10, 'CANDIDATE_REJECTED')])
+def test_verdict_and_ledger_finalization(env, monkeypatch, pnl, expected):
+    store = env[2]
+    original = checkpoint.apply_gate_result
+    def commit(*args, **kwargs):
+        assert store.list_dispatches('c') and all(row['outcome'] is None for row in store.list_dispatches('c'))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', commit)
+    released = []
+    result = run(env, WrapperRunner(pnl=pnl), released)
+    assert result['state'] == expected
+    assert released == [True]
+    assert all(row['outcome'] == 'PASS' for row in store.list_dispatches('c'))
+
+
+def test_mismatched_economics_is_engine_error(env):
+    result = run(env, WrapperRunner(mismatch=True), [])
+    assert result['status'] == 'BLOCKED'
+    assert env[2].get_candidate('d')['state'] == 'WFO_PASSED'
+    assert env[2].list_gate_results('d')[-1]['verdict'] == 'ENGINE_ERROR'
+
+
+def test_resume_preserves_completed_progress(env):
+    runner = WrapperRunner(interrupt=True)
+    released = []
+    assert run(env, runner, released)['status'] == 'BLOCKED'
+    runner.interrupt = False
+    before = runner.children
+    assert run(env, runner, released)['state'] == 'TRUE_WFO_PASSED'
+    assert runner.children - before == 23  # one of the 24 child runs was reused
+    assert released == [False, True]
+
+
+def test_failed_gate_commit_does_not_finalize_dispatches(env, monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError('commit failed')
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', fail)
+    released = []
+    with pytest.raises(RuntimeError, match='commit failed'):
+        run(env, WrapperRunner(), released)
+    assert released == [False]
+    assert env[2].list_dispatches('c')
+    assert all(row['outcome'] is None for row in env[2].list_dispatches('c'))
+    assert env[2].get_candidate('d')['state'] == 'WFO_PASSED'
+
+
+@pytest.mark.parametrize('pnl,expected', [(10, 'TRUE_WFO_PASSED'), (-10, 'CANDIDATE_REJECTED')])
+def test_interrupted_terminal_evidence_recovers_without_dispatch(env, monkeypatch, pnl, expected):
+    original = checkpoint.apply_gate_result
+    def interrupted(*args, **kwargs):
+        raise RuntimeError('interrupted before commit')
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', interrupted)
+    with pytest.raises(RuntimeError, match='interrupted before commit'):
+        run(env, WrapperRunner(pnl=pnl), [])
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    before = artifact.read_bytes()
+    count = len(env[2].list_dispatches('c'))
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    def no_wrapper(*args, **kwargs):
+        pytest.fail('must not dispatch wrapper')
+    result = run(env, no_wrapper, [])
+    assert result['status'] == 'ADVANCED' and result['state'] == expected
+    assert artifact.read_bytes() == before
+    assert len(env[2].list_dispatches('c')) == count
+
+
+@pytest.mark.parametrize('case', ['tamper', 'provenance', 'verdict', 'stripped'])
+def test_interrupted_terminal_evidence_refuses_invalid_without_dispatch(env, monkeypatch, case):
+    original = checkpoint.apply_gate_result
+    def interrupted(*args, **kwargs):
+        raise RuntimeError('interrupted before commit')
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', interrupted)
+    with pytest.raises(RuntimeError, match='interrupted before commit'):
+        run(env, WrapperRunner(), [])
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    if case == 'tamper':
+        evidence = json.loads(artifact.read_bytes())
+        evidence['folds'][0]['selection']['winner']['point_id'] = 'foreign'
+        artifact.write_text(json.dumps(evidence))
+    elif case in ('verdict', 'stripped'):
+        evidence = json.loads(artifact.read_bytes())
+        evidence['verdict'] = 'INCONCLUSIVE'
+        if case == 'stripped':
+            evidence.pop('rule')
+        artifact.write_text(json.dumps(evidence))
+    else:
+        monkeypatch.setattr('backend_nautilus.campaign.true_wfo.runtime_engine_provenance',
+            lambda: {'indicator_engine': {'selection': 'foreign', 'artifact_sha256': 'foreign'},
+                     'cache_code_hash': 'hash', 'nautilus_version': 'test'})
+    before = artifact.read_bytes()
+    count = len(env[2].list_dispatches('c'))
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    def no_wrapper(*args, **kwargs):
+        pytest.fail('must not dispatch wrapper')
+    result = run(env, no_wrapper, [])
+    assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
+    assert 'evidence' in result['error'].lower()
+    assert artifact.read_bytes() == before
+    assert len(env[2].list_dispatches('c')) == count
+
+
+def test_optimized_candidate_uses_frozen_pre_mint_grid(env):
+    from backend_nautilus.campaign import true_wfo
+    from backend_nautilus.analysis.optimization_grid import build_grid_plan
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+    store = env[2]
+    base = b'name: fixture\ncooldown_seconds: 300\nmax_daily_trades: 10\n'
+    minted = b'name: fixture\ncooldown_seconds: 300\nmax_daily_trades: 11\n'
+    base_sha = hashlib.sha256(base).hexdigest()
+    minted_sha = hashlib.sha256(minted).hexdigest()
+    store._promotion_history = lambda _: [{'campaign_id': 'c', 'candidate_id': 'd',
+        'previous_config_id': 'base', 'config_id': 'winner'}]
+    store.list_gate_results = lambda _: [{'gate_id': 'optimization', 'verdict': 'PASS',
+        'details_json': json.dumps({'base_config_id': 'base', 'winner_config_id': 'winner'})}]
+    store._promotion_link = lambda *_: {'config_id': 'winner'}
+    store._get_strategy_config = lambda config: {'version_id': minted_sha if config == 'winner' else base_sha}
+    store.get_strategy_version = lambda _: {'yaml_bytes': base}
+    resolved = true_wfo.pre_mint_base_yaml(store, 'c', 'd', minted, minted_sha)
+    import yaml
+    plan, files = build_grid_plan(resolved, {'max_daily_trades': {'step': 1, 'n_steps': 1}}, 3, load_strategy=parse_strategy_dict)
+    assert {yaml.safe_load(files[p['point_id']])['max_daily_trades'] for p in plan['points']} == {9, 10, 11}
+    assert true_wfo.pre_mint_base_yaml(store, 'c', 'd', minted, minted_sha) != minted
+
+
+def test_no_optimization_uses_minted_yaml(env):
+    from backend_nautilus.campaign.true_wfo import pre_mint_base_yaml
+    assert pre_mint_base_yaml(env[2], 'c', 'd', SOURCE, env[3]) == SOURCE
+
+
+def test_undeclared_is_unchanged(env):
+    store = env[2]
+    raw = '{}'
+    store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=? WHERE candidate_id=?',
+                        (raw, compute_params_sha256(raw), 'd'))
+    store._conn.commit()
+    runner = WrapperRunner()
+    assert run(env, runner, []) is None
+    assert runner.children == 0

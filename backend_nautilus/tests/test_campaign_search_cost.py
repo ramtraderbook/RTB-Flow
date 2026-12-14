@@ -9,6 +9,40 @@ from backend_nautilus.tests.test_campaign_driver import (
 )
 
 
+@pytest.mark.parametrize('first,second,expected', [
+    ({'capital': 1000}, {'capital': 1000.0}, 1),
+    ({'maker_fees_pct': 0.02}, {'maker_fees_pct': 0.04}, 2),
+])
+def test_dispatch_economics_identity(tmp_path, first, second, expected):
+    from backend_nautilus.campaign.search_cost import SearchCostStore, dispatch_trial_identity
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    for config in (first, second):
+        identity = dispatch_trial_identity('same', '2026-02-01', '2026-02-28', {'execution': config})
+        store.record_dispatch_started('camp1', 'cand1', 'replay', 'native', identity, 'selection', 1)
+    assert SearchCostStore(db).count_trials('camp1') == expected
+    store.close()
+
+
+def test_true_wfo_ledger_counts_selection_and_validation(tmp_path):
+    from backend_nautilus.campaign.search_cost import SearchCostStore, dispatch_trial_identity
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    identity = dispatch_trial_identity('same', '2026-02-01', '2026-02-10', {'execution': {}})
+    for kind, trial_class, outcome in [('cribado', 'selection', 'PASS'),
+                                       ('replay', 'selection', 'PASS'),
+                                       ('replay', 'validation', 'PASS'),
+                                       ('replay', 'selection', 'not_started')]:
+        dispatch = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', kind, identity, trial_class, 1)
+        store.record_dispatch_outcome(dispatch, outcome, 2)
+    summary = SearchCostStore(db).summary('camp1')
+    assert summary['selection_trials'] == 1
+    assert summary['validation_runs'] == 1
+    store.close()
+
+
 def _seed_wfo_fixture(db, store, tmp_path):
     _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     _seed_dual_replay_proof(store, tmp_path)
@@ -28,6 +62,90 @@ def _replay_jobs(tmp_path, native):
     return _FakeJobManager([legacy])
 
 
+def test_refused_optimizer_does_not_erase_historical_trials(tmp_path):
+    from backend_nautilus.campaign.search_cost import projection
+    db, store = _make_store(tmp_path)
+    with store:
+        _seed_campaign(db, 'camp1')
+        for candidate in ('historical', 'new'):
+            _seed_candidate_at(db, 'camp1', candidate, 'IDEA')
+        receipt = {'dispatches': [{'phase': 'replay', 'point_id': 'p0000', 'yaml_sha256': 'a' * 64, 'window_from': '2026-02-01', 'window_to': '2026-02-28', 'execution_config': {'execution_mode': 'nautilus_trade_fill'}}]}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='historical', gate_id='optimization', verdict='PASS', artifact_path=None, artifact_sha256=None, details_json=json.dumps(receipt), produced_at_ms=1)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+        dispatch = store.record_dispatch_started('camp1', 'new', 'optimization', 'replay', 'unrelated', 'selection', 2)
+        store.record_dispatch_outcome(dispatch, 'not_started', 3)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+
+
+def test_same_plan_refusal_preserves_historical_started_trial(tmp_path):
+    from backend_nautilus.campaign.search_cost import projection
+    db, store = _make_store(tmp_path)
+    with store:
+        _seed_campaign(db, 'camp1')
+        _seed_candidate_at(db, 'camp1', 'cand1', 'IDEA')
+        receipt = {'plan_digest': 'p1', 'dispatches': [{'phase': 'replay', 'point_id': 'p0000',
+            'yaml_sha256': 'a' * 64, 'window_from': '2026-02-01', 'window_to': '2026-02-28',
+            'execution_config': {'execution_mode': 'nautilus_trade_fill'}}]}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='optimization',
+            verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None,
+            details_json=json.dumps(receipt), produced_at_ms=1)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+        identity = json.dumps({'plan_digest': 'p1', 'yaml_sha256': 'a' * 64})
+        dispatch = store.record_dispatch_started('camp1', 'cand1', 'optimization', 'replay', identity, 'selection', 2)
+        store.record_dispatch_outcome(dispatch, 'not_started', 3)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+
+
+@pytest.mark.parametrize('outcome', [None, 'ENGINE_ERROR'])
+def test_same_plan_started_ledger_supersedes_receipt(tmp_path, outcome):
+    from backend_nautilus.campaign.search_cost import projection
+    db, store = _make_store(tmp_path)
+    with store:
+        _seed_campaign(db, 'camp1')
+        _seed_candidate_at(db, 'camp1', 'cand1', 'IDEA')
+        receipt = {'plan_digest': 'p1', 'dispatches': [{'phase': 'replay', 'point_id': 'p0000',
+            'yaml_sha256': 'a' * 64, 'window_from': '2026-02-01', 'window_to': '2026-02-28',
+            'execution_config': {'execution_mode': 'nautilus_trade_fill'}}]}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='optimization',
+            verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None,
+            details_json=json.dumps(receipt), produced_at_ms=1)
+        identity = json.dumps({'plan_digest': 'p1', 'yaml_sha256': 'different-identity'})
+        dispatch = store.record_dispatch_started('camp1', 'cand1', 'optimization', 'replay', identity, 'selection', 2)
+        if outcome is not None:
+            store.record_dispatch_outcome(dispatch, outcome, 3)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+
+
+def test_optimization_ledger_precedence_is_candidate_and_plan_scoped(tmp_path):
+    from backend_nautilus.campaign.search_cost import SearchCostStore, dispatch_trial_identity
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    for candidate in ('a', 'b'):
+        _seed_candidate_at(db, 'camp1', candidate, 'IDEA')
+    def receipt(candidate, plan, sha):
+        point = {'point_id': 'p0000', 'phase': 'cribado', 'yaml_sha256': sha,
+                 'window_from': '2026-02-01', 'window_to': '2026-02-28',
+                 'execution_config': {'execution_mode': 'compat_fixed_slippage'}}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id=candidate,
+            gate_id='optimization', verdict='PASS', artifact_path=None, artifact_sha256=None,
+            details_json=json.dumps({'plan_digest': plan, 'dispatches': [point]}), produced_at_ms=1)
+    receipt('a', 'old-plan', 'historical')
+    cost = SearchCostStore(db)
+    assert cost.count_trials('camp1') == 1
+    identity = dispatch_trial_identity('new', '2026-02-01', '2026-02-28', {'execution': {}})
+    trial = json.dumps({**json.loads(identity), 'plan_digest': 'new-plan'})
+    refused = store.record_dispatch_started('camp1', 'b', 'optimization', 'cribado', trial, 'selection', 2)
+    store.record_dispatch_outcome(refused, 'not_started', 3)
+    assert cost.count_trials('camp1') == 1
+    started = store.record_dispatch_started('camp1', 'b', 'optimization', 'cribado', trial, 'selection', 4)
+    store.record_dispatch_outcome(started, 'ENGINE_ERROR', 5)
+    receipt('b', 'new-plan', 'new')
+    assert cost.count_trials('camp1') == 2
+    receipt('b', 'other-plan', 'other')
+    assert cost.count_trials('camp1') == 3
+    store.close()
+
+
 def test_optimization_dispatches_count_each_phase_and_point(tmp_path):
     from backend_nautilus.campaign.search_cost import SearchCostStore
     db, store = _make_store(tmp_path)
@@ -42,7 +160,7 @@ def test_optimization_dispatches_count_each_phase_and_point(tmp_path):
         gate_id='optimization', verdict='ENGINE_ERROR', artifact_path=None,
         artifact_sha256=None, details_json=json.dumps({'dispatches': dispatches}), produced_at_ms=1)
     ledger = SearchCostStore(db)
-    assert ledger.summary('camp1') == {'trials': 3, 'by_stage_family': {'cribado': 2, 'replay': 1}}
+    assert ledger.summary('camp1') == {'trials': 3, 'selection_trials': 3, 'validation_runs': 0, 'sources': {'camp1': 'historical'}, 'scope_note': 'search cost counts this database only', 'by_stage_family': {'cribado': 2, 'replay': 1}}
     ledger.record_attempt('camp1')
     import sqlite3
     with sqlite3.connect(db) as conn:
@@ -63,7 +181,7 @@ def test_empty_or_invalid_optimization_dispatches(tmp_path, dispatches):
         with pytest.raises(ValueError, match='invalid optimization search-cost evidence'):
             ledger.summary('camp1')
     else:
-        assert ledger.summary('camp1') == {'trials': 0, 'by_stage_family': {'cribado': 0, 'replay': 0}}
+        assert ledger.summary('camp1') == {'trials': 0, 'selection_trials': 0, 'validation_runs': 0, 'sources': {'camp1': 'historical'}, 'scope_note': 'search cost counts this database only', 'by_stage_family': {'cribado': 0, 'replay': 0}}
 
 
 def test_projection_without_optimization_matches_previous_projection(tmp_path):
@@ -78,9 +196,11 @@ def test_projection_without_optimization_matches_previous_projection(tmp_path):
         store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1',
             gate_id=stage, verdict='PASS', artifact_path=None, artifact_sha256=None,
             details_json=details, produced_at_ms=1)
-    # Exact projection of this fixture under the previous implementation.
-    assert json.dumps(SearchCostStore(db).summary('camp1'), separators=(',', ':')) == (
-        '{"trials":1,"by_stage_family":{"cribado":1,"replay":1}}')
+    # The historical count is unchanged; the projection adds provenance fields.
+    assert SearchCostStore(db).summary('camp1') == {
+        'trials': 1, 'selection_trials': 1, 'validation_runs': 0,
+        'sources': {'camp1': 'historical'}, 'scope_note': 'search cost counts this database only',
+        'by_stage_family': {'cribado': 1, 'replay': 1}}
 
 
 def test_fill_model_metadata_does_not_create_distinct_trials(tmp_path):
@@ -137,7 +257,7 @@ def test_backfill_counts_crash_and_missing_configuration(tmp_path):
     ledger = SearchCostStore(db)
     assert ledger.count_trials('camp1') == 1
     assert ledger.count_trials('camp1') == 1
-    assert ledger.summary('camp1') == {'trials': 1, 'by_stage_family': {'cribado': 1, 'replay': 0}}
+    assert ledger.summary('camp1') == {'trials': 1, 'selection_trials': 1, 'validation_runs': 0, 'sources': {'camp1': 'historical'}, 'scope_note': 'search cost counts this database only', 'by_stage_family': {'cribado': 1, 'replay': 0}}
 
 
 def test_contained_windows_and_distinct_candidates(tmp_path):
@@ -311,6 +431,31 @@ def test_driver_override_refuses_and_accepts(tmp_path):
         replay_results_dir=str(tmp_path), sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN))))
     assert result.verdict == Verdict.PASS
     assert result.details['n_trials_source'] == 'override'
+    assert jobs.spawn_calls[0]['cmd_args'][-1] == '3'
+
+
+def test_sensitivity_uses_unfinished_dispatches_and_rejects_lower_override(tmp_path):
+    from backend_nautilus.campaign.driver import StageInputs, SensitivityTrialCountTooLow
+    from backend_nautilus.tests.test_campaign_driver import _make_driver, _FakeJobManager, _run, _write_robustness, _NOW_MS
+    from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds, DSR_MIN
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_wfo_fixture(db, store, tmp_path)
+    for i in range(2):
+        dispatch = store.record_dispatch_started('camp1', 'cand1', 'cribado', 'native', f'failed-{i}', 'selection', 10)
+        store.record_dispatch_outcome(dispatch, 'ENGINE_ERROR', 11)
+    output = tmp_path / 'robustness.json'
+    def produce():
+        _write_robustness(output)
+        return output, 'done', None
+    jobs = _FakeJobManager([produce])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    with pytest.raises(SensitivityTrialCountTooLow, match='override=2 ledger=3'):
+        _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(sensitivity_n_trials=2)))
+    assert not jobs.spawn_calls
+    result = _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(
+        replay_results_dir=str(tmp_path), sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN))))
+    assert result.verdict == Verdict.PASS
     assert jobs.spawn_calls[0]['cmd_args'][-1] == '3'
 
 

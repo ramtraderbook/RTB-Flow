@@ -78,7 +78,9 @@ def test_populated_latest_stage_run_matches_paged_projection(tmp_path):
         page = page_index(readonly, results=False, page=1, page_size=25, q=None, state=None, sort='newest')
     assert rows[0]['latest_stage_run'] == {'stage': 'cribado', 'status': 'SPAWNING',
         'attempt': 1, 'heartbeat_at_ms': 100, 'deadline_at_ms': 500}
-    assert rows[0]['search_cost'] == {'trials': 1, 'by_stage_family': {'cribado': 1, 'replay': 0}}
+    assert rows[0]['search_cost'] == {'trials': 1, 'selection_trials': 1, 'validation_runs': 0,
+        'sources': {'c': 'historical'}, 'scope_note': 'search cost counts this database only',
+        'by_stage_family': {'cribado': 1, 'replay': 0}}
     assert page['items'] == rows
 
 

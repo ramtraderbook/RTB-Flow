@@ -28,6 +28,7 @@ caller (spec `campaign-state-machine` "No Clock, No Random Source").
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -59,6 +60,14 @@ _DEFAULT_BUSY_TIMEOUT_MS = 10000
 # expirado; un driver con politica de retry-on-busy reintentaria un error de
 # schema para siempre si lo mal-tipamos aca.
 _BUSY_MESSAGE_MARKERS = ("database is locked", "database is busy")
+
+
+def _validate_dispatch_output_hashes(hashes):
+    if (not isinstance(hashes, dict) or set(hashes) not in ({'metrics'}, {'metrics', 'trades'})
+            or any(not isinstance(value, str) or len(value) != 64
+                   or any(ch not in '0123456789abcdef' for ch in value) for value in hashes.values())):
+        raise ValueError('invalid dispatch output hashes')
+    return hashes
 
 
 def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
@@ -145,6 +154,77 @@ class CampaignStore:
         for table, added_columns in CAMPAIGN_RECONCILE_TARGETS:
             self._reconcile_columns(table, added_columns)
         self._conn.commit()
+
+    def record_dispatch_started(self, campaign_id: str, candidate_id: str, stage: str,
+                                dispatch_type: str, trial_identity: str, trial_class: str,
+                                ts_ms: int) -> int:
+        """Registra el inicio antes de despachar el proceso."""
+        if trial_class not in ('selection', 'validation'):
+            raise ValueError('invalid trial class')
+        if any(not isinstance(value, str) or not value.strip() for value in
+               (campaign_id, candidate_id, stage, dispatch_type, trial_identity)):
+            raise ValueError('dispatch identity fields must be nonempty strings')
+        if not isinstance(ts_ms, int) or isinstance(ts_ms, bool):
+            raise ValueError('invalid dispatch timestamp')
+        cursor = self._conn.execute(
+            'INSERT INTO campaign_dispatch_ledger '
+            '(campaign_id, candidate_id, stage, dispatch_type, trial_identity, trial_class, started_at_ms) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (campaign_id, candidate_id, stage, dispatch_type, trial_identity, trial_class, ts_ms),
+        )
+        return cursor.lastrowid
+
+    def record_dispatch_output_hashes(self, dispatch_id: int, hashes: dict) -> None:
+        """Seal child outputs once without changing trial identity or legacy rows."""
+        if type(dispatch_id) is not int:
+            raise ValueError('invalid dispatch output hashes')
+        _validate_dispatch_output_hashes(hashes)
+        self._reconcile_columns('campaign_dispatch_ledger', {'output_hashes_json': 'TEXT'})
+        encoded = json.dumps(hashes, sort_keys=True, separators=(',', ':'))
+        cursor = self._conn.execute(
+            "UPDATE campaign_dispatch_ledger SET output_hashes_json=? "
+            "WHERE dispatch_id=? AND stage='true_wfo' AND outcome IS NULL AND output_hashes_json IS NULL",
+            (encoded, dispatch_id))
+        if cursor.rowcount != 1:
+            raise ValueError('dispatch output hashes already sealed or dispatch unavailable')
+
+    def get_dispatch_output_hashes(self, dispatch_id: int):
+        """Return None for legacy rows or databases without output seals."""
+        columns = {row['name'] for row in self._conn.execute('PRAGMA table_info(campaign_dispatch_ledger)')}
+        if 'output_hashes_json' not in columns:
+            return None
+        row = self._conn.execute('SELECT output_hashes_json FROM campaign_dispatch_ledger WHERE dispatch_id=?',
+                                 (dispatch_id,)).fetchone()
+        if row is None or row['output_hashes_json'] is None:
+            return None
+        return _validate_dispatch_output_hashes(json.loads(row['output_hashes_json']))
+
+    def record_dispatch_outcome(self, dispatch_id: int, outcome: str, ts_ms: int) -> None:
+        """Fija el resultado una sola vez, incluso ante escritores concurrentes."""
+        if not isinstance(outcome, str) or not outcome.strip():
+            raise ValueError('invalid dispatch outcome')
+        if not isinstance(ts_ms, int) or isinstance(ts_ms, bool):
+            raise ValueError('invalid outcome timestamp')
+        cursor = self._conn.execute(
+            'UPDATE campaign_dispatch_ledger SET outcome=?, outcome_at_ms=? '
+            'WHERE dispatch_id=? AND outcome IS NULL', (outcome, ts_ms, dispatch_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError('dispatch not found or outcome already recorded')
+
+    def list_dispatches(self, campaign_id: str | None = None) -> list[sqlite3.Row]:
+        """Lista los despachos en orden de insercion."""
+        self._conn.create_function('_ledger_oos_digest', 1,
+            lambda value: hashlib.sha256(value.encode('utf-8')).hexdigest())
+        columns = ('dispatch_id, campaign_id, candidate_id, stage, dispatch_type, '
+                   "CASE WHEN stage='oos' THEN _ledger_oos_digest(trial_identity) ELSE trial_identity END AS trial_identity, "
+                   'trial_class, started, started_at_ms, outcome, outcome_at_ms')
+        if campaign_id is None:
+            return list(self._conn.execute(f'SELECT {columns} FROM campaign_dispatch_ledger ORDER BY dispatch_id'))
+        return list(self._conn.execute(
+            f'SELECT {columns} FROM campaign_dispatch_ledger WHERE campaign_id=? ORDER BY dispatch_id',
+            (campaign_id,),
+        ))
 
     def _reconcile_columns(self, table: str, expected: dict[str, str]) -> None:
         """Espejo sincrono de `Database._reconcile_columns` (aiosqlite,
@@ -1123,8 +1203,8 @@ class CampaignStore:
     # mintear o no) es terminal, no tiene arista de salida, y no deberia
     # poder quemar la unica mirada OOS de la campana.
     _STATES_MINTED_OR_LATER = frozenset({
-        "MINTED", "CRIBADO_PASSED", "REPLAY_PASSED", "WFO_PASSED",
-        "SENSITIVITY_PASSED", "SCENARIOS_PASSED", "LATENCY_PASSED",
+        "MINTED", "CRIBADO_PASSED", "REPLAY_PASSED", "WFO_PASSED", "TRUE_WFO_PASSED",
+        "SENSITIVITY_PASSED", "MONTE_CARLO_PASSED", "SCENARIOS_PASSED", "LATENCY_PASSED",
         "OOS_PASSED", "APPROVED_FOR_PAPER", "PAPER_PASSED", "TESTNET_PASSED",
         "APPROVED_FOR_REAL",
     })

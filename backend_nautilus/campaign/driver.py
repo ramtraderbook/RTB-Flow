@@ -215,7 +215,7 @@ from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.funnel import FunnelNotReady, FunnelStore
 from backend_nautilus.campaign.stage_runs import (StageRunStore, dual_replay_evidence_ref, verified_dual_replay,
     dual_wfo_evidence_ref, verified_dual_wfo, wfo_exit_model_matches)
-from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore, execution_config_from_metrics
+from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore, execution_config_from_metrics, dispatch_trial_identity
 from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
 
 SPAWNING_GATES = frozenset({"cribado", "replay", "oos", "wfo", "sensitivity"})
@@ -342,7 +342,9 @@ _NEXT_GATE_ID: dict[CampaignState, str] = {
     CampaignState.CRIBADO_PASSED: "replay",
     CampaignState.REPLAY_PASSED: "wfo",
     CampaignState.WFO_PASSED: "sensitivity",
+    CampaignState.TRUE_WFO_PASSED: "sensitivity",
     CampaignState.SENSITIVITY_PASSED: "scenarios",
+    CampaignState.MONTE_CARLO_PASSED: "scenarios",
     CampaignState.SCENARIOS_PASSED: "latency",
     CampaignState.LATENCY_PASSED: "oos",
     CampaignState.OOS_PASSED: "approved_for_paper",
@@ -553,6 +555,7 @@ class CampaignDriver:
         owner_id: str | None = None,
         stage_lease_ms: int = 60_000,
         stage_deadline_ms: int | None = None,
+        run_timeout_s: float | None = None,
         clock: Callable[[], int] | None = None,
         defer_job_cleanup: bool = False,
     ) -> None:
@@ -566,9 +569,12 @@ class CampaignDriver:
         self._owner_id = owner_id or f"driver:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._stage_lease_ms = stage_lease_ms
         self._stage_deadline_ms = stage_deadline_ms
+        self._run_timeout_s = run_timeout_s
         self._active_run = None
         self._job_started = False
         self._active_job = None
+        self._pending_dispatch = None
+        self._completed_dispatches = []
         self._defer_job_cleanup = defer_job_cleanup
         self._campaign_id = campaign_id
         self._candidate_id = candidate_id
@@ -796,6 +802,21 @@ class CampaignDriver:
                     candidate_id=self._candidate_id, verdict=row['verdict'], gate_result_id=row['id'])
         current_state = _resolve_persisted_state(candidate_row["state"])
         gate_id = _next_gate_id(current_state)
+        if current_state in (CampaignState.SENSITIVITY_PASSED, CampaignState.MONTE_CARLO_PASSED):
+            from backend_nautilus.campaign.monte_carlo import approved_parameters, verify_committed_pass
+            try:
+                params = approved_parameters(self._store, self._campaign_id, self._candidate_id)
+                if current_state is CampaignState.MONTE_CARLO_PASSED:
+                    verify_committed_pass(self._store, self._campaign_id, self._candidate_id)
+                elif 'monte_carlo' in params:
+                    gate_id = 'monte_carlo'
+            except Exception as exc:
+                result = GateResult(gate_id='monte_carlo', campaign_id=self._campaign_id,
+                                    candidate_id=self._candidate_id, verdict=Verdict.ENGINE_ERROR,
+                                    artifact_path=None, artifact_sha256=None,
+                                    details={'reason': f'monte carlo admission failed: {exc}'}, produced_at_ms=now_ms)
+                apply_gate_result(self._store, result, ts_ms=now_ms)
+                return result
         if current_state.value == 'REPLAY_PASSED' and not verified_dual_replay(
                 self._store, self._campaign_id, self._candidate_id):
             self._stage_runs.recover_committed(self._campaign_id, self._candidate_id, 'replay')
@@ -823,11 +844,15 @@ class CampaignDriver:
         )
         ctx = GateContext(**ctx_base)
 
+        # A previous interrupted advance leaves its durable rows outcome-less.
+        self._completed_dispatches = []
         self._sensitivity_recovered = False
         self._recovered_wfo = None
-        if gate_id in SPAWNING_GATES:
+        if gate_id in SPAWNING_GATES or gate_id == 'monte_carlo':
             plan = {"gate_id": gate_id, "minted_yaml_sha256": candidate_row["yaml_sha256"],
-                    "stage_inputs": {key: asdict(stage_inputs)[key] for key in _STAGE_INPUT_FIELDS[gate_id]}}
+                    "stage_inputs": {key: asdict(stage_inputs)[key] for key in _STAGE_INPUT_FIELDS.get(gate_id, ())}}
+            if gate_id == 'monte_carlo':
+                plan['approved_params_sha256'] = self._store.get_candidate_full(self._candidate_id)['approved_params_sha256']
             if gate_id == 'sensitivity':
                 ledger_count = self._search_cost.count_trials(self._campaign_id)
                 override = stage_inputs.sensitivity_n_trials
@@ -905,6 +930,16 @@ class CampaignDriver:
             if decisive_marker is not None:
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                                                              'funnel_decisive': decisive_marker})
+            if gate_id == 'monte_carlo' and gate_result.verdict == Verdict.INCONCLUSIVE:
+                from backend_nautilus.campaign.monte_carlo import input_snapshot, _hash
+                try:
+                    evidence = gate_result.to_plain_dict()['monte_carlo_evidence']
+                    snapshot = input_snapshot(self._store, self._campaign_id, self._candidate_id, evidence)
+                    gate_result = replace(gate_result, artifact_sha256=_hash({'evidence': evidence, 'snapshot': snapshot}),
+                                          details={**gate_result.to_plain_dict(), 'monte_carlo_snapshot': snapshot})
+                except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
+                    gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                                          details={'reason': f'monte carlo snapshot failed: {exc}'})
             if self._active_run and gate_id in ('replay', 'wfo'):
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                                                              'stage_run_id': self._active_run['run_id']})
@@ -923,9 +958,17 @@ class CampaignDriver:
                     seal = (dual_replay_evidence_ref if gate_id == 'replay' else dual_wfo_evidence_ref)(result_id, models)
                     conn.execute("UPDATE campaign_stage_runs SET status='COMPLETE', completed_at_ms=?, evidence_ref=? WHERE run_id=?",
                                  (self._clock(), seal, self._active_run['run_id']))
+            if self._active_run and gate_id == 'monte_carlo' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
+                def before_commit(conn, result_id):
+                    self._stage_runs._owned(conn, self._active_run['run_id'], self._owner_id)
             gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms, before_commit=before_commit)
             stored_result = self._store._conn.execute(
                 'SELECT verdict, details_json FROM campaign_gate_results WHERE id=?', (gate_result_id,)).fetchone()
+            # The evidence transaction has committed. A crash before these updates
+            # leaves outcome-less dispatches, which search accounting still counts.
+            for dispatch_id in self._completed_dispatches:
+                self._store.record_dispatch_outcome(dispatch_id, stored_result['verdict'], self._clock())
+            self._completed_dispatches = []
             if stored_result['verdict'] != gate_result.verdict.value:
                 gate_result = replace(gate_result, verdict=Verdict(stored_result['verdict']),
                                       details=json.loads(stored_result['details_json']))
@@ -1151,6 +1194,19 @@ class CampaignDriver:
             if failed:
                 details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
             return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
+        if gate_id == "monte_carlo":
+            from backend_nautilus.campaign.monte_carlo import evaluate_candidate
+            try:
+                evidence = evaluate_candidate(self._store, self._campaign_id, self._candidate_id)
+                verdict = Verdict(evidence['verdict'])
+                details = {'monte_carlo_evidence': evidence}
+            except Exception as exc:
+                verdict = Verdict.ENGINE_ERROR
+                details = {'reason': f'monte carlo evaluation failed: {exc}'}
+            return GateResult(gate_id='monte_carlo', campaign_id=self._campaign_id,
+                              candidate_id=self._candidate_id, verdict=verdict,
+                              artifact_path=None, artifact_sha256=None, details=details,
+                              produced_at_ms=ctx.now_ms)
         if gate_id == "sensitivity":
             return await self._evaluate_sensitivity(ctx, stage_inputs, poll_interval_s)
         if gate_id == "scenarios":
@@ -1207,7 +1263,22 @@ class CampaignDriver:
             temporary.unlink(missing_ok=True)
         return str(target), artifact
 
-    async def _evaluate_backtest_family(
+    async def _finish_dispatch_evaluation(self, fn, *args, **kwargs):
+        try:
+            result = await fn(*args, **kwargs)
+        except BaseException:
+            # Without committed gate evidence the started row stays outcome-less.
+            self._pending_dispatch = None
+            raise
+        if getattr(self, '_pending_dispatch', None) is not None:
+            self._completed_dispatches.append(self._pending_dispatch)
+            self._pending_dispatch = None
+        return result
+
+    async def _evaluate_backtest_family(self, *args, **kwargs):
+        return await self._finish_dispatch_evaluation(self._evaluate_backtest_family_impl, *args, **kwargs)
+
+    async def _evaluate_backtest_family_impl(
         self,
         gate,
         gate_id: str,
@@ -1344,7 +1415,10 @@ class CampaignDriver:
             )
         return min_trades
 
-    async def _run_oos_gate(
+    async def _run_oos_gate(self, *args, **kwargs):
+        return await self._finish_dispatch_evaluation(self._run_oos_gate_impl, *args, **kwargs)
+
+    async def _run_oos_gate_impl(
         self,
         ctx: GateContext,
         minted_yaml_sha256: Optional[str],
@@ -1413,7 +1487,10 @@ class CampaignDriver:
                                              'metrics_sha256': result.artifact_sha256,
                                              'digests': {name: ref['sha256'] for name, ref in companions.items()}}})
 
-    async def _evaluate_wfo(
+    async def _evaluate_wfo(self, *args, **kwargs):
+        return await self._finish_dispatch_evaluation(self._evaluate_wfo_impl, *args, **kwargs)
+
+    async def _evaluate_wfo_impl(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float,
         legacy_bar_exits: bool = False,
     ) -> GateResult:
@@ -1447,7 +1524,10 @@ class CampaignDriver:
         result = gate.evaluate(ctx, wfo_json_path=snapshot)
         return replace(result, details={**result.to_plain_dict(), 'source_path': source_path})
 
-    async def _evaluate_sensitivity(
+    async def _evaluate_sensitivity(self, *args, **kwargs):
+        return await self._finish_dispatch_evaluation(self._evaluate_sensitivity_impl, *args, **kwargs)
+
+    async def _evaluate_sensitivity_impl(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
     ) -> GateResult:
         """Phase 8 (`campaign-governance-layer`): a diferencia del resto de
@@ -1844,6 +1924,33 @@ class CampaignDriver:
             raise _BriefExecutionError(f"brief_json is not valid JSON ({exc})") from exc
         return brief_execution_argv(brief, stage=stage)
 
+    def _finish_dispatch(self, outcome):
+        if getattr(self, '_pending_dispatch', None) is not None:
+            self._store.record_dispatch_outcome(self._pending_dispatch, outcome, self._clock())
+            self._pending_dispatch = None
+
+    async def _ledger_spawn(self, stage, dispatch_type, date_from, date_to, **kwargs):
+        if self._campaign_id is None and self._candidate_id is None:
+            return await self._jobs.spawn(**kwargs)
+        if self._store is None or self._campaign_id is None or self._candidate_id is None:
+            raise ValueError('dispatch ledger campaign/candidate context unavailable')
+        candidate = self._store.get_candidate(self._candidate_id)
+        campaign = self._store.get_campaign_full(self._campaign_id)
+        if candidate is None or campaign is None or candidate['campaign_id'] != self._campaign_id:
+            raise ValueError('dispatch ledger campaign/candidate context unavailable')
+        identity = dispatch_trial_identity(candidate['yaml_sha256'], date_from, date_to,
+                                           json.loads(campaign['brief_json']))
+        if stage == 'oos':
+            identity = hashlib.sha256(identity.encode('utf-8')).hexdigest()
+        self._pending_dispatch = self._store.record_dispatch_started(
+            self._campaign_id, self._candidate_id, stage, dispatch_type, identity,
+            'selection' if stage in ('cribado', 'replay') else 'validation', self._clock())
+        try:
+            return await self._jobs.spawn(**kwargs)
+        except (HTTPException, OSError):
+            self._finish_dispatch('not_started')
+            raise
+
     async def _spawn_backtest(
         self, *, gate_id: str, date_from: str, date_to: str, poll_interval_s: float,
         legacy_bar_exits: bool = False,
@@ -1923,7 +2030,7 @@ class CampaignDriver:
         _assert_no_cache_flag_for_stage(gate_id, cmd_args)
 
         try:
-            job = await self._jobs.spawn(
+            job = await self._ledger_spawn(gate_id, 'legacy' if legacy_bar_exits else 'native', date_from, date_to,
                 cli_script=_BACKTEST_CLI,
                 cmd_args=cmd_args,
                 output_filename_prefix="backtest",
@@ -1995,7 +2102,7 @@ class CampaignDriver:
             cmd_args.append('--legacy-bar-exits')
         _assert_no_cache_flag_for_stage("wfo", cmd_args)
         try:
-            job = await self._jobs.spawn(
+            job = await self._ledger_spawn('wfo', 'legacy' if legacy_bar_exits else 'native', date_from, date_to,
                 cli_script=_WFO_CLI,
                 cmd_args=cmd_args,
                 output_filename_prefix="wfo",
@@ -2070,7 +2177,8 @@ class CampaignDriver:
                         *cmd_args]
         _assert_no_cache_flag_for_stage("sensitivity", cmd_args)
         try:
-            job = await self._jobs.spawn(
+            date_from, date_to = self._store.get_in_sample_window(self._campaign_id)
+            job = await self._ledger_spawn('sensitivity', 'oat' if oat_declaration is not None else 'robustness', date_from, date_to,
                 cli_script=cli_script,
                 cmd_args=cmd_args,
                 output_filename_prefix="robustness",
