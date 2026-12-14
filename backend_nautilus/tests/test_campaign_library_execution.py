@@ -534,7 +534,8 @@ def test_checkpoint_then_approved_empty_parameters(inputs, monkeypatch):
     assert len(outputs) == 2 and outputs[0] != outputs[1]
     with CampaignStore(str(inputs['db_path'])) as store:
         assert store.get_candidate_full('d')['approved_params_sha256'] is None
-        approve_parameters(store, campaign_id='c', candidate_id='d', params_json='{}', ts_ms=0)
+        from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+        approve_parameters(store, campaign_id='c', candidate_id='d', params_json=json.dumps({'campaign_oos_policy': DEFAULT_OOS_POLICY}), ts_ms=0)
     inputs['max_steps'] = 1
     assert asyncio.run(execute_library(**inputs))['state'] == 'MINTED'
     assert len(outputs) == 2

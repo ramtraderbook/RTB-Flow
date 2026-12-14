@@ -249,7 +249,7 @@ def test_create_missing_database_does_not_create_artifacts(inputs):
     assert {p.name: p.read_bytes() for p in inputs[2].parent.iterdir()} == before
 
 
-@pytest.mark.parametrize('parameters', [{}, {'period': 7}])
+@pytest.mark.parametrize('parameters', [{}, {'period': 7, 'campaign_oos_policy': {'version': 1, 'min_trades': 10, 'min_total_pnl_haircut_exclusive': 0}}])
 def test_create_registered_request(inputs, parameters):
     inputs[1].write_text(json.dumps({**BRIEF, 'parameters': parameters}), encoding='utf-8')
     imported = invoke(*args(inputs))

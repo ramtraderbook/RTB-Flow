@@ -63,6 +63,11 @@ class RevisedCampaignCoordinator:
     ) -> dict[str, Any]:
         yaml_bytes = read_verified_staged_yaml(ctx.staged_yaml, ctx.yaml_sha256)
         parameters = dict(project_parameters(yaml_bytes))
+        # The policy belongs to the campaign decision, not to strategy YAML.
+        from backend_nautilus.campaign.oos_policy import POLICY_KEY
+        parameters.pop(POLICY_KEY, None)
+        if POLICY_KEY in ctx.brief.parameters:
+            parameters[POLICY_KEY] = ctx.brief.parameters[POLICY_KEY]
         yaml_dict = yaml.safe_load(yaml_bytes)
         row = self.campaign_store.get_candidate(ctx.candidate_id)
 
@@ -90,6 +95,9 @@ class RevisedCampaignCoordinator:
             return step
 
         if state == CampaignState.SEMANTIC_VERIFIED:
+            from backend_nautilus.campaign.oos_policy import require_policy, validate_strategy_parameters
+            require_policy(dict(ctx.brief.parameters))
+            validate_strategy_parameters(project_parameters(yaml_bytes))
             subject = candidate_parameter_vector(
                 parameters=parameters, yaml_sha256=ctx.yaml_sha256,
                 semantic_sha256=ctx.semantic_sha256,

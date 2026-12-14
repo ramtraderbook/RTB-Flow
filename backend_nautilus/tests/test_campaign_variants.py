@@ -129,7 +129,8 @@ def test_closed_campaign_refuses(setup, closed):
         from backend_nautilus.campaign.authoring import approve_parameters
         digest = hashlib.sha256(YAML + b'# variant 0\n').hexdigest()
         with CampaignStore(db) as store:
-            approve_parameters(store, campaign_id='camp', candidate_id='first', params_json='{}', ts_ms=2)
+            from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+            approve_parameters(store, campaign_id='camp', candidate_id='first', params_json=json.dumps({'campaign_oos_policy': DEFAULT_OOS_POLICY}), ts_ms=2)
             store.mint_candidate(campaign_id='camp', candidate_id='first', from_state='IDEA', to_state='MINTED', yaml_sha256=digest, ts_ms=2, actor='test')
             store.reveal_oos_window(campaign_id='camp', candidate_id='first', yaml_sha256=digest, ts_ms=2)
     else:

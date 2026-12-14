@@ -423,7 +423,7 @@ class EvidenceIngestStore:
         # JD-A-302: callers must use these exact verified bytes, never a second read.
         return raw
 
-    def verified_paper_inputs(self, campaign_id, candidate_id):
+    def verified_paper_inputs(self, campaign_id, candidate_id, *, include_bytes=False):
         rows = [row for row in self.records(campaign_id, candidate_id, 'paper') if row.get('superseded_by') is None]
         if len(rows) != 1:
             raise EvidenceRejected('paper evidence unavailable or ambiguous')
@@ -440,13 +440,17 @@ class EvidenceIngestStore:
             if not row.get('signing_key_id'):
                 raise EvidenceRejected('stored signature binding unavailable')
             _verified_signature(snapshot, raw, row['signing_key_id'])
+            replay_bytes = {}
             for name, digest in files.items():
-                if _digest(_read_file(replay / name)) != digest:
+                replay_bytes[name] = _read_file(replay / name)
+                if _digest(replay_bytes[name]) != digest:
                     raise EvidenceRejected('stored replay mismatch')
         except (TypeError, ValueError, OSError) as exc:
             if isinstance(exc, EvidenceRejected):
                 raise
             raise EvidenceRejected('paper evidence unverifiable') from exc
+        if include_bytes:
+            return str(snapshot), str(replay), {'snapshot.json': raw, **replay_bytes}
         return str(snapshot), str(replay)
 
     def testnet_evidence_file(self, campaign_id, candidate_id, evidence_root):

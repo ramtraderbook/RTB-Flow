@@ -390,7 +390,8 @@ def test_create_campaign_with_empty_parameters_leaves_approval_null(tmp_path):
 
 def test_create_campaign_with_explicit_parameters_auto_approves(tmp_path):
     db_path, store = _make_store(tmp_path, "explicit_params.db")
-    params = {"lookback": {"min": 5, "max": 20, "step": 5}}
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+    params = {"lookback": {"min": 5, "max": 20, "step": 5}, "campaign_oos_policy": DEFAULT_OOS_POLICY}
     authoring.create_campaign(
         store, _valid_brief(parameters=params),
         campaign_id="camp3", candidate_id="cand3", ts_ms=777,
@@ -409,7 +410,8 @@ def test_create_campaign_auto_approved_content_unblocks_mint(tmp_path):
     un `approved_params_sha256` que SI desbloquea `mint()` cuando el YAML
     embebe exactamente esos parametros."""
     db_path, store = _make_store(tmp_path, "explicit_params_mint.db")
-    params = {"lookback": {"min": 5, "max": 20, "step": 5}}
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+    params = {"lookback": {"min": 5, "max": 20, "step": 5}, "campaign_oos_policy": DEFAULT_OOS_POLICY}
     authoring.create_campaign(
         store, _valid_brief(parameters=params),
         campaign_id="camp4", candidate_id="cand4", ts_ms=777,
@@ -460,7 +462,8 @@ def test_mint_refuses_without_approval(tmp_path):
 def test_approve_parameters_then_mint_succeeds(tmp_path):
     db_path, store = _make_store(tmp_path, "mint_ok.db")
     _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED")
-    approved_params_json = json.dumps({"lookback": {"min": 5, "max": 20, "step": 5}})
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+    approved_params_json = json.dumps({"lookback": {"min": 5, "max": 20, "step": 5}, "campaign_oos_policy": DEFAULT_OOS_POLICY})
     authoring.approve_parameters(
         store, campaign_id="camp1", candidate_id="cand1",
         params_json=approved_params_json,
@@ -498,7 +501,8 @@ def test_mint_refuses_when_minted_content_differs_from_approved(tmp_path):
     db_path, store = _make_store(tmp_path, "stale_approval.db")
     _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED")
 
-    params_v1 = json.dumps({"lookback": {"min": 5, "max": 20, "step": 5}})
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+    params_v1 = json.dumps({"lookback": {"min": 5, "max": 20, "step": 5}, "campaign_oos_policy": DEFAULT_OOS_POLICY})
     authoring.approve_parameters(
         store, campaign_id="camp1", candidate_id="cand1",
         params_json=params_v1, ts_ms=42,
@@ -508,7 +512,7 @@ def test_mint_refuses_when_minted_content_differs_from_approved(tmp_path):
     # como una nueva propuesta automaticamente (ese es exactamente el
     # defecto que este test prueba que ya no puede colarse): el hash de V2
     # simplemente no coincide con el `approved_params_sha256` persistido.
-    params_v2 = json.dumps({"lookback": {"min": 5, "max": 40, "step": 5}})
+    params_v2 = json.dumps({"lookback": {"min": 5, "max": 40, "step": 5}, "campaign_oos_policy": DEFAULT_OOS_POLICY})
     params_v2_hash = authoring.compute_params_sha256(params_v2)
 
     with pytest.raises(ApprovedParametersStale):
@@ -531,7 +535,8 @@ def test_mint_succeeds_when_content_matches_current_proposal(tmp_path):
     db_path, store = _make_store(tmp_path, "fresh_approval.db")
     _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED")
 
-    params_v1 = json.dumps({"lookback": {"min": 5, "max": 20, "step": 5}})
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+    params_v1 = json.dumps({"lookback": {"min": 5, "max": 20, "step": 5}, "campaign_oos_policy": DEFAULT_OOS_POLICY})
     authoring.approve_parameters(
         store, campaign_id="camp1", candidate_id="cand1",
         params_json=params_v1, ts_ms=42,
@@ -598,7 +603,7 @@ def test_approve_parameters_allowed_before_minted(tmp_path):
         _seed_candidate_at(db_path, f"camp_{state}", candidate_id, state)
         authoring.approve_parameters(
             store, campaign_id=f"camp_{state}", candidate_id=candidate_id,
-            params_json=json.dumps({"x": 1}), ts_ms=1,
+            params_json=json.dumps({"x": 1, "campaign_oos_policy": {"version": 1, "min_trades": 10, "min_total_pnl_haircut_exclusive": 0}}), ts_ms=1,
         )
         row = _read_candidate_row(db_path, candidate_id)
         assert row["owner_approval_ts_ms"] == 1

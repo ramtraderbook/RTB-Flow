@@ -448,9 +448,10 @@ def _canonicalize_params_json(params_json: str) -> str:
     parsea, o si la raiz no es un objeto JSON (`dict`) -- un espacio de
     parametros SIEMPRE es un mapping de nombre->rango, nunca una lista o un
     escalar suelto."""
+    from backend_nautilus.campaign.oos_policy import parse_params
     try:
-        parsed = json.loads(params_json)
-    except (json.JSONDecodeError, TypeError) as exc:
+        parsed = parse_params(params_json)
+    except (ValueError, TypeError) as exc:
         raise InvalidApprovedParametersError(
             f"params_json no es JSON valido: {exc}"
         ) from exc
@@ -459,6 +460,12 @@ def _canonicalize_params_json(params_json: str) -> str:
             f"params_json debe serializar un objeto JSON (dict); recibido "
             f"{type(parsed).__name__}"
         )
+    if 'campaign_oos_policy' in parsed:
+        from backend_nautilus.campaign.oos_policy import validate_policy
+        try:
+            validate_policy(parsed['campaign_oos_policy'])
+        except (ValueError, TypeError) as exc:
+            raise InvalidApprovedParametersError(str(exc)) from exc
     if "monte_carlo" in parsed:
         from backend_nautilus.campaign.optimization_policy import validate_monte_carlo
         try:
@@ -562,6 +569,11 @@ def create_campaign(
     owner_approval_ts_ms: int | None = None
     approved_params_sha256: str | None = None
     if brief.parameters:  # dict no vacio == el owner ya los proveyo directo
+        from backend_nautilus.campaign.oos_policy import require_policy
+        try:
+            require_policy(dict(brief.parameters))
+        except ValueError as exc:
+            raise InvalidApprovedParametersError(str(exc)) from exc
         params_json = json.dumps(dict(brief.parameters), sort_keys=True)
         owner_approval_ts_ms = ts_ms
         approved_params_sha256 = compute_params_sha256(params_json)
@@ -658,6 +670,11 @@ def approve_parameters(
         )
     canonical_params_json = _canonicalize_params_json(params_json)
     parsed = json.loads(canonical_params_json)
+    from backend_nautilus.campaign.oos_policy import require_policy
+    try:
+        require_policy(parsed)
+    except ValueError as exc:
+        raise InvalidApprovedParametersError(str(exc)) from exc
     if 'true_wfo' in parsed:
         # The library link supplies the immutable, hash-verified strategy bytes.
         # An unlinked authoring candidate has no trustworthy YAML and cannot opt in.

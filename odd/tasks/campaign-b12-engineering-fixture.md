@@ -32,6 +32,10 @@ el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana e
 
 - S15: «continua!!necesito tener el flujo campana operativo en su totalidad!!» «Correr OOS real de r4 (recomendado)» «Un Replay Nautilus fresco sobre la ventana reservada, registrado con --max-steps 1. Luego compruebo que el paso a paper queda rechazado por diseño. Sin órdenes.» «Campaña sintética hasta APPROVED_FOR_REAL (recomendado)» «Base aislada, evidencia simulada y gates reales hasta APPROVED_FOR_REAL. Sin procesos live, sin órdenes y mainnet sigue apagado.»
 
+- S16: «con que vas a contnuar o que queda pendiente?» «Endurecer gates: piso OOS + firma (recomendado)» «Ítems 1 a 3. Te propongo el umbral OOS con evidencia antes de implementarlo; firma y advertencia los hago directo, con pruebas.» «Preparar la entrega en PRs» «Integrar origin/master, resolver conflictos, dividir en PRs revisables y verificar. Push y PR quedan para tu confirmación.»
+
+- S17: «Mínimo de trades + PnL neto > 0 (recomendado)» «Cuenta los costos de ejecución (haircut), es simple y robusta. Si faltan trades: INCONCLUSIVE. Si la estrategia pierde: FAIL.» «10 trades (recomendado)» «Es la misma convención que la optimización y que cada fold del True WFO. Con menos trades el resultado sería INCONCLUSIVE, no PASS. Con esta regla, r4 (8 trades) habría quedado INCONCLUSIVE.» «Obligatoria en campañas nuevas (recomendado)» «Una campaña nueva no se puede aprobar sin declarar la regla OOS. Las existentes siguen igual hasta que se vuelvan a aprobar.» Question context: «Se declara por campaña dentro de los parámetros aprobados. Las campañas viejas mantienen el comportamiento actual y no se reescriben.»
+
 ## Tasks
 
 - T1 [done] Isolate and prepare the historical fixture, its binding and nonpromotion safeguards. (S1, S2, S4) Route: bounded test helpers + parent diagnostics; commits: `ee044a51` (553 lines, DB slice) and `7db08d93` (606 lines, generator slice); review separately at delivery.
@@ -55,6 +59,11 @@ el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana e
 - T18 [done] Run real r4 OOS once and confirm paper refusal by the engineering guard (S15) Risk: item 1 (consumes the single OOS look, irreversible). Evidence: L57.
 - T19 [done] Synthetic end-to-end campaign through APPROVED_FOR_REAL with real gates, no live processes or orders (S15) Risk: item 2/3. Commit: `6fe87c72`; verifier MET after one correction (L57).
 - T15 [done] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14, S15) Frontend feature commit `09914df7`; offline Chromium harness commit `1d18f2bb`; evidence in L58.
+- T20 [pending implementation] Implement the owner-selected OOS profitability floor and per-campaign approved policy. (S16, S17) Risk: item 3.
+- T21 [pending] Refuse unsigned testnet manifests in the low-level driver path (`driver.py:1238-1246`) (S16) Risk: item 2.
+- T22 [pending] Correct `robustness_gate.py:469` CAUTION attribution message (S16).
+- T23 [pending] Integrate origin/master into feature branch and re-verify (S16) Risk: item 5.
+- T24 [pending] Split branch into reviewable chained PRs; push/PR only on owner confirmation (S16).
 
 ## Log
 
@@ -450,3 +459,19 @@ T15 is done: frontend `campaignApi`, `useCampaignData`, `StressPanel`, `Campaign
 Real r4 `stress-details` captured from the protected snapshot returned HTTP 200; snapshot SHA remained unchanged (`c066e4fe...`). Offline Chromium using programmatic Vite at `127.0.0.1:15249`, deny-by-default with websockets and performance blocked: 7/7 unit tests and browser PASS. Screenshot `campaign-r4-stress.png` shows gate PASS versus receipt CAUTION, opt-in Sí, fee_shock 85,24% and slippage_5x 79,70% (project format, no space before %); latency 0/30/80 ms, 133 trades, `bar_close_heuristic`, judged 80 ms. The initial browser failure was a wrong parent expectation of a space before %, not a UI defect.
 
 Open owner decisions: an OOS profitability floor (`OosGate` passes losing OOS); the low-level driver's acceptance of unsigned testnet manifests from internal callers only; RDD remains deferred; and delivery shape for 21072 authored lines across 153 commits. No push.
+
+### L59 — Owner request and delivery choices
+
+«con que vas a contnuar o que queda pendiente?»
+
+«Endurecer gates: piso OOS + firma (recomendado)» «Ítems 1 a 3. Te propongo el umbral OOS con evidencia antes de implementarlo; firma y advertencia los hago directo, con pruebas.»
+
+«Preparar la entrega en PRs» «Integrar origin/master, resolver conflictos, dividir en PRs revisables y verificar. Push y PR quedan para tu confirmación.»
+
+Edits under `backend_nautilus` change Replay identity for future campaigns only; r4 remains anchored at `86bf234c`.
+
+### L60 — OOS policy evidence and integration verification
+
+Explorer evidence: `OosGate` (`backend_nautilus/campaign/backtest_gates.py:96-124,632-744`) has no profitability check. Apply the floor after `_replay_verdict` only when it returns PASS; never turn INCONCLUSIVE into FAIL. The policy belongs in approved parameters via `backend_nautilus/campaign/authoring.py:443-567`, bound to `approved_params_sha256`, and must be resolved before reveal (`backend_nautilus/campaign/driver.py:1443-1479`). Absent policy means historical no-floor behavior. Reporting re-derivation (`backend_nautilus/campaign/reporting.py:378-393,691,1609`) must match. PF Infinity is irrelevant to the chosen design; use `total_pnl_haircut` and `total_trades`.
+
+Job-13 integration: filtered Nautilus suite 2989 passed, 4 skipped, exit 0; frontend 207 files and 1734 tests passed. Backend Legacy collection produced `ModuleNotFoundError: requests` under `.venv-nautilus` on both `origin/master` and feature (environmental); rerun with system Python pending. Cribado hashes unchanged after merge on feature, integrate and master: Python `58fcc43c78e8010e`, Rust `c8a6bfa8ef1f62c8`.

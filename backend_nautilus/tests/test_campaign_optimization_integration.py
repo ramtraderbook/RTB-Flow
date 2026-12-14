@@ -396,10 +396,11 @@ def test_optimization_declaration_cannot_change_after_generated(opt_env):
     db, store, config, _ = _opt_store(opt_env, declare=False)
     store._conn.execute("UPDATE campaign_candidates SET state='STATIC_VALIDATED' WHERE candidate_id='d'")
     store._conn.commit()
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
     with pytest.raises(ApprovalNotAllowedInState):
         authoring.approve_parameters(store, campaign_id='c', candidate_id='d', ts_ms=9,
-            params_json=json.dumps({'optimization': {'parameters': {'stop_loss': {'step': 1, 'n_steps': 1}}}}))
-    authoring.approve_parameters(store, campaign_id='c', candidate_id='d', ts_ms=9, params_json='{}')
+            params_json=json.dumps({'campaign_oos_policy': DEFAULT_OOS_POLICY, 'optimization': {'parameters': {'stop_loss': {'step': 1, 'n_steps': 1}}}}))
+    authoring.approve_parameters(store, campaign_id='c', candidate_id='d', ts_ms=9, params_json=json.dumps({'campaign_oos_policy': DEFAULT_OOS_POLICY}))
 
 
 def test_inconclusive_fails_the_claim_and_counts_interrupted_dispatches(opt_env):

@@ -391,6 +391,17 @@ def _recompute_verdict(
             verdict = Verdict.PASS if details['result_class'] == 'VALIDATED' else Verdict.FAIL
         else:
             verdict, _ = _replay_verdict(details)
+        if gate_id == 'oos' and 'oos_policy' in details:
+            from backend_nautilus.campaign.oos_policy import floor_verdict, validate_policy
+            try:
+                policy = validate_policy(dict(details['oos_policy']))
+                metrics = details['oos_metrics']
+                if not isinstance(metrics, Mapping):
+                    raise ValueError('invalid oos metrics')
+                if verdict is Verdict.PASS:
+                    verdict, _ = floor_verdict(policy, metrics)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ReportIntegrityError('invalid oos policy evidence') from exc
         minimum = details.get('min_trades_check')
         if verdict is Verdict.PASS and isinstance(minimum, Mapping) and minimum.get('below_min') is True:
             return Verdict.FAIL
@@ -1072,9 +1083,9 @@ _OOS_ENUMS = {
 }
 
 
-_PUBLIC_NUMERIC_FIELDS = frozenset('total_trades min_trades max_ticks age_days live_trade_count replay_trade_count trade_count bar_window_tolerance n_trials value bound threshold robust_fraction n_neighbours n_robust n_invalid offset trades pnl max_profitable_fold_share max_fold_profit_share oos_profitable_count median_decay_pct dsr total_pnl discarded_by_prefilter not_shortlisted dispatch_count objective min_profitable_fraction min_median_retention profitable_fraction median_pnl p25_pnl id index bar_diff min_sessions max_age_days now_ms'.split())
+_PUBLIC_NUMERIC_FIELDS = frozenset('version min_total_pnl_haircut_exclusive total_pnl_haircut total_trades min_trades max_ticks age_days live_trade_count replay_trade_count trade_count bar_window_tolerance n_trials value bound threshold robust_fraction n_neighbours n_robust n_invalid offset trades pnl max_profitable_fold_share max_fold_profit_share oos_profitable_count median_decay_pct dsr total_pnl discarded_by_prefilter not_shortlisted dispatch_count objective min_profitable_fraction min_median_retention profitable_fraction median_pnl p25_pnl id index bar_diff min_sessions max_age_days now_ms'.split())
 _PUBLIC_BOOLEAN_FIELDS = frozenset('loaded_ok has_evaluation_evidence signals_present gate_status_present days_missing is_promotable window_matched below_min live_content_bound matched robust accept_warning_opt_in accept_caution_opt_in any_bound_fresh_but_failing'.split())
-_PUBLIC_OBJECT_FIELDS = frozenset('criteria dsr pbo bootstrap montecarlo bootstrap_pnl_ci_low mc_p_value oat min_trades_check scenarios latency details winner oos_metrics evidence_links replay paper testnet policy artifact_refs metrics trades snapshot'.split())
+_PUBLIC_OBJECT_FIELDS = frozenset('oos_policy criteria dsr pbo bootstrap montecarlo bootstrap_pnl_ci_low mc_p_value oat min_trades_check scenarios latency details winner oos_metrics evidence_links replay paper testnet policy artifact_refs metrics trades snapshot'.split())
 _PUBLIC_LIST_FIELDS = frozenset('points comparisons folds shortlist bound_fresh_verdicts'.split())
 _SCENARIO_RECEIPT_VERDICTS = frozenset(('ROBUST', 'CAUTION', 'REJECT', 'INCONCLUSIVE'))
 _PUBLIC_ENUM_FIELDS = {**_OOS_ENUMS,
@@ -1095,7 +1106,7 @@ _PUBLIC_GATE_FIELDS = {
     'smoke': frozenset('total_trades gate_status validation_status loaded_ok has_evaluation_evidence'.split()),
     'cribado': frozenset(('result_class', 'signals_present')),
     'replay': _PUBLIC_REPLAY_FIELDS | {'execution_mode', 'min_trades_check'},
-    'oos': _PUBLIC_REPLAY_FIELDS | {'window_matched'},
+    'oos': _PUBLIC_REPLAY_FIELDS | {'window_matched', 'oos_policy', 'oos_metrics'},
     'wfo': frozenset('max_profitable_fold_share max_fold_profit_share folds wfo_verdict accept_warning_opt_in oos_profitable_count median_decay_pct dsr'.split()),
     'sensitivity': frozenset(('criteria', 'oat', 'n_trials')),
     'scenarios': frozenset(('accept_caution_opt_in', 'bound_fresh_verdicts', 'best_verdict')),
@@ -1125,7 +1136,8 @@ _PUBLIC_CHILD_FIELDS = {
     'artifact_refs': frozenset(('metrics', 'trades', 'snapshot')),
     'metrics': frozenset(('sha256',)), 'trades': frozenset(('sha256',)), 'snapshot': frozenset(('sha256',)),
     'folds': frozenset(('oos_metrics',)),
-    'oos_metrics': frozenset(('total_pnl',)),
+    'oos_metrics': frozenset(('total_pnl', 'total_trades', 'total_pnl_haircut')),
+    'oos_policy': frozenset(('version', 'min_trades', 'min_total_pnl_haircut_exclusive')),
     'min_trades_check': frozenset(('min_trades', 'total_trades', 'below_min')),
     'winner': frozenset(('point_id', 'objective', 'yaml_sha256')),
     'scenarios': frozenset(('verdict', 'details')),
@@ -1695,6 +1707,34 @@ def build_candidate_status_report(
             except ReportIntegrityError as exc:
                 exc.public_gate_id = gate_id
                 raise
+        if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id == 'oos':
+            try:
+                raw_params = candidate_row['params_json']
+                params = json.loads(raw_params) if raw_params else {}
+                declared = isinstance(params, dict) and 'campaign_oos_policy' in params
+                if declared or 'oos_policy' in details:
+                    from backend_nautilus.campaign.oos_policy import resolve_policy
+                    policy = resolve_policy(store, campaign_id, candidate_id)
+                    if policy is None or dict(details['oos_policy']) != policy:
+                        raise ValueError('oos approval policy differs')
+                    artifact = json.loads(_verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row))
+                    assert_content_bound(artifact_path=row['artifact_path'], stored_hash=artifact.get('strategy_yaml_sha256'), expected_yaml_sha256=candidate_row['yaml_sha256'])
+                    receipt_metrics = details['oos_metrics']
+                    for key in ('total_trades', 'total_pnl_haircut'):
+                        observed, recorded = artifact.get(key), receipt_metrics.get(key)
+                        if type(observed) is not type(recorded) or observed != recorded:
+                            raise ValueError('oos metrics differ')
+                    evidence = _replay_evidence(artifact)
+                    if any(details.get(key) != value for key, value in evidence.items()):
+                        raise ValueError('oos classification differs')
+                    from backend_nautilus.campaign.oos_policy import floor_verdict
+                    derived, _ = _replay_verdict(evidence)
+                    if derived is Verdict.PASS:
+                        derived, _ = floor_verdict(policy, artifact)
+                    if derived.value != stored_verdict:
+                        raise ValueError('oos artifact verdict differs')
+            except (ValueError, TypeError, KeyError, OSError, ContentMismatchError) as exc:
+                raise ReportIntegrityError('oos policy evidence disagrees') from exc
         if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id in {"smoke", "cribado"}:
             try:
                 _verify_activity_artifact(candidate_id=candidate_id, gate_id=gate_id, row=row, details=details, minted_yaml_sha256=candidate_row["yaml_sha256"])

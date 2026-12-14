@@ -92,6 +92,8 @@ def _scenario_store(tmp_path, params):
     conn = store._conn
     conn.execute("INSERT INTO campaigns (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to) VALUES ('c',0,'BTCUSDT','{}','2026-01-01','2026-01-30','2026-02-01','2026-02-28')")
     conn.execute("INSERT INTO campaign_candidates (candidate_id,campaign_id,state,params_json,created_at_ms,updated_at_ms) VALUES ('x','c','IDEA','{}',0,0)")
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+    params = {**params, 'campaign_oos_policy': DEFAULT_OOS_POLICY}
     authoring.approve_parameters(store, campaign_id='c', candidate_id='x', params_json=json.dumps(params), ts_ms=1)
     conn.execute("UPDATE campaign_candidates SET state='SENSITIVITY_PASSED' WHERE candidate_id='x'")
     return store
@@ -130,7 +132,8 @@ def test_scenario_recheck_error_rolls_back_and_store_remains_usable(tmp_path):
     assert conn.execute('SELECT verdict FROM campaign_gate_results WHERE id=?', (result_id,)).fetchone()[0] == 'ENGINE_ERROR'
     assert conn.execute('SELECT count(*) FROM campaign_transitions').fetchone()[0] == 0
     assert not conn.in_transaction
-    assert json.loads(store.get_candidate_full('x')['params_json']) == {}
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+    assert json.loads(store.get_candidate_full('x')['params_json']) == {'campaign_oos_policy': DEFAULT_OOS_POLICY}
     machine.apply_gate_result(store, result, ts_ms=2)
     assert store.get_candidate('x')['state'] == 'SCENARIOS_PASSED'
     assert conn.execute('SELECT count(*) FROM campaign_transitions').fetchone()[0] == 1
@@ -276,6 +279,8 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
     params = {} if case == 'undeclared' else {'monte_carlo': declaration}
     if case == 'canonical':
         params['extra'] = {'z': [3, {'á': 1}], 'a': True}
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+    params['campaign_oos_policy'] = DEFAULT_OOS_POLICY
     authoring.approve_parameters(store, campaign_id='camp1', candidate_id='cand1', params_json=json.dumps(params), ts_ms=1)
     store._conn.execute("UPDATE campaign_candidates SET state='CRIBADO_PASSED' WHERE candidate_id='cand1'")
     monkeypatch.setattr(campaign_actions, '_RESULTS_ROOT', tmp_path / 'results')

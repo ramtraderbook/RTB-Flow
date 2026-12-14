@@ -190,7 +190,7 @@ def compose_engineering_candidate(tmp_path, monkeypatch, *, valid_performance=Fa
     authoring.create_campaign(store, StrategyBrief(
         symbol='BTCUSDT', timeframe='5m', directions='long', reference_capital=500,
         sizing={}, execution=EXECUTION, is_from=IS_FROM, is_to=IS_TO, oos_from=OOS_FROM,
-        oos_to=OOS_TO, parameters=PARAMS, logic=PROOF, wfo_policy=policy),
+        oos_to=OOS_TO, parameters={**PARAMS, 'campaign_oos_policy': {'version': 1, 'min_trades': 10, 'min_total_pnl_haircut_exclusive': 0}}, logic=PROOF, wfo_policy=policy),
         campaign_id=CAMPAIGN, candidate_id=CANDIDATE, ts_ms=1, wfo_recommendation=policy)
     sha = hashlib.sha256(YAML).hexdigest()
     minted = tmp_path / 'engineering_fixture.yaml'

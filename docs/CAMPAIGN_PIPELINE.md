@@ -34,7 +34,7 @@ El cierre `end_of_data_force_close` debe ser el último trade y coincidir con `r
 
 ## Optimización pre-mint
 
-En el JSON de `approve-parameters`, declare por ejemplo `{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":100,"shortlist_k":3,"min_trades":10}}`. Los ejes nunca pueden tocar el mapping `parameters` de nivel superior. Si el YAML contiene ese mapping, el JSON aprobado debe coincidir con él.
+En el JSON de `approve-parameters`, declare por ejemplo `{"campaign_oos_policy":{"version":1,"min_trades":10,"min_total_pnl_haircut_exclusive":0},"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":100,"shortlist_k":3,"min_trades":10}}`. Los ejes nunca pueden tocar el mapping `parameters` de nivel superior. Si el YAML contiene ese mapping, el JSON aprobado debe coincidir con él después de excluir exclusivamente la política reservada `campaign_oos_policy`.
 
 La grilla completa corre Cribado solo para descartar puntos sin trades suficientes o con pérdida; la lista corta es la baseline `p0000` (siempre) más los `shortlist_k - 1` supervivientes con mayor PnL de Cribado (empates por orden de grilla). Ese orden solo elige qué recibe Replay (excepción del owner 2026-11-24 en `CLAUDE.md`): no es evidencia ni aprobación. Replay Nautilus fresco decide el ganador por `total_pnl_haircut / max_drawdown_abs`, nunca el PnL de Cribado. Cada configuración completa cuenta como un trial DSR a través de Cribado, Replay y validación dual; despachos históricos incompletos conservan conteo separado por fase. Antes del mint el ganador reemplaza el YAML del candidato por una versión inmutable; los ejemplos semánticos ligados a la base se aceptan mediante el linaje auditado. La optimización no aprueba trading.
 
@@ -63,6 +63,8 @@ Funnel winner selection and later stages require verified dual Replay proof (`du
 ## Replay and OOS verdicts
 
 Non-validated evidence caused by fidelity gates, missing historical feed coverage or truncated data is INCONCLUSIVE and retryable; unknown causes are also INCONCLUSIVE. Strategy validation WARNING or non-promotable strategies are FAIL. These outcomes do not grant promotion. Preflight checks fidelity freshness for Replay/OOS/WFO and IS OI coverage for Replay/OOS; it never reveals OOS dates.
+
+New parameter approvals must explicitly declare `"campaign_oos_policy":{"version":1,"min_trades":10,"min_total_pnl_haircut_exclusive":0}` (the authoring template). The full declaration is bound by `approved_params_sha256`; `campaign_oos_policy` is reserved for campaign policy and forbidden as a YAML strategy parameter; a legacy strategy parameter named `oos` remains unchanged. Only a fidelity PASS proceeds to this floor: fewer than 10 OOS trades is INCONCLUSIVE; at least 10 with haircut-adjusted PnL ≤ 0 is FAIL; at least 10 and positive haircut PnL is PASS. Missing or malformed metrics are ENGINE_ERROR. Policy and approval binding are resolved before OOS reveal, and the report re-derives the outcome. Historical approvals without `campaign_oos_policy` retain their former behavior and are never rewritten; a new approval must declare the policy.
 
 ## Funnel
 

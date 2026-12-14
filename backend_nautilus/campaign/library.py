@@ -24,8 +24,9 @@ def validate_strategy_version(strategy_id: str, yaml_bytes: bytes, expected_sha2
     if sha256_bytes(yaml_bytes) != expected_sha256:
         raise ValueError("YAML hash mismatch")
     try:
-        project_parameters(yaml_bytes)
-    except (UnsafeArtifact, yaml.YAMLError, UnicodeError) as exc:
+        from backend_nautilus.campaign.oos_policy import validate_strategy_parameters
+        validate_strategy_parameters(project_parameters(yaml_bytes))
+    except (UnsafeArtifact, yaml.YAMLError, UnicodeError, ValueError) as exc:
         raise ValueError("invalid strategy YAML") from exc
 
 
@@ -40,7 +41,8 @@ def _snapshot(brief_json: str) -> tuple[str, dict]:
     def reject_constant(value: str) -> None:
         raise ValueError(f"nonfinite JSON: {value}")
 
-    data = json.loads(brief_json, parse_constant=reject_constant)
+    from backend_nautilus.campaign.oos_policy import parse_params
+    data = parse_params(brief_json, parse_constant=reject_constant)
     # Tambien detecta overflow JSON como 1e999 al convertirlo a float.
     json.dumps(data, allow_nan=False)
     snapshot = StrategyBrief(**data)
@@ -111,7 +113,10 @@ def _verified_link(store: CampaignStore, link: dict) -> dict:
             document = yaml.safe_load(version['yaml_bytes'])
             if isinstance(document, dict) and isinstance(document.get('parameters'), dict):
                 embedded = json.dumps(document['parameters'], sort_keys=True)
-                if compute_params_sha256(embedded) != compute_params_sha256(candidate['params_json']):
+                from backend_nautilus.campaign.oos_policy import strategy_parameters, validate_strategy_parameters
+                validate_strategy_parameters(document['parameters'])
+                approved_strategy = json.dumps(strategy_parameters(json.loads(candidate['params_json'])), sort_keys=True)
+                if compute_params_sha256(embedded) != compute_params_sha256(approved_strategy):
                     raise ValueError('candidate YAML parameters mismatch')
             status = 'YAML_HASH_MATCH'
     except (TypeError, KeyError, ValueError, CampaignError, yaml.YAMLError) as exc:

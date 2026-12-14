@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from backend_nautilus.campaign.errors import CampaignError, CampaignNotFound, CandidateNotFound
 from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
@@ -564,8 +565,21 @@ def variant_action(campaign_id: str, body: VariantBody):
     return _call(add_variant, str(_db_path()), body.config_id, campaign_id, body.candidate_id, _now_ms())
 
 
-@router.post('/{campaign_id}/candidates/{candidate_id}/approve-parameters', dependencies=[Depends(require_campaign_mutation_access)])
-def approve_action(campaign_id: str, candidate_id: str, body: ApprovalBody):
+@router.post('/{campaign_id}/candidates/{candidate_id}/approve-parameters',
+             dependencies=[Depends(require_campaign_mutation_access)],
+             openapi_extra={'requestBody': {'required': True, 'content': {
+                 'application/json': {'schema': ApprovalBody.model_json_schema()}}}})
+async def approve_action(campaign_id: str, candidate_id: str, request: Request):
+    from backend_nautilus.campaign.oos_policy import parse_params
+    try:
+        parsed = parse_params(await request.body())
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        body = ApprovalBody.model_validate(parsed)
+    except ValidationError as exc:
+        errors = [{**error, 'loc': ('body', *error['loc'])} for error in exc.errors()]
+        raise RequestValidationError(errors) from exc
     _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id, config_id=body.config_id)
     try:
         raw = json.dumps(body.params, sort_keys=True, allow_nan=False)

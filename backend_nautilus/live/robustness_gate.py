@@ -464,12 +464,17 @@ def check_robustness_receipt(
                 continue
 
             if verdict == "CAUTION":
+                reason = "ROBUSTNESS_GATE_ACCEPT_CAUTION is set"
+                if accept_caution is not None:
+                    reason = "explicit operator opt-in"
+                    if _resolve_robustness_accept_caution(None):
+                        reason += " and ROBUSTNESS_GATE_ACCEPT_CAUTION is set"
                 _log_.warning(
                     "%s-lane robustness-receipt gate: ACCEPTING a CAUTION receipt "
-                    "(%s, age=%.1fd) because ROBUSTNESS_GATE_ACCEPT_CAUTION is set. "
+                    "(%s, age=%.1fd) because %s. "
                     "The edge may bleed 20-50%% under stressed costs -- proceed "
                     "deliberately.",
-                    lane.capitalize(), receipt_path, age_s / 86400.0,
+                    lane.capitalize(), receipt_path, age_s / 86400.0, reason,
                 )
             else:
                 _log_.info(

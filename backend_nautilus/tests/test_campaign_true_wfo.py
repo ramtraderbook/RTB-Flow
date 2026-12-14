@@ -98,6 +98,8 @@ def test_library_approval_checks_verified_yaml(monkeypatch):
     monkeypatch.setattr(library, 'get_strategy_config', lambda store, config_id: {'version_id': 'v'})
     params = {'true_wfo': {'holding_bound_days': 1, 'purge_days': 0, 'embargo_days': 1, 'budget_margin': 0},
               'optimization': {'parameters': {'required_conditions.0.value': {'step': 1, 'n_steps': 1}}, 'max_points': 50}}
+    from backend_nautilus.campaign.oos_policy import DEFAULT_OOS_POLICY
+    params['campaign_oos_policy'] = DEFAULT_OOS_POLICY
     store = Store()
     with pytest.raises(InvalidApprovedParametersError):
         approve_parameters(store, campaign_id='c', candidate_id='d', params_json=json.dumps(params), ts_ms=1)

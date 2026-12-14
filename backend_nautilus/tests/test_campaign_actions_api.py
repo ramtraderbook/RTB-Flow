@@ -625,7 +625,7 @@ def test_mutation_workflow(tmp_path, monkeypatch):
     base = '/api/campaigns'
     steps = [('/actions/create', {'config_id': config, 'campaign_id': 'c', 'candidate_id': 'd'}),
              ('/c/variants', {'config_id': variant_config, 'candidate_id': 'e'}),
-             ('/c/candidates/d/approve-parameters', {'config_id': config, 'params': {}, 'expected_yaml_sha256': digest}),
+             ('/c/candidates/d/approve-parameters', {'config_id': config, 'params': {'campaign_oos_policy': {'version': 1, 'min_trades': 10, 'min_total_pnl_haircut_exclusive': 0}}, 'expected_yaml_sha256': digest}),
              ('/c/candidates/d/preflight', {'stage': 'replay'}),
              ('/c/funnel/open', {'k': 2}),
              ('/c/funnel/discard', {'candidate_id': 'd', 'reason': 'test'}),

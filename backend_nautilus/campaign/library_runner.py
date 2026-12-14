@@ -69,7 +69,9 @@ def advance_library_step(
         if compute_params_sha256(params) != approved:
             raise ValueError('owner checkpoint hash mismatch')
         if isinstance(document.get('parameters'), dict):
-            if json.dumps(document['parameters'], sort_keys=True) != json.dumps(json.loads(params), sort_keys=True):
+            from backend_nautilus.campaign.oos_policy import strategy_parameters, validate_strategy_parameters
+            validate_strategy_parameters(document['parameters'])
+            if json.dumps(document['parameters'], sort_keys=True) != json.dumps(strategy_parameters(json.loads(params)), sort_keys=True):
                 raise ValueError('YAML parameters mismatch')
 
     # IDs are opaque; only a fixed prefix and a hexadecimal digest reach a path.
