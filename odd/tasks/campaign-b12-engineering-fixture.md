@@ -1,5 +1,5 @@
 # Campaign B12 — Engineering Fixture
-Status: active
+Status: closed (T13 deferred)
 
 ## Specs
 
@@ -59,11 +59,11 @@ el tema del frotnend lo dejamos para el final, cuando todo el flujo de campana e
 - T18 [done] Run real r4 OOS once and confirm paper refusal by the engineering guard (S15) Risk: item 1 (consumes the single OOS look, irreversible). Evidence: L57.
 - T19 [done] Synthetic end-to-end campaign through APPROVED_FOR_REAL with real gates, no live processes or orders (S15) Risk: item 2/3. Commit: `6fe87c72`; verifier MET after one correction (L57).
 - T15 [done] Complete frontend presentation last, only after the campaign workflow is verified to function fully. (S14, S15) Frontend feature commit `09914df7`; offline Chromium harness commit `1d18f2bb`; evidence in L58.
-- T20 [pending implementation] Implement the owner-selected OOS profitability floor and per-campaign approved policy. (S16, S17) Risk: item 3.
-- T21 [pending] Refuse unsigned testnet manifests in the low-level driver path (`driver.py:1238-1246`) (S16) Risk: item 2.
-- T22 [pending] Correct `robustness_gate.py:469` CAUTION attribution message (S16).
-- T23 [pending] Integrate origin/master into feature branch and re-verify (S16) Risk: item 5.
-- T24 [pending] Split branch into reviewable chained PRs; push/PR only on owner confirmation (S16).
+- T20 [done] Implement the owner-selected OOS profitability floor and per-campaign approved policy. (S16, S17) Risk: item 3. Commit: `dd11a083`; recheck in L61.
+- T21 [done] Refuse unsigned testnet manifests in the low-level driver path (`driver.py:1238-1246`) (S16) Risk: item 2. Commit: `25604f59`; recheck in L61.
+- T22 [done] Correct `robustness_gate.py:469` CAUTION attribution message (S16). Commit: `8b482df4`.
+- T23 [done] Integrate origin/master into feature branch and re-verify (S16) Risk: item 5. Integration merges: `5e15b542`, `5dd38cb2`, `5e3be7af`; final tip tree equals master (L61).
+- T24 [done] Split branch into chained PRs and deliver on owner confirmation (S16). Delivery and slice limitations in L61.
 
 ## Log
 
@@ -475,3 +475,13 @@ Edits under `backend_nautilus` change Replay identity for future campaigns only;
 Explorer evidence: `OosGate` (`backend_nautilus/campaign/backtest_gates.py:96-124,632-744`) has no profitability check. Apply the floor after `_replay_verdict` only when it returns PASS; never turn INCONCLUSIVE into FAIL. The policy belongs in approved parameters via `backend_nautilus/campaign/authoring.py:443-567`, bound to `approved_params_sha256`, and must be resolved before reveal (`backend_nautilus/campaign/driver.py:1443-1479`). Absent policy means historical no-floor behavior. Reporting re-derivation (`backend_nautilus/campaign/reporting.py:378-393,691,1609`) must match. PF Infinity is irrelevant to the chosen design; use `total_pnl_haircut` and `total_trades`.
 
 Job-13 integration: filtered Nautilus suite 2989 passed, 4 skipped, exit 0; frontend 207 files and 1734 tests passed. Backend Legacy collection produced `ModuleNotFoundError: requests` under `.venv-nautilus` on both `origin/master` and feature (environmental); rerun with system Python pending. Cribado hashes unchanged after merge on feature, integrate and master: Python `58fcc43c78e8010e`, Rust `c8a6bfa8ef1f62c8`.
+
+### L61 — Gate hardening and delivery
+
+T21 had one correction batch after verifier findings on changed-and-restored bytes and invalid policy `ValueError`; recheck MET. T20 reserves `campaign_oos_policy` and requires at least 10 trades and `total_pnl_haircut > 0`: fewer trades are INCONCLUSIVE and nonpositive PnL fails. The policy is mandatory for new approvals at authoring, intake, revised approval, CLI and HTTP raw-body boundaries; duplicate keys are rejected. Legacy behavior is unchanged: the eight-trade losing legacy case still passes. One correction batch addressed five blockers; recheck 5/5 MET.
+
+Route baselines gained observability; `LAB_ONLY_ROUTES` stress-details is pinned Lab-only. `POST /api/generator/fidelity-gates` was added at Generator session `01a26dca-224c`'s request (their #376). Generator sessions `01a26dc9` and `01a26dca-224c` both approved merging; Lab was not restarted. Generator CLI m8 failures under `.venv-nautilus` were a wrong-interpreter false positive: 26/28 passed with system Python.
+
+Final integrated-tip verification: fidelity gates PR GATE_PASS (190 passed); Nautilus campaign/OOS/driver 2591 passed; frontend 1869 passed. Cribado hashes unchanged: Python `58fcc43c78e8010e`, Rust `c8a6bfa8ef1f62c8`. Backend Legacy system-Python environment failures from missing `nautilus_trader` were identical to master.
+
+Stacked-to-main PRs #378–#384 merged with merge commits, last `f69ee5e7`; final tip tree equals master. Slices exceeded 400 lines after one slicing pass over contiguous history ranges. Merged remote branches were deleted. Remaining: `test_fidelity_refresh [9-needed]` is flaky under load and owned by the Generator session; RDD remains deferred; local `archive/b12-r4-replay` anchor is retained and was not pushed.
