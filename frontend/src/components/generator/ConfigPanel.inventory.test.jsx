@@ -144,6 +144,7 @@ describe('inventario de controles existentes', () => {
       "button:button:Positioning Squeeze",
       "input:checkbox:Activar filtro de PnL promedio",
       "input:checkbox:Composición obligatoria (operador)",
+      "input:checkbox:Excluir indicadores de Open Interest (OI)",
       "input:checkbox:General",
       "input:checkbox:OVERRIDE TEMPERATURA MANUAL",
       "input:checkbox:Order Flow",

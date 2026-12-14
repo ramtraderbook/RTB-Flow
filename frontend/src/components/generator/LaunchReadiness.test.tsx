@@ -11,6 +11,18 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
+it.each(['milestone', 'classic'])('sends the OI exclusion only while enabled in %s', (lane) => {
+  useGeneratorStore.getState().setLLMConfig({ launch_lane: lane })
+  render(<ConfigPanel mode="llm" />)
+  const before = buildLLMRunBody(useGeneratorStore.getState().config)
+  const toggle = screen.getByRole('checkbox', { name: 'Excluir indicadores de Open Interest (OI)' })
+  expect(screen.getByText('Útil para rangos largos: el OI histórico solo está disponible desde el 15/11/2026')).toBeInTheDocument()
+  fireEvent.click(toggle)
+  expect(buildLLMRunBody(useGeneratorStore.getState().config).run_config.indicator_filters).toHaveProperty('exclude_families', ['oi'])
+  fireEvent.click(toggle)
+  expect(buildLLMRunBody(useGeneratorStore.getState().config)).toEqual(before)
+})
+
 it('exposes activity controls on the LLM panel and converts percentage into the request fraction', () => {
   render(<ConfigPanel />)
   fireEvent.click(screen.getByText('LLM'))

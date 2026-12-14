@@ -117,6 +117,14 @@ export default function AdvancedOptions({ group, count, llm, setLLMConfig, confi
       <div style={{ marginBottom: 8 }}>
         <div style={S.label}>MODULOS DE INDICADORES <HelpPopover label="Ayuda: Módulos de indicadores"><p>Depth no está disponible para LLM: Cribado no tiene feed depth.</p></HelpPopover></div>
         <p>Depth no disponible para LLM en Cribado.</p>
+        <label><input type="checkbox" checked={llm.indicator_filters.exclude_families?.includes('oi') ?? false}
+          onChange={(event) => {
+            const { exclude_families, ...other } = llm.indicator_filters
+            const remaining = (exclude_families ?? []).filter((family: string) => family !== 'oi')
+            const next = event.target.checked ? [...remaining, 'oi'] : remaining
+            setLLMConfig({ indicator_filters: next.length ? { ...other, exclude_families: next } : other })
+          }} /> Excluir indicadores de Open Interest (OI)</label>
+        <p>Útil para rangos largos: el OI histórico solo está disponible desde el 15/11/2026</p>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
           {LLM_MODULE_OPTIONS.map(({ value, label }) => (
             <label key={value} style={S.checkRow}>
