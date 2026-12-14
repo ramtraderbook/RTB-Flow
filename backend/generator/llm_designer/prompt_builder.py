@@ -760,7 +760,7 @@ class PromptBuilder:
                 "un opcional sólo cuenta si min_required obliga a usarlo\n\n"
             )
         if 'oi' in self._run.catalog_snapshot.get('excluded_families', {}):
-            user_text = self._without_oi_guidance(user_text)
+            user_text = self._redact_excluded_oi_feedback(self._without_oi_guidance(user_text))
         user_text = self._strategy_brief_context + "\n\n" + composition_section + intent_context + hypothesis_section + user_text
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
@@ -810,7 +810,7 @@ class PromptBuilder:
                 f" (indicadores: {', '.join(offending)})"
                 if offending else ""
             )
-            error_lines.append(f"- [{issue.rule_id}] {self._redact_excluded_oi_feedback(issue.message)}{inds}")
+            error_lines.append(f"- [{issue.rule_id}] {issue.message}{inds}")
 
             # Para RA01: añadir candidatos concretos del catálogo filtrado
             if issue.rule_id == "RA01" and issue.details:
@@ -896,7 +896,7 @@ class PromptBuilder:
             feedback += '\n\n' + self._niche_instruction_text()
 
         if 'oi' in self._run.catalog_snapshot.get('excluded_families', {}):
-            feedback = self._without_oi_guidance(feedback)
+            feedback = self._redact_excluded_oi_feedback(self._without_oi_guidance(feedback))
         feedback = self._strategy_brief_context + "\n\n" + feedback
 
         system = self._build_system_prompt()
@@ -1816,8 +1816,8 @@ class PromptBuilder:
             ),
             metrics_text=metrics_text,
             result_header=result_header,
-            result_detail=self._redact_excluded_oi_feedback(result_detail),
-            iteration_instructions=self._redact_excluded_oi_feedback(iteration_instructions),
+            result_detail=result_detail,
+            iteration_instructions=iteration_instructions,
         )
 
     # ── Helpers de formato ────────────────────────────────────────────────────

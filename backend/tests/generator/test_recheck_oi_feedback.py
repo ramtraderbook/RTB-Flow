@@ -1,9 +1,11 @@
 import os
+import re
 import pytest
 
 os.environ.setdefault('BINANCE_API_KEY', 'test')
 os.environ.setdefault('BINANCE_API_SECRET', 'test')
 
+from backend.generator.features import GeneratorFeatures
 from backend.generator.llm_designer.iterator import StrategyIterator
 from backend.generator.llm_designer.models import DesignerConfig, IterationOutcome, IterationResult
 from backend.generator.llm_designer.prompt_builder import PromptBuilder
@@ -78,3 +80,36 @@ def test_oi_excluded_keys_stay_out_of_module_correction_feedback(name):
     feedback = builder.build_request(2, [], last_result=result).get_user_text()
     assert corrections[1] in feedback
     assert name not in feedback
+
+
+@pytest.mark.parametrize('v2', [False, True])
+@pytest.mark.parametrize('trades', [1, 100])
+def test_oi_excluded_fitness_feedback_does_not_recommend_placeholder(v2, trades):
+    run = make_run()
+    run.catalog_snapshot['excluded_families'] = {'oi': {'reason': 'Excluida por el operador'}}
+    cfg = DesignerConfig(provider='test', features=GeneratorFeatures(system_prompt_v2_v1=v2))
+    builder = PromptBuilder(run, cfg)
+    last = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS,
+                           backtest_metrics={'total_trades': trades, 'profit_factor': 0.6},
+                           filter_failures=['pf'])
+    feedback = builder.build_request(2, [], last_result=last).get_user_text()
+    assert 'indicador de OI excluido' not in feedback
+    if trades == 1:
+        assert 'posicionamiento (positioning, ELEGÍ UNO)' not in feedback
+    else:
+        assert 'paired con `vwap_session_position` — NO con `volume != DEAD`.' in feedback
+
+
+@pytest.mark.parametrize('trades', [1, 100])
+def test_oi_placeholder_is_not_recommended_when_correction_note_present(trades):
+    run = make_run()
+    run.catalog_snapshot['excluded_families'] = {'oi': {'reason': 'Excluida por el operador'}}
+    builder = PromptBuilder(run, DesignerConfig(provider='test'))
+    last = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS,
+                           backtest_metrics={'total_trades': trades, 'profit_factor': 0.6},
+                           filter_failures=['pf'],
+                           module_corrections=['module corrected (indicator=oi_trend_1h)'])
+    feedback = builder.build_request(2, [], last_result=last).get_user_text()
+    assert 'module corrected (indicator=indicador de OI excluido)' in feedback
+    assert not re.search(r'indicador de OI excluido[`\s]*(?:==|>=|<=|>|<|\bO\b|\bOR\b)', feedback, re.I)
+    assert feedback.count('indicador de OI excluido') == 1
