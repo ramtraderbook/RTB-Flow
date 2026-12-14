@@ -212,7 +212,7 @@ def prepare_fresh_artifacts(
 
 
 def bind_fresh_process_identity(
-    run_dir: str | Path, *, pid: int, started_at_ns: int
+    run_dir: str | Path, *, pid: int, started_at_ns: int, creation_ns: int | None = None
 ) -> None:
     """Idempotently bind identity observed by the child (parent bind is redundant)."""
     path = Path(run_dir)
@@ -232,9 +232,11 @@ def bind_fresh_process_identity(
         raise ArtifactVerificationError("conflicting Fresh child start identity")
     if current.get("argv_sha256") != requested["argv_sha256"]:
         raise ArtifactVerificationError("conflicting Fresh child argv identity")
-    if current == requested:
+    if current == requested and (creation_ns is None or manifest.get("process_creation_ns") == creation_ns):
         return
     manifest["process_identity"] = requested
+    if creation_ns is not None:
+        manifest["process_creation_ns"] = creation_ns
     _write_json(path / "run-manifest.json", manifest)
 
 
@@ -249,10 +251,13 @@ def self_bind_fresh_process_identity(
         return False
     if not artifact_dir or not started_at:
         raise ArtifactVerificationError("incomplete Fresh child binding environment")
+    child_pid = os.getpid() if pid is None else pid
+    creation_ns = _process_creation_ns(child_pid) if os.name == "nt" else None
     bind_fresh_process_identity(
         artifact_dir,
-        pid=os.getpid() if pid is None else pid,
+        pid=child_pid,
         started_at_ns=int(started_at),
+        creation_ns=creation_ns if creation_ns is not None else (0 if os.name == "nt" else None),
     )
     return True
 
@@ -308,7 +313,20 @@ def _windows_creation_ns(kernel: Any, handle: int) -> int | None:
     return (ticks - 116444736000000000) * 100
 
 
-def _pid_is_alive(pid: int, started_at_ns: int | None = None) -> ProcessLiveness:
+def _process_creation_ns(pid: int) -> int | None:
+    handle, _ = _open_windows_process(pid)
+    if not handle:
+        return None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    from ctypes import wintypes
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    try:
+        return _windows_creation_ns(kernel, handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _pid_is_alive(pid: int, started_at_ns: int | None = None, *, creation_ns: int | None = None) -> ProcessLiveness:
     if pid <= 0:
         return ProcessLiveness.DEAD
     if os.name == "nt":
@@ -332,8 +350,15 @@ def _pid_is_alive(pid: int, started_at_ns: int | None = None) -> ProcessLiveness
                 creation = _windows_creation_ns(kernel, handle)
                 if creation is None:
                     return ProcessLiveness.UNKNOWN
-                if creation > started_at_ns + _PROCESS_START_TOLERANCE_NS:
-                    return ProcessLiveness.DEAD
+                if creation_ns is not None:
+                    if creation_ns == 0:
+                        return ProcessLiveness.UNKNOWN
+                    if creation != creation_ns:
+                        return ProcessLiveness.DEAD
+                elif creation > started_at_ns + _PROCESS_START_TOLERANCE_NS:
+                    # Legacy manifests lack the child's actual creation time;
+                    # a long pre-spawn write is indistinguishable from PID reuse.
+                    return ProcessLiveness.UNKNOWN
             return ProcessLiveness.ALIVE
         finally:
             kernel.CloseHandle(handle)
@@ -441,7 +466,11 @@ def recover_fresh_dispatch(
             ProcessLiveness.ALIVE if observed else ProcessLiveness.DEAD
         )
     else:
-        liveness = _pid_is_alive(pid, int(identity["started_at_ns"]))
+        creation_ns = manifest.get("process_creation_ns")
+        if creation_ns is None:
+            liveness = _pid_is_alive(pid, int(identity["started_at_ns"]))
+        else:
+            liveness = _pid_is_alive(pid, int(identity["started_at_ns"]), creation_ns=int(creation_ns))
     if liveness is ProcessLiveness.UNKNOWN:
         _warn_unknown_liveness(pid)
     if liveness is not ProcessLiveness.DEAD:

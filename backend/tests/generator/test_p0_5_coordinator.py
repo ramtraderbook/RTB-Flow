@@ -1386,3 +1386,103 @@ async def test_orphaned_fresh_recovery_replays_the_same_bound_candidate(prepared
     assert replay["expected_binding"] | {"dispatch_id": None} == binding | {"dispatch_id": None}
     assert replay["expected_binding"]["dispatch_id"] != binding["dispatch_id"]
 
+
+
+@pytest.mark.asyncio
+async def test_stale_evidence_reconciles_but_never_claims_fresh(prepared_storage):
+    storage, _, _ = prepared_storage
+    ready = False
+    launcher = AsyncMock(return_value={"nautilus_run_id": "r", "artifact_dir": "a"})
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, fresh_ready=lambda: ready)
+    # Completed Generator can build a shortlist even while evidence is stale.
+    assert (await coordinator.tick("milestone_run"))["state"] == "SHORTLISTED"
+    before = await storage.get_milestone("milestone_run")
+    for _ in range(3):
+        assert await coordinator.tick("milestone_run") == before
+    assert await storage.get_validation_attempts("milestone_run") == []
+    launcher.assert_not_called()
+    ready = True
+    await coordinator.tick("milestone_run")
+    launcher.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stale_evidence_does_not_claim_dispatching_attempt():
+    storage = MagicMock()
+    storage.get_milestone = AsyncMock(return_value={"state": "DISPATCHING"})
+    storage.claim_active_validation_dispatch = AsyncMock()
+    coordinator = MilestoneCoordinator(storage, launcher=AsyncMock(), verifier=None, fresh_ready=lambda: False)
+    assert (await coordinator.tick("r"))["state"] == "DISPATCHING"
+    storage.claim_active_validation_dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completed", [False, True])
+async def test_stale_dispatch_recovers_existing_artifacts(prepared_storage, monkeypatch, completed):
+    from backend_nautilus.api import backtest_routes, fresh_run_artifacts as artifacts
+
+    storage, _, tmp_path = prepared_storage
+    monkeypatch.setattr(backtest_routes, "_RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(artifacts, "_pid_is_alive", lambda *args, **kwargs: artifacts.ProcessLiveness.ALIVE)
+    await MilestoneCoordinator(storage, launcher=None, verifier=None).tick("milestone_run")
+    async def spawned(binding, yaml_content):
+        run_id = f"naut_{binding['dispatch_id']}"
+        run_dir = prepare_fresh_artifacts(
+            result_root=tmp_path / "fresh-artifacts", nautilus_run_id=run_id,
+            expected_binding=binding, yaml_content=yaml_content, argv=["fresh"],
+            process_identity={"pid": 8123, "started_at_ns": 4567},
+        )
+        if completed:
+            finalize_fresh_artifacts(run_dir, status="done", metrics={},
+                fidelity_gate={"sha256": binding["fidelity_gate_sha256"], "status": "passed"},
+                process_identity={"pid": 8123, "started_at_ns": 4567})
+        return {"nautilus_run_id": run_id, "artifact_dir": str(run_dir)}
+    original_record = storage.record_attempt_dispatch
+    storage.record_attempt_dispatch = AsyncMock(side_effect=RuntimeError("crash"))
+    first = MilestoneCoordinator(storage, launcher=spawned, verifier=None, dispatch_lease_seconds=0)
+    with pytest.raises(RuntimeError, match="crash"):
+        await first.tick("milestone_run")
+    storage.record_attempt_dispatch = original_record
+    launcher = AsyncMock()
+    verifier = MagicMock(return_value=None)
+    restarted = MilestoneCoordinator(storage, launcher=launcher, verifier=verifier,
+        recovery=recover_fresh_attempt, fresh_ready=lambda: False, dispatch_lease_seconds=0)
+    assert (await restarted.tick("milestone_run"))["state"] == "VALIDATING"
+    attempts = await storage.get_validation_attempts("milestone_run")
+    assert len(attempts) == 1 and attempts[0]["status"] == "RUNNING"
+    assert (await restarted.tick("milestone_run"))["state"] == "VALIDATING"
+    assert verifier.call_count == int(completed)
+    launcher.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stale_dispatch_without_artifacts_waits(prepared_storage, monkeypatch):
+    from backend_nautilus.api import backtest_routes
+    storage, _, tmp_path = prepared_storage
+    monkeypatch.setattr(backtest_routes, "_RESULTS_DIR", tmp_path)
+    await MilestoneCoordinator(storage, launcher=None, verifier=None).tick("milestone_run")
+    storage.record_attempt_dispatch = AsyncMock(side_effect=RuntimeError("crash"))
+    first = MilestoneCoordinator(storage, launcher=AsyncMock(return_value={"nautilus_run_id": "r", "artifact_dir": "a"}), verifier=None, dispatch_lease_seconds=0)
+    with pytest.raises(RuntimeError, match="crash"):
+        await first.tick("milestone_run")
+    before = await storage.get_validation_attempts("milestone_run")
+    launcher = AsyncMock()
+    restarted = MilestoneCoordinator(storage, launcher=launcher, verifier=None,
+        recovery=recover_fresh_attempt, fresh_ready=lambda: False, dispatch_lease_seconds=0)
+    assert (await restarted.tick("milestone_run"))["state"] == "DISPATCHING"
+    assert await storage.get_validation_attempts("milestone_run") == before
+    launcher.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stale_evidence_reconciles_failed_generator():
+    from types import SimpleNamespace
+    storage = MagicMock()
+    storage.get_milestone = AsyncMock(side_effect=[{"state": "GENERATING"}, {"state": "EXHAUSTED"}])
+    storage.get_llm_run_config = AsyncMock(return_value=SimpleNamespace(status="error"))
+    storage.mark_milestone_exhausted = AsyncMock()
+    launcher = AsyncMock()
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, fresh_ready=lambda: False)
+    assert (await coordinator.tick("r"))["state"] == "EXHAUSTED"
+    storage.mark_milestone_exhausted.assert_awaited_once_with("r", "generator_error")
+    launcher.assert_not_called()

@@ -35,6 +35,18 @@ def test_preflight_reports_fidelity_without_changing_gate(state, expected):
         assert result['ready'] is False
 
 
+def test_existing_stale_summary_binds_for_recovery(tmp_path, monkeypatch):
+    summary = tmp_path / 'summary.json'
+    summary.write_text('{"gate_status":"untested"}')
+    monkeypatch.setenv('RTB_FIDELITY_GATES_SUMMARY', str(summary))
+    coordinator = MagicMock()
+    with patch.object(routes, '_storage', MagicMock()), patch.object(routes, '_milestone_coordinator', None), \
+         patch.object(routes, '_current_run_id', None), patch.object(routes, '_fidelity_gate_ready', return_value=False), \
+         patch('backend.generator.milestone_runtime.build_productive_coordinator', return_value=coordinator):
+        assert routes._ensure_milestone_coordinator()
+        assert routes._milestone_coordinator is coordinator
+
+
 @pytest.mark.parametrize('lane', ['classic', 'milestone'])
 def test_first_passing_evidence_binds_without_restart(tmp_path, monkeypatch, lane):
     summary = tmp_path / 'fidelity.json'
@@ -42,7 +54,7 @@ def test_first_passing_evidence_binds_without_restart(tmp_path, monkeypatch, lan
     payload = {**BODY, 'run_config': {**BODY['run_config'], 'date_from': '2026-09-02', 'date_to': '2026-10-12'}}
     app = FastAPI()
     app.include_router(routes.router)
-    def build(storage, root):
+    def build(storage, root, **kwargs):
         if not summary.exists():
             raise RuntimeError('missing')
         return MagicMock()
@@ -96,7 +108,7 @@ def test_no_binding_during_run_or_when_evidence_failed():
 def test_first_binding_serializes_with_milestone_launch():
     entered, release = threading.Event(), threading.Event()
     coordinator = MagicMock()
-    def build(*args):
+    def build(*args, **kwargs):
         assert routes._llm_start_lock.locked()
         entered.set()
         assert release.wait(5)
@@ -188,7 +200,7 @@ def test_two_posts_share_one_suite_and_ready_post_does_not_run_again(tmp_path, m
     app.include_router(routes.router)
     with patch.object(fr, 'check_evidence', evidence), patch.object(fr, 'run_suite', suite), \
          patch.object(fr.subprocess, 'run', status_process), patch.object(fr.subprocess, 'Popen', Worker), \
-         patch.object(backtest_routes, '_resolve_nautilus_python', return_value='python'), TestClient(app) as client:
+         patch.object(routes, '_get_nautilus_venv_python', return_value='python'), TestClient(app) as client:
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 responses = list(pool.map(lambda _: client.post('/api/generator/fidelity-gates'), range(2)))

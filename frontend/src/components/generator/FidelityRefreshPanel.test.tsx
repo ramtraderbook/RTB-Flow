@@ -91,6 +91,27 @@ it('shows the coordinator binding failure from preflight readiness', () => {
   expect(screen.getByText(message)).toBeInTheDocument()
 })
 
+it('keeps launch blocked after editing a missing-evidence report', async () => {
+  const config = { ...DEFAULT_CONFIG, llm: { ...DEFAULT_CONFIG.llm, strategy_brief: 'Scalping' } }
+  useGeneratorStore.setState({ config, llmPreflight: { ready: false, fidelity: { status: 'missing_or_stale' }, cost: {} } as any })
+  render(<ConfigPanel mode="llm" />)
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Lanzar búsqueda' })).toBeDisabled())
+  act(() => useGeneratorStore.getState().setLLMConfig({ strategy_brief: 'Nuevo brief' }))
+  expect(useGeneratorStore.getState().llmPreflight).toBeNull()
+  expect(screen.getByRole('button', { name: 'Lanzar búsqueda' })).toBeDisabled()
+})
+
+it('discards an old preflight response after editing the request', async () => {
+  let finish!: (value: any) => void
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(resolve => { finish = resolve })))
+  useGeneratorStore.setState({ config: DEFAULT_CONFIG, preflightLLMRun: initial.preflightLLMRun })
+  const pending = useGeneratorStore.getState().preflightLLMRun()
+  act(() => useGeneratorStore.getState().setConfig({ date_from: '2026-03-01' }))
+  finish({ ok: true, json: async () => ({ ready: false, fidelity: { status: 'missing_or_stale' } }) })
+  await pending
+  expect(useGeneratorStore.getState().llmPreflight).toBeNull()
+})
+
 it('shows a clear failure and allows retry', () => {
   useGeneratorStore.setState({ llmPreflight: { ready: false, fidelity: { status: 'failed' }, cost: {} } as any })
   render(<LLMLaunchPreflight />)

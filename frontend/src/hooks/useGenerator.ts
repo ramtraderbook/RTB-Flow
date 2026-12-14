@@ -348,6 +348,8 @@ export interface GeneratorStoreState {
   loadLLMTop: (runId: string, limit?: number) => Promise<void>
 }
 
+let preflightRevision = 0
+
 export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   // Estado de ejecución
   status: 'idle',
@@ -402,6 +404,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
     set((s) => {
       const config = { ...s.config, ...partial }
       const changed = config.llm.launch_lane !== s.config.llm.launch_lane || JSON.stringify(buildLLMRunBody(config)) !== JSON.stringify(buildLLMRunBody(s.config))
+      if (changed) preflightRevision++
       return { config, llmPreflight: changed ? null : s.llmPreflight }
     })
   },
@@ -415,6 +418,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
     set((s) => {
       const config = { ...s.config, llm: { ...s.config.llm, ...partial } }
       const changed = config.llm.launch_lane !== s.config.llm.launch_lane || JSON.stringify(buildLLMRunBody(config)) !== JSON.stringify(buildLLMRunBody(s.config))
+      if (changed) preflightRevision++
       return { config, llmPreflight: changed ? null : s.llmPreflight }
     }),
 
@@ -858,12 +862,15 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   },
 
   preflightLLMRun: async () => {
+    const config = get().config
+    const revision = ++preflightRevision
+    const isCurrent = () => preflightRevision === revision
     set({ loading: true, error: null, llmPreflight: null })
     try {
-      const report = await requestLLMPreflight(get().config)
-      set({ llmPreflight: report, error: preflightFailure(report) })
+      const report = await requestLLMPreflight(config)
+      if (isCurrent()) set({ llmPreflight: report, error: preflightFailure(report) })
     } catch (err: any) {
-      set({ error: err.message })
+      if (isCurrent()) set({ error: err.message })
     } finally {
       set({ loading: false })
     }
@@ -899,9 +906,11 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       }
     }
 
+    const revision = ++preflightRevision
     set({ loading: true, error: null, llmPreflight: null })
     try {
       const report = await requestLLMPreflight(config)
+      if (revision !== preflightRevision) throw new Error('La configuración cambió durante la revisión; revisá nuevamente.')
       set({ llmPreflight: report })
       const failure = preflightFailure(report)
       if (failure) throw new Error(failure)
