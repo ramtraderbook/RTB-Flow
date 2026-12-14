@@ -682,6 +682,8 @@ class LLMRunConfigBody(_StrictLLMBody):
 
     @model_validator(mode="after")
     def _check_activity_window(self):
+        from backend.backtest.indicator_availability import merge_generator_family_exclusions
+        merge_generator_family_exclusions({}, self.indicator_filters)
         modules = self.indicator_filters.get("modules")
         if self.composition is not None and modules and set(self.composition.required_modules) - set(modules):
             raise ValueError("composition.required_modules debe estar incluido en indicator_filters.modules")
@@ -3071,6 +3073,8 @@ def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exc
     excluded = (fixed_exclusions if fixed_exclusions is not None else
                 {} if legacy_no_exclusions else
                 _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to))
+    from backend.backtest.indicator_availability import merge_generator_family_exclusions
+    excluded = merge_generator_family_exclusions(excluded, run_config.indicator_filters)
     allowed_modules = list(run_config.indicator_filters.get("modules", ["general", "orderflow", "technical"]))
     runtime_registry = getattr(engine, "_indicator_registry", None)
     if runtime_registry is None:
@@ -3082,7 +3086,7 @@ def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exc
     from backend.backtest.indicator_availability import generator_feed_family_matches
     allowed_catalog = {mod: [ind for ind in indicators if not any(generator_feed_family_matches(family, ind["name"]) for family in excluded)]
                        for mod, indicators in allowed_catalog.items()}
-    if not legacy_no_exclusions:
+    if not legacy_no_exclusions or excluded:
         run_config.catalog_snapshot["excluded_families"] = excluded
     run_config.catalog_snapshot["allowed_catalog"] = {
         mod: [{key: ind[key] for key in ("name", "module", "type", "description")} for ind in indicators]
@@ -3226,7 +3230,7 @@ def _feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
     return generator_feed_exclusions(data_dir, date_from, date_to)
 
 
-def _holdout_oi_error(holdout: dict) -> str | None:
+def _holdout_oi_error(holdout: dict, require_oi: bool = True) -> str | None:
     """Comprueba nombres de archivos en la misma raíz que usa Replay."""
     from backend_nautilus.api import backtest_routes
     from backend_nautilus.backtest.data_coverage import historical_feed_coverage
@@ -3237,7 +3241,7 @@ def _holdout_oi_error(holdout: dict) -> str | None:
     start = date.fromisoformat(holdout["date_from"]) - timedelta(days=FRESH_PREROLL_DAYS)
     coverage = historical_feed_coverage(data_dir, "btcusdt", start.isoformat(), holdout["date_to"])
     missing = coverage["feeds"]["oi_history"]["missing_dates"]
-    if missing:
+    if require_oi and missing:
         return "Faltan archivos OI del precalentamiento o holdout para Replay: " + ", ".join(sorted(missing))
     missing = coverage["feeds"]["aggTrades"]["missing_dates"]
     if missing:
@@ -3245,8 +3249,8 @@ def _holdout_oi_error(holdout: dict) -> str | None:
     return None
 
 
-def _ensure_holdout_oi_or_400(holdout: dict) -> None:
-    message = _holdout_oi_error(holdout)
+def _ensure_holdout_oi_or_400(holdout: dict, require_oi: bool = True) -> None:
+    message = _holdout_oi_error(holdout, require_oi)
     if message:
         raise HTTPException(status_code=400, detail=message)
 
@@ -3356,18 +3360,16 @@ def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
         text = "; ".join(extra)
         cost["note"] += " " + text[0].upper() + text[1:] + "."
     launch = _preflight_launch_checks(body)
-    if body.run_config.composition is not None and not split_error:
+    archetypes = body.run_config.enabled_archetypes
+    check_archetype = bool(archetypes and set(archetypes) == {'positioning_squeeze_continuation'})
+    if (body.run_config.composition is not None or check_archetype) and not split_error:
         try:
             builder = _preflight_prompt_builder(body, lane, windows=windows if lane == 'milestone' else None)
             launch['config_errors'].extend(p['message_es'] for p in _composition_problems(builder._run, builder))
         except (ValueError, RuntimeError, TypeError, AttributeError) as exc:
-            launch['config_errors'].append(f'No se pudo comprobar la viabilidad de composición: {exc}')
+            launch['config_errors'].append(f'No se pudo comprobar la configuración: {exc}')
     if split_error:
         launch["config_errors"].append(split_error)
-    elif lane == 'milestone':
-        holdout_error = _holdout_oi_error(windows['holdout_window'])
-        if holdout_error:
-            launch["config_errors"].append(holdout_error)
     retired_message = _retired_claude_message(body)
     if retired_message:
         launch["config_errors"].append(retired_message)
@@ -3377,8 +3379,14 @@ def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
         date_to = body.strategy_request.date_window.date_to.isoformat()
     try:
         data_dir = getattr(_engine, "data_dir", None)
-        excluded_families = (_feed_exclusions(data_dir, date_from, date_to)
-                             if isinstance(data_dir, (str, Path)) else None)
+        from backend.backtest.indicator_availability import merge_generator_family_exclusions
+        excluded_families = merge_generator_family_exclusions(
+            _feed_exclusions(data_dir, date_from, date_to) if isinstance(data_dir, (str, Path)) else {},
+            body.run_config.indicator_filters)
+        if not split_error and lane == 'milestone':
+            holdout_error = _holdout_oi_error(windows['holdout_window'])
+            if holdout_error:
+                launch['config_errors'].append(holdout_error)
     except ValueError:
         # Invalid dates are already reported by launch config validation.
         excluded_families = None
@@ -3705,10 +3713,15 @@ async def _start_llm_run_locked(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         run_config.design_window = {"date_from": design[0].isoformat(), "date_to": design[1].isoformat()}
         run_config.holdout_window = {"date_from": holdout[0].isoformat(), "date_to": holdout[1].isoformat()}
-        if supplied_request is None or prior is None:
-            await asyncio.to_thread(_ensure_holdout_oi_or_400, run_config.holdout_window)
         run_config.date_from = run_config.design_window["date_from"]
         run_config.date_to = run_config.design_window["date_to"]
+        if supplied_request is None or prior is None:
+            from backend.backtest.indicator_availability import merge_generator_family_exclusions
+            feed_exclusions = await asyncio.to_thread(
+                _feed_exclusions, getattr(engine, 'data_dir', 'data'),
+                run_config.date_from, run_config.date_to)
+            exclusions = merge_generator_family_exclusions(feed_exclusions, run_config.indicator_filters)
+            await asyncio.to_thread(_ensure_holdout_oi_or_400, run_config.holdout_window)
         try:
             _validate_activity_window(run_config.date_from, run_config.date_to,
                                       body.run_config.screening_gates,
@@ -3749,7 +3762,9 @@ async def _start_llm_run_locked(
             snapshot = getattr(existing_config, 'catalog_snapshot', None)
             legacy_no_exclusions = isinstance(snapshot, dict) and 'excluded_families' not in snapshot
         excluded = await asyncio.to_thread(_populate_runtime_catalog, run_config, engine, body.use_nautilus,
-                                           legacy_no_exclusions=legacy_no_exclusions)
+                                           legacy_no_exclusions=legacy_no_exclusions,
+                                           fixed_exclusions=(exclusions if screening_milestone and
+                                                             (supplied_request is None or prior is None) else None))
         from backend.backtest.indicator_availability import generator_feed_family_matches
     except Exception as exc:
         logger.error("No se pudo construir catalog_snapshot runtime para LLM run: %s", exc)
@@ -3761,10 +3776,15 @@ async def _start_llm_run_locked(
             ),
         )
 
-    if run_config.composition is not None:
+    archetypes = run_config.enabled_archetypes
+    check_archetype = bool(archetypes and set(archetypes) == {'positioning_squeeze_continuation'})
+    if run_config.composition is not None or check_archetype:
         from backend.generator.llm_designer.prompt_builder import PromptBuilder
-        builder = PromptBuilder(run_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
-        problems = _composition_problems(run_config, builder)
+        try:
+            builder = PromptBuilder(run_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
+            problems = _composition_problems(run_config, builder)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if problems:
             raise HTTPException(status_code=400, detail='; '.join(p['message_es'] for p in problems))
 
@@ -3777,8 +3797,11 @@ async def _start_llm_run_locked(
             from backend.generator.llm_designer.prompt_builder import PromptBuilder
             retry_config = copy(existing_config)
             retry_config.catalog_snapshot = run_config.catalog_snapshot
-            builder = PromptBuilder(retry_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
-            problems = _composition_problems(retry_config, builder)
+            try:
+                builder = PromptBuilder(retry_config, designer_config, use_nautilus=body.use_nautilus, strategy_intent=intent)
+                problems = _composition_problems(retry_config, builder)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             if problems:
                 raise HTTPException(status_code=400, detail='; '.join(p['message_es'] for p in problems))
 
@@ -3897,6 +3920,10 @@ async def _start_llm_run_locked(
                 )
                 if http_request is not None and await http_request.is_disconnected():
                     raise HTTPException(status_code=499, detail="Client disconnected before admission")
+                if not screening_milestone:
+                    milestone = await storage.get_milestone(admitted_run_id)
+                    if milestone is not None and not await asyncio.to_thread(_fidelity_gate_ready):
+                        raise HTTPException(status_code=400, detail=_FIDELITY_NOT_READY)
                 if not await guarded_admission(storage.prepare_request_run_retry, admitted_run_id):
                     raise RuntimeError("request-aware run is no longer resumable")
                 run_id = admitted_run_id

@@ -255,6 +255,10 @@ class PromptBuilder:
 
         # Construir catálogo permitido y persistirlo en run_config para audit
         self._ensure_catalog_snapshot()
+        if 'oi' in self._run.catalog_snapshot.get('excluded_families', {}):
+            self._all_archetypes = [name for name in self._all_archetypes if name != 'positioning_squeeze_continuation']
+            if not self._all_archetypes:
+                raise ValueError('Configuración incompatible: el arquetipo seleccionado requiere OI, pero OI está excluido.')
 
         # Calcular arquetipos viables una vez que el catálogo está disponible.
         # Excluye arquetipos cuyas required_families no tienen candidatos en el
@@ -653,7 +657,9 @@ class PromptBuilder:
             excluded = self._run.catalog_snapshot.get('excluded_families', {})
             unavailable = []
             if 'oi' in excluded:
-                unavailable.append('OI (sin cobertura completa)')
+                reason = excluded['oi'].get('reason', '')
+                unavailable.append('OI (excluido por el operador)' if reason == 'Excluida por el operador'
+                                   else 'OI (sin cobertura completa)')
             if 'liquidations' in excluded:
                 unavailable.append('liquidaciones (sin cobertura completa)')
             if unavailable:
@@ -738,6 +744,8 @@ class PromptBuilder:
                 f"Patrones prohibidos: {', '.join(rules.forbidden_indicator_patterns) or 'ninguno'}\n"
                 "un opcional sólo cuenta si min_required obliga a usarlo\n\n"
             )
+        if 'oi' in self._run.catalog_snapshot.get('excluded_families', {}):
+            user_text = self._without_oi_guidance(user_text)
         user_text = self._strategy_brief_context + "\n\n" + composition_section + intent_context + hypothesis_section + user_text
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
@@ -779,9 +787,13 @@ class PromptBuilder:
         max_attempts = max(1, getattr(self._cfg, "semantic_repair_attempts", 1))
         error_lines = []
         for issue in issues:
+            from backend.backtest.indicator_availability import generator_feed_family_matches
+            offending = issue.offending_indicators
+            if 'oi' in self._run.catalog_snapshot.get('excluded_families', {}):
+                offending = [name for name in offending if not generator_feed_family_matches('oi', name)]
             inds = (
-                f" (indicadores: {', '.join(issue.offending_indicators)})"
-                if issue.offending_indicators else ""
+                f" (indicadores: {', '.join(offending)})"
+                if offending else ""
             )
             error_lines.append(f"- [{issue.rule_id}] {issue.message}{inds}")
 
@@ -868,6 +880,8 @@ class PromptBuilder:
                 and self._planned_niche_direction() is not None):
             feedback += '\n\n' + self._niche_instruction_text()
 
+        if 'oi' in self._run.catalog_snapshot.get('excluded_families', {}):
+            feedback = self._without_oi_guidance(feedback)
         feedback = self._strategy_brief_context + "\n\n" + feedback
 
         system = self._build_system_prompt()
@@ -1078,6 +1092,8 @@ class PromptBuilder:
         from backend.backtest.indicator_availability import generator_feed_exclusions, generator_feed_family_matches
         excluded = (generator_feed_exclusions(self._data_dir, self._run.date_from, self._run.date_to)
                     if self._data_dir is not None else {})
+        from backend.backtest.indicator_availability import merge_generator_family_exclusions
+        excluded = merge_generator_family_exclusions(excluded, self._run.indicator_filters)
         warmup = {}
         if getattr(self._run, "holdout_window", None) is not None:
             from backend.generator.indicator_warmup import MAX_BOUNDED_FRESH_WARMUP_DAYS
@@ -1251,13 +1267,47 @@ class PromptBuilder:
             "system_prompt_sha256": hashlib.sha256(self._build_system_prompt().encode("utf-8")).hexdigest(),
         }
 
+    @staticmethod
+    def _without_oi_guidance(text: str) -> str:
+        # Remove only the OI-specific fragments, retaining adjacent instructions.
+        replacements = (
+            (', `oi_trend_1h`', ''),
+            ('estructura, OI, VWAP', 'estructura, VWAP'),
+            ('`delta_5m > 0` + `oi_trend_1h == "rising"` → ~10-15%', '`delta_5m > 0` + `price_above_vwap_session`'),
+            ('`oi_trend_1h/4h`, `oi_change_1h_pct > 0.5`, ', ''),
+            (' | `delta_accum_24bars_5m > 0` + `oi_trend_1h == "rising"` ✅', ''),
+            ('OI/VWAP/estructura', 'VWAP/estructura'),
+            ('`oi_change_1h_pct`, `oi_change_4h_pct`, `oi_trend_1h/4h`, ', ''),
+            ('`oi_longs_exiting_5m`, ', ''),
+            (', `oi_trend_*`', ''),
+            ('estructura/OI/VWAP', 'estructura/VWAP'),
+            ("`oi_trend_1h == 'rising'` o ", ''),
+            ('OI change/trend, ', ''),
+        )
+        for old, new in replacements:
+            text = text.replace(old, new)
+        # Standalone OI-only examples have no non-OI instruction to retain.
+        oi_only_examples = (
+            '  - `oi_trend` (sin horizonte incrustado)',
+            '  - `indicator: oi_trend_1h`',
+            '  - `indicator: oi_trend` + `timeframe:',
+            '- `indicator: oi_trend` →',
+            '        - posicionamiento (positioning, ELEGÍ UNO): `oi_change_',
+        )
+        return '\n'.join(line for line in text.split('\n')
+                         if not line.startswith(oi_only_examples))
+
     def _build_system_prompt(self) -> str:
-        """Retorna el prompt versionado o el texto original sin cambios."""
+        """Retorna el prompt versionado con la identidad efectiva del catálogo."""
         if not getattr(getattr(self._cfg, "features", None), "system_prompt_v2_v1", False):
-            return self._system_tpl.strip()
-        return _load_template("system_prompt_v2.txt").replace(
-            "{costs}", self._format_v2_costs()
-        ).replace("{ranges}", self._format_exit_constraints()).strip()
+            prompt = self._system_tpl.strip()
+        else:
+            prompt = _load_template("system_prompt_v2.txt").replace(
+                "{costs}", self._format_v2_costs()
+            ).replace("{ranges}", self._format_exit_constraints()).strip()
+        if 'oi' in self._run.catalog_snapshot.get('excluded_families', {}):
+            prompt = self._without_oi_guidance(prompt)
+        return prompt
 
     def _format_v2_costs(self) -> str:
         taker = self._run.taker_fee * 100

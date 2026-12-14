@@ -26,6 +26,7 @@ async def test_slow_coverage_keeps_health_responsive_and_guards_admission(monkey
     storage = MagicMock()
     storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     storage.get_running_batch_run = AsyncMock(return_value=None)
+    storage.get_milestone = AsyncMock(return_value=None)
     storage.find_idempotent_request = AsyncMock(return_value=('reserved', 'request') if lane == 'staged' else None)
     existing = MagicMock(status='staged', catalog_snapshot={}, holdout_window=None)
     storage.get_llm_run_config = AsyncMock(return_value=existing)
@@ -53,6 +54,12 @@ async def test_slow_coverage_keeps_health_responsive_and_guards_admission(monkey
     seed_holdout_oi(monkeypatch, oi.parent.parent, '2026-03-31')
     if lane == 'milestone_relative':
         monkeypatch.setattr(backtest_routes, '_DATA_DIR', Path('relative-data'))
+    loop_thread = threading.get_ident()
+    feed_exclusions = routes._feed_exclusions
+    def assert_feed_off_loop(*args, **kwargs):
+        assert threading.get_ident() != loop_thread, 'feed scan blocked the event loop'
+        return feed_exclusions(*args, **kwargs)
+    monkeypatch.setattr(routes, '_feed_exclusions', assert_feed_off_loop)
     engine = MagicMock(data_dir=str(tmp_path))
     process = MagicMock(pid=1234)
     process.poll.return_value = None

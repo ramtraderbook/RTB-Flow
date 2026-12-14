@@ -53,6 +53,17 @@ def summarize_missing_days(days: list[str]) -> dict:
             "ranges_truncated": len(ranges) > 5}
 
 
+def merge_generator_family_exclusions(excluded: dict, indicator_filters: dict) -> dict:
+    """Une exclusiones automáticas y explícitas sin alterar el diagnóstico automático."""
+    result = dict(excluded)
+    requested = indicator_filters.get('exclude_families', [])
+    if not isinstance(requested, list) or any(family not in ('oi',) for family in requested):
+        raise ValueError('indicator_filters.exclude_families solo admite ["oi"]')
+    for family in requested:
+        result.setdefault(family, {'reason': 'Excluida por el operador', 'ranges': []})
+    return result
+
+
 def generator_feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
     """Exclusiones conservadoras compartidas entre rutas y CLI."""
     from datetime import date, timedelta
