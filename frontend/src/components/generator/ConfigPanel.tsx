@@ -637,9 +637,9 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
       ) : (
         <button
           className="gen-launch-primary"
-          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || fidelityStatus === 'refreshing' || fidelityStatus === 'failed')))}
+          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || ['missing_or_stale', 'refreshing', 'failed'].includes(fidelityStatus))))}
           onClick={handleRun}
-          disabled={loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || fidelityStatus === 'refreshing' || fidelityStatus === 'failed'))}
+          disabled={loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || ['missing_or_stale', 'refreshing', 'failed'].includes(fidelityStatus)))}
         >
           {loading
             ? '...'
