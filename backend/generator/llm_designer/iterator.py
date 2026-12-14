@@ -115,6 +115,21 @@ class _DuplicateOutcome(str, Enum):
     DUPLICATE = "duplicate"
 
 
+def _passing_candidate_identity(result: IterationResult) -> str:
+    """Identidad estable de una candidata aprobada de Cribado."""
+    yaml_content = getattr(result, "yaml_content", "") or ""
+    if yaml_content:
+        try:
+            from backend.generator.screening_priority import canonical_yaml_sha256
+            return canonical_yaml_sha256(yaml_content)
+        except Exception:
+            pass
+    name = getattr(result, "strategy_name", "") or ""
+    if name:
+        return f"name:{name}"
+    return f"iteration:{getattr(result, 'iteration', '')}"
+
+
 def counts_toward_consecutive_failures(result: IterationResult) -> bool:
     """True solo para salida rota del LLM/pipeline (parse, validación, backtest).
 
@@ -582,6 +597,10 @@ class StrategyIterator:
         seen_exploration_fingerprints: set[str] = set()
         exploration_enabled = getattr(getattr(self._cfg, "features", None), "exploration_progress_v1", False)
         best_fitness_seen = 0.0
+        # Cribado deja fitness_score en 0.0: sin señal financiera, una candidata
+        # nueva aprobada es el único progreso disponible para la paciencia.
+        fitness_progress_usable = False
+        seen_passing_candidates: set[str] = set()
         last_result: IterationResult | None = None
 
         # Contadores acumulados accesibles desde el except (para mark_run_completed en fallo)
@@ -926,6 +945,13 @@ class StrategyIterator:
                     summary.best_fitness = iter_result.fitness_score
                     summary.best_strategy_name = iter_result.strategy_name
 
+                is_new_passing_candidate = False
+                if iter_result.passed:
+                    candidate_identity = _passing_candidate_identity(iter_result)
+                    if candidate_identity not in seen_passing_candidates:
+                        seen_passing_candidates.add(candidate_identity)
+                        is_new_passing_candidate = True
+
                 if exploration_enabled:
                     # Feedback is flattened by _summarize_metrics_for_feedback; restore
                     # the evidence envelope only for this non-financial projection.
@@ -943,8 +969,18 @@ class StrategyIterator:
                         iterations_without_exploration_progress += 1
                     # Unknown, including provider errors, neither resets nor increments.
                     no_improvement_count = iterations_without_exploration_progress
-                elif iter_result.fitness_score > best_fitness_seen:
-                    best_fitness_seen = iter_result.fitness_score
+                elif fitness_progress_usable or iter_result.fitness_score > 0:
+                    # Con fitness real se conserva la regla histórica: solo una
+                    # mejora estricta del best_fitness reinicia la paciencia.
+                    fitness_progress_usable = True
+                    if iter_result.fitness_score > best_fitness_seen:
+                        best_fitness_seen = iter_result.fitness_score
+                        no_improvement_count = 0
+                    else:
+                        no_improvement_count += 1
+                elif is_new_passing_candidate:
+                    # Fitness suprimido/cero (milestone / Cribado): una candidata
+                    # nueva que pasa Cribado reinicia la paciencia.
                     no_improvement_count = 0
                 else:
                     no_improvement_count += 1

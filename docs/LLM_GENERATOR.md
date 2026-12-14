@@ -68,7 +68,7 @@ En los lanzamientos HTTP classic y milestone, si el servidor observa `http.disco
 ## Autoridad de passed/passed_count/best_fitness/fitness_score/result_class
 
 - `backend_nautilus/generator/nautilus_batch_worker.py:330-352`: el `passes_filters` de Cribado expresa elegibilidad de screening (y puede estar sujeto al prefiltro financiero aproximado); `fitness_score` se fija en `0.0`. Ninguno es aprobación financiera.
-- `backend/generator/llm_designer/iterator.py:560-630`: `passed`/`passed_count` cuentan esos pases; `best_fitness` es máximo legado diagnóstico, no ranking económico. Con la flag exploratoria ON, paciencia y temperatura usan progreso no financiero.
+- `backend/generator/llm_designer/iterator.py:560-630`: `passed`/`passed_count` cuentan esos pases; `best_fitness` es máximo legado diagnóstico, no ranking económico. Con fitness real (classic con `fitness_score` > 0), la paciencia solo se reinicia ante una mejora estricta de `best_fitness`. Cuando el fitness está suprimido o es cero (Cribado/milestone), la paciencia se reinicia cuando la iteración produce una candidata nueva que pasa Cribado (distinta, no duplicada, por identidad YAML canónica); las iteraciones sin candidata nueva la consumen, así que un run sin candidatas sigue cortando tras `patience` iteraciones improductivas. Con la flag exploratoria ON, paciencia y temperatura usan progreso no financiero sin cambios.
 - `backend/generator/storage.py:1409-1411` y `backend/generator/milestone_coordinator.py:110`: el milestone selecciona filas `SCREENING` y usa la shortlist no financiera; `backend/generator/milestone_coordinator.py:224` exige receipt `VALIDATED` aceptado para Replay. `result_class` expresa procedencia, no robustez ni aprobación por sí sola.
 - `frontend/src/components/generator/LLMResultsPanel.tsx:158-182`: los conteos mostrados derivan de `passed_count`/iteraciones; son candidatas de Cribado, no estrategias económicamente aprobadas. Replay fresco y filtros del operador siguen siendo necesarios.
 
@@ -450,6 +450,8 @@ Si el guard rechaza, la iteración se persiste con `rejection_layer="fire_rate"`
 7. consecutive_provider_errors >= 3     → StopReason.PROVIDER_UNAVAILABLE
 ```
 
+> **Paciencia:** con fitness real (classic con `fitness_score` > 0), solo una mejora estricta de `best_fitness` reinicia `no_improvement_count`. Cuando el fitness está suprimido o es cero (Cribado/milestone), una iteración que produce una candidata nueva que pasa Cribado (distinta, no duplicada, según identidad YAML canónica) reinicia el contador; las iteraciones sin candidata nueva lo incrementan. Un run sin candidatas sigue cortando con `patience_reached` tras `patience` iteraciones improductivas consecutivas. Con `exploration_progress_v1` ON se conserva la regla no financiera de exploración.
+
 > **Nota:** `consecutive_provider_errors` se resetea a 0 cada vez que el provider responde correctamente (iter `pass` o cualquier falla del LLM/YAML). Solo cuenta errores **consecutivos** del provider, no acumulados. Un error de provider intercalado entre dos iters exitosas no acerca al corte.
 
 ### Validación semántica — Reglas R01-R08
@@ -619,7 +621,7 @@ class DesignerConfig:
     target_passed: int = 1              # N estrategias aprobadas → para el loop
     max_budget_usd: float = 1.0         # Presupuesto máximo
     max_failures: int = 5               # Fallos CONSECUTIVOS antes de parar
-    patience: int = 10                  # Iteraciones sin mejorar best_fitness
+    patience: int = 10                  # Iteraciones improductivas consecutivas (ver regla de paciencia)
 
     # Comportamiento
     dry_run: bool = False               # Si True, genera YAMLs pero NO corre backtest
@@ -660,7 +662,7 @@ class DesignerConfig:
 | `max_iterations` | Se agotaron todas las iteraciones |
 | `budget_exceeded` | Se superó el presupuesto USD |
 | `max_failures` | Demasiados fallos consecutivos del LLM/YAML |
-| `patience_reached` | N iteraciones sin mejorar best_fitness |
+| `patience_reached` | N iteraciones consecutivas improductivas (sin mejorar `best_fitness` con fitness real, o sin candidata nueva aprobada cuando el fitness está suprimido/cero) |
 | `stopped` | `stop()` llamado externamente |
 | `provider_unavailable` | Provider LLM inaccesible N veces consecutivas (`_MAX_CONSECUTIVE_PROVIDER_ERRORS=3`) |
 | `error` | Error fatal no recuperable |
