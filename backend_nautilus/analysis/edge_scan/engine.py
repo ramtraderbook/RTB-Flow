@@ -1,4 +1,4 @@
-"""Edge-scan evaluation engine (pure, deterministic)."""
+"""Edge-scan evaluation engine (pure, deterministic, columnar)."""
 from __future__ import annotations
 
 import math
@@ -6,16 +6,22 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date
+from typing import Any
 
 import numpy as np
 
+from backend_nautilus.analysis.edge_scan.columns import (
+    build_conditions_from_columns,
+    columnar_from_bars,
+    condition_mask,
+    window_indices,
+)
 from backend_nautilus.analysis.edge_scan.conditions import (
-    build_conditions,
-    condition_holds,
     condition_sort_key,
 )
 from backend_nautilus.analysis.edge_scan.models import (
     Bar,
+    ColumnarBars,
     Condition,
     ScanConfig,
     ScanResult,
@@ -43,14 +49,6 @@ class _Outcome:
     gross_short_bps: float
     short_mfe_bps: float
     short_mae_bps: float
-
-
-def _finite_positive(value: float | None) -> bool:
-    return value is not None and math.isfinite(value) and value > 0.0
-
-
-def _finite(value: float | None) -> bool:
-    return value is not None and math.isfinite(value)
 
 
 def _validate_config(config: ScanConfig) -> tuple[int, ...]:
@@ -81,86 +79,69 @@ def _validate_config(config: ScanConfig) -> tuple[int, ...]:
     return horizons
 
 
-def _index_bars(bars: Sequence[Bar]) -> tuple[list[Bar], dict[int, int]]:
-    ordered = sorted(bars, key=lambda b: b.timestamp_ms)
-    ts_map: dict[int, int] = {}
-    for idx, bar in enumerate(ordered):
-        if bar.timestamp_ms in ts_map:
-            raise ValueError(f"duplicate bar timestamp: {bar.timestamp_ms}")
-        ts_map[bar.timestamp_ms] = idx
-    return ordered, ts_map
-
-
-def _forward_outcome(
-    bars: Sequence[Bar], ts_map: dict[int, int], idx: int, horizon: int
-) -> _Outcome | None:
-    entry = bars[idx]
-    if not _finite_positive(entry.close):
-        return None
-    entry_close = float(entry.close)
-    highs: list[float] = []
-    lows: list[float] = []
-    exit_close: float | None = None
+def _outcome_arrays(columns: ColumnarBars, horizon: int) -> dict[str, np.ndarray]:
+    """Precompute forward outcomes for every bar at one horizon."""
+    n = len(columns)
+    if n == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return {
+            "valid": np.empty(0, dtype=bool),
+            "gross_long": empty,
+            "long_mfe": empty,
+            "long_mae": empty,
+            "short_mfe": empty,
+            "short_mae": empty,
+        }
+    ts = columns.timestamps
+    close = columns.close
+    high = columns.high
+    low = columns.low
+    valid = np.isfinite(close) & (close > 0.0)
+    max_high = np.full(n, -np.inf, dtype=np.float64)
+    min_low = np.full(n, np.inf, dtype=np.float64)
+    exit_close = np.full(n, np.nan, dtype=np.float64)
     for k in range(1, horizon + 1):
-        f_idx = ts_map.get(entry.timestamp_ms + k * BAR_MS)
-        if f_idx is None:
-            return None
-        f_bar = bars[f_idx]
-        if not (_finite_positive(f_bar.close) and _finite(f_bar.high) and _finite(f_bar.low)):
-            return None
-        highs.append(float(f_bar.high))
-        lows.append(float(f_bar.low))
+        target = ts + k * BAR_MS
+        j = np.searchsorted(ts, target)
+        in_bounds = j < n
+        j_clip = np.minimum(j, n - 1)
+        ok = in_bounds & (ts[j_clip] == target)
+        f_close = close[j_clip]
+        f_high = high[j_clip]
+        f_low = low[j_clip]
+        ok = ok & np.isfinite(f_close) & (f_close > 0.0)
+        ok = ok & np.isfinite(f_high) & np.isfinite(f_low)
+        valid = valid & ok
+        max_high = np.where(ok, np.maximum(max_high, f_high), max_high)
+        min_low = np.where(ok, np.minimum(min_low, f_low), min_low)
         if k == horizon:
-            exit_close = float(f_bar.close)
-    assert exit_close is not None
-    max_high = max(highs)
-    min_low = min(lows)
-    gross_long = (exit_close / entry_close - 1.0) * 10_000.0
-    gross_short = -gross_long
-    long_mfe = (max_high / entry_close - 1.0) * 10_000.0
-    long_mae = (min_low / entry_close - 1.0) * 10_000.0
-    short_mfe = (1.0 - min_low / entry_close) * 10_000.0
-    short_mae = (1.0 - max_high / entry_close) * 10_000.0
+            exit_close = np.where(ok, f_close, exit_close)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gross_long = np.where(valid, (exit_close / close - 1.0) * 10_000.0, np.nan)
+        long_mfe = np.where(valid, (max_high / close - 1.0) * 10_000.0, np.nan)
+        long_mae = np.where(valid, (min_low / close - 1.0) * 10_000.0, np.nan)
+        short_mfe = np.where(valid, (1.0 - min_low / close) * 10_000.0, np.nan)
+        short_mae = np.where(valid, (1.0 - max_high / close) * 10_000.0, np.nan)
+    return {
+        "valid": valid,
+        "gross_long": gross_long,
+        "long_mfe": long_mfe,
+        "long_mae": long_mae,
+        "short_mfe": short_mfe,
+        "short_mae": short_mae,
+    }
+
+
+def _outcome_at(outcomes: dict[str, np.ndarray], idx: int) -> _Outcome:
+    gross_long = float(outcomes["gross_long"][idx])
     return _Outcome(
         gross_long_bps=gross_long,
-        long_mfe_bps=long_mfe,
-        long_mae_bps=long_mae,
-        gross_short_bps=gross_short,
-        short_mfe_bps=short_mfe,
-        short_mae_bps=short_mae,
+        long_mfe_bps=float(outcomes["long_mfe"][idx]),
+        long_mae_bps=float(outcomes["long_mae"][idx]),
+        gross_short_bps=-gross_long,
+        short_mfe_bps=float(outcomes["short_mfe"][idx]),
+        short_mae_bps=float(outcomes["short_mae"][idx]),
     )
-
-
-def _window_indices(
-    bars: Sequence[Bar], window_from: str, window_to: str
-) -> list[int]:
-    return [
-        idx
-        for idx, bar in enumerate(bars)
-        if window_from <= bar.day <= window_to
-    ]
-
-
-def _select_events(
-    bars: Sequence[Bar],
-    ts_map: dict[int, int],
-    window_indices: Sequence[int],
-    condition: Condition,
-    horizon: int,
-) -> list[tuple[Bar, _Outcome]]:
-    events: list[tuple[Bar, _Outcome]] = []
-    last_signal_idx: int | None = None
-    for idx in window_indices:
-        bar = bars[idx]
-        if not condition_holds(condition, bar):
-            continue
-        if last_signal_idx is not None and idx < last_signal_idx + horizon:
-            continue
-        last_signal_idx = idx
-        outcome = _forward_outcome(bars, ts_map, idx, horizon)
-        if outcome is not None:
-            events.append((bar, outcome))
-    return events
 
 
 def _side_values(outcome: _Outcome, side: str) -> tuple[float, float, float]:
@@ -171,23 +152,48 @@ def _side_values(outcome: _Outcome, side: str) -> tuple[float, float, float]:
     raise ValueError(f"unknown side: {side!r}")
 
 
-def _baseline_means(
-    bars: Sequence[Bar],
-    ts_map: dict[int, int],
-    window_indices: Sequence[int],
+def _select_events_columns(
+    columns: ColumnarBars,
+    outcomes: dict[str, np.ndarray],
+    indices: np.ndarray,
+    condition: Condition,
+    horizon: int,
+) -> list[tuple[str, _Outcome]]:
+    mask = condition_mask(columns, condition)
+    candidates = indices[mask[indices]]
+    valid = outcomes["valid"]
+    events: list[tuple[str, _Outcome]] = []
+    last_signal_idx: int | None = None
+    for idx in candidates.tolist():
+        if last_signal_idx is not None and idx < last_signal_idx + horizon:
+            continue
+        last_signal_idx = idx
+        if not bool(valid[idx]):
+            continue
+        day = columns.day_names[int(columns.day_codes[idx])]
+        events.append((day, _outcome_at(outcomes, idx)))
+    return events
+
+
+def _baseline_means_columns(
+    columns: ColumnarBars,
+    outcomes_by_horizon: dict[int, dict[str, np.ndarray]],
+    indices: np.ndarray,
     horizons: Sequence[int],
     cost_bps: float,
 ) -> dict[tuple[int, str], float | None]:
     out: dict[tuple[int, str], float | None] = {}
     for horizon in horizons:
+        outcomes = outcomes_by_horizon[horizon]
+        valid = outcomes["valid"]
+        gross_long = outcomes["gross_long"]
         nets: dict[str, list[float]] = {side: [] for side in SIDES}
-        for idx in window_indices:
-            outcome = _forward_outcome(bars, ts_map, idx, horizon)
-            if outcome is None:
+        for idx in indices.tolist():
+            if not bool(valid[idx]):
                 continue
-            for side in SIDES:
-                gross, _, _ = _side_values(outcome, side)
-                nets[side].append(gross - cost_bps)
+            gross = float(gross_long[idx])
+            nets["LONG"].append(gross - cost_bps)
+            nets["SHORT"].append(-gross - cost_bps)
         for side in SIDES:
             vals = nets[side]
             out[(horizon, side)] = float(np.mean(vals)) if vals else None
@@ -206,14 +212,22 @@ def baseline_mean_net_bps(
     """Unconditional baseline mean net bps over all valid bars in the window."""
     if side not in SIDES:
         raise ValueError(f"unknown side: {side!r}")
-    ordered, ts_map = _index_bars(bars)
-    window = _window_indices(ordered, window_from, window_to)
-    means = _baseline_means(ordered, ts_map, window, (horizon,), float(cost_bps))
+    columns = columnar_from_bars(
+        bars, design_from=window_from, design_to=window_to
+    )
+    outcomes = _outcome_arrays(columns, horizon)
+    means = _baseline_means_columns(
+        columns,
+        {horizon: outcomes},
+        window_indices(columns, window_from, window_to),
+        (horizon,),
+        float(cost_bps),
+    )
     return means[(horizon, side)]
 
 
 def _window_stats(
-    events: Sequence[tuple[Bar, _Outcome]],
+    events: Sequence[tuple[str, _Outcome]],
     side: str,
     *,
     cost_bps: float,
@@ -240,14 +254,14 @@ def _window_stats(
     mfe_vals: list[float] = []
     mae_vals: list[float] = []
     by_day: dict[str, list[float]] = defaultdict(list)
-    for bar, outcome in events:
+    for day, outcome in events:
         gross, mfe, mae = _side_values(outcome, side)
         net = gross - cost_bps
         gross_vals.append(gross)
         net_vals.append(net)
         mfe_vals.append(mfe)
         mae_vals.append(mae)
-        by_day[bar.day].append(net)
+        by_day[day].append(net)
     mean_gross = float(np.mean(gross_vals))
     mean_net = float(np.mean(net_vals))
     hits = sum(1 for v in net_vals if v > 0.0)
@@ -315,39 +329,44 @@ class _PendingRow:
     design_lift: float
 
 
-def run_scan_from_bars(
-    design_bars: Sequence[Bar],
-    holdout_bars: Sequence[Bar],
+def run_scan_from_columns(
+    columns: ColumnarBars,
     config: ScanConfig,
     conditions: Sequence[Condition] | None = None,
 ) -> ScanResult:
-    """Run design + holdout evaluation over preloaded bars.
-
-    Conditions are built (or taken as-is) from the design window only and kept
-    frozen for the holdout window.
-    """
+    """Run design + holdout evaluation over compact columns."""
     horizons = _validate_config(config)
-    all_bars, ts_map = _index_bars(list(design_bars) + list(holdout_bars))
-    design_indices = _window_indices(all_bars, config.design_from, config.design_to)
-    holdout_indices = _window_indices(all_bars, config.holdout_from, config.holdout_to)
+    design_indices = window_indices(columns, config.design_from, config.design_to)
+    holdout_indices = window_indices(columns, config.holdout_from, config.holdout_to)
 
     if conditions is None:
-        design_window_bars = [all_bars[idx] for idx in design_indices]
-        conditions = build_conditions(design_window_bars, min_n=config.min_n)
+        conditions = build_conditions_from_columns(
+            columns,
+            design_from=config.design_from,
+            design_to=config.design_to,
+            min_n=config.min_n,
+        )
     frozen_conditions = sorted(conditions, key=condition_sort_key)
 
-    design_baselines = _baseline_means(
-        all_bars, ts_map, design_indices, horizons, config.cost_bps
+    outcomes_by_horizon = {
+        horizon: _outcome_arrays(columns, horizon) for horizon in horizons
+    }
+    design_baselines = _baseline_means_columns(
+        columns, outcomes_by_horizon, design_indices, horizons, config.cost_bps
     )
-    holdout_baselines = _baseline_means(
-        all_bars, ts_map, holdout_indices, horizons, config.cost_bps
+    holdout_baselines = _baseline_means_columns(
+        columns, outcomes_by_horizon, holdout_indices, horizons, config.cost_bps
     )
 
     pending: list[_PendingRow] = []
     for condition in frozen_conditions:
         for horizon in horizons:
-            design_events = _select_events(
-                all_bars, ts_map, design_indices, condition, horizon
+            design_events = _select_events_columns(
+                columns,
+                outcomes_by_horizon[horizon],
+                design_indices,
+                condition,
+                horizon,
             )
             if len(design_events) < config.min_n:
                 continue
@@ -380,8 +399,7 @@ def run_scan_from_bars(
     bh_threshold = bh_critical_p(p_values, q=config.bh_q) if pending else None
     q_by_index = {i: q_values[i] for i in range(len(q_values))}
 
-    # Cache holdout events per (condition, horizon) to avoid recomputing per side.
-    holdout_cache: dict[tuple[int, int], list[tuple[Bar, _Outcome]]] = {}
+    holdout_cache: dict[tuple[int, int], list[tuple[str, _Outcome]]] = {}
     rows: list[ScanRow] = []
     for i, item in enumerate(pending):
         q_value = float(q_by_index[i])
@@ -389,8 +407,12 @@ def run_scan_from_bars(
         cond = item.condition
         cache_key = (id(cond), item.horizon)
         if cache_key not in holdout_cache:
-            holdout_cache[cache_key] = _select_events(
-                all_bars, ts_map, holdout_indices, cond, item.horizon
+            holdout_cache[cache_key] = _select_events_columns(
+                columns,
+                outcomes_by_horizon[item.horizon],
+                holdout_indices,
+                cond,
+                item.horizon,
             )
         holdout_events = holdout_cache[cache_key]
         holdout_stats = _window_stats(
@@ -401,7 +423,11 @@ def run_scan_from_bars(
             seed=config.seed,
         )
         holdout_baseline = holdout_baselines[(item.horizon, item.side)]
-        if holdout_stats.n > 0 and holdout_stats.mean_net_bps is not None and holdout_baseline is not None:
+        if (
+            holdout_stats.n > 0
+            and holdout_stats.mean_net_bps is not None
+            and holdout_baseline is not None
+        ):
             holdout_lift = float(holdout_stats.mean_net_bps) - float(holdout_baseline)
         else:
             holdout_lift = None
@@ -457,7 +483,10 @@ def run_scan_from_bars(
     rows.sort(key=_row_sort_key)
     survivors_sorted = sorted(
         [r for r in rows if r.survivor],
-        key=lambda r: (-(r.holdout_mean_net_bps if r.holdout_mean_net_bps is not None else -math.inf), _row_sort_key(r)),
+        key=lambda r: (
+            -(r.holdout_mean_net_bps if r.holdout_mean_net_bps is not None else -math.inf),
+            _row_sort_key(r),
+        ),
     )
     rank_by_key: dict[tuple[Any, ...], int] = {}
     for rank, row in enumerate(survivors_sorted, start=1):
@@ -472,3 +501,19 @@ def run_scan_from_bars(
         bh_q=config.bh_q,
         bh_p_threshold=bh_threshold,
     )
+
+
+def run_scan_from_bars(
+    design_bars: Sequence[Bar],
+    holdout_bars: Sequence[Bar],
+    config: ScanConfig,
+    conditions: Sequence[Condition] | None = None,
+) -> ScanResult:
+    """In-memory compatibility path: convert bars to columns and evaluate."""
+    _validate_config(config)
+    columns = columnar_from_bars(
+        list(design_bars) + list(holdout_bars),
+        design_from=config.design_from,
+        design_to=config.design_to,
+    )
+    return run_scan_from_columns(columns, config, conditions=conditions)

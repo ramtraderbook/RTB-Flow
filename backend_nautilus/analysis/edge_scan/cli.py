@@ -12,9 +12,9 @@ from backend_nautilus.analysis.edge_scan.models import ScanConfig
 from backend_nautilus.analysis.edge_scan.report import write_outputs
 from backend_nautilus.analysis.edge_scan.source import (
     CacheCoverageError,
-    check_cache_coverage,
-    fill_missing_ohlc_from_klines,
-    load_bars_from_cache,
+    CacheDayLoadError,
+    fill_missing_ohlc_from_klines_columns,
+    stream_compact_bars,
 )
 from backend_nautilus.backtest.cache import CACHE_DIR_DEFAULT
 
@@ -121,37 +121,28 @@ def cli_main(
             return 2
 
     cache_dir = Path(args.cache_dir)
-    design_cov = check_cache_coverage(
-        context, date_from=config.design_from, date_to=config.design_to, cache_dir=cache_dir
-    )
-    holdout_cov = check_cache_coverage(
-        context, date_from=config.holdout_from, date_to=config.holdout_to, cache_dir=cache_dir
-    )
-    uncovered = sorted(set(design_cov.uncovered) | set(holdout_cov.uncovered))
-    if uncovered:
-        print(
-            "edge_scan: no cache coverage for requested window(s): "
-            f"code_hash={context.code_hash} cache_dir={cache_dir} "
-            f"design={config.design_from}..{config.design_to} "
-            f"covered={design_cov.covered_count}/{design_cov.total_count} "
-            f"holdout={config.holdout_from}..{config.holdout_to} "
-            f"covered={holdout_cov.covered_count}/{holdout_cov.total_count} "
-            f"uncovered_dates={uncovered}",
-            file=sys.stderr,
-        )
-        return 2
-
-    load_dates = sorted(set(design_cov.covered) | set(holdout_cov.covered))
     try:
-        bars = load_bars_from_cache(context, dates=load_dates, cache_dir=cache_dir)
-        bars = fill_missing_ohlc_from_klines(bars, args.data_dir, symbol=args.symbol)
+        columns, design_cov, holdout_cov = stream_compact_bars(
+            context,
+            design_from=config.design_from,
+            design_to=config.design_to,
+            holdout_from=config.holdout_from,
+            holdout_to=config.holdout_to,
+            cache_dir=cache_dir,
+        )
+        columns = fill_missing_ohlc_from_klines_columns(
+            columns, args.data_dir, symbol=args.symbol
+        )
+    except CacheDayLoadError as exc:
+        print(f"edge_scan: {exc}", file=sys.stderr)
+        return 2
     except CacheCoverageError as exc:
         print(f"edge_scan: {exc}", file=sys.stderr)
         return 2
 
-    from backend_nautilus.analysis.edge_scan.engine import run_scan_from_bars
+    from backend_nautilus.analysis.edge_scan.engine import run_scan_from_columns
 
-    result = run_scan_from_bars(bars, [], config)
+    result = run_scan_from_columns(columns, config)
 
     metadata = {
         "code_hash": context.code_hash,

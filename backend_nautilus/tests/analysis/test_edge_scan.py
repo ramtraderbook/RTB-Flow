@@ -23,8 +23,11 @@ from backend_nautilus.analysis.edge_scan import (
     cli_main,
     fill_missing_ohlc_from_klines,
     is_survivor,
+    load_bars_from_cache,
     render_csv,
     run_scan_from_bars,
+    run_scan_from_columns,
+    stream_compact_bars,
     wilson_interval,
 )
 
@@ -514,6 +517,169 @@ def test_render_csv_is_byte_deterministic():
     header = c1.splitlines()[0].split(",")
     assert "design_n" in header and "holdout_mean_net_bps" in header
     assert "survivor" in header and "holdout_rank" in header
+
+
+def test_stream_compact_bars_drops_containers_and_excluded_families(tmp_path):
+    cache_dir = tmp_path / "cache"
+    ctx = _fake_context()
+    days = {}
+    for day, base in (("2026-01-01", 1), ("2026-01-02", 2)):
+        y, m, d = (int(p) for p in day.split("-"))
+        snaps = []
+        for i in range(6):
+            vals = _values_for_cache(
+                100.0 + i,
+                101.0 + i,
+                99.0 + i,
+                numeric_key=float(i + base),
+                flag_key=bool(i % 2 == 0),
+                str_key="A" if i < 3 else "B",
+                container_key=[1, 2],
+                oi_value=float(i),
+                liq_value=float(i),
+                net_ls_ratio=float(i),
+            )
+            snaps.append((_ts(y, m, d, i), vals))
+        days[day] = snaps
+    _write_cache_days(cache_dir, ctx, days)
+
+    columns, design_cov, holdout_cov = stream_compact_bars(
+        ctx,
+        design_from="2026-01-01",
+        design_to="2026-01-01",
+        holdout_from="2026-01-02",
+        holdout_to="2026-01-02",
+        cache_dir=cache_dir,
+    )
+    assert design_cov.covered_count == 1
+    assert holdout_cov.covered_count == 1
+    assert len(columns) == 12
+    assert columns.numeric["numeric_key"].dtype == np.float64
+    assert columns.boolean["flag_key"].dtype == np.int8
+    codes, categories = columns.categorical["str_key"]
+    assert codes.dtype == np.int32
+    assert categories == ("A", "B")
+    for dropped in ("container_key", "oi_value", "liq_value", "net_ls_ratio"):
+        assert dropped not in columns.key_kinds
+
+
+def test_stream_keeps_key_with_all_missing_design_day(tmp_path):
+    from backend_nautilus.analysis.edge_scan.columns import build_conditions_from_columns
+
+    cache_dir = tmp_path / "cache"
+    ctx = _fake_context()
+    days = {}
+    for day, missing in (("2026-01-01", False), ("2026-01-02", True)):
+        y, m, d = (int(p) for p in day.split("-"))
+        snaps = []
+        for i in range(6):
+            vals = _values_for_cache(
+                100.0 + i,
+                101.0 + i,
+                99.0 + i,
+                daily_key=None if missing else float(i + 1),
+            )
+            snaps.append((_ts(y, m, d, i), vals))
+        days[day] = snaps
+    _write_cache_days(cache_dir, ctx, days)
+    columns, _, _ = stream_compact_bars(
+        ctx,
+        design_from="2026-01-01",
+        design_to="2026-01-02",
+        holdout_from="2026-01-02",
+        holdout_to="2026-01-02",
+        cache_dir=cache_dir,
+    )
+    assert "daily_key" in columns.key_kinds
+    conditions = build_conditions_from_columns(
+        columns, design_from="2026-01-01", design_to="2026-01-02", min_n=1
+    )
+    assert any(c.key == "daily_key" for c in conditions)
+
+
+def test_streamed_path_matches_in_memory_csv(tmp_path):
+    cache_dir = tmp_path / "cache"
+    ctx = _fake_context()
+    days = _synthetic_cache_days()
+    _write_cache_days(cache_dir, ctx, days)
+    cfg = ScanConfig(
+        design_from="2026-01-01",
+        design_to="2026-01-02",
+        holdout_from="2026-01-03",
+        holdout_to="2026-01-04",
+        horizons=(3,),
+        cost_bps=13.0,
+        min_n=3,
+        bootstrap_resamples=100,
+    )
+
+    bars = load_bars_from_cache(ctx, dates=sorted(days), cache_dir=cache_dir)
+    in_memory = run_scan_from_bars(bars, [], cfg)
+    columns, design_cov, holdout_cov = stream_compact_bars(
+        ctx,
+        design_from=cfg.design_from,
+        design_to=cfg.design_to,
+        holdout_from=cfg.holdout_from,
+        holdout_to=cfg.holdout_to,
+        cache_dir=cache_dir,
+    )
+    assert design_cov.covered_count == 2 and holdout_cov.covered_count == 2
+    streamed = run_scan_from_columns(columns, cfg)
+    expected_csv = render_csv(in_memory.rows)
+    assert render_csv(streamed.rows) == expected_csv
+
+    out = tmp_path / "cli_out"
+    rc = cli_main(
+        [
+            "--design-from", cfg.design_from,
+            "--design-to", cfg.design_to,
+            "--holdout-from", cfg.holdout_from,
+            "--holdout-to", cfg.holdout_to,
+            "--horizons", "3",
+            "--cost-bps", "13",
+            "--min-n", "3",
+            "--bootstrap-resamples", "100",
+            "--cache-dir", str(cache_dir),
+            "--out", str(out),
+        ],
+        context_resolver=lambda: ctx,
+    )
+    assert rc == 0
+    assert (out / "conditions.csv").read_text(encoding="utf-8") == expected_csv
+
+
+def test_cli_hard_errors_on_covered_day_load_exception(tmp_path, capsys, monkeypatch):
+    from backend_nautilus.backtest.cache import CacheStorage
+
+    cache_dir = tmp_path / "cache"
+    ctx = _fake_context()
+    _write_cache_days(cache_dir, ctx, _synthetic_cache_days())
+    real_load_strict = CacheStorage.load_strict
+
+    def boom(self, key):
+        if key.date == "2026-01-02":
+            raise MemoryError("simulated out-of-memory")
+        return real_load_strict(self, key)
+
+    monkeypatch.setattr(CacheStorage, "load_strict", boom)
+    rc = cli_main(
+        [
+            "--design-from", "2026-01-01",
+            "--design-to", "2026-01-02",
+            "--holdout-from", "2026-01-03",
+            "--holdout-to", "2026-01-04",
+            "--horizons", "3",
+            "--min-n", "3",
+            "--cache-dir", str(cache_dir),
+            "--out", str(tmp_path / "out"),
+        ],
+        context_resolver=lambda: ctx,
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "MemoryError while loading 2026-01-02" in captured.err
+    assert "no cache coverage" not in captured.err.lower()
+    assert "corrupt" not in captured.err.lower()
 
 
 def test_cli_synthetic_cache_success_readonly_and_byte_identical(tmp_path, capsys):

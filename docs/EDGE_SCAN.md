@@ -62,6 +62,24 @@ message (it never creates or rebuilds the cache directory).
   `SUMMARY.md` (survivors, family size, BH threshold, windows, code_hash,
   coverage).
 
+## Memory-bounded streaming and load errors
+
+- Cache days are streamed one at a time; each day is reduced to compact
+  columnar arrays (timestamps, OHLC, scalar numeric/bool/string values only),
+  dropping container values and excluded families immediately. Design days are
+  loaded first and define the candidate keys; holdout-only days keep only those
+  keys. The raw `DayCache` snapshots are released after each day. A 299-day wide
+  run (design 2026-01-01..2026-06-19, holdout 2026-06-20..2026-10-26, horizons
+  12/48/96) measured ~2.9 GB peak RSS on this Windows host.
+- Days are loaded through `CacheStorage.load_strict()`, so the real exception
+  is visible. Missing/stale/dead days remain coverage gaps (exit 2 with the
+  uncovered dates), but any other failure for a day (for example `MemoryError`)
+  exits 2 with an explicit error naming the day and exception type
+  (`MemoryError while loading YYYY-MM-DD`), never mislabeled as “corrupt” or
+  “no cache coverage”. The cache itself is never modified.
+- The streamed path is verified byte-identical to the in-memory path on
+  synthetic fixtures (`conditions.csv` equality test).
+
 ## Forward prices and limitations
 
 - Primary forward OHLC source is the snapshot itself (`ohlcv_5m_close`,

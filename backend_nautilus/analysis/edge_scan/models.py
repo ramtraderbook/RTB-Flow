@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
+
 
 @dataclass(frozen=True)
 class Bar:
@@ -25,6 +27,36 @@ class Condition:
     kind: str  # numeric | boolean | categorical
     op: str  # <= | >= | ==
     threshold: Any
+
+
+@dataclass
+class ColumnarBars:
+    """Compact columnar representation of 5m bars for memory-bounded scans.
+
+    Numeric values are float64 with NaN for missing/non-finite; booleans and
+    categorical codes are int8/int32 with -1 for missing. Containers and
+    excluded families never enter this representation.
+    """
+
+    timestamps: np.ndarray
+    day_codes: np.ndarray
+    day_names: tuple[str, ...]
+    close: np.ndarray
+    high: np.ndarray
+    low: np.ndarray
+    numeric: dict[str, np.ndarray] = field(default_factory=dict)
+    boolean: dict[str, np.ndarray] = field(default_factory=dict)
+    categorical: dict[str, tuple[np.ndarray, tuple[str, ...]]] = field(default_factory=dict)
+    key_kinds: dict[str, str] = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        return int(self.timestamps.shape[0])
+
+    def day_code(self, day: str) -> int | None:
+        try:
+            return self.day_names.index(day)
+        except ValueError:
+            return None
 
 
 @dataclass(frozen=True)

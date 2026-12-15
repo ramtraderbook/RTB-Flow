@@ -17,10 +17,12 @@ from backend_nautilus.analysis.edge_scan.engine import (
     baseline_mean_net_bps,
     is_survivor,
     run_scan_from_bars,
+    run_scan_from_columns,
 )
 from backend_nautilus.analysis.edge_scan.models import (
     Bar,
     BootstrapCI,
+    ColumnarBars,
     Condition,
     ScanConfig,
     ScanResult,
@@ -36,10 +38,13 @@ from backend_nautilus.analysis.edge_scan.report import (
 )
 from backend_nautilus.analysis.edge_scan.source import (
     CacheCoverageError,
+    CacheDayLoadError,
     WindowCoverage,
     check_cache_coverage,
     fill_missing_ohlc_from_klines,
+    fill_missing_ohlc_from_klines_columns,
     load_bars_from_cache,
+    stream_compact_bars,
 )
 from backend_nautilus.analysis.edge_scan.stats import (
     benjamini_hochberg,
@@ -53,6 +58,8 @@ __all__ = [
     "BootstrapCI",
     "CSV_COLUMNS",
     "CacheCoverageError",
+    "CacheDayLoadError",
+    "ColumnarBars",
     "Condition",
     "ScanConfig",
     "ScanResult",
@@ -70,12 +77,15 @@ __all__ = [
     "condition_holds",
     "condition_sort_key",
     "fill_missing_ohlc_from_klines",
+    "fill_missing_ohlc_from_klines_columns",
     "format_scalar",
     "is_survivor",
     "load_bars_from_cache",
     "render_csv",
     "render_summary",
     "run_scan_from_bars",
+    "run_scan_from_columns",
+    "stream_compact_bars",
     "wilson_interval",
     "write_outputs",
 ]
