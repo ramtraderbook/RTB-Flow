@@ -23,11 +23,18 @@ from backend_nautilus.analysis.edge_scan.models import (
     Bar,
     ColumnarBars,
     Condition,
+    RegimeAssignment,
+    RegimeBarCount,
+    RegimeBaselineRow,
     ScanConfig,
     ScanResult,
     ScanRow,
     SurvivorEvidence,
     WindowStats,
+)
+from backend_nautilus.analysis.edge_scan.regimes import (
+    build_key_regime_assignment,
+    build_trend_regime_assignment,
 )
 from backend_nautilus.analysis.edge_scan.stats import (
     benjamini_hochberg,
@@ -76,6 +83,16 @@ def _validate_config(config: ScanConfig) -> tuple[int, ...]:
         raise ValueError("bootstrap_resamples must be an integer >= 1")
     if not isinstance(config.seed, int):
         raise ValueError("seed must be an integer")
+    if config.regime not in (None, "trend"):
+        raise ValueError(f"unsupported regime mode: {config.regime!r}")
+    if config.regime is not None and config.regime_key is not None:
+        raise ValueError("--regime and --regime-key are mutually exclusive")
+    if config.regime_key is not None and not isinstance(config.regime_key, str):
+        raise ValueError("regime_key must be a string")
+    if config.regime_key is not None and config.regime_key == "":
+        raise ValueError("regime_key must not be empty")
+    if not math.isfinite(config.regime_lookback_days) or config.regime_lookback_days <= 0.0:
+        raise ValueError("regime_lookback_days must be a finite number > 0")
     return horizons
 
 
@@ -310,13 +327,16 @@ def is_survivor(evidence: SurvivorEvidence, min_n: int) -> bool:
 
 
 def _row_sort_key(row: ScanRow) -> tuple[Any, ...]:
-    return (
+    base = (
         condition_sort_key(
             Condition(key=row.key, kind=row.kind, op=row.op, threshold=row.threshold)
         ),
         row.horizon,
         0 if row.side == "LONG" else 1,
     )
+    if row.regime is None:
+        return base
+    return base + (row.regime,)
 
 
 @dataclass(frozen=True)
@@ -327,6 +347,251 @@ class _PendingRow:
     design: WindowStats
     design_baseline: float
     design_lift: float
+    regime: str | None = None
+
+
+def _run_scan_with_regimes(
+    columns: ColumnarBars,
+    config: ScanConfig,
+    horizons: Sequence[int],
+    frozen_conditions: Sequence[Condition],
+    design_indices: np.ndarray,
+    holdout_indices: np.ndarray,
+    outcomes_by_horizon: dict[int, dict[str, np.ndarray]],
+) -> ScanResult:
+    if config.regime == "trend":
+        assignment: RegimeAssignment = build_trend_regime_assignment(
+            columns,
+            design_from=config.design_from,
+            design_to=config.design_to,
+            lookback_days=config.regime_lookback_days,
+        )
+    elif config.regime_key is not None:
+        assignment = build_key_regime_assignment(columns, key=config.regime_key)
+    else:
+        raise ValueError("regime mode not configured")
+
+    none_mask = assignment.none_mask
+    none_design = int(none_mask[design_indices].sum()) if design_indices.size else 0
+    none_holdout = int(none_mask[holdout_indices].sum()) if holdout_indices.size else 0
+    regime_labels = list(assignment.regimes)
+
+    regime_design_indices: dict[str, np.ndarray] = {}
+    regime_holdout_indices: dict[str, np.ndarray] = {}
+    regime_counts: list[RegimeBarCount] = []
+    for regime in regime_labels:
+        rmask = assignment.labels == regime
+        d_idx = design_indices[rmask[design_indices]]
+        h_idx = holdout_indices[rmask[holdout_indices]]
+        regime_design_indices[regime] = d_idx
+        regime_holdout_indices[regime] = h_idx
+        regime_counts.append(
+            RegimeBarCount(
+                regime=regime,
+                design_bars=int(len(d_idx)),
+                holdout_bars=int(len(h_idx)),
+            )
+        )
+
+    regime_design_baselines: dict[str, dict[tuple[int, str], float | None]] = {}
+    regime_holdout_baselines: dict[str, dict[tuple[int, str], float | None]] = {}
+    regime_baseline_rows: list[RegimeBaselineRow] = []
+    for regime in regime_labels:
+        d_idx = regime_design_indices[regime]
+        h_idx = regime_holdout_indices[regime]
+        db = _baseline_means_columns(
+            columns, outcomes_by_horizon, d_idx, horizons, config.cost_bps
+        )
+        hb = _baseline_means_columns(
+            columns, outcomes_by_horizon, h_idx, horizons, config.cost_bps
+        )
+        regime_design_baselines[regime] = db
+        regime_holdout_baselines[regime] = hb
+        for horizon in horizons:
+            valid = outcomes_by_horizon[horizon]["valid"]
+            valid_design = int(valid[d_idx].sum()) if d_idx.size else 0
+            valid_holdout = int(valid[h_idx].sum()) if h_idx.size else 0
+            for side in SIDES:
+                regime_baseline_rows.append(
+                    RegimeBaselineRow(
+                        regime=regime,
+                        window="design",
+                        horizon=horizon,
+                        side=side,
+                        valid_bars=valid_design,
+                        baseline_mean_net_bps=db[(horizon, side)],
+                    )
+                )
+                regime_baseline_rows.append(
+                    RegimeBaselineRow(
+                        regime=regime,
+                        window="holdout",
+                        horizon=horizon,
+                        side=side,
+                        valid_bars=valid_holdout,
+                        baseline_mean_net_bps=hb[(horizon, side)],
+                    )
+                )
+
+    pending: list[_PendingRow] = []
+    for condition in frozen_conditions:
+        for horizon in horizons:
+            for regime in regime_labels:
+                d_idx = regime_design_indices[regime]
+                if d_idx.size == 0:
+                    continue
+                design_events = _select_events_columns(
+                    columns,
+                    outcomes_by_horizon[horizon],
+                    d_idx,
+                    condition,
+                    horizon,
+                )
+                if len(design_events) < config.min_n:
+                    continue
+                for side in SIDES:
+                    design_stats = _window_stats(
+                        design_events,
+                        side,
+                        cost_bps=config.cost_bps,
+                        resamples=config.bootstrap_resamples,
+                        seed=config.seed,
+                    )
+                    baseline = regime_design_baselines[regime][(horizon, side)]
+                    assert baseline is not None
+                    pending.append(
+                        _PendingRow(
+                            condition=condition,
+                            horizon=horizon,
+                            side=side,
+                            design=design_stats,
+                            design_baseline=float(baseline),
+                            design_lift=float(design_stats.mean_net_bps) - float(baseline),
+                            regime=regime,
+                        )
+                    )
+
+    p_values = [
+        float(item.design.p_value) if item.design.p_value is not None else 1.0
+        for item in pending
+    ]
+    q_values = benjamini_hochberg(p_values, q=config.bh_q) if pending else []
+    bh_threshold = bh_critical_p(p_values, q=config.bh_q) if pending else None
+    q_by_index = {i: q_values[i] for i in range(len(q_values))}
+
+    holdout_cache: dict[tuple[int, int, str], list[tuple[str, _Outcome]]] = {}
+    rows: list[ScanRow] = []
+    for i, item in enumerate(pending):
+        q_value = float(q_by_index[i])
+        bh_sig = q_value <= config.bh_q
+        cond = item.condition
+        regime = item.regime
+        assert regime is not None
+        cache_key = (id(cond), item.horizon, regime)
+        if cache_key not in holdout_cache:
+            holdout_cache[cache_key] = _select_events_columns(
+                columns,
+                outcomes_by_horizon[item.horizon],
+                regime_holdout_indices[regime],
+                cond,
+                item.horizon,
+            )
+        holdout_events = holdout_cache[cache_key]
+        holdout_stats = _window_stats(
+            holdout_events,
+            item.side,
+            cost_bps=config.cost_bps,
+            resamples=config.bootstrap_resamples,
+            seed=config.seed,
+        )
+        holdout_baseline = regime_holdout_baselines[regime][(item.horizon, item.side)]
+        if (
+            holdout_stats.n > 0
+            and holdout_stats.mean_net_bps is not None
+            and holdout_baseline is not None
+        ):
+            holdout_lift = float(holdout_stats.mean_net_bps) - float(holdout_baseline)
+        else:
+            holdout_lift = None
+        evidence = SurvivorEvidence(
+            design_bh_significant=bh_sig,
+            design_mean_net_bps=item.design.mean_net_bps,
+            design_ci_mean_low=item.design.ci_mean_low,
+            design_lift_bps=item.design_lift,
+            holdout_n=holdout_stats.n,
+            holdout_mean_net_bps=holdout_stats.mean_net_bps,
+            holdout_lift_bps=holdout_lift,
+        )
+        survivor = is_survivor(evidence, config.min_n)
+        rows.append(
+            ScanRow(
+                key=cond.key,
+                kind=cond.kind,
+                op=cond.op,
+                threshold=cond.threshold,
+                side=item.side,
+                horizon=item.horizon,
+                design_n=item.design.n,
+                design_mean_gross_bps=float(item.design.mean_gross_bps),
+                design_mean_net_bps=float(item.design.mean_net_bps),
+                design_mfe_bps=float(item.design.mfe_bps),
+                design_mae_bps=float(item.design.mae_bps),
+                design_hit_rate=float(item.design.hit_rate),
+                design_hit_ci_low=float(item.design.hit_ci_low),
+                design_hit_ci_high=float(item.design.hit_ci_high),
+                design_ci_mean_low=float(item.design.ci_mean_low),
+                design_ci_mean_high=float(item.design.ci_mean_high),
+                design_baseline_mean_net_bps=item.design_baseline,
+                design_lift_bps=item.design_lift,
+                design_p_value=float(item.design.p_value),
+                design_q_value=q_value,
+                design_bh_significant=bool(bh_sig),
+                holdout_n=holdout_stats.n,
+                holdout_mean_gross_bps=holdout_stats.mean_gross_bps,
+                holdout_mean_net_bps=holdout_stats.mean_net_bps,
+                holdout_mfe_bps=holdout_stats.mfe_bps,
+                holdout_mae_bps=holdout_stats.mae_bps,
+                holdout_hit_rate=holdout_stats.hit_rate,
+                holdout_hit_ci_low=holdout_stats.hit_ci_low,
+                holdout_hit_ci_high=holdout_stats.hit_ci_high,
+                holdout_ci_mean_low=holdout_stats.ci_mean_low,
+                holdout_ci_mean_high=holdout_stats.ci_mean_high,
+                holdout_baseline_mean_net_bps=holdout_baseline,
+                holdout_lift_bps=holdout_lift,
+                survivor=survivor,
+                regime=regime,
+            )
+        )
+
+    rows.sort(key=_row_sort_key)
+    survivors_sorted = sorted(
+        [r for r in rows if r.survivor],
+        key=lambda r: (
+            -(r.holdout_mean_net_bps if r.holdout_mean_net_bps is not None else -math.inf),
+            _row_sort_key(r),
+        ),
+    )
+    rank_by_key: dict[tuple[Any, ...], int] = {}
+    for rank, row in enumerate(survivors_sorted, start=1):
+        rank_by_key[_row_sort_key(row)] = rank
+    ranked_rows = tuple(
+        replace(row, holdout_rank=rank_by_key.get(_row_sort_key(row)))
+        for row in rows
+    )
+    return ScanResult(
+        rows=ranked_rows,
+        family_size=len(ranked_rows),
+        bh_q=config.bh_q,
+        bh_p_threshold=bh_threshold,
+        regime_mode=assignment.mode,
+        regime_key=assignment.key,
+        regime_lookback_days=assignment.lookback_days,
+        regime_thresholds=assignment.thresholds,
+        regime_bar_counts=tuple(regime_counts),
+        regime_baselines=tuple(regime_baseline_rows),
+        none_design_bars=none_design,
+        none_holdout_bars=none_holdout,
+    )
 
 
 def run_scan_from_columns(
@@ -351,6 +616,16 @@ def run_scan_from_columns(
     outcomes_by_horizon = {
         horizon: _outcome_arrays(columns, horizon) for horizon in horizons
     }
+    if config.regime is not None or config.regime_key is not None:
+        return _run_scan_with_regimes(
+            columns,
+            config,
+            horizons,
+            frozen_conditions,
+            design_indices,
+            holdout_indices,
+            outcomes_by_horizon,
+        )
     design_baselines = _baseline_means_columns(
         columns, outcomes_by_horizon, design_indices, horizons, config.cost_bps
     )

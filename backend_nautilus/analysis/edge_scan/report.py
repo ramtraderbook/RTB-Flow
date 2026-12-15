@@ -49,6 +49,10 @@ CSV_COLUMNS = (
     "holdout_rank",
 )
 
+REGIME_CSV_COLUMNS = (
+    CSV_COLUMNS[:4] + ("regime",) + CSV_COLUMNS[4:]
+)
+
 
 def _fmt(value: Any) -> str:
     if value is None:
@@ -68,12 +72,13 @@ def _fmt(value: Any) -> str:
     return str(value)
 
 
-def _row_values(row: ScanRow) -> list[str]:
+def _row_values(row: ScanRow, *, include_regime: bool = False) -> list[str]:
     mapping = {
         "key": row.key,
         "kind": row.kind,
         "op": row.op,
         "threshold": format_scalar(row.threshold),
+        "regime": row.regime,
         "side": row.side,
         "horizon_bars": row.horizon,
         "horizon_minutes": row.horizon_minutes,
@@ -107,16 +112,21 @@ def _row_values(row: ScanRow) -> list[str]:
         "survivor": row.survivor,
         "holdout_rank": row.holdout_rank,
     }
-    return [_fmt(mapping[col]) for col in CSV_COLUMNS]
+    columns = REGIME_CSV_COLUMNS if include_regime else CSV_COLUMNS
+    return [_fmt(mapping[col]) for col in columns]
 
 
-def render_csv(rows: Any) -> str:
+def render_csv(rows: Any, *, include_regime: bool | None = None) -> str:
     """Render all scan rows to deterministic CSV text (LF line endings)."""
+    row_list = list(rows)
+    if include_regime is None:
+        include_regime = any(getattr(row, "regime", None) is not None for row in row_list)
+    columns = REGIME_CSV_COLUMNS if include_regime else CSV_COLUMNS
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(CSV_COLUMNS)
-    for row in rows:
-        writer.writerow(_row_values(row))
+    writer.writerow(columns)
+    for row in row_list:
+        writer.writerow(_row_values(row, include_regime=include_regime))
     return buf.getvalue()
 
 
@@ -142,6 +152,23 @@ def render_summary(result: ScanResult, metadata: dict[str, Any]) -> str:
         f"- horizons_bars: {metadata.get('horizons', '')}",
         f"- cost_bps: {metadata.get('cost_bps', '')}",
         f"- min_n: {metadata.get('min_n', '')}",
+    ]
+    if result.regime_mode is not None:
+        lines.append(f"- regime_mode: {result.regime_mode}")
+        if result.regime_mode == "key":
+            lines.append(f"- regime_key: {result.regime_key}")
+        else:
+            lines.append(f"- regime_lookback_days: {_fmt(result.regime_lookback_days)}")
+            if result.regime_thresholds is not None:
+                lines.append(
+                    f"- regime_thresholds_bps: low={_fmt(result.regime_thresholds[0])} "
+                    f"high={_fmt(result.regime_thresholds[1])}"
+                )
+        lines.append(
+            f"- regime_none_bars: design={result.none_design_bars} "
+            f"holdout={result.none_holdout_bars}"
+        )
+    lines.extend([
         f"- family_size: {result.family_size}",
         f"- bh_q: {result.bh_q}",
         (
@@ -151,12 +178,66 @@ def render_summary(result: ScanResult, metadata: dict[str, Any]) -> str:
         ),
         f"- SURVIVOR count: {len(result.survivors)}",
         "",
-        "## Top survivors",
-        "",
-    ]
+    ])
+    if result.regime_mode is not None:
+        from collections import Counter
+
+        survivor_counts = Counter(row.regime for row in result.survivors)
+        lines.extend(
+            [
+                "## Regime summary",
+                "",
+                "| regime | design_bars | holdout_bars | survivors |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for item in result.regime_bar_counts:
+            lines.append(
+                f"| {item.regime} | {item.design_bars} | {item.holdout_bars} | "
+                f"{survivor_counts.get(item.regime, 0)} |"
+            )
+        lines.extend(
+            [
+                "",
+                "## Regime baselines",
+                "",
+                "| regime | window | horizon | side | valid_bars | baseline_mean_net_bps |",
+                "|---|---|---:|---|---:|---:|",
+            ]
+        )
+        for b in result.regime_baselines:
+            lines.append(
+                f"| {b.regime} | {b.window} | {b.horizon} | {b.side} | "
+                f"{b.valid_bars} | {_fmt(b.baseline_mean_net_bps)} |"
+            )
+        lines.extend(["", "## Top survivors", ""])
+    else:
+        lines.extend(["## Top survivors", ""])
     survivors = list(result.survivors)[:25]
     if not survivors:
         lines.append("No survivors.")
+    elif result.regime_mode is not None:
+        lines.append(
+            "| rank | regime | key | op | threshold | side | H | design_n | design_net_bps | holdout_n | holdout_net_bps | holdout_lift_bps |"
+        )
+        lines.append("|---:|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|")
+        for row in survivors:
+            lines.append(
+                "| {rank} | {regime} | {key} | {op} | {thr} | {side} | {h} | {dn} | {dnet} | {hn} | {hnet} | {hlift} |".format(
+                    rank=row.holdout_rank,
+                    regime=row.regime,
+                    key=row.key,
+                    op=row.op,
+                    thr=format_scalar(row.threshold),
+                    side=row.side,
+                    h=row.horizon,
+                    dn=row.design_n,
+                    dnet=_fmt(row.design_mean_net_bps),
+                    hn=row.holdout_n,
+                    hnet=_fmt(row.holdout_mean_net_bps),
+                    hlift=_fmt(row.holdout_lift_bps),
+                )
+            )
     else:
         lines.append(
             "| rank | key | op | threshold | side | H | design_n | design_net_bps | holdout_n | holdout_net_bps | holdout_lift_bps |"
@@ -178,19 +259,27 @@ def render_summary(result: ScanResult, metadata: dict[str, Any]) -> str:
                     hlift=_fmt(row.holdout_lift_bps),
                 )
             )
-    lines.extend(
+    scope_lines = [
+        "",
+        "## Scope and limits",
+        "",
+        "- 5m bar close-to-close outcomes only; no intrabar fills, no execution simulation, no fees/slippage beyond --cost-bps.",
+        "- Registry values come from Cribado cache snapshots (approximate/screening context), not a fresh Replay Nautilus.",
+        "- OI/liquidation/net-position families are excluded (OI history is not available before 2026-11-15).",
+        "- Thresholds are frozen on the design window; holdout evaluates the same conditions.",
+    ]
+    if result.regime_mode is not None:
+        scope_lines.append(
+            "- Regime split: causal trailing-return terciles (frozen from design) or a categorical registry key; "
+            "NONE bars are excluded from regime rows and baselines are computed within the same regime/window."
+        )
+    scope_lines.extend(
         [
-            "",
-            "## Scope and limits",
-            "",
-            "- 5m bar close-to-close outcomes only; no intrabar fills, no execution simulation, no fees/slippage beyond --cost-bps.",
-            "- Registry values come from Cribado cache snapshots (approximate/screening context), not a fresh Replay Nautilus.",
-            "- OI/liquidation/net-position families are excluded (OI history is not available before 2026-11-15).",
-            "- Thresholds are frozen on the design window; holdout evaluates the same conditions.",
             "- Results are research evidence to choose candidate conditions, never strategy approval or promotion evidence.",
             "",
         ]
     )
+    lines.extend(scope_lines)
     return "\n".join(lines)
 
 

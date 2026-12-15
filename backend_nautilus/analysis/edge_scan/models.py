@@ -60,6 +60,41 @@ class ColumnarBars:
 
 
 @dataclass(frozen=True)
+class RegimeAssignment:
+    mode: str  # trend | key
+    labels: np.ndarray  # object array; None means regime NONE
+    regimes: tuple[str, ...]
+    thresholds: tuple[float, float] | None = None
+    lookback_days: float | None = None
+    key: str | None = None
+
+    @property
+    def none_mask(self) -> np.ndarray:
+        return np.fromiter(
+            (value is None for value in self.labels),
+            dtype=bool,
+            count=len(self.labels),
+        )
+
+
+@dataclass(frozen=True)
+class RegimeBarCount:
+    regime: str
+    design_bars: int
+    holdout_bars: int
+
+
+@dataclass(frozen=True)
+class RegimeBaselineRow:
+    regime: str
+    window: str  # design | holdout
+    horizon: int
+    side: str
+    valid_bars: int
+    baseline_mean_net_bps: float | None
+
+
+@dataclass(frozen=True)
 class BootstrapCI:
     low: float
     high: float
@@ -104,6 +139,9 @@ class ScanConfig:
     bh_q: float = 0.05
     bootstrap_resamples: int = 2000
     seed: int = 12345
+    regime: str | None = None
+    regime_key: str | None = None
+    regime_lookback_days: float = 3.0
 
 
 @dataclass(frozen=True)
@@ -145,6 +183,7 @@ class ScanRow:
     holdout_lift_bps: float | None
     survivor: bool
     holdout_rank: int | None = None
+    regime: str | None = None
 
     @property
     def horizon_minutes(self) -> int:
@@ -163,6 +202,14 @@ class ScanResult:
     family_size: int
     bh_q: float
     bh_p_threshold: float | None
+    regime_mode: str | None = None
+    regime_key: str | None = None
+    regime_lookback_days: float | None = None
+    regime_thresholds: tuple[float, float] | None = None
+    regime_bar_counts: tuple[RegimeBarCount, ...] = ()
+    regime_baselines: tuple[RegimeBaselineRow, ...] = ()
+    none_design_bars: int = 0
+    none_holdout_bars: int = 0
 
     @property
     def survivors(self) -> tuple[ScanRow, ...]:

@@ -62,6 +62,30 @@ message (it never creates or rebuilds the cache directory).
   `SUMMARY.md` (survivors, family size, BH threshold, windows, code_hash,
   coverage).
 
+## Regime split (optional)
+
+- `--regime trend` classifies every 5m bar **causally** (only closes up to that
+  bar's close) by its trailing return over `--regime-lookback-days` (default 3
+  days): `close[i] / close[i - lookback] - 1`. Bars without an exact lookback
+  bar get regime `NONE` and are excluded from regime rows/baselines; their
+  counts are reported as `regime_none_bars: design=... holdout=...` in
+  `SUMMARY.md` (and stdout). Design-window terciles of that trailing return
+  (33.3% / 66.7%) are computed **only on design valid bars and frozen** for
+  holdout: `BULL` (>= upper tercile), `BEAR` (<= lower tercile), `RANGE`
+  (middle).
+- `--regime-key <key>` is the alternative using an existing categorical or
+  boolean registry key as the regime label (missing values become `NONE`);
+  it is mutually exclusive with `--regime trend`.
+- Every condition × horizon × side is evaluated **separately per regime**,
+  with de-overlap, baselines and lift computed within the same regime and
+  window. BH FDR is applied across the whole family including regimes, and the
+  survivor rule requires the holdout of the **same** regime. `SUMMARY.md` adds
+  per-regime bar counts, per-regime baselines and per-regime survivor counts;
+  `conditions.csv` gains a `regime` column (inserted after `threshold`).
+- Without `--regime`/`--regime-key`, `conditions.csv` is byte-identical to the
+  pre-regime version (no `regime` column). Regime labels never change
+  condition thresholds (still design-window quantiles across all design bars).
+
 ## Memory-bounded streaming and load errors
 
 - Cache days are streamed one at a time; each day is reduced to compact

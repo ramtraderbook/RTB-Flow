@@ -24,6 +24,9 @@ from backend_nautilus.analysis.edge_scan.models import (
     BootstrapCI,
     ColumnarBars,
     Condition,
+    RegimeAssignment,
+    RegimeBarCount,
+    RegimeBaselineRow,
     ScanConfig,
     ScanResult,
     ScanRow,
@@ -46,6 +49,11 @@ from backend_nautilus.analysis.edge_scan.source import (
     load_bars_from_cache,
     stream_compact_bars,
 )
+from backend_nautilus.analysis.edge_scan.regimes import (
+    build_key_regime_assignment,
+    build_trend_regime_assignment,
+    compute_trailing_return_bps,
+)
 from backend_nautilus.analysis.edge_scan.stats import (
     benjamini_hochberg,
     bh_critical_p,
@@ -61,6 +69,9 @@ __all__ = [
     "CacheDayLoadError",
     "ColumnarBars",
     "Condition",
+    "RegimeAssignment",
+    "RegimeBarCount",
+    "RegimeBaselineRow",
     "ScanConfig",
     "ScanResult",
     "ScanRow",
@@ -72,8 +83,11 @@ __all__ = [
     "bh_critical_p",
     "block_bootstrap_mean_ci",
     "build_conditions",
+    "build_key_regime_assignment",
+    "build_trend_regime_assignment",
     "check_cache_coverage",
     "cli_main",
+    "compute_trailing_return_bps",
     "condition_holds",
     "condition_sort_key",
     "fill_missing_ohlc_from_klines",

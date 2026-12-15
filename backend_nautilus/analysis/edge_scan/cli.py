@@ -53,6 +53,23 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bh-q", type=float, default=0.05, help="Benjamini-Hochberg FDR level.")
     parser.add_argument("--bootstrap-resamples", type=int, default=2000, help="Day block-bootstrap resamples (fixed deterministic seed).")
     parser.add_argument("--seed", type=int, default=12345, help="Fixed seed for deterministic day block bootstrap.")
+    parser.add_argument(
+        "--regime",
+        choices=("trend",),
+        default=None,
+        help="Optional regime split: 'trend' classifies each 5m bar causally by trailing return over --regime-lookback-days into BULL/BEAR/RANGE using frozen design-window terciles.",
+    )
+    parser.add_argument(
+        "--regime-key",
+        default=None,
+        help="Alternative regime split: use this existing categorical/boolean registry key as the regime label (mutually exclusive with --regime).",
+    )
+    parser.add_argument(
+        "--regime-lookback-days",
+        type=float,
+        default=3.0,
+        help="Trailing lookback window in days for --regime trend (default 3).",
+    )
     return parser
 
 
@@ -93,6 +110,9 @@ def cli_main(
             bh_q=float(args.bh_q),
             bootstrap_resamples=int(args.bootstrap_resamples),
             seed=int(args.seed),
+            regime=args.regime,
+            regime_key=args.regime_key,
+            regime_lookback_days=float(args.regime_lookback_days),
         )
         # Validate config early (same checks the engine uses).
         from backend_nautilus.analysis.edge_scan.engine import _validate_config
@@ -142,7 +162,11 @@ def cli_main(
 
     from backend_nautilus.analysis.edge_scan.engine import run_scan_from_columns
 
-    result = run_scan_from_columns(columns, config)
+    try:
+        result = run_scan_from_columns(columns, config)
+    except ValueError as exc:
+        print(f"edge_scan: error: {exc}", file=sys.stderr)
+        return 2
 
     metadata = {
         "code_hash": context.code_hash,
@@ -176,6 +200,14 @@ def cli_main(
         f"holdout_window: {config.holdout_from}..{config.holdout_to} "
         f"covered={holdout_cov.covered_count}/{holdout_cov.total_count} days"
     )
+    if result.regime_mode is not None:
+        print(f"regime_mode: {result.regime_mode}")
+        if result.regime_key is not None:
+            print(f"regime_key: {result.regime_key}")
+        print(
+            f"regime_none_bars: design={result.none_design_bars} "
+            f"holdout={result.none_holdout_bars}"
+        )
     print(f"family_size: {result.family_size}")
     print(f"survivors: {len(result.survivors)}")
     print(f"csv: {csv_path}")
