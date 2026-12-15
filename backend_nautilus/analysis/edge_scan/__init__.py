@@ -1,0 +1,81 @@
+"""Edge scan: conditional forward returns from Cribado registry snapshots.
+
+Research-only module. It reads existing Nautilus Cribado cache snapshots
+read-only and never feeds the Signal Engine or bots, and never writes to the
+cache.
+"""
+from __future__ import annotations
+
+from backend_nautilus.analysis.edge_scan.cli import cli_main
+from backend_nautilus.analysis.edge_scan.conditions import (
+    build_conditions,
+    condition_holds,
+    condition_sort_key,
+    format_scalar,
+)
+from backend_nautilus.analysis.edge_scan.engine import (
+    baseline_mean_net_bps,
+    is_survivor,
+    run_scan_from_bars,
+)
+from backend_nautilus.analysis.edge_scan.models import (
+    Bar,
+    BootstrapCI,
+    Condition,
+    ScanConfig,
+    ScanResult,
+    ScanRow,
+    SurvivorEvidence,
+    WindowStats,
+)
+from backend_nautilus.analysis.edge_scan.report import (
+    CSV_COLUMNS,
+    render_csv,
+    render_summary,
+    write_outputs,
+)
+from backend_nautilus.analysis.edge_scan.source import (
+    CacheCoverageError,
+    WindowCoverage,
+    check_cache_coverage,
+    fill_missing_ohlc_from_klines,
+    load_bars_from_cache,
+)
+from backend_nautilus.analysis.edge_scan.stats import (
+    benjamini_hochberg,
+    bh_critical_p,
+    block_bootstrap_mean_ci,
+    wilson_interval,
+)
+
+__all__ = [
+    "Bar",
+    "BootstrapCI",
+    "CSV_COLUMNS",
+    "CacheCoverageError",
+    "Condition",
+    "ScanConfig",
+    "ScanResult",
+    "ScanRow",
+    "SurvivorEvidence",
+    "WindowCoverage",
+    "WindowStats",
+    "baseline_mean_net_bps",
+    "benjamini_hochberg",
+    "bh_critical_p",
+    "block_bootstrap_mean_ci",
+    "build_conditions",
+    "check_cache_coverage",
+    "cli_main",
+    "condition_holds",
+    "condition_sort_key",
+    "fill_missing_ohlc_from_klines",
+    "format_scalar",
+    "is_survivor",
+    "load_bars_from_cache",
+    "render_csv",
+    "render_summary",
+    "run_scan_from_bars",
+    "wilson_interval",
+    "write_outputs",
+]
