@@ -1,0 +1,24 @@
+# Edge scan: conditional forward returns of order-flow indicators
+
+Research-only tool that measures, from data, which single indicator conditions (registry keys at 5m bar close) have forward returns better than chance and net of costs, before asking the LLM Generator for strategies. Never feeds the Signal Engine or bots; never touches the Cribado cache hash surface.
+
+## Specs
+
+- S1. Owner goal (verbatim): "Buscar primero el edge con datos y recién después pedir estrategias. Por ejemplo, con el Setup Probability Engine, que ya existe: medir qué condiciones de order flow tienen de verdad una probabilidad de continuación o reversión mejor que el azar. Recién después pedirle al generador estrategias sobre esas condiciones concretas, y no sobre tesis generales."
+- S2. The existing Setup Probability Engine cannot condition on generator/YAML registry keys (only daily session studies A–I), so a new research CLI is required: `scripts/research/edge_scan.py`. It reads existing Nautilus Cribado cache 5m registry snapshots (read-only, through the existing loader in `backend_nautilus/backtest/cache.py` or its reader helpers) for the same code identity Lab uses; it must report the resolved code_hash and covered dates and refuse (exit 2, clear message) on dates with no cache coverage. It must never build or modify the cache.
+- S3. Conditions: for each numeric registry key (excluding OI and liquidation families, `oi_*`, `liq_*`, net positions, and keys that are constant or >50% missing in the design window) evaluate predeclared thresholds at the design-window quantiles 10%, 20%, 80%, 90% (`key <= q10`, `key <= q20`, `key >= q80`, `key >= q90`); for categorical/boolean keys evaluate `key == value` for each value with N >= min_n. Thresholds are computed ONLY on the design window and frozen for the holdout.
+- S4. Outcome: entry at the close of the signal bar, exit at the close H bars later, for H in {3, 6, 12} 5m bars (15m, 30m, 60m); both LONG and SHORT readings. Report gross forward return in bps, net = gross − cost_bps (default 13 bps round trip, CLI `--cost-bps`), plus MFE/MAE in bps over the horizon from bar high/low. Events are de-overlapped: after a signal, the next signal for the same condition counts only after H bars.
+- S5. Statistics per condition × horizon × side: N, mean net bps, hit rate of net > 0 with 95% Wilson CI, a 95% CI of the mean via block bootstrap over days (deterministic seed), and lift vs the unconditional baseline (all bars, same horizon, same side, same window). Benjamini–Hochberg FDR at q=0.05 across the whole tested family in the design window. Minimum N default 60 (`--min-n`).
+- S6. Out-of-sample: the same frozen conditions are re-evaluated on a separate holdout window. A condition is reported as SURVIVOR only if: design BH-significant with mean net > 0 and bootstrap CI lower bound > 0, AND holdout N >= min_n/2 with mean net > 0 and same sign of lift. Survivors are ranked by holdout mean net bps; nothing is ranked by Cribado strategy PnL.
+- S7. Output: CSV with all rows and a short Markdown summary (top survivors, family size, BH threshold, windows, code_hash, coverage) under `results/edge_scan/<timestamp>/`; deterministic (same inputs → byte-identical CSV). CLI: `--design-from --design-to --holdout-from --holdout-to --horizons --cost-bps --min-n --out`. `--help` documents everything.
+- S8. Tests with small synthetic snapshot fixtures (no real cache needed): threshold freezing, de-overlap, net cost subtraction, Wilson CI, BH, survivor rule, determinism, refusal on uncovered dates. Docs: short section in `docs/SETUP_PROBABILITY_ENGINE.md` (or a new `docs/EDGE_SCAN.md` linked from it) explaining scope, limits (5m close-to-close, no intrabar fills, Cribado snapshot approximations, OI excluded pre-2026-11-15) and that results are research evidence, not strategy approval.
+
+## Tasks
+
+- T1. S2–S8: implement `scripts/research/edge_scan.py` (+ pure helpers module if useful under `backend_nautilus/analysis/edge_scan/`), tests, docs. Route: gentle-ai-worker. Commit: pending.
+- T2. S1, S6: run the scan on design 2026-08-26..2026-10-26 and a holdout chosen from actual cache coverage; report survivors to the owner. Route: parent. Commit: n/a (results gitignored).
+
+## Log
+
+- L1. Owner (2026-12-15): "primero hagalo: 1. Buscar primero el edge con datos y recién después pedir estrategias. Por ejemplo, con el Setup Probability Engine, que ya existe: medir qué condiciones de order flow tienen de verdad una probabilidad de continuación o reversión mejor que el azar. Recién después pedirle al generador estrategias sobre esas condiciones concretas, y no sobre tesis generales."
+- L2. Exploration (gentle-ai-explore): SPE studies A–I are daily-session structural studies; no conditioning on registry keys; no cost-aware expectancy. A new study is needed.

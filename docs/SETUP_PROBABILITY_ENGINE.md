@@ -52,6 +52,10 @@ Para responder eso, el SPE:
 
 > Regla de oro del proyecto (`CLAUDE.md`): *"Módulo AI nunca se conecta al Motor de Señales"*. El SPE hereda la misma regla — es investigación de solo lectura, igual que el AI Analysis Engine, y ambos viven fuera de la cadena de ejecución.
 
+### Edge Scan (investigación complementaria sobre condiciones del registry)
+
+El SPE no puede condicionar sobre las claves del registry que usa el LLM Generator/YAML (sus estudios A–I son estructurales a nivel de sesión diaria). Para medir qué condiciones de order flow tienen de verdad retorno forward mejor que el azar y neto de costos, existe `scripts/research/edge_scan.py` — ver **[docs/EDGE_SCAN.md](EDGE_SCAN.md)**. Lee el cache Cribado Nautilus 5m en modo read-only (sin construirlo ni modificarlo), congela umbrales en la ventana de diseño, evalúa una ventana holdout separada con regla de superviviente y BH FDR, y reporta CSV + resumen Markdown bajo `results/edge_scan/`. Es **evidencia de investigación, no aprobación de estrategia**; no se conecta al Motor de Señales ni a los bots, y sus retornos son close-to-close 5m sin fills intrabar (límites detallados en `docs/EDGE_SCAN.md`).
+
 ---
 
 ## 2. Marco conceptual — Auction Market Theory en breve
@@ -603,3 +607,4 @@ Estos números están **muy lejos** del 80% de folklore — entre 14% y 20% seg�
 - `scripts/refresh_probability_books.py` — orquestador de refresh diario.
 - `frontend/src/pages/SetupProbabilityPage.tsx` + `frontend/src/components/setupProbability/` — UI (Scenario Board, Study Explorer, Books/Build).
 - `data/probability_books/{A,B,C,D,E,F}/*.json` — books reales usados como fuente de los ejemplos numéricos de este documento.
+- `scripts/research/edge_scan.py` + `backend_nautilus/analysis/edge_scan/` + `docs/EDGE_SCAN.md` — edge scan complementario (condiciones del registry sobre cache Cribado read-only).
