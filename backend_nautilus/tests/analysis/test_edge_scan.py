@@ -20,16 +20,21 @@ from backend_nautilus.analysis.edge_scan import (
     benjamini_hochberg,
     block_bootstrap_mean_ci,
     build_conditions,
+    build_key_regime_assignment,
+    build_trend_regime_assignment,
     cli_main,
+    compute_trailing_return_bps,
     fill_missing_ohlc_from_klines,
     is_survivor,
     load_bars_from_cache,
     render_csv,
+    render_summary,
     run_scan_from_bars,
     run_scan_from_columns,
     stream_compact_bars,
     wilson_interval,
 )
+from backend_nautilus.analysis.edge_scan.columns import columnar_from_bars
 
 
 # ---------------------------------------------------------------------------
@@ -804,8 +809,368 @@ def test_cli_help_documents_everything():
         "--out",
         "--native-engine",
         "--cache-dir",
+        "--regime",
+        "--regime-key",
+        "--regime-lookback-days",
     ):
         assert flag in proc.stdout
+
+
+def _contiguous_trend_bars(n: int = 600):
+    base = int(datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc).timestamp() * 1000)
+    closes = np.array(
+        [100.0 + 0.03 * i + 0.7 * math.sin(i / 7.0) for i in range(n)],
+        dtype=np.float64,
+    )
+    bars = []
+    for i in range(n):
+        ts = base + i * 300_000
+        if i < 288:
+            day = "2026-01-01"
+        elif i < 576:
+            day = "2026-01-02"
+        else:
+            day = "2026-01-03"
+        close = float(closes[i])
+        bars.append(
+            Bar(
+                ts,
+                day,
+                close,
+                close * 1.001,
+                close * 0.999,
+                {"x": 1.0},
+            )
+        )
+    return bars, closes
+
+
+def test_trend_regime_trailing_return_causality_and_none():
+    bars, closes = _contiguous_trend_bars(600)
+    columns = columnar_from_bars(
+        bars, design_from="2026-01-01", design_to="2026-01-02"
+    )
+    ret = compute_trailing_return_bps(columns, lookback_days=1.0)
+    # No exact bar 1 day earlier for the first 288 bars -> NaN / regime NONE.
+    assert np.all(np.isnan(ret[:288]))
+    assert math.isfinite(float(ret[288]))
+    assert float(ret[288]) == pytest.approx(
+        (closes[288] / closes[0] - 1.0) * 10_000.0
+    )
+    assignment = build_trend_regime_assignment(
+        columns,
+        design_from="2026-01-01",
+        design_to="2026-01-02",
+        lookback_days=1.0,
+    )
+    assert all(label is None for label in assignment.labels[:288])
+    assert any(label == "BULL" for label in assignment.labels[288:])
+    assert any(label == "BEAR" for label in assignment.labels[288:])
+    assert any(label == "RANGE" for label in assignment.labels[288:])
+
+    # Causality of the trailing return: changing closes at/after index 400 must
+    # not change any earlier bar's trailing return.
+    closes2 = closes.copy()
+    closes2[400:] = closes2[400:] * 1.7 + 3.0
+    bars2, _ = _contiguous_trend_bars(600)
+    for i, bar in enumerate(bars2):
+        close = float(closes2[i])
+        bars2[i] = Bar(
+            bar.timestamp_ms,
+            bar.day,
+            close,
+            close * 1.001,
+            close * 0.999,
+            {"x": 1.0},
+        )
+    columns2 = columnar_from_bars(
+        bars2, design_from="2026-01-01", design_to="2026-01-02"
+    )
+    ret2 = compute_trailing_return_bps(columns2, lookback_days=1.0)
+    np.testing.assert_allclose(ret2[:400], ret[:400], equal_nan=True)
+
+    # Label causality for future HOLDOUT changes: design thresholds are frozen,
+    # so bars before the changed holdout bars keep the same regime.
+    closes3 = closes.copy()
+    closes3[585:] = closes3[585:] * 0.5
+    bars3, _ = _contiguous_trend_bars(600)
+    for i, bar in enumerate(bars3):
+        close = float(closes3[i])
+        bars3[i] = Bar(
+            bar.timestamp_ms,
+            bar.day,
+            close,
+            close * 1.001,
+            close * 0.999,
+            {"x": 1.0},
+        )
+    columns3 = columnar_from_bars(
+        bars3, design_from="2026-01-01", design_to="2026-01-02"
+    )
+    assignment3 = build_trend_regime_assignment(
+        columns3,
+        design_from="2026-01-01",
+        design_to="2026-01-02",
+        lookback_days=1.0,
+    )
+    assert assignment3.thresholds == pytest.approx(assignment.thresholds)
+    assert list(assignment3.labels[:585]) == list(assignment.labels[:585])
+
+
+def test_trend_regime_terciles_are_frozen_for_holdout():
+    bars, closes = _contiguous_trend_bars(600)
+    columns = columnar_from_bars(
+        bars, design_from="2026-01-01", design_to="2026-01-02"
+    )
+    assignment = build_trend_regime_assignment(
+        columns,
+        design_from="2026-01-01",
+        design_to="2026-01-02",
+        lookback_days=1.0,
+    )
+    ret = compute_trailing_return_bps(columns, lookback_days=1.0)
+    design_idx = [i for i, b in enumerate(bars) if b.day in ("2026-01-01", "2026-01-02")]
+    design_valid = ret[design_idx]
+    design_valid = design_valid[np.isfinite(design_valid)]
+    expected = np.quantile(design_valid, [1.0 / 3.0, 2.0 / 3.0])
+    assert assignment.thresholds == pytest.approx(tuple(float(x) for x in expected))
+
+    # Wildly change the holdout closes; design-window terciles must not move.
+    closes2 = closes.copy()
+    closes2[576:] = closes2[576:] * 2.5 + 50.0
+    bars2, _ = _contiguous_trend_bars(600)
+    for i, bar in enumerate(bars2):
+        close = float(closes2[i])
+        bars2[i] = Bar(
+            bar.timestamp_ms,
+            bar.day,
+            close,
+            close * 1.001,
+            close * 0.999,
+            {"x": 1.0},
+        )
+    columns2 = columnar_from_bars(
+        bars2, design_from="2026-01-01", design_to="2026-01-02"
+    )
+    assignment2 = build_trend_regime_assignment(
+        columns2,
+        design_from="2026-01-01",
+        design_to="2026-01-02",
+        lookback_days=1.0,
+    )
+    low, high = assignment.thresholds
+    assert assignment2.thresholds == pytest.approx(assignment.thresholds)
+    ret2 = compute_trailing_return_bps(columns2, lookback_days=1.0)
+    for i in range(576, 600):
+        r = float(ret2[i])
+        if not math.isfinite(r):
+            assert assignment2.labels[i] is None
+        elif r >= high:
+            assert assignment2.labels[i] == "BULL"
+        elif r <= low:
+            assert assignment2.labels[i] == "BEAR"
+        else:
+            assert assignment2.labels[i] == "RANGE"
+
+
+def test_per_regime_baselines_and_survivor_rule():
+    n = 40
+    base = int(datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc).timestamp() * 1000)
+    signal_indices = {0, 2, 4, 6, 8, 10, 12, 14, 20, 22, 24, 26, 28, 30, 32, 34}
+    returns = [1.0] * (n - 1)
+    for i in range(n - 1):
+        if i in {0, 2, 4, 6, 8, 20, 22, 24, 26, 28}:
+            returns[i] = 50.0
+        elif i in {10, 12, 14}:
+            returns[i] = 50.0
+        elif i in {30, 32, 34}:
+            returns[i] = -50.0
+        else:
+            returns[i] = 1.0
+    closes = [100.0]
+    for r in returns:
+        closes.append(closes[-1] * (1.0 + r / 10_000.0))
+    bars = []
+    for i in range(n):
+        day = "2026-01-01" if i < 20 else "2026-01-02"
+        regime = "A" if (i < 10 or 20 <= i < 30) else "B"
+        close = closes[i]
+        bars.append(
+            Bar(
+                base + i * 300_000,
+                day,
+                close,
+                close * 1.0001,
+                close * 0.9999,
+                {"regime": regime, "sig": 10.0 if i in signal_indices else 0.0},
+            )
+        )
+    cond = Condition(key="sig", kind="numeric", op=">=", threshold=5.0)
+    cfg = ScanConfig(
+        design_from="2026-01-01",
+        design_to="2026-01-01",
+        holdout_from="2026-01-02",
+        holdout_to="2026-01-02",
+        horizons=(1,),
+        cost_bps=0.0,
+        min_n=3,
+        bootstrap_resamples=50,
+        regime_key="regime",
+    )
+    res = run_scan_from_bars(bars, [], cfg, conditions=[cond])
+    assert res.regime_mode == "key"
+    assert res.regime_key == "regime"
+    assert res.none_design_bars == 0 and res.none_holdout_bars == 0
+    counts = {c.regime: c for c in res.regime_bar_counts}
+    assert (counts["A"].design_bars, counts["A"].holdout_bars) == (10, 10)
+    assert (counts["B"].design_bars, counts["B"].holdout_bars) == (10, 10)
+    long_rows = {r.regime: r for r in res.rows if r.side == "LONG"}
+    row_a = long_rows["A"]
+    row_b = long_rows["B"]
+    assert row_a.design_mean_net_bps == pytest.approx(50.0)
+    assert row_a.holdout_mean_net_bps == pytest.approx(50.0)
+    assert row_a.design_baseline_mean_net_bps == pytest.approx(25.5)
+    assert row_a.holdout_baseline_mean_net_bps == pytest.approx(25.5)
+    assert row_a.design_lift_bps == pytest.approx(24.5)
+    assert row_a.holdout_lift_bps == pytest.approx(24.5)
+    assert row_a.survivor is True
+    assert row_b.design_mean_net_bps == pytest.approx(50.0)
+    assert row_b.holdout_mean_net_bps == pytest.approx(-50.0)
+    assert row_b.design_baseline_mean_net_bps == pytest.approx(15.7)
+    assert row_b.holdout_baseline_mean_net_bps == pytest.approx(-16.0)
+    assert row_b.survivor is False
+    baseline_rows = [
+        b for b in res.regime_baselines if b.regime == "B" and b.side == "LONG"
+    ]
+    by_window = {b.window: b.baseline_mean_net_bps for b in baseline_rows}
+    assert by_window["design"] == pytest.approx(15.7)
+    assert by_window["holdout"] == pytest.approx(-16.0)
+
+
+def test_trend_regime_engine_rows_and_summary():
+    n = 30
+    base = int(datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc).timestamp() * 1000)
+    bars = []
+    for i in range(n):
+        day = "2026-01-01" if i < 10 else ("2026-01-02" if i < 20 else "2026-01-03")
+        close = 100.0 + 2.5 * math.sin(i / 1.7) + 0.03 * i
+        bars.append(
+            Bar(
+                base + i * 300_000,
+                day,
+                close,
+                close * 1.001,
+                close * 0.999,
+                {"x": 10.0},
+            )
+        )
+    cond = Condition(key="x", kind="numeric", op=">=", threshold=5.0)
+    cfg = ScanConfig(
+        design_from="2026-01-01",
+        design_to="2026-01-02",
+        holdout_from="2026-01-03",
+        holdout_to="2026-01-03",
+        horizons=(1,),
+        cost_bps=0.0,
+        min_n=1,
+        bootstrap_resamples=50,
+        regime="trend",
+        regime_lookback_days=1.0 / 288.0,
+    )
+    res = run_scan_from_bars(bars, [], cfg, conditions=[cond])
+    assert res.regime_mode == "trend"
+    assert res.regime_lookback_days == pytest.approx(1.0 / 288.0)
+    assert res.regime_thresholds is not None and len(res.regime_thresholds) == 2
+    assert res.none_design_bars == 1
+    assert res.none_holdout_bars == 0
+    assert sum(c.design_bars for c in res.regime_bar_counts) == 19
+    assert sum(c.holdout_bars for c in res.regime_bar_counts) == 10
+    assert len({r.regime for r in res.rows}) >= 2
+    assert all(r.regime in ("BULL", "BEAR", "RANGE") for r in res.rows)
+    summary = render_summary(
+        res,
+        {
+            "code_hash": "c",
+            "design_from": "2026-01-01",
+            "design_to": "2026-01-02",
+            "design_covered_count": 2,
+            "design_total_count": 2,
+            "holdout_from": "2026-01-03",
+            "holdout_to": "2026-01-03",
+            "holdout_covered_count": 1,
+            "holdout_total_count": 1,
+            "horizons": "1",
+            "cost_bps": 0.0,
+            "min_n": 1,
+        },
+    )
+    assert "Regime summary" in summary
+    assert "Regime baselines" in summary
+    assert "regime_mode: trend" in summary
+    assert "regime_none_bars: design=1 holdout=0" in summary
+
+
+def test_cli_regime_key_csv_and_summary(tmp_path, capsys):
+    cache_dir = tmp_path / "cache"
+    ctx = _fake_context()
+    _write_cache_days(cache_dir, ctx, _synthetic_cache_days())
+    out = tmp_path / "out"
+    rc = cli_main(
+        [
+            "--design-from", "2026-01-01",
+            "--design-to", "2026-01-02",
+            "--holdout-from", "2026-01-03",
+            "--holdout-to", "2026-01-04",
+            "--horizons", "3",
+            "--cost-bps", "13",
+            "--min-n", "3",
+            "--bootstrap-resamples", "100",
+            "--regime-key", "synthetic_label",
+            "--cache-dir", str(cache_dir),
+            "--out", str(out),
+        ],
+        context_resolver=lambda: ctx,
+    )
+    capsys.readouterr()
+    assert rc == 0
+    csv_text = (out / "conditions.csv").read_text(encoding="utf-8")
+    rows = list(csv.DictReader(csv_text.splitlines()))
+    assert "regime" in rows[0]
+    assert {r["regime"] for r in rows} <= {"A", "B"}
+    summary = (out / "SUMMARY.md").read_text(encoding="utf-8")
+    assert "Regime summary" in summary
+    assert "Regime baselines" in summary
+    assert "regime_mode: key" in summary
+    assert "regime_key: synthetic_label" in summary
+
+
+def test_no_regime_csv_byte_identical_golden(tmp_path, capsys):
+    import hashlib
+
+    cache_dir = tmp_path / "cache"
+    ctx = _fake_context()
+    _write_cache_days(cache_dir, ctx, _synthetic_cache_days())
+    out = tmp_path / "out"
+    rc = cli_main(
+        [
+            "--design-from", "2026-01-01",
+            "--design-to", "2026-01-02",
+            "--holdout-from", "2026-01-03",
+            "--holdout-to", "2026-01-04",
+            "--horizons", "3",
+            "--cost-bps", "13",
+            "--min-n", "3",
+            "--bootstrap-resamples", "100",
+            "--cache-dir", str(cache_dir),
+            "--out", str(out),
+        ],
+        context_resolver=lambda: ctx,
+    )
+    capsys.readouterr()
+    assert rc == 0
+    data = (out / "conditions.csv").read_bytes()
+    assert "regime" not in data.decode("utf-8").splitlines()[0].split(",")
+    assert hashlib.sha256(data).hexdigest() == "1e5404646368204127484f9922188629bd397c7c9fc65d2edc3ad1726cc7b2db"
 
 
 def test_klines_fallback_fills_missing_ohlc_and_never_fabricates(tmp_path):
