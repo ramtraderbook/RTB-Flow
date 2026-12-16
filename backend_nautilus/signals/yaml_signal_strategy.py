@@ -317,6 +317,7 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_entry: Optional[dict] = None
         self._limit_entry: LimitEntry | None = None
         self._limit_entry_stats = LimitEntryStats()
+        self._tp_post_only_fallbacks = 0
         self._limit_pending_bracket_growth: dict[Any, Any] = {}
         self._pending_native_exit: Optional[dict] = None
         self._native_submitted_client_ids: set[str] = set()
@@ -2299,6 +2300,46 @@ class YAMLSignalStrategy(Strategy):
             return vars(self._limit_entry_stats).copy()
         return None
 
+    def _uses_limit_execution(self) -> bool:
+        return any(
+            getattr(execution, "entry_order", None) == "limit"
+            or getattr(execution, "tp_order", None) == "limit_post_only"
+            for execution in (getattr(s, "execution", None) for s in getattr(self, "_strategies", {}).values())
+        )
+
+    def limit_execution_metrics(self) -> dict | None:
+        """Break down actual venue commissions, not estimated order fees."""
+        if not self._uses_limit_execution():
+            return None
+        from nautilus_trader.model.enums import LiquiditySide
+        from nautilus_trader.model.events import OrderFilled
+
+        by_leg = {
+            leg: {"maker_fill_count": 0, "taker_fill_count": 0, "maker_fees": 0.0, "taker_fees": 0.0}
+            for leg in ("entry", "tp", "sl", "other_exit")
+        }
+        liquidity_sides = {LiquiditySide.MAKER: "maker", LiquiditySide.TAKER: "taker"}
+        # The cache keeps venue fills even when shutdown prevents dispatch to
+        # the strategy. Sort by ID for deterministic floating-point summation.
+        orders = self.cache.orders(strategy_id=self.id)
+        for order in sorted(orders, key=lambda order: str(order.client_order_id)):
+            tags = order.tags or ()
+            if "RTB-LEG:entry" in tags:
+                leg = by_leg["entry"]
+            elif "RTB-LEG:take_profit_1" in tags or "RTB-LEG:take_profit_2" in tags:
+                leg = by_leg["tp"]
+            elif "RTB-LEG:stop_loss" in tags:
+                leg = by_leg["sl"]
+            else:
+                leg = by_leg["other_exit"]
+            for event in order.events:
+                side = liquidity_sides.get(event.liquidity_side) if isinstance(event, OrderFilled) else None
+                if side is not None:
+                    leg[f"{side}_fill_count"] += 1
+                    leg[f"{side}_fees"] += float(event.commission)
+        totals = {key: sum(leg[key] for leg in by_leg.values()) for key in by_leg["entry"]}
+        return {**totals, "tp_post_only_fallbacks": self._tp_post_only_fallbacks, "by_leg": by_leg}
+
     def _expire_limit_entry(self, event: Any) -> None:
         entry = self._limit_entry
         if entry is not None and event.name == entry.alert_name:
@@ -2658,6 +2699,60 @@ class YAMLSignalStrategy(Strategy):
             self.modify_order(order, quantity=total_qty)
         return True
 
+    def _submit_bracket_tp(
+        self, leg: int, side: Any, quantity: Any, price: Any, *, post_only: bool,
+        fallback: bool = False, deferred_growth: Any = None,
+    ) -> None:
+        id_attr = f"_bracket_tp{leg}_id"
+        # Opt-in orders bind their ID before submit so a synchronous reject or
+        # fallback fill resolves the right leg and cannot lose the new ID.
+        prebind = post_only or fallback
+        order = self.order_factory.limit(
+            instrument_id=self._instrument_id, order_side=side, quantity=quantity, price=price,
+            reduce_only=True, tags=[f"RTB-LEG:take_profit_{leg}"],
+            **({"post_only": True} if post_only else {}),
+        )
+        cid = order.client_order_id
+        try:
+            self._record_fresh_order_role(order, "exit")
+            if prebind:
+                setattr(self, id_attr, cid)
+                self._record_submitted_client_order_id(order)
+                if deferred_growth is not None:
+                    self._limit_pending_bracket_growth[cid] = deferred_growth
+            self.submit_order(order)
+            if not prebind:
+                setattr(self, id_attr, cid)
+                self._record_submitted_client_order_id(order)
+        except Exception as exc:
+            logger.critical(
+                "[native][bracket] TP%d submit failed: %s: %s; position protection incomplete",
+                leg, type(exc).__name__, exc,
+            )
+            if not prebind or getattr(self, id_attr, None) == cid:
+                setattr(self, id_attr, None)
+
+    def _fallback_post_only_tp(self, cid: Any) -> bool:
+        if cid is None or self._current_position is None:
+            return False
+        for leg in (1, 2):
+            if cid != getattr(self, f"_bracket_tp{leg}_id", None):
+                continue
+            order = self.cache.order(cid)
+            if order is None or not order.is_post_only:
+                return False
+            # Reuse the same native leg slot and tag, not the general exit
+            # rejection path (which can clear the leg or flatten the position).
+            # A delayed rejection of an old/superseded leg cannot match this ID.
+            growth = self._limit_pending_bracket_growth.pop(cid, None)
+            self._tp_post_only_fallbacks += 1
+            self._submit_bracket_tp(
+                leg, order.side, order.quantity, order.price, post_only=False,
+                fallback=True, deferred_growth=growth,
+            )
+            return True
+        return False
+
     def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None,
                                   *, grow: bool = False) -> None:
         """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
@@ -2758,6 +2853,8 @@ class YAMLSignalStrategy(Strategy):
         # TP1 — partial (tp1_close_pct) when < 100, else full. TP2 (remainder) only
         # when TP1 is partial AND a tp2_price exists.
         if tp1_level:
+            strategy = getattr(self, "_strategies", {}).get(getattr(pos, "strategy_name", None))
+            post_only = getattr(getattr(strategy, "execution", None), "tp_order", None) == "limit_post_only"
             # TP1 closes tp1_close_pct of the position whenever < 100. If a TP2 level
             # exists it takes the remainder; otherwise the remainder rides on SL/max_hold.
             partial = tp1_close_pct < 100.0
@@ -2771,25 +2868,9 @@ class YAMLSignalStrategy(Strategy):
                     tp1_qty_val = max((full_qty + closed) * tp1_close_pct / 100.0 - closed, 0.0)
             tp1_qty = None if grow and pos.tp1_hit else self._safe_native_quantity(tp1_qty_val)
             if tp1_qty is not None and not (grow and self._grow_protective_leg(self._bracket_tp1_id, tp1_qty)):
-                tp1 = self.order_factory.limit(
-                    instrument_id=self._instrument_id, order_side=exit_side,
-                    quantity=tp1_qty, price=inst.make_price(float(tp1_level)),
-                    reduce_only=True,
-                    tags=["RTB-LEG:take_profit_1"],
+                self._submit_bracket_tp(
+                    1, exit_side, tp1_qty, inst.make_price(float(tp1_level)), post_only=post_only,
                 )
-                try:
-                    self._record_fresh_order_role(tp1, "exit")
-                    self.submit_order(tp1)
-                    self._bracket_tp1_id = tp1.client_order_id
-                    self._record_submitted_client_order_id(tp1)
-                except Exception as exc:
-                    logger.critical(
-                        "[native][bracket] TP1 submit failed: %s: %s; "
-                        "position protection incomplete",
-                        type(exc).__name__,
-                        exc,
-                    )
-                    self._bracket_tp1_id = None
             # TP2 (remainder) whenever TP1 is partial and a tp2 level exists —
             # DECOUPLED from whether the TP1 LEG actually submitted (JD r2 LOW fix).
             # A 0% TP1 (tp1_close_pct=0, a deliberate no-op leg) or a TP1 that
@@ -2805,25 +2886,9 @@ class YAMLSignalStrategy(Strategy):
                 _tp1_submitted_qty = float(tp1_qty) if tp1_qty is not None else 0.0
                 tp2_qty = self._safe_native_quantity(max(full_qty - _tp1_submitted_qty, 0.0))
                 if tp2_qty is not None and not (grow and self._grow_protective_leg(self._bracket_tp2_id, tp2_qty)):
-                    tp2 = self.order_factory.limit(
-                        instrument_id=self._instrument_id, order_side=exit_side,
-                        quantity=tp2_qty, price=inst.make_price(float(tp2_level)),
-                        reduce_only=True,
-                        tags=["RTB-LEG:take_profit_2"],
+                    self._submit_bracket_tp(
+                        2, exit_side, tp2_qty, inst.make_price(float(tp2_level)), post_only=post_only,
                     )
-                    try:
-                        self._record_fresh_order_role(tp2, "exit")
-                        self.submit_order(tp2)
-                        self._bracket_tp2_id = tp2.client_order_id
-                        self._record_submitted_client_order_id(tp2)
-                    except Exception as exc:
-                        logger.critical(
-                            "[native][bracket] TP2 submit failed: %s: %s; "
-                            "position protection incomplete",
-                            type(exc).__name__,
-                            exc,
-                        )
-                        self._bracket_tp2_id = None
 
         if self._bracket_sl_id is None and self._bracket_tp1_id is None:
             # NOTE: distinguish "no levels configured" (legit — condition exits
@@ -4698,6 +4763,8 @@ class YAMLSignalStrategy(Strategy):
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
         if getattr(self, "_limit_entry", None) is not None and self._limit_entry_terminal(event, "rejected"):
+            return
+        if getattr(event, "due_post_only", False) and self._fallback_post_only_tp(client_order_id):
             return
         trade = getattr(self, "_native_open_trade", None)
         if (

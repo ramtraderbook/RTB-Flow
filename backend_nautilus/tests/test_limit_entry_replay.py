@@ -28,7 +28,7 @@ _BAR = BarType.from_str(f'{INSTRUMENT_ID}-5-MINUTE-LAST-EXTERNAL')
 
 
 class _Probe(YAMLSignalStrategy):
-    def __init__(self, *, short, market, brackets, offset, evaluations, legacy_exit, tp1_pct):
+    def __init__(self, *, short, market, brackets, offset, evaluations, legacy_exit, tp1_pct, tp_post_only):
         super().__init__(YAMLSignalStrategyConfig(
             strategies_dir='', registry=RegistryAdapter(), execution_mode='nautilus_trade_fill',
             backtest_config=BacktestConfig(strategy_file='', initial_capital=10_000.),
@@ -38,7 +38,12 @@ class _Probe(YAMLSignalStrategy):
         self._strategies = {'s': SimpleNamespace(
             enabled=True, cooldown_seconds=300, max_daily_trades=1, allowed_market_modes=None,
             stop_loss=SimpleNamespace(type='fixed_pct'),
-            execution=ExecutionConfig() if market else ExecutionConfig('limit', offset, 4),
+            execution=ExecutionConfig(
+                entry_order='market' if market else 'limit',
+                entry_offset_bps=0. if market else offset,
+                entry_timeout_seconds=None if market else 4,
+                tp_order='limit_post_only' if tp_post_only else 'limit',
+            ),
         )}
         self._context = SimpleNamespace(is_valid=lambda _: True, is_stale=lambda _: False)
         self.kind = SignalType.SHORT if short else SignalType.LONG
@@ -101,9 +106,10 @@ class _Probe(YAMLSignalStrategy):
 
 
 def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluations=(0,),
-         cancel_ms=0., insert_ms=0., legacy_exit=None, tp1_pct=100.):
+         cancel_ms=0., insert_ms=0., legacy_exit=None, tp1_pct=100., tp_post_only=False):
     probe = _Probe(short=short, market=market, brackets=brackets, offset=offset,
-                   evaluations=evaluations, legacy_exit=legacy_exit, tp1_pct=tp1_pct)
+                   evaluations=evaluations, legacy_exit=legacy_exit, tp1_pct=tp1_pct,
+                   tp_post_only=tp_post_only)
     engine = BacktestEngine(BacktestEngineConfig(
         trader_id=TraderId('LIMIT-TEST-001'), logging=LoggingConfig(bypass_logging=True),
     ))
@@ -112,7 +118,7 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
                            execution_mode='nautilus_trade_fill', prob_fill_on_limit=None,
                            prob_slippage=None, fill_model_seed=42)
     try:
-        engine.add_venue(**_build_replay_venue_kwargs(args, None if market else 'cross'))
+        engine.add_venue(**_build_replay_venue_kwargs(args, None if market and not tp_post_only else 'cross'))
         engine.add_instrument(make_instrument(maker_fee=.0002, taker_fee=.00055))
         engine.add_strategy(probe)
         data = []
@@ -131,16 +137,20 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
         engine.add_data(data)
         engine.run()
         orders = {}
+        order_prices = {}
         for order in engine.cache.orders():
             role = (order.tags or ['other'])[0].removeprefix('RTB-LEG:')
             orders.setdefault(role, []).append((order.status.name, float(order.quantity),
                                                 float(order.filled_qty), order.is_reduce_only,
                                                 order.is_post_only, order.time_in_force.name))
+            if hasattr(order, 'price'):
+                order_prices.setdefault(role, []).append(float(order.price))
         rows = probe.native_trades_for_metrics()
         closed = [t for t in rows if t['status'] == 'CLOSED']
         metrics = BacktestMetrics.calculate_from_event_ledger(closed, 10_000., [])
         _annotate_native_execution_metrics(metrics, rows, len(closed), strategy=probe)
-        return SimpleNamespace(rows=rows, metrics=metrics, orders=orders, snapshots=probe.snapshots,
+        return SimpleNamespace(rows=rows, metrics=metrics, orders=orders, order_prices=order_prices,
+                               snapshots=probe.snapshots,
                                protection_accepted=probe.protection_accepted,
                                protection_updates=probe.protection_updates)
     finally:

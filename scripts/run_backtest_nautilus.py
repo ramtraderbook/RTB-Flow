@@ -1994,6 +1994,9 @@ def _annotate_native_execution_metrics(
     entry_metrics = getattr(strategy, "limit_entry_metrics", None)
     if entry_metrics is not None and (limit_entry := entry_metrics()) is not None:
         metrics["limit_entry"] = limit_entry
+    limit_metrics = getattr(strategy, "limit_execution_metrics", None)
+    if limit_metrics is not None and (limit_execution := limit_metrics()) is not None:
+        metrics["limit_execution"] = limit_execution
     metrics.setdefault("parity_warnings", [])
 
 
