@@ -1,0 +1,299 @@
+"""Maker entry lifecycle through real Nautilus matching (only the signal is stubbed)."""
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+from types import SimpleNamespace
+
+import pytest
+from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.common.config import LoggingConfig
+from nautilus_trader.model.data import Bar, BarType, QuoteTick, TradeTick
+from nautilus_trader.model.enums import AggressorSide
+from nautilus_trader.model.identifiers import TradeId, TraderId
+from nautilus_trader.model.objects import Price, Quantity
+
+from backend_nautilus.backtest.config import BacktestConfig
+from backend_nautilus.backtest.metrics import BacktestMetrics
+from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument
+from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.signals.execution_config import ExecutionConfig
+from backend_nautilus.signals.exit_manager import ExitConfig, ExitManager
+from backend_nautilus.signals.models import Signal, SignalType
+from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
+from scripts.run_backtest_nautilus import _annotate_native_execution_metrics, _build_replay_venue_kwargs
+
+_START = 1_700_000_000_000_000_000
+_BAR = BarType.from_str(f'{INSTRUMENT_ID}-5-MINUTE-LAST-EXTERNAL')
+
+
+class _Probe(YAMLSignalStrategy):
+    def __init__(self, *, short, market, brackets, offset, evaluations, legacy_exit, tp1_pct):
+        super().__init__(YAMLSignalStrategyConfig(
+            strategies_dir='', registry=RegistryAdapter(), execution_mode='nautilus_trade_fill',
+            backtest_config=BacktestConfig(strategy_file='', initial_capital=10_000.),
+        ))
+        self._native_bracket_exits = brackets
+        self._instrument_id = INSTRUMENT_ID
+        self._strategies = {'s': SimpleNamespace(
+            enabled=True, cooldown_seconds=300, max_daily_trades=1, allowed_market_modes=None,
+            stop_loss=SimpleNamespace(type='fixed_pct'),
+            execution=ExecutionConfig() if market else ExecutionConfig('limit', offset, 4),
+        )}
+        self._context = SimpleNamespace(is_valid=lambda _: True, is_stale=lambda _: False)
+        self.kind = SignalType.SHORT if short else SignalType.LONG
+        self.sl, self.tp = (51_000., 49_000.) if short else (49_000., 51_000.)
+        self._trigger_evaluator = SimpleNamespace(evaluate_strategy=lambda *_: SimpleNamespace(
+            signal=self.kind.value, stop_loss_price=self.sl,
+        ))
+        self.evaluations = evaluations
+        self.legacy_exit = legacy_exit
+        self.tp1_pct = tp1_pct
+        self.snapshots = []
+        self.protection_accepted = []
+        self.protection_updates = []
+
+    def _get_current_price(self):
+        return 50_000.04
+
+    def _create_signal(self, strategy, evaluation, price, now_ms):
+        return Signal(type=self.kind, strategy_name='s', timestamp=now_ms, price=price,
+                      stop_loss=self.sl, take_profit=self.tp, position_size_pct=10.,
+                      take_profit_2=52_000. if self.tp1_pct < 100. else None)
+
+    def _load_exit_config(self, strategy):
+        return ExitConfig(tp1_close_pct=self.tp1_pct)
+
+    def _native_entry_quantity(self, sig, price):
+        return .010
+
+    def on_start(self):
+        self.subscribe_trade_ticks(INSTRUMENT_ID)
+        if self.legacy_exit is not None:
+            self._bar_type_5m = _BAR
+            self._exit_manager = ExitManager(self._config.registry)
+            self.subscribe_bars(_BAR)
+
+    def on_order_accepted(self, event):
+        super().on_order_accepted(event)
+        order = self.cache.order(event.client_order_id)
+        if order.is_reduce_only:
+            self.protection_accepted.append((order.tags[0], float(order.quantity)))
+
+    def on_order_updated(self, event):
+        order = self.cache.order(event.client_order_id)
+        if order.is_reduce_only:
+            self.protection_updates.append((event.ts_event - _START, order.tags[0], float(event.quantity)))
+
+    def on_order_modify_rejected(self, event):
+        super().on_order_modify_rejected(event)
+        self.protection_updates.append((event.ts_event - _START, event.reason))
+
+    def on_trade_tick(self, tick):
+        super().on_trade_tick(tick)
+        second = (tick.ts_event - _START) // 1_000_000_000
+        if second in self.evaluations:
+            self._evaluate(tick.ts_event // 1_000_000)
+        if second == self.legacy_exit:
+            self._config.registry.set('ohlcv_close', float(tick.price))
+        self.snapshots.append((second, len(self.signals), self._daily_count.get('s', 0),
+                               self._last_signal_time.get('s'), self._current_position is not None))
+
+
+def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluations=(0,),
+         cancel_ms=0., insert_ms=0., legacy_exit=None, tp1_pct=100.):
+    probe = _Probe(short=short, market=market, brackets=brackets, offset=offset,
+                   evaluations=evaluations, legacy_exit=legacy_exit, tp1_pct=tp1_pct)
+    engine = BacktestEngine(BacktestEngineConfig(
+        trader_id=TraderId('LIMIT-TEST-001'), logging=LoggingConfig(bypass_logging=True),
+    ))
+    args = SimpleNamespace(latency_ms=0., insert_latency_ms=insert_ms, cancel_latency_ms=cancel_ms,
+                           verbose=False, capital=10_000., leverage=5,
+                           execution_mode='nautilus_trade_fill', prob_fill_on_limit=None,
+                           prob_slippage=None, fill_model_seed=42)
+    try:
+        engine.add_venue(**_build_replay_venue_kwargs(args, None if market else 'cross'))
+        engine.add_instrument(make_instrument(maker_fee=.0002, taker_fee=.00055))
+        engine.add_strategy(probe)
+        data = []
+        for i, (second, price, size) in enumerate(tape):
+            ts = _START + second * 1_000_000_000
+            quote_size = Quantity.from_str(f'{1. if market else size:.3f}')
+            data.append(QuoteTick(INSTRUMENT_ID, Price.from_str(f'{price:.1f}'),
+                                  Price.from_str(f'{price:.1f}'), quote_size, quote_size, ts, ts))
+            data.append(TradeTick(INSTRUMENT_ID, Price.from_str(f'{price:.1f}'),
+                                  Quantity.from_str(f'{size:.3f}'),
+                                  AggressorSide.BUYER if price > 50_000 else AggressorSide.SELLER,
+                                  TradeId(f'T-{i}'), ts, ts))
+            if second == legacy_exit:
+                px = Price.from_str(f'{price:.1f}')
+                data.append(Bar(_BAR, px, px, px, px, quote_size, ts, ts))
+        engine.add_data(data)
+        engine.run()
+        orders = {}
+        for order in engine.cache.orders():
+            role = (order.tags or ['other'])[0].removeprefix('RTB-LEG:')
+            orders.setdefault(role, []).append((order.status.name, float(order.quantity),
+                                                float(order.filled_qty), order.is_reduce_only,
+                                                order.is_post_only, order.time_in_force.name))
+        rows = probe.native_trades_for_metrics()
+        closed = [t for t in rows if t['status'] == 'CLOSED']
+        metrics = BacktestMetrics.calculate_from_event_ledger(closed, 10_000., [])
+        _annotate_native_execution_metrics(metrics, rows, len(closed), strategy=probe)
+        return SimpleNamespace(rows=rows, metrics=metrics, orders=orders, snapshots=probe.snapshots,
+                               protection_accepted=probe.protection_accepted,
+                               protection_updates=probe.protection_updates)
+    finally:
+        engine.dispose()
+
+
+def _bytes(result):
+    # Native position and order IDs in the strategy ledger are deterministic.
+    return json.dumps([result.rows, result.metrics], default=str, sort_keys=True).encode()
+
+
+@pytest.mark.parametrize('short', [False, True])
+def test_limit_entry_cross_and_protected_exit(short):
+    cross = 50_051. if short else 49_949.
+    touch = 50_050.1 if short else 49_950.
+    exit_price = 48_999.
+    r = _run([(0, 50_000., 1.), (1, touch, 1.), (2, cross, .003),
+              (3, cross, .007), (5, exit_price, 1.), (6, exit_price, 1.)], short=short)
+    assert r.snapshots[1] == (1, 0, 0, None, False)
+    assert r.snapshots[2] == (2, 1, 1, (_START // 1_000_000) + 2_000, True)
+    assert r.orders['entry'] == [('FILLED', .01, .01, False, True, 'GTC')]
+    assert r.protection_accepted == [('RTB-LEG:stop_loss', .003), ('RTB-LEG:take_profit_1', .003)]
+    assert r.orders['stop_loss'][0][1] == .01
+    assert r.orders['take_profit_1'][0][1] == .01
+    assert r.orders['take_profit_1' if short else 'stop_loss'][0][2] == .01
+    assert r.rows[0]['entry_price'] == pytest.approx(touch)
+    assert r.rows[0]['entry_fee'] == pytest.approx(touch * .01 * .0002, abs=1e-8)
+    assert r.metrics['limit_entry']['filled'] == 1
+    assert r.metrics['limit_entry']['partially_filled'] == 1
+
+
+def test_limit_entry_touch_timeout_and_ignored_signal():
+    r = _run([(0, 50_000., 1.), (1, 49_950., 1.), (2, 50_000., 1.),
+              (5, 50_000., 1.), (6, 49_949., 1.)], evaluations=(0, 2))
+    assert r.rows == []
+    assert all(s[1:] == (0, 0, None, False) for s in r.snapshots)
+    assert r.orders == {'entry': [('CANCELED', .01, 0., False, True, 'GTC')]}
+    assert r.metrics['limit_entry'] == dict(submitted=1, filled=0, partially_filled=0,
+                                          cancelled_on_timeout=1, post_only_rejected=0,
+                                          ignored_signals_while_resting=1)
+
+
+def test_limit_entry_post_only_rejection():
+    r = _run([(0, 49_999., 1.), (1, 49_999., 1.)], offset=0.)
+    assert r.orders == {'entry': [('REJECTED', .01, 0., False, True, 'GTC')]}
+    assert r.rows == []
+    assert all(s[1:] == (0, 0, None, False) for s in r.snapshots)
+    assert r.metrics['limit_entry']['post_only_rejected'] == 1
+
+
+@pytest.mark.parametrize('brackets', [True, False])
+def test_limit_entry_fill_during_timeout_cancel(brackets):
+    # Cancel requested at t=4, reaches venue at t=7. Both fills are real exposure.
+    r = _run([(0, 50_000., 1.), (2, 49_949., .002), (5, 49_949., .003),
+              (8, 50_000., 1.), (9, 51_010., 1.), (10, 51_010., 1.)],
+             cancel_ms=3_000., brackets=brackets, legacy_exit=None if brackets else 9)
+    assert r.orders['entry'] == [('CANCELED', .01, .005, False, True, 'GTC')]
+    assert r.metrics['limit_entry']['cancelled_on_timeout'] == 1
+    assert r.metrics['limit_entry']['partially_filled'] == 1
+    assert r.rows[0]['entry_quantity'] == .005
+    assert r.rows[0]['status'] == 'CLOSED'
+    assert sum(order[2] for role, orders in r.orders.items() if role != 'entry' for order in orders) == .005
+    assert r.rows[0]['exit_reason'] == 'take_profit_1'
+    if brackets:
+        assert r.protection_accepted == [('RTB-LEG:stop_loss', .002), ('RTB-LEG:take_profit_1', .002)]
+        assert r.orders['stop_loss'][0][1] == .005
+        assert r.orders['take_profit_1'][0][1:3] == (.005, .005)
+
+
+def test_limit_entry_timeout_releases_daily_and_cooldown_for_new_signal():
+    r = _run([(0, 50_000., 1.), (5, 50_000., 1.), (6, 50_000., 1.),
+              (7, 49_949., .010), (8, 51_010., 1.)], evaluations=(0, 6))
+    assert [(status, filled) for status, _, filled, *_ in r.orders['entry']] == [
+        ('CANCELED', 0.), ('FILLED', .01),
+    ]
+    assert r.snapshots[-1][1:4] == (1, 1, _START // 1_000_000 + 7_000)
+    assert len(r.rows) == 1
+
+
+def test_limit_entry_timeout_before_venue_acceptance():
+    r = _run([(0, 50_000., 1.), (5, 50_000., 1.), (7, 50_000., 1.),
+              (8, 50_000., 1.), (9, 49_949., 1.)], insert_ms=6_000.)
+    assert r.orders == {'entry': [('CANCELED', .01, 0., False, True, 'GTC')]}
+    assert r.metrics['limit_entry']['cancelled_on_timeout'] == 1
+    assert r.rows == []
+
+
+def test_limit_entry_tp_fires_before_remainder_timeout():
+    r = _run([(0, 50_000., 1.), (1, 49_949., .003), (2, 51_010., .003),
+              (3, 49_949., 1.), (5, 51_010., 1.)])
+    assert r.orders['entry'] == [('CANCELED', .01, .003, False, True, 'GTC')]
+    assert len(r.rows) == 1
+    assert r.rows[0]['exit_reason'] == 'take_profit_1'
+    assert r.orders['take_profit_1'][0][2] == .003
+
+
+def test_limit_entry_growth_after_tp1_uses_opening_vwap_and_protects_remainder():
+    r = _run([(0, 50_000., 1.), (1, 49_949., .006), (2, 51_010., .003),
+              (3, 49_949., .004), (4, 50_000., 1.), (5, 50_000., 1.),
+              (6, 52_010., 1.), (8, 52_010., 1.)], cancel_ms=3_000., tp1_pct=50.)
+    assert r.orders['entry'][0][2] == .01
+    assert r.orders['stop_loss'][0][1] == .007
+    assert r.orders['take_profit_1'][0][1:3] == (.003, .003)
+    assert r.orders['take_profit_2'][0][1:3] == (.007, .007), r.protection_updates
+    assert [row['exit_reason'] for row in r.rows] == ['take_profit_1', 'take_profit_2']
+    assert [row['entry_price'] for row in r.rows] == pytest.approx([49_950., 49_950.])
+    assert sum(row['entry_fee'] for row in r.rows) == pytest.approx(49_950. * .01 * .0002, abs=1e-8)
+
+
+def test_limit_entry_tp2_filling_before_amend_keeps_protecting_new_exposure():
+    r = _run([(0, 50_000., 1.), (1, 49_949., .006), (2, 51_010., .003),
+              (3, 49_949., .004), (4, 50_000., 1.), (5, 52_010., 1.),
+              (6, 52_010., 1.), (8, 52_010., 1.)], cancel_ms=3_000., tp1_pct=50.)
+    assert sum(order[2] for order in r.orders['take_profit_2']) == .007
+    assert [row['exit_reason'] for row in r.rows] == ['take_profit_1', 'take_profit_2', 'take_profit_2']
+    assert sum(row['entry_fee'] for row in r.rows) == pytest.approx(49_950. * .01 * .0002, abs=1e-8)
+
+
+def test_limit_entry_grows_during_a_deferred_tp1_partial():
+    r = _run([(0, 50_000., 1.), (1, 49_949., .006), (2, 51_010., .001),
+              (3, 49_949., .004), (4, 50_000., 1.), (5, 50_000., 1.),
+              (6, 51_010., 1.), (8, 52_010., 1.)], cancel_ms=3_000., tp1_pct=50.)
+    assert r.orders['entry'][0][2] == .01
+    assert r.orders['take_profit_1'][0][1:3] == (.005, .005), r.protection_updates
+    assert r.orders['take_profit_2'][0][1:3] == (.005, .005)
+    assert [row['exit_reason'] for row in r.rows] == ['take_profit_1', 'take_profit_2']
+
+
+def test_limit_entry_grows_while_protection_is_in_flight():
+    r = _run([(0, 50_000., 1.), (2, 50_000., 1.), (3, 49_949., .003),
+              (4, 49_948., .007), (5, 50_000., 1.), (6, 51_010., 1.)], insert_ms=2_000.)
+    assert r.orders['entry'][0][2] == .01
+    assert r.orders['stop_loss'][0][1] == .01
+    assert r.orders['take_profit_1'][0][1:3] == (.01, .01)
+
+
+def test_limit_entry_gap_through_stop_on_open():
+    r = _run([(0, 50_000., 1.), (1, 48_999., .003), (2, 48_998., 1.),
+              (3, 49_949., 1.), (5, 50_000., 1.)])
+    assert r.orders['entry'][0][0:3] == ('CANCELED', .01, .003)
+    assert len(r.rows) == 1
+    assert r.rows[0]['exit_reason'] == 'stop_loss'
+    assert r.rows[0]['exit_price'] < 49_000.
+
+
+def test_limit_entry_repeat_run():
+    tape = [(0, 50_000., 1.), (2, 49_949., .003), (5, 50_000., 1.), (6, 51_010., 1.)]
+    assert _bytes(_run(tape)) == _bytes(_run(tape))
+
+
+def test_limit_entry_market_golden():
+    r = _run([(0, 50_000., 1.), (1, 50_000., 1.), (2, 51_010., 1.), (3, 51_010., 1.)],
+             market=True)
+    assert r.rows[0]['status'] == 'CLOSED'
+    assert 'limit_entry' not in r.metrics
+    assert sha256(_bytes(r)).hexdigest() == '4d77267f25fb3588d51d3c57c5af0563a129f040cbe671f0f44fa3dbc44d04a4'

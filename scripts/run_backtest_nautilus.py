@@ -1991,6 +1991,9 @@ def _annotate_native_execution_metrics(
     ledger = getattr(strategy, "_native_ledger", None) if strategy is not None else None
     metrics["native_fills_count"] = len(getattr(ledger, "order_events", [])) if ledger else 0
     metrics["commission_events_total"] = len(getattr(ledger, "commission_events", [])) if ledger else 0
+    entry_metrics = getattr(strategy, "limit_entry_metrics", None)
+    if entry_metrics is not None and (limit_entry := entry_metrics()) is not None:
+        metrics["limit_entry"] = limit_entry
     metrics.setdefault("parity_warnings", [])
 
 

@@ -65,8 +65,10 @@ from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.registry.bridge import RegistryBridge
 from backend_nautilus.signals.context_evaluator import ContextEvaluator
 from backend_nautilus.signals.context_state import ContextState
+from backend_nautilus.signals.execution_config import ExecutionConfig
 from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend_nautilus.signals.freshness import FreshnessTracker
+from backend_nautilus.signals.limit_entry import LimitEntry, LimitEntryStats, passive_price
 from backend_nautilus.signals.market_mode import MarketModeClassifier
 from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
@@ -313,6 +315,9 @@ class YAMLSignalStrategy(Strategy):
         self._native_peak_equity: float = self._native_current_equity
         self._pending_native_exit_reason: Optional[str] = None
         self._pending_native_entry: Optional[dict] = None
+        self._limit_entry: LimitEntry | None = None
+        self._limit_entry_stats = LimitEntryStats()
+        self._limit_pending_bracket_growth: dict[Any, Any] = {}
         self._pending_native_exit: Optional[dict] = None
         self._native_submitted_client_ids: set[str] = set()
         self._fresh_order_roles: dict[str, str] = {}
@@ -739,6 +744,8 @@ class YAMLSignalStrategy(Strategy):
 
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
+        if getattr(self, "_limit_entry", None) is not None:
+            self._cancel_limit_entry()
         # Preserve the final bar-close decision on rows that are still open
         # while the native backtest stops. Do not infer this for closed rows.
         if self._sim is None and not self._config.live_mode:
@@ -1521,7 +1528,7 @@ class YAMLSignalStrategy(Strategy):
             self._current_position is not None
             or self._pending_native_exit is not None
         )
-        if position_gate_blocked:
+        if position_gate_blocked and getattr(self, "_limit_entry", None) is None:
             if self._current_position is None and self._pending_native_exit is not None:
                 logger.debug(
                     "_evaluate blocked: native exit in-flight (_pending_native_exit set)"
@@ -1549,14 +1556,16 @@ class YAMLSignalStrategy(Strategy):
                 self._current_position is not None
                 or self._pending_native_exit is not None
             )
-            if in_loop_blocked:
+            resting = getattr(self, "_limit_entry", None) is not None
+            if in_loop_blocked and not resting:
                 break
             if not strategy.enabled:
                 continue
-            if not self._check_cooldown(name, strategy.cooldown_seconds, now_ms):
-                continue
-            if not self._check_daily_limit(name, strategy.max_daily_trades):
-                continue
+            if not resting:
+                if not self._check_cooldown(name, strategy.cooldown_seconds, now_ms):
+                    continue
+                if not self._check_daily_limit(name, strategy.max_daily_trades):
+                    continue
 
             try:
                 evaluation = self._trigger_evaluator.evaluate_strategy(
@@ -1597,6 +1606,10 @@ class YAMLSignalStrategy(Strategy):
                             name, evaluation.signal, price, now_ms,
                         )
                     continue
+                if resting:
+                    if evaluation.signal in ("LONG", "SHORT"):
+                        self._limit_entry_stats.ignored_signals_while_resting += 1
+                    continue
                 sig = self._create_signal(strategy, evaluation, price, now_ms)
                 logger.debug(
                     "[%s] signal=%s price=%.2f ts=%d",
@@ -1626,6 +1639,12 @@ class YAMLSignalStrategy(Strategy):
                     # allowed_market_modes so context_invalidation can close on a
                     # macro regime flip outside the strategy's set.
                     exit_config = self._load_exit_config(strategy)
+                    execution = getattr(strategy, "execution", None)
+                    if getattr(execution, "entry_order", None) == "limit":
+                        self._submit_native_entry(sig, price, now_ms, limit_plan=(
+                            execution, exit_config, strategy.allowed_market_modes,
+                        ))
+                        continue
                     self._current_position = OpenPosition.from_signal(
                         sig, exit_config,
                         allowed_market_modes=strategy.allowed_market_modes,
@@ -1678,34 +1697,37 @@ class YAMLSignalStrategy(Strategy):
                         }
                     else:
                         self._pending_entry_refund = None
-                    self.signals.append(sig)
-                    self._last_signal_time[name] = now_ms
-                    self._daily_count[name] = self._daily_count.get(name, 0) + 1
-                    # A2 (diagnostic, backtest-only): count an entry that opens in
-                    # the SAME 5m bar as a just-closed position. Behavior is
-                    # UNCHANGED — this only measures the by-design backtest↔live
-                    # divergence (inline sync close reopens the gate within the
-                    # bar; live waits for async on_position_closed).
-                    # getattr defaults keep this safe for strategies built via
-                    # __new__ (test harnesses that bypass __init__).
-                    #
-                    # JD-008: only a genuine LONG/SHORT ENTRY re-opens the gate, so
-                    # only such a signal can be a "same-bar re-entry". Gate the
-                    # increment AND the stamp consumption to entries — an accepted
-                    # CLOSE_LONG/CLOSE_SHORT (or any non-entry) signal in the same
-                    # bar must not miscount the diagnostic nor clear the close-bar
-                    # stamp before the real re-entry arrives.
-                    if sig.type in (SignalType.LONG, SignalType.SHORT):
-                        _last_close_ms = getattr(self, "_last_inline_full_close_ms", None)
-                        _cfg = getattr(self, "_config", None)
-                        if (
-                            not getattr(_cfg, "live_mode", False)
-                            and _last_close_ms is not None
-                            and int(now_ms // _REENTRY_DIAG_BAR_MS)
-                            == int(_last_close_ms // _REENTRY_DIAG_BAR_MS)
-                        ):
-                            self._same_bar_reentries = getattr(self, "_same_bar_reentries", 0) + 1
-                        self._last_inline_full_close_ms = None
+                    self._record_consumed_signal(name, sig, now_ms)
+
+    def _record_consumed_signal(self, name: str, sig: Signal, now_ms: float) -> None:
+        self.signals.append(sig)
+        self._last_signal_time[name] = now_ms
+        self._daily_count[name] = self._daily_count.get(name, 0) + 1
+        # A2 (diagnostic, backtest-only): count an entry that opens in
+        # the SAME 5m bar as a just-closed position. Behavior is
+        # UNCHANGED — this only measures the by-design backtest↔live
+        # divergence (inline sync close reopens the gate within the
+        # bar; live waits for async on_position_closed).
+        # getattr defaults keep this safe for strategies built via
+        # __new__ (test harnesses that bypass __init__).
+        #
+        # JD-008: only a genuine LONG/SHORT ENTRY re-opens the gate, so
+        # only such a signal can be a "same-bar re-entry". Gate the
+        # increment AND the stamp consumption to entries — an accepted
+        # CLOSE_LONG/CLOSE_SHORT (or any non-entry) signal in the same
+        # bar must not miscount the diagnostic nor clear the close-bar
+        # stamp before the real re-entry arrives.
+        if sig.type in (SignalType.LONG, SignalType.SHORT):
+            _last_close_ms = getattr(self, "_last_inline_full_close_ms", None)
+            _cfg = getattr(self, "_config", None)
+            if (
+                not getattr(_cfg, "live_mode", False)
+                and _last_close_ms is not None
+                and int(now_ms // _REENTRY_DIAG_BAR_MS)
+                == int(_last_close_ms // _REENTRY_DIAG_BAR_MS)
+            ):
+                self._same_bar_reentries = getattr(self, "_same_bar_reentries", 0) + 1
+            self._last_inline_full_close_ms = None
 
     def _update_context(self, now_ms: float) -> None:
         """Recalculate ContextState synchronously (FR-SS-2, FR-SC-1)."""
@@ -1994,8 +2016,11 @@ class YAMLSignalStrategy(Strategy):
 
     # ── Native order submission (nautilus_trade_fill) ──────────────────────────
 
-    def _submit_native_entry(self, sig: Signal, price: float, now_ms: float) -> bool:
-        """Submit a Nautilus native MarketOrder for the entry signal.
+    def _submit_native_entry(
+        self, sig: Signal, price: float, now_ms: float, *,
+        limit_plan: tuple[ExecutionConfig, ExitConfig, list[str] | None] | None = None,
+    ) -> bool:
+        """Submit a Nautilus native entry order for the signal.
 
         Requires a running Nautilus kernel context — self.order_factory and
         self.submit_order are only available inside a BacktestEngine/TradingNode.
@@ -2090,7 +2115,25 @@ class YAMLSignalStrategy(Strategy):
         # identical guard so both lanes agree with the venue.
         qty_float = float(qty)
         min_notional = self._entry_min_notional()
-        entry_notional = qty_float * price
+        limit_px = None
+        if limit_plan is not None:
+            instrument = self._resolve_instrument()
+            if instrument is None:
+                self._rollback_tentative_native_entry()
+                return False
+            rounded = passive_price(
+                price, limit_plan[0].entry_offset_bps, instrument.price_increment.as_decimal(),
+                buy=side == OrderSide.BUY,
+            )
+            if (
+                rounded <= 0
+                or (instrument.min_price is not None and rounded < instrument.min_price.as_decimal())
+                or (instrument.max_price is not None and rounded > instrument.max_price.as_decimal())
+            ):
+                self._rollback_tentative_native_entry()
+                return False
+            limit_px = instrument.make_price(rounded)
+        entry_notional = qty_float * (price if limit_px is None else float(limit_px))
         # G5 fix: require a small buffer ABOVE the raw min_notional (see
         # _MIN_NOTIONAL_BUFFER docstring) — the pre-submit notional is computed
         # off the SIGNAL price, not the actual next-tick fill price.
@@ -2115,7 +2158,7 @@ class YAMLSignalStrategy(Strategy):
         # quantized notional. None default → backtest/paper paths unchanged.
         gate = getattr(self._config, "execution_gate", None)
         if gate is not None:
-            notional = qty_float * price
+            notional = entry_notional
             if not gate.allow_entry(
                 symbol=INSTRUMENT_ID_STR,
                 notional_usdt=notional,
@@ -2138,6 +2181,10 @@ class YAMLSignalStrategy(Strategy):
         # close (`_resize_bracket_sl_to_remaining`) — over-sizing at submit is safe
         # because of that resize, NOT because reduce_only would auto-cap it (mem #2558).
         self._pending_native_entry["intended_quantity"] = float(qty)
+        if limit_px is not None:
+            execution, exit_config, market_modes = limit_plan
+            return self._submit_limit_entry(sig, side, qty, limit_px, execution.entry_timeout_seconds,
+                                            exit_config, market_modes)
 
         try:
             # Option A (Phase 3.3): plain MARKET entry; the protective SL/TP1/TP2 are
@@ -2224,6 +2271,95 @@ class YAMLSignalStrategy(Strategy):
             self._rollback_tentative_native_entry()
             return False
         return True
+
+    def _submit_limit_entry(self, sig, side, qty, price, timeout, exit_config, market_modes) -> bool:
+        from nautilus_trader.model.enums import TimeInForce
+
+        metadata = self._pending_native_entry
+        self._pending_native_entry = None  # MARKET-only tentative lock/refund machinery.
+        order = self.order_factory.limit(
+            instrument_id=self._instrument_id, order_side=side, quantity=qty, price=price,
+            post_only=True, time_in_force=TimeInForce.GTC, tags=["RTB-LEG:entry"],
+        )
+        entry = LimitEntry(order, sig, exit_config, market_modes, metadata)
+        self._limit_entry = entry  # Set before submit: a terminal denial can dispatch inline.
+        self.clock.set_time_alert_ns(
+            entry.alert_name, self.clock.timestamp_ns() + timeout * 1_000_000_000,
+            callback=self._expire_limit_entry,
+        )
+        self._record_submitted_client_order_id(order)
+        self._record_fresh_order_role(order, "entry")
+        self._limit_entry_stats.submitted += 1
+        self.submit_order(order)
+        return True
+
+    def limit_entry_metrics(self) -> dict[str, int] | None:
+        if any(getattr(getattr(s, "execution", None), "entry_order", None) == "limit"
+               for s in getattr(self, "_strategies", {}).values()):
+            return vars(self._limit_entry_stats).copy()
+        return None
+
+    def _expire_limit_entry(self, event: Any) -> None:
+        entry = self._limit_entry
+        if entry is not None and event.name == entry.alert_name:
+            entry.timed_out = True
+            self._cancel_limit_entry()
+
+    def _cancel_limit_entry(self) -> None:
+        entry = getattr(self, "_limit_entry", None)
+        if entry is None or entry.order.is_closed:
+            return
+        entry.cancel_requested = True
+        # A delayed insert can reach the venue *after* the cancel. Wait for
+        # acceptance in that case, then cancel without releasing the fill lock.
+        if entry.order.venue_order_id is not None and not entry.order.is_pending_cancel:
+            self.cancel_order(entry.order)
+
+    def on_order_accepted(self, event: Any) -> None:
+        entry = getattr(self, "_limit_entry", None)
+        cid = event.client_order_id
+        if entry is not None and entry.cancel_requested and entry.order.client_order_id == cid:
+            self._cancel_limit_entry()
+        pending_growth = self._limit_pending_bracket_growth.pop(cid, None)
+        if pending_growth is not None and cid in (self._bracket_sl_id, self._bracket_tp1_id, self._bracket_tp2_id):
+            self._grow_protective_leg(cid, pending_growth)
+
+    def _finish_limit_entry(self, entry: LimitEntry) -> None:
+        self._limit_entry = None
+        if entry.alert_name in self.clock.timer_names:
+            self.clock.cancel_timer(entry.alert_name)
+
+    def _limit_entry_terminal(self, event: Any, terminal: str) -> bool:
+        entry = getattr(self, "_limit_entry", None)
+        if entry is None or entry.order.client_order_id != getattr(event, "client_order_id", None):
+            return False
+        if terminal == "canceled" and entry.timed_out:
+            self._limit_entry_stats.cancelled_on_timeout += 1
+        if terminal == "rejected" and event.due_post_only:
+            self._limit_entry_stats.post_only_rejected += 1
+        self._finish_limit_entry(entry)
+        return True
+
+    def _confirm_limit_entry_fill(self, entry: LimitEntry, fill: dict) -> None:
+        fill_ms = fill["ts_event"] // 1_000_000
+        if not entry.has_fill:
+            entry.has_fill = True
+            self._limit_entry_stats.filled += 1
+            self._maybe_daily_reset(fill_ms)
+            self._record_consumed_signal(entry.signal.strategy_name, entry.signal, fill_ms)
+        if not entry.order.is_closed and not entry.saw_partial:
+            entry.saw_partial = True
+            self._limit_entry_stats.partially_filled += 1
+        if self._native_open_trade is None:
+            pos = OpenPosition.from_signal(
+                entry.signal, entry.exit_config, allowed_market_modes=entry.allowed_market_modes,
+            )
+            pos.entry_time_ms = fill_ms
+            pos.entry_price = self._native_float(fill["price"])
+            self._current_position = pos
+            self._open_native_position_id = self._TENTATIVE_POSITION_ID
+        if entry.order.is_closed:
+            self._finish_limit_entry(entry)
 
     def _refund_tentative_entry_counters(self) -> None:
         """Undo the D1 entry consumption after an async ENTRY-order rejection.
@@ -2501,7 +2637,29 @@ class YAMLSignalStrategy(Strategy):
             raise RuntimeError("native bracket exits require the native execution path (no TradeSimulator)")
         self._native_bracket_exits = True
 
-    def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None) -> None:
+    def _grow_protective_leg(self, cid, leaves_qty) -> bool:
+        """Amend in place without a cancel/replacement gap or duplicate coverage.
+
+        Replay 1.231.0 changes total quantity, not leaves quantity. The venue
+        may reset LIMIT queue priority; no priority preservation is assumed.
+        """
+        if cid is None:
+            return False
+        order = self.cache.order(cid)
+        if order is None or order.is_closed:
+            return False
+        if order.venue_order_id is None:
+            # Insert latency may exceed update latency. The matching engine
+            # cannot amend a leg it has not accepted; retain the latest size.
+            self._limit_pending_bracket_growth[cid] = leaves_qty
+            return True
+        total_qty = self._safe_native_quantity(float(order.filled_qty) + float(leaves_qty))
+        if total_qty is not None and total_qty != order.quantity:
+            self.modify_order(order, quantity=total_qty)
+        return True
+
+    def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None,
+                                  *, grow: bool = False) -> None:
         """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
         orders so the SimulatedExchange fills them intrabar in true tick order:
           - SL  = STOP_MARKET (TriggerType.LAST_PRICE), full qty
@@ -2560,14 +2718,15 @@ class YAMLSignalStrategy(Strategy):
         tp2_level = getattr(pos, "tp2_price", None)
         exit_side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
 
-        self._bracket_sl_id = None
-        self._bracket_tp1_id = None
-        self._bracket_tp2_id = None
-        # New bracket armed for a fresh entry → the SL sits at its INITIAL level;
-        # any prior trailing-raise flag must not leak into this position's on-fill
-        # labeling (FIX G R2).
-        self._bracket_sl_trailing_raised = False
-        self._bracket_sl_venue_stale = False
+        if not grow:
+            self._bracket_sl_id = None
+            self._bracket_tp1_id = None
+            self._bracket_tp2_id = None
+            # New bracket armed for a fresh entry → the SL sits at its INITIAL level;
+            # any prior trailing-raise flag must not leak into this position's on-fill
+            # labeling (FIX G R2).
+            self._bracket_sl_trailing_raised = False
+            self._bracket_sl_venue_stale = False
 
         # SL — submitted at FULL qty (protects the whole position pre-TP1). It is
         # RESIZED down to the confirmed remainder after a TP1 partial close
@@ -2575,7 +2734,7 @@ class YAMLSignalStrategy(Strategy):
         # cap it (stale-clamp overfill+flip, mem #2558).
         if sl_level:
             sl_qty = self._safe_native_quantity(full_qty)
-            if sl_qty is not None:
+            if sl_qty is not None and not (grow and self._grow_protective_leg(self._bracket_sl_id, sl_qty)):
                 sl = self.order_factory.stop_market(
                     instrument_id=self._instrument_id, order_side=exit_side,
                     quantity=sl_qty, trigger_price=inst.make_price(float(sl_level)),
@@ -2603,8 +2762,15 @@ class YAMLSignalStrategy(Strategy):
             # exists it takes the remainder; otherwise the remainder rides on SL/max_hold.
             partial = tp1_close_pct < 100.0
             tp1_qty_val = full_qty * (tp1_close_pct / 100.0) if partial else full_qty
-            tp1_qty = self._safe_native_quantity(tp1_qty_val)
-            if tp1_qty is not None:
+            if grow and partial and self._bracket_tp1_id is not None:
+                tp1_order = self.cache.order(self._bracket_tp1_id)
+                if tp1_order is not None:
+                    # TP1's confirmed exits are no longer in full_qty. Allocate
+                    # against the pre-TP1 size, then subtract those actual fills.
+                    closed = float(tp1_order.filled_qty)
+                    tp1_qty_val = max((full_qty + closed) * tp1_close_pct / 100.0 - closed, 0.0)
+            tp1_qty = None if grow and pos.tp1_hit else self._safe_native_quantity(tp1_qty_val)
+            if tp1_qty is not None and not (grow and self._grow_protective_leg(self._bracket_tp1_id, tp1_qty)):
                 tp1 = self.order_factory.limit(
                     instrument_id=self._instrument_id, order_side=exit_side,
                     quantity=tp1_qty, price=inst.make_price(float(tp1_level)),
@@ -2638,7 +2804,7 @@ class YAMLSignalStrategy(Strategy):
             if partial and tp2_level is not None:
                 _tp1_submitted_qty = float(tp1_qty) if tp1_qty is not None else 0.0
                 tp2_qty = self._safe_native_quantity(max(full_qty - _tp1_submitted_qty, 0.0))
-                if tp2_qty is not None:
+                if tp2_qty is not None and not (grow and self._grow_protective_leg(self._bracket_tp2_id, tp2_qty)):
                     tp2 = self.order_factory.limit(
                         instrument_id=self._instrument_id, order_side=exit_side,
                         quantity=tp2_qty, price=inst.make_price(float(tp2_level)),
@@ -3019,6 +3185,9 @@ class YAMLSignalStrategy(Strategy):
             if close_pct <= 0.0:
                 return False
 
+        if getattr(self, "_limit_entry", None) is not None:
+            self._cancel_limit_entry()
+
         # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
         # the still-working native SL/TP first so they don't orphan onto the next
         # position (OCO only auto-cancels on a bracket-leg fill, not on this close).
@@ -3285,6 +3454,14 @@ class YAMLSignalStrategy(Strategy):
             self._native_overfill_flatten_in_flight = False
             return
 
+        limit_entry = getattr(self, "_limit_entry", None)
+        if limit_entry is not None and str(limit_entry.order.client_order_id) == str(cid):
+            self._confirm_limit_entry_fill(limit_entry, fill)
+        elif limit_entry is not None:
+            if self._native_open_trade is not None:
+                self._cancel_limit_entry()
+            limit_entry = None
+
         if self._native_open_trade is None:
             # CONDITION-EXIT PHANTOM-ROW FIX (engram nautilus/native-ledger/
             # condition-exit-phantom-row, mem #2483). After a synchronous inline
@@ -3327,7 +3504,8 @@ class YAMLSignalStrategy(Strategy):
             # `__new__`-built unit harnesses that skip __init__ still work.
             stash = getattr(self, "_native_ledger_trade_pending_close", None)
             if (
-                stash is not None
+                limit_entry is None
+                and stash is not None
                 and getattr(self, "_pending_native_exit_reason", None) is not None
                 and self._position_event_matches_trade(fill.get("position_id"), stash)
                 and fill.get("order_side") != stash.get("entry_side")
@@ -3364,20 +3542,21 @@ class YAMLSignalStrategy(Strategy):
                 )
                 return
             self._native_trade_counter += 1
+            metadata = limit_entry.metadata if limit_entry else (self._pending_native_entry or {})
             self._native_open_trade = {
                 "id": self._native_trade_counter,
-                "strategy_name": (self._pending_native_entry or {}).get("strategy_name", "native_nautilus"),
+                "strategy_name": metadata.get("strategy_name", "native_nautilus"),
                 "entry_time": fill.get("ts_event"),
                 "entry_price": fill.get("price"),
-                "entry_intended_price": (self._pending_native_entry or {}).get("intended_price"),
-                "entry_intended_time": (self._pending_native_entry or {}).get("intended_time"),
+                "entry_intended_price": metadata.get("intended_price"),
+                "entry_intended_time": metadata.get("intended_time"),
                 "entry_quantity": fill.get("quantity"),
                 "opening_quantity": fill.get("quantity"),
                 "entry_fee": fill.get("commission"),
                 "entry_side": fill.get("order_side"),
-                "convergence_score": (self._pending_native_entry or {}).get("convergence_score", 0),
-                "market_mode": (self._pending_native_entry or {}).get("market_mode", ""),
-                "macro_entry_decision": (self._pending_native_entry or {}).get("macro_entry_decision"),
+                "convergence_score": metadata.get("convergence_score", 0),
+                "market_mode": metadata.get("market_mode", ""),
+                "macro_entry_decision": metadata.get("macro_entry_decision"),
                 "entry_client_order_id": fill.get("client_order_id"),
                 "entry_order_id": fill.get("order_id"),
                 "entry_position_id": fill.get("position_id"),
@@ -3397,6 +3576,8 @@ class YAMLSignalStrategy(Strategy):
                 # PRIMARY entry-construction site.
                 "accrued_funding": 0.0,
             }
+            if limit_entry is not None:
+                self._native_open_trade["limit_entry"] = True
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
             # C1: seed the VWAP notional accumulator Σ(price·qty) from the FIRST
             # entry-fill slice. Additional slices fold into it in
@@ -3412,7 +3593,7 @@ class YAMLSignalStrategy(Strategy):
             # FIX R2: read intended_quantity BEFORE nulling _pending_native_entry so
             # _submit_protective_orders can size brackets to the full intended position
             # rather than the (potentially partial) first fill slice.
-            _intended_qty = (self._pending_native_entry or {}).get("intended_quantity")
+            _intended_qty = None if limit_entry else (self._pending_native_entry or {}).get("intended_quantity")
             self._pending_native_entry = None
             # G4: the entry resolved via a genuine FILL — any in-flight
             # defensive cancel race (watchdog fired just before the fill event
@@ -3428,9 +3609,20 @@ class YAMLSignalStrategy(Strategy):
             # in tick order by the SimulatedExchange).
             if getattr(self, "_native_bracket_exits", False) and self._sim is None:
                 self._submit_protective_orders(fill, intended_qty=_intended_qty)
-        elif self._is_native_entry_partial_fill(fill):
+        elif limit_entry is not None or self._is_native_entry_partial_fill(fill):
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
-            self._aggregate_native_entry_fill(fill)
+            if limit_entry is None:
+                self._aggregate_native_entry_fill(fill)
+            else:
+                prior_qty = self._native_live_open_quantity(self._native_open_trade) or 0.0
+                self._aggregate_native_entry_fill(fill, maker=True)
+                pos = self._current_position
+                if pos is not None:
+                    pos.entry_price = self._native_float(self._native_open_trade["entry_price"])
+                pending = self._pending_native_exit
+                if self._native_bracket_exits and (pending is None or pending.get("source") == "bracket_fill"):
+                    remaining = prior_qty + self._native_float(fill["quantity"])
+                    self._submit_protective_orders(fill, intended_qty=remaining, grow=True)
         elif self._native_open_trade is not None:
             # C1 hardening (position-identity guard): apply this exit fill ONLY to the
             # trade it belongs to. A stale async fill from a PRIOR position (same-bar
@@ -3621,7 +3813,10 @@ class YAMLSignalStrategy(Strategy):
                         # BUG 2: never cancel the leg currently filling — exclude its
                         # own client_order_id so a multi-slice fill of THIS leg is not
                         # truncated under a LatencyModel.
-                        if _bracket_close_pct >= 100.0 and self._bracket_leg_order_is_closed(_cid):
+                        if (
+                            not self._native_open_trade.get("limit_entry")
+                            and _bracket_close_pct >= 100.0 and self._bracket_leg_order_is_closed(_cid)
+                        ):
                             self._cancel_bracket_orders(exclude_cid=_cid)
                     elif (
                         self._pending_native_exit.get("source") == "bracket_fill"
@@ -3900,7 +4095,26 @@ class YAMLSignalStrategy(Strategy):
             self._native_open_trade.get("exit_fill_quantity") is not None
             and self._pending_native_exit_reason is not None
         ):
+            trade = self._native_open_trade
+            pending = self._pending_native_exit or {}
+            if trade.get("limit_entry"):
+                remaining = self._native_float(position.get("quantity"))
+                if remaining > self._native_float(trade.get("remaining_quantity") or trade.get("entry_quantity")):
+                    # This PositionChanged was an entry fill arriving while a
+                    # previous exit leg was still being accumulated.
+                    trade["remaining_quantity"] = position["quantity"]
+                    return
             self._record_native_partial_close(position)
+            if (
+                trade.get("limit_entry") and pending.get("source") == "bracket_fill"
+                and pending.get("close_pct") == 100.0 and self._native_open_trade is not trade
+            ):
+                # A leg can finish before its growth amend reaches the venue.
+                # PositionChanged proves there is still exposure; re-arm only
+                # missing legs and let PositionClosed own the final OCO cancel.
+                self._submit_protective_orders(
+                    {}, intended_qty=self._native_float(position.get("quantity")), grow=True,
+                )
             return
         if position.get("quantity") is not None:
             self._native_open_trade["remaining_quantity"] = position.get("quantity")
@@ -4027,7 +4241,7 @@ class YAMLSignalStrategy(Strategy):
         # mis-classify a later leg as "first" if a prior breakeven partial netted to
         # exactly 0.0 (the codebase already retired that anti-pattern for F-1).
         _first_close = open_trade.get("_partial_pnl_baseline") is None
-        partial_entry_fee = original_entry_fee if _first_close else 0.0
+        partial_entry_fee = original_entry_fee if (_first_close or open_trade.get("limit_entry")) else 0.0
         remaining_entry_fee = 0.0
 
         # New OPEN leg for the surviving quantity (entry-side fields copied from the
@@ -4059,6 +4273,7 @@ class YAMLSignalStrategy(Strategy):
             # so on_position_closed can subtract it and store only the remainder's
             # share (preventing TP1 PnL from being counted twice in per-trade metrics).
             "_partial_pnl_baseline": self._native_float(position.get("realized_pnl")),
+            **({"limit_entry": True} if open_trade.get("limit_entry") else {}),
             **self._imputed_fee_carry(open_trade),
             # Funding-settlement carry (JD-005/JA-005): COPY the accrued
             # funding off the original row onto the remainder leg — the
@@ -4237,7 +4452,7 @@ class YAMLSignalStrategy(Strategy):
         # per leg. Display-only; see the twin note in _record_native_partial_close.
         # EXACT first-close discriminator via key-presence (RA-B-002).
         _first_close = open_trade.get("_partial_pnl_baseline") is None
-        partial_entry_fee = original_entry_fee if _first_close else 0.0
+        partial_entry_fee = original_entry_fee if (_first_close or open_trade.get("limit_entry")) else 0.0
         remaining_entry_fee = 0.0
 
         # Leg PnL from the strategy-tracked cumulative realized (pre-full-close),
@@ -4275,6 +4490,7 @@ class YAMLSignalStrategy(Strategy):
             # (prevents TP1 PnL being counted twice) — same contract as
             # _record_native_partial_close's remainder leg.
             "_partial_pnl_baseline": _cum_pnl,
+            **({"limit_entry": True} if open_trade.get("limit_entry") else {}),
             **self._imputed_fee_carry(open_trade),
             # Funding-settlement carry (JD-005/JA-005) — same contract as the
             # sibling split site above: copy off the original row, zero the
@@ -4481,6 +4697,21 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
+        if getattr(self, "_limit_entry", None) is not None and self._limit_entry_terminal(event, "rejected"):
+            return
+        trade = getattr(self, "_native_open_trade", None)
+        if (
+            trade and trade.get("limit_entry") and client_order_id is not None
+            and client_order_id == self._bracket_sl_id and "was in the market" in reason
+        ):
+            # Nautilus rejects a newly submitted STOP_MARKET if the entry gapped
+            # through it. The stop has already been breached: exit reduce-only
+            # at the actual market instead of leaving the fill unprotected.
+            self._limit_pending_bracket_growth.pop(client_order_id, None)
+            self._bracket_sl_id = None
+            stop = self._current_position.current_sl
+            self._submit_native_exit(ExitSignal("stop_loss", stop), stop, event.ts_event // 1_000_000)
+            return
         self._handle_exit_rejection("rejected", reason, client_order_id=client_order_id)
 
     def on_order_denied(self, event: Any) -> None:
@@ -4491,7 +4722,8 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
-        self._handle_exit_rejection("denied", reason, client_order_id=client_order_id)
+        if getattr(self, "_limit_entry", None) is None or not self._limit_entry_terminal(event, "denied"):
+            self._handle_exit_rejection("denied", reason, client_order_id=client_order_id)
 
     def on_order_modify_rejected(self, event: Any) -> None:
         """Live T9: the venue refused to move the native SL (Binance rejects
@@ -4535,7 +4767,11 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
-        self._handle_exit_rejection("canceled", reason, client_order_id=client_order_id)
+        if getattr(self, "_limit_entry", None) is None or not self._limit_entry_terminal(event, "canceled"):
+            growth = getattr(self, "_limit_pending_bracket_growth", None)
+            if growth:
+                growth.pop(client_order_id, None)
+            self._handle_exit_rejection("canceled", reason, client_order_id=client_order_id)
 
     def on_order_expired(self, event: Any) -> None:
         """Maneja OrderExpired de Nautilus para órdenes en vuelo (entrada o salida).
@@ -4550,7 +4786,8 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
-        self._handle_exit_rejection("expired", reason, client_order_id=client_order_id)
+        if getattr(self, "_limit_entry", None) is None or not self._limit_entry_terminal(event, "expired"):
+            self._handle_exit_rejection("expired", reason, client_order_id=client_order_id)
 
     def _pending_exit_is_this_terminal_leg(self, cid_str: str) -> bool:
         """JD PROMPT B r3 round-2 (W1 helper): True only when the currently
@@ -5095,13 +5332,17 @@ class YAMLSignalStrategy(Strategy):
             return str(entry_position_id) == str(fill_position_id)
         return fill.get("client_order_id") == self._native_open_trade.get("entry_client_order_id")
 
-    def _aggregate_native_entry_fill(self, fill: dict) -> None:
+    def _aggregate_native_entry_fill(self, fill: dict, *, maker: bool = False) -> None:
         if self._native_open_trade is None:
             return
+        opening_qty = self._native_open_trade.get("opening_quantity") if maker else None
         self._native_open_trade["entry_quantity"] = self._sum_native_values(
             self._native_open_trade.get("entry_quantity"), fill.get("quantity")
         )
-        self._native_open_trade["opening_quantity"] = self._native_open_trade["entry_quantity"]
+        self._native_open_trade["opening_quantity"] = (
+            self._sum_native_values(opening_qty, fill.get("quantity")) if maker
+            else self._native_open_trade["entry_quantity"]
+        )
         self._native_open_trade["entry_fee"] = self._sum_native_values(
             self._native_open_trade.get("entry_fee"), fill.get("commission")
         )
@@ -5116,7 +5357,7 @@ class YAMLSignalStrategy(Strategy):
             self._native_float(fill.get("price"))
             * self._native_float(fill.get("quantity"))
         )
-        total_qty = self._native_float(self._native_open_trade.get("entry_quantity"))
+        total_qty = self._native_float(self._native_open_trade["opening_quantity"])
         if total_qty > 0.0:
             self._native_open_trade["entry_price"] = (
                 self._native_entry_notional_accum / total_qty
@@ -6266,6 +6507,8 @@ class YAMLSignalStrategy(Strategy):
         trade = self._native_open_trade
         if trade is None:
             return  # defensive — gated by callers, never expected
+        if getattr(self, "_limit_entry", None) is not None:
+            self._cancel_limit_entry()
 
         side = snapshot["side"]
         liq = snapshot["liq"]
