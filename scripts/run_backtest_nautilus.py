@@ -425,6 +425,15 @@ NOTE: Must be run with .venv-nautilus Python:
              "nautilus_l2_fill requires an explicit validated producer bundle. Default: nautilus_trade_fill.",
     )
     parser.add_argument(
+        "--limit-fill-rule",
+        choices=["cross", "touch"],
+        default=None,
+        help="Fresh Replay Nautilus only: for maker execution, cross (default) "
+             "requires a trade through the resting price; touch uses the legacy "
+             "fill-on-touch model. Run both; a result that only wins on touch "
+             "is not trustworthy. Ignored for market-only strategies.",
+    )
+    parser.add_argument(
         "--l2-manifest-path", default=None,
         help="Producer-native L2 replay bundle path (required for nautilus_l2_fill).",
     )
@@ -477,6 +486,8 @@ NOTE: Must be run with .venv-nautilus Python:
              "no queue-position model, optimistic on the exit leg. Setting this "
              "attaches a nautilus_trader FillModel to the replay venue. "
              "Default None = unset, bit-identical to current behavior. "
+             "For maker execution, must agree with the limit fill rule "
+             "(0 for cross, 1 for touch). "
              "Stress-only diagnostic -- never a promotion credential.",
     )
     parser.add_argument(
@@ -492,8 +503,8 @@ NOTE: Must be run with .venv-nautilus Python:
         type=int,
         default=42,
         help="(WU4) Random seed for the opt-in FillModel (deterministic fills "
-             "per seed). Only used when --prob-fill-on-limit or --prob-slippage "
-             "is set. Default 42.",
+             "per seed). Used by cross or when --prob-fill-on-limit or "
+             "--prob-slippage is set. Default 42.",
     )
     parser.add_argument(
         "--native-bracket-exits",
@@ -1600,6 +1611,7 @@ def _build_report_text(
         mode_line,
         f"Engine:     backend_nautilus (NautilusTrader)",
         f"Execution:  {execution_mode}",
+        *([f"Limit fills: {m['limit_fill_rule']}"] if "limit_fill_rule" in m else []),
         f"Capital:    ${capital:,.2f} USDT | Leverage: {leverage}x",
         f"Fees:       Taker {fees_pct:.3f}%"
         + (f" / Maker {m['maker_fees_pct']:.3f}%" if m.get("maker_fees_pct") is not None else "")
@@ -2067,6 +2079,7 @@ def _augment_native_metrics(
     args,
     capital: float,
     execution_mode: str,
+    limit_fill_rule: str | None = None,
 ) -> None:
     """PURE helper (judgment-day round 1, FIX 4) -- the exact WU3/WU4/WU1
     native-metrics wiring, factored out of `main()` so it is mutation-proof:
@@ -2108,8 +2121,12 @@ def _augment_native_metrics(
         from backend_nautilus.backtest.fill_model import fill_model_metrics
 
         metrics["fill_model"] = fill_model_metrics(
-            args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
+            _effective_limit_probability(args, limit_fill_rule),
+            args.prob_slippage,
+            args.fill_model_seed,
         )
+        if limit_fill_rule is not None:
+            metrics["limit_fill_rule"] = limit_fill_rule
     else:
         metrics["fill_model"] = "n/a_compat_mode"
     # WU1 (C1/H4/H5/M1/M5): native (nautilus_trade_fill) mode ignores
@@ -2716,6 +2733,114 @@ def _abort_if_compat_drops_depth(plan: Any, dependency_plan_active: bool) -> Non
     sys.exit(1)
 
 
+def _resolve_limit_fill_rule(args, strategies) -> str | None:
+    for strategy in strategies:
+        execution = getattr(strategy, "execution", None)
+        if (getattr(execution, "entry_order", None) == "limit"
+                or getattr(execution, "tp_order", None) == "limit_post_only"):
+            break
+    else:
+        return None
+
+    if args.use_nautilus_cache or args.execution_mode != "nautilus_trade_fill":
+        print(
+            "Error: limit execution requires fresh Replay Nautilus "
+            "(--execution-mode nautilus_trade_fill without --use-nautilus-cache).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    rule = args.limit_fill_rule or "cross"
+    probability = 0.0 if rule == "cross" else 1.0
+    if args.prob_fill_on_limit is not None and args.prob_fill_on_limit != probability:
+        print(
+            f"Error: --limit-fill-rule {rule} requires "
+            f"--prob-fill-on-limit {probability:g} or leaving it unset.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return rule
+
+
+def _effective_limit_probability(args, limit_fill_rule: str | None) -> float | None:
+    return 0.0 if limit_fill_rule == "cross" else args.prob_fill_on_limit
+
+
+def _build_replay_venue_kwargs(args, limit_fill_rule: str | None) -> dict:
+    """Assemble fresh replay venue options without changing market-only defaults."""
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.enums import AccountType, OmsType
+    from nautilus_trader.model.identifiers import Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.backtest.fill_model import fill_model_kwargs_from_probs
+    from backend_nautilus.backtest.latency import latency_nanos_from_ms
+
+    # Opt-in network latency on the REPLAY venue only (never the Cribado cache
+    # venues). Default 0.0 → latency_nanos is None → no LatencyModel attached →
+    # identical to the zero-latency baseline, so golden/determinism tests are
+    # untouched. See backend_nautilus/backtest/latency.py.
+    latency_nanos = latency_nanos_from_ms(
+        base_ms=args.latency_ms,
+        insert_ms=args.insert_latency_ms,
+        cancel_ms=args.cancel_latency_ms,
+    )
+    venue_kwargs: dict = dict(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(args.capital, USDT)],
+        default_leverage=Decimal(str(args.leverage)),
+        # FIDELITY (backtest ↔ paper): match the paper Sandbox venue exactly.
+        # The paper SandboxExecutionClientConfig sets bar_execution=False,
+        # trade_execution=True (scripts/run_live_nautilus.py) so MARKET entries
+        # fill against real TRADE ticks. Without these, the backtest replay venue
+        # inherits Nautilus's default (bar_execution=True) and can fill a MARKET
+        # entry against the just-closed BAR (≈ the signal price) — an optimistic
+        # look-ahead divergence vs paper/real. The backtest feeds TradeTicks to
+        # the exchange (engine.add_data(ticks)), so trade-based matching is
+        # available. See the FIDELITY rule in CLAUDE.md.
+        bar_execution=False,
+        trade_execution=True,
+    )
+    if latency_nanos is not None:
+        from nautilus_trader.backtest.models import LatencyModel
+
+        venue_kwargs["latency_model"] = LatencyModel(**latency_nanos)
+        if args.verbose:
+            print(
+                f"[latency] base={args.latency_ms}ms insert={args.insert_latency_ms}ms "
+                f"cancel={args.cancel_latency_ms}ms applied to replay venue"
+            )
+    if limit_fill_rule == "cross":
+        # Nautilus 1.231.0 models consumption and queue from the replay feed;
+        # aggTrades and synthetic quotes do not reconstruct real Binance FIFO.
+        venue_kwargs.update(liquidity_consumption=True, queue_position=True)
+
+    # Compat fills via TradeSimulator and ignores the venue FillModel.
+    _fill_model_kwargs = (
+        fill_model_kwargs_from_probs(
+            _effective_limit_probability(args, limit_fill_rule),
+            args.prob_slippage,
+            args.fill_model_seed,
+        )
+        if args.execution_mode == "nautilus_trade_fill"
+        else None
+    )
+    if _fill_model_kwargs is not None:
+        from nautilus_trader.backtest.models import FillModel
+
+        venue_kwargs["fill_model"] = FillModel(**_fill_model_kwargs)
+        if args.verbose:
+            print(
+                f"[fill_model] prob_fill_on_limit={_fill_model_kwargs['prob_fill_on_limit']} "
+                f"prob_slippage={_fill_model_kwargs['prob_slippage']} "
+                f"seed={_fill_model_kwargs['random_seed']} applied to replay venue"
+            )
+    return venue_kwargs
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -2869,6 +2994,7 @@ def main() -> None:
         print("\n  Fix the YAML (or pick a valid --strategy) and re-run.")
         print(f"{'='*60}\n")
         sys.exit(1)
+    limit_fill_rule = _resolve_limit_fill_rule(args, strategies_for_plan.values())
     planner_mode = PlannerMode(args.planner_mode)
     plan = plan_for_strategies(
         strategies_for_plan.values(),
@@ -3027,10 +3153,7 @@ def main() -> None:
         from nautilus_trader.backtest.config import BacktestEngineConfig
         from nautilus_trader.backtest.engine import BacktestEngine
         from nautilus_trader.common.config import LoggingConfig
-        from nautilus_trader.model.currencies import USDT
-        from nautilus_trader.model.enums import AccountType, OmsType
-        from nautilus_trader.model.identifiers import InstrumentId, TraderId, Venue
-        from nautilus_trader.model.objects import Money
+        from nautilus_trader.model.identifiers import InstrumentId, TraderId
         from nautilus_trader.test_kit.providers import TestInstrumentProvider
         from backend_nautilus.backtest.config import BacktestConfig
         from backend_nautilus.backtest.engine_runner import (
@@ -3320,78 +3443,7 @@ def main() -> None:
             logging=LoggingConfig(log_level="DEBUG" if args.verbose else "ERROR"),
         )
     )
-    # Opt-in network latency on the REPLAY venue only (never the Cribado cache
-    # venues). Default 0.0 → latency_nanos is None → no LatencyModel attached →
-    # identical to the zero-latency baseline, so golden/determinism tests are
-    # untouched. See backend_nautilus/backtest/latency.py.
-    from backend_nautilus.backtest.latency import latency_nanos_from_ms
-
-    latency_nanos = latency_nanos_from_ms(
-        base_ms=args.latency_ms,
-        insert_ms=args.insert_latency_ms,
-        cancel_ms=args.cancel_latency_ms,
-    )
-    venue_kwargs: dict = dict(
-        venue=Venue("BINANCE"),
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency=USDT,
-        starting_balances=[Money(args.capital, USDT)],
-        default_leverage=Decimal(str(args.leverage)),
-        # FIDELITY (backtest ↔ paper): match the paper Sandbox venue exactly.
-        # The paper SandboxExecutionClientConfig sets bar_execution=False,
-        # trade_execution=True (scripts/run_live_nautilus.py) so MARKET entries
-        # fill against real TRADE ticks. Without these, the backtest replay venue
-        # inherits Nautilus's default (bar_execution=True) and can fill a MARKET
-        # entry against the just-closed BAR (≈ the signal price) — an optimistic
-        # look-ahead divergence vs paper/real. The backtest feeds TradeTicks to
-        # the exchange (engine.add_data(ticks)), so trade-based matching is
-        # available. See the FIDELITY rule in CLAUDE.md.
-        bar_execution=False,
-        trade_execution=True,
-    )
-    if latency_nanos is not None:
-        from nautilus_trader.backtest.models import LatencyModel
-
-        venue_kwargs["latency_model"] = LatencyModel(**latency_nanos)
-        if args.verbose:
-            print(
-                f"[latency] base={args.latency_ms}ms insert={args.insert_latency_ms}ms "
-                f"cancel={args.cancel_latency_ms}ms applied to replay venue"
-            )
-    # WU4 (H1): opt-in conservative FillModel for native bracket TP1/TP2 exits.
-    # Without a FillModel, the SimulatedExchange defaults to prob_fill_on_limit=1.0
-    # / prob_slippage=0.0 -- every resting LIMIT that is touched fills 100%, with no
-    # queue-position model (optimistic on the exit leg). Both flags unset (None) ->
-    # no fill_model kwarg is added at all -> bit-identical to today's behavior
-    # (goldens/determinism untouched). This is a stress-only diagnostic, never a
-    # promotion credential -- see docs/NAUTILUS_BACKTESTER_USAGE.md.
-    #
-    # judgment-day round 1, FIX 8: only attach on nautilus_trade_fill runs.
-    # `compat_fixed_slippage` fills via `TradeSimulator`, which IGNORES the
-    # venue's FillModel entirely -- attaching it there is a recorded knob with
-    # zero effect (the exact anti-pattern WU4 exists to prevent on the exit
-    # leg). See the matching metrics["fill_model"] gate below.
-    from backend_nautilus.backtest.fill_model import fill_model_kwargs_from_probs
-
-    _fill_model_kwargs = (
-        fill_model_kwargs_from_probs(
-            args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
-        )
-        if config.execution_mode == "nautilus_trade_fill"
-        else None
-    )
-    if _fill_model_kwargs is not None:
-        from nautilus_trader.backtest.models import FillModel
-
-        venue_kwargs["fill_model"] = FillModel(**_fill_model_kwargs)
-        if args.verbose:
-            print(
-                f"[fill_model] prob_fill_on_limit={_fill_model_kwargs['prob_fill_on_limit']} "
-                f"prob_slippage={_fill_model_kwargs['prob_slippage']} "
-                f"seed={_fill_model_kwargs['random_seed']} applied to replay venue"
-            )
-    engine.add_venue(**venue_kwargs)
+    engine.add_venue(**_build_replay_venue_kwargs(args, limit_fill_rule))
     engine.add_instrument(instrument)
 
     for actor in actors:
@@ -3773,7 +3825,8 @@ def main() -> None:
     # a plain CLI run (WFO/scenario paths are separately runtime-guarded, but a
     # bare CLI run was not).
     _augment_native_metrics(
-        metrics, metrics_input_trades, args, args.capital, config.execution_mode
+        metrics, metrics_input_trades, args, args.capital, config.execution_mode,
+        limit_fill_rule=limit_fill_rule,
     )
     # Auditable: which exit-decision model produced these fills. "native_bracket"
     # only when bracket exits are on AND native fills are used; otherwise the
@@ -4046,7 +4099,8 @@ def main() -> None:
             date_to=args.date_to, data_dir=args.data_dir, git_sha=git_sha,
             strategy_yaml_sha256=_strategy_yaml_sha256_at_load,
             feed_bracket_quotes=_feed_bracket_quotes,
-            prob_fill_on_limit=args.prob_fill_on_limit, prob_slippage=args.prob_slippage,
+            prob_fill_on_limit=_effective_limit_probability(args, limit_fill_rule),
+            prob_slippage=args.prob_slippage,
             fill_model_seed=args.fill_model_seed, latency_ms=args.latency_ms,
             insert_latency_ms=args.insert_latency_ms, cancel_latency_ms=args.cancel_latency_ms,
             slippage_pct=args.slippage_pct, maker_fees_pct=args.maker_fees_pct,
