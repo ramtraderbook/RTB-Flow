@@ -12,6 +12,16 @@ DAY_MS = 86_400_000
 TREND_REGIMES = ("BULL", "BEAR", "RANGE")
 
 
+def build_session_regime_assignment(columns: ColumnarBars) -> RegimeAssignment:
+    """Assign sessions by UTC bar-close timestamp, with half-open intervals."""
+    hours = (columns.timestamps % DAY_MS) // 3_600_000
+    labels = np.select(
+        [hours < 8, hours < 13, hours < 21],
+        ["ASIA", "EUROPE", "US"], default="LATE",
+    ).astype(object)
+    return RegimeAssignment(mode="session", labels=labels, regimes=("ASIA", "EUROPE", "US", "LATE"))
+
+
 def compute_trailing_return_bps(
     columns: ColumnarBars, lookback_days: float
 ) -> np.ndarray:

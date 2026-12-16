@@ -198,6 +198,7 @@ def build_conditions_from_columns(
     design_from: str,
     design_to: str,
     min_n: int,
+    safety_check=lambda: None,
 ) -> list[Condition]:
     """Build design-window conditions from compact columns."""
     if min_n < 1:
@@ -208,11 +209,12 @@ def build_conditions_from_columns(
         return []
     conditions: list[Condition] = []
     for key in sorted(columns.key_kinds):
+        safety_check()
         if key.startswith(EXCLUDED_PREFIXES):
             continue
         kind = columns.key_kinds[key]
         if kind == "numeric":
-            arr = columns.numeric[key][design_idx]
+            arr = columns.numeric[key][design_idx].astype(np.float64, copy=False)
             present = arr[np.isfinite(arr)]
             missing = total - int(present.shape[0])
             if present.shape[0] == 0 or missing / total > 0.5:
@@ -270,6 +272,8 @@ def condition_mask(columns: ColumnarBars, condition: Condition) -> np.ndarray:
         arr = columns.numeric.get(key)
         if arr is None:
             return np.zeros(n, dtype=bool)
+        # NumPy may round a Python scalar to the array dtype for comparisons.
+        arr = arr.astype(np.float64, copy=False)
         finite = np.isfinite(arr)
         if condition.op == "<=":
             return finite & (arr <= float(condition.threshold))
@@ -297,7 +301,7 @@ def condition_mask(columns: ColumnarBars, condition: Condition) -> np.ndarray:
     return codes == idx
 
 
-def merge_columnar(design: ColumnarBars, holdout: ColumnarBars) -> ColumnarBars:
+def merge_columnar(design: ColumnarBars, holdout: ColumnarBars, *, safety_check=lambda: None) -> ColumnarBars:
     """Merge two columnar sets and sort all rows chronologically."""
     if len(holdout) == 0:
         return design
@@ -321,11 +325,12 @@ def merge_columnar(design: ColumnarBars, holdout: ColumnarBars) -> ColumnarBars:
     categorical: dict[str, tuple[np.ndarray, tuple[str, ...]]] = {}
     key_kinds = dict(design.key_kinds)
     for key, kind in design.key_kinds.items():
+        safety_check()
         if kind == "numeric":
             left = design.numeric[key]
             right = holdout.numeric.get(key)
             if right is None:
-                right = _missing_array("numeric", len(holdout))
+                right = np.full(len(holdout), np.nan, dtype=left.dtype)
             numeric[key] = np.concatenate((left, right))
         elif kind == "boolean":
             left = design.boolean[key]
@@ -345,7 +350,8 @@ def merge_columnar(design: ColumnarBars, holdout: ColumnarBars) -> ColumnarBars:
     close = close[order]
     high = high[order]
     low = low[order]
-    for key in list(numeric):
+    for key in numeric:
+        safety_check()
         numeric[key] = numeric[key][order]
     for key in list(boolean):
         boolean[key] = boolean[key][order]
@@ -398,12 +404,12 @@ class CompactBuilder:
         self.category_maps.pop(key, None)
         self._categories.pop(key, None)
 
-    def add_day(self, day: str, snapshots: Sequence[Any]) -> None:
+    def add_day(self, day: str, snapshots: Sequence[Any], *, safety_check=lambda: None) -> None:
         n = len(snapshots)
         if n == 0:
             return
         timestamps = np.array([int(s.timestamp_ms) for s in snapshots], dtype=np.int64)
-        ohlc = [extract_ohlc(dict(s.values or {})) for s in snapshots]
+        ohlc = [extract_ohlc(s.values or {}) for s in snapshots]
         close = _float_array([v[0] for v in ohlc])
         high = _float_array([v[1] for v in ohlc])
         low = _float_array([v[2] for v in ohlc])
@@ -426,7 +432,9 @@ class CompactBuilder:
             keys = sorted(self.known_kinds)
 
         day_idx = len(self._records)
-        for key in keys:
+        for i, key in enumerate(keys):
+            if i % 64 == 0:
+                safety_check()
             values = [snap.values.get(key) for snap in snapshots]
             if self.discover:
                 # An all-missing day (e.g. a 1D key that publishes None on
@@ -452,6 +460,10 @@ class CompactBuilder:
                 for i, value in enumerate(values):
                     if _is_finite_numeric(value):
                         arr[i] = float(value)
+                with np.errstate(over="ignore", under="ignore"):
+                    compact = arr.astype(np.float32)
+                if np.array_equal(arr, compact.astype(np.float64), equal_nan=True):
+                    arr = compact
             elif kind == "boolean":
                 arr = np.full(n, -1, dtype=np.int8)
                 for i, value in enumerate(values):
@@ -473,7 +485,7 @@ class CompactBuilder:
 
         self._records.append((day, timestamps, close, high, low))
 
-    def finalize(self) -> ColumnarBars:
+    def finalize(self, *, safety_check=lambda: None) -> ColumnarBars:
         if not self._records:
             return ColumnarBars(
                 timestamps=np.empty(0, dtype=np.int64),
@@ -496,12 +508,15 @@ class CompactBuilder:
         categorical: dict[str, tuple[np.ndarray, tuple[str, ...]]] = {}
         key_kinds = {k: v for k, v in self.known_kinds.items() if k not in self._dropped}
         for key, kind in sorted(key_kinds.items()):
-            per_day = self._key_days.get(key, {})
+            safety_check()
+            per_day = self._key_days.pop(key, {})
+            dtype = np.result_type(*(a.dtype for a in per_day.values())) if per_day else None
             parts: list[np.ndarray] = []
             for day_idx, length in enumerate(lengths):
                 arr = per_day.get(day_idx)
                 if arr is None:
-                    arr = _missing_array(kind, length)
+                    arr = (np.full(length, np.nan, dtype=dtype) if kind == "numeric" and dtype is not None
+                           else _missing_array(kind, length))
                 parts.append(arr)
             full = np.concatenate(parts) if parts else _missing_array(kind, 0)
             if kind == "numeric":

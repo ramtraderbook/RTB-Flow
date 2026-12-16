@@ -101,7 +101,7 @@ class BootstrapCI:
     se: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class WindowStats:
     n: int
     mean_gross_bps: float | None
@@ -142,9 +142,12 @@ class ScanConfig:
     regime: str | None = None
     regime_key: str | None = None
     regime_lookback_days: float = 3.0
+    pairs_top_k: int | None = None
+    triples_top_k: int | None = None
+    max_pairs: int = 20000
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ScanRow:
     key: str
     kind: str
@@ -184,6 +187,13 @@ class ScanRow:
     survivor: bool
     holdout_rank: int | None = None
     regime: str | None = None
+    arity: int = 1
+    key2: str | None = None
+    op2: str | None = None
+    threshold2: Any = None
+    key3: str | None = None
+    op3: str | None = None
+    threshold3: Any = None
 
     @property
     def horizon_minutes(self) -> int:
@@ -210,6 +220,7 @@ class ScanResult:
     regime_baselines: tuple[RegimeBaselineRow, ...] = ()
     none_design_bars: int = 0
     none_holdout_bars: int = 0
+    combinations_requested: bool = False
 
     @property
     def survivors(self) -> tuple[ScanRow, ...]:

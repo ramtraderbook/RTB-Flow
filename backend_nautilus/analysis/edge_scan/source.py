@@ -165,6 +165,7 @@ def stream_compact_bars(
     holdout_from: str,
     holdout_to: str,
     cache_dir: str | Path,
+    safety_check: Any = lambda: None,
 ) -> tuple[ColumnarBars, WindowCoverage, WindowCoverage]:
     """Stream cache days into compact columns, one day at a time.
 
@@ -206,17 +207,19 @@ def stream_compact_bars(
     design_covered: list[str] = []
     design_uncovered: list[str] = []
     for i, day in enumerate(design_dates):
+        safety_check()
         key = CacheKey.from_context(context, date=day)
         day_cache = _load_day_strict(storage, key)
         if day_cache is None:
             design_uncovered.append(day)
             continue
-        design_builder.add_day(day, day_cache.snapshots)
+        safety_check()
+        design_builder.add_day(day, day_cache.snapshots, safety_check=safety_check)
         design_covered.append(day)
         del day_cache
         if (i + 1) % 20 == 0:
             gc.collect()
-    design_columns = design_builder.finalize()
+    design_columns = design_builder.finalize(safety_check=safety_check)
     design_builder = None
 
     category_maps = {
@@ -243,17 +246,19 @@ def stream_compact_bars(
         if day not in design_covered_set and day not in design_uncovered_set
     ]
     for i, day in enumerate(holdout_only):
+        safety_check()
         key = CacheKey.from_context(context, date=day)
         day_cache = _load_day_strict(storage, key)
         if day_cache is None:
             holdout_uncovered.append(day)
             continue
-        holdout_builder.add_day(day, day_cache.snapshots)
+        safety_check()
+        holdout_builder.add_day(day, day_cache.snapshots, safety_check=safety_check)
         holdout_covered.append(day)
         del day_cache
         if (i + 1) % 20 == 0:
             gc.collect()
-    holdout_columns = holdout_builder.finalize()
+    holdout_columns = holdout_builder.finalize(safety_check=safety_check)
     holdout_builder = None
 
     design_cov = WindowCoverage(
@@ -284,7 +289,7 @@ def stream_compact_bars(
             ),
         )
 
-    columns = merge_columnar(design_columns, holdout_columns)
+    columns = merge_columnar(design_columns, holdout_columns, safety_check=safety_check)
     return columns, design_cov, holdout_cov
 
 
@@ -426,7 +431,7 @@ def fill_missing_ohlc_from_klines(
 
 
 def fill_missing_ohlc_from_klines_columns(
-    columns: ColumnarBars, data_dir: str | Path, symbol: str = "btcusdt"
+    columns: ColumnarBars, data_dir: str | Path, symbol: str = "btcusdt", *, safety_check=lambda: None
 ) -> ColumnarBars:
     """Columnar equivalent of the klines fallback; never fabricates prices."""
     if len(columns) == 0:
@@ -440,6 +445,7 @@ def fill_missing_ohlc_from_klines_columns(
         return columns
     klines_dir = Path(data_dir) / symbol.lower() / "klines_1m"
     for code, day in enumerate(columns.day_names):
+        safety_check()
         day_missing = missing & (columns.day_codes == code)
         if not bool(day_missing.any()):
             continue

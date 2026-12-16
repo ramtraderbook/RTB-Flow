@@ -4,6 +4,8 @@ from __future__ import annotations
 import csv
 import io
 import math
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -72,13 +74,16 @@ def _fmt(value: Any) -> str:
     return str(value)
 
 
-def _row_values(row: ScanRow, *, include_regime: bool = False) -> list[str]:
+def _row_values(row: ScanRow, *, include_regime: bool = False, include_combinations: bool = False) -> list[str]:
     mapping = {
         "key": row.key,
         "kind": row.kind,
         "op": row.op,
         "threshold": format_scalar(row.threshold),
         "regime": row.regime,
+        "arity": row.arity,
+        "key2": row.key2, "op2": row.op2, "threshold2": format_scalar(row.threshold2) if row.key2 else None,
+        "key3": row.key3, "op3": row.op3, "threshold3": format_scalar(row.threshold3) if row.key3 else None,
         "side": row.side,
         "horizon_bars": row.horizon,
         "horizon_minutes": row.horizon_minutes,
@@ -113,21 +118,33 @@ def _row_values(row: ScanRow, *, include_regime: bool = False) -> list[str]:
         "holdout_rank": row.holdout_rank,
     }
     columns = REGIME_CSV_COLUMNS if include_regime else CSV_COLUMNS
+    if include_combinations:
+        columns = columns[:4] + ("arity", "key2", "op2", "threshold2", "key3", "op3", "threshold3") + columns[4:]
     return [_fmt(mapping[col]) for col in columns]
 
 
-def render_csv(rows: Any, *, include_regime: bool | None = None) -> str:
+def render_csv(rows: Any, *, include_regime: bool | None = None, include_combinations: bool | None = None) -> str:
     """Render all scan rows to deterministic CSV text (LF line endings)."""
     row_list = list(rows)
     if include_regime is None:
         include_regime = any(getattr(row, "regime", None) is not None for row in row_list)
-    columns = REGIME_CSV_COLUMNS if include_regime else CSV_COLUMNS
+    if include_combinations is None:
+        include_combinations = any(row.arity > 1 for row in row_list)
     buf = io.StringIO(newline="")
-    writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(columns)
-    for row in row_list:
-        writer.writerow(_row_values(row, include_regime=include_regime))
+    _write_csv(buf, row_list, include_regime, include_combinations)
     return buf.getvalue()
+
+
+def _write_csv(file, rows, include_regime, include_combinations, safety_check=lambda: None):
+    columns = REGIME_CSV_COLUMNS if include_regime else CSV_COLUMNS
+    if include_combinations:
+        columns = columns[:4] + ("arity", "key2", "op2", "threshold2", "key3", "op3", "threshold3") + columns[4:]
+    writer = csv.writer(file, lineterminator="\n")
+    writer.writerow(columns)
+    for i, row in enumerate(rows):
+        if i % 256 == 0:
+            safety_check()
+        writer.writerow(_row_values(row, include_regime=include_regime, include_combinations=include_combinations))
 
 
 def render_summary(result: ScanResult, metadata: dict[str, Any]) -> str:
@@ -157,7 +174,7 @@ def render_summary(result: ScanResult, metadata: dict[str, Any]) -> str:
         lines.append(f"- regime_mode: {result.regime_mode}")
         if result.regime_mode == "key":
             lines.append(f"- regime_key: {result.regime_key}")
-        else:
+        elif result.regime_mode == "trend":
             lines.append(f"- regime_lookback_days: {_fmt(result.regime_lookback_days)}")
             if result.regime_thresholds is not None:
                 lines.append(
@@ -270,7 +287,7 @@ def render_summary(result: ScanResult, metadata: dict[str, Any]) -> str:
     ]
     if result.regime_mode is not None:
         scope_lines.append(
-            "- Regime split: causal trailing-return terciles (frozen from design) or a categorical registry key; "
+            "- Regime split: UTC session, causal trailing-return terciles (frozen from design), or a categorical registry key; "
             "NONE bars are excluded from regime rows and baselines are computed within the same regime/window."
         )
     scope_lines.extend(
@@ -284,14 +301,29 @@ def render_summary(result: ScanResult, metadata: dict[str, Any]) -> str:
 
 
 def write_outputs(
-    result: ScanResult, out_dir: str | Path, metadata: dict[str, Any]
+    result: ScanResult, out_dir: str | Path, metadata: dict[str, Any], *, safety_check=lambda: None
 ) -> tuple[Path, Path]:
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    csv_path = out_path / "conditions.csv"
-    md_path = out_path / "SUMMARY.md"
-    with open(csv_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(render_csv(result.rows))
-    with open(md_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(render_summary(result, metadata))
+    csv_path, md_path = out_path / "conditions.csv", out_path / "SUMMARY.md"
+    temporary = []
+    try:
+        for target in (csv_path, md_path):
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                             dir=out_path, delete=False) as fh:
+                temporary.append(Path(fh.name))
+                safety_check()
+                if target == csv_path:
+                    _write_csv(fh, result.rows, result.regime_mode is not None,
+                               result.combinations_requested, safety_check)
+                else:
+                    fh.write(render_summary(result, metadata))
+            safety_check()
+        # The RAM-abort boundary is before publishing either complete file.
+        os.replace(temporary[0], csv_path)
+        os.replace(temporary[1], md_path)
+    finally:
+        for path in temporary:
+            if path.exists():
+                path.unlink()
     return csv_path, md_path

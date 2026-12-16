@@ -35,6 +35,7 @@ from backend_nautilus.analysis.edge_scan.models import (
 from backend_nautilus.analysis.edge_scan.regimes import (
     build_key_regime_assignment,
     build_trend_regime_assignment,
+    build_session_regime_assignment,
 )
 from backend_nautilus.analysis.edge_scan.stats import (
     benjamini_hochberg,
@@ -48,7 +49,7 @@ BAR_MS = 300_000
 SIDES = ("LONG", "SHORT")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Outcome:
     gross_long_bps: float
     long_mfe_bps: float
@@ -83,7 +84,11 @@ def _validate_config(config: ScanConfig) -> tuple[int, ...]:
         raise ValueError("bootstrap_resamples must be an integer >= 1")
     if not isinstance(config.seed, int):
         raise ValueError("seed must be an integer")
-    if config.regime not in (None, "trend"):
+    if any(v is not None and (not isinstance(v, int) or v < 1) for v in (config.pairs_top_k, config.triples_top_k)):
+        raise ValueError("pairs/triples top-k must be positive integers")
+    if not isinstance(config.max_pairs, int) or config.max_pairs < 0:
+        raise ValueError("--max-pairs must be nonnegative")
+    if config.regime not in (None, "trend", "session"):
         raise ValueError(f"unsupported regime mode: {config.regime!r}")
     if config.regime is not None and config.regime_key is not None:
         raise ValueError("--regime and --regime-key are mutually exclusive")
@@ -96,7 +101,7 @@ def _validate_config(config: ScanConfig) -> tuple[int, ...]:
     return horizons
 
 
-def _outcome_arrays(columns: ColumnarBars, horizon: int) -> dict[str, np.ndarray]:
+def _outcome_arrays(columns: ColumnarBars, horizon: int, safety_check=lambda: None) -> dict[str, np.ndarray]:
     """Precompute forward outcomes for every bar at one horizon."""
     n = len(columns)
     if n == 0:
@@ -118,6 +123,7 @@ def _outcome_arrays(columns: ColumnarBars, horizon: int) -> dict[str, np.ndarray
     min_low = np.full(n, np.inf, dtype=np.float64)
     exit_close = np.full(n, np.nan, dtype=np.float64)
     for k in range(1, horizon + 1):
+        safety_check()
         target = ts + k * BAR_MS
         j = np.searchsorted(ts, target)
         in_bounds = j < n
@@ -175,13 +181,17 @@ def _select_events_columns(
     indices: np.ndarray,
     condition: Condition,
     horizon: int,
+    safety_check=lambda: None,
 ) -> list[tuple[str, _Outcome]]:
     mask = condition_mask(columns, condition)
+    safety_check()
     candidates = indices[mask[indices]]
     valid = outcomes["valid"]
     events: list[tuple[str, _Outcome]] = []
     last_signal_idx: int | None = None
-    for idx in candidates.tolist():
+    for offset, idx in enumerate(candidates.tolist()):
+        if offset and offset % 2048 == 0:
+            safety_check()
         if last_signal_idx is not None and idx < last_signal_idx + horizon:
             continue
         last_signal_idx = idx
@@ -339,7 +349,7 @@ def _row_sort_key(row: ScanRow) -> tuple[Any, ...]:
     return base + (row.regime,)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _PendingRow:
     condition: Condition
     horizon: int
@@ -358,6 +368,7 @@ def _run_scan_with_regimes(
     design_indices: np.ndarray,
     holdout_indices: np.ndarray,
     outcomes_by_horizon: dict[int, dict[str, np.ndarray]],
+    safety_check: Any,
 ) -> ScanResult:
     if config.regime == "trend":
         assignment: RegimeAssignment = build_trend_regime_assignment(
@@ -366,6 +377,8 @@ def _run_scan_with_regimes(
             design_to=config.design_to,
             lookback_days=config.regime_lookback_days,
         )
+    elif config.regime == "session":
+        assignment = build_session_regime_assignment(columns)
     elif config.regime_key is not None:
         assignment = build_key_regime_assignment(columns, key=config.regime_key)
     else:
@@ -380,6 +393,7 @@ def _run_scan_with_regimes(
     regime_holdout_indices: dict[str, np.ndarray] = {}
     regime_counts: list[RegimeBarCount] = []
     for regime in regime_labels:
+        safety_check()
         rmask = assignment.labels == regime
         d_idx = design_indices[rmask[design_indices]]
         h_idx = holdout_indices[rmask[holdout_indices]]
@@ -397,6 +411,7 @@ def _run_scan_with_regimes(
     regime_holdout_baselines: dict[str, dict[tuple[int, str], float | None]] = {}
     regime_baseline_rows: list[RegimeBaselineRow] = []
     for regime in regime_labels:
+        safety_check()
         d_idx = regime_design_indices[regime]
         h_idx = regime_holdout_indices[regime]
         db = _baseline_means_columns(
@@ -434,18 +449,22 @@ def _run_scan_with_regimes(
                 )
 
     pending: list[_PendingRow] = []
-    for condition in frozen_conditions:
-        for horizon in horizons:
-            for regime in regime_labels:
-                d_idx = regime_design_indices[regime]
-                if d_idx.size == 0:
-                    continue
+    for regime in regime_labels:
+        safety_check()
+        d_idx = regime_design_indices[regime]
+        if d_idx.size == 0:
+            continue
+        for condition in frozen_conditions:
+            safety_check()
+            for horizon in horizons:
+                safety_check()
                 design_events = _select_events_columns(
                     columns,
                     outcomes_by_horizon[horizon],
                     d_idx,
                     condition,
                     horizon,
+                    safety_check,
                 )
                 if len(design_events) < config.min_n:
                     continue
@@ -479,24 +498,25 @@ def _run_scan_with_regimes(
     bh_threshold = bh_critical_p(p_values, q=config.bh_q) if pending else None
     q_by_index = {i: q_values[i] for i in range(len(q_values))}
 
-    holdout_cache: dict[tuple[int, int, str], list[tuple[str, _Outcome]]] = {}
+    # Pending LONG/SHORT rows are adjacent; keep only their shared events.
+    previous_key = None
+    holdout_events = []
     rows: list[ScanRow] = []
     for i, item in enumerate(pending):
+        safety_check()
         q_value = float(q_by_index[i])
         bh_sig = q_value <= config.bh_q
         cond = item.condition
         regime = item.regime
         assert regime is not None
         cache_key = (id(cond), item.horizon, regime)
-        if cache_key not in holdout_cache:
-            holdout_cache[cache_key] = _select_events_columns(
-                columns,
-                outcomes_by_horizon[item.horizon],
-                regime_holdout_indices[regime],
-                cond,
-                item.horizon,
+        if cache_key != previous_key:
+            holdout_events.clear()
+            holdout_events = _select_events_columns(
+                columns, outcomes_by_horizon[item.horizon],
+                regime_holdout_indices[regime], cond, item.horizon, safety_check,
             )
-        holdout_events = holdout_cache[cache_key]
+            previous_key = cache_key
         holdout_stats = _window_stats(
             holdout_events,
             item.side,
@@ -594,10 +614,12 @@ def _run_scan_with_regimes(
     )
 
 
-def run_scan_from_columns(
+def _run_single_scan_from_columns(
     columns: ColumnarBars,
     config: ScanConfig,
     conditions: Sequence[Condition] | None = None,
+    *,
+    safety_check: Any = lambda: None,
 ) -> ScanResult:
     """Run design + holdout evaluation over compact columns."""
     horizons = _validate_config(config)
@@ -610,11 +632,12 @@ def run_scan_from_columns(
             design_from=config.design_from,
             design_to=config.design_to,
             min_n=config.min_n,
+            safety_check=safety_check,
         )
     frozen_conditions = sorted(conditions, key=condition_sort_key)
 
     outcomes_by_horizon = {
-        horizon: _outcome_arrays(columns, horizon) for horizon in horizons
+        horizon: _outcome_arrays(columns, horizon, safety_check) for horizon in horizons
     }
     if config.regime is not None or config.regime_key is not None:
         return _run_scan_with_regimes(
@@ -625,6 +648,7 @@ def run_scan_from_columns(
             design_indices,
             holdout_indices,
             outcomes_by_horizon,
+            safety_check,
         )
     design_baselines = _baseline_means_columns(
         columns, outcomes_by_horizon, design_indices, horizons, config.cost_bps
@@ -635,6 +659,7 @@ def run_scan_from_columns(
 
     pending: list[_PendingRow] = []
     for condition in frozen_conditions:
+        safety_check()
         for horizon in horizons:
             design_events = _select_events_columns(
                 columns,
@@ -642,6 +667,7 @@ def run_scan_from_columns(
                 design_indices,
                 condition,
                 horizon,
+                safety_check,
             )
             if len(design_events) < config.min_n:
                 continue
@@ -674,22 +700,23 @@ def run_scan_from_columns(
     bh_threshold = bh_critical_p(p_values, q=config.bh_q) if pending else None
     q_by_index = {i: q_values[i] for i in range(len(q_values))}
 
-    holdout_cache: dict[tuple[int, int], list[tuple[str, _Outcome]]] = {}
+    # Pending LONG/SHORT rows are adjacent; keep only their shared events.
+    previous_key = None
+    holdout_events = []
     rows: list[ScanRow] = []
     for i, item in enumerate(pending):
+        safety_check()
         q_value = float(q_by_index[i])
         bh_sig = q_value <= config.bh_q
         cond = item.condition
         cache_key = (id(cond), item.horizon)
-        if cache_key not in holdout_cache:
-            holdout_cache[cache_key] = _select_events_columns(
-                columns,
-                outcomes_by_horizon[item.horizon],
-                holdout_indices,
-                cond,
-                item.horizon,
+        if cache_key != previous_key:
+            holdout_events.clear()
+            holdout_events = _select_events_columns(
+                columns, outcomes_by_horizon[item.horizon], holdout_indices,
+                cond, item.horizon, safety_check,
             )
-        holdout_events = holdout_cache[cache_key]
+            previous_key = cache_key
         holdout_stats = _window_stats(
             holdout_events,
             item.side,
@@ -776,6 +803,16 @@ def run_scan_from_columns(
         bh_q=config.bh_q,
         bh_p_threshold=bh_threshold,
     )
+
+
+def run_scan_from_columns(columns: ColumnarBars, config: ScanConfig,
+                          conditions: Sequence[Condition] | None = None, *,
+                          safety_check: Any = lambda: None) -> ScanResult:
+    singles = _run_single_scan_from_columns(columns, config, conditions, safety_check=safety_check)
+    if config.pairs_top_k is None and config.triples_top_k is None:
+        return singles
+    from backend_nautilus.analysis.edge_scan.combinations import evaluate_combinations
+    return evaluate_combinations(columns, config, singles, safety_check)
 
 
 def run_scan_from_bars(

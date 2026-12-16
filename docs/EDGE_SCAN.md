@@ -62,6 +62,31 @@ message (it never creates or rebuilds the cache directory).
   `SUMMARY.md` (survivors, family size, BH threshold, windows, code_hash,
   coverage).
 
+## Condition combinations
+
+`--pairs-top-k K` selects the top K single conditions by design lift for each
+side, horizon and regime and evaluates distinct-key AND pairs. `--triples-top-k K`
+does the same for triples. Selection and combination design outcomes are censored
+at the end of the design window, so holdout prices cannot affect selection;
+the corresponding combination design baseline uses the same boundary. The full BH family
+includes singles and eligible combinations. `--max-pairs` defaults to 20000 and
+refuses larger selected pair families before evaluating combinations. The CSV
+adds `arity`, `key2`, `op2`, `threshold2`, `key3`, `op3`, `threshold3` when
+combinations are requested; without those options the existing format is unchanged.
+
+## Host safety
+
+`--low-priority` requests below-normal CPU priority using psutil; if unavailable,
+the CLI warns and continues without changing priority. `--min-free-ram-gb`
+(default 15 GiB) limits host pressure; `--max-rss-gb` (default 5 GiB) caps the
+scan process's own resident memory. A monitor samples both every 250 ms and
+latches a breach even if memory subsequently recovers. Loading, evaluation and
+CSV writing check the guard at work boundaries. Breaches exit 3 and remove
+staged files without replacing existing outputs. The two final renames are not
+a single filesystem transaction. psutil is required for memory monitoring; an
+unavailable monitor causes exit 3. This is a sampled limit, not a reservation or
+an OS-enforced cap: a single allocation can overshoot before the next check.
+
 ## Regime split (optional)
 
 - `--regime trend` classifies every 5m bar **causally** (only closes up to that
@@ -73,6 +98,8 @@ message (it never creates or rebuilds the cache directory).
   (33.3% / 66.7%) are computed **only on design valid bars and frozen** for
   holdout: `BULL` (>= upper tercile), `BEAR` (<= lower tercile), `RANGE`
   (middle).
+- `--regime session` assigns each UTC close timestamp to ASIA [00:00,08:00),
+  EUROPE [08:00,13:00), US [13:00,21:00), or LATE [21:00,24:00).
 - `--regime-key <key>` is the alternative using an existing categorical or
   boolean registry key as the regime label (missing values become `NONE`);
   it is mutually exclusive with `--regime trend`.
@@ -92,9 +119,20 @@ message (it never creates or rebuilds the cache directory).
   columnar arrays (timestamps, OHLC, scalar numeric/bool/string values only),
   dropping container values and excluded families immediately. Design days are
   loaded first and define the candidate keys; holdout-only days keep only those
-  keys. The raw `DayCache` snapshots are released after each day. A 299-day wide
-  run (design 2026-01-01..2026-06-19, holdout 2026-06-20..2026-10-26, horizons
-  12/48/96) measured ~2.9 GB peak RSS on this Windows host.
+  keys. Raw snapshots are released after each day. Numeric values use float32
+  only when the conversion is lossless; OHLC, threshold math and comparisons
+  retain float64 precision.
+- Regimes share the same columns and forward outcomes. Holdout events are
+  retained only for the current LONG/SHORT pair, rather than across the entire
+  condition family. Bootstrap indices are reused in a bounded cache by active
+  day count and gathered in batches. The CSV is written row by row to staging;
+  only scalar result rows and BH/ranking data remain in memory.
+- For the 299-day R1 session and R2 pairs runs, a rough post-fix estimate is
+  **2–4 GiB RSS per scan**, not a measurement. The ~2.9 GiB earlier 299-day
+  scan is a reference for loading and existing process overhead, not a guarantee.
+  The estimate assumes comparable cache density and removes the event lists
+  that previously accumulated with the number of tested rows. Measure both
+  runs before relying on the estimate; keep the default 5 GiB RSS guard enabled.
 - Days are loaded through `CacheStorage.load_strict()`, so the real exception
   is visible. Missing/stale/dead days remain coverage gaps (exit 2 with the
   uncovered dates), but any other failure for a day (for example `MemoryError`)
