@@ -213,12 +213,13 @@ def stream_compact_bars(
         if day_cache is None:
             design_uncovered.append(day)
             continue
-        design_builder.add_day(day, day_cache.snapshots)
+        safety_check()
+        design_builder.add_day(day, day_cache.snapshots, safety_check=safety_check)
         design_covered.append(day)
         del day_cache
         if (i + 1) % 20 == 0:
             gc.collect()
-    design_columns = design_builder.finalize()
+    design_columns = design_builder.finalize(safety_check=safety_check)
     design_builder = None
 
     category_maps = {
@@ -251,12 +252,13 @@ def stream_compact_bars(
         if day_cache is None:
             holdout_uncovered.append(day)
             continue
-        holdout_builder.add_day(day, day_cache.snapshots)
+        safety_check()
+        holdout_builder.add_day(day, day_cache.snapshots, safety_check=safety_check)
         holdout_covered.append(day)
         del day_cache
         if (i + 1) % 20 == 0:
             gc.collect()
-    holdout_columns = holdout_builder.finalize()
+    holdout_columns = holdout_builder.finalize(safety_check=safety_check)
     holdout_builder = None
 
     design_cov = WindowCoverage(
@@ -287,7 +289,7 @@ def stream_compact_bars(
             ),
         )
 
-    columns = merge_columnar(design_columns, holdout_columns)
+    columns = merge_columnar(design_columns, holdout_columns, safety_check=safety_check)
     return columns, design_cov, holdout_cov
 
 
@@ -429,7 +431,7 @@ def fill_missing_ohlc_from_klines(
 
 
 def fill_missing_ohlc_from_klines_columns(
-    columns: ColumnarBars, data_dir: str | Path, symbol: str = "btcusdt"
+    columns: ColumnarBars, data_dir: str | Path, symbol: str = "btcusdt", *, safety_check=lambda: None
 ) -> ColumnarBars:
     """Columnar equivalent of the klines fallback; never fabricates prices."""
     if len(columns) == 0:
@@ -443,6 +445,7 @@ def fill_missing_ohlc_from_klines_columns(
         return columns
     klines_dir = Path(data_dir) / symbol.lower() / "klines_1m"
     for code, day in enumerate(columns.day_names):
+        safety_check()
         day_missing = missing & (columns.day_codes == code)
         if not bool(day_missing.any()):
             continue

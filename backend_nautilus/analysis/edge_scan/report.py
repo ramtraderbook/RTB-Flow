@@ -130,15 +130,21 @@ def render_csv(rows: Any, *, include_regime: bool | None = None, include_combina
         include_regime = any(getattr(row, "regime", None) is not None for row in row_list)
     if include_combinations is None:
         include_combinations = any(row.arity > 1 for row in row_list)
+    buf = io.StringIO(newline="")
+    _write_csv(buf, row_list, include_regime, include_combinations)
+    return buf.getvalue()
+
+
+def _write_csv(file, rows, include_regime, include_combinations, safety_check=lambda: None):
     columns = REGIME_CSV_COLUMNS if include_regime else CSV_COLUMNS
     if include_combinations:
         columns = columns[:4] + ("arity", "key2", "op2", "threshold2", "key3", "op3", "threshold3") + columns[4:]
-    buf = io.StringIO(newline="")
-    writer = csv.writer(buf, lineterminator="\n")
+    writer = csv.writer(file, lineterminator="\n")
     writer.writerow(columns)
-    for row in row_list:
+    for i, row in enumerate(rows):
+        if i % 256 == 0:
+            safety_check()
         writer.writerow(_row_values(row, include_regime=include_regime, include_combinations=include_combinations))
-    return buf.getvalue()
 
 
 def render_summary(result: ScanResult, metadata: dict[str, Any]) -> str:
@@ -302,15 +308,16 @@ def write_outputs(
     csv_path, md_path = out_path / "conditions.csv", out_path / "SUMMARY.md"
     temporary = []
     try:
-        for content in (render_csv(result.rows, include_regime=result.regime_mode is not None,
-                                   include_combinations=result.combinations_requested),
-                        render_summary(result, metadata)):
+        for target in (csv_path, md_path):
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
                                              dir=out_path, delete=False) as fh:
                 temporary.append(Path(fh.name))
                 safety_check()
-                fh.write(content)
-                fh.flush()
+                if target == csv_path:
+                    _write_csv(fh, result.rows, result.regime_mode is not None,
+                               result.combinations_requested, safety_check)
+                else:
+                    fh.write(render_summary(result, metadata))
             safety_check()
         # The RAM-abort boundary is before publishing either complete file.
         os.replace(temporary[0], csv_path)

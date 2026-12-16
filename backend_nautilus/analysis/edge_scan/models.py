@@ -101,7 +101,7 @@ class BootstrapCI:
     se: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class WindowStats:
     n: int
     mean_gross_bps: float | None
@@ -147,7 +147,7 @@ class ScanConfig:
     max_pairs: int = 20000
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ScanRow:
     key: str
     kind: str

@@ -61,6 +61,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-pairs", type=int, default=20000, help="Abort before pair evaluation if the selected pair count exceeds this limit.")
     parser.add_argument("--low-priority", action="store_true", help="Run at below-normal CPU priority where supported.")
     parser.add_argument("--min-free-ram-gb", type=float, default=15, help="Abort with exit 3 if available system RAM falls below this GiB threshold.")
+    parser.add_argument("--max-rss-gb", type=float, default=5, help="Abort with exit 3 if this process's RSS exceeds this GiB limit.")
     parser.add_argument(
         "--regime",
         choices=("trend", "session"),
@@ -107,16 +108,19 @@ def cli_main(
     if not math.isfinite(args.min_free_ram_gb) or args.min_free_ram_gb < 0:
         print("edge_scan: error: --min-free-ram-gb must be finite and nonnegative", file=sys.stderr)
         return 2
+    if not math.isfinite(args.max_rss_gb) or args.max_rss_gb <= 0:
+        print("edge_scan: error: --max-rss-gb must be finite and positive", file=sys.stderr)
+        return 2
     if args.low_priority:
         lower_priority()
     try:
-        with MemoryGuard(args.min_free_ram_gb) as guard:
+        with MemoryGuard(args.min_free_ram_gb, args.max_rss_gb) as guard:
             return _cli_with_args(args, context_resolver, guard)
     except InsufficientMemory as exc:
         print(f"edge_scan: {exc}", file=sys.stderr)
         return 3
-    except (ImportError, OSError) as exc:
-        print(f"edge_scan: unable to monitor available RAM: {exc}", file=sys.stderr)
+    except MemoryError:
+        print("edge_scan: memory allocation failed; scan aborted", file=sys.stderr)
         return 3
 
 
@@ -179,7 +183,7 @@ def _cli_with_args(args: Any, context_resolver: Callable[[], Any] | None, guard:
         )
         guard.check()
         columns = fill_missing_ohlc_from_klines_columns(
-            columns, args.data_dir, symbol=args.symbol
+            columns, args.data_dir, symbol=args.symbol, safety_check=guard.check
         )
     except CacheDayLoadError as exc:
         print(f"edge_scan: {exc}", file=sys.stderr)

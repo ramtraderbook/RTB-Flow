@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from statistics import NormalDist
 
 import numpy as np
@@ -70,6 +71,14 @@ def bh_critical_p(p_values: Sequence[float], q: float = 0.05) -> float | None:
     return critical
 
 
+def _draw_indices(n_days: int, resamples: int, seed: int) -> np.ndarray:
+    # Draw with the original dtype/RNG sequence, then compact the indices.
+    return np.random.default_rng(seed).integers(0, n_days, size=(resamples, n_days)).astype(np.int32)
+
+
+_cached_draw_indices = lru_cache(maxsize=4)(_draw_indices)
+
+
 def block_bootstrap_mean_ci(
     values_by_day: Mapping[str, Sequence[float]],
     *,
@@ -95,11 +104,21 @@ def block_bootstrap_mean_ci(
     sums = np.array([float(sum(values_by_day[d])) for d in days], dtype=np.float64)
     counts = np.array([len(values_by_day[d]) for d in days], dtype=np.int64)
     n_days = len(days)
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n_days, size=(resamples, n_days))
-    draw_sums = sums[idx].sum(axis=1)
-    draw_counts = counts[idx].sum(axis=1)
-    draw_means = draw_sums / draw_counts
+    # The original bootstrap samples only days with events. Reuse draws by
+    # active day count, not the calendar span, to preserve exact results.
+    if n_days * resamples <= 1_000_000:
+        idx = _cached_draw_indices(n_days, resamples, seed)
+        batches = (idx[i:i + 256] for i in range(0, resamples, 256))
+    else:
+        rng = np.random.default_rng(seed)
+        batches = (rng.integers(0, n_days, size=(min(256, resamples - i), n_days))
+                   for i in range(0, resamples, 256))
+    draw_means = np.empty(resamples)
+    offset = 0
+    for batch in batches:
+        end = offset + len(batch)
+        draw_means[offset:end] = sums[batch].sum(axis=1) / counts[batch].sum(axis=1)
+        offset = end
     alpha = 1.0 - confidence
     low, high = np.percentile(draw_means, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])
     se = float(np.std(draw_means, ddof=1)) if resamples > 1 else 0.0

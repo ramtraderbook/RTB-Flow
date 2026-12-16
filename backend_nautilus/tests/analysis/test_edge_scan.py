@@ -611,6 +611,7 @@ def test_stream_compact_bars_drops_containers_and_excluded_families(tmp_path):
                 101.0 + i,
                 99.0 + i,
                 numeric_key=float(i + base),
+                precise_key=i + 0.1,
                 flag_key=bool(i % 2 == 0),
                 str_key="A" if i < 3 else "B",
                 container_key=[1, 2],
@@ -633,7 +634,9 @@ def test_stream_compact_bars_drops_containers_and_excluded_families(tmp_path):
     assert design_cov.covered_count == 1
     assert holdout_cov.covered_count == 1
     assert len(columns) == 12
-    assert columns.numeric["numeric_key"].dtype == np.float64
+    assert columns.numeric["numeric_key"].dtype == np.float32
+    assert columns.numeric["precise_key"].dtype == np.float64
+    assert columns.numeric["precise_key"][0] == 0.1
     assert columns.boolean["flag_key"].dtype == np.int8
     codes, categories = columns.categorical["str_key"]
     assert codes.dtype == np.int32

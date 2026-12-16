@@ -1,7 +1,7 @@
 """Bounded design-selected AND combinations of registry conditions."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 from itertools import combinations
 import math
@@ -34,7 +34,7 @@ def evaluate_combinations(columns, config, singles, safety_check):
         assignment = None
     design = window_indices(columns, config.design_from, config.design_to)
     holdout = window_indices(columns, config.holdout_from, config.holdout_to)
-    outcomes = {h: _outcome_arrays(columns, h) for h in config.horizons}
+    outcomes = {h: _outcome_arrays(columns, h, safety_check) for h in config.horizons}
     # Selection is computed on design-contained outcomes, even when a design
     # signal's forward horizon would otherwise extend into the holdout window.
     from datetime import date, datetime, timedelta, timezone
@@ -59,7 +59,7 @@ def evaluate_combinations(columns, config, singles, safety_check):
         for row in rows:
             safety_check()
             condition = Condition(row.key, row.kind, row.op, row.threshold)
-            events = _select_events_columns(columns, selection_outcomes[horizon], di, condition, horizon)
+            events = _select_events_columns(columns, selection_outcomes[horizon], di, condition, horizon, safety_check)
             if len(events) < config.min_n or baseline is None:
                 continue
             gross = [e[1].gross_long_bps if side == 'LONG' else e[1].gross_short_bps for e in events]
@@ -73,8 +73,10 @@ def evaluate_combinations(columns, config, singles, safety_check):
             chosen = ordered[:k]
             selections[(group, arity)] = chosen
             if arity == 2:
-                count_pairs += sum(1 for pair in combinations(chosen, 2)
-                                   if len({r.key for r in pair}) == 2)
+                multiplicity = Counter(row.key for row in chosen)
+                count_pairs += math.comb(len(chosen), 2) - sum(
+                    math.comb(count, 2) for count in multiplicity.values()
+                )
     if count_pairs > config.max_pairs:
         raise ValueError(f'--max-pairs exceeded: {count_pairs} pairs > {config.max_pairs}')
 
@@ -83,7 +85,10 @@ def evaluate_combinations(columns, config, singles, safety_check):
         safety_check()
         regime, horizon, side = group
         # Only selected conditions have retained masks; do not retain pair event lists.
-        masks = [condition_mask(columns, Condition(r.key, r.kind, r.op, r.threshold)) for r in chosen]
+        masks = []
+        for row in chosen:
+            safety_check()
+            masks.append(condition_mask(columns, Condition(row.key, row.kind, row.op, row.threshold)))
         if assignment is None:
             di, hi = design, holdout
         else:
@@ -94,7 +99,9 @@ def evaluate_combinations(columns, config, singles, safety_check):
         def events(mask, indices, active_outcome):
             selected = []
             last = None
-            for i in indices[mask[indices]].tolist():
+            for offset, i in enumerate(indices[mask[indices]].tolist()):
+                if offset % 2048 == 0:
+                    safety_check()
                 if last is not None and i < last + horizon:
                     continue
                 last = i
@@ -142,7 +149,9 @@ def evaluate_combinations(columns, config, singles, safety_check):
     pvalues = [r.design_p_value for r in rows]
     qvalues = benjamini_hochberg(pvalues, q=config.bh_q)
     updated = []
-    for row, q in zip(rows, qvalues):
+    for i, (row, q) in enumerate(zip(rows, qvalues)):
+        if i % 256 == 0:
+            safety_check()
         sig = q <= config.bh_q
         evidence = SurvivorEvidence(sig, row.design_mean_net_bps, row.design_ci_mean_low,
             row.design_lift_bps, row.holdout_n, row.holdout_mean_net_bps, row.holdout_lift_bps)
