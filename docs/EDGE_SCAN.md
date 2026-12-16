@@ -11,7 +11,9 @@ Nautilus).
 It complements the [Setup Probability Engine](SETUP_PROBABILITY_ENGINE.md):
 SPE studies A–I are daily-session structural studies and cannot condition on
 generator/YAML registry keys; edge scan consumes the Cribado cache 5m registry
-snapshots directly.
+snapshots directly. For predeclared intraday price and positioning events with
+next-minute entry, stop/target execution and design-frozen holdout evaluation,
+see [Setup Lab](SETUP_LAB.md). Unlike Edge Scan, Setup Lab never accesses Cribado.
 
 ## CLI
 
