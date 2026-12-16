@@ -68,7 +68,7 @@ from backend_nautilus.signals.context_state import ContextState
 from backend_nautilus.signals.execution_config import ExecutionConfig, require_replay_for_maker_execution
 from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend_nautilus.signals.freshness import FreshnessTracker
-from backend_nautilus.signals.limit_entry import LimitEntry, LimitEntryStats, passive_price
+from backend_nautilus.signals.limit_entry import LimitEntry, LimitEntryStats, MakerDrain, passive_price
 from backend_nautilus.signals.market_mode import MarketModeClassifier
 from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
@@ -316,6 +316,8 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_exit_reason: Optional[str] = None
         self._pending_native_entry: Optional[dict] = None
         self._limit_entry: LimitEntry | None = None
+        self._maker_drain: MakerDrain | None = None
+        self._maker_replay_stopped = False
         self._limit_entry_stats = LimitEntryStats()
         self._tp_post_only_fallbacks = 0
         self._limit_pending_bracket_growth: dict[Any, Any] = {}
@@ -749,6 +751,8 @@ class YAMLSignalStrategy(Strategy):
 
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
+        if getattr(self, "_maker_drain", None) is not None:
+            self._maker_replay_stopped = True
         if getattr(self, "_limit_entry", None) is not None:
             self._cancel_limit_entry()
         # Preserve the final bar-close decision on rows that are still open
@@ -833,7 +837,14 @@ class YAMLSignalStrategy(Strategy):
                 if getattr(self, "_native_bracket_exits", False):
                     self._cancel_bracket_orders()
                 try:
-                    self.close_all_positions(self._instrument_id)
+                    drain = getattr(self, "_maker_drain", None)
+                    if drain is None:
+                        self.close_all_positions(self._instrument_id)
+                    else:
+                        # Nautilus can fill the stop-time close without dispatching
+                        # strategy events; retain its identity for the EOF audit.
+                        drain.eof_close_tag = f"RTB-MAKER-EOF:{drain.entry_id}"
+                        self.close_all_positions(self._instrument_id, tags=[drain.eof_close_tag])
                 except Exception as exc:
                     logger.critical(
                         "[native] on_stop close_all_positions failed: %s: %s; "
@@ -1102,6 +1113,10 @@ class YAMLSignalStrategy(Strategy):
         Nautilus portfolio/events once native CLI is enabled; this helper makes
         the ledger auditable without pretending parity is complete.
         """
+        if getattr(self, "_maker_replay_stopped", False):
+            issue = self._maker_drain_issue(at_replay_end=True)
+            if issue is not None:
+                raise RuntimeError(f"Maker lifecycle did not drain before replay end: {issue}; refusing to score replay")
         exported: List[dict] = []
         # Index real fills by order identity, not timestamp: several fills can
         # legitimately share the same exchange timestamp. Never infer prices
@@ -1533,6 +1548,9 @@ class YAMLSignalStrategy(Strategy):
             self._current_position is not None
             or self._pending_native_exit is not None
         )
+        if not position_gate_blocked and getattr(self, "_limit_entry", None) is None:
+            if self._maker_drain_issue() is not None:
+                return
         if position_gate_blocked and getattr(self, "_limit_entry", None) is None:
             if self._current_position is None and self._pending_native_exit is not None:
                 logger.debug(
@@ -1562,7 +1580,7 @@ class YAMLSignalStrategy(Strategy):
                 or self._pending_native_exit is not None
             )
             resting = getattr(self, "_limit_entry", None) is not None
-            if in_loop_blocked and not resting:
+            if not resting and (in_loop_blocked or self._maker_drain_issue() is not None):
                 break
             if not strategy.enabled:
                 continue
@@ -2282,17 +2300,93 @@ class YAMLSignalStrategy(Strategy):
             return False
         return True
 
+    def _has_canceling_bracket_legs(self) -> bool:
+        return any(
+            (order := self.cache.order(ClientOrderId(cid))) is not None and not order.is_closed
+            for cid in self._native_routine_cancel_ids
+        )
+
+    def _maker_drain_issue(self, *, at_replay_end: bool = False) -> str | None:
+        """No libera el próximo ingreso hasta conciliar órdenes y exposición maker."""
+        drain = getattr(self, "_maker_drain", None)
+        if drain is None:
+            return None
+        resting = self._limit_entry
+        # Nautilus can cancel during stop without dispatching OrderCanceled.
+        # Only at EOF can the matching cached order supersede that stale pointer;
+        # the terminal-status and quantity checks below still apply.
+        if (resting is not None
+                and (not at_replay_end or resting.order.client_order_id != drain.entry_id)):
+            return "maker entry or exposure still open"
+        if (self._native_open_trade is not None or self._native_ledger_trade_pending_close is not None
+                or self.portfolio.net_position(self._instrument_id) != 0):
+            return "maker entry or exposure still open"
+        entry = self.cache.order(drain.entry_id)
+        if entry is None or not entry.is_closed:
+            return "maker entry missing or not terminal"
+        exits = [self.cache.order(cid) for cid in sorted(drain.exit_ids, key=str)]
+        eof_orders = []
+        if at_replay_end and drain.eof_close_tag is not None:
+            eof_orders = [order for order in self.cache.orders(strategy_id=self.id, instrument_id=self._instrument_id)
+                          if drain.eof_close_tag in (order.tags or [])]
+            if not eof_orders:
+                return "maker EOF close missing from cache"
+            exits.extend(order for order in eof_orders if order.client_order_id not in drain.exit_ids)
+        if any(order is None for order in exits):
+            return "maker exit order missing from cache"
+        working = [order for order in exits if not order.is_closed]
+        # At EOF only: a canceling protective leg cannot affect a new entry
+        # after the tape stops. Still reconcile all its confirmed fills below.
+        if working and not (at_replay_end and all(
+            order.is_pending_cancel and (order.tags or [""])[0] in {
+                "RTB-LEG:stop_loss", "RTB-LEG:take_profit_1", "RTB-LEG:take_profit_2",
+            } for order in working
+        )):
+            return "maker exit orders not terminal: " + ", ".join(
+                f"{order.client_order_id}={order.status.name}" for order in working
+            )
+
+        rows = self.native_trade_history[drain.first_ledger_row:]
+        if any(row['status'] != 'CLOSED' or str(row.get('entry_client_order_id')) != str(drain.entry_id)
+               for row in rows):
+            return "maker ledger contains open or unmatched rows"
+        entry_qty = float(entry.filled_qty)
+        exit_qty = math.fsum(float(order.filled_qty) for order in exits)
+        ledger_entry = math.fsum(self._native_float(row.get('entry_quantity')) for row in rows)
+        ledger_exit = math.fsum(self._native_float(row.get('exit_fill_quantity')) for row in rows)
+        # The existing synthetic EOF row is unscored. Allow that censoring only
+        # where its missing fill quantity is proven by the tagged EOF order.
+        unscored_eof_qty = math.fsum(
+            self._native_float(row.get('entry_quantity')) - self._native_float(row.get('exit_fill_quantity'))
+            for row in rows if row.get('exit_source') == 'native_end_of_data_synthetic'
+        )
+        if unscored_eof_qty and not math.isclose(
+            unscored_eof_qty, math.fsum(float(order.filled_qty) for order in eof_orders),
+            rel_tol=0., abs_tol=1e-12,
+        ):
+            return "unscored maker EOF exposure lacks a matching venue fill"
+        if any(not math.isclose(entry_qty, qty, rel_tol=0., abs_tol=1e-12)
+               for qty in (exit_qty, ledger_entry, ledger_exit + unscored_eof_qty)):
+            return (f"maker fill quantities disagree: venue entry={entry_qty}, venue exit={exit_qty}, "
+                    f"ledger entry={ledger_entry}, ledger exit={ledger_exit}")
+        if not working:
+            self._maker_drain = None
+        return None
+
     def _submit_limit_entry(self, sig, side, qty, price, timeout, exit_config, market_modes) -> bool:
         from nautilus_trader.model.enums import TimeInForce
 
         metadata = self._pending_native_entry
         self._pending_native_entry = None  # MARKET-only tentative lock/refund machinery.
+        if self._has_canceling_bracket_legs():
+            return False
         order = self.order_factory.limit(
             instrument_id=self._instrument_id, order_side=side, quantity=qty, price=price,
             post_only=True, time_in_force=TimeInForce.GTC, tags=["RTB-LEG:entry"],
         )
         entry = LimitEntry(order, sig, exit_config, market_modes, metadata)
         self._limit_entry = entry  # Set before submit: a terminal denial can dispatch inline.
+        self._maker_drain = MakerDrain(order.client_order_id, len(self.native_trade_history))
         self.clock.set_time_alert_ns(
             entry.alert_name, self.clock.timestamp_ns() + timeout * 1_000_000_000,
             callback=self._expire_limit_entry,
@@ -3257,7 +3351,10 @@ class YAMLSignalStrategy(Strategy):
             if close_pct <= 0.0:
                 return False
 
-        if getattr(self, "_limit_entry", None) is not None:
+        entry = getattr(self, "_limit_entry", None)
+        if entry is not None:
+            if close_pct >= 100.0:
+                entry.full_exit = (exit_signal, price, now_ms)
             self._cancel_limit_entry()
 
         # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
@@ -3293,7 +3390,8 @@ class YAMLSignalStrategy(Strategy):
                 "intended_price": price,
                 "exit_price": exit_signal.exit_price,
                 "intended_time": now_ms,
-                "close_pct": exit_signal.close_pct,
+                "close_pct": close_pct if maker_entry else exit_signal.close_pct,
+                **({"source": "limit_full_exit"} if maker_entry else {}),
             }
             try:
                 self.close_all_positions(self._instrument_id)
@@ -3682,22 +3780,19 @@ class YAMLSignalStrategy(Strategy):
             # Option A (Phase 3.3): protect the just-opened position with native
             # reduce-only SL + TP1(partial) + TP2(remainder) orders (filled intrabar
             # in tick order by the SimulatedExchange).
-            if getattr(self, "_native_bracket_exits", False) and self._sim is None:
-                if limit_entry and any(
-                    (order := self.cache.order(ClientOrderId(cancel_id))) is not None
-                    and not order.is_closed
-                    for cancel_id in self._native_routine_cancel_ids
-                ):
-                    # The prior close won the race with entry cancellation, but
-                    # its sibling protection has not canceled yet. Unwind this
-                    # fill rather than stacking a second bracket on stale legs.
-                    price = self._native_float(fill["price"])
-                    self._submit_native_exit(
-                        ExitSignal("late_limit_entry_fill", price), price,
-                        fill["ts_event"] // 1_000_000,
-                    )
-                else:
-                    self._submit_protective_orders(fill, intended_qty=_intended_qty)
+            if limit_entry is not None and limit_entry.full_exit is not None:
+                # The requested close beat the entry cancel. This is a new venue
+                # position, but the original full-close intent still applies.
+                self._submit_native_exit(*limit_entry.full_exit)
+            elif limit_entry is not None and self._has_canceling_bracket_legs():
+                # Do not arm a second bracket against the canceling siblings.
+                price = self._native_float(fill["price"])
+                self._submit_native_exit(
+                    ExitSignal("late_limit_entry_fill", price), price,
+                    fill["ts_event"] // 1_000_000,
+                )
+            elif getattr(self, "_native_bracket_exits", False) and self._sim is None:
+                self._submit_protective_orders(fill, intended_qty=_intended_qty)
         elif limit_entry is not None or self._is_native_entry_partial_fill(fill):
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
             if limit_entry is None:
@@ -3705,6 +3800,7 @@ class YAMLSignalStrategy(Strategy):
             else:
                 prior_qty = self._native_live_open_quantity(self._native_open_trade) or 0.0
                 self._aggregate_native_entry_fill(fill, maker=True)
+                self._native_open_trade["_limit_entry_growth"] = True
                 pos = self._current_position
                 if pos is not None:
                     pos.entry_price = self._native_float(self._native_open_trade["entry_price"])
@@ -3725,6 +3821,19 @@ class YAMLSignalStrategy(Strategy):
                 fill.get("position_id"), self._native_open_trade
             ):
                 return
+            stale_leg = (
+                self._native_open_trade.get("limit_entry")
+                and (self._pending_native_exit or {}).get("source") == "limit_full_exit"
+                and str(cid) in self._native_routine_cancel_ids
+            )
+            if stale_leg:
+                # A canceling leg beat the market flatten. Book its actual fill
+                # separately, but keep the one market order in flight: the venue
+                # caps that reduce-only order to the surviving exposure.
+                order = self.cache.order(ClientOrderId(str(cid)))
+                reason = order.tags[0].removeprefix("RTB-LEG:")
+                self._pending_native_exit_reason = f"stale_{reason}"
+                self._native_open_trade["_stale_bracket_fill"] = True
             # Bracket exit (Option A): tag the exit reason from which protective
             # order filled so on_position_closed records stop_loss / take_profit_1
             # instead of the generic nautilus_position_closed.
@@ -3936,6 +4045,7 @@ class YAMLSignalStrategy(Strategy):
                                 _bracket_intended = getattr(_pos_for_price, "tp2_price", None)
                         self._pending_native_exit["intended_price"] = _bracket_intended
                         self._pending_native_exit["exit_price"] = _bracket_intended
+            audit = {} if stale_leg else (self._pending_native_exit or {})
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
@@ -3952,9 +4062,9 @@ class YAMLSignalStrategy(Strategy):
                     "exit_fill_quantity": self._sum_native_values(
                         self._native_open_trade.get("exit_fill_quantity"), fill.get("quantity")
                     ),
-                    "exit_intended_price": (self._pending_native_exit or {}).get("intended_price"),
-                    "exit_signal_price": (self._pending_native_exit or {}).get("exit_price"),
-                    "exit_intended_time": (self._pending_native_exit or {}).get("intended_time"),
+                    "exit_intended_price": audit.get("intended_price"),
+                    "exit_signal_price": audit.get("exit_price"),
+                    "exit_intended_time": audit.get("intended_time"),
                 }
             )
             # Finding A: after every bracket exit fill, enforce the invariant that the
@@ -4180,19 +4290,19 @@ class YAMLSignalStrategy(Strategy):
         self._native_open_trade["position_id"] = (
             event_pid or self._native_open_trade.get("position_id")
         )
-        if (
-            self._native_open_trade.get("exit_fill_quantity") is not None
-            and self._pending_native_exit_reason is not None
-        ):
-            trade = self._native_open_trade
+        trade = self._native_open_trade
+        if trade.pop("_limit_entry_growth", False):
+            # Nautilus delivers PositionChanged immediately after its OrderFilled.
+            # Use that fill's identity, not a comparison against accumulated size.
+            trade["remaining_quantity"] = position["quantity"]
+            return
+        if trade.get("exit_fill_quantity") is not None and self._pending_native_exit_reason is not None:
             pending = self._pending_native_exit or {}
-            if trade.get("limit_entry"):
-                remaining = self._native_float(position.get("quantity"))
-                if remaining > self._native_float(trade.get("remaining_quantity") or trade.get("entry_quantity")):
-                    # This PositionChanged was an entry fill arriving while a
-                    # previous exit leg was still being accumulated.
-                    trade["remaining_quantity"] = position["quantity"]
-                    return
+            if trade.pop("_stale_bracket_fill", False):
+                self._record_native_partial_close(position, force=True)
+                self._pending_native_exit = pending
+                self._pending_native_exit_reason = pending["reason"]
+                return
             self._record_native_partial_close(position)
             if (
                 trade.get("limit_entry") and pending.get("close_pct") == 100.0
@@ -4215,7 +4325,7 @@ class YAMLSignalStrategy(Strategy):
         if position.get("quantity") is not None:
             self._native_open_trade["remaining_quantity"] = position.get("quantity")
 
-    def _record_native_partial_close(self, position: dict) -> None:
+    def _record_native_partial_close(self, position: dict, *, force: bool = False) -> None:
         """Close the filled leg of a partial exit and reopen the remainder.
 
         The existing open-trade row (already in native_trade_history) becomes the
@@ -4301,7 +4411,7 @@ class YAMLSignalStrategy(Strategy):
                         "This is expected in kernel-less unit tests only.",
                         position_id,
                     )
-        if exit_order is not None and not exit_order.is_closed:
+        if not force and exit_order is not None and not exit_order.is_closed:
             # More slices of this SAME logical partial leg are still expected —
             # keep the equity curve and displayed remaining quantity current,
             # but defer finalizing/splitting the ledger row until the order is
@@ -5940,6 +6050,12 @@ class YAMLSignalStrategy(Strategy):
             cid = getattr(order, "client_order_id", None)
             if cid is not None:
                 self._fresh_order_roles[str(cid)] = role
+
+    def on_order_initialized(self, event: Any) -> None:
+        """Registra también los cierres de Nautilus antes de que lleguen al venue."""
+        drain = getattr(self, "_maker_drain", None)
+        if drain is not None and event.instrument_id == self._instrument_id and event.reduce_only:
+            drain.exit_ids.add(event.client_order_id)
 
     def on_order_submitted(self, event: Any) -> None:
         """Capture intent of framework-created reduce-only close orders."""

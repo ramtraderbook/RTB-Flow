@@ -9,7 +9,7 @@ import pytest
 from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
 from nautilus_trader.common.config import LoggingConfig
 from nautilus_trader.model.data import Bar, BarType, QuoteTick, TradeTick
-from nautilus_trader.model.enums import AggressorSide
+from nautilus_trader.model.enums import AggressorSide, OrderSide
 from nautilus_trader.model.identifiers import TradeId, TraderId
 from nautilus_trader.model.objects import Price, Quantity
 
@@ -87,7 +87,7 @@ class _Probe(YAMLSignalStrategy):
 
     def on_order_updated(self, event):
         order = self.cache.order(event.client_order_id)
-        if order.is_reduce_only:
+        if order.is_reduce_only and order.tags:
             self.protection_updates.append((event.ts_event - _START, order.tags[0], float(event.quantity)))
 
     def on_order_modify_rejected(self, event):
@@ -106,8 +106,9 @@ class _Probe(YAMLSignalStrategy):
 
 
 def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluations=(0,),
-         cancel_ms=0., insert_ms=0., legacy_exit=None, tp1_pct=100., tp_post_only=False):
-    probe = _Probe(short=short, market=market, brackets=brackets, offset=offset,
+         cancel_ms=0., insert_ms=0., legacy_exit=None, tp1_pct=100., tp_post_only=False,
+         probe_type=_Probe):
+    probe = probe_type(short=short, market=market, brackets=brackets, offset=offset,
                    evaluations=evaluations, legacy_exit=legacy_exit, tp1_pct=tp1_pct,
                    tp_post_only=tp_post_only)
     engine = BacktestEngine(BacktestEngineConfig(
@@ -138,11 +139,15 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
         engine.run()
         orders = {}
         order_prices = {}
+        signed_fills = {}
         for order in engine.cache.orders():
             role = (order.tags or ['other'])[0].removeprefix('RTB-LEG:')
             orders.setdefault(role, []).append((order.status.name, float(order.quantity),
                                                 float(order.filled_qty), order.is_reduce_only,
                                                 order.is_post_only, order.time_in_force.name))
+            signed_fills.setdefault(role, []).append(
+                float(order.filled_qty) * (1 if order.side == OrderSide.BUY else -1)
+            )
             if hasattr(order, 'price'):
                 order_prices.setdefault(role, []).append(float(order.price))
         rows = probe.native_trades_for_metrics()
@@ -150,7 +155,10 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
         metrics = BacktestMetrics.calculate_from_event_ledger(closed, 10_000., [])
         _annotate_native_execution_metrics(metrics, rows, len(closed), strategy=probe)
         return SimpleNamespace(rows=rows, metrics=metrics, orders=orders, order_prices=order_prices,
-                               snapshots=probe.snapshots,
+                               signed_fills=signed_fills,
+                               ledger=probe.native_trade_history,
+                               net=float(probe.portfolio.net_position(INSTRUMENT_ID)),
+                               snapshots=probe.snapshots, followups=getattr(probe, 'followups', None),
                                protection_accepted=probe.protection_accepted,
                                protection_updates=probe.protection_updates)
     finally:
@@ -180,6 +188,47 @@ def test_limit_entry_cross_and_protected_exit(short):
     assert r.rows[0]['entry_fee'] == pytest.approx(touch * .01 * .0002, abs=1e-8)
     assert r.metrics['limit_entry']['filled'] == 1
     assert r.metrics['limit_entry']['partially_filled'] == 1
+
+
+@pytest.mark.parametrize('qty', [0., .003, .010])
+def test_limit_entry_eof_terminal_cancel_without_strategy_callback(qty):
+    tape = [(0, 50_000., 1.), (1, 49_949., qty) if qty else (1, 50_000., 1.)]
+    result = _run(tape)
+    assert result.net == 0.
+    assert result.orders['entry'] == [
+        ('FILLED' if qty == .010 else 'CANCELED', .010, qty, False, True, 'GTC'),
+    ]
+    assert result.signed_fills['entry'] == [qty]
+    stats = result.metrics['limit_entry']
+    assert (stats['filled'], stats['partially_filled'], stats['cancelled_on_timeout']) == (
+        int(qty > 0), int(0 < qty < .010), 0,
+    )
+    if qty:
+        eof_role, = [role for role in result.orders if role.startswith('RTB-MAKER-EOF:')]
+        assert result.orders[eof_role] == [('FILLED', qty, qty, True, False, 'GTC')]
+        assert result.signed_fills[eof_role] == [-qty]
+        for protection in ('stop_loss', 'take_profit_1'):
+            assert result.orders[protection] == [('CANCELED', qty, 0., True, False, 'GTC')]
+        row, = result.rows
+        assert (row['status'], row['exit_source'], row['entry_quantity'], row['pnl_net']) == (
+            'CLOSED', 'native_end_of_data_synthetic', qty, None,
+        )
+        ledger_row, = result.ledger
+        assert ledger_row['exit_reason'] == 'END_OF_DATA'
+        assert ledger_row.get('exit_fill_quantity') is None
+    else:
+        assert list(result.orders) == ['entry']
+        assert result.rows == result.ledger == []
+    repeat = _run(tape)
+    assert _bytes(result) == _bytes(repeat)
+    assert (result.orders, result.signed_fills, result.net) == (repeat.orders, repeat.signed_fills, repeat.net)
+
+
+@pytest.mark.parametrize('qty', [0., .003])
+def test_limit_entry_eof_delayed_cancel_remains_invalid(qty):
+    tape = [(0, 50_000., 1.), (1, 49_949., qty) if qty else (1, 50_000., 1.)]
+    with pytest.raises(RuntimeError, match='Maker lifecycle did not drain before replay end: maker entry missing or not terminal'):
+        _run(tape, cancel_ms=2000.)
 
 
 def test_limit_entry_touch_timeout_and_ignored_signal():

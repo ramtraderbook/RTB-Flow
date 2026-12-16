@@ -32,6 +32,20 @@ El owner eligió **«Backtest primero; live bloqueado»**, **«Cancelar y no ent
   cambio de precio para perseguir un fill. Solo un fill confirmado abre posición
   y consume el cupo/cooldown; los fills previos a la cancelación terminal son
   exposición real.
+- **Drenaje del ciclo maker.** Después de una entrada LIMIT, ninguna señal nueva
+  (MARKET ni LIMIT) puede abrir posición hasta que la entrada, la protección y
+  los cierres reduce-only de ese ciclo consten como terminales en Nautilus, el
+  venue esté plano y las cantidades del ledger concilien con sus fills. Un
+  fill tardío sigue perteneciendo a su orden y ciclo originales. No se encolan
+  señales bloqueadas: una evaluación posterior puede generar una señal nueva.
+  Al fin de la cinta no se puntúa un ciclo ambiguo. Solo al exportar después
+  de parar, el estado terminal de la orden de entrada en la caché del venue
+  prevalece si Nautilus no notificó su cancelación al parar. Una entrada
+  ausente o aún no terminal bloquea la exportación. Si el venue y el ledger ya
+  concilian, una cancelación de protección pendiente no impide exportar: no
+  queda cinta ni se admite otro ingreso. El cierre sintético de fin de datos
+  permanece no puntuado y exige un fill confirmado del cierre real asociado.
+  No se agrega esta barrera a ciclos de entrada MARKET.
 - **Protección.** SL STOP_MARKET y TP LIMIT reduce-only usan la cantidad
   confirmada. Se arman con el primer fill y se ajustan in-place al crecer la
   posición. `execution.tp_order: limit_post_only` afecta solo a TP1/TP2. Un

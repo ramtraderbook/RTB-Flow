@@ -1,14 +1,15 @@
 """State and passive-price rounding for Replay Nautilus maker entries."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from nautilus_trader.model.identifiers import ClientOrderId
     from nautilus_trader.model.orders import LimitOrder
 
-    from backend_nautilus.signals.exit_manager import ExitConfig
+    from backend_nautilus.signals.exit_manager import ExitConfig, ExitSignal
     from backend_nautilus.signals.models import Signal
 
 
@@ -23,10 +24,21 @@ class LimitEntry:
     saw_partial: bool = False
     cancel_requested: bool = False
     timed_out: bool = False
+    full_exit: tuple[ExitSignal, float, float] | None = None
 
     @property
     def alert_name(self) -> str:
         return f"limit-entry:{self.order.client_order_id}"
+
+
+@dataclass
+class MakerDrain:
+    """Orden de entrada y órdenes de reducción de un solo ciclo maker."""
+
+    entry_id: ClientOrderId
+    first_ledger_row: int
+    exit_ids: set[ClientOrderId] = field(default_factory=set)
+    eof_close_tag: str | None = None
 
 
 @dataclass
