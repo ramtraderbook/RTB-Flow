@@ -2,6 +2,7 @@
 from dataclasses import asdict
 import hashlib
 import json
+import logging
 from pathlib import Path
 import sys
 
@@ -20,6 +21,9 @@ required_conditions:
   - {module: general, indicator: price, operator: '>', value: 1, description: price}
 stop_loss: {type: percentage, value: 1.0}
 """
+TIMEOUT_RANGE_ERROR = (
+    "execution.entry_timeout_seconds must be <= 18446744073 (uint64 nanosecond clock)"
+)
 LIMIT_CASES = [
     ('{entry_order: limit, entry_timeout_seconds: 1}', 'execution.entry_order=limit'),
     ('{tp_order: limit_post_only}', 'execution.tp_order=limit_post_only'),
@@ -57,6 +61,8 @@ def _refusal(lane, strategy_name, feature):
     *[(f"{{entry_order: limit, entry_timeout_seconds: {v}}}", "execution.entry_timeout_seconds must be an integer > 0")
       for v in ("0", "-1", "1.5", "1.0", "true", "'2'", ".inf", "null")],
     ("{entry_timeout_seconds: 0}", "execution.entry_timeout_seconds must be an integer > 0"),
+    *[(f"{{entry_order: limit, entry_timeout_seconds: {v}}}", TIMEOUT_RANGE_ERROR)
+      for v in (18446744074, 10**400)],
 ])
 def test_loader_refuses_invalid_execution(tmp_path, block, detail):
     _save(tmp_path, block)
@@ -65,10 +71,36 @@ def test_loader_refuses_invalid_execution(tmp_path, block, detail):
     assert str(exc.value) == f"Strategy 'candidate': {detail}"
 
 
+def test_replay_cli_refuses_unrepresentable_timeout(tmp_path, monkeypatch, capsys, caplog):
+    from backend_nautilus.backtest import actor_planner
+    from scripts import run_backtest_nautilus as cli
+
+    _save(tmp_path, "{entry_order: limit, entry_timeout_seconds: 18446744074}")
+    caplog.set_level(logging.CRITICAL, logger="signals.strategy_loader")
+    output = tmp_path / "output"
+    monkeypatch.setattr(sys, "argv", ["run_backtest_nautilus.py", "--strategy", "candidate",
+                        "--strategies-dir", str(tmp_path), "--from", "2026-03-10",
+                        "--to", "2026-03-10", "--output", str(output)])
+    monkeypatch.setattr(actor_planner, "plan_for_strategies", lambda *a, **k: pytest.fail("reached replay planning"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    rule = "=" * 60
+    assert captured.out == (
+        f"\n{rule}\nBACKTEST BLOCKED — invalid strategy\n{rule}\n"
+        f"  Strategy:  candidate\n  Reason:    Strategy 'candidate': {TIMEOUT_RANGE_ERROR}\n"
+        f"\n  Fix the YAML (or pick a valid --strategy) and re-run.\n{rule}\n\n"
+    )
+    assert captured.err == ""
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(("block", "expected"), [
     ("{}", ("market", 0.0, None, "limit")),
     ("{entry_order: market, entry_offset_bps: 0, tp_order: limit}", ("market", 0.0, None, "limit")),
     ("{entry_order: limit, entry_timeout_seconds: 1}", ("limit", 0.0, 1, "limit")),
+    ("{entry_order: limit, entry_timeout_seconds: 18446744073}", ("limit", 0.0, 18446744073, "limit")),
     ("{entry_order: limit, entry_offset_bps: 1.25, entry_timeout_seconds: 60, tp_order: limit_post_only}",
      ("limit", 1.25, 60, "limit_post_only")),
     ("{tp_order: limit_post_only}", ("market", 0.0, None, "limit_post_only")),

@@ -1,8 +1,10 @@
 """Maker entry lifecycle through real Nautilus matching (only the signal is stubbed)."""
 from __future__ import annotations
 
+from dataclasses import replace
 from hashlib import sha256
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -107,7 +109,7 @@ class _Probe(YAMLSignalStrategy):
 
 def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluations=(0,),
          cancel_ms=0., insert_ms=0., legacy_exit=None, tp1_pct=100., tp_post_only=False,
-         probe_type=_Probe):
+         probe_type=_Probe, start_ns=_START):
     probe = probe_type(short=short, market=market, brackets=brackets, offset=offset,
                    evaluations=evaluations, legacy_exit=legacy_exit, tp1_pct=tp1_pct,
                    tp_post_only=tp_post_only)
@@ -124,7 +126,7 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
         engine.add_strategy(probe)
         data = []
         for i, (second, price, size) in enumerate(tape):
-            ts = _START + second * 1_000_000_000
+            ts = start_ns + second * 1_000_000_000
             quote_size = Quantity.from_str(f'{1. if market else size:.3f}')
             data.append(QuoteTick(INSTRUMENT_ID, Price.from_str(f'{price:.1f}'),
                                   Price.from_str(f'{price:.1f}'), quote_size, quote_size, ts, ts))
@@ -239,7 +241,8 @@ def test_limit_entry_touch_timeout_and_ignored_signal():
     assert r.orders == {'entry': [('CANCELED', .01, 0., False, True, 'GTC')]}
     assert r.metrics['limit_entry'] == dict(submitted=1, filled=0, partially_filled=0,
                                           cancelled_on_timeout=1, post_only_rejected=0,
-                                          ignored_signals_while_resting=1)
+                                          ignored_signals_while_resting=1, invalid_stop_rejected=0,
+                                          timeout_overflow_rejected=0)
 
 
 def test_limit_entry_post_only_rejection():
@@ -248,6 +251,159 @@ def test_limit_entry_post_only_rejection():
     assert r.rows == []
     assert all(s[1:] == (0, 0, None, False) for s in r.snapshots)
     assert r.metrics['limit_entry']['post_only_rejected'] == 1
+
+
+@pytest.fixture
+def maker_warnings(caplog, monkeypatch):
+    logger = logging.getLogger('signals.yaml_signal_strategy')
+    monkeypatch.setattr(logger, 'propagate', True)
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    return lambda: [rec.getMessage() for rec in caplog.records
+                    if rec.name == logger.name and '[maker]' in rec.getMessage()]
+
+
+def _assert_ingress_refused(result, counter):
+    assert result.orders == {}
+    assert result.signed_fills == {}
+    assert result.net == 0.
+    assert result.rows == result.ledger == []
+    assert all(s[1:] == (0, 0, None, False) for s in result.snapshots)
+    assert result.metrics['limit_entry'] == {
+        'submitted': 0, 'filled': 0, 'partially_filled': 0, 'cancelled_on_timeout': 0,
+        'post_only_rejected': 0, 'ignored_signals_while_resting': 0,
+        'invalid_stop_rejected': int(counter == 'invalid_stop_rejected'),
+        'timeout_overflow_rejected': int(counter == 'timeout_overflow_rejected'),
+    }
+
+
+@pytest.mark.parametrize('short,limit,cross,target', [
+    (False, 49_950., 49_949.9, 51_010.),
+    (True, 50_050.1, 50_050.2, 48_990.),
+])
+@pytest.mark.parametrize('relation', ['equal', 'beyond', 'valid'])
+def test_limit_entry_rounded_stop_boundary(maker_warnings, short, limit, cross, target, relation):
+    # At equality the unrounded price is on the safe side in both directions.
+    step = {'equal': 0., 'beyond': -.1, 'valid': .2}[relation]
+    stop = round(limit + (step if short else -step), 1)
+
+    class StopProbe(_Probe):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.sl = stop
+
+    result = _run([(0, 50_000., 1.), (1, cross, .01), (2, target, 1.)],
+                  short=short, probe_type=StopProbe)
+    if relation != 'valid':
+        _assert_ingress_refused(result, 'invalid_stop_rejected')
+        required = 'below' if short else 'above'
+        assert maker_warnings() == [
+            f'[maker][s] LIMIT entry rejected: tick-rounded price {limit:.1f} '
+            f'must be strictly {required} stop-loss {stop:.1f}',
+        ]
+    else:
+        assert result.order_prices['entry'] == [limit]
+        assert result.orders['entry'] == [('FILLED', .01, .01, False, True, 'GTC')]
+        assert result.snapshots[1] == (1, 1, 1, _START // 1_000_000 + 1_000, True)
+        assert result.rows[0]['exit_reason'] == 'take_profit_1'
+        assert result.net == 0.
+        assert result.metrics['limit_entry']['invalid_stop_rejected'] == 0
+        assert maker_warnings() == []
+
+
+class _OffTickStopProbe(_Probe):
+    def __init__(self, *, short, **kwargs):
+        super().__init__(short=short, **kwargs)
+        self.sl = 50_020. * (1 + (.1 if short else -.1) / 100)
+
+    def _get_current_price(self):
+        return 50_020.
+
+
+@pytest.mark.parametrize('short,limit,cross,target', [
+    (False, 49_970., 49_969.9, 51_010.),
+    (True, 50_070., 50_070.1, 48_990.),
+])
+@pytest.mark.parametrize('brackets', [True, False])
+def test_limit_entry_native_stop_collision(maker_warnings, short, limit, cross, target, brackets):
+    result = _run([(0, 50_020., 1.), (1, cross, .01), (2, cross, 1.), (3, target, 1.)],
+                  offset=9.99, short=short, brackets=brackets, legacy_exit=None if brackets else 3,
+                  probe_type=_OffTickStopProbe)
+    if brackets:
+        _assert_ingress_refused(result, 'invalid_stop_rejected')
+        required = 'below' if short else 'above'
+        stop = 50_020. * (1 + (.1 if short else -.1) / 100)
+        assert maker_warnings() == [
+            f'[maker][s] LIMIT entry rejected: tick-rounded price {limit:.1f} must be strictly '
+            f'{required} native stop trigger {limit:.1f} (stop-loss {stop})',
+        ]
+    else:
+        # Legacy bar-close exits use the raw stop and have no native trigger to collide with.
+        assert result.order_prices['entry'] == [limit]
+        assert result.orders['entry'] == [('FILLED', .01, .01, False, True, 'GTC')]
+        assert 'stop_loss' not in result.orders
+        assert result.metrics['limit_entry']['invalid_stop_rejected'] == 0
+        assert maker_warnings() == []
+
+
+def test_limit_entry_native_stop_collision_allows_protected_retry():
+    class RetryProbe(_OffTickStopProbe):
+        def _evaluate(self, now_ms):
+            if now_ms > _START // 1_000_000:
+                self.sl = 49_960.02  # Native SL rounds to 49_960.0, now safely below entry.
+            super()._evaluate(now_ms)
+
+    tape = [(0, 50_020., 1.), (1, 49_969.9, .01), (2, 50_020., 1.), (3, 49_969.9, .003),
+            (7, 50_020., 1.), (8, 49_959.9, .003), (9, 49_959.8, 1.)]
+
+    def run():
+        return _run(tape, offset=9.99, evaluations=(0, 2), probe_type=RetryProbe)
+
+    result = run()
+    assert result.snapshots[:3] == [(s, 0, 0, None, False) for s in range(3)]
+    assert result.snapshots[3] == (3, 1, 1, _START // 1_000_000 + 3_000, True)
+    assert result.orders == {
+        'entry': [('CANCELED', .01, .003, False, True, 'GTC')],
+        'stop_loss': [('FILLED', .003, .003, True, False, 'GTC')],
+        'take_profit_1': [('CANCELED', .003, 0., True, False, 'GTC')],
+    }
+    assert result.protection_accepted == [('RTB-LEG:stop_loss', .003), ('RTB-LEG:take_profit_1', .003)]
+    row, = result.rows
+    assert (row['entry_quantity'], row['exit_reason'], result.net) == (.003, 'stop_loss', 0.)
+    assert result.metrics['limit_entry'] == {
+        'submitted': 1, 'filled': 1, 'partially_filled': 1, 'cancelled_on_timeout': 1,
+        'post_only_rejected': 0, 'ignored_signals_while_resting': 0,
+        'invalid_stop_rejected': 1, 'timeout_overflow_rejected': 0,
+    }
+    repeat = run()
+    assert _bytes(result) == _bytes(repeat)
+    assert (result.orders, result.snapshots) == (repeat.orders, repeat.snapshots)
+
+
+@pytest.mark.parametrize('overflow_ns', [-1, 0, 1])
+def test_limit_entry_native_clock_deadline(maker_warnings, overflow_ns):
+    timeout = 16_746_744_073
+    sim_ns = (2**64 - 1) - timeout * 1_000_000_000 + overflow_ns
+
+    class TimeoutProbe(_Probe):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._strategies['s'].execution = replace(
+                self._strategies['s'].execution, entry_timeout_seconds=timeout,
+            )
+
+    result = _run([(0, 50_000., 1.), (1, 49_949., .01), (2, 51_010., 1.)],
+                  start_ns=sim_ns, probe_type=TimeoutProbe)
+    if overflow_ns > 0:
+        _assert_ingress_refused(result, 'timeout_overflow_rejected')
+        assert maker_warnings() == [
+            f'[maker][s] LIMIT entry rejected: sim-time {sim_ns} ns + timeout {timeout} s '
+            'exceeds the uint64 nanosecond clock range',
+        ]
+    else:
+        assert result.orders['entry'] == [('FILLED', .01, .01, False, True, 'GTC')]
+        assert result.rows[0]['exit_reason'] == 'take_profit_1'
+        assert result.metrics['limit_entry']['timeout_overflow_rejected'] == 0
+        assert maker_warnings() == []
 
 
 @pytest.mark.parametrize('brackets', [True, False])

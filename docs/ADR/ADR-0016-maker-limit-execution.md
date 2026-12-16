@@ -31,7 +31,20 @@ El owner eligió **«Backtest primero; live bloqueado»**, **«Cancelar y no ent
   solicita cancelación al vencer el timeout. No hay conversión a MARKET ni
   cambio de precio para perseguir un fill. Solo un fill confirmado abre posición
   y consume el cupo/cooldown; los fills previos a la cancelación terminal son
-  exposición real.
+  exposición real. El default de offset sigue en `0` bps: con spread sintético
+  cero, si el redondeo deja el precio en el bid/ask común, la orden tomaría
+  liquidez y normalmente se rechaza por post-only. Un experimento útil requiere
+  offset positivo y precio redondeado pasivo; eso no garantiza aceptación ni fill.
+- **Validación antes de enviar.** Con SL, el precio LIMIT redondeado debe ser
+  estrictamente mayor al SL para LONG y menor para SHORT. Con brackets nativos,
+  también debe respetar esa separación frente al trigger del STOP_MARKET,
+  cuantizado con el mismo `instrument.make_price(float(sl))` que al enviarlo.
+  Con salidas al cierre de vela solo se compara con el SL sin cuantizar.
+  El YAML limita el timeout a `18446744073` segundos completos (rango de duración en nanosegundos
+  `uint64`). Antes de crear la orden o armar su alerta, se comprueba que la
+  suma con el timestamp real del reloj de simulación tampoco exceda
+  `2^64 - 1`. Ambos rechazos previos al envío emiten aviso y contador maker,
+  sin consumir cupo ni cooldown; no cambian entradas MARKET.
 - **Drenaje del ciclo maker.** Después de una entrada LIMIT, ninguna señal nueva
   (MARKET ni LIMIT) puede abrir posición hasta que la entrada, la protección y
   los cierres reduce-only de ese ciclo consten como terminales en Nautilus, el

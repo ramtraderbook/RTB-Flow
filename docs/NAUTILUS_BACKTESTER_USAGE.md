@@ -310,6 +310,17 @@ A fresh `nautilus_trade_fill` run defaults to **cross** when the YAML uses a
 post-only LIMIT entry or post-only TP. Standard MARKET entry / regular TP YAMLs
 keep the previous venue configuration and do not report a fill rule.
 
+The entry offset still defaults to `0` bps. With zero-spread synthetic quotes,
+bid and ask coincide: a zero-offset LIMIT at that price would take liquidity
+and is normally rejected as post-only. Use a positive offset that leaves the
+tick-rounded LIMIT passive for a meaningful maker experiment. This does not
+guarantee acceptance or a fill. With a configured stop-loss, the tick-rounded
+LIMIT must be strictly above it for LONG or below it for SHORT. Native brackets
+also require strict separation from the instrument-quantized STOP_MARKET trigger.
+Legacy bar-close exits use only the raw stop. An invalid price/stop relation
+or a deadline outside the native clock range is warned
+and skipped before submission; neither consumes a daily slot or cooldown.
+
 - **`cross`**: a resting order does not fill on a mere touch
   (`prob_fill_on_limit=0`). NautilusTrader 1.231.0 also enables simulated
   liquidity consumption and queue position. Orders that are immediately
@@ -524,7 +535,9 @@ For a maker-enabled Replay, `metrics.json` includes:
   (at least one fill), `partially_filled` (received a partial fill, even if it
   later filled completely), `cancelled_on_timeout` (venue-confirmed
   cancellation, including partial remainders), `post_only_rejected`, and
-  `ignored_signals_while_resting`. Counts are not mutually exclusive.
+  `ignored_signals_while_resting`. Pre-submission counters
+  `invalid_stop_rejected` and `timeout_overflow_rejected` count LIMIT candidates,
+  not venue-rejected orders. Order counts are not mutually exclusive.
 - `limit_execution` (LIMIT entry or post-only TP): `maker_fill_count`,
   `taker_fill_count`, `maker_fees`, `taker_fees`, and
   `tp_post_only_fallbacks`. `by_leg` repeats the four count/fee fields for

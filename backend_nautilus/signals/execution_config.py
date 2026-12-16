@@ -24,6 +24,11 @@ class ExecutionConfig:
         return self.entry_order == "limit" or self.tp_order == "limit_post_only"
 
 
+# Nautilus TestClock.set_time_alert_ns takes a Cython uint64_t.
+NANOSECONDS_PER_SECOND = 1_000_000_000
+MAX_CLOCK_NS = (1 << 64) - 1
+_MAX_ENTRY_TIMEOUT_SECONDS = MAX_CLOCK_NS // NANOSECONDS_PER_SECOND
+
 _DEFAULT = ExecutionConfig()
 _FIELDS = {"entry_order", "entry_offset_bps", "entry_timeout_seconds", "tp_order"}
 
@@ -57,6 +62,11 @@ def parse_execution_config(raw: object) -> ExecutionConfig:
     if "entry_timeout_seconds" in raw:
         if type(timeout) is not int or timeout <= 0:
             raise ValueError("execution.entry_timeout_seconds must be an integer > 0")
+        if timeout > _MAX_ENTRY_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"execution.entry_timeout_seconds must be <= {_MAX_ENTRY_TIMEOUT_SECONDS} "
+                "(uint64 nanosecond clock)"
+            )
     elif entry_order == "limit":
         raise ValueError("execution.entry_timeout_seconds is required when execution.entry_order is 'limit'")
 

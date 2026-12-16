@@ -46,6 +46,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
@@ -65,7 +66,9 @@ from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.registry.bridge import RegistryBridge
 from backend_nautilus.signals.context_evaluator import ContextEvaluator
 from backend_nautilus.signals.context_state import ContextState
-from backend_nautilus.signals.execution_config import ExecutionConfig, require_replay_for_maker_execution
+from backend_nautilus.signals.execution_config import (
+    MAX_CLOCK_NS, NANOSECONDS_PER_SECOND, ExecutionConfig, require_replay_for_maker_execution,
+)
 from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend_nautilus.signals.freshness import FreshnessTracker
 from backend_nautilus.signals.limit_entry import LimitEntry, LimitEntryStats, MakerDrain, passive_price
@@ -2153,6 +2156,27 @@ class YAMLSignalStrategy(Strategy):
                 price, limit_plan[0].entry_offset_bps, instrument.price_increment.as_decimal(),
                 buy=side == OrderSide.BUY,
             )
+            if sig.stop_loss is not None:
+                stop = Decimal(str(sig.stop_loss))
+                buy = side == OrderSide.BUY
+                stop_valid = stop.is_finite() and (rounded > stop if buy else rounded < stop)
+                stop_description = f"stop-loss {stop}"
+                if stop_valid and self._native_bracket_exits and sig.stop_loss:
+                    # Match the STOP_MARKET trigger in _submit_protective_orders.
+                    # Keep the raw-level check above for the bar-close exit path.
+                    trigger_price = instrument.make_price(float(sig.stop_loss))
+                    trigger = trigger_price.as_decimal()
+                    stop_valid = rounded > trigger if buy else rounded < trigger
+                    stop_description = f"native stop trigger {trigger_price} (stop-loss {stop})"
+                if not stop_valid:
+                    self._limit_entry_stats.invalid_stop_rejected += 1
+                    logger.warning(
+                        "[maker][%s] LIMIT entry rejected: tick-rounded price %s "
+                        "must be strictly %s %s",
+                        sig.strategy_name, rounded, "above" if buy else "below", stop_description,
+                    )
+                    self._rollback_tentative_native_entry()
+                    return False
             if (
                 rounded <= 0
                 or (instrument.min_price is not None and rounded < instrument.min_price.as_decimal())
@@ -2380,17 +2404,25 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_entry = None  # MARKET-only tentative lock/refund machinery.
         if self._has_canceling_bracket_legs():
             return False
+        # The alert takes uint64 nanoseconds, not the signal's millisecond timestamp.
+        sim_ns = self.clock.timestamp_ns()
+        deadline_ns = sim_ns + timeout * NANOSECONDS_PER_SECOND
+        if deadline_ns > MAX_CLOCK_NS:
+            self._limit_entry_stats.timeout_overflow_rejected += 1
+            logger.warning(
+                "[maker][%s] LIMIT entry rejected: sim-time %d ns + timeout %d s "
+                "exceeds the uint64 nanosecond clock range",
+                sig.strategy_name, sim_ns, timeout,
+            )
+            return False
         order = self.order_factory.limit(
             instrument_id=self._instrument_id, order_side=side, quantity=qty, price=price,
             post_only=True, time_in_force=TimeInForce.GTC, tags=["RTB-LEG:entry"],
         )
         entry = LimitEntry(order, sig, exit_config, market_modes, metadata)
+        self.clock.set_time_alert_ns(entry.alert_name, deadline_ns, callback=self._expire_limit_entry)
         self._limit_entry = entry  # Set before submit: a terminal denial can dispatch inline.
         self._maker_drain = MakerDrain(order.client_order_id, len(self.native_trade_history))
-        self.clock.set_time_alert_ns(
-            entry.alert_name, self.clock.timestamp_ns() + timeout * 1_000_000_000,
-            callback=self._expire_limit_entry,
-        )
         self._record_submitted_client_order_id(order)
         self._record_fresh_order_role(order, "entry")
         self._limit_entry_stats.submitted += 1
