@@ -166,6 +166,54 @@ def test_market_only_keeps_legacy_venue_and_output(monkeypatch, tmp_path):
     assert "limit_fill_rule" not in json.loads((explicit / "metrics.json").read_text(encoding="utf-8"))
 
 
+class _MarketAfterConsumedLevel(Strategy):
+    def __init__(self, instrument):
+        super().__init__()
+        self.instrument = instrument
+        self.orders_by_tick = {}
+
+    def on_start(self):
+        self.subscribe_trade_ticks(self.instrument.id)
+
+    def on_trade_tick(self, tick):
+        side = {1: OrderSide.BUY, 2: OrderSide.SELL, 4: OrderSide.BUY}.get(tick.ts_event)
+        if side is not None:
+            order = self.order_factory.market(
+                self.instrument.id, side, self.instrument.make_qty(.02 if tick.ts_event == 2 else .01),
+                reduce_only=tick.ts_event == 4,
+            )
+            self.orders_by_tick[tick.ts_event] = order
+            self.submit_order(order)
+
+
+@pytest.mark.parametrize('with_quotes', [False, True])
+def test_cross_market_exit_at_revisited_consumed_level(with_quotes):
+    instrument = make_instrument()
+    engine = BacktestEngine(BacktestEngineConfig(logging=LoggingConfig(log_level='ERROR')))
+    try:
+        engine.add_venue(**cli._build_replay_venue_kwargs(cli._parse_args([]), 'cross'))
+        engine.add_instrument(instrument)
+        strategy = _MarketAfterConsumedLevel(instrument)
+        engine.add_strategy(strategy)
+        ticks = [TradeTick(instrument.id, instrument.make_price(price), instrument.make_qty(.002),
+                           side, TradeId(str(i)), i, i)
+                 for i, (price, side) in enumerate([
+                     (60000, AggressorSide.BUYER), (60000, AggressorSide.SELLER),
+                     (59999, AggressorSide.BUYER), (60000, AggressorSide.BUYER),
+                 ], 1)]
+        engine.add_data(ticks, sort=False)
+        if with_quotes:
+            engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
+        engine.sort_data()
+        engine.run()
+        assert [(order.status.name, float(order.filled_qty)) for order in strategy.orders_by_tick.values()] == [
+            ('FILLED', .01), ('FILLED', .02), ('FILLED', .01),
+        ]
+        assert not engine.cache.positions_open(instrument_id=instrument.id)
+    finally:
+        engine.dispose()
+
+
 class _RestingBuy(Strategy):
     def __init__(self, instrument):
         super().__init__()
@@ -197,6 +245,7 @@ def test_installed_venue_limit_fills(rule, crosses, fill_tick, with_quotes):
     venue_kwargs = cli._build_replay_venue_kwargs(args, rule)
     assert venue_kwargs.get("liquidity_consumption", False) is (rule == "cross")
     assert venue_kwargs.get("queue_position", False) is (rule == "cross")
+    assert venue_kwargs.get("use_market_order_acks", False) is (rule == "cross")
     try:
         engine.add_venue(**venue_kwargs)
         engine.add_instrument(instrument)

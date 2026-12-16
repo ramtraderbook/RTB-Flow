@@ -2808,9 +2808,10 @@ def _build_replay_venue_kwargs(args, limit_fill_rule: str | None) -> dict:
                 f"cancel={args.cancel_latency_ms}ms applied to replay venue"
             )
     if limit_fill_rule == "cross":
-        # Nautilus 1.231.0 models consumption and queue from the replay feed;
-        # aggTrades and synthetic quotes do not reconstruct real Binance FIFO.
-        venue_kwargs.update(liquidity_consumption=True, queue_position=True)
+        # In 1.231.0 exhausted L1 depth falls through to the next-tick-price
+        # MARKET fill only for an open order. Acknowledge before matching so a
+        # MARKET order cannot stick in SUBMITTED at a consumed price/size.
+        venue_kwargs.update(liquidity_consumption=True, queue_position=True, use_market_order_acks=True)
 
     # Compat fills via TradeSimulator and ignores the venue FillModel.
     _fill_model_kwargs = (

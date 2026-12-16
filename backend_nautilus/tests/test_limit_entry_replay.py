@@ -82,7 +82,7 @@ class _Probe(YAMLSignalStrategy):
     def on_order_accepted(self, event):
         super().on_order_accepted(event)
         order = self.cache.order(event.client_order_id)
-        if order.is_reduce_only:
+        if order.is_reduce_only and order.tags:
             self.protection_accepted.append((order.tags[0], float(order.quantity)))
 
     def on_order_updated(self, event):

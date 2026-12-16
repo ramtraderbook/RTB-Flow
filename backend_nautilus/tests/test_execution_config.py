@@ -142,6 +142,52 @@ def test_cache_evaluator_refuses_before_cache_resolution(tmp_path, monkeypatch, 
     assert str(exc.value) == _refusal("Cribado (cache)", "candidate", feature)
 
 
+@pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)
+@pytest.mark.parametrize(("mode", "live", "lane"), [
+    ("compat_fixed_slippage", False, "compat_fixed_slippage"),
+    ("nautilus_l2_fill", False, "nautilus_l2_fill"),
+    ("nautilus_trade_fill", True, "Live"),
+])
+def test_yaml_signal_start_refuses_maker_outside_replay(tmp_path, block, feature, mode, live, lane):
+    from types import SimpleNamespace
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
+
+    _save(tmp_path, block)
+    # Stand in for a validated capability to exercise startup AFTER L2 binding.
+    capability = SimpleNamespace(validate_config=lambda _: (object(), ())) if mode == "nautilus_l2_fill" else None
+    strategy = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(tmp_path), registry=RegistryAdapter(), execution_mode=mode,
+        live_mode=live, l2_binding_capability=capability,
+        preloaded_strategies={"candidate": _load(tmp_path)},
+    ))
+    with pytest.raises(MakerExecutionUnsupportedError) as exc:
+        strategy.on_start()
+    assert str(exc.value) == _refusal(lane, "candidate", feature)
+
+
+@pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)
+def test_l2_bundle_refuses_maker_yaml_at_strategy_binding(tmp_path, block, feature):
+    from backend_nautilus.backtest import l2_manifest
+
+    path = _save(tmp_path, block)
+    path.chmod(0o444)
+    try:
+        raw = dict.fromkeys(l2_manifest._FILE_KEYS)
+        raw.update(kind="strategy_yaml", schema="yaml/v1", source_type="load_loaded_strategy",
+                   path=path.name, root_id="root", size=path.stat().st_size,
+                   sha256=hashlib.sha256(path.read_bytes()).hexdigest(), loaded_identity={
+                       "file_stem": "candidate", "yaml_name": "candidate",
+                       "strategy_names": ["candidate"], "macro_entry_gate_enabled": False,
+                   })
+        with pytest.raises(l2_manifest.ManifestError) as exc:
+            l2_manifest._strategy(raw, {"root": tmp_path})
+        assert str(exc.value) == _refusal("nautilus_l2_fill", "candidate", feature)
+    finally:
+        path.chmod(0o644)
+
+
 def test_live_default_reaches_existing_depth_gate(tmp_path, monkeypatch, capsys):
     from scripts import run_live_nautilus as live
 
