@@ -43,6 +43,9 @@ enabled: true/false
 primary_timeframe: "..."
 cooldown_seconds: N
 max_daily_trades: N
+execution:                     # Opcional; omitilo para conservar la ejecución estándar
+  entry_order: market
+  tp_order: limit
 
 # ── CONTEXTO DE MERCADO ──
 allowed_market_modes:
@@ -194,6 +197,66 @@ max_daily_trades: 20      # Agresivo
 ```
 Límite duro de trades por día (00:00 UTC se reinicia). Protege contra
 estrategias que generan demasiadas señales en condiciones de alta volatilidad.
+
+### execution (opcional)
+
+Configuración de órdenes del Motor Nautilus. Omitir el bloque, o usar
+`entry_order: market` y `tp_order: limit`, conserva el comportamiento estándar.
+
+| Campo | Default | Valores y efecto |
+|---|---|---|
+| `entry_order` | `market` | `market` o `limit`. `limit` siempre es LIMIT **post-only** GTC. |
+| `entry_offset_bps` | `0` | Número finito ≥ 0. Solo con entrada `limit`: distancia pasiva en bps respecto al precio de la señal (1 bps = 0,01 %). |
+| `entry_timeout_seconds` | Sin valor | Entero > 0, obligatorio con `entry_order: limit`. Cancela el remanente en tiempo de simulación desde el envío; no persigue el precio con una MARKET. |
+| `tp_order` | `limit` | `limit` o `limit_post_only`. Con brackets nativos, TP1/TP2 son LIMIT reduce-only; con `limit_post_only`, si el venue rechaza por cruce, se reenvía la misma orden (precio/cantidad) sin post-only. No cambia el stop-loss. |
+
+Ejemplo LONG — con referencia `50.000,04` USDT y tick de `0,1`, compra
+al `50.000,04 × (1 − 10/10.000)`, redondeado hacia abajo a `49.950,0`:
+
+```yaml
+direction: "LONG"
+execution:
+  entry_order: limit
+  entry_offset_bps: 10
+  entry_timeout_seconds: 45
+  tp_order: limit_post_only
+```
+
+Ejemplo SHORT — con la misma referencia y tick, vende al
+`50.000,04 × (1 + 10/10.000)`, redondeado hacia arriba a `50.050,1`:
+
+```yaml
+direction: "SHORT"
+execution:
+  entry_order: limit
+  entry_offset_bps: 10
+  entry_timeout_seconds: 45
+  tp_order: limit
+```
+
+Una entrada rechazada por post-only no abre posición. El primer fill confirmado
+consume el cupo diario e inicia el cooldown. Si vence una orden parcialmente
+ejecutada, solo se cancela el remanente; la posición y sus salidas se dimensionan
+sobre la cantidad confirmada.
+
+**Dónde se admite.** La ejecución maker requiere **Replay Nautilus fresco**
+(`nautilus_trade_fill`, sin `--use-nautilus-cache`). Live (paper/testnet/real),
+Cribado y Replay compat rechazan los valores maker. El LLM Generator no emite el
+bloque y su Cribado rechaza las estrategias maker. `--legacy-bar-exits` admite
+`entry_order: limit` con `tp_order: limit` (salidas al cierre de vela sobre la
+cantidad ejecutada), pero el CLI rechaza `tp_order: limit_post_only` con código
+2: necesita brackets nativos. Ver [reglas de fill y reporte](../docs/NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).
+
+**Errores de validación:** el loader rechaza un bloque que no sea un mapping,
+campos desconocidos, enums inválidos y valores inválidos. Mensajes del parser:
+
+- `execution must be a mapping`
+- `execution has unknown keys: '...'` (enumera las claves)
+- `execution.entry_order must be 'market' or 'limit'`
+- `execution.tp_order must be 'limit' or 'limit_post_only'`
+- `execution.entry_offset_bps must be a finite number >= 0`
+- `execution.entry_timeout_seconds must be an integer > 0`
+- `execution.entry_timeout_seconds is required when execution.entry_order is 'limit'`
 
 ---
 

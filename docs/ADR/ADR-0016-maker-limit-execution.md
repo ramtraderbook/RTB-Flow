@@ -1,0 +1,100 @@
+# ADR-0016 — Ejecución maker en Replay Nautilus
+
+**Estado:** Aceptado por el owner (2026-12-16); fase 1 solo backtest.
+**Tracking:** [maker-execution](../../odd/tasks/maker-execution.md).
+**Relacionado:** [ADR-0009 — Brackets nativos intrabar](ADR-0009-native-intrabar-bracket-exits.md).
+
+## Contexto
+
+El [edge scan](../EDGE_SCAN.md) no encontró condiciones robustas en los barridos
+estudiados: cero supervivientes entre condiciones individuales y combinaciones
+exploradas, incluidos cortes por sesión y régimen en horizontes de 15 minutos a
+8 horas ([registro de investigación](../../odd/tasks/setup-lab.md#log)). La
+[búsqueda de candidatas](../research/CAMPAIGN_CANDIDATE_SEARCH_2026_11.md#antes-de-la-próxima-búsqueda)
+documenta una barrera de alrededor de **13 bps ida y vuelta** (5,5 bps de taker
++ 1 bp de haircut por lado, con los defaults). Una entrada y una salida que
+ambas llenen como maker costarían **~4 bps en comisiones** (2 bps por lado), antes
+de slippage, funding y selección adversa. Es una hipótesis de costo, no un
+resultado de rentabilidad ni un ahorro garantizado. Un SL es taker y un TP que
+cruza después de un rechazo puede serlo también.
+
+El owner pidió: «ya pues vamos con: 1. Ejecución maker: entrar y salir con orden
+limit. El costo de ida y vuelta baja de ~0,11–0,13 % a ~0,04 %.»
+
+## Decisión
+
+El owner eligió **«Backtest primero; live bloqueado»**, **«Cancelar y no entrar»**,
+**«Conservadora (cruce) + reporte de ambas»** y **«Solo los take profit»**.
+
+- **Entrada opt-in.** `execution.entry_order: limit` coloca una LIMIT post-only
+  GTC con offset pasivo y redondeo hacia afuera del tick. El reloj del replay
+  solicita cancelación al vencer el timeout. No hay conversión a MARKET ni
+  cambio de precio para perseguir un fill. Solo un fill confirmado abre posición
+  y consume el cupo/cooldown; los fills previos a la cancelación terminal son
+  exposición real.
+- **Protección.** SL STOP_MARKET y TP LIMIT reduce-only usan la cantidad
+  confirmada. Se arman con el primer fill y se ajustan in-place al crecer la
+  posición. `execution.tp_order: limit_post_only` afecta solo a TP1/TP2. Un
+  rechazo por cruce permite un único reenvío del mismo precio y cantidad como
+  LIMIT reduce-only normal. El reenvío conserva el rol del TP en el bracket;
+  puede llenar como taker o quedar pasivo si el mercado se movió. No se convierte
+  en MARKET. El SL no cambia de tipo.
+- **Dos reglas de fill.** `cross` es el default maker: el mero toque no llena
+  una orden pasiva. `touch` reproduce el supuesto anterior, más optimista.
+  Comparar ambos en el mismo replay y reportar fills y comisiones maker/taker
+  efectivas, no la intención de la orden. El YAML sin opt-in conserva el
+  comportamiento anterior.
+
+### Patrones adoptados de NautilusTrader 1.231.0
+
+Referencias al código fuente de la versión instalada, relativas a `nautilus_trader/`:
+
+| Patrón | Fuente y uso |
+|---|---|
+| `order_factory.limit(post_only=True, time_in_force=GTC)` y `reduce_only` | `common/factories.pyx:312` define los parámetros. `common/component.pyx:675` implementa la alerta `set_time_alert_ns` del reloj de simulación para el timeout. |
+| `OrderRejected.due_post_only` | `model/events/order.pyx:2145`; `backtest/engine.pyx:5438–5448` marca la orden marketable rechazada. Entrada: no reintentar. TP: reenviar una LIMIT normal. |
+| `MakerTakerFeeModel` | `backtest/engine.pyx:644` lo instala por defecto; `backtest/models/fee.pyx:67–111` calcula comisión por nocional y lado de liquidez. El reporte contabiliza los `OrderFilled` reales por leg. |
+| `FillModel(prob_fill_on_limit=0)` | `backtest/models/fill.pyx:60,109`: probabilidad aplicada al toque; el default es `1.0`. Se fuerza `0` con `cross`. |
+| `liquidity_consumption=True`, `queue_position=True` | `backtest/engine.pyx:530–531` acepta ambos flags; se activan con `cross`, no con `touch`. `:5621–5633` muestra el reinicio de prioridad al modificar una LIMIT. |
+| Órdenes protectoras individuales | La fábrica ofrece `bracket()` (`common/factories.pyx:1193`), pero conservamos el patrón de ADR-0009: SL/TP1/TP2 individuales y cancelación de hermanas al cerrar la posición. `trading/strategy.pyx:1011` expone `modify_order(quantity=...)`; evita un cancel/replace al crecer el fill y mantiene post-only en la orden. |
+
+### Binance y límites del modelo
+
+En Binance USDⓈ-M, la semántica post-only es **GTX** (rechazar si tomaría
+liquidez); no hay una combinación nativa **GTD + post-only**. GTC post-only con
+cancelación gestionada por la estrategia es el modelo del replay, no una
+promesa de que la cancelación llegue antes que un fill. La protección se envía
+como órdenes separadas: no se presupone que los brackets sean atómicos en
+Binance.
+
+Los aggTrades y las cotizaciones sintéticas reconstruidas desde ellos no son
+un libro L2. No observan el volumen delante, las cancelaciones ni el FIFO real;
+una modificación puede perder prioridad en la cola del simulador. Ni siquiera
+`cross` calibra la probabilidad de fill, la selección adversa o la latencia real.
+Si la estrategia solo gana con `touch`, no se considera confiable.
+
+## Carriles y consecuencias
+
+- **Admitido:** Replay Nautilus fresco (`nautilus_trade_fill`, sin caché). Con
+  `--legacy-bar-exits` se admite entrada LIMIT con TP normal y se usa la cantidad
+  ejecutada; se rechaza TP post-only con exit 2 porque requiere brackets nativos.
+- **Bloqueado en fase 1:** live paper/testnet/mainnet, Cribado y Replay compat.
+  El LLM Generator no emite el bloque y su Cribado rechaza configuraciones maker.
+  El carril L2 experimental no es un sustituto de este replay ni una validación
+  de maker. No se cambia la superficie de hash de Cribado ni se habilita promoción.
+- Menos órdenes pueden ejecutarse y la muestra de trades puede cambiar respecto
+  de MARKET, incluso con las mismas señales. Comparar fill rate, remanentes,
+  costos por leg y PnL neto antes de atribuir una mejora al costo maker.
+
+## Pendientes
+
+1. Comparar ambos fills y el baseline MARKET sobre candidatas reales, fuera de
+   muestra y con estrés de latencia; revisar trades, no solo el resumen.
+2. Calibrar book/queue/fills con L2 capturado y medir selección adversa, fills
+   parciales, expiraciones y coste por leg; no extrapolar desde aggTrades.
+3. Antes de habilitar soporte live, validar paper/testnet con trazas por orden:
+   GTX/rechazos, carreras de cancelación, protección parcial y reconciliación.
+   Cualquier apertura de live requiere decisión separada del owner.
+
+Ver el [manual YAML](../../manual/MANUAL_YAML.md#execution-opcional) y la
+[guía operativa](../NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).

@@ -522,7 +522,8 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Opt OUT of native intrabar bracket exits; use the legacy 5m bar-close "
              "SL/TP heuristic (low->high->close) instead. Escape hatch for the "
              "ADR-0009 default flip (deprecated, one-release removal window). "
-             "Only affects nautilus_trade_fill. Never touches the Cribado cache.",
+             "Only affects nautilus_trade_fill. Incompatible with execution.tp_order=limit_post_only. "
+             "Never touches the Cribado cache.",
     )
     parser.add_argument(
         "--no-liquidation-halt",
@@ -3005,6 +3006,16 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
+
+    if args.legacy_bar_exits and any(
+        strategy.execution.tp_order == "limit_post_only" for strategy in strategies_for_plan.values()
+    ):
+        print(
+            "Error: execution.tp_order=limit_post_only requires native bracket exits; "
+            "remove --legacy-bar-exits or set execution.tp_order=limit.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     limit_fill_rule = _resolve_limit_fill_rule(args, strategies_for_plan.values())
     planner_mode = PlannerMode(args.planner_mode)
