@@ -15,7 +15,6 @@ from nautilus_trader.model.objects import Quantity
 from nautilus_trader.test_kit.providers import TestInstrumentProvider
 
 from backend_nautilus.live import execution_gate
-from backend_nautilus.signals import strategy_loader
 from backend_nautilus.tests.test_fill_recorder import _make_filled, _make_recorder
 from scripts import run_live_nautilus as runner
 from scripts.compare_fills_vs_backtest import aggregate_fills_by_order, load_real_fills
@@ -75,15 +74,12 @@ def test_legacy_and_evidence(tmp_path):
 
 @pytest.mark.parametrize("lane", [(), ("--testnet-exec",), ("--real",)])
 def test_provider_config(monkeypatch, lane):
-    monkeypatch.setattr(sys, "argv", ["runner", "--strategy", "fixture", *lane,
+    monkeypatch.setattr(sys, "argv", ["runner", "--strategy", "momentum_long", *lane,
                         "--session-id", "fixture", "--confirm-mainnet", "fixture"])
     for name in ("_load_dotenv", "_reject_replay_only_depth_live",
                  "_check_live_feed_coverage", "_check_latency_receipt",
                  "_check_robustness_receipt", "_precheck_market_data_or_exit"):
         monkeypatch.setattr(runner, name, lambda *a, **k: None)
-    monkeypatch.setattr(runner, "_find_strategy_file", lambda *_: "fixture.yaml")
-    monkeypatch.setattr(strategy_loader, "load_loaded_strategy",
-                        lambda *_: NS(sha256="fixture", strategies=[]))
     monkeypatch.setattr(runner, "_read_crash_recovery_state", lambda *a: {"capital": 200})
     monkeypatch.setattr(runner, "_layering_actor_needed", lambda *a, **k: False)
     monkeypatch.setattr(runner, "_build_actors_and_strategy", lambda **kw: ([], NS()))

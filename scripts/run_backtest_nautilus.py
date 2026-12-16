@@ -2734,21 +2734,8 @@ def _abort_if_compat_drops_depth(plan: Any, dependency_plan_active: bool) -> Non
 
 
 def _resolve_limit_fill_rule(args, strategies) -> str | None:
-    for strategy in strategies:
-        execution = getattr(strategy, "execution", None)
-        if (getattr(execution, "entry_order", None) == "limit"
-                or getattr(execution, "tp_order", None) == "limit_post_only"):
-            break
-    else:
+    if not any(strategy.execution.uses_maker_execution for strategy in strategies):
         return None
-
-    if args.use_nautilus_cache or args.execution_mode != "nautilus_trade_fill":
-        print(
-            "Error: limit execution requires fresh Replay Nautilus "
-            "(--execution-mode nautilus_trade_fill without --use-nautilus-cache).",
-            file=sys.stderr,
-        )
-        sys.exit(2)
 
     rule = args.limit_fill_rule or "cross"
     probability = 0.0 if rule == "cross" else 1.0
@@ -2994,6 +2981,25 @@ def main() -> None:
         print("\n  Fix the YAML (or pick a valid --strategy) and re-run.")
         print(f"{'='*60}\n")
         sys.exit(1)
+    if args.use_nautilus_cache or args.execution_mode != "nautilus_trade_fill":
+        from backend_nautilus.signals.execution_config import (
+            MakerExecutionUnsupportedError,
+            require_replay_for_maker_execution,
+        )
+
+        try:
+            require_replay_for_maker_execution(
+                strategies_for_plan.values(),
+                lane="Cribado (cache)" if args.use_nautilus_cache else args.execution_mode,
+            )
+        except MakerExecutionUnsupportedError:
+            print(
+                "Error: limit execution requires fresh Replay Nautilus "
+                "(--execution-mode nautilus_trade_fill without --use-nautilus-cache).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
     limit_fill_rule = _resolve_limit_fill_rule(args, strategies_for_plan.values())
     planner_mode = PlannerMode(args.planner_mode)
     plan = plan_for_strategies(

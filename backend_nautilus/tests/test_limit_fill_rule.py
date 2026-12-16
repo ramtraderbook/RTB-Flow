@@ -4,7 +4,6 @@ import json
 import sys
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from nautilus_trader.backtest.config import BacktestEngineConfig
@@ -18,13 +17,14 @@ from nautilus_trader.model.objects import Money
 from nautilus_trader.trading.strategy import Strategy
 
 from backend_nautilus.data.catalog_helpers import make_instrument, quotes_from_trade_ticks
-from backend_nautilus.signals import strategy_loader
+from backend_nautilus.signals import execution_config
 from scripts import run_backtest_nautilus as cli
 
 
 DAY = "2026-03-10"
 STRATEGY = "05152026_diagnostic_vwap_tap_fidelity"
 DATA = Path(__file__).parent / "fixtures" / "data"
+STRATEGY_YAML = Path(__file__).resolve().parents[2] / "backend/signals/strategies" / f"{STRATEGY}.yaml"
 
 
 def _argv(output, *options):
@@ -33,20 +33,17 @@ def _argv(output, *options):
             *options]
 
 
-def _set_execution(monkeypatch, *, entry_order="market", tp_order="limit"):
-    # Exercise the typed loader contract without depending on the parallel YAML change.
-    load = strategy_loader.load_strategies
-
-    def load_with_execution(*args, **kwargs):
-        strategies = load(*args, **kwargs)
-        for strategy in strategies.values():
-            strategy.execution = SimpleNamespace(
-                entry_order=entry_order, tp_order=tp_order,
-                entry_timeout_seconds=60, entry_offset_bps=0.0,
-            )
-        return strategies
-
-    monkeypatch.setattr(strategy_loader, "load_strategies", load_with_execution)
+def _execution_args(tmp_path, *, entry_order="market", tp_order="limit"):
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir()
+    execution = {"entry_order": entry_order, "tp_order": tp_order}
+    if entry_order == "limit":
+        execution["entry_timeout_seconds"] = 60
+    text = STRATEGY_YAML.read_text(encoding="utf-8").rstrip()
+    (strategies_dir / STRATEGY_YAML.name).write_text(
+        f"{text}\nexecution: {json.dumps(execution)}\n", encoding="utf-8",
+    )
+    return ["--strategies-dir", str(strategies_dir)]
 
 
 def _main(monkeypatch, argv):
@@ -55,24 +52,34 @@ def _main(monkeypatch, argv):
 
 
 @pytest.mark.parametrize("options, expected", [([], "cross"), (["--limit-fill-rule", "touch"], "touch")])
-def test_limit_fill_rule_is_persisted(monkeypatch, tmp_path, options, expected):
-    _set_execution(monkeypatch, entry_order="limit")
-    _main(monkeypatch, _argv(tmp_path, *options))
-    metrics = json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("execution", [{"entry_order": "limit"}, {"tp_order": "limit_post_only"}])
+def test_limit_fill_rule_is_persisted(monkeypatch, tmp_path, options, expected, execution):
+    output = tmp_path / "output"
+    _main(monkeypatch, _argv(output, *_execution_args(tmp_path, **execution), *options))
+    metrics = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
     assert metrics["limit_fill_rule"] == expected
     assert metrics["fill_model"] == (
         {"prob_fill_on_limit": 0.0, "prob_slippage": 0.0, "seed": 42}
         if expected == "cross" else "default_certain_fill"
     )
-    assert f"Limit fills: {expected}" in (tmp_path / "report.txt").read_text(encoding="utf-8")
+    assert f"Limit fills: {expected}" in (output / "report.txt").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("execution", [{"entry_order": "limit"}, {"tp_order": "limit_post_only"}])
 @pytest.mark.parametrize("lane", [["--execution-mode", "compat_fixed_slippage"], ["--use-nautilus-cache"]])
 def test_limit_execution_rejects_non_replay_lanes(monkeypatch, tmp_path, capsys, execution, lane):
-    _set_execution(monkeypatch, **execution)
+    output = tmp_path / "output"
+    shared_guard = execution_config.require_replay_for_maker_execution
+    guarded = []
+
+    def capture_guard(strategies, *, lane):
+        strategies = tuple(strategies)
+        guarded.extend(strategy.execution for strategy in strategies)
+        shared_guard(strategies, lane=lane)
+
+    monkeypatch.setattr(execution_config, "require_replay_for_maker_execution", capture_guard)
     with pytest.raises(SystemExit) as exc:
-        _main(monkeypatch, _argv(tmp_path, *lane))
+        _main(monkeypatch, _argv(output, *_execution_args(tmp_path, **execution), *lane))
     assert exc.value.code == 2
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -80,16 +87,20 @@ def test_limit_execution_rejects_non_replay_lanes(monkeypatch, tmp_path, capsys,
         "Error: limit execution requires fresh Replay Nautilus "
         "(--execution-mode nautilus_trade_fill without --use-nautilus-cache).\n"
     )
-    assert list(tmp_path.iterdir()) == []
+    assert not output.exists()
+    config, = guarded
+    assert isinstance(config, execution_config.ExecutionConfig)
+    assert config.uses_maker_execution
 
 
 @pytest.mark.parametrize("rule, supplied, required", [("cross", "1", "0"), ("touch", "0", "1")])
 def test_limit_fill_rule_rejects_conflicting_touch_probability(
     monkeypatch, tmp_path, capsys, rule, supplied, required,
 ):
-    _set_execution(monkeypatch, tp_order="limit_post_only")
+    output = tmp_path / "output"
     with pytest.raises(SystemExit) as exc:
-        _main(monkeypatch, _argv(tmp_path, "--limit-fill-rule", rule, "--prob-fill-on-limit", supplied))
+        _main(monkeypatch, _argv(output, *_execution_args(tmp_path, tp_order="limit_post_only"),
+                                 "--limit-fill-rule", rule, "--prob-fill-on-limit", supplied))
     assert exc.value.code == 2
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -97,7 +108,7 @@ def test_limit_fill_rule_rejects_conflicting_touch_probability(
         f"Error: --limit-fill-rule {rule} requires "
         f"--prob-fill-on-limit {required} or leaving it unset.\n"
     )
-    assert list(tmp_path.iterdir()) == []
+    assert not output.exists()
 
 
 def test_market_only_keeps_legacy_venue_and_output(monkeypatch, tmp_path):
@@ -111,7 +122,7 @@ def test_market_only_keeps_legacy_venue_and_output(monkeypatch, tmp_path):
     )
     original, explicit = tmp_path / "original", tmp_path / "explicit"
     _main(monkeypatch, _argv(original))
-    _set_execution(monkeypatch)
+    # Compare identical YAML bytes: changing the source changes the reported provenance hash.
     _main(monkeypatch, _argv(explicit, "--limit-fill-rule", "cross"))
     for name in ("metrics.json", "trades.json", "equity.json", "report.txt"):
         assert (original / name).read_bytes() == (explicit / name).read_bytes()
