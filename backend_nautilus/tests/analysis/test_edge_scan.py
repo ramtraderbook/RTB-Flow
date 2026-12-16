@@ -37,6 +37,80 @@ from backend_nautilus.analysis.edge_scan import (
 from backend_nautilus.analysis.edge_scan.columns import columnar_from_bars
 
 
+def test_session_utc_close_time_boundaries():
+    from backend_nautilus.analysis.edge_scan.regimes import build_session_regime_assignment
+    base = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    minutes = [0, 479, 480, 779, 780, 1259, 1260, 1439]
+    bars = [Bar(base + m * 60000, "2026-01-01", 100., 101., 99., {}) for m in minutes]
+    result = build_session_regime_assignment(columnar_from_bars(bars))
+    assert result.labels.tolist() == ["ASIA", "ASIA", "EUROPE", "EUROPE", "US", "US", "LATE", "LATE"]
+
+
+def test_session_cli_outputs_regime_rows(tmp_path, capsys, monkeypatch):
+    import backend_nautilus.analysis.edge_scan.safety as safety
+    monkeypatch.setattr(safety, "available_ram_bytes", lambda: 40 * 1024**3)
+    cache = tmp_path / "cache"
+    ctx = _fake_context()
+    _write_cache_days(cache, ctx, _synthetic_cache_days())
+    out = tmp_path / "out"
+    rc = cli_main([
+        "--design-from", "2026-01-01", "--design-to", "2026-01-02",
+        "--holdout-from", "2026-01-03", "--holdout-to", "2026-01-04",
+        "--horizons", "3", "--min-n", "3", "--bootstrap-resamples", "100",
+        "--regime", "session", "--cache-dir", str(cache), "--out", str(out),
+    ], context_resolver=lambda: ctx)
+    assert rc == 0
+    rows = list(csv.DictReader((out / "conditions.csv").read_text(encoding="utf-8").splitlines()))
+    assert rows and {row["regime"] for row in rows} == {"ASIA"}
+    summary = (out / "SUMMARY.md").read_text(encoding="utf-8")
+    assert "regime_mode: session" in summary and "| ASIA |" in summary
+    assert "regime_lookback_days" not in summary
+    capsys.readouterr()
+
+
+def test_low_ram_aborts_before_output(tmp_path, capsys, monkeypatch):
+    import backend_nautilus.analysis.edge_scan.safety as safety
+
+    monkeypatch.setattr(safety, "available_ram_bytes", lambda: 10 * 1024**3)
+    out = tmp_path / "out"
+    rc = cli_main([
+        "--design-from", "2026-01-01", "--design-to", "2026-01-01",
+        "--holdout-from", "2026-01-02", "--holdout-to", "2026-01-02",
+        "--min-free-ram-gb", "15", "--out", str(out),
+    ], context_resolver=_fake_context)
+    captured = capsys.readouterr()
+    assert rc == 3
+    assert "available" in captured.err.lower() and "15" in captured.err
+    assert not out.exists()
+
+
+def test_low_ram_during_loading_aborts_without_csv(tmp_path, capsys, monkeypatch):
+    import backend_nautilus.analysis.edge_scan.safety as safety
+    import backend_nautilus.analysis.edge_scan.source as source
+    cache_dir = tmp_path / "cache"
+    ctx = _fake_context()
+    _write_cache_days(cache_dir, ctx, _synthetic_cache_days())
+    memory = [40 * 1024**3]
+    monkeypatch.setattr(safety, "available_ram_bytes", lambda: memory[0])
+    original = source._load_day_strict
+
+    def load_then_drop(storage, key):
+        day = original(storage, key)
+        memory[0] = 10 * 1024**3
+        return day
+
+    monkeypatch.setattr(source, "_load_day_strict", load_then_drop)
+    out = tmp_path / "out"
+    rc = cli_main([
+        "--design-from", "2026-01-01", "--design-to", "2026-01-02",
+        "--holdout-from", "2026-01-03", "--holdout-to", "2026-01-04",
+        "--cache-dir", str(cache_dir), "--out", str(out),
+    ], context_resolver=lambda: ctx)
+    assert rc == 3
+    assert "available system RAM" in capsys.readouterr().err
+    assert not out.exists()
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

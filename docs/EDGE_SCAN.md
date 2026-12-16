@@ -62,6 +62,28 @@ message (it never creates or rebuilds the cache directory).
   `SUMMARY.md` (survivors, family size, BH threshold, windows, code_hash,
   coverage).
 
+## Condition combinations
+
+`--pairs-top-k K` selects the top K single conditions by design lift for each
+side, horizon and regime and evaluates distinct-key AND pairs. `--triples-top-k K`
+does the same for triples. Selection and combination design outcomes are censored
+at the end of the design window, so holdout prices cannot affect selection;
+the corresponding combination design baseline uses the same boundary. The full BH family
+includes singles and eligible combinations. `--max-pairs` defaults to 20000 and
+refuses larger selected pair families before evaluating combinations. The CSV
+adds `arity`, `key2`, `op2`, `threshold2`, `key3`, `op3`, `threshold3` when
+combinations are requested; without those options the existing format is unchanged.
+
+## Host safety
+
+`--low-priority` requests below-normal CPU priority using psutil; if unavailable,
+the CLI warns and continues without changing priority. `--min-free-ram-gb`
+(default 15 GiB) monitors available system RAM during loading and evaluation,
+and aborts with exit 3 before output if it drops below the threshold. Output is
+staged in temporary files and each complete file is renamed only after the final
+RAM check; the two renames are not a single filesystem transaction. psutil is
+required for RAM monitoring; an unavailable monitor causes exit 3.
+
 ## Regime split (optional)
 
 - `--regime trend` classifies every 5m bar **causally** (only closes up to that
@@ -73,6 +95,8 @@ message (it never creates or rebuilds the cache directory).
   (33.3% / 66.7%) are computed **only on design valid bars and frozen** for
   holdout: `BULL` (>= upper tercile), `BEAR` (<= lower tercile), `RANGE`
   (middle).
+- `--regime session` assigns each UTC close timestamp to ASIA [00:00,08:00),
+  EUROPE [08:00,13:00), US [13:00,21:00), or LATE [21:00,24:00).
 - `--regime-key <key>` is the alternative using an existing categorical or
   boolean registry key as the regime label (missing values become `NONE`);
   it is mutually exclusive with `--regime trend`.

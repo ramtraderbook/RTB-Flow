@@ -35,6 +35,7 @@ from backend_nautilus.analysis.edge_scan.models import (
 from backend_nautilus.analysis.edge_scan.regimes import (
     build_key_regime_assignment,
     build_trend_regime_assignment,
+    build_session_regime_assignment,
 )
 from backend_nautilus.analysis.edge_scan.stats import (
     benjamini_hochberg,
@@ -83,7 +84,11 @@ def _validate_config(config: ScanConfig) -> tuple[int, ...]:
         raise ValueError("bootstrap_resamples must be an integer >= 1")
     if not isinstance(config.seed, int):
         raise ValueError("seed must be an integer")
-    if config.regime not in (None, "trend"):
+    if any(v is not None and (not isinstance(v, int) or v < 1) for v in (config.pairs_top_k, config.triples_top_k)):
+        raise ValueError("pairs/triples top-k must be positive integers")
+    if not isinstance(config.max_pairs, int) or config.max_pairs < 0:
+        raise ValueError("--max-pairs must be nonnegative")
+    if config.regime not in (None, "trend", "session"):
         raise ValueError(f"unsupported regime mode: {config.regime!r}")
     if config.regime is not None and config.regime_key is not None:
         raise ValueError("--regime and --regime-key are mutually exclusive")
@@ -358,6 +363,7 @@ def _run_scan_with_regimes(
     design_indices: np.ndarray,
     holdout_indices: np.ndarray,
     outcomes_by_horizon: dict[int, dict[str, np.ndarray]],
+    safety_check: Any,
 ) -> ScanResult:
     if config.regime == "trend":
         assignment: RegimeAssignment = build_trend_regime_assignment(
@@ -366,6 +372,8 @@ def _run_scan_with_regimes(
             design_to=config.design_to,
             lookback_days=config.regime_lookback_days,
         )
+    elif config.regime == "session":
+        assignment = build_session_regime_assignment(columns)
     elif config.regime_key is not None:
         assignment = build_key_regime_assignment(columns, key=config.regime_key)
     else:
@@ -435,6 +443,7 @@ def _run_scan_with_regimes(
 
     pending: list[_PendingRow] = []
     for condition in frozen_conditions:
+        safety_check()
         for horizon in horizons:
             for regime in regime_labels:
                 d_idx = regime_design_indices[regime]
@@ -482,6 +491,7 @@ def _run_scan_with_regimes(
     holdout_cache: dict[tuple[int, int, str], list[tuple[str, _Outcome]]] = {}
     rows: list[ScanRow] = []
     for i, item in enumerate(pending):
+        safety_check()
         q_value = float(q_by_index[i])
         bh_sig = q_value <= config.bh_q
         cond = item.condition
@@ -594,10 +604,12 @@ def _run_scan_with_regimes(
     )
 
 
-def run_scan_from_columns(
+def _run_single_scan_from_columns(
     columns: ColumnarBars,
     config: ScanConfig,
     conditions: Sequence[Condition] | None = None,
+    *,
+    safety_check: Any = lambda: None,
 ) -> ScanResult:
     """Run design + holdout evaluation over compact columns."""
     horizons = _validate_config(config)
@@ -625,6 +637,7 @@ def run_scan_from_columns(
             design_indices,
             holdout_indices,
             outcomes_by_horizon,
+            safety_check,
         )
     design_baselines = _baseline_means_columns(
         columns, outcomes_by_horizon, design_indices, horizons, config.cost_bps
@@ -635,6 +648,7 @@ def run_scan_from_columns(
 
     pending: list[_PendingRow] = []
     for condition in frozen_conditions:
+        safety_check()
         for horizon in horizons:
             design_events = _select_events_columns(
                 columns,
@@ -677,6 +691,7 @@ def run_scan_from_columns(
     holdout_cache: dict[tuple[int, int], list[tuple[str, _Outcome]]] = {}
     rows: list[ScanRow] = []
     for i, item in enumerate(pending):
+        safety_check()
         q_value = float(q_by_index[i])
         bh_sig = q_value <= config.bh_q
         cond = item.condition
@@ -776,6 +791,16 @@ def run_scan_from_columns(
         bh_q=config.bh_q,
         bh_p_threshold=bh_threshold,
     )
+
+
+def run_scan_from_columns(columns: ColumnarBars, config: ScanConfig,
+                          conditions: Sequence[Condition] | None = None, *,
+                          safety_check: Any = lambda: None) -> ScanResult:
+    singles = _run_single_scan_from_columns(columns, config, conditions, safety_check=safety_check)
+    if config.pairs_top_k is None and config.triples_top_k is None:
+        return singles
+    from backend_nautilus.analysis.edge_scan.combinations import evaluate_combinations
+    return evaluate_combinations(columns, config, singles, safety_check)
 
 
 def run_scan_from_bars(

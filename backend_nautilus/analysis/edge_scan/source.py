@@ -165,6 +165,7 @@ def stream_compact_bars(
     holdout_from: str,
     holdout_to: str,
     cache_dir: str | Path,
+    safety_check: Any = lambda: None,
 ) -> tuple[ColumnarBars, WindowCoverage, WindowCoverage]:
     """Stream cache days into compact columns, one day at a time.
 
@@ -206,6 +207,7 @@ def stream_compact_bars(
     design_covered: list[str] = []
     design_uncovered: list[str] = []
     for i, day in enumerate(design_dates):
+        safety_check()
         key = CacheKey.from_context(context, date=day)
         day_cache = _load_day_strict(storage, key)
         if day_cache is None:
@@ -243,6 +245,7 @@ def stream_compact_bars(
         if day not in design_covered_set and day not in design_uncovered_set
     ]
     for i, day in enumerate(holdout_only):
+        safety_check()
         key = CacheKey.from_context(context, date=day)
         day_cache = _load_day_strict(storage, key)
         if day_cache is None:
