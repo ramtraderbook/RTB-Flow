@@ -1088,6 +1088,7 @@ def _run_day_chunked_by_subwindow(
     processed_days: set[str] | None = None,
     replay_start_ns: int = 0,
     replay_end_ns: int = 0,
+    maker_strategy=None,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1154,7 +1155,6 @@ def _run_day_chunked_by_subwindow(
     )
     from backend_nautilus.data.catalog_helpers import (
         bars_from_df,
-        quotes_from_trade_ticks,
         trade_ticks_from_df,
     )
 
@@ -1203,12 +1203,11 @@ def _run_day_chunked_by_subwindow(
             if ticks_window:
                 last_tick_price = float(ticks_window[-1].price)
                 last_tick_ts_ns = int(ticks_window[-1].ts_event)
-                engine.add_data(ticks_window, sort=False)
+                _add_replay_trade_batch(
+                    engine, instrument, ticks_window,
+                    feed_bracket_quotes=feed_bracket_quotes, maker_strategy=maker_strategy,
+                )
                 added_anything = True
-                if feed_bracket_quotes:
-                    engine.add_data(
-                        quotes_from_trade_ticks(ticks_window, instrument), sort=False
-                    )
 
         if is_last_window:
             bars_window = [
@@ -2777,6 +2776,31 @@ def _abort_if_compat_drops_depth(plan: Any, dependency_plan_active: bool) -> Non
     sys.exit(1)
 
 
+def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes, maker_strategy=None):
+    """Add the trades (and optional quotes) to an empty replay batch."""
+    from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
+    from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
+
+    if maker_strategy is None:
+        engine.add_data(ticks, sort=False)
+        if feed_bracket_quotes:
+            engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
+        return
+
+    if not feed_bracket_quotes:
+        raise MakerExecutionUnsupportedError("Maker execution requires the synthetic Replay quote feed.")
+    # Quote-only matching: otherwise a trade can match on the prior quote before
+    # its own quote arrives. Alternate pairs so equal-ms trades cannot reorder
+    # book updates. Trades still drive signals and the LAST price.
+    quotes = quotes_from_trade_ticks(ticks, instrument)
+    batch = [event for pair in zip(quotes, ticks, strict=True) for event in pair]
+    engine.add_data(batch, sort=False)
+    # Confirm the engine accepted the paired feed, not just a config flag.
+    if engine.data != batch:
+        raise MakerExecutionUnsupportedError("Maker execution requires the synthetic Replay quote feed.")
+    maker_strategy._maker_replay_quotes_loaded = True
+
+
 def _resolve_limit_fill_rule(args, strategies) -> str | None:
     if not any(strategy.execution.uses_maker_execution for strategy in strategies):
         return None
@@ -2833,7 +2857,9 @@ def _build_replay_venue_kwargs(args, limit_fill_rule: str | None) -> dict:
         # the exchange (engine.add_data(ticks)), so trade-based matching is
         # available. See the FIDELITY rule in CLAUDE.md.
         bar_execution=False,
-        trade_execution=True,
+        # Maker matching uses the paired quote, not the TradeTick's L1
+        # aggressor-side update. MARKET-only runs retain their original venue.
+        trade_execution=limit_fill_rule is None,
     )
     if latency_nanos is not None:
         from nautilus_trader.backtest.models import LatencyModel
@@ -2844,11 +2870,13 @@ def _build_replay_venue_kwargs(args, limit_fill_rule: str | None) -> dict:
                 f"[latency] base={args.latency_ms}ms insert={args.insert_latency_ms}ms "
                 f"cancel={args.cancel_latency_ms}ms applied to replay venue"
             )
+    if limit_fill_rule is not None:
+        # Both maker rules consume the quote once. Without consumption a
+        # protection update can rematch the entry on the same thin quote.
+        # Acknowledge MARKET orders so they can drain at an exhausted L1 level.
+        venue_kwargs.update(liquidity_consumption=True, use_market_order_acks=True)
     if limit_fill_rule == "cross":
-        # In 1.231.0 exhausted L1 depth falls through to the next-tick-price
-        # MARKET fill only for an open order. Acknowledge before matching so a
-        # MARKET order cannot stick in SUBMITTED at a consumed price/size.
-        venue_kwargs.update(liquidity_consumption=True, queue_position=True, use_market_order_acks=True)
+        venue_kwargs["queue_position"] = True
 
     # Compat fills via TradeSimulator and ignores the venue FillModel.
     _fill_model_kwargs = (
@@ -3476,7 +3504,6 @@ def main() -> None:
         canonical_sort_bars,
         trade_ticks_from_df,
         bars_from_df,
-        quotes_from_trade_ticks,
     )
     # Option A: when native bracket exits are on, the replay venue needs synthetic
     # quotes so native SL STOP_MARKET triggers fire intrabar (see catalog_helpers).
@@ -3506,6 +3533,7 @@ def main() -> None:
             logging=LoggingConfig(log_level="DEBUG" if args.verbose else "ERROR"),
         )
     )
+    maker_strategy = strat if limit_fill_rule is not None else None
     engine.add_venue(**_build_replay_venue_kwargs(args, limit_fill_rule))
     engine.add_instrument(instrument)
 
@@ -3601,9 +3629,10 @@ def main() -> None:
             try:
                 trades_before = len(strat._sim.trade_history) if strat._sim is not None else len(strat.native_trade_history)
                 if ticks:
-                    engine.add_data(ticks, sort=False)
-                    if _feed_bracket_quotes:
-                        engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
+                    _add_replay_trade_batch(
+                        engine, instrument, ticks,
+                        feed_bracket_quotes=_feed_bracket_quotes, maker_strategy=maker_strategy,
+                    )
                 if bars:
                     engine.add_data(bars, sort=False)
                 feed_depth_for_day_if_active(
@@ -3686,9 +3715,10 @@ def main() -> None:
                         last_tick_price = float(ticks[-1].price)
                         last_tick_ts_ns = int(ticks[-1].ts_event)
                     if ticks:
-                        engine.add_data(ticks, sort=False)
-                    if _feed_bracket_quotes and ticks:
-                        engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
+                        _add_replay_trade_batch(
+                            engine, instrument, ticks,
+                            feed_bracket_quotes=_feed_bracket_quotes, maker_strategy=maker_strategy,
+                        )
                     if bars:
                         engine.add_data(bars, sort=False)
                     feed_depth_for_day_if_active(
@@ -3729,6 +3759,7 @@ def main() -> None:
                         processed_days=processed_days,
                         replay_start_ns=replay_start_ns,
                         replay_end_ns=replay_end_ns,
+                        maker_strategy=maker_strategy,
                     )
                 if truncated:
                     # The unobserved remainder cannot seed a later day's empty bars.

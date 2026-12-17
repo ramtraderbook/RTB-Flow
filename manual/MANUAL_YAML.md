@@ -259,7 +259,9 @@ Cribado y Replay compat rechazan los valores maker. El LLM Generator no emite el
 bloque y su Cribado rechaza las estrategias maker. Tanto `entry_order: limit`
 como `tp_order: limit_post_only` requieren brackets nativos (default); con
 `--legacy-bar-exits` el CLI sale con código 2. Por ahora no admiten el carril
-de salidas legacy que exige Campaign. Ver [reglas de fill y reporte](../docs/NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).
+de salidas legacy que exige Campaign. El matching maker usa las cotizaciones
+sintéticas del CLI; un `BacktestConfig` programático sin ese feed no lo habilita.
+Ver [reglas de fill y reporte](../docs/NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).
 
 **Errores de validación:** el loader rechaza un bloque que no sea un mapping,
 campos desconocidos, enums inválidos y valores inválidos. Mensajes del parser:

@@ -83,7 +83,7 @@ Referencias al código fuente de la versión instalada, relativas a `nautilus_tr
 | `OrderRejected.due_post_only` | `model/events/order.pyx:2145`; `backtest/engine.pyx:5438–5448` marca la orden marketable rechazada. Entrada: no reintentar. TP: reenviar una LIMIT normal. |
 | `MakerTakerFeeModel` | `backtest/engine.pyx:644` lo instala por defecto; `backtest/models/fee.pyx:67–111` calcula comisión por nocional y lado de liquidez. El reporte contabiliza los `OrderFilled` reales por leg. |
 | `FillModel(prob_fill_on_limit=0)` | `backtest/models/fill.pyx:60,109`: probabilidad aplicada al toque; el default es `1.0`. Se fuerza `0` con `cross`. |
-| `liquidity_consumption=True`, `queue_position=True` | `backtest/engine.pyx:530–531` acepta ambos flags; se activan con `cross`, no con `touch`. `:5621–5633` muestra el reinicio de prioridad al modificar una LIMIT. |
+| `liquidity_consumption=True`, `queue_position=True` | Replay maker consume liquidez con ambas reglas; solo `cross` activa `queue_position`. Nautilus reinicia la prioridad al modificar una LIMIT. |
 | Órdenes protectoras individuales | La fábrica ofrece `bracket()` (`common/factories.pyx:1193`), pero conservamos el patrón de ADR-0009: SL/TP1/TP2 individuales y cancelación de hermanas al cerrar la posición. `trading/strategy.pyx:1011` expone `modify_order(quantity=...)`; evita un cancel/replace al crecer el fill y mantiene post-only en la orden. |
 
 ### Binance y límites del modelo
@@ -95,6 +95,10 @@ promesa de que la cancelación llegue antes que un fill. La protección se enví
 como órdenes separadas: no se presupone que los brackets sean atómicos en
 Binance.
 
+Replay maker empareja cada aggTrade con una cotización sintética del mismo
+precio y tamaño, procesada justo antes. El matching usa la cotización, no la
+actualización unilateral del libro que produce el TradeTick. Así se evita
+reutilizar el lado opuesto obsoleto; el trade sigue alimentando los indicadores.
 Los aggTrades y las cotizaciones sintéticas reconstruidas desde ellos no son
 un libro L2. No observan el volumen delante, las cancelaciones ni el FIFO real;
 una modificación puede perder prioridad en la cola del simulador. Ni siquiera

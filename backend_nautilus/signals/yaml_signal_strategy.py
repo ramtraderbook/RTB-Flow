@@ -68,7 +68,8 @@ from backend_nautilus.signals.context_evaluator import ContextEvaluator
 from backend_nautilus.signals.context_state import ContextState
 from backend_nautilus.signals.execution_config import (
     MAX_CLOCK_NS, NANOSECONDS_PER_SECOND, ExecutionConfig,
-    require_native_brackets_for_maker_execution, require_replay_for_maker_execution,
+    MakerExecutionUnsupportedError, require_native_brackets_for_maker_execution,
+    require_replay_for_maker_execution,
 )
 from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend_nautilus.signals.freshness import FreshnessTracker
@@ -654,12 +655,7 @@ class YAMLSignalStrategy(Strategy):
             else dict(cfg.preloaded_strategies) if cfg.preloaded_strategies is not None
             else load_strategies(cfg.strategies_dir, strategy_name=cfg.strategy_name)
         )
-        if cfg.live_mode or cfg.execution_mode != "nautilus_trade_fill":
-            require_replay_for_maker_execution(
-                self._strategies.values(), lane="Live" if cfg.live_mode else cfg.execution_mode,
-            )
-        elif not self._native_bracket_exits:
-            require_native_brackets_for_maker_execution(self._strategies.values())
+        self._require_maker_replay_feed(self._strategies.values())
         logger.info(
             "YAMLSignalStrategy: %d estrategia(s) cargadas desde %s",
             len(self._strategies), cfg.strategies_dir,
@@ -757,6 +753,7 @@ class YAMLSignalStrategy(Strategy):
 
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
+        self._maker_replay_quotes_loaded = False
         if getattr(self, "_maker_drain", None) is not None:
             self._maker_replay_stopped = True
         if getattr(self, "_limit_entry", None) is not None:
@@ -1681,11 +1678,8 @@ class YAMLSignalStrategy(Strategy):
                     # macro regime flip outside the strategy's set.
                     exit_config = self._load_exit_config(strategy)
                     execution = getattr(strategy, "execution", None)
-                    if getattr(execution, "uses_maker_execution", False) and (
-                        self._sim is not None or self._config.live_mode
-                        or self._config.execution_mode != "nautilus_trade_fill"
-                    ):
-                        require_replay_for_maker_execution((strategy,), lane=self._config.execution_mode)
+                    if getattr(execution, "uses_maker_execution", False):
+                        self._require_maker_replay_feed((strategy,))
                     if getattr(execution, "entry_order", None) == "limit":
                         self._submit_native_entry(sig, price, now_ms, limit_plan=(
                             execution, exit_config, strategy.allowed_market_modes,
@@ -2061,6 +2055,22 @@ class YAMLSignalStrategy(Strategy):
                 pos.tp1_hit = True
 
     # ── Native order submission (nautilus_trade_fill) ──────────────────────────
+
+    def _require_maker_replay_feed(self, strategies) -> None:
+        maker_strategies = [s for s in strategies if s.execution.uses_maker_execution]
+        if not maker_strategies:
+            return
+        cfg = self._config
+        if cfg.live_mode or cfg.execution_mode != "nautilus_trade_fill" or self._sim is not None:
+            require_replay_for_maker_execution(
+                maker_strategies, lane="Live" if cfg.live_mode else cfg.execution_mode,
+            )
+        if not self._native_bracket_exits:
+            require_native_brackets_for_maker_execution(maker_strategies)
+        if not getattr(self, "_maker_replay_quotes_loaded", False):
+            raise MakerExecutionUnsupportedError(
+                "Maker execution requires the synthetic Replay quote feed; use the fresh Replay CLI."
+            )
 
     def _submit_native_entry(
         self, sig: Signal, price: float, now_ms: float, *,

@@ -17,15 +17,17 @@ from nautilus_trader.model.objects import Price, Quantity
 
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.metrics import BacktestMetrics
-from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument, quotes_from_trade_ticks
+from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.signals.execution_config import (
-    ExecutionConfig, MakerExecutionUnsupportedError, require_native_brackets_for_maker_execution,
+    ExecutionConfig, MakerExecutionUnsupportedError,
 )
 from backend_nautilus.signals.exit_manager import ExitConfig, ExitManager
 from backend_nautilus.signals.models import Signal, SignalType
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
-from scripts.run_backtest_nautilus import _annotate_native_execution_metrics, _build_replay_venue_kwargs, _finish_replay
+from scripts.run_backtest_nautilus import (
+    _add_replay_trade_batch, _annotate_native_execution_metrics, _build_replay_venue_kwargs, _finish_replay,
+)
 
 _START = 1_700_000_000_000_000_000
 _BAR = BarType.from_str(f'{INSTRUMENT_ID}-5-MINUTE-LAST-EXTERNAL')
@@ -78,8 +80,7 @@ class _Probe(YAMLSignalStrategy):
         return .010
 
     def on_start(self):
-        if not self._native_bracket_exits:
-            require_native_brackets_for_maker_execution(self._strategies.values())
+        self._require_maker_replay_feed(self._strategies.values())
         self.subscribe_trade_ticks(INSTRUMENT_ID)
         if self.legacy_exit is not None:
             self._bar_type_5m = _BAR
@@ -113,20 +114,21 @@ class _Probe(YAMLSignalStrategy):
 
 
 def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluations=(0,),
-         cancel_ms=0., insert_ms=0., legacy_exit=None, tp1_pct=100., tp_post_only=False,
-         probe_type=_Probe, start_ns=_START, cli_eof=False):
+         cancel_ms=0., insert_ms=0., base_ms=0., legacy_exit=None, tp1_pct=100., tp_post_only=False,
+         probe_type=_Probe, start_ns=_START, cli_eof=False, limit_fill_rule='cross'):
     probe = probe_type(short=short, market=market, brackets=brackets, offset=offset,
                    evaluations=evaluations, legacy_exit=legacy_exit, tp1_pct=tp1_pct,
                    tp_post_only=tp_post_only)
     engine = BacktestEngine(BacktestEngineConfig(
         trader_id=TraderId('LIMIT-TEST-001'), logging=LoggingConfig(bypass_logging=True),
     ))
-    args = SimpleNamespace(latency_ms=0., insert_latency_ms=insert_ms, cancel_latency_ms=cancel_ms,
+    args = SimpleNamespace(latency_ms=base_ms, insert_latency_ms=insert_ms, cancel_latency_ms=cancel_ms,
                            verbose=False, capital=10_000., leverage=5,
                            execution_mode='nautilus_trade_fill', prob_fill_on_limit=None,
                            prob_slippage=None, fill_model_seed=42)
     try:
-        engine.add_venue(**_build_replay_venue_kwargs(args, None if market and not tp_post_only else 'cross'))
+        rule = None if market and not tp_post_only else limit_fill_rule
+        engine.add_venue(**_build_replay_venue_kwargs(args, rule))
         instrument = make_instrument(maker_fee=.0002, taker_fee=.00055)
         engine.add_instrument(instrument)
         engine.add_strategy(probe)
@@ -134,7 +136,7 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
         for i, (second, price, size) in enumerate(tape):
             ts = start_ns + second * 1_000_000_000
             quote_size = Quantity.from_str(f'{1. if market else size:.3f}')
-            if brackets and not cli_eof:
+            if brackets and not cli_eof and rule is None:
                 data.append(QuoteTick(INSTRUMENT_ID, Price.from_str(f'{price:.1f}'),
                                       Price.from_str(f'{price:.1f}'), quote_size, quote_size, ts, ts))
             data.append(TradeTick(INSTRUMENT_ID, Price.from_str(f'{price:.1f}'),
@@ -144,19 +146,19 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
             if second == legacy_exit:
                 px = Price.from_str(f'{price:.1f}')
                 data.append(Bar(_BAR, px, px, px, px, quote_size, ts, ts))
-        if cli_eof:
+        if cli_eof or rule is not None:
             ticks = [tick for tick in data if isinstance(tick, TradeTick)]
-            engine.add_data(ticks, sort=False)
-            if brackets:
-                engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
+            _add_replay_trade_batch(engine, instrument, ticks, feed_bracket_quotes=brackets,
+                                    maker_strategy=probe if rule is not None and brackets else None)
             bars = [bar for bar in data if isinstance(bar, Bar)]
             if bars:
                 engine.add_data(bars, sort=False)
             engine.sort_data()
-            engine.run(streaming=True)
-            engine.clear_data()
-            _finish_replay(engine, probe, instrument, tape[-1][1], ts,
-                           maker_enabled=probe._uses_limit_execution())
+            engine.run(streaming=cli_eof)
+            if cli_eof:
+                engine.clear_data()
+                _finish_replay(engine, probe, instrument, tape[-1][1], ts,
+                               maker_enabled=probe._uses_limit_execution())
         else:
             engine.add_data(data)
             engine.run()
@@ -300,6 +302,27 @@ def test_legacy_replay_refuses_maker_with_stale_trade_only_quote():
             (3, 49970, .5), (6, 51010, 1), (7, 51010, 1)]
     with pytest.raises(MakerExecutionUnsupportedError, match='requires native bracket exits'):
         _run(tape, brackets=False, legacy_exit=6)
+
+
+@pytest.mark.parametrize('off_limit_second,off_limit_price', [(2, 49960), (2, 50000), (1, 49960)])
+@pytest.mark.parametrize('latency', [{}, {'base_ms': 100, 'insert_ms': 100, 'cancel_ms': 100}])
+def test_native_replay_does_not_fill_remainder_on_off_limit_trades(off_limit_second, off_limit_price, latency):
+    # With latency, let the pending post-only entry reach the exchange on
+    # an unmarketable observation before the first crossing print.
+    lead = [(0, 50000, 1), (1, 50000, 1)] if latency else [(0, 50000, 1)]
+    shift = int(bool(latency))
+    tape = lead + [(1 + shift, 49949, .003), (off_limit_second + shift, off_limit_price, .5),
+                   (3 + shift, 49970, .5), (6, 51010, 1), (7, 51010, 1)]
+    result = _run(tape, cli_eof=True, **latency)
+    assert result.orders['entry'] == [('CANCELED', .01, .003, False, True, 'GTC')]
+    assert result.orders['take_profit_1'][0][2] == .003
+
+
+def test_touch_fills_at_equality_but_does_not_reuse_the_same_thin_quote():
+    result = _run([(0, 50000, 1), (1, 49950, .003), (2, 49960, .5), (6, 51010, 1)],
+                  cli_eof=True, limit_fill_rule='touch')
+    assert result.orders['entry'] == [('CANCELED', .01, .003, False, True, 'GTC')]
+    assert result.orders['take_profit_1'][0][2] == .003
 
 
 def test_limit_entry_touch_timeout_and_ignored_signal():

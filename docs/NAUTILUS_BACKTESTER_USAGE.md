@@ -322,14 +322,20 @@ or a deadline outside the native clock range is warned
 and skipped before submission; neither consumes a daily slot or cooldown.
 
 - **`cross`**: a resting order does not fill on a mere touch
-  (`prob_fill_on_limit=0`). NautilusTrader 1.231.0 also enables simulated
-  liquidity consumption and queue position. Orders that are immediately
-  marketable (e.g. a regular LIMIT retry after post-only TP rejection) can
-  still fill as taker.
-- **`touch`**: the previous, optimistic passive matching behavior: fills on
-  touch are eligible, and simulated liquidity consumption and queue position
-  are not enabled. Leave `--prob-fill-on-limit` unset for either run, or set it
-  to the corresponding `0` or `1`. A conflicting value exits with code 2.
+  (`prob_fill_on_limit=0`). NautilusTrader 1.231.0 also uses its simulated
+  queue position. Orders that are immediately marketable (e.g. a regular
+  LIMIT retry after post-only TP rejection) can still fill as taker.
+- **`touch`**: equality is eligible for a passive fill, without simulated queue
+  position. Leave `--prob-fill-on-limit` unset for either run, or set it to the
+  corresponding `0` or `1`. A conflicting value exits with code 2.
+
+Both rules match on a size-bearing synthetic quote immediately before its source
+aggTrade, not on the TradeTick's one-sided book update. TradeTicks still feed the
+strategy and indicators. Both rules consume quote liquidity so a thin quote
+cannot refill an order's remainder. The L1 model can conservatively treat repeated
+quotes at the same price and size as already consumed; it does not infer a fresh
+queue from each print. This feed is specific to the fresh Replay CLI; a bare
+programmatic `BacktestConfig` does not enable maker matching.
 
 Run both on the **same YAML, data, dates, fees and latency**. For example, with
 a maker-enabled YAML named `mi_estrategia_long` (use the Nautilus venv):
