@@ -67,13 +67,10 @@ def test_runner_precheck_exits_before_node_for_bad_btc_status(status, capsys):
 @pytest.mark.parametrize('status', ['TRADING_HALT', 'CLOSE'])
 def test_main_refuses_bad_btc_before_node(status, monkeypatch, capsys):
     import sys
-    import backend_nautilus.signals.strategy_loader as loader
     from nautilus_trader.adapters.binance.futures.http.market import BinanceFuturesExchangeInfoHttp
     from scripts import run_live_nautilus as live
-    monkeypatch.setattr(sys, 'argv', ['run_live_nautilus.py', '--strategy', 'fixture', '--testnet'])
+    monkeypatch.setattr(sys, 'argv', ['run_live_nautilus.py', '--strategy', 'momentum_long', '--testnet'])
     monkeypatch.setattr(live, '_load_dotenv', lambda *_: None)
-    monkeypatch.setattr(live, '_find_strategy_file', lambda *_: 'fixture.yaml')
-    monkeypatch.setattr(loader, 'load_loaded_strategy', lambda *_: SimpleNamespace(sha256='fixture'))
     for name in ('_reject_replay_only_depth_live', '_check_live_feed_coverage',
                  '_check_latency_receipt', '_check_robustness_receipt'):
         monkeypatch.setattr(live, name, lambda *a, **k: None)

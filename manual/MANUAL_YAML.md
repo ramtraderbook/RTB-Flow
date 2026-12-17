@@ -43,6 +43,9 @@ enabled: true/false
 primary_timeframe: "..."
 cooldown_seconds: N
 max_daily_trades: N
+execution:                     # Opcional; omitilo para conservar la ejecución estándar
+  entry_order: market
+  tp_order: limit
 
 # ── CONTEXTO DE MERCADO ──
 allowed_market_modes:
@@ -194,6 +197,85 @@ max_daily_trades: 20      # Agresivo
 ```
 Límite duro de trades por día (00:00 UTC se reinicia). Protege contra
 estrategias que generan demasiadas señales en condiciones de alta volatilidad.
+
+### execution (opcional)
+
+Configuración de órdenes del Motor Nautilus. Omitir el bloque, o usar
+`entry_order: market` y `tp_order: limit`, conserva el comportamiento estándar.
+
+| Campo | Default | Valores y efecto |
+|---|---|---|
+| `entry_order` | `market` | `market` o `limit`. `limit` siempre es LIMIT **post-only** GTC. |
+| `entry_offset_bps` | `0` | Número finito entre `0` y `1000` (inclusive; 1000 bps = 10 %). Solo con entrada `limit`: distancia pasiva en bps respecto al precio de la señal (1 bps = 0,01 %). |
+| `entry_timeout_seconds` | Sin valor | Entero de `1` a `18446744073`, obligatorio con `entry_order: limit`. Cancela el remanente en tiempo de simulación desde el envío; no persigue el precio con una MARKET. |
+| `tp_order` | `limit` | `limit` o `limit_post_only`. Con brackets nativos, TP1/TP2 son LIMIT reduce-only; con `limit_post_only`, si el venue rechaza por cruce, se reenvía la misma orden (precio/cantidad) sin post-only. No cambia el stop-loss. |
+
+Ejemplo LONG — con referencia `50.000,04` USDT y tick de `0,1`, compra
+al `50.000,04 × (1 − 10/10.000)`, redondeado hacia abajo a `49.950,0`:
+
+```yaml
+direction: "LONG"
+execution:
+  entry_order: limit
+  entry_offset_bps: 10
+  entry_timeout_seconds: 45
+  tp_order: limit_post_only
+```
+
+Ejemplo SHORT — con la misma referencia y tick, vende al
+`50.000,04 × (1 + 10/10.000)`, redondeado hacia arriba a `50.050,1`:
+
+```yaml
+direction: "SHORT"
+execution:
+  entry_order: limit
+  entry_offset_bps: 10
+  entry_timeout_seconds: 45
+  tp_order: limit
+```
+
+**El default sigue siendo 0 bps.** Con spread sintético cero, el bid coincide
+con el ask: si el redondeo deja el precio de entrada en ese nivel, la LIMIT
+tomaría liquidez y normalmente se rechaza por post-only. Para un experimento
+maker útil, elegí un offset positivo cuyo precio redondeado quede del lado
+pasivo. Eso no garantiza aceptación ni fill.
+
+Con un SL, el precio LIMIT ya redondeado debe quedar estrictamente por encima
+del SL para LONG, o estrictamente por debajo para SHORT. Con brackets nativos
+también debe quedar estrictamente de ese lado del trigger cuantizado por el
+instrumento, que puede coincidir con la LIMIT aunque el SL original no coincida.
+La LIMIT redondeada también debe ser positiva y estar dentro del rango de
+precios del instrumento. Si falla alguna de estas comprobaciones o si el
+tiempo de simulación más el timeout supera el máximo de nanosegundos del reloj
+(`2^64 - 1`), la estrategia avisa y no envía la orden ni consume cupo o cooldown.
+
+Una entrada rechazada por post-only no abre posición. El primer fill confirmado
+consume el cupo diario e inicia el cooldown. Si vence una orden parcialmente
+ejecutada, solo se cancela el remanente; la posición y sus salidas se dimensionan
+sobre la cantidad confirmada.
+
+**Dónde se admite.** La ejecución maker requiere **Replay Nautilus fresco**
+(`nautilus_trade_fill`, sin `--use-nautilus-cache`). Live (paper/testnet/real),
+Cribado y Replay compat rechazan los valores maker. El LLM Generator no emite el
+bloque y su Cribado rechaza las estrategias maker. Tanto `entry_order: limit`
+como `tp_order: limit_post_only` requieren brackets nativos (default); con
+`--legacy-bar-exits` el CLI sale con código 2. Por ahora no admiten el carril
+de salidas legacy que exige Campaign. El matching maker usa las cotizaciones
+sintéticas del CLI; un `BacktestConfig` programático sin ese feed no lo habilita.
+Ver [reglas de fill y reporte](../docs/NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).
+
+**Errores de validación:** el loader rechaza un bloque que no sea un mapping,
+campos desconocidos, enums inválidos y valores inválidos. Mensajes del parser:
+
+- `execution must be a mapping`
+- `execution has unknown keys: '...'` (enumera las claves)
+- `execution.entry_order must be 'market' or 'limit'`
+- `execution.tp_order must be 'limit' or 'limit_post_only'`
+- `execution.entry_offset_bps must be a finite number >= 0`
+- `execution.entry_offset_bps must be <= 1000`
+- `execution.entry_timeout_seconds must be an integer > 0`
+- `execution.entry_timeout_seconds must be <= 18446744073 (uint64 nanosecond clock)`
+- `execution.entry_timeout_seconds is required when execution.entry_order is 'limit'`
 
 ---
 

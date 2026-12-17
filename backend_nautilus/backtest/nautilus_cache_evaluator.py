@@ -87,6 +87,7 @@ def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: s
     this guard (Round-2 Judgment-Day regression fix; see actor_planner.py).
     """
     from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
+    from backend_nautilus.signals.execution_config import require_replay_for_maker_execution
     from backend_nautilus.signals.strategy_loader import load_strategies
 
     # NOTE: strategy_names here are FILENAME (basename) identifiers — the same
@@ -99,6 +100,9 @@ def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: s
         strategies.extend(loaded.values())
     if not strategies:
         return
+    # Reuse the preflight's loaded set so serial and parallel callers reject
+    # maker execution before cache access without a second YAML pass.
+    require_replay_for_maker_execution(strategies, lane="Cribado (cache)")
     plan = plan_for_strategies(strategies, mode="precise", planner_mode=PlannerMode.WARN)
     if not plan.depth_actor_trust_tiers:
         return

@@ -605,6 +605,8 @@ El motor Nautilus es **UN solo motor** con **3 modos** (ver "Terminología canó
 
 > **Modos legacy `fast`/`precise`/`full`** (motor `backend/`, `run_backtest.py`) están **RETIRADOS**: no queda ejecución legacy que invocar (HTTP 410 en run/cancel, exit 2 en CLI) y los módulos del engine fueron borrados del repo. Todo backtest va por el motor Nautilus de arriba.
 
+- **Ejecución maker:** solo en Replay Nautilus fresco; TP post-only requiere brackets nativos. Comparar `cross` vs `touch`; no habilita live. Ver [ADR-0016](docs/ADR/ADR-0016-maker-limit-execution.md).
+
 **Logs en backtest:** `signal=HOLD` → DEBUG (silencioso). `signal=LONG/SHORT` → INFO. Live mode → INFO siempre.
 
 ---
