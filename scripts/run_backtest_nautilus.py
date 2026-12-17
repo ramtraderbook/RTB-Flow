@@ -304,8 +304,17 @@ def _window_result_inputs(args, execution_mode: str, equity_curve: list) -> tupl
     )
 
 
+class _SingleDepthProvider(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise argparse.ArgumentError(self, "may only be specified once")
+        setattr(namespace, self.dest, values)
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments. Accepts optional argv for test injection."""
+    from backend.recorder.depth_l2_providers import PROVIDER_LABELS
+
     parser = argparse.ArgumentParser(
         description="RTB-Flow v1.0 — Nautilus Backtester (precise mode, single-strategy)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -387,6 +396,12 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Historical data directory. Default: <project_root>/data.",
     )
     parser.add_argument(
+        "--depth-provider", choices=PROVIDER_LABELS, action=_SingleDepthProvider,
+        help="Select once: raw-L2 source for standalone BTCUSDT Replay only. Omit to keep the live/default "
+             "source under --data-dir. Explicit live uses <project_root>/data; "
+             "cryptohftdata is separate research history (fidelity not certified).",
+    )
+    parser.add_argument(
         "--data-quality-report", default=None,
         help="Optional data_quality.json for replay evidence only; does not gate the run.",
     )
@@ -397,7 +412,8 @@ NOTE: Must be run with .venv-nautilus Python:
     )
     parser.add_argument(
         "--output", default=None,
-        help="Output directory. Default: results/nautilus_<timestamp>/.",
+        help="Output directory (default: results/nautilus_<timestamp>/). With --depth-provider, "
+             "must be outside the live raw-L2 directory and the historical provider root.",
     )
     parser.add_argument(
         "--verbose", "-v", action="store_true",
@@ -577,6 +593,13 @@ NOTE: Must be run with .venv-nautilus Python:
     )
 
     args = parser.parse_args(argv)
+    if args.depth_provider is not None and (
+        args.info or args.use_nautilus_cache or args.use_catalog or args.parity_report
+        or args.execution_mode == "nautilus_l2_fill"
+    ):
+        parser.error("--depth-provider requires a standalone raw-L2 Replay without cache, catalog, or parity report")
+    if args.depth_provider is not None and args.symbol != "btcusdt":
+        parser.error("--depth-provider is only supported for --symbol btcusdt")
     if args.signal_start is not None:
         if args.use_nautilus_cache:
             parser.error("--signal-start no es compatible con --use-nautilus-cache")
@@ -1076,6 +1099,7 @@ def _run_day_chunked_by_subwindow(
     processed_days: set[str] | None = None,
     replay_start_ns: int = 0,
     replay_end_ns: int = 0,
+    raw_l2_data_dir: str | None = None,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1160,7 +1184,9 @@ def _run_day_chunked_by_subwindow(
         else []
     )
     raw_l2_batches = (
-        iter_raw_l2_engine_batches(str(data_dir), symbol, day_str, day_str)
+        iter_raw_l2_engine_batches(
+            str(data_dir if raw_l2_data_dir is None else raw_l2_data_dir), symbol, day_str, day_str,
+        )
         if raw_l2_active
         else iter(())
     )
@@ -1297,13 +1323,27 @@ def _show_info(data_dir: str, symbol: str) -> None:
 
 # ── Output helpers ─────────────────────────────────────────────────────────────
 
-def _make_output_dir(output_arg: Optional[str], strategy_name: str) -> str:
+def _check_replay_output(output: str) -> None:
+    from backend.recorder.depth_l2_providers import require_external_output
+
+    try:
+        require_external_output(output)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
+def _make_output_dir(
+    output_arg: Optional[str], strategy_name: str, *, protect_depth_provider: bool = False,
+) -> str:
     if output_arg:
         out_dir = output_arg
     else:
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         safe = strategy_name.replace(" ", "_").lower()
         out_dir = os.path.join(PROJECT_ROOT, "results", f"nautilus_{ts}_{safe}")
+    if protect_depth_provider:
+        _check_replay_output(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     return out_dir
 
@@ -1590,6 +1630,7 @@ def _build_report_text(
         "[WARNING] SCREENING result — PnL/WR are APPROXIMATE (5m bar-close). "
         "Do NOT rank or promote on these numbers."
     )
+    depth_provider = m.get("depth_provider")
     lines = [
         "=" * 60,
         "RTB-Flow v1.0 -- Nautilus Backtester Report",
@@ -1600,6 +1641,8 @@ def _build_report_text(
         mode_line,
         f"Engine:     backend_nautilus (NautilusTrader)",
         f"Execution:  {execution_mode}",
+        *([f"Depth provider: {_depth_provider_description(depth_provider)} "
+           f"({depth_provider['root']})"] if depth_provider else []),
         f"Capital:    ${capital:,.2f} USDT | Leverage: {leverage}x",
         f"Fees:       Taker {fees_pct:.3f}%"
         + (f" / Maker {m['maker_fees_pct']:.3f}%" if m.get("maker_fees_pct") is not None else "")
@@ -2718,6 +2761,12 @@ def _abort_if_compat_drops_depth(plan: Any, dependency_plan_active: bool) -> Non
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
+def _depth_provider_description(provenance: dict[str, str]) -> str:
+    if provenance["provider"] == "cryptohftdata":
+        return "CryptoHFTData is research/backtest only; fidelity not certified; not promotion evidence."
+    return "live (native)"
+
+
 def main() -> None:
     # Force UTF-8 stdout/stderr so summary glyphs (e.g. the warning sign in the
     # non-VALIDATED validation line) don't crash the run on cp1252 consoles (Windows).
@@ -2729,6 +2778,9 @@ def main() -> None:
             pass
 
     args = parse_args()
+    provider_label = getattr(args, "depth_provider", None)
+    if provider_label is not None and getattr(args, "output", None):
+        _check_replay_output(args.output)
     show_progress = args.verbose or args.progress
 
     # Productive L2 has its own authority-bound source contract.  It must not
@@ -2975,6 +3027,22 @@ def main() -> None:
 
     # Fail-closed cache guard (PR1, B5) — must run BEFORE any cache evaluation.
     _abort_if_cache_depth_conflict(plan, args.use_nautilus_cache)
+
+    raw_l2_data_dir = args.data_dir
+    depth_provider = None
+    if provider_label is not None:
+        from backend.recorder.depth_l2_providers import resolve
+
+        try:
+            if not _raw_l2_actor_active or os.environ.get("RTB_FRESH_ARTIFACT_DIR"):
+                raise ValueError("--depth-provider requires a standalone Replay with an active raw-L2 actor")
+            root, depth_provider = resolve(provider_label)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
+        raw_l2_data_dir = str(root)
+        if depth_provider["fidelity"] == "uncertified":
+            print(f"WARNING: {_depth_provider_description(depth_provider)}", file=sys.stderr)
 
     # ── Validate dates ─────────────────────────────────────────────────────────
     days = _date_range_ms(args.date_from, args.date_to)
@@ -3501,7 +3569,7 @@ def main() -> None:
                 feed_raw_l2_for_day_if_active(
                     engine=engine,
                     raw_l2_active=_raw_l2_actor_active,
-                    data_dir=args.data_dir,
+                    data_dir=raw_l2_data_dir,
                     symbol=args.symbol,
                     day_str=day_str,
                 )
@@ -3586,7 +3654,7 @@ def main() -> None:
                     feed_raw_l2_for_day_if_active(
                         engine=engine,
                         raw_l2_active=_raw_l2_actor_active,
-                        data_dir=args.data_dir,
+                        data_dir=raw_l2_data_dir,
                         symbol=args.symbol,
                         day_str=day_str,
                     )
@@ -3606,6 +3674,7 @@ def main() -> None:
                         depth_active=_depth_actor_active,
                         raw_l2_active=_raw_l2_actor_active,
                         data_dir=args.data_dir,
+                        raw_l2_data_dir=raw_l2_data_dir,
                         symbol=args.symbol,
                         last_tick_price=last_tick_price,
                         last_tick_ts_ns=last_tick_ts_ns,
@@ -3974,11 +4043,15 @@ def main() -> None:
         is_promotable=plan.is_promotable,
     )
     metrics["indicator_coverage"] = coverage
-    metrics["validation_status"] = plan.validation_status
+    uncertified_depth = depth_provider is not None and depth_provider["fidelity"] == "uncertified"
+    metrics["validation_status"] = "WARNING" if uncertified_depth else plan.validation_status
     metrics["historical_feed_coverage"] = _historical_feed_coverage
     metrics["historical_feed_coverage_validation_status"] = _coverage_validation
     metrics["liquidations_required"] = _liquidations_required
-    metrics["is_promotable"] = plan.is_promotable
+    is_promotable = plan.is_promotable if not uncertified_depth else False
+    if depth_provider is not None:
+        metrics["depth_provider"] = depth_provider
+    metrics["is_promotable"] = is_promotable
     # FIX #2: honest coverage — requested vs. actually replayed days.
     metrics["days_requested"] = _days_requested_total
     metrics["days_covered"] = _days_covered_count
@@ -3996,10 +4069,10 @@ def main() -> None:
         used_cache=False,
         cache_source="none",
         gate_status=native_gate_status,
-        validation_status=_coverage_validation,
+        validation_status="WARNING" if uncertified_depth else _coverage_validation,
         days_missing=_days_missing_list,
         max_ticks=args.max_ticks,
-        is_promotable=plan.is_promotable,
+        is_promotable=is_promotable,
     )
     # Structural parity divergence overrides the classification to BLOCKED.
     # _annotate_result_class runs first (normal classification), then this
@@ -4012,7 +4085,9 @@ def main() -> None:
     )
 
     # ── Output ────────────────────────────────────────────────────────────────
-    out_dir = _make_output_dir(args.output, args.strategy)
+    out_dir = _make_output_dir(
+        args.output, args.strategy, protect_depth_provider=depth_provider is not None,
+    )
     _save_outputs(
         out_dir=out_dir,
         strategy_name=args.strategy,
@@ -4052,6 +4127,8 @@ def main() -> None:
             slippage_pct=args.slippage_pct, maker_fees_pct=args.maker_fees_pct,
             fees_pct=args.fees_pct, data_quality=read_data_quality_report(args.data_quality_report),
         )
+        if depth_provider is not None:
+            evidence["depth_provider"] = depth_provider
         write_execution_evidence(out_dir, evidence)
     except Exception as exc:
         logger.warning("Could not write execution evidence: %s", exc)
@@ -4065,6 +4142,8 @@ def main() -> None:
     print(f"  Strategy:      {args.strategy}")
     print(f"  Period:        {args.date_from} -> {args.date_to}")
     print(f"  Execution:     {config.execution_mode}")
+    if depth_provider is not None:
+        print(f"  Depth provider: {_depth_provider_description(depth_provider)}")
     if _days_missing_list:
         print(
             f"  Coverage:      {_days_covered_count}/{_days_requested_total} day(s) "

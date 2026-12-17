@@ -175,6 +175,58 @@ def test_run_launches_subprocess_and_returns_run_id(client, tmp_path):
         assert data["strategy"] == "momentum_long"
 
 
+@pytest.mark.parametrize("label", [None, "live", "cryptohftdata", "other"])
+def test_depth_provider_projection(client, tmp_path, label, monkeypatch):
+    from backend.recorder import depth_l2_providers
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    repo = tmp_path / "repo"
+    roots = {"live": repo / "data",
+             "cryptohftdata": repo / "results/data-recovery/historical/cryptohftdata"}
+    for root in roots.values():
+        root.mkdir(parents=True)
+    output = tmp_path / "output"
+    output.mkdir()
+    monkeypatch.setattr(depth_l2_providers, "_REPO_ROOT", repo)
+    mock_proc = MagicMock(pid=22422)
+    mock_proc.poll.return_value = None
+    data_dir = tmp_path / "aggTrades-root"
+    body = _valid_run_body(**({"depth_provider": label} if label is not None else {}))
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_DATA_DIR", data_dir),
+        patch.object(routes_mod, "_RESULTS_DIR", output),
+        patch.object(routes_mod, "_LOGS_DIR", output),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(f"{_BASE}/run", json=body)
+
+    if label == "other":
+        assert resp.status_code == 422
+        assert resp.json()["detail"][0]["loc"] == ["body", "depth_provider"]
+        popen.assert_not_called()
+        assert list(output.iterdir()) == []
+        return
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert cmd[cmd.index("--data-dir") + 1] == str(data_dir)
+    launch = resp.json()
+    run_id = launch["run_id"]
+    status = client.get(f"{_BASE}/runs/{run_id}/status")
+    listed = client.get(f"{_BASE}/runs")
+    assert status.status_code == listed.status_code == 200
+    payloads = (launch, status.json(), next(run for run in listed.json() if run["run_id"] == run_id))
+    if label is None:
+        assert "--depth-provider" not in cmd
+        assert all("depth_provider" not in payload for payload in payloads)
+    else:
+        assert cmd[cmd.index("--depth-provider") + 1] == label
+        expected = {"provider": label, "root": str(roots[label].resolve()),
+                    "fidelity": "uncertified" if label == "cryptohftdata" else "native"}
+        assert all(payload["depth_provider"] == expected for payload in payloads)
+
+
 def test_status_after_launch(client, tmp_path):
     """GET /runs/{run_id}/status returns status dict for a running run."""
     import backend_nautilus.api.backtest_routes as routes_mod

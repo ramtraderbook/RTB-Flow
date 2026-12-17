@@ -140,6 +140,7 @@ class _BacktestRun:
         yaml_inline: bool = False,
         cache_mode: str = "none",
         cache_dir: Optional[str] = None,
+        depth_provider: dict[str, str] | None = None,
     ):
         self.run_id = run_id
         self.strategy = strategy
@@ -156,6 +157,7 @@ class _BacktestRun:
         self.yaml_inline = yaml_inline  # True when launched from paste mode
         self.cache_mode = cache_mode
         self.cache_dir = cache_dir
+        self.depth_provider = depth_provider
 
         self.status = "queued"
         self.progress_pct: float = 0.0
@@ -218,6 +220,8 @@ class _BacktestRun:
             # FIX-10: surface result_class for the RunHistory badge (done runs only).
             "result_class": self._load_result_class(),
         }
+        if self.depth_provider is not None:
+            out["depth_provider"] = self.depth_provider
         return out
 
 
@@ -872,6 +876,7 @@ class RunBody(BaseModel):
     fees_pct: float = 0.055
     execution_mode: str = "nautilus_trade_fill"
     planner_mode: str = "warn"
+    depth_provider: Literal["live", "cryptohftdata"] | None = None
     max_ticks: Optional[int] = None
     cache_mode: Literal["none", "nautilus_native", "legacy"] = "none"
     cache_dir: Optional[str] = None
@@ -957,6 +962,14 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     run_id and status=running. Poll /runs/{run_id}/status for progress.
     """
     is_l2 = body.execution_mode == "nautilus_l2_fill"
+    if body.depth_provider is not None and (
+        is_l2 or body.cache_mode != "none" or body.use_indicator_cache or body.parity_report
+        or body.generator_association is not None or body.expected_binding is not None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="depth_provider requires a standalone raw-L2 Replay without cache or parity report",
+        )
     tracking_context = None
     if body.signal_start is not None and (is_l2 or body.cache_mode != "none" or body.generator_association is not None):
         raise HTTPException(status_code=422, detail="signal_start solo está disponible para Fresh Replay sin asociación de Generator")
@@ -1157,6 +1170,15 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             "will be execution-cost-blind"
         )
 
+    depth_provider = None
+    if body.depth_provider is not None:
+        from backend.recorder.depth_l2_providers import resolve
+
+        try:
+            _, depth_provider = resolve(body.depth_provider)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # A coordinator-sealed dispatch identity makes the external spawn
     # idempotent across the post-spawn/pre-record crash window. Legacy/manual
     # runs retain their random identity.
@@ -1236,6 +1258,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         yaml_inline=yaml_inline,
         cache_mode=resolved_cache_mode,
         cache_dir=resolved_cache_dir,
+        depth_provider=depth_provider,
     )
     run.maker_fees_pct = body.maker_fees_pct
     run.expected_binding = body.expected_binding
@@ -1299,6 +1322,14 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         # Preserve the existing output directory for already-valid names.
         safe_strat = artifact_key.lower() if artifact_key == strategy_name else artifact_key
         run.out_dir = _RESULTS_DIR / f"nautilus_{run_id}_{safe_strat}"
+        if depth_provider is not None:
+            from backend.recorder.depth_l2_providers import require_external_output
+
+            try:
+                require_external_output(run.out_dir)
+                require_external_output(_LOGS_DIR)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         run.out_dir.mkdir(parents=True, exist_ok=True)
 
         # For inline mode: write YAML to a file named after the strategy inside the output dir.
@@ -1362,6 +1393,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 "--output", str(run.out_dir),
                 "--progress",
             ]
+            if body.depth_provider is not None:
+                cmd.extend(["--depth-provider", body.depth_provider])
             if body.signal_start is not None:
                 cmd.extend(["--signal-start", body.signal_start])
             if body.max_ticks is not None:

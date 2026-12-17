@@ -177,7 +177,7 @@ def load_run(
             no trae la key `"capital"`.
         require_fidelity: HARD-FAIL (fail-closed, default True) si
             `metrics.json` no trae `execution_mode == "nautilus_trade_fill"`
-            y `validation_status == "VALIDATED"` — sin este guard, un
+            y `validation_status == "VALIDATED"` o si usa CryptoHFTData — sin este guard, un
             resultado de Cribado/compat podria alimentar un
             `robustness.json` "ROBUSTO" silenciosamente (judgment-day G2).
             Poner en `False` es un opt-out DELIBERADO, solo para call sites
@@ -225,6 +225,20 @@ def load_run(
             f"('{_METRICS_FILE}'['capital'] o --capital override) — no se puede "
             "computar una serie de returns con un capital inicial no positivo."
         )
+
+    depth_provider = raw_metrics.get("depth_provider")
+    if isinstance(depth_provider, dict) and (
+        depth_provider.get("provider") == "cryptohftdata"
+        or depth_provider.get("fidelity") == "uncertified"
+    ):
+        if require_fidelity:
+            raise RobustnessInputError(
+                "Fidelity guard failed: CryptoHFTData raw L2 — fidelity not certified."
+            )
+        # Older artifacts may claim VALIDATED even with uncertified provenance.
+        # Keep the source identity intact, but never pass that claim downstream.
+        if raw_metrics.get("validation_status") == "VALIDATED":
+            raw_metrics = {**raw_metrics, "validation_status": "WARNING"}
 
     if require_fidelity:
         execution_mode = raw_metrics.get("execution_mode")

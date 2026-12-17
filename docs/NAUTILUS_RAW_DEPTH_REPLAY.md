@@ -25,6 +25,42 @@ No new CLI flag, cache schema or execution model is introduced. The existing
 Replay invocation in [the usage guide](NAUTILUS_BACKTESTER_USAGE.md) applies;
 never add `--use-nautilus-cache` for these indicators.
 
+## Select the separate CryptoHFTData history
+
+For a standalone Replay Nautilus strategy that uses a raw-L2 actor, select
+the read-only BTCUSDT archive explicitly:
+
+```bash
+python scripts/run_backtest_nautilus.py --strategy <raw-l2-strategy> \
+    --from 2026-10-05 --to 2026-10-05 --depth-provider cryptohftdata
+```
+
+The Lab API equivalent is `"depth_provider": "cryptohftdata"` in
+`POST /api/nautilus/backtest/run`. The archive contains 180 UTC days
+(2026-06-17 through 2026-12-13 inclusive) under
+`results/data-recovery/historical/cryptohftdata`. Declared gaps/reseeds are
+read with the source, not filled from live recordings. This does not imply
+gap-free coverage. **CryptoHFTData is research/backtest only: fidelity not
+certified, not promotion evidence.** The CLI warns and labels the result
+summary. The run report, metrics and Lab launch/status/list responses identify
+the selected provider and its fidelity label. Historical runs are marked
+`WARNING`, never `VALIDATED`, and the fidelity-requiring robustness loader
+rejects them. The metrics bind their provenance to `trades.json` and
+`equity.json` by SHA-256 without changing either array.
+
+Omitting the flag keeps the existing raw-L2 source under `--data-dir`
+(normally `data/`) and adds no metadata. Explicit `--depth-provider live`
+selects the repository's `data/` for raw L2 and labels it `native`, meaning
+the recorder's source, not certification. Ticks, klines, OI and bucketed
+depth still follow the normal paths. The selector does not apply to
+Cribado, catalog or parity runs, or the manifest-bound `nautilus_l2_fill`
+lane. Specify the flag only once. The resolver rejects links and junctions in
+the provider and raw feed directories. With an explicit provider, `--output`
+must resolve outside the historical provider root and
+`data/btcusdt/depth_l2_raw`. A sibling such as `data/replay-results` is allowed.
+Omitting the selector leaves output handling unchanged. The selector does not
+configure the recorder or its purge.
+
 ## Reference replacements are not market withdrawals
 
 `RawL2Snapshot.reseed` is optional metadata (default `False`), separate from
@@ -49,7 +85,22 @@ than the checkpoint are excluded from that comparison. The sample cursor spans
 loader chunks and days. A new daily iterator checks the preceding grid instant
 using checkpoint lookback, so a midnight replacement is not lost. With no prior
 reference, the initial sample simply seeds. This is an opt-in
-continuity check: ordinary point/grid reconstruction and its `gap` stay intact.
+continuity check: ordinary point/grid reconstruction and its `gap` stay intact
+for native recordings with no conversion reports.
+
+For converted CryptoHFTData in the loader's usual `<data_dir>/<symbol>/depth_l2_raw`
+layout, the shared reader also uses `reports/YYYY-MM-DD/_done.json` from that root.
+A declared open interval yields empty books with `gap=True, no_data=False`, even
+if the old checkpoint is outside lookback. Overlapping declarations apply as a
+union; a converted midnight carry checkpoint inside a gap is not a restart.
+A null end declares no restart in that report's UTC day; a later checkpoint
+can start a fresh segment. Crossing into a gap or to a valid restart sets
+`reseed`, including when the sample grid skips the entire gap. Refused carry
+with no in-day seed yields `no_data=True` outside declared gaps. A malformed
+report aborts raw-L2 loading instead of falling back to the native rules.
+This does not change the separate sensitivity Bundle v3 path or authorize
+promotion of staged data. No Cribado-hashed file is changed by this report handling.
+
 The separate live state machine marks the first delivered diff after replacing
 an already-delivered book; reconnect does not erase that obligation, and stale
 diffs do not consume it. No network session is started by this change.
@@ -57,8 +108,8 @@ diffs do not consume it. No network session is started by this change.
 An unmarked external producer still cannot communicate its resets automatically.
 Historical data without enough identity are handled conservatively; this does
 not establish the historical cause, exchange truth, fills or promotion readiness.
-The loader edit changes Cribado's code hash; existing cache files are not edited
-or rebuilt. Rebuild remains an explicit operator action after migrations.
+The earlier reference-replacement implementation edited the loader and changed
+Cribado's code hash. The report handling above leaves that loader untouched.
 
 ## Verified boundary
 
