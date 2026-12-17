@@ -725,6 +725,24 @@ def test_split_on_equal_latency_stop_then_growth():
     assert r.signed_fills['take_profit_1'] == r.signed_fills['take_profit_2'] == [-.003]
 
 
+def test_growth_during_zero_leg_cancel_rearms_once():
+    tape = [(0, 50000., 1.), (1, 50000., 1.), (2, 49949., .004),
+            (3, 50000., 1.), (4, 49000., .003), (4, 49948., .002),
+            (5, 50000., 1.), (6, 50000., 1.), (7, 50000., 1.),
+            (8, 51010., 1.), (9, 52010., 1.), (12, 50000., 1.)]
+    for pct, leg in [(15., 1), (85., 2)]:
+        r = _run(tape, insert_ms=1000., cancel_ms=1000., tp1_pct=pct,
+                 tp_post_only=True, cli_eof=True)
+        assert r.signed_fills['entry'] == [.009]
+        assert sum(r.signed_fills['stop_loss']) == -.004
+        assert sorted(r.orders[f'take_profit_{leg}']) == [
+            ('CANCELED', .001, 0., True, True, 'GTC'),
+            ('FILLED', .001, .001, True, True, 'GTC'),
+        ]
+        assert r.signed_fills[f'take_profit_{3-leg}'] == [-.004]
+        assert r.net == 0.
+
+
 def test_thin_tp_at_latency_eof():
     tape = [(0, 50000., 1.), (1, 50000., 1.), (2, 49949., 1.), (3, 50000., 1.), (4, 51010., .001)]
     r = _run(tape, insert_ms=1000., cancel_ms=1000., cli_eof=True)
