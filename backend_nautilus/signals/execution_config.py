@@ -28,6 +28,7 @@ class ExecutionConfig:
 NANOSECONDS_PER_SECOND = 1_000_000_000
 MAX_CLOCK_NS = (1 << 64) - 1
 _MAX_ENTRY_TIMEOUT_SECONDS = MAX_CLOCK_NS // NANOSECONDS_PER_SECOND
+MAX_ENTRY_OFFSET_BPS = 1000
 
 _DEFAULT = ExecutionConfig()
 _FIELDS = {"entry_order", "entry_offset_bps", "entry_timeout_seconds", "tp_order"}
@@ -57,6 +58,8 @@ def parse_execution_config(raw: object) -> ExecutionConfig:
         raise ValueError(offset_error) from exc
     if not math.isfinite(offset) or offset < 0:
         raise ValueError(offset_error)
+    if offset > MAX_ENTRY_OFFSET_BPS:
+        raise ValueError(f"execution.entry_offset_bps must be <= {MAX_ENTRY_OFFSET_BPS}")
 
     timeout = raw.get("entry_timeout_seconds")
     if "entry_timeout_seconds" in raw:

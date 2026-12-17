@@ -49,6 +49,7 @@ class LimitEntryStats:
     cancelled_on_timeout: int = 0  # Confirmed cancellations, not cancel requests.
     post_only_rejected: int = 0
     ignored_signals_while_resting: int = 0
+    invalid_price_rejected: int = 0  # Tick-rounded candidate outside instrument price limits.
     invalid_stop_rejected: int = 0  # Candidate rejected before order creation.
     timeout_overflow_rejected: int = 0  # Candidate rejected before order creation.
 

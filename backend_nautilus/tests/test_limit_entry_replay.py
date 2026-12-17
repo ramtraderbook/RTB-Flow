@@ -94,6 +94,7 @@ class _Probe(YAMLSignalStrategy):
             self.protection_accepted.append((order.tags[0], float(order.quantity)))
 
     def on_order_updated(self, event):
+        super().on_order_updated(event)
         order = self.cache.order(event.client_order_id)
         if order.is_reduce_only and order.tags:
             self.protection_updates.append((event.ts_event - _START, order.tags[0], float(event.quantity)))
@@ -158,7 +159,7 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
             if cli_eof:
                 engine.clear_data()
                 _finish_replay(engine, probe, instrument, tape[-1][1], ts,
-                               maker_enabled=probe._uses_limit_execution())
+                               maker_enabled=probe._uses_limit_execution(), latency_args=args)
         else:
             engine.add_data(data)
             engine.run()
@@ -333,7 +334,8 @@ def test_limit_entry_touch_timeout_and_ignored_signal():
     assert r.orders == {'entry': [('CANCELED', .01, 0., False, True, 'GTC')]}
     assert r.metrics['limit_entry'] == dict(submitted=1, filled=0, partially_filled=0,
                                           cancelled_on_timeout=1, post_only_rejected=0,
-                                          ignored_signals_while_resting=1, invalid_stop_rejected=0,
+                                          ignored_signals_while_resting=1, invalid_price_rejected=0,
+                                          invalid_stop_rejected=0,
                                           timeout_overflow_rejected=0)
 
 
@@ -364,6 +366,7 @@ def _assert_ingress_refused(result, counter):
         'submitted': 0, 'filled': 0, 'partially_filled': 0, 'cancelled_on_timeout': 0,
         'post_only_rejected': 0, 'ignored_signals_while_resting': 0,
         'invalid_stop_rejected': int(counter == 'invalid_stop_rejected'),
+        'invalid_price_rejected': int(counter == 'invalid_price_rejected'),
         'timeout_overflow_rejected': int(counter == 'timeout_overflow_rejected'),
     }
 
@@ -454,7 +457,7 @@ def test_limit_entry_native_stop_collision_allows_protected_retry():
     assert result.metrics['limit_entry'] == {
         'submitted': 1, 'filled': 1, 'partially_filled': 1, 'cancelled_on_timeout': 1,
         'post_only_rejected': 0, 'ignored_signals_while_resting': 0,
-        'invalid_stop_rejected': 1, 'timeout_overflow_rejected': 0,
+        'invalid_stop_rejected': 1, 'invalid_price_rejected': 0, 'timeout_overflow_rejected': 0,
     }
     repeat = run()
     assert _bytes(result) == _bytes(repeat)
@@ -579,6 +582,157 @@ def test_limit_entry_gap_through_stop_on_open():
     assert len(r.rows) == 1
     assert r.rows[0]['exit_reason'] == 'stop_loss'
     assert r.rows[0]['exit_price'] < 49_000.
+
+
+def test_limit_entry_tp_split_after_same_tick_stop():
+    class Probe(_Probe):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._strategies['s'].cooldown_seconds = 0
+            self._strategies['s'].max_daily_trades = 99
+            self.splits = []
+
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            if (tick.ts_event - _START) // 1_000_000_000 in (5, 14):
+                leaves = sorted(
+                    (order.tags[0].removeprefix('RTB-LEG:'), float(order.leaves_qty))
+                    for order in self.cache.orders_open(instrument_id=INSTRUMENT_ID)
+                    if order.tags and order.tags[0].startswith('RTB-LEG:take_profit')
+                )
+                self.splits.append((float(self.portfolio.net_position(INSTRUMENT_ID)), leaves))
+
+        def on_stop(self):
+            assert self.splits == [
+                (.004, [('take_profit_1', .002), ('take_profit_2', .002)]),
+                (.006, [('take_profit_1', .003), ('take_profit_2', .003)]),
+            ]
+            super().on_stop()
+
+    tape = [(0, 50000., 1.), (3, 49949., .003), (4, 49000., .004),
+            (5, 50000., .004), (13, 49948., .002)]
+    tape += [(s, 50000., 1.) for s in range(14, 23)]
+    result = _run(tape, cancel_ms=3000., tp1_pct=50., tp_post_only=True,
+                  evaluations=(0, 19), probe_type=Probe)
+    assert result.net == 0.
+    assert result.signed_fills['entry'] == [.009]
+    assert sum(result.signed_fills['stop_loss']) == pytest.approx(-.003)
+
+
+def test_limit_entry_cancels_tp_leg_whose_stop_adjusted_size_rounds_to_zero():
+    class Probe(_Probe):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.residual = None
+            self.tp2_shrank_to_zero = False
+
+        def _native_entry_quantity(self, sig, price):
+            return .007
+
+        def on_position_changed(self, event):
+            self.residual = float(event.quantity)
+            try:
+                super().on_position_changed(event)
+            finally:
+                self.residual = None
+
+        def cancel_order(self, order, *args, **kwargs):
+            if self.residual == .003 and order.tags == ['RTB-LEG:take_profit_2']:
+                self.tp2_shrank_to_zero = True
+            return super().cancel_order(order, *args, **kwargs)
+
+        def on_stop(self):
+            assert self.tp2_shrank_to_zero
+            super().on_stop()
+
+    tape = [(0, 50000., 1.), (2, 49949., .004), (3, 49000., .004),
+            (5, 50000., .004), (9, 50000., 1.)]
+    result = _run(tape, tp1_pct=85., tp_post_only=True, probe_type=Probe)
+    assert result.net == 0.
+    assert result.signed_fills['entry'] == [.007]
+    assert result.signed_fills['take_profit_2'] == [0.]
+    assert result.orders['take_profit_2'][0][0] == 'CANCELED'
+
+
+@pytest.mark.parametrize('size,last_second,base_ms', [(1., 8, 0.), (.003, 4, 500.)])
+def test_cli_maker_eof_drains_latency_without_new_liquidity(size, last_second, base_ms):
+    tape = [(0, 50000., 1.), (1, 50000., 1.)]
+    if base_ms:
+        tape.append((2, 50000., 1.))
+    tape += [(3, 49949., size)] + [(s, 50000., 1.) for s in range(4, last_second + 1)]
+    latency = dict(base_ms=base_ms, insert_ms=1000., cancel_ms=1000.)
+    result = _run(tape, cli_eof=True, **latency)
+    qty = min(size, .010)
+    eof_role, = [role for role in result.orders if role.startswith('RTB-MAKER-EOF:')]
+    assert result.signed_fills == {
+        'entry': [qty], 'stop_loss': [0.], 'take_profit_1': [0.], eof_role: [-qty],
+    }
+    assert result.orders['entry'][0][0] == ('FILLED' if qty == .010 else 'CANCELED')
+    assert result.orders['stop_loss'][0][0] == result.orders['take_profit_1'][0][0] == 'CANCELED'
+    assert result.net == 0.
+    row, = result.rows
+    assert (row['exit_source'], row['pnl_net']) == ('native_end_of_data_synthetic', None)
+    assert result.metrics['total_pnl'] == 0.
+    assert len(result.snapshots) == len(tape)
+    assert _bytes(result) == _bytes(_run(tape, cli_eof=True, **latency))
+
+
+@pytest.mark.parametrize('short, price, rounded', [
+    (False, 0.01, '0.0'), (False, 100., '99.9'), (True, 1e9, '1001000000.0'),
+])
+def test_limit_entry_price_out_of_range(maker_warnings, short, price, rounded):
+    class Probe(_Probe):
+        def _get_current_price(self):
+            return price
+
+    result = _run([(0, 50000., 1.), (1, 50000., 1.)], short=short, probe_type=Probe)
+    _assert_ingress_refused(result, 'invalid_price_rejected')
+    assert maker_warnings() == [
+        f'[maker][s] LIMIT entry rejected: tick-rounded price {rounded} is outside the instrument price range'
+    ]
+
+
+def test_strategy_refuses_post_only_tp_without_native_brackets():
+    with pytest.raises(MakerExecutionUnsupportedError, match='requires native bracket exits'):
+        _run([(0, 50000., 1.)], market=True, tp_post_only=True, brackets=False)
+
+
+def test_growth_during_amend_then_partial_tp():
+    class Longer(_Probe):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            s = self._strategies['s']
+            s.execution = replace(s.execution, entry_timeout_seconds=20)
+    tape = [(0, 50000., 1.), (2, 50000., 1.), (3, 49949., .004), (4, 49948., .002),
+            (5, 50000., 1.), (6, 49947., .002), (7, 51010., .001)]
+    tape += [(s, 50000., 1.) for s in range(8, 15)]
+    tape += [(15, 51010., 1.), (16, 52010., 1.), (20, 50000., 1.)]
+    r = _run(tape, base_ms=1500., tp1_pct=50., tp_post_only=True, probe_type=Longer, cli_eof=True)
+    assert r.signed_fills['entry'] == [.008]
+    assert r.signed_fills['take_profit_1'] == [-.004], r.signed_fills
+    assert r.signed_fills['take_profit_2'] == [-.004]
+    assert r.net == 0.
+
+
+def test_split_on_equal_latency_stop_then_growth():
+    tape = [(0, 50000., 1.), (1, 50000., 1.), (2, 49949., .003),
+            (3, 50000., 1.), (4, 49000., .004), (4, 49948., .002)]
+    tape += [(s, 50000., 1.) for s in range(5, 11)]
+    tape += [(11, 51010., 1.), (12, 52010., 1.), (15, 50000., 1.)]
+    r = _run(tape, insert_ms=1000., cancel_ms=1000., tp1_pct=50., tp_post_only=True, cli_eof=True)
+    assert r.signed_fills['entry'] == [.009]
+    assert sum(r.signed_fills['stop_loss']) == -.003
+    assert r.signed_fills['take_profit_1'] == r.signed_fills['take_profit_2'] == [-.003]
+
+
+def test_thin_tp_at_latency_eof():
+    tape = [(0, 50000., 1.), (1, 50000., 1.), (2, 49949., 1.), (3, 50000., 1.), (4, 51010., .001)]
+    r = _run(tape, insert_ms=1000., cancel_ms=1000., cli_eof=True)
+    tag, = [k for k in r.orders if k.startswith('RTB-MAKER-EOF:')]
+    assert r.signed_fills[tag] == [-.009]
+    assert r.signed_fills['take_profit_1'] == [-.001]
+    assert r.net == 0. and r.rows[-1]['pnl_net'] is None
+    assert len(r.snapshots) == len(tape)
 
 
 def test_limit_entry_repeat_run():

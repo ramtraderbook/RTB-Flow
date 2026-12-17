@@ -115,6 +115,33 @@ def test_legacy_bar_exits_reject_maker(monkeypatch, tmp_path, capsys, caplog, ex
     assert not output.exists()
 
 
+@pytest.mark.parametrize("execution", [{"entry_order": "limit"}, {"tp_order": "limit_post_only"}])
+@pytest.mark.parametrize("insert,cancel", [("0", "1000"), ("1000", "0")])
+def test_maker_rejects_asymmetric_latency(monkeypatch, tmp_path, capsys, caplog, execution, insert, cancel):
+    caplog.set_level(logging.WARNING, logger="signals.strategy_loader")
+    output = tmp_path / "output"
+    with pytest.raises(SystemExit) as exc:
+        _main(monkeypatch, _argv(
+            output, *_execution_args(tmp_path, **execution),
+            "--insert-latency-ms", insert, "--cancel-latency-ms", cancel,
+        ))
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "Error: maker execution requires equal --insert-latency-ms and --cancel-latency-ms.\n"
+    )
+    assert not output.exists()
+
+
+def test_market_only_keeps_asymmetric_latency(monkeypatch, tmp_path):
+    output = tmp_path / "output"
+    _main(monkeypatch, _argv(output, "--insert-latency-ms", "1", "--cancel-latency-ms", "2"))
+    metrics = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["latency_model_ms"] == {"base": 0.0, "insert": 1.0, "cancel": 2.0}
+    assert "limit_fill_rule" not in metrics
+
+
 def test_legacy_bar_exits_accept_market_only(monkeypatch, tmp_path):
     output = tmp_path / "output"
     _main(monkeypatch, _argv(output, "--legacy-bar-exits"))

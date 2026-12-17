@@ -35,7 +35,10 @@ El owner eligió **«Backtest primero; live bloqueado»**, **«Cancelar y no ent
   cero, si el redondeo deja el precio en el bid/ask común, la orden tomaría
   liquidez y normalmente se rechaza por post-only. Un experimento útil requiere
   offset positivo y precio redondeado pasivo; eso no garantiza aceptación ni fill.
-- **Validación antes de enviar.** Con SL, el precio LIMIT redondeado debe ser
+- **Validación antes de enviar.** El offset YAML admite de 0 a 1.000 bps
+  (10 %), inclusive. La LIMIT redondeada debe ser positiva y respetar los
+  límites del instrumento; si no, se cuenta en `limit_entry.invalid_price_rejected`.
+  Con SL, el precio LIMIT redondeado debe ser
   estrictamente mayor al SL para LONG y menor para SHORT. Con brackets nativos,
   también debe respetar esa separación frente al trigger del STOP_MARKET,
   cuantizado con el mismo `instrument.make_price(float(sl))` que al enviarlo.
@@ -43,7 +46,7 @@ El owner eligió **«Backtest primero; live bloqueado»**, **«Cancelar y no ent
   El YAML limita el timeout a `18446744073` segundos completos (rango de duración en nanosegundos
   `uint64`). Antes de crear la orden o armar su alerta, se comprueba que la
   suma con el timestamp real del reloj de simulación tampoco exceda
-  `2^64 - 1`. Ambos rechazos previos al envío emiten aviso y contador maker,
+  `2^64 - 1`. Estos rechazos previos al envío emiten aviso y contador maker,
   sin consumir cupo ni cooldown; no cambian entradas MARKET.
 - **Drenaje del ciclo maker.** Después de una entrada LIMIT o de una entrada MARKET con TP
   post-only, ninguna señal nueva (MARKET ni LIMIT) puede abrir posición hasta que la entrada, la protección y
@@ -57,12 +60,18 @@ El owner eligió **«Backtest primero; live bloqueado»**, **«Cancelar y no ent
   ausente o aún no terminal bloquea la exportación. Si el venue y el ledger ya
   concilian, una cancelación de protección pendiente no impide exportar: no
   queda cinta ni se admite otro ingreso. El runner no agrega trades inventados
-  al fin de datos en carriles maker. El cierre contable de fin de datos
-  permanece no puntuado y exige un fill confirmado del cierre de parada asociado.
+  ni cotizaciones al fin de datos en carriles maker. Con latencia, llama al
+  cierre de parada en el último instante de la cinta y usa un lote vacío para
+  liquidar los comandos con el reloj de simulación, sin publicar más velas.
+  El cierre contable de fin de datos permanece no puntuado y exige un fill
+  confirmado del cierre de parada asociado.
   La barrera no se agrega a ciclos MARKET con TP normal.
 - **Protección.** SL STOP_MARKET y TP LIMIT reduce-only usan la cantidad
   confirmada. Se arman con el primer fill y se ajustan in-place al crecer la
-  posición. `execution.tp_order: limit_post_only` afecta solo a TP1/TP2. Un
+  posición. Un fill del SL que deja exposición vuelve a calcular la división
+  de TP; si una orden ya tiene una modificación pendiente, se conserva la
+  cantidad objetivo más reciente hasta su confirmación. Una pata cuya cantidad
+  restante redondea a cero se cancela. `execution.tp_order: limit_post_only` afecta solo a TP1/TP2. Un
   rechazo por cruce permite un único reenvío del mismo precio y cantidad como
   LIMIT reduce-only normal. El reenvío conserva el rol del TP en el bracket;
   puede llenar como taker o quedar pasivo si el mercado se movió. No se convierte
@@ -104,6 +113,13 @@ un libro L2. No observan el volumen delante, las cancelaciones ni el FIFO real;
 una modificación puede perder prioridad en la cola del simulador. Ni siquiera
 `cross` calibra la probabilidad de fill, la selección adversa o la latencia real.
 Si la estrategia solo gana con `touch`, no se considera confiable.
+
+En NautilusTrader 1.231.0 la cola de comandos usa `heappush` al insertar y
+`pop(0)` al extraer. Una cancelación con más latencia que un envío puede
+bloquear un stop de reemplazo. El CLI rechaza cualquier diferencia entre
+`--insert-latency-ms` y `--cancel-latency-ms` en estrategias maker (exit 2);
+`--latency-ms` sigue disponible. Esto no parchea Nautilus ni modela la cola
+real del exchange.
 
 ## Carriles y consecuencias
 

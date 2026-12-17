@@ -325,7 +325,7 @@ class YAMLSignalStrategy(Strategy):
         self._maker_replay_stopped = False
         self._limit_entry_stats = LimitEntryStats()
         self._tp_post_only_fallbacks = 0
-        self._limit_pending_bracket_growth: dict[Any, Any] = {}
+        self._limit_pending_bracket_totals: dict[Any, Any] = {}
         self._pending_native_exit: Optional[dict] = None
         self._native_submitted_client_ids: set[str] = set()
         self._fresh_order_roles: dict[str, str] = {}
@@ -2181,6 +2181,18 @@ class YAMLSignalStrategy(Strategy):
                 price, limit_plan[0].entry_offset_bps, instrument.price_increment.as_decimal(),
                 buy=side == OrderSide.BUY,
             )
+            if (
+                not rounded.is_finite() or rounded <= 0
+                or (instrument.min_price is not None and rounded < instrument.min_price.as_decimal())
+                or (instrument.max_price is not None and rounded > instrument.max_price.as_decimal())
+            ):
+                self._limit_entry_stats.invalid_price_rejected += 1
+                logger.warning(
+                    "[maker][%s] LIMIT entry rejected: tick-rounded price %s is outside the instrument price range",
+                    sig.strategy_name, rounded,
+                )
+                self._rollback_tentative_native_entry()
+                return False
             if sig.stop_loss is not None:
                 stop = Decimal(str(sig.stop_loss))
                 buy = side == OrderSide.BUY
@@ -2202,13 +2214,6 @@ class YAMLSignalStrategy(Strategy):
                     )
                     self._rollback_tentative_native_entry()
                     return False
-            if (
-                rounded <= 0
-                or (instrument.min_price is not None and rounded < instrument.min_price.as_decimal())
-                or (instrument.max_price is not None and rounded > instrument.max_price.as_decimal())
-            ):
-                self._rollback_tentative_native_entry()
-                return False
             limit_px = instrument.make_price(rounded)
         entry_notional = qty_float * (price if limit_px is None else float(limit_px))
         # G5 fix: require a small buffer ABOVE the raw min_notional (see
@@ -2524,9 +2529,20 @@ class YAMLSignalStrategy(Strategy):
         cid = event.client_order_id
         if entry is not None and entry.cancel_requested and entry.order.client_order_id == cid:
             self._cancel_limit_entry()
-        pending_growth = self._limit_pending_bracket_growth.pop(cid, None)
-        if pending_growth is not None and cid in (self._bracket_sl_id, self._bracket_tp1_id, self._bracket_tp2_id):
-            self._grow_protective_leg(cid, pending_growth)
+        self._apply_pending_protective_resize(cid)
+
+    def on_order_updated(self, event: Any) -> None:
+        self._apply_pending_protective_resize(event.client_order_id)
+
+    def _apply_pending_protective_resize(self, cid) -> None:
+        pending = getattr(self, "_limit_pending_bracket_totals", None)
+        if not pending or cid not in pending:
+            return
+        total_qty = pending.pop(cid)
+        if cid in (self._bracket_sl_id, self._bracket_tp1_id, self._bracket_tp2_id):
+            order = self.cache.order(cid)
+            if order is not None and not order.is_closed:
+                self._set_protective_leg_total(order, total_qty)
 
     def _finish_limit_entry(self, entry: LimitEntry) -> None:
         self._limit_entry = None
@@ -2842,7 +2858,7 @@ class YAMLSignalStrategy(Strategy):
         self._native_bracket_exits = True
 
     def _grow_protective_leg(self, cid, leaves_qty) -> bool:
-        """Amend in place without a cancel/replacement gap or duplicate coverage.
+        """Amend in place without a replacement gap; cancel a zero-size leg.
 
         Replay 1.231.0 changes total quantity, not leaves quantity. The venue
         may reset LIMIT queue priority; no priority preservation is assumed.
@@ -2852,15 +2868,24 @@ class YAMLSignalStrategy(Strategy):
         order = self.cache.order(cid)
         if order is None or order.is_closed:
             return False
-        if order.venue_order_id is None:
-            # Insert latency may exceed update latency. The matching engine
-            # cannot amend a leg it has not accepted; retain the latest size.
-            self._limit_pending_bracket_growth[cid] = leaves_qty
-            return True
-        total_qty = self._safe_native_quantity(float(order.filled_qty) + float(leaves_qty))
-        if total_qty is not None and total_qty != order.quantity:
-            self.modify_order(order, quantity=total_qty)
+        total_qty = (self._safe_native_quantity(float(order.filled_qty) + float(leaves_qty))
+                     if leaves_qty else order.filled_qty)
+        if total_qty is not None:
+            self._set_protective_leg_total(order, total_qty)
         return True
+
+    def _set_protective_leg_total(self, order, total_qty) -> None:
+        if order.venue_order_id is None or order.is_pending_update or order.is_pending_cancel:
+            # Persist the total at sizing time. Any fill before the command is
+            # acknowledged consumes this allocation; it must not increase it.
+            self._limit_pending_bracket_totals[order.client_order_id] = total_qty
+        elif total_qty <= order.filled_qty:
+            self._cancel_routine_bracket_order(order)
+        elif total_qty != order.quantity:
+            self.modify_order(order, quantity=total_qty)
+
+    def _remaining_protective_qty(self, order, total_qty):
+        return self._safe_native_quantity(float(total_qty) - float(order.filled_qty))
 
     def _submit_bracket_tp(
         self, leg: int, side: Any, quantity: Any, price: Any, *, post_only: bool,
@@ -2905,11 +2930,14 @@ class YAMLSignalStrategy(Strategy):
             # Reuse the same native leg slot and tag, not the general exit
             # rejection path (which can clear the leg or flatten the position).
             # A delayed rejection of an old/superseded leg cannot match this ID.
-            growth = self._limit_pending_bracket_growth.pop(cid, None)
+            total_qty = self._limit_pending_bracket_totals.pop(cid, None)
+            qty = (order.quantity if total_qty is None
+                   else self._remaining_protective_qty(order, total_qty))
+            if qty is None:
+                return True  # There is no longer a TP allocation to retry.
             self._tp_post_only_fallbacks += 1
             self._submit_bracket_tp(
-                leg, order.side, growth if growth is not None else order.quantity,
-                order.price, post_only=False, fallback=True,
+                leg, order.side, qty, order.price, post_only=False, fallback=True,
             )
             return True
         return False
@@ -3028,7 +3056,9 @@ class YAMLSignalStrategy(Strategy):
                     closed = float(tp1_order.filled_qty)
                     tp1_qty_val = max((full_qty + closed) * tp1_close_pct / 100.0 - closed, 0.0)
             tp1_qty = None if grow and pos.tp1_hit else self._safe_native_quantity(tp1_qty_val)
-            if tp1_qty is not None and not (grow and self._grow_protective_leg(self._bracket_tp1_id, tp1_qty)):
+            if grow and tp1_qty is None:
+                self._grow_protective_leg(self._bracket_tp1_id, 0)
+            elif tp1_qty is not None and not (grow and self._grow_protective_leg(self._bracket_tp1_id, tp1_qty)):
                 self._submit_bracket_tp(
                     1, exit_side, tp1_qty, inst.make_price(float(tp1_level)), post_only=post_only,
                 )
@@ -3046,7 +3076,9 @@ class YAMLSignalStrategy(Strategy):
             if partial and tp2_level is not None:
                 _tp1_submitted_qty = float(tp1_qty) if tp1_qty is not None else 0.0
                 tp2_qty = self._safe_native_quantity(max(full_qty - _tp1_submitted_qty, 0.0))
-                if tp2_qty is not None and not (grow and self._grow_protective_leg(self._bracket_tp2_id, tp2_qty)):
+                if grow and tp2_qty is None:
+                    self._grow_protective_leg(self._bracket_tp2_id, 0)
+                elif tp2_qty is not None and not (grow and self._grow_protective_leg(self._bracket_tp2_id, tp2_qty)):
                     self._submit_bracket_tp(
                         2, exit_side, tp2_qty, inst.make_price(float(tp2_level)), post_only=post_only,
                     )
@@ -3310,17 +3342,7 @@ class YAMLSignalStrategy(Strategy):
                 # is delivered asynchronously and must be suppressed by
                 # on_order_canceled/on_order_expired, not routed into
                 # _handle_exit_rejection's retry/refund machinery.
-                if not hasattr(self, "_native_routine_cancel_ids"):
-                    self._native_routine_cancel_ids = set()
-                self._native_routine_cancel_ids.add(str(cid))
-                try:
-                    self.cancel_order(order)
-                except Exception as exc:
-                    # The cancel never reached the venue, so no OrderCanceled/
-                    # OrderExpired event will arrive to discard this cid — drop it
-                    # now so the routine-cancel set cannot leak on a cancel failure.
-                    self._native_routine_cancel_ids.discard(str(cid))
-                    logger.warning("[native][bracket] cancel %s failed: %s", cid, exc)
+                if not self._cancel_routine_bracket_order(order):
                     _failed.add(_attr)
         _live = self._live_native_brackets_active()
         for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
@@ -3338,6 +3360,19 @@ class YAMLSignalStrategy(Strategy):
                 continue  # unknown state: keep the id (fail closed)
             if _o is not None and _o.is_closed:
                 setattr(self, _attr, None)  # live: clear only once observed terminal
+
+    def _cancel_routine_bracket_order(self, order: Any) -> bool:
+        cid = str(order.client_order_id)
+        if not hasattr(self, "_native_routine_cancel_ids"):
+            self._native_routine_cancel_ids = set()
+        self._native_routine_cancel_ids.add(cid)
+        try:
+            self.cancel_order(order)
+        except Exception as exc:
+            self._native_routine_cancel_ids.discard(cid)
+            logger.warning("[native][bracket] cancel %s failed: %s", cid, exc)
+            return False
+        return True
 
     def has_open_protective_orders(self) -> bool:
         """Live T6: True while any reduce-only order for the instrument is open."""
@@ -3858,16 +3893,11 @@ class YAMLSignalStrategy(Strategy):
             if limit_entry is None:
                 self._aggregate_native_entry_fill(fill)
             else:
-                prior_qty = self._native_live_open_quantity(self._native_open_trade) or 0.0
                 self._aggregate_native_entry_fill(fill, maker=True)
                 self._native_open_trade["_limit_entry_growth"] = True
                 pos = self._current_position
                 if pos is not None:
                     pos.entry_price = self._native_float(self._native_open_trade["entry_price"])
-                pending = self._pending_native_exit
-                if self._native_bracket_exits and (pending is None or pending.get("source") == "bracket_fill"):
-                    remaining = prior_qty + self._native_float(fill["quantity"])
-                    self._submit_protective_orders(fill, intended_qty=remaining, grow=True)
         elif self._native_open_trade is not None:
             # C1 hardening (position-identity guard): apply this exit fill ONLY to the
             # trade it belongs to. A stale async fill from a PRIOR position (same-bar
@@ -4355,6 +4385,9 @@ class YAMLSignalStrategy(Strategy):
             # Nautilus delivers PositionChanged immediately after its OrderFilled.
             # Use that fill's identity, not a comparison against accumulated size.
             trade["remaining_quantity"] = position["quantity"]
+            pending = self._pending_native_exit
+            if self._native_bracket_exits and (pending is None or pending.get("source") == "bracket_fill"):
+                self._submit_protective_orders({}, intended_qty=self._native_float(position["quantity"]), grow=True)
             return
         if trade.get("exit_fill_quantity") is not None and self._pending_native_exit_reason is not None:
             pending = self._pending_native_exit or {}
@@ -4366,10 +4399,12 @@ class YAMLSignalStrategy(Strategy):
             self._record_native_partial_close(position)
             if (
                 trade.get("limit_entry") and pending.get("close_pct") == 100.0
-                and self._native_open_trade is not trade
+                and (self._native_open_trade is not trade
+                     or (pending.get("source") == "bracket_fill" and pending.get("reason") in _SL_TERMINAL_REASONS))
             ):
                 if pending.get("source") == "bracket_fill":
-                    # The leg finished before its growth amend could land.
+                    # A stop slice changes the TP split even if the SL remains
+                    # open. A terminal leg can also beat its queued growth amend.
                     self._submit_protective_orders(
                         {}, intended_qty=self._native_float(position.get("quantity")), grow=True,
                     )
@@ -4975,7 +5010,7 @@ class YAMLSignalStrategy(Strategy):
             # Nautilus rejects a newly submitted STOP_MARKET if the entry gapped
             # through it. The stop has already been breached: exit reduce-only
             # at the actual market instead of leaving the fill unprotected.
-            self._limit_pending_bracket_growth.pop(client_order_id, None)
+            self._limit_pending_bracket_totals.pop(client_order_id, None)
             self._bracket_sl_id = None
             stop = self._current_position.current_sl
             self._submit_native_exit(ExitSignal("stop_loss", stop), stop, event.ts_event // 1_000_000)
@@ -5000,6 +5035,7 @@ class YAMLSignalStrategy(Strategy):
         the bar-close backstop (``_live_bracket_sl_backstop``).
         """
         cid = getattr(event, "client_order_id", None)
+        self._apply_pending_protective_resize(cid)
         if cid is None or str(cid) != str(getattr(self, "_bracket_sl_id", None)):
             return
         self._bracket_sl_venue_stale = True
@@ -5036,10 +5072,22 @@ class YAMLSignalStrategy(Strategy):
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
         if getattr(self, "_limit_entry", None) is None or not self._limit_entry_terminal(event, "canceled"):
-            growth = getattr(self, "_limit_pending_bracket_growth", None)
-            if growth:
-                growth.pop(client_order_id, None)
+            pending = getattr(self, "_limit_pending_bracket_totals", None)
+            total_qty = pending.pop(client_order_id, None) if pending else None
+            routine = total_qty is not None and str(client_order_id) in self._native_routine_cancel_ids
             self._handle_exit_rejection("canceled", reason, client_order_id=client_order_id)
+            if routine and (self._native_open_trade or {}).get("limit_entry"):
+                # A zero-sized TP was canceling when exposure grew again.
+                # Wait for the terminal ack before restoring that TP slot.
+                for leg, active_cid in ((1, self._bracket_tp1_id), (2, self._bracket_tp2_id)):
+                    if client_order_id == active_cid:
+                        order = self.cache.order(client_order_id)
+                        if order is not None:
+                            qty = self._remaining_protective_qty(order, total_qty)
+                            if qty is not None:
+                                self._submit_bracket_tp(leg, order.side, qty, order.price,
+                                                        post_only=order.is_post_only)
+                        break
 
     def on_order_expired(self, event: Any) -> None:
         """Maneja OrderExpired de Nautilus para órdenes en vuelo (entrada o salida).

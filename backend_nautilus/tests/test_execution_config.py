@@ -57,6 +57,7 @@ def _refusal(lane, strategy_name, feature):
     ("{tp_order: null}", "execution.tp_order must be 'limit' or 'limit_post_only'"),
     *[(f"{{entry_offset_bps: {v}}}", "execution.entry_offset_bps must be a finite number >= 0")
       for v in ("-0.01", ".nan", ".inf", "-.inf", "true", "'1.5'", "null", str(10**400))],
+    ("{entry_offset_bps: 1000.0001}", "execution.entry_offset_bps must be <= 1000"),
     ("{entry_order: limit}", "execution.entry_timeout_seconds is required when execution.entry_order is 'limit'"),
     *[(f"{{entry_order: limit, entry_timeout_seconds: {v}}}", "execution.entry_timeout_seconds must be an integer > 0")
       for v in ("0", "-1", "1.5", "1.0", "true", "'2'", ".inf", "null")],
@@ -100,6 +101,7 @@ def test_replay_cli_refuses_unrepresentable_timeout(tmp_path, monkeypatch, capsy
     ("{}", ("market", 0.0, None, "limit")),
     ("{entry_order: market, entry_offset_bps: 0, tp_order: limit}", ("market", 0.0, None, "limit")),
     ("{entry_order: limit, entry_timeout_seconds: 1}", ("limit", 0.0, 1, "limit")),
+    ("{entry_order: limit, entry_timeout_seconds: 1, entry_offset_bps: 1000}", ("limit", 1000., 1, "limit")),
     ("{entry_order: limit, entry_timeout_seconds: 18446744073}", ("limit", 0.0, 18446744073, "limit")),
     ("{entry_order: limit, entry_offset_bps: 1.25, entry_timeout_seconds: 60, tp_order: limit_post_only}",
      ("limit", 1.25, 60, "limit_post_only")),

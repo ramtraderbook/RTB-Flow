@@ -317,9 +317,10 @@ tick-rounded LIMIT passive for a meaningful maker experiment. This does not
 guarantee acceptance or a fill. With a configured stop-loss, the tick-rounded
 LIMIT must be strictly above it for LONG or below it for SHORT. Native brackets
 also require strict separation from the instrument-quantized STOP_MARKET trigger.
-Legacy bar-close exits use only the raw stop. An invalid price/stop relation
-or a deadline outside the native clock range is warned
-and skipped before submission; neither consumes a daily slot or cooldown.
+The offset is capped at 1,000 bps (10%). A non-positive or out-of-range
+tick-rounded LIMIT, an invalid price/stop relation, or a deadline outside the
+native clock range is warned and skipped before submission. None consumes a
+daily slot or cooldown.
 
 - **`cross`**: a resting order does not fill on a mere touch
   (`prob_fill_on_limit=0`). NautilusTrader 1.231.0 also uses its simulated
@@ -336,6 +337,14 @@ cannot refill an order's remainder. The L1 model can conservatively treat repeat
 quotes at the same price and size as already consumed; it does not infer a fresh
 queue from each print. This feed is specific to the fresh Replay CLI; a bare
 programmatic `BacktestConfig` does not enable maker matching.
+
+For either maker opt-in, `--insert-latency-ms` and `--cancel-latency-ms` must
+match. The CLI exits 2 before creating output if they differ: in NautilusTrader
+1.231.0, a delayed cancel can block a replacement stop in the venue command
+queue. Use `--latency-ms` for common latency. At end of tape, the runner lets
+the stop-time close and cancellations settle with no extra trade or quote. The
+tagged EOF close remains unscored and a cycle that cannot reconcile still
+refuses export.
 
 Run both on the **same YAML, data, dates, fees and latency**. For example, with
 a maker-enabled YAML named `mi_estrategia_long` (use the Nautilus venv):
@@ -543,6 +552,7 @@ For a maker-enabled Replay, `metrics.json` includes:
   later filled completely), `cancelled_on_timeout` (venue-confirmed
   cancellation, including partial remainders), `post_only_rejected`, and
   `ignored_signals_while_resting`. Pre-submission counters
+  `invalid_price_rejected` (non-positive or outside instrument bounds),
   `invalid_stop_rejected` and `timeout_overflow_rejected` count LIMIT candidates,
   not venue-rejected orders. Order counts are not mutually exclusive.
 - `limit_execution` (LIMIT entry or post-only TP): `maker_fill_count`,

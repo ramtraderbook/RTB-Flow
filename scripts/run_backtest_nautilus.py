@@ -468,13 +468,15 @@ NOTE: Must be run with .venv-nautilus Python:
         "--insert-latency-ms",
         type=float,
         default=0.0,
-        help="Extra latency (ms) added specifically to order submissions, on top of --latency-ms. Default 0.0.",
+        help="Extra latency (ms) added to submissions, on top of --latency-ms. Default 0.0. "
+             "Maker replay requires the same value as --cancel-latency-ms.",
     )
     parser.add_argument(
         "--cancel-latency-ms",
         type=float,
         default=0.0,
-        help="Extra latency (ms) added specifically to order cancellations, on top of --latency-ms. Default 0.0.",
+        help="Extra latency (ms) added to cancellations, on top of --latency-ms. Default 0.0. "
+             "Maker replay requires the same value as --insert-latency-ms.",
     )
     parser.add_argument(
         "--prob-fill-on-limit",
@@ -2516,7 +2518,7 @@ def _synthetic_close_aggressor_side(open_trade: dict, aggressor_side_enum):
     return aggressor_side_enum.BUYER
 
 
-def _finish_replay(engine, strat, instrument, last_tick_price, last_tick_ts_ns, *, maker_enabled):
+def _finish_replay(engine, strat, instrument, last_tick_price, last_tick_ts_ns, *, maker_enabled, latency_args):
     """Stop maker replay on the real tape; retain the historical MARKET smoke close."""
     # The stop-time lifecycle cancels and reconciles maker orders without
     # exposing resting orders to a fabricated trade.
@@ -2548,6 +2550,29 @@ def _finish_replay(engine, strat, instrument, last_tick_price, last_tick_ts_ns, 
             engine.sort_data()
             engine.run(streaming=True)
             engine.clear_data()
+
+    if maker_enabled:
+        from backend_nautilus.backtest.latency import latency_nanos_from_ms
+        from backend_nautilus.signals.execution_config import MAX_CLOCK_NS
+
+        latency = latency_nanos_from_ms(
+            base_ms=latency_args.latency_ms, insert_ms=latency_args.insert_latency_ms,
+            cancel_ms=latency_args.cancel_latency_ms,
+        )
+        if latency is not None and engine.kernel.trader.is_running:
+            # Run the existing stop hook at tape time so the EOF close retains
+            # its unscored ledger semantics. Nautilus 1.231.0 settles venues in
+            # an empty streaming batch. Stop market-data timers first so the
+            # extra settlement interval cannot publish bars or run strategies.
+            delay_ns = latency["base_latency_nanos"] + max(
+                latency["insert_latency_nanos"], latency["cancel_latency_nanos"],
+            )
+            settle_ns = engine.kernel.clock.timestamp_ns() + delay_ns
+            if settle_ns > MAX_CLOCK_NS:
+                raise RuntimeError("Maker EOF latency exceeds the simulation clock range")
+            engine.kernel.trader.stop()
+            engine.kernel.data_engine.stop()
+            engine.run(start=settle_ns, end=settle_ns, streaming=True)
 
     # Finalize the Nautilus engine exactly once after all streaming batches.
     engine.end()
@@ -2804,6 +2829,15 @@ def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes, m
 def _resolve_limit_fill_rule(args, strategies) -> str | None:
     if not any(strategy.execution.uses_maker_execution for strategy in strategies):
         return None
+
+    # NautilusTrader 1.231.0 inserts into a heap but drains with pop(0);
+    # asymmetric cancels can block a replacement stop behind a future command.
+    if args.insert_latency_ms != args.cancel_latency_ms:
+        print(
+            "Error: maker execution requires equal --insert-latency-ms and --cancel-latency-ms.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     rule = args.limit_fill_rule or "cross"
     probability = 0.0 if rule == "cross" else 1.0
@@ -3786,7 +3820,7 @@ def main() -> None:
 
     _finish_replay(
         engine, strat, instrument, last_tick_price, last_tick_ts_ns,
-        maker_enabled=limit_fill_rule is not None,
+        maker_enabled=limit_fill_rule is not None, latency_args=args,
     )
     if strat._sim is not None:
         all_trades = [t.to_dict() for t in strat._sim.trade_history]
