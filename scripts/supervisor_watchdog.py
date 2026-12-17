@@ -32,6 +32,7 @@ import io
 import json
 import logging
 import logging.handlers
+import math
 import os
 import subprocess
 import sys
@@ -530,6 +531,22 @@ def _clear_foreign_supervisor_ref(probed_pid: int) -> str:
 
 # ── Lanzamiento desacoplado ──────────────────────────────────────────────────
 _SPLIT_ENV_NAMES = ("RTB_DB_PATH", "RTB_DATA_RESEARCH_INPUTS", "RTB_DATA_AI_INPUTS", "RTB_DATA_ALLOWED_NETWORKS")
+SPLIT_L2_CAP_ENV = "DEPTH_L2_RAW_MAX_GB"
+_DEFAULT_SPLIT_L2_CAP = "400"  # same default as start_data_split.cmd, in GiB
+
+
+def split_l2_cap(raw: object) -> str:
+    """Normalize the split cap using the recorder's finite, nonnegative float rule."""
+    if isinstance(raw, str):
+        try:
+            cap = float(raw)
+            if math.isfinite(cap) and cap >= 0:
+                return "0" if cap == 0 else repr(cap).removesuffix(".0")
+        except ValueError:
+            pass
+    if raw is not None:
+        logger.warning("Invalid %s for split Data; using %s GiB", SPLIT_L2_CAP_ENV, _DEFAULT_SPLIT_L2_CAP)
+    return _DEFAULT_SPLIT_L2_CAP
 
 
 def _spawn_supervisor(split: bool = False, split_environment: object = None) -> subprocess.Popen:
@@ -551,6 +568,9 @@ def _spawn_supervisor(split: bool = False, split_environment: object = None) -> 
             env.pop(name, None)
             if isinstance(saved.get(name), str):
                 env[name] = saved[name]
+        # A pre-upgrade split state may not have a saved cap. Never fall back
+        # to the lower generic recorder default merely because the launcher was bypassed.
+        env[SPLIT_L2_CAP_ENV] = split_l2_cap(saved.get(SPLIT_L2_CAP_ENV, env.get(SPLIT_L2_CAP_ENV)))
         extra['env'] = env
     return subprocess.Popen(
         [sys.executable, str(SUPERVISOR_PY), "start"] + (["--split"] if split else []),

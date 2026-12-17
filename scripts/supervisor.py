@@ -43,8 +43,10 @@ from typing import Literal
 
 try:
     from scripts.recorder_status import uninitialized_recorder_status
+    from scripts.supervisor_watchdog import SPLIT_L2_CAP_ENV, split_l2_cap
 except ModuleNotFoundError:  # Ejecución directa: python scripts/<comando>.py
     from recorder_status import uninitialized_recorder_status
+    from supervisor_watchdog import SPLIT_L2_CAP_ENV, split_l2_cap
 
 # ── Forzar UTF-8 en stdout/stderr (Windows) ────────────────────────────────
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
@@ -2540,11 +2542,15 @@ def _start_uvicorn(
     child_env = os.environ.copy()
     if state is not None and state.get("split_mode") is True:
         child_env["RTB_LAB_EXTERNAL"] = "1"
-        saved = state.get("split_environment", {})
-        if isinstance(saved, dict):
-            for name in _SPLIT_ENV_NAMES:
-                if isinstance(saved.get(name), str):
-                    child_env[name] = saved[name]
+        saved = state.get("split_environment")
+        if not isinstance(saved, dict):
+            saved = {}
+        for name in _SPLIT_ENV_NAMES:
+            if isinstance(saved.get(name), str):
+                child_env[name] = saved[name]
+        child_env[SPLIT_L2_CAP_ENV] = split_l2_cap(
+            saved.get(SPLIT_L2_CAP_ENV, child_env.get(SPLIT_L2_CAP_ENV)),
+        )
     child_env["RTB_BACKEND_INSTANCE_TOKEN"] = instance_token
     child_env["RTB_BACKEND_STOP_TOKEN"] = coop_token
     # CS-02b: el hijo es el wrapper cooperativo (mismo cwd/app-dir/host/port;
@@ -4557,7 +4563,9 @@ _SPLIT_ENV_NAMES = ("RTB_DB_PATH", "RTB_DATA_RESEARCH_INPUTS", "RTB_DATA_AI_INPU
 
 def _record_split_environment(state: dict, split: bool) -> None:
     if split:
-        state["split_environment"] = {name: os.environ[name] for name in _SPLIT_ENV_NAMES if name in os.environ}
+        saved = {name: os.environ[name] for name in _SPLIT_ENV_NAMES if name in os.environ}
+        saved[SPLIT_L2_CAP_ENV] = split_l2_cap(os.environ.get(SPLIT_L2_CAP_ENV))
+        state["split_environment"] = saved
     else:
         state.pop("split_environment", None)
 

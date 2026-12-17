@@ -152,7 +152,7 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   revisarlos y borrarlos/mergearlos a mano. (`DepthHFRecorder` conserva su propio patrón
   de sidecar, sin cambios.)
 - **Retención (por PESO, automática):** el recorder se auto-enforcea un **size-cap**
-  (`max_gb`, default 90 GB — bajo un presupuesto de ~100 GB) desde su timer periódico
+  (`max_gb`, default genérico de 90 GiB) desde su timer periódico
   (~1x/h): borra los días más viejos (`diff/` + `checkpoint/`, archivos planos legacy Y
   shard day-dirs, orden oldest-first cruzando ambos layouts; los day-dirs vaciados se
   eliminan) hasta bajar del cap, con un **piso de 2 días** (nunca toca el día en escritura). Preferido sobre por-fecha para
@@ -160,10 +160,22 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   `max_gb=0` desactiva. `retention_days` YA NO purga solo — quedó como cutoff por defecto
   de `delete_before()` para limpiezas manuales por fecha (el endpoint `/clean` exige
   `?before`; nada lo llama en loop).
-  **Visibilidad:** la medición es el TOTAL en disco (toda la historia, no un contador de
-  sesión — sobrevive reinicios, no crece infinito). Se ve en la línea `[STATUS]` del
-  supervisor (`X.X/90 GB disco`), con un WARNING al ≥90% del cap, un milestone cada 10 GB
-  en `backend.log`, y `disk_total_gb`/`last_size_cap`/`last_size_cap_error` en `get_status`.
+  **Data split en vivo:** si `DEPTH_L2_RAW_MAX_GB` no está definida en el entorno de
+  proceso, el tope es 400 GiB desde el primer arranque, tanto con `scripts\start_data_split.cmd`
+  como con `python scripts/supervisor.py start --split`. No se lee `.env`. El campo
+  conserva el nombre `max_gb`, pero la unidad es GiB (1 GiB = 1024³ bytes).
+  La purga automática sigue habilitada con 400. Los overrides numéricos finitos y no
+  negativos (incluidas fracciones y `0`) se guardan normalizados en `split_environment`
+  y conservan su efecto al reiniciar el backend o cuando el watchdog relanza Data.
+  Un valor inválido se reemplaza por 400 GiB, sin guardar el texto original. Si un
+  estado split anterior no tiene el tope guardado, el watchdog toma un override válido
+  de su entorno o usa 400 GiB en vez de volver a 90 GiB silenciosamente. El arranque
+  manual recomendado es el próximo reinicio controlado con el launcher; no hay recarga
+  en caliente ni purga manual. Ver [capacidad y comprobación](OPERATIONS_RUNBOOK.md#data-y-data-ui).
+  **Visibilidad:** la medición es el TOTAL del recorder en disco (no un contador de
+  sesión). Se ve en la línea `[STATUS]` del supervisor (`X.X/<cap> GB disco`, etiqueta
+  histórica), con un WARNING al ≥90% del cap y un milestone cada 10 GiB en `backend.log`.
+  `get_status` expone `config.max_gb`, `disk_total_gb`, `last_size_cap` y `last_size_cap_error`.
 - **Fuera de alcance (este slice):** queue-position/por-orden (no se modelan IDs de
   orden individuales), y cualquier consumidor (replay/detector/Nautilus) — solo captura.
 - **⚠️ Rollback tras el layout SHARDED:** un binario PRE-shard no lee los day-dirs
@@ -583,9 +595,10 @@ máquina sin watchdog).
 el usuario que instala (`LogonType=InteractiveToken`, `RunLevel=LeastPrivilege`).
 Bajo SYSTEM (lo que había antes): (a) el python per-user es a menudo inaccesible bajo
 SYSTEM → el task falla ANTES de loguear y el guardián nunca guarda; (b) el supervisor
-spawneado perdería los overrides **env-de-proceso** del operador (`DEPTH_L2_RAW_*`,
-`BACKEND_STARTUP_WAIT_S`/`BACKEND_COLD_START_WAIT_S` — p.ej. el disk-cap volvería al
-default 90 GB); (c) un `supervisor.py stop` sin elevar no puede matar un proceso de
+spawneado podría perder overrides **env-de-proceso** del operador que no se guardan
+(p. ej. `DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S` y `BACKEND_STARTUP_WAIT_S`/`BACKEND_COLD_START_WAIT_S`).
+El tope L2 se restaura en split como se describe arriba; fuera de split, sin override,
+rige el default genérico de 90 GiB. (c) un `supervisor.py stop` sin elevar no puede matar un proceso de
 SYSTEM → el operador pierde el control de stop. Con InteractiveToken el stack corre
 exactamente como un `supervisor.py start` manual. **Trade-off**: el task solo corre
 mientras ese usuario tiene **sesión iniciada** — aceptable para una laptop/VPS de

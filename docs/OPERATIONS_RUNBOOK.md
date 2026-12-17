@@ -27,6 +27,18 @@ python scripts\supervisor.py stop
 
 `scripts\start_data_split.cmd` inicia automáticamente el nodo de indicadores (`scripts\start_indicator_node.cmd`) si aún no está corriendo. Para reiniciar Data, detener y volver a lanzar `scripts\start_data_split.cmd`; planificar el corte de captura. El supervisor arranca la UI Data una vez; no la reinicia automáticamente si cae. Estado y log de la UI: `status` y `logs/frontend.log`.
 
+**Capacidad L2 cruda:** en el próximo reinicio controlado de Data con `scripts\start_data_split.cmd`,
+el tope automático del recorder en vivo será **400 GiB** si `DEPTH_L2_RAW_MAX_GB` no está definida
+en el entorno de proceso o su valor es inválido. El mismo default aplica al arranque directo
+`python scripts/supervisor.py start --split`. Data guarda el valor validado para el watchdog:
+se conservan los overrides válidos, incluidas las fracciones y `0` (desactiva la purga automática).
+Si un estado split antiguo no tiene el tope guardado, el watchdog usa su override de proceso válido
+o 400 GiB. El default genérico (por ejemplo, un arranque no split sin override) sigue siendo 90 GiB.
+La configuración no se recarga en caliente ni requiere una purga manual. Antes del corte, confirmar
+que el volumen de grabación puede alojar hasta 400 GiB de L2 más margen para escritura y otros datos
+del volumen: el tope no reserva espacio ni limita el uso total del disco. Tras el arranque, comprobar
+`config.max_gb` con `GET /api/recorder/depth-l2-raw/status` cuando el recorder esté inicializado.
+
 ## Lab y Lab UI
 
 ```cmd
