@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
@@ -14,6 +15,30 @@ from scripts import run_backtest_nautilus as cli
 
 _DAY = "2026-10-05"
 _WARNING = "WARNING: CryptoHFTData is research/backtest only; fidelity not certified; not promotion evidence."
+
+
+def _loggers():
+    root = logging.getLogger()
+    return [root, *(logger for logger in root.manager.loggerDict.values()
+                    if isinstance(logger, logging.Logger))]
+
+
+def _run_cli():
+    # Lazy imports can install app handlers on capsys's streams. Undo the CLI's
+    # logging changes in the call phase, before pytest switches captures.
+    before = {logger: (tuple(logger.handlers), logger.level, logger.propagate)
+              for logger in _loggers()}
+    try:
+        cli.main()
+    finally:
+        for logger in _loggers():
+            handlers, level, propagate = before.get(logger, ((), logging.NOTSET, True))
+            for handler in tuple(logger.handlers):
+                if handler not in handlers:
+                    logger.removeHandler(handler)
+                    handler.close()
+            logger.setLevel(level)
+            logger.propagate = propagate
 
 
 @pytest.mark.parametrize("label", [None, "live", "cryptohftdata"])
@@ -80,7 +105,7 @@ take_profit: {type: rr_ratio, value: 2.0}
 
     monkeypatch.setattr(pd, "read_parquet", read_ticks)
     monkeypatch.setattr(engine_runner, "iter_raw_l2_engine_batches", raw_batches)
-    cli.main()
+    _run_cli()
 
     root = {None: agg_root, "live": live, "cryptohftdata": historical}[label]
     expected_root = root if label is None else root.resolve()
@@ -168,7 +193,7 @@ def test_replay_rejects_output_under_either_raw_provider(provider_path, monkeypa
     ])
     try:
         with pytest.raises(SystemExit) as exc:
-            cli.main()
+            _run_cli()
         assert exc.value.code == 2
         stdout, stderr = capsys.readouterr()
         assert stdout == ""
