@@ -9,6 +9,8 @@ from enum import Enum
 from datetime import datetime
 from weakref import WeakValueDictionary
 
+from backend_nautilus.signals.execution_config import ExecutionConfig
+
 
 class BacktestInvalidStrategyError(Exception):
     """La estrategia referencia un módulo que no está activo en el modo de backtest dado.
@@ -172,6 +174,7 @@ class Strategy:
     tags: List[str] = field(default_factory=list)
     exit_config: Optional[ExitConfig] = None
     macro_entry_gate_enabled: bool = True
+    execution: ExecutionConfig = field(default_factory=ExecutionConfig, repr=False)
 
     def _macro_entry_gate_is_admitted(self) -> bool:
         return _ADMITTED_MACRO_STRATEGIES.get(id(self)) is self

@@ -29,7 +29,6 @@ from nautilus_trader.test_kit.stubs.execution import TestExecStubs
 
 from backend_nautilus.campaign import evidence_signing
 from backend_nautilus.live.execution_gate import ExecutionGate
-from backend_nautilus.signals import strategy_loader
 from scripts import run_live_nautilus as live
 
 
@@ -106,10 +105,8 @@ def test_futures_provider_and_shim_scope(exchange, monkeypatch):
 def test_bad_btc_refused_before_node(exchange, monkeypatch, capsys, lane, host, bad_status):
     from nautilus_trader.live import node
     exchange.status = bad_status
-    monkeypatch.setattr(sys, 'argv', ['run_live_nautilus.py', '--strategy', 'fixture', *lane])
+    monkeypatch.setattr(sys, 'argv', ['run_live_nautilus.py', '--strategy', 'momentum_long', *lane])
     monkeypatch.setattr(live, '_load_dotenv', lambda *_: None)
-    monkeypatch.setattr(live, '_find_strategy_file', lambda *_: 'fixture.yaml')
-    monkeypatch.setattr(strategy_loader, 'load_loaded_strategy', lambda *_: NS(sha256='fixture', strategies=[]))
     for name in ('_reject_replay_only_depth_live', '_check_live_feed_coverage',
                  '_check_latency_receipt', '_check_robustness_receipt'):
         monkeypatch.setattr(live, name, lambda *a, **k: None)
@@ -231,11 +228,9 @@ def test_market_data_message(caplog):
 
 def test_mainnet_gate_still_blocks_after_trading_precheck(exchange, monkeypatch, caplog):
     from nautilus_trader.live import node
-    monkeypatch.setattr(sys, 'argv', ['run_live_nautilus.py', '--strategy', 'fixture', '--real',
+    monkeypatch.setattr(sys, 'argv', ['run_live_nautilus.py', '--strategy', 'momentum_long', '--real',
                                      '--session-id', 'contract-probe'])
     monkeypatch.setattr(live, '_load_dotenv', lambda *_: None)
-    monkeypatch.setattr(live, '_find_strategy_file', lambda *_: 'fixture.yaml')
-    monkeypatch.setattr(strategy_loader, 'load_loaded_strategy', lambda *_: NS(sha256='fixture', strategies=[]))
     for name in ('_reject_replay_only_depth_live', '_check_live_feed_coverage',
                  '_check_latency_receipt', '_check_robustness_receipt'):
         monkeypatch.setattr(live, name, lambda *a, **k: None)

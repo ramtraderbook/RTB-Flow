@@ -13,10 +13,10 @@ mirroring ``backend_nautilus/backtest/latency.py``.
 
 Default OFF: both knobs unset (``None``) -> ``fill_model_kwargs_from_probs``
 returns ``None`` -> the caller attaches NO ``FillModel`` -> bit-identical to
-today's behavior (goldens/determinism untouched). This is a stress-only
-diagnostic (mirrors the ``--slippage-pct``/latency-sweep pattern), never a
-promotion credential -- a real trade-through matching-engine fork is out of
-scope (would require forking nautilus_trader's matching engine).
+today's behavior (goldens/determinism untouched). The maker replay's
+``cross`` rule passes a zero touch probability and enables venue liquidity
+consumption and queue tracking. Those use the replay feed, not the real
+order book: neither the rule nor the opt-in stress knobs certify real fills.
 """
 
 from __future__ import annotations

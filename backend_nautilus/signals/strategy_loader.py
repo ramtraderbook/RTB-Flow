@@ -9,6 +9,7 @@ from typing import Dict, List, Mapping, Optional
 
 import yaml
 
+from backend_nautilus.signals.execution_config import parse_execution_config
 from backend_nautilus.signals.models import (
     ExitCondition,
     ExitConfig,
@@ -243,6 +244,12 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
 
     # Shape precheck (fail-closed) ANTES de construir cualquier config.
     precheck_raw_strategy_shapes(data, strategy_name)
+    execution_kwargs = {}
+    if "execution" in data:
+        try:
+            execution_kwargs["execution"] = parse_execution_config(data["execution"])
+        except ValueError as exc:
+            raise StrategyValidationError(f"Strategy '{strategy_name}': {exc}") from exc
 
     # ── Parsear required_conditions ───────────────────────────────────────────
     # Nuevo formato: required_conditions
@@ -391,6 +398,7 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
         tags=data.get("tags", []),
         exit_config=exit_config,
         macro_entry_gate_enabled=data.get("macro_entry_gate_enabled", True),
+        **execution_kwargs,
     )
 
     # Unvalidated — caller runs validate_and_normalize_strategy().

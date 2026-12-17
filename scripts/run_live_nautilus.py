@@ -5112,6 +5112,10 @@ def main() -> None:
     # `_check_live_feed_coverage`'s docstring for the required-vs-optional
     # policy.
     _loaded_strategy_path = _find_strategy_file(args.strategies_dir, args.strategy)
+    from backend_nautilus.signals.execution_config import (
+        MakerExecutionUnsupportedError,
+        require_replay_for_maker_execution,
+    )
     from backend_nautilus.signals.strategy_loader import load_loaded_strategy
     from backend_nautilus.signals.strategy_validator import StrategyValidationError
     try:
@@ -5121,6 +5125,11 @@ def main() -> None:
             f"ERROR: strategy '{args.strategy}' is invalid and cannot be launched live: {exc}.",
             file=sys.stderr,
         )
+        sys.exit(2)
+    try:
+        require_replay_for_maker_execution(loaded_strategy.strategies.values(), lane="Live execution")
+    except MakerExecutionUnsupportedError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
     args.strategy_yaml_sha256 = loaded_strategy.sha256
     _reject_replay_only_depth_live(loaded_strategy)

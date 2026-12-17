@@ -289,8 +289,9 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
 | `--latency-ms N` | `0.0` | Base network latency (ms) on the replay venue (recv→send). `0` = optimistic zero-latency baseline (current behavior). Opt-in only; applies to the fresh replay venue, **never** to the Cribado cache. Try `30`–`80` to gauge how optimistic zero-latency entries are. Recorded in `metrics.json` as `latency_model_ms`. |
 | `--native-bracket-exits` | **On (default)** | **(Option A, now DEFAULT — ADR-0008)** Submit SL/TP1/TP2 as native reduce-only orders to the `SimulatedExchange` so they fill **intrabar in true tick order** (resolving the `same_bar_sl_tp` ambiguity) instead of the 5m bar-close `low→high→close` heuristic. Native OCO/cancel, partial TP1+TP2, condition exits (max_hold/context) and trailing (SL `modify`) all preserved. Kept as an explicit affirm/no-op of the new default. Recorded as `metrics["exit_model"]`. Only affects `nautilus_trade_fill`; **never** the Cribado cache. **Ledger attribution:** when a full-qty **terminal** leg partial-fills across thin slices and a sibling SL then closes the remainder, the ledger SPLITS into two attributed rows (the terminal leg's own `take_profit_1`/`take_profit_2` `is_partial` portion + a `stop_loss` remainder) instead of one merged mislabeled row. This now covers **both** TP1 and TP2 terminal partials (TP2 always closes 100% of the remainder). Money always conserved (per-leg deltas sum to `Position.realized_pnl`); the split only recovers per-reason attribution (win-rate / exit-reason). Condition exits (`max_hold`/`context`) keep their single-row contract. **BACKTEST ONLY** — the LIVE path (paper/testnet/real) is pinned to the legacy bar-close heuristic regardless of this flag or `BacktestConfig.native_bracket_exits`, until the owner explicitly validates native brackets against real paper fills (Default B). |
-| `--legacy-bar-exits` | Off | Escape hatch back to the pre-ADR-0009 default: 5m bar-close `low→high→close` SL/TP heuristic (`bar_close_heuristic`). Use this to reproduce the old baseline behavior. If both `--native-bracket-exits` and `--legacy-bar-exits` are passed, `--legacy-bar-exits` wins (with a warning printed to stderr). |
-| `--maker-fees-pct N` | `0.02` | Maker fee %. Only matters in bracket mode, where a resting TP LIMIT fills MAKER (cheaper) while SL/market fills stay taker — Nautilus charges the actual liquidity side per fill. Consequence: native `total_fees` diverges from the `compat_fixed_slippage` lane **by design** (compat has no maker/taker model), so the full-day compat-vs-native parity test asserts `trade_count` + `win_rate` structurally but treats the `total_fees` divergence as an intended warning, not a failure (`test_native_parity.py`). |
+| `--legacy-bar-exits` | Off | Escape hatch back to the pre-ADR-0009 default: 5m bar-close `low→high→close` SL/TP heuristic (`bar_close_heuristic`). Use this to reproduce the old baseline behavior. If both `--native-bracket-exits` and `--legacy-bar-exits` are passed, `--legacy-bar-exits` wins (with a warning printed to stderr), except that maker execution (LIMIT entry or post-only TP) is rejected (exit 2). |
+| `--limit-fill-rule cross\|touch` | `cross` for maker-enabled YAML | Picks conservative cross or legacy touch matching for the fresh replay venue; ignored for MARKET entry / regular TP YAMLs. |
+| `--maker-fees-pct N` | `0.02` | Maker fee %. Applies to maker fills (e.g. a resting LIMIT entry or TP), while ordinary SL/market fills stay taker — Nautilus charges the actual liquidity side per fill. Consequence: native `total_fees` diverges from the `compat_fixed_slippage` lane **by design** (compat has no maker/taker model), so the full-day compat-vs-native parity test asserts `trade_count` + `win_rate` structurally but treats the `total_fees` divergence as an intended warning, not a failure (`test_native_parity.py`). |
 | `--insert-latency-ms N` | `0.0` | Extra latency on order submissions, on top of `--latency-ms` |
 | `--cancel-latency-ms N` | `0.0` | Extra latency on order cancellations, on top of `--latency-ms` |
 | `--max-ticks` | `0` | Bounds ticks per day for smoke runs; no timing promise |
@@ -301,6 +302,75 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--catalog-dir` | `data/nautilus_catalog/btcusdt` | Applies to `--use-catalog` |
 | `--no-liquidation-halt` | Off (halt is on by default) | Disables the bar-close maintenance-margin liquidation halt (v1, `nautilus_trade_fill` only — see "Liquidation Halt" below). Rollback/debug escape hatch; no-op on non-liquidating runs either way. |
 | `--no-funding-settlement` | Off (funding is on by default when a table is provisioned) | Disables real funding-settlement modeling (v1, `nautilus_trade_fill` only — see "Funding Settlement" below). Rollback/debug escape hatch; no-op on runs with no funding table, no boundary crossed, or a compat/live lane. |
+
+### Maker limit execution (Replay Nautilus only)
+
+Opt in through the strategy's [`execution` block](../manual/MANUAL_YAML.md#execution-opcional).
+A fresh `nautilus_trade_fill` run defaults to **cross** when the YAML uses a
+post-only LIMIT entry or post-only TP. Standard MARKET entry / regular TP YAMLs
+keep the previous venue configuration and do not report a fill rule.
+
+The entry offset still defaults to `0` bps. With zero-spread synthetic quotes,
+bid and ask coincide: a zero-offset LIMIT at that price would take liquidity
+and is normally rejected as post-only. Use a positive offset that leaves the
+tick-rounded LIMIT passive for a meaningful maker experiment. This does not
+guarantee acceptance or a fill. With a configured stop-loss, the tick-rounded
+LIMIT must be strictly above it for LONG or below it for SHORT. Native brackets
+also require strict separation from the instrument-quantized STOP_MARKET trigger.
+The offset is capped at 1,000 bps (10%). A non-positive or out-of-range
+tick-rounded LIMIT, an invalid price/stop relation, or a deadline outside the
+native clock range is warned and skipped before submission. None consumes a
+daily slot or cooldown.
+
+- **`cross`**: a resting order does not fill on a mere touch
+  (`prob_fill_on_limit=0`). NautilusTrader 1.231.0 also uses its simulated
+  queue position. Orders that are immediately marketable (e.g. a regular
+  LIMIT retry after post-only TP rejection) can still fill as taker.
+- **`touch`**: equality is eligible for a passive fill, without simulated queue
+  position. Leave `--prob-fill-on-limit` unset for either run, or set it to the
+  corresponding `0` or `1`. A conflicting value exits with code 2.
+
+Both rules match on a size-bearing synthetic quote immediately before its source
+aggTrade, not on the TradeTick's one-sided book update. TradeTicks still feed the
+strategy and indicators. Both rules consume quote liquidity so a thin quote
+cannot refill an order's remainder. The L1 model can conservatively treat repeated
+quotes at the same price and size as already consumed; it does not infer a fresh
+queue from each print. This feed is specific to the fresh Replay CLI; a bare
+programmatic `BacktestConfig` does not enable maker matching.
+
+For either maker opt-in, `--insert-latency-ms` and `--cancel-latency-ms` must
+match. The CLI exits 2 before creating output if they differ: in NautilusTrader
+1.231.0, a delayed cancel can block a replacement stop in the venue command
+queue. Use `--latency-ms` for common latency. At end of tape, the runner lets
+the stop-time close and cancellations settle with no extra trade or quote. The
+tagged EOF close remains unscored and a cycle that cannot reconcile still
+refuses export.
+
+Run both on the **same YAML, data, dates, fees and latency**. For example, with
+a maker-enabled YAML named `mi_estrategia_long` (use the Nautilus venv):
+
+```bash
+python scripts/run_backtest_nautilus.py --strategy mi_estrategia_long --from 2026-03-01 --to 2026-03-31 --limit-fill-rule cross --output results/maker_cross
+python scripts/run_backtest_nautilus.py --strategy mi_estrategia_long --from 2026-03-01 --to 2026-03-31 --limit-fill-rule touch --output results/maker_touch
+```
+
+Check `limit_fill_rule` in `metrics.json` and the “Limit fills” line in
+`report.txt`. Compare trades, missed or partial entries, exit mix, commissions
+and net PnL—not just win rate. **A strategy that only wins with touch is not
+trustworthy.** Passing cross is not proof of venue fidelity or promotion.
+
+`entry_order: limit` and `tp_order: limit_post_only` both require native bracket
+exits (the default). The CLI exits 2 before creating output for
+`--legacy-bar-exits`. Campaign requires that lane as well, so maker strategies
+cannot yet complete Campaign validation. At EOF, maker replay adds no synthetic
+trade tick; any reconciled stop-time flatten is unscored.
+
+**Limits.** Replay uses aggTrades and synthetic quotes where enabled, not
+captured L2 or real Binance FIFO. The simulated queue cannot recover orders
+ahead, real cancels or actual queue priority; LIMIT amendments can reset
+simulated priority. A passive fill can be adversely selected, and a fallback
+LIMIT can rest if price moves before arrival. Do not model these runs by
+subtracting a flat maker fee from all trades. See [ADR-0016](ADR/ADR-0016-maker-limit-execution.md).
 
 ### Funding Settlement (bar-close v1, native lane only)
 
@@ -473,13 +543,34 @@ After a run, the output directory contains:
 | `equity.json` | Equity curve points (trade-by-trade: equity, peak, drawdown_pct) |
 | `report.txt` | Human-readable summary report |
 
+### Maker execution metrics
+
+For a maker-enabled Replay, `metrics.json` includes:
+
+- `limit_entry` (only for LIMIT entries): order counts `submitted`, `filled`
+  (at least one fill), `partially_filled` (received a partial fill, even if it
+  later filled completely), `cancelled_on_timeout` (venue-confirmed
+  cancellation, including partial remainders), `post_only_rejected`, and
+  `ignored_signals_while_resting`. Pre-submission counters
+  `invalid_price_rejected` (non-positive or outside instrument bounds),
+  `invalid_stop_rejected` and `timeout_overflow_rejected` count LIMIT candidates,
+  not venue-rejected orders. Order counts are not mutually exclusive.
+- `limit_execution` (LIMIT entry or post-only TP): `maker_fill_count`,
+  `taker_fill_count`, `maker_fees`, `taker_fees`, and
+  `tp_post_only_fallbacks`. `by_leg` repeats the four count/fee fields for
+  `entry`, `tp` (native TP1/TP2, including fallback), `sl` (native SL) and
+  `other_exit` (e.g. a condition or bar-close exit). Counts are **fill events**,
+  not orders or trades; fees are venue commissions in USDT. Rejected orders
+  and synthetic closes are not fills. The actual liquidity side determines
+  commission, regardless of which order type was intended.
+
 ### Execution-quality metrics (native runs only)
 
 Beyond the classic PnL/WR/Sharpe block, native (`nautilus_trade_fill`) runs add microstructure-execution metrics that tell you whether the strategy is faithful to its thesis and how it actually fills:
 
 - **ATIT (Average Time in Trade)** — `avg_duration_seconds` + `median_duration_seconds` (and winner/loser splits). A median far below the mean is a tell that the strategy captures delayed momentum on a few long holds rather than the short-horizon flow it claims.
 - **`execution_quality`** block (in `metrics.json`, only when native fills produced intended-vs-filled prices):
-  - `avg_entry_slippage_bps` / `avg_exit_slippage_bps` / `avg_roundtrip_slippage_bps` — **direction-aware adverse slippage** in basis points (positive = worse for the trade). This is the honest taker-side analogue of "fill rate" for ENTRIES: entries are market orders that cross the spread, so a literal passive fill rate there is ~100% and uninformative — realized slippage is what diverges between backtest and live. **This is NOT true of TP1/TP2 exits** (finding H1): under the default native bracket exits (ADR-0009), TP1/TP2 rest as reduce-only **LIMIT** orders that fill 100% on touch with **no queue-position model** (Nautilus default `prob_fill_on_limit=1.0`/`prob_slippage=0.0` when no `FillModel` is attached) — optimistic on the exit leg. This touch-fill optimism COMPOUNDS with the maker-fee model below (`--maker-fees-pct`): the same resting TP LIMIT that is assumed to fill 100% on touch (no queue, no chase) is *also* charged the cheaper MAKER fee — a real fill might instead not occur at all (queue position lost) or occur as a taker chase at a worse price with the taker fee, so the double optimism on TP legs is directional, not just additive. Mitigations: the `execution_haircut` block (`metrics.json`) — which applies ONLY to native (`nautilus_trade_fill`) runs, ONLY to the fitness/ranking keys `total_pnl_haircut`/`total_pnl_pct_haircut` (never the venue-faithful headline `total_pnl`), and is fully disabled when `--slippage-pct 0` — and the opt-in conservative FillModel (`--prob-fill-on-limit`/`--prob-slippage`, deterministic per `--fill-model-seed`; recorded in `metrics["fill_model"]`, `"default_certain_fill"` when unset) — stress-only diagnostics, never a promotion credential.
+  - `avg_entry_slippage_bps` / `avg_exit_slippage_bps` / `avg_roundtrip_slippage_bps` — **direction-aware adverse slippage** in basis points (positive = worse for the trade). This is the honest taker-side analogue of "fill rate" for standard MARKET entries: these orders cross the spread, so a literal passive fill rate there is ~100% and uninformative — realized slippage is what diverges between backtest and live. **This is NOT true of TP1/TP2 exits** (finding H1): with the default native bracket exits (ADR-0009) and the standard touch fill model, TP1/TP2 rest as reduce-only **LIMIT** orders that fill 100% on touch with **no queue-position model** (Nautilus default `prob_fill_on_limit=1.0`/`prob_slippage=0.0` when no `FillModel` is attached) — optimistic on the exit leg. This touch-fill optimism COMPOUNDS with the maker-fee model below (`--maker-fees-pct`): the same resting TP LIMIT that is assumed to fill 100% on touch (no queue, no chase) is *also* charged the cheaper MAKER fee — a real fill might instead not occur at all (queue position lost) or occur as a taker chase at a worse price with the taker fee, so the double optimism on TP legs is directional, not just additive. Mitigations: the `execution_haircut` block (`metrics.json`) — which applies ONLY to native (`nautilus_trade_fill`) runs, ONLY to the fitness/ranking keys `total_pnl_haircut`/`total_pnl_pct_haircut` (never the venue-faithful headline `total_pnl`), and is fully disabled when `--slippage-pct 0` — and the opt-in conservative FillModel (`--prob-fill-on-limit`/`--prob-slippage`, deterministic per `--fill-model-seed`; recorded in `metrics["fill_model"]`, `"default_certain_fill"` when unset) — stress-only diagnostics, never a promotion credential.
   - `worst_entry_slippage_bps` / `worst_exit_slippage_bps` — tail of the distribution.
   - `partial_exit_rate_pct` — share of trades that hit a partial (TP1) close.
 - **`execution_haircut`** block (`metrics.json`, `BacktestMetrics.execution_haircut`) is **FLAT per exit leg** — the same `slippage_pct` bps cost is charged regardless of `exit_reason`. A market-triggered `stop_loss` (gap-through prone in fast markets) is costed IDENTICALLY to a passive `take_profit_1`/`take_profit_2` LIMIT touch, so SL-heavy strategies are under-costed relative to TP-heavy ones. TODO: replace the flat bps with a per-`exit_reason` bps table derived from the measured adverse-p95 (grouped by leg/exit type, now that the harness reports per-leg adverse percentiles above), with SL/stop-market expected to carry the worst (highest) bps of the group. **BLOCKED ON REAL FILL DATA (N=0):** neither the flat 2 bps default (`--slippage-pct`) nor a future per-`exit_reason` table can be calibrated to real numbers yet — `scripts/compare_fills_vs_backtest.py` has not been run against real paper/testnet fills. Do not invent bps values; wait for the measured adverse-p95.

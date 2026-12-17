@@ -4,16 +4,13 @@ from types import SimpleNamespace
 import pytest
 from nautilus_trader.live import node
 from backend_nautilus.live import execution_gate
-from backend_nautilus.signals import strategy_loader
 from scripts import run_live_nautilus as runner
 
 
 @pytest.mark.parametrize('lane', ['--testnet-exec', '--real'])
 def test_exec_client_loads_traded_instrument(monkeypatch, lane):
-    monkeypatch.setattr(sys, 'argv', ['runner', '--strategy', 'fixture', lane, '--session-id', 'fixture', '--confirm-mainnet', 'fixture'])
+    monkeypatch.setattr(sys, 'argv', ['runner', '--strategy', 'momentum_long', lane, '--session-id', 'fixture', '--confirm-mainnet', 'fixture'])
     monkeypatch.setattr(runner, '_load_dotenv', lambda *_: None)
-    monkeypatch.setattr(runner, '_find_strategy_file', lambda *_: 'fixture.yaml')
-    monkeypatch.setattr(strategy_loader, 'load_loaded_strategy', lambda *_: SimpleNamespace(sha256='fixture', strategies=[]))
     for name in ('_reject_replay_only_depth_live', '_check_live_feed_coverage', '_check_latency_receipt', '_check_robustness_receipt', '_precheck_market_data_or_exit'):
         monkeypatch.setattr(runner, name, lambda *a, **k: None)
     monkeypatch.setattr(runner, '_read_crash_recovery_state', lambda *a: {'capital': 200})

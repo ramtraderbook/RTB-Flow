@@ -544,7 +544,8 @@ def _validate_candidate_config(yaml_str: str, name: str) -> str | None:
     """Structurally validate a generated candidate's YAML via the CANONICAL loader/validator.
 
     Returns None when the candidate is structurally valid, or a short reason string
-    (WITHOUT the "INVALID_CONFIG:" prefix) when it is not.
+    (WITHOUT the "INVALID_CONFIG:" prefix) when it is not. A structurally
+    valid maker strategy raises MakerExecutionUnsupportedError for Cribado.
 
     Mirrors exactly what strategy_loader._load_from_file does at runtime
     (parse_strategy_dict → validate_and_normalize_strategy), so a candidate rejected
@@ -553,6 +554,7 @@ def _validate_candidate_config(yaml_str: str, name: str) -> str | None:
     DB entirely, leaving the operator unable to tell "structural config bug" from
     "no edge". Pure + side-effect free → unit-testable in isolation.
     """
+    from backend_nautilus.signals.execution_config import require_replay_for_maker_execution
     from backend_nautilus.signals.strategy_loader import parse_strategy_dict
     from backend_nautilus.signals.strategy_validator import (
         StrategyValidationError,
@@ -581,6 +583,7 @@ def _validate_candidate_config(yaml_str: str, name: str) -> str | None:
     except Exception as exc:
         # YAML syntax error, TypeError, or any other build-time failure.
         return str(exc)
+    require_replay_for_maker_execution((strat,), lane="Cribado (cache)")
     return None
 
 
@@ -722,6 +725,7 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
             find_unsupported_nautilus_indicators,
             build_unsupported_error_message,
         )
+        from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
 
         valid_strategies: list[dict] = []
         skipped_fitness_results: list = []
@@ -758,27 +762,29 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
             # Gate ordering is deterministic: Gate A (unsupported) `continue`s before
             # Gate B runs, so a candidate that is BOTH unsupported AND invalid is
             # labeled NAUTILUS_UNSUPPORTED (never double-counted / never both labels).
-            _invalid_reason = _validate_candidate_config(s.get("yaml", ""), s["name"])
-            if _invalid_reason is not None:
+            try:
+                _invalid_reason = _validate_candidate_config(s.get("yaml", ""), s["name"])
+            except MakerExecutionUnsupportedError as exc:
+                _reason = f"NAUTILUS_UNSUPPORTED: {exc}"
+                skipped_unsupported_count += 1
+            else:
+                if _invalid_reason is None:
+                    valid_strategies.append(s)
+                    continue
                 _reason = f"INVALID_CONFIG: {_invalid_reason}"
-                logger.warning(
-                    "NautilusBatchWorker: skipping strategy %s — invalid config: %s",
-                    s["name"], _invalid_reason,
-                )
-                skipped_fitness_results.append(
-                    _make_skipped_fitness_result(
-                        s["name"], s.get("yaml", ""), _reason, period_days_for_skip
-                    )
-                )
                 skipped_invalid_count += 1
-                continue
 
-            valid_strategies.append(s)
+            logger.warning("NautilusBatchWorker: skipping strategy %s — %s", s["name"], _reason)
+            skipped_fitness_results.append(
+                _make_skipped_fitness_result(
+                    s["name"], s.get("yaml", ""), _reason, period_days_for_skip
+                )
+            )
 
         if skipped_fitness_results:
             logger.warning(
                 "NautilusBatchWorker: %d/%d strategies skipped "
-                "(%d unsupported depth indicators, %d structurally-invalid config). "
+                "(%d unsupported indicators or execution, %d structurally-invalid config). "
                 "Proceeding with %d valid strategies.",
                 len(skipped_fitness_results),
                 len(generated_strategies),

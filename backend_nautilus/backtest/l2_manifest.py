@@ -363,9 +363,14 @@ def _strategy(item: object, roots: dict[str, Path]):
     try: path = candidate.resolve(strict=True); path.relative_to(root)
     except (OSError, ValueError) as exc: raise ManifestError("strategy escapes root") from exc
     if path.suffix not in {".yaml", ".yml"} or not path.is_file() or path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH) or raw["size"] != path.stat().st_size or raw["sha256"] != _sha(path): raise ManifestError("strategy bytes changed")
+    from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError, require_replay_for_maker_execution
     from backend_nautilus.signals.strategy_loader import load_loaded_strategy
     try: loaded = load_loaded_strategy(str(path))
     except Exception as exc: raise ManifestError("strategy YAML is not executable") from exc
+    try:
+        require_replay_for_maker_execution(loaded.strategies.values(), lane="nautilus_l2_fill")
+    except MakerExecutionUnsupportedError as exc:
+        raise ManifestError(str(exc)) from exc
     identity = item["loaded_identity"]
     if not _exact(identity, {"file_stem", "yaml_name", "strategy_names", "macro_entry_gate_enabled"}) or identity["file_stem"] != loaded.file_stem or identity["yaml_name"] != loaded.yaml_name or identity["strategy_names"] != list(loaded.strategies) or identity["macro_entry_gate_enabled"] is not loaded.macro_entry_gate_enabled or loaded.sha256 != raw["sha256"]: raise ManifestError("loaded macro strategy identity mismatch")
     return BundleFile(raw["id"], path, "strategy_yaml", raw["start_ms"], raw["end_ms"]), loaded
