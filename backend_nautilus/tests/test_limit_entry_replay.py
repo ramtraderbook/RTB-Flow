@@ -17,13 +17,15 @@ from nautilus_trader.model.objects import Price, Quantity
 
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.metrics import BacktestMetrics
-from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument
+from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument, quotes_from_trade_ticks
 from backend_nautilus.registry.adapter import RegistryAdapter
-from backend_nautilus.signals.execution_config import ExecutionConfig
+from backend_nautilus.signals.execution_config import (
+    ExecutionConfig, MakerExecutionUnsupportedError, require_native_brackets_for_maker_execution,
+)
 from backend_nautilus.signals.exit_manager import ExitConfig, ExitManager
 from backend_nautilus.signals.models import Signal, SignalType
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
-from scripts.run_backtest_nautilus import _annotate_native_execution_metrics, _build_replay_venue_kwargs
+from scripts.run_backtest_nautilus import _annotate_native_execution_metrics, _build_replay_venue_kwargs, _finish_replay
 
 _START = 1_700_000_000_000_000_000
 _BAR = BarType.from_str(f'{INSTRUMENT_ID}-5-MINUTE-LAST-EXTERNAL')
@@ -39,6 +41,7 @@ class _Probe(YAMLSignalStrategy):
         self._instrument_id = INSTRUMENT_ID
         self._strategies = {'s': SimpleNamespace(
             enabled=True, cooldown_seconds=300, max_daily_trades=1, allowed_market_modes=None,
+            exit_conditions=[],
             stop_loss=SimpleNamespace(type='fixed_pct'),
             execution=ExecutionConfig(
                 entry_order='market' if market else 'limit',
@@ -75,6 +78,8 @@ class _Probe(YAMLSignalStrategy):
         return .010
 
     def on_start(self):
+        if not self._native_bracket_exits:
+            require_native_brackets_for_maker_execution(self._strategies.values())
         self.subscribe_trade_ticks(INSTRUMENT_ID)
         if self.legacy_exit is not None:
             self._bar_type_5m = _BAR
@@ -109,7 +114,7 @@ class _Probe(YAMLSignalStrategy):
 
 def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluations=(0,),
          cancel_ms=0., insert_ms=0., legacy_exit=None, tp1_pct=100., tp_post_only=False,
-         probe_type=_Probe, start_ns=_START):
+         probe_type=_Probe, start_ns=_START, cli_eof=False):
     probe = probe_type(short=short, market=market, brackets=brackets, offset=offset,
                    evaluations=evaluations, legacy_exit=legacy_exit, tp1_pct=tp1_pct,
                    tp_post_only=tp_post_only)
@@ -122,14 +127,16 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
                            prob_slippage=None, fill_model_seed=42)
     try:
         engine.add_venue(**_build_replay_venue_kwargs(args, None if market and not tp_post_only else 'cross'))
-        engine.add_instrument(make_instrument(maker_fee=.0002, taker_fee=.00055))
+        instrument = make_instrument(maker_fee=.0002, taker_fee=.00055)
+        engine.add_instrument(instrument)
         engine.add_strategy(probe)
         data = []
         for i, (second, price, size) in enumerate(tape):
             ts = start_ns + second * 1_000_000_000
             quote_size = Quantity.from_str(f'{1. if market else size:.3f}')
-            data.append(QuoteTick(INSTRUMENT_ID, Price.from_str(f'{price:.1f}'),
-                                  Price.from_str(f'{price:.1f}'), quote_size, quote_size, ts, ts))
+            if brackets and not cli_eof:
+                data.append(QuoteTick(INSTRUMENT_ID, Price.from_str(f'{price:.1f}'),
+                                      Price.from_str(f'{price:.1f}'), quote_size, quote_size, ts, ts))
             data.append(TradeTick(INSTRUMENT_ID, Price.from_str(f'{price:.1f}'),
                                   Quantity.from_str(f'{size:.3f}'),
                                   AggressorSide.BUYER if price > 50_000 else AggressorSide.SELLER,
@@ -137,8 +144,22 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
             if second == legacy_exit:
                 px = Price.from_str(f'{price:.1f}')
                 data.append(Bar(_BAR, px, px, px, px, quote_size, ts, ts))
-        engine.add_data(data)
-        engine.run()
+        if cli_eof:
+            ticks = [tick for tick in data if isinstance(tick, TradeTick)]
+            engine.add_data(ticks, sort=False)
+            if brackets:
+                engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
+            bars = [bar for bar in data if isinstance(bar, Bar)]
+            if bars:
+                engine.add_data(bars, sort=False)
+            engine.sort_data()
+            engine.run(streaming=True)
+            engine.clear_data()
+            _finish_replay(engine, probe, instrument, tape[-1][1], ts,
+                           maker_enabled=probe._uses_limit_execution())
+        else:
+            engine.add_data(data)
+            engine.run()
         orders = {}
         order_prices = {}
         signed_fills = {}
@@ -233,6 +254,54 @@ def test_limit_entry_eof_delayed_cancel_remains_invalid(qty):
         _run(tape, cancel_ms=2000.)
 
 
+@pytest.mark.parametrize('thin_tp', [False, True])
+def test_cli_eof_does_not_invent_maker_liquidity(thin_tp):
+    tape = [(0, 50000, 1), (1, 49949, .010 if thin_tp else .003)]
+    if thin_tp:
+        tape.append((2, 51010, .001))
+    result = _run(tape, cli_eof=True)
+    assert result.signed_fills['entry'] == [.010 if thin_tp else .003]
+    assert result.signed_fills['take_profit_1'] == [-.001 if thin_tp else 0.]
+    residual, = [row for row in result.rows if row['exit_source'] == 'native_end_of_data_synthetic']
+    eof_role, = [role for role in result.orders if role.startswith('RTB-MAKER-EOF:')]
+    assert result.signed_fills[eof_role] == [-(.009 if thin_tp else .003)]
+    assert result.net == 0.
+    assert residual['pnl_net'] is None
+    assert result.metrics['total_pnl'] == 0.
+
+
+_PRE_ENTRY_EXTREME_TAPE = [(0, 50000, 1), (1, 51010, 1), (2, 49949, .010),
+                          (3, 49960, 1), (4, 48980, 1), (6, 50000, 1)]
+
+
+class _PreEntryExtremeProbe(_Probe):
+    def on_bar(self, bar):
+        super().on_bar(Bar(bar.bar_type, Price.from_str('50000.0'), Price.from_str('51010.0'),
+                           Price.from_str('49949.0'), bar.close, bar.volume, bar.ts_event, bar.ts_init))
+
+    def _load_exit_config(self, strategy):
+        return ExitConfig(tp1_close_pct=100., trailing_enabled=True, trailing_type='breakeven')
+
+
+def test_native_trailing_ignores_pre_entry_bar_extreme():
+    result = _run(_PRE_ENTRY_EXTREME_TAPE, legacy_exit=3, probe_type=_PreEntryExtremeProbe)
+    row, = result.rows
+    assert row['exit_reason'] == 'stop_loss'
+    assert row['exit_fill_time_ms'] == _START // 1_000_000 + 4000
+
+
+def test_legacy_replay_refuses_maker_with_pre_entry_bar_extreme():
+    with pytest.raises(MakerExecutionUnsupportedError, match='requires native bracket exits'):
+        _run(_PRE_ENTRY_EXTREME_TAPE, brackets=False, legacy_exit=3, probe_type=_PreEntryExtremeProbe)
+
+
+def test_legacy_replay_refuses_maker_with_stale_trade_only_quote():
+    tape = [(0, 50000, 1), (1, 49949, .003), (2, 49960, .5),
+            (3, 49970, .5), (6, 51010, 1), (7, 51010, 1)]
+    with pytest.raises(MakerExecutionUnsupportedError, match='requires native bracket exits'):
+        _run(tape, brackets=False, legacy_exit=6)
+
+
 def test_limit_entry_touch_timeout_and_ignored_signal():
     r = _run([(0, 50_000., 1.), (1, 49_950., 1.), (2, 50_000., 1.),
               (5, 50_000., 1.), (6, 49_949., 1.)], evaluations=(0, 2))
@@ -323,26 +392,16 @@ class _OffTickStopProbe(_Probe):
     (False, 49_970., 49_969.9, 51_010.),
     (True, 50_070., 50_070.1, 48_990.),
 ])
-@pytest.mark.parametrize('brackets', [True, False])
-def test_limit_entry_native_stop_collision(maker_warnings, short, limit, cross, target, brackets):
+def test_limit_entry_native_stop_collision(maker_warnings, short, limit, cross, target):
     result = _run([(0, 50_020., 1.), (1, cross, .01), (2, cross, 1.), (3, target, 1.)],
-                  offset=9.99, short=short, brackets=brackets, legacy_exit=None if brackets else 3,
-                  probe_type=_OffTickStopProbe)
-    if brackets:
-        _assert_ingress_refused(result, 'invalid_stop_rejected')
-        required = 'below' if short else 'above'
-        stop = 50_020. * (1 + (.1 if short else -.1) / 100)
-        assert maker_warnings() == [
-            f'[maker][s] LIMIT entry rejected: tick-rounded price {limit:.1f} must be strictly '
-            f'{required} native stop trigger {limit:.1f} (stop-loss {stop})',
-        ]
-    else:
-        # Legacy bar-close exits use the raw stop and have no native trigger to collide with.
-        assert result.order_prices['entry'] == [limit]
-        assert result.orders['entry'] == [('FILLED', .01, .01, False, True, 'GTC')]
-        assert 'stop_loss' not in result.orders
-        assert result.metrics['limit_entry']['invalid_stop_rejected'] == 0
-        assert maker_warnings() == []
+                  offset=9.99, short=short, probe_type=_OffTickStopProbe)
+    _assert_ingress_refused(result, 'invalid_stop_rejected')
+    required = 'below' if short else 'above'
+    stop = 50_020. * (1 + (.1 if short else -.1) / 100)
+    assert maker_warnings() == [
+        f'[maker][s] LIMIT entry rejected: tick-rounded price {limit:.1f} must be strictly '
+        f'{required} native stop trigger {limit:.1f} (stop-loss {stop})',
+    ]
 
 
 def test_limit_entry_native_stop_collision_allows_protected_retry():
@@ -406,12 +465,11 @@ def test_limit_entry_native_clock_deadline(maker_warnings, overflow_ns):
         assert maker_warnings() == []
 
 
-@pytest.mark.parametrize('brackets', [True, False])
-def test_limit_entry_fill_during_timeout_cancel(brackets):
+def test_limit_entry_fill_during_timeout_cancel():
     # Cancel requested at t=4, reaches venue at t=7. Both fills are real exposure.
     r = _run([(0, 50_000., 1.), (2, 49_949., .002), (5, 49_949., .003),
               (8, 50_000., 1.), (9, 51_010., 1.), (10, 51_010., 1.)],
-             cancel_ms=3_000., brackets=brackets, legacy_exit=None if brackets else 9)
+             cancel_ms=3_000.)
     assert r.orders['entry'] == [('CANCELED', .01, .005, False, True, 'GTC')]
     assert r.metrics['limit_entry']['cancelled_on_timeout'] == 1
     assert r.metrics['limit_entry']['partially_filled'] == 1
@@ -419,10 +477,9 @@ def test_limit_entry_fill_during_timeout_cancel(brackets):
     assert r.rows[0]['status'] == 'CLOSED'
     assert sum(order[2] for role, orders in r.orders.items() if role != 'entry' for order in orders) == .005
     assert r.rows[0]['exit_reason'] == 'take_profit_1'
-    if brackets:
-        assert r.protection_accepted == [('RTB-LEG:stop_loss', .002), ('RTB-LEG:take_profit_1', .002)]
-        assert r.orders['stop_loss'][0][1] == .005
-        assert r.orders['take_profit_1'][0][1:3] == (.005, .005)
+    assert r.protection_accepted == [('RTB-LEG:stop_loss', .002), ('RTB-LEG:take_profit_1', .002)]
+    assert r.orders['stop_loss'][0][1] == .005
+    assert r.orders['take_profit_1'][0][1:3] == (.005, .005)
 
 
 def test_limit_entry_timeout_releases_daily_and_cooldown_for_new_signal():

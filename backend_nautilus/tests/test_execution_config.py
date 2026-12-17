@@ -200,6 +200,23 @@ def test_yaml_signal_start_refuses_maker_outside_replay(tmp_path, block, feature
 
 
 @pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)
+def test_yaml_signal_start_refuses_maker_without_native_brackets(tmp_path, block, feature):
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
+
+    _save(tmp_path, block)
+    strategy = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(tmp_path), registry=RegistryAdapter(), execution_mode="nautilus_trade_fill",
+        backtest_config=BacktestConfig(strategy_file="", native_bracket_exits=False),
+        preloaded_strategies={"candidate": _load(tmp_path)},
+    ))
+    with pytest.raises(MakerExecutionUnsupportedError, match="requires native bracket exits"):
+        strategy.on_start()
+
+
+@pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)
 def test_l2_bundle_refuses_maker_yaml_at_strategy_binding(tmp_path, block, feature):
     from backend_nautilus.backtest import l2_manifest
 

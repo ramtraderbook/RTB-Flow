@@ -67,7 +67,8 @@ from backend_nautilus.registry.bridge import RegistryBridge
 from backend_nautilus.signals.context_evaluator import ContextEvaluator
 from backend_nautilus.signals.context_state import ContextState
 from backend_nautilus.signals.execution_config import (
-    MAX_CLOCK_NS, NANOSECONDS_PER_SECOND, ExecutionConfig, require_replay_for_maker_execution,
+    MAX_CLOCK_NS, NANOSECONDS_PER_SECOND, ExecutionConfig,
+    require_native_brackets_for_maker_execution, require_replay_for_maker_execution,
 )
 from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend_nautilus.signals.freshness import FreshnessTracker
@@ -657,6 +658,8 @@ class YAMLSignalStrategy(Strategy):
             require_replay_for_maker_execution(
                 self._strategies.values(), lane="Live" if cfg.live_mode else cfg.execution_mode,
             )
+        elif not self._native_bracket_exits:
+            require_native_brackets_for_maker_execution(self._strategies.values())
         logger.info(
             "YAMLSignalStrategy: %d estrategia(s) cargadas desde %s",
             len(self._strategies), cfg.strategies_dir,
@@ -814,7 +817,12 @@ class YAMLSignalStrategy(Strategy):
         ):
             if self._pending_native_exit is not None and self._live_partial_bracket_stop():
                 pass  # live T7: a partial bracket leg is not a full close
-            elif self._pending_native_exit is not None:
+            # A maker bracket_fill intent describes a resting leg, not a
+            # submitted flatten. Cancel that leg before the unscored EOF close.
+            elif self._pending_native_exit is not None and not (
+                getattr(self, "_maker_drain", None) is not None
+                and self._pending_native_exit.get("source") == "bracket_fill"
+            ):
                 logger.warning(
                     "[native] on_stop preserving existing pending native exit (%s); "
                     "force-close submit skipped to avoid corrupting pending intent.",
@@ -1457,7 +1465,14 @@ class YAMLSignalStrategy(Strategy):
                     # extreme and modify the native SL order, BEFORE the condition
                     # check (a condition close just cancels the SL anyway).
                     if self._current_position is not None:
-                        self._recompute_bracket_trailing(seg_high, seg_low, seg_close, ts_last)
+                        trade = getattr(self, "_native_open_trade", None) or {}
+                        # A LIMIT can fill mid-bar. Only the close is known
+                        # to be in-position without rebuilding this bar from ticks.
+                        if (trade.get("limit_entry") and
+                                trade["entry_time"] > bar.ts_event - 300 * NANOSECONDS_PER_SECOND):
+                            self._recompute_bracket_trailing(seg_close, seg_close, seg_close, ts_last)
+                        else:
+                            self._recompute_bracket_trailing(seg_high, seg_low, seg_close, ts_last)
                     if self._current_position is not None:
                         self._check_exit_at_price(seg_close, ts_last, conditions_only=True)
                 else:
@@ -2248,6 +2263,9 @@ class YAMLSignalStrategy(Strategy):
                 quantity=qty,
                 tags=["RTB-LEG:entry"],
             )
+            strategy = getattr(self, "_strategies", {}).get(sig.strategy_name)
+            if getattr(getattr(strategy, "execution", None), "tp_order", None) == "limit_post_only":
+                self._maker_drain = MakerDrain(order.client_order_id, len(self.native_trade_history))
             self._record_submitted_client_order_id(order)
             self._record_fresh_order_role(order, "entry")
             self.submit_order(order)

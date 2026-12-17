@@ -522,7 +522,7 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Opt OUT of native intrabar bracket exits; use the legacy 5m bar-close "
              "SL/TP heuristic (low->high->close) instead. Escape hatch for the "
              "ADR-0009 default flip (deprecated, one-release removal window). "
-             "Only affects nautilus_trade_fill. Incompatible with execution.tp_order=limit_post_only. "
+             "Only affects nautilus_trade_fill. Incompatible with maker execution. "
              "Never touches the Cribado cache.",
     )
     parser.add_argument(
@@ -2517,6 +2517,43 @@ def _synthetic_close_aggressor_side(open_trade: dict, aggressor_side_enum):
     return aggressor_side_enum.BUYER
 
 
+def _finish_replay(engine, strat, instrument, last_tick_price, last_tick_ts_ns, *, maker_enabled):
+    """Stop maker replay on the real tape; retain the historical MARKET smoke close."""
+    # The stop-time lifecycle cancels and reconciles maker orders without
+    # exposing resting orders to a fabricated trade.
+    # Native experimental: if a smoke run ends with an open native position,
+    # request a reduce-only close and feed one final tick so Nautilus can match it.
+    # This keeps bounded smoke outputs useful without changing compat behavior.
+    open_native_trade = getattr(strat, "_native_open_trade", None)
+    if not maker_enabled and strat._sim is None and open_native_trade is not None:
+        from nautilus_trader.model.data import TradeTick
+        from nautilus_trader.model.enums import AggressorSide
+        from nautilus_trader.model.identifiers import TradeId
+
+        if last_tick_price is not None and last_tick_ts_ns is not None:
+            strat._mark_native_replay_eod_close()
+            strat.close_all_positions(instrument.id)
+            close_ts_ns = last_tick_ts_ns + 1_000_000
+            close_aggressor = _synthetic_close_aggressor_side(open_native_trade, AggressorSide)
+            engine.add_data([
+                TradeTick(
+                    instrument_id=instrument.id,
+                    price=instrument.make_price(last_tick_price),
+                    size=instrument.make_qty(0.01),
+                    aggressor_side=close_aggressor,
+                    trade_id=TradeId(f"NATIVE-CLOSE-{close_ts_ns}"),
+                    ts_event=close_ts_ns,
+                    ts_init=close_ts_ns,
+                )
+            ], sort=False)
+            engine.sort_data()
+            engine.run(streaming=True)
+            engine.clear_data()
+
+    # Finalize the Nautilus engine exactly once after all streaming batches.
+    engine.end()
+
+
 def _resolve_actor_plan_metadata(
     strategies_dir: str,
     strategy_name: str,
@@ -3008,15 +3045,17 @@ def main() -> None:
             )
             sys.exit(2)
 
-    if args.legacy_bar_exits and any(
-        strategy.execution.tp_order == "limit_post_only" for strategy in strategies_for_plan.values()
-    ):
-        print(
-            "Error: execution.tp_order=limit_post_only requires native bracket exits; "
-            "remove --legacy-bar-exits or set execution.tp_order=limit.",
-            file=sys.stderr,
+    if args.legacy_bar_exits:
+        from backend_nautilus.signals.execution_config import (
+            MakerExecutionUnsupportedError,
+            require_native_brackets_for_maker_execution,
         )
-        sys.exit(2)
+
+        try:
+            require_native_brackets_for_maker_execution(strategies_for_plan.values())
+        except MakerExecutionUnsupportedError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
 
     limit_fill_rule = _resolve_limit_fill_rule(args, strategies_for_plan.values())
     planner_mode = PlannerMode(args.planner_mode)
@@ -3714,37 +3753,10 @@ def main() -> None:
                 )
             _append_observational_day_checkpoint(day_idx, day_str, strat)
 
-    # Native experimental: if a smoke run ends with an open native position,
-    # request a reduce-only close and feed one final tick so Nautilus can match it.
-    # This keeps bounded smoke outputs useful without changing compat behavior.
-    open_native_trade = getattr(strat, "_native_open_trade", None)
-    if strat._sim is None and open_native_trade is not None:
-        from nautilus_trader.model.data import TradeTick
-        from nautilus_trader.model.enums import AggressorSide
-        from nautilus_trader.model.identifiers import TradeId
-
-        if last_tick_price is not None and last_tick_ts_ns is not None:
-            strat._mark_native_replay_eod_close()
-            strat.close_all_positions(INSTRUMENT_ID)
-            close_ts_ns = last_tick_ts_ns + 1_000_000
-            close_aggressor = _synthetic_close_aggressor_side(open_native_trade, AggressorSide)
-            engine.add_data([
-                TradeTick(
-                    instrument_id=instrument.id,
-                    price=instrument.make_price(last_tick_price),
-                    size=instrument.make_qty(0.01),
-                    aggressor_side=close_aggressor,
-                    trade_id=TradeId(f"NATIVE-CLOSE-{close_ts_ns}"),
-                    ts_event=close_ts_ns,
-                    ts_init=close_ts_ns,
-                )
-            ], sort=False)
-            engine.sort_data()
-            engine.run(streaming=True)
-            engine.clear_data()
-
-    # Finalize the Nautilus engine exactly once after all streaming batches.
-    engine.end()
+    _finish_replay(
+        engine, strat, instrument, last_tick_price, last_tick_ts_ns,
+        maker_enabled=limit_fill_rule is not None,
+    )
     if strat._sim is not None:
         all_trades = [t.to_dict() for t in strat._sim.trade_history]
         all_equity = strat._sim.equity_curve

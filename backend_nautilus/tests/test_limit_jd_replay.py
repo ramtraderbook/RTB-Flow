@@ -91,6 +91,26 @@ _FLATTEN_TAPE = _CONDITION_TAPE[:4] + [(4, 49948, .002), (5, 48990, .001), (6, 4
                                       (7, 48988, 1.), (9, 50000, 1.), (12, 51010, 1.), (16, 50000, 1.)]
 
 
+@pytest.mark.parametrize('cancel_ms', [0., 4000.])
+def test_market_with_post_only_tp_waits_for_old_stop(cancel_ms):
+    tape = [(0, 50000, 1), (1, 51010, 1), (2, 50000, 1),
+            (3, 48990, 1), (4, 51010, 1), (8, 50000, 1)]
+    result = _run(tape, market=True, tp_post_only=True, probe_type=_FollowupProbe,
+                  evaluations=(0, 2), cancel_ms=cancel_ms, cli_eof=True)
+    before, daily, cooldown = result.followups[2]
+    if cancel_ms:
+        assert before == [(['RTB-LEG:stop_loss'], 'PENDING_CANCEL')]
+        assert (daily, cooldown) == (0, None)
+        assert len(result.orders['entry']) == 1
+        assert [row['strategy_name'] for row in result.rows] == ['s']
+    else:
+        assert not before and daily == 1
+        assert result.rows[1]['strategy_name'] == 'fresh'
+        assert result.ledger[1]['exit_fill_price'] == 51000.
+    assert all(order[2] == 0. for order in result.orders['stop_loss'])
+    assert result.net == 0.
+
+
 def test_fresh_limit_waits_for_maker_flatten_after_stale_stop_takes_residual():
     result = _run(_FLATTEN_TAPE, insert_ms=1000., cancel_ms=2000., evaluations=(0, 5),
                   probe_type=_FollowupLimitProbe)
@@ -156,39 +176,6 @@ def test_crossing_tp_fallback_submits_latest_confirmed_size():
     assert all('not found' not in str(update) for update in r.protection_updates)
 
 
-@pytest.mark.parametrize('insert_ms,cancel_ms', [(1000., 3000.), (1000., 1000.),
-                                                (1000., 2000.), (0., 3000.)])
-def test_late_entry_slice_during_condition_exit_stays_in_original_lifecycle(insert_ms, cancel_ms):
-    r = _run(_CONDITION_TAPE, insert_ms=insert_ms, cancel_ms=cancel_ms, legacy_exit=3, brackets=False)
-    _fully_scored(r, .010)
-    assert [order[:3] for order in r.orders['other']] == [('FILLED', .003, .003), ('FILLED', .007, .007)]
-    assert [row['exit_reason'] for row in r.rows] == ['take_profit_1', 'take_profit_1']
-    first, residual = r.ledger
-    if insert_ms:
-        assert first['entry_time'] == residual['entry_time'] == _START + 2_000_000_000
-        assert first['is_partial']
-        assert [first['exit_fill_price'], residual['exit_fill_price']] == [49948., 48990.]
-    else:
-        # The venue did close and then reopen, so use separate lifecycles, but
-        # don't let the late fill ride unscored to end of data.
-        assert first['entry_time'] < residual['entry_time']
-        assert [first['exit_fill_price'], residual['exit_fill_price']] == [51010., 49948.]
-
-
-@pytest.mark.parametrize('insert_ms', [2000., 3000.])
-def test_condition_exit_residual_closes_with_longer_insert_latency(insert_ms):
-    first = int(insert_ms / 1000) + 1
-    close = first + 1
-    tape = [(s, 50000, 1.) for s in range(first)]
-    tape += [(first, 49949, .003), (close, 51010, .003), (close + 1, 49948, .007)]
-    tape += [(s, 48990, 1.) for s in range(close + 2, close + 10)]
-    r = _run(tape, brackets=False, insert_ms=insert_ms, cancel_ms=3000., legacy_exit=close)
-    _fully_scored(r, .010)
-    assert [row['exit_reason'] for row in r.ledger] == ['take_profit_1', 'take_profit_1']
-    assert r.ledger[0]['entry_time'] == r.ledger[1]['entry_time']
-    assert [order[:3] for order in r.orders['other']] == [('FILLED', .003, .003), ('FILLED', .007, .007)]
-
-
 def test_late_entry_after_tp_does_not_stack_stops_on_canceling_sibling():
     r = _run(_TP_RACE_TAPE, cancel_ms=3000.)
     _fully_scored(r, .010)
@@ -226,9 +213,8 @@ def test_stale_stop_partial_slices_do_not_consume_the_market_intent():
     ]
 
 
-@pytest.mark.parametrize('brackets', [False, True])
 @pytest.mark.parametrize('insert_ms', [0., 1000., 2000., 3000.])
-def test_no_residual_when_entry_cancel_wins(brackets, insert_ms):
+def test_no_residual_when_entry_cancel_wins(insert_ms):
     # Keep the first fill, protection insert, and close deterministic while
     # varying send latency; offer no second entry fill until cancel settles.
     delay = int(insert_ms / 1000)
@@ -237,10 +223,10 @@ def test_no_residual_when_entry_cancel_wins(brackets, insert_ms):
     tape = [(0, 50000, 1.)] + [(s, 50000, 1.) for s in range(1, first)]
     tape += [(first, 49949, .003), (close, 51010, 1.), (close + delay + 1, 51010, 1.),
              (close + delay + 2, 49949, .007), (close + delay + 6, 48980, 1.)]
-    r = _run(tape, brackets=brackets, insert_ms=insert_ms, cancel_ms=0., legacy_exit=close)
+    r = _run(tape, insert_ms=insert_ms, cancel_ms=0., legacy_exit=close)
     _fully_scored(r, .003)
     assert [row['exit_reason'] for row in r.ledger] == ['take_profit_1']
-    assert len(r.orders.get('stop_loss', [])) == int(brackets)
+    assert len(r.orders['stop_loss']) == 1
 
 
 def test_short_market_stop_fallback_fills_against_consumed_quote():

@@ -45,8 +45,8 @@ El owner eligió **«Backtest primero; live bloqueado»**, **«Cancelar y no ent
   suma con el timestamp real del reloj de simulación tampoco exceda
   `2^64 - 1`. Ambos rechazos previos al envío emiten aviso y contador maker,
   sin consumir cupo ni cooldown; no cambian entradas MARKET.
-- **Drenaje del ciclo maker.** Después de una entrada LIMIT, ninguna señal nueva
-  (MARKET ni LIMIT) puede abrir posición hasta que la entrada, la protección y
+- **Drenaje del ciclo maker.** Después de una entrada LIMIT o de una entrada MARKET con TP
+  post-only, ninguna señal nueva (MARKET ni LIMIT) puede abrir posición hasta que la entrada, la protección y
   los cierres reduce-only de ese ciclo consten como terminales en Nautilus, el
   venue esté plano y las cantidades del ledger concilien con sus fills. Un
   fill tardío sigue perteneciendo a su orden y ciclo originales. No se encolan
@@ -56,9 +56,10 @@ El owner eligió **«Backtest primero; live bloqueado»**, **«Cancelar y no ent
   prevalece si Nautilus no notificó su cancelación al parar. Una entrada
   ausente o aún no terminal bloquea la exportación. Si el venue y el ledger ya
   concilian, una cancelación de protección pendiente no impide exportar: no
-  queda cinta ni se admite otro ingreso. El cierre sintético de fin de datos
-  permanece no puntuado y exige un fill confirmado del cierre real asociado.
-  No se agrega esta barrera a ciclos de entrada MARKET.
+  queda cinta ni se admite otro ingreso. El runner no agrega trades inventados
+  al fin de datos en carriles maker. El cierre contable de fin de datos
+  permanece no puntuado y exige un fill confirmado del cierre de parada asociado.
+  La barrera no se agrega a ciclos MARKET con TP normal.
 - **Protección.** SL STOP_MARKET y TP LIMIT reduce-only usan la cantidad
   confirmada. Se arman con el primer fill y se ajustan in-place al crecer la
   posición. `execution.tp_order: limit_post_only` afecta solo a TP1/TP2. Un
@@ -102,9 +103,12 @@ Si la estrategia solo gana con `touch`, no se considera confiable.
 
 ## Carriles y consecuencias
 
-- **Admitido:** Replay Nautilus fresco (`nautilus_trade_fill`, sin caché). Con
-  `--legacy-bar-exits` se admite entrada LIMIT con TP normal y se usa la cantidad
-  ejecutada; se rechaza TP post-only con exit 2 porque requiere brackets nativos.
+- **Admitido:** Replay Nautilus fresco (`nautilus_trade_fill`, sin caché), con brackets
+  nativos. `--legacy-bar-exits` rechaza ambos opt-ins maker con exit 2: ese carril
+  carece de las quotes para matching conservador y usa extremos de vela que
+  pueden preceder al fill. Campaign exige también ese carril, por lo que aún no
+  admite estas estrategias. En el carril nativo, el trailing usa solo el cierre
+  de la vela en que abrió una entrada LIMIT; no usa extremos previos al fill.
 - **Bloqueado en fase 1:** live paper/testnet/mainnet, Cribado y Replay compat.
   El LLM Generator no emite el bloque y su Cribado rechaza configuraciones maker.
   El carril L2 experimental no es un sustituto de este replay ni una validación

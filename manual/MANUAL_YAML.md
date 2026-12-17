@@ -244,8 +244,7 @@ Con un SL, el precio LIMIT ya redondeado debe quedar estrictamente por encima
 del SL para LONG, o estrictamente por debajo para SHORT. Con brackets nativos
 también debe quedar estrictamente de ese lado del trigger cuantizado por el
 instrumento, que puede coincidir con la LIMIT aunque el SL original no coincida.
-Con `--legacy-bar-exits` se usa el SL sin cuantizar. Si la entrada incumple esa
-regla o si el tiempo de simulación más el
+Si la entrada incumple esa regla o si el tiempo de simulación más el
 timeout supera el máximo de nanosegundos del reloj (`2^64 - 1`), la estrategia
 emite un aviso y no envía la orden ni consume cupo o cooldown.
 
@@ -257,10 +256,10 @@ sobre la cantidad confirmada.
 **Dónde se admite.** La ejecución maker requiere **Replay Nautilus fresco**
 (`nautilus_trade_fill`, sin `--use-nautilus-cache`). Live (paper/testnet/real),
 Cribado y Replay compat rechazan los valores maker. El LLM Generator no emite el
-bloque y su Cribado rechaza las estrategias maker. `--legacy-bar-exits` admite
-`entry_order: limit` con `tp_order: limit` (salidas al cierre de vela sobre la
-cantidad ejecutada), pero el CLI rechaza `tp_order: limit_post_only` con código
-2: necesita brackets nativos. Ver [reglas de fill y reporte](../docs/NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).
+bloque y su Cribado rechaza las estrategias maker. Tanto `entry_order: limit`
+como `tp_order: limit_post_only` requieren brackets nativos (default); con
+`--legacy-bar-exits` el CLI sale con código 2. Por ahora no admiten el carril
+de salidas legacy que exige Campaign. Ver [reglas de fill y reporte](../docs/NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).
 
 **Errores de validación:** el loader rechaza un bloque que no sea un mapping,
 campos desconocidos, enums inválidos y valores inválidos. Mensajes del parser:

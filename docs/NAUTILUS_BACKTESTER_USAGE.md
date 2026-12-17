@@ -289,7 +289,7 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
 | `--latency-ms N` | `0.0` | Base network latency (ms) on the replay venue (recv→send). `0` = optimistic zero-latency baseline (current behavior). Opt-in only; applies to the fresh replay venue, **never** to the Cribado cache. Try `30`–`80` to gauge how optimistic zero-latency entries are. Recorded in `metrics.json` as `latency_model_ms`. |
 | `--native-bracket-exits` | **On (default)** | **(Option A, now DEFAULT — ADR-0008)** Submit SL/TP1/TP2 as native reduce-only orders to the `SimulatedExchange` so they fill **intrabar in true tick order** (resolving the `same_bar_sl_tp` ambiguity) instead of the 5m bar-close `low→high→close` heuristic. Native OCO/cancel, partial TP1+TP2, condition exits (max_hold/context) and trailing (SL `modify`) all preserved. Kept as an explicit affirm/no-op of the new default. Recorded as `metrics["exit_model"]`. Only affects `nautilus_trade_fill`; **never** the Cribado cache. **Ledger attribution:** when a full-qty **terminal** leg partial-fills across thin slices and a sibling SL then closes the remainder, the ledger SPLITS into two attributed rows (the terminal leg's own `take_profit_1`/`take_profit_2` `is_partial` portion + a `stop_loss` remainder) instead of one merged mislabeled row. This now covers **both** TP1 and TP2 terminal partials (TP2 always closes 100% of the remainder). Money always conserved (per-leg deltas sum to `Position.realized_pnl`); the split only recovers per-reason attribution (win-rate / exit-reason). Condition exits (`max_hold`/`context`) keep their single-row contract. **BACKTEST ONLY** — the LIVE path (paper/testnet/real) is pinned to the legacy bar-close heuristic regardless of this flag or `BacktestConfig.native_bracket_exits`, until the owner explicitly validates native brackets against real paper fills (Default B). |
-| `--legacy-bar-exits` | Off | Escape hatch back to the pre-ADR-0009 default: 5m bar-close `low→high→close` SL/TP heuristic (`bar_close_heuristic`). Use this to reproduce the old baseline behavior. If both `--native-bracket-exits` and `--legacy-bar-exits` are passed, `--legacy-bar-exits` wins (with a warning printed to stderr), except that post-only TP is rejected (exit 2). LIMIT entry with regular TP remains supported. |
+| `--legacy-bar-exits` | Off | Escape hatch back to the pre-ADR-0009 default: 5m bar-close `low→high→close` SL/TP heuristic (`bar_close_heuristic`). Use this to reproduce the old baseline behavior. If both `--native-bracket-exits` and `--legacy-bar-exits` are passed, `--legacy-bar-exits` wins (with a warning printed to stderr), except that maker execution (LIMIT entry or post-only TP) is rejected (exit 2). |
 | `--limit-fill-rule cross\|touch` | `cross` for maker-enabled YAML | Picks conservative cross or legacy touch matching for the fresh replay venue; ignored for MARKET entry / regular TP YAMLs. |
 | `--maker-fees-pct N` | `0.02` | Maker fee %. Applies to maker fills (e.g. a resting LIMIT entry or TP), while ordinary SL/market fills stay taker — Nautilus charges the actual liquidity side per fill. Consequence: native `total_fees` diverges from the `compat_fixed_slippage` lane **by design** (compat has no maker/taker model), so the full-day compat-vs-native parity test asserts `trade_count` + `win_rate` structurally but treats the `total_fees` divergence as an intended warning, not a failure (`test_native_parity.py`). |
 | `--insert-latency-ms N` | `0.0` | Extra latency on order submissions, on top of `--latency-ms` |
@@ -344,10 +344,11 @@ Check `limit_fill_rule` in `metrics.json` and the “Limit fills” line in
 and net PnL—not just win rate. **A strategy that only wins with touch is not
 trustworthy.** Passing cross is not proof of venue fidelity or promotion.
 
-`tp_order: limit_post_only` requires native bracket exits (the default): with
-`--legacy-bar-exits`, the CLI exits 2 instead of silently ignoring the TP
-policy. A LIMIT entry with regular TP policy is supported with legacy bar-close
-exits; those exits size against confirmed exposure and are not post-only.
+`entry_order: limit` and `tp_order: limit_post_only` both require native bracket
+exits (the default). The CLI exits 2 before creating output for
+`--legacy-bar-exits`. Campaign requires that lane as well, so maker strategies
+cannot yet complete Campaign validation. At EOF, maker replay adds no synthetic
+trade tick; any reconciled stop-time flatten is unscored.
 
 **Limits.** Replay uses aggTrades and synthetic quotes where enabled, not
 captured L2 or real Binance FIFO. The simulated queue cannot recover orders

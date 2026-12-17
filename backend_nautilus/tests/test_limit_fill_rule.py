@@ -94,40 +94,34 @@ def test_limit_execution_rejects_non_replay_lanes(monkeypatch, tmp_path, capsys,
     assert config.uses_maker_execution
 
 
-@pytest.mark.parametrize("entry_order", ["market", "limit"])
+@pytest.mark.parametrize("execution", [{"entry_order": "limit"}, {"tp_order": "limit_post_only"}])
 @pytest.mark.parametrize("extra_flags", [[], ["--native-bracket-exits"]])
-def test_legacy_bar_exits_reject_post_only_tp(monkeypatch, tmp_path, capsys, caplog, entry_order, extra_flags):
+def test_legacy_bar_exits_reject_maker(monkeypatch, tmp_path, capsys, caplog, execution, extra_flags):
     # The strategy loader emits a timestamped INFO log independently of CLI output.
     caplog.set_level(logging.WARNING, logger="signals.strategy_loader")
     output = tmp_path / "output"
     with pytest.raises(SystemExit) as exc:
         _main(monkeypatch, _argv(
-            output, *_execution_args(tmp_path, entry_order=entry_order, tp_order="limit_post_only"),
+            output, *_execution_args(tmp_path, **execution),
             "--legacy-bar-exits", *extra_flags,
         ))
     assert exc.value.code == 2
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == (
-        "Error: execution.tp_order=limit_post_only requires native bracket exits; "
-        "remove --legacy-bar-exits or set execution.tp_order=limit.\n"
+        "Error: Maker execution (execution.entry_order=limit or execution.tp_order=limit_post_only) "
+        "requires native bracket exits; remove --legacy-bar-exits.\n"
     )
     assert not output.exists()
 
 
-@pytest.mark.parametrize("entry_order", ["market", "limit"])
-def test_legacy_bar_exits_accept_regular_tp(monkeypatch, tmp_path, entry_order):
+def test_legacy_bar_exits_accept_market_only(monkeypatch, tmp_path):
     output = tmp_path / "output"
-    strategy_args = _execution_args(tmp_path, entry_order=entry_order) if entry_order == "limit" else []
-    _main(monkeypatch, _argv(output, *strategy_args, "--legacy-bar-exits"))
+    _main(monkeypatch, _argv(output, "--legacy-bar-exits"))
     metrics = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
     assert metrics["exit_model"] == "bar_close_heuristic"
-    if entry_order == "limit":
-        assert metrics["limit_fill_rule"] == "cross"
-        assert "limit_entry" in metrics
-    else:
-        assert "limit_fill_rule" not in metrics
-        assert "limit_entry" not in metrics
+    assert "limit_fill_rule" not in metrics
+    assert "limit_entry" not in metrics
 
 
 @pytest.mark.parametrize("rule, supplied, required", [("cross", "1", "0"), ("touch", "0", "1")])

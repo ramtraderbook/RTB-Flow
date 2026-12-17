@@ -77,6 +77,15 @@ class MakerExecutionUnsupportedError(ValueError):
     """Un carril sin fills maker recibió una estrategia que los requiere."""
 
 
+def require_native_brackets_for_maker_execution(strategies: Iterable[Strategy]) -> None:
+    """Rechaza el carril bar-close, sin brackets ni quotes para matching."""
+    if any(strategy.execution.uses_maker_execution for strategy in strategies):
+        raise MakerExecutionUnsupportedError(
+            "Maker execution (execution.entry_order=limit or execution.tp_order=limit_post_only) "
+            "requires native bracket exits; remove --legacy-bar-exits."
+        )
+
+
 def require_replay_for_maker_execution(strategies: Iterable[Strategy], *, lane: str) -> None:
     """Rechaza ejecución maker en un carril que no la puede ejecutar."""
     for strategy in strategies:
