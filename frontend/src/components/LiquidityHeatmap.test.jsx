@@ -112,6 +112,79 @@ describe('LiquidityHeatmap — canvas redraw on new samples (C1 regression)', ()
     __resetDepthHistoryForTest()
   })
 
+  it('uses the bounded UTC archive without displaying or seeding live samples', async () => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const params = new URL(url, 'http://localhost').searchParams
+      if (!params.has('provider')) return { ok: true, json: async () => ({ available: false }) }
+      const ts = Number(params.get('end'))
+      return { ok: true, json: async () => ({
+        provider: 'cryptohftdata', fidelity: 'uncertified', available: true, bucket_size: Number(params.get('bucket')),
+        columns: [
+          { ts: ts - 1000, mid: 80000, buckets: { 80000: { bid: 2, ask: 0 } } },
+          { ts, mid: null, buckets: {}, gap: true },
+        ],
+      }) }
+    })
+    const fills = []
+    ctxSpy.fillRect.mockImplementation(() => fills.push(ctxSpy.fillStyle))
+    render(<LiquidityHeatmap />)
+    const liveUpdate = () => {
+      vi.advanceTimersByTime(1000)
+      useStore.setState({ dom: { ...emptyDom, bids: [['100000', '3']] } })
+    }
+    act(liveUpdate)
+    expect(ctxSpy.fillText.mock.calls.some(([label]) => label === '100.000')).toBe(true)
+    expect(new URL(request.mock.calls[0][0], 'http://localhost').search).toBe('?window=2m&bucket=100')
+
+    ctxSpy.fillText.mockClear()
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Histórico CryptoHFTData' })))
+    expect(screen.getByText('CryptoHFTData · fidelidad no certificada')).toBeVisible()
+    expect(screen.queryByRole('group', { name: 'trades' })).not.toBeInTheDocument()
+    const picker = screen.getByLabelText('Fin de ventana (UTC)')
+    expect(picker).toHaveAttribute('min', '2026-06-17T00:00')
+    expect(picker).toHaveAttribute('max', '2026-12-13T23:59:59')
+    const beforeInvalid = request.mock.calls.length
+    fireEvent.change(picker, { target: { value: '2026-06-16T23:59' } })
+    expect(request).toHaveBeenCalledTimes(beforeInvalid)
+    fireEvent.change(picker, { target: { value: '2026-12-14T00:00' } })
+    expect(request).toHaveBeenCalledTimes(beforeInvalid)
+    await act(async () => fireEvent.change(picker, { target: { value: '2026-07-12T10:30' } }))
+    const params = new URL(request.mock.lastCall[0], 'http://localhost').searchParams
+    expect(Object.fromEntries(params)).toEqual({ provider: 'cryptohftdata', end: String(Date.parse('2026-07-12T10:30Z')), window: '2m', bucket: '100' })
+    expect(ctxSpy.fillText.mock.calls.some(([label]) => label === '80.000')).toBe(true)
+    expect(fills).toContain('#f59e0b')
+    const paints = ctxSpy.clearRect.mock.calls.length
+    act(liveUpdate)
+    expect(ctxSpy.clearRect).toHaveBeenCalledTimes(paints)
+
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '$500' })))
+    expect(new URL(request.mock.lastCall[0]).searchParams.get('bucket')).toBe('500')
+    const beforeReturn = ctxSpy.clearRect.mock.calls.length
+    ctxSpy.fillText.mockClear()
+    fills.length = 0
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Live' })))
+    expect(screen.queryByLabelText('Fin de ventana (UTC)')).not.toBeInTheDocument()
+    expect(screen.queryByText('CryptoHFTData · fidelidad no certificada')).not.toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'trades' })).toBeVisible()
+    expect(ctxSpy.fillText.mock.calls.some(([label]) => label === '100.000')).toBe(true)
+    expect(ctxSpy.fillText.mock.calls.some(([label]) => label === '80.000')).toBe(false)
+    expect(fills.filter((fill) => fill.startsWith('rgba(59, 130, 246,'))).toHaveLength(2)
+    expect(fills).not.toContain('#f59e0b')
+    act(liveUpdate)
+    expect(ctxSpy.clearRect.mock.calls.length).toBeGreaterThan(beforeReturn + 1)
+  })
+
+  it('shows an explicit archive error rather than live fallback', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => ({
+      ok: !url.includes('provider='), json: async () => ({ available: false }),
+    }))
+    const { container } = render(<LiquidityHeatmap />)
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Histórico CryptoHFTData' })))
+    expect(screen.getByRole('alert')).toHaveTextContent('No se pudo cargar el histórico CryptoHFTData')
+    expect(container.querySelector('canvas')).toBeNull()
+    expect(screen.queryByText('stale')).not.toBeInTheDocument()
+  })
+
   it('caches canvas chrome across data paints and refreshes it on resize while preserving depth colors', () => {
     let resize
     global.ResizeObserver = class {

@@ -37,6 +37,8 @@ export interface DepthHistoryOptions {
    * the app lifetime by the first mount.
    */
   sampleIntervalMs?: number
+  /** A separate source view must not read or reconfigure this live buffer. */
+  enabled?: boolean
   maxCols?: number
   bucketSize?: number
 }
@@ -261,26 +263,31 @@ export function __resetDepthHistoryForTest() {
   moduleState.seededBuckets.clear()
 }
 
-export default function useDepthHistory(options: DepthHistoryOptions = {}): DepthHistorySnapshot {
-  const { sampleIntervalMs = 1000, maxCols = 120, bucketSize = 100 } = options
+const DISABLED_HISTORY: DepthHistorySnapshot = { columns: [], connected: true, revision: 0 }
 
-  const connected = useStore((s) => s.connected)
+export default function useDepthHistory(options: DepthHistoryOptions = {}): DepthHistorySnapshot {
+  const { sampleIntervalMs = 1000, maxCols = 120, bucketSize = 100, enabled = true } = options
+
+  const connected = useStore((s) => enabled ? s.connected : true)
   const [, forceTick] = useState(0)
 
   useEffect(() => {
+    if (!enabled) return
     setBucketSize(bucketSize)
     ensureSubscription(sampleIntervalMs)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bucketSize])
+  }, [bucketSize, enabled])
 
   useEffect(() => {
+    if (!enabled) return
     const listener = () => forceTick((t) => t + 1)
     moduleState.listeners.add(listener)
     return () => {
       moduleState.listeners.delete(listener)
     }
-  }, [])
+  }, [enabled])
 
+  if (!enabled) return DISABLED_HISTORY
   const all = moduleState.columns
   const columns = all.length > maxCols ? all.slice(all.length - maxCols) : all
 

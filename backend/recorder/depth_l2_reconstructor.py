@@ -50,6 +50,8 @@ from typing import Any
 
 import pandas as pd
 
+from backend.recorder.depth_l2_gaps import DeclaredDepthCuts
+
 logger = logging.getLogger(__name__)
 
 _LIST_COLS = ("bid_prices", "bid_qtys", "ask_prices", "ask_qtys")
@@ -118,7 +120,7 @@ def bucket_book(
     return {k: acc[k] for k in sorted(acc)}
 
 
-def _empty_book_result(ts: int, checkpoint_ts: int = -1, gap: bool = False) -> dict:
+def _empty_book_result(ts: int, checkpoint_ts: int | None = -1, gap: bool = False) -> dict:
     return {"bids": {}, "asks": {}, "ts": int(ts), "gap": gap, "checkpoint_ts": checkpoint_ts}
 
 
@@ -148,6 +150,7 @@ class DepthL2Reconstructor:
         self._ckpt_ts: list[int] = []
         self._diff_ts: list[int] = []
         self._reference_changes: dict[int, bool] = {}
+        self._declared: DeclaredDepthCuts | None = None
 
     # ── Rutas ──────────────────────────────────────────────────────────────
 
@@ -245,10 +248,17 @@ class DepthL2Reconstructor:
             label="checkpoint",
         )
 
+        checkpoint_times = [c["ts"] for c in checkpoints]
+        # L21 puts the full interval straddling midnight in the arriving
+        # report. Look ahead one report only; don't load future Parquet.
+        next_day = (datetime.fromtimestamp(end_ts_ms / 1000, tz=timezone.utc).date()
+                    + timedelta(days=1)).isoformat()
+        declared = DeclaredDepthCuts(self._base_dir, [*dates, next_day], checkpoint_times)
         self._diffs = diffs
         self._reference_changes.clear()
+        self._declared = declared if declared else None
         self._checkpoints = checkpoints
-        self._ckpt_ts = [c["ts"] for c in checkpoints]
+        self._ckpt_ts = checkpoint_times
         self._diff_ts = [d["ts"] for d in diffs]
 
     @staticmethod
@@ -422,6 +432,18 @@ class DepthL2Reconstructor:
         idx = bisect.bisect_right(self._ckpt_ts, target_ts_ms) - 1
         return idx
 
+    def _declared_availability(self, ts: int, checkpoint_index: int) -> tuple[int, bool]:
+        """Return the eligible seed and whether a report masks this sample."""
+        if self._declared is None:
+            return checkpoint_index, False
+        checkpoint_ts = self._ckpt_ts[checkpoint_index] if checkpoint_index >= 0 else -1
+        # Explicit intervals remain meaningful even without a loaded seed.
+        if self._declared.gap_at(ts, -1):
+            return checkpoint_index, True
+        if self._declared.cold_at(ts, checkpoint_ts):
+            return -1, False
+        return checkpoint_index, self._declared.gap_at(ts, checkpoint_ts)
+
     def has_reference_boundary(self, start_ts_ms: int, end_ts_ms: int) -> bool:
         """Detecta referencias discontinuas en (start, end], sin alterar el book.
 
@@ -431,6 +453,8 @@ class DepthL2Reconstructor:
         """
         if end_ts_ms <= start_ts_ms:
             return False
+        if self._declared is not None and self._declared.crosses_boundary(start_ts_ms, end_ts_ms):
+            return True
         first = self._seed_checkpoint_index(start_ts_ms)
         last = self._seed_checkpoint_index(end_ts_ms)
         if first == last:
@@ -438,6 +462,9 @@ class DepthL2Reconstructor:
         if first < 0:
             return False  # Primera referencia: no hay book previo para comparar.
         for index in range(first + 1, last + 1):
+            checkpoint_ts = self._ckpt_ts[index]
+            if self._declared is not None and self._declared.gap_at(checkpoint_ts, checkpoint_ts):
+                continue  # Una referencia oculta (p. ej. carry a medianoche) no reinicia el book.
             if index not in self._reference_changes:
                 self._reference_changes[index] = self._checkpoint_reference_changed(index)
             if self._reference_changes[index]:
@@ -466,10 +493,14 @@ class DepthL2Reconstructor:
 
         Returns dict {bids, asks, ts, gap, checkpoint_ts}. bids/asks son dicts
         {price: qty} con claves ordenadas (determinismo). Si no hay checkpoint
-        semilla, retorna book vacío con checkpoint_ts=-1.
+        semilla, retorna book vacío con checkpoint_ts=-1. Un gap declarado
+        también retorna book vacío, con checkpoint_ts=None si no hay checkpoint
+        cargado: -1 se reserva para no_data en el consumidor Nautilus.
         """
         target_ts_ms = int(target_ts_ms)
-        ci = self._seed_checkpoint_index(target_ts_ms)
+        ci, declared_gap = self._declared_availability(target_ts_ms, self._seed_checkpoint_index(target_ts_ms))
+        if declared_gap:
+            return _empty_book_result(target_ts_ms, self._ckpt_ts[ci] if ci >= 0 else None, gap=True)
         if ci < 0:
             return _empty_book_result(target_ts_ms, checkpoint_ts=-1, gap=False)
 
@@ -575,7 +606,11 @@ class DepthL2Reconstructor:
         gap = False
 
         for sample_ts in samples:
-            ci = self._seed_checkpoint_index(sample_ts)
+            ci, declared_gap = self._declared_availability(sample_ts, self._seed_checkpoint_index(sample_ts))
+            if declared_gap:
+                columns.append({"ts": sample_ts, "mid": None, "buckets": {}, "gap": True})
+                seed_ci = -2  # Nunca conservar el cursor/book de un segmento cortado.
+                continue
             if ci != seed_ci:
                 # Cruzamos a un checkpoint distinto → re-sembrar.
                 seed_ci = ci
