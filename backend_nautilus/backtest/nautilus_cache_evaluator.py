@@ -87,7 +87,6 @@ def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: s
     this guard (Round-2 Judgment-Day regression fix; see actor_planner.py).
     """
     from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
-    from backend_nautilus.signals.execution_config import require_replay_for_maker_execution
     from backend_nautilus.signals.strategy_loader import load_strategies
 
     # NOTE: strategy_names here are FILENAME (basename) identifiers — the same
@@ -100,9 +99,6 @@ def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: s
         strategies.extend(loaded.values())
     if not strategies:
         return
-    # Reuse the preflight's loaded set so serial and parallel callers reject
-    # maker execution before cache access without a second YAML pass.
-    require_replay_for_maker_execution(strategies, lane="Cribado (cache)")
     plan = plan_for_strategies(strategies, mode="precise", planner_mode=PlannerMode.WARN)
     if not plan.depth_actor_trust_tiers:
         return
@@ -170,6 +166,7 @@ class StrategyContext:
     advance (JD-A-R2-002 fix). This prevents the crossing from being consumed
     (and the refresh silently dropped) on a snapshot that never reaches the
     ``_update_context`` call."""
+    execution_ignored: str | None = None
 
 
 class _TProxy:
@@ -382,6 +379,7 @@ def _build_strategy_context(
     from backend_nautilus.registry.adapter import RegistryAdapter
     from backend_nautilus.registry.bridge import RegistryBridge
     from backend_nautilus.signals.context_evaluator import ContextEvaluator
+    from backend_nautilus.signals.execution_config import ExecutionConfig
     from backend_nautilus.signals.exit_manager import ExitManager
     from backend_nautilus.signals.market_mode import MarketModeClassifier
     from backend_nautilus.signals.strategy_loader import load_strategies
@@ -441,6 +439,12 @@ def _build_strategy_context(
     strategy._strategies = load_strategies(strategies_dir, strategy_name=strategy_name)
 
     ctx = StrategyContext(registry=registry, bridge=bridge_obj, strategy=strategy)
+    for loaded in strategy._strategies.values():
+        if loaded.execution.uses_maker_execution:
+            # These are fresh, context-local objects; preserve strategy identity
+            # (including loader admission) and leave the source YAML for Replay.
+            loaded.execution = ExecutionConfig()
+            ctx.execution_ignored = "maker"
 
     # JD-A-R5 FIX L2: _build_strategy_context never calls strategy.on_start(),
     # so on_start's B1 defense-in-depth guard
@@ -981,19 +985,31 @@ def _finalize_strategy(
         )
 
     sim = ctx.strategy._sim
-    all_trades = [trade.to_dict() for trade in sim.trade_history] if sim else []
-    all_equity = sim.equity_curve if sim else []
-
-    closed = [trade for trade in all_trades if trade.get("status") != "OPEN"]
-    proxies = [_TProxy(trade) for trade in closed]
-    metrics = BacktestMetrics.calculate(
-        trades=proxies, initial_capital=initial_capital, equity_curve=all_equity
-    )
-    # B4: preserve calculate()'s unfloored final_capital on a liquidated run;
-    # sim.capital is floored at 0 and would hide the true wipeout.
-    metrics["final_capital"] = BacktestMetrics.reconcile_final_capital(
-        metrics, sim.capital if sim else initial_capital
-    )
+    if ctx.execution_ignored:
+        # The MARKET simulator kept entry/exit state identical to the MARKET
+        # twin during evaluation, but its ledger is not maker fill evidence.
+        ctx.strategy._sim = None
+        all_trades = []
+        metrics = {
+            "execution_ignored": ctx.execution_ignored,
+            "approximate": True,
+            "execution_note": "Maker execution ignored for screening; maker PnL requires a fresh Replay Nautilus.",
+            "entry_times": [int(signal.timestamp) for signal in ctx.strategy.signals
+                            if signal.type.value in {"LONG", "SHORT"}],
+        }
+    else:
+        all_trades = [trade.to_dict() for trade in sim.trade_history] if sim else []
+        all_equity = sim.equity_curve if sim else []
+        closed = [trade for trade in all_trades if trade.get("status") != "OPEN"]
+        proxies = [_TProxy(trade) for trade in closed]
+        metrics = BacktestMetrics.calculate(
+            trades=proxies, initial_capital=initial_capital, equity_curve=all_equity
+        )
+        # B4: preserve calculate()'s unfloored final_capital on a liquidated run;
+        # sim.capital is floored at 0 and would hide the true wipeout.
+        metrics["final_capital"] = BacktestMetrics.reconcile_final_capital(
+            metrics, sim.capital if sim else initial_capital
+        )
     metrics["result_class"] = "SCREENING"
     metrics["cache_source"] = CACHE_SOURCE_NAUTILUS_NATIVE
     # JD-A-002: a context that aborted with BacktestInvalidStrategyError mid-batch
@@ -1161,9 +1177,12 @@ def evaluate_from_nautilus_cache(
 
         days_eval += 1
         if verbose and days_eval % 10 == 0:
-            pnl = ctx.strategy._sim.capital - initial_capital if ctx.strategy._sim else 0
-            trades = len(ctx.strategy._sim.trade_history) if ctx.strategy._sim else 0
-            print(f"  [{day_cache.key.date}] {days_eval}d | {trades} trades | PnL ${pnl:+,.2f}")
+            if ctx.execution_ignored:
+                print(f"  [{day_cache.key.date}] {days_eval}d | maker execution ignored (signals only)")
+            else:
+                pnl = ctx.strategy._sim.capital - initial_capital if ctx.strategy._sim else 0
+                trades = len(ctx.strategy._sim.trade_history) if ctx.strategy._sim else 0
+                print(f"  [{day_cache.key.date}] {days_eval}d | {trades} trades | PnL ${pnl:+,.2f}")
         # ADR-3: _maybe_daily_reset(ts_ms - 1) is called inside _feed_snapshot
         # (before _evaluate), mirroring on_trade_tick → on_bar ordering in
         # live/replay (the `ts_ms - 1` probe is FIX 2, Round-2 JD — see the

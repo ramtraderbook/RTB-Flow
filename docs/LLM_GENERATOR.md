@@ -1133,6 +1133,14 @@ datos no financieros —cantidad de señales de entrada, sus timestamps y la ven
 del run—. El prefiltro financiero (abajo) usa métricas aproximadas del Cribado
 únicamente para descartar; nunca aprueba ni ordena.
 
+**Excepción para YAML maker:** Cribado ignora la ejecución (evalúa como MARKET
+con TP normal) y conserva el YAML original para el Replay Nautilus fresco.
+La evidencia guarda `execution_ignored: "maker"`, `approximate: true` y la nota
+sobre el Replay bajo `fitness_json.screening_evidence`. Se aplica el gate de
+actividad cuando está habilitado, pero no el prefiltro financiero: Cribado no
+publica fills, curva de equity, PnL ni WR para maker. Las métricas financieras
+requieren Replay Nautilus fresco con la ejecución maker original.
+
 ### Gate de actividad (relativo a la ventana)
 
 Con `window_days` = días calendario inclusivos de `[date_from, date_to]`:

@@ -158,24 +158,6 @@ def test_live_refuses_before_depth_feed_or_node(tmp_path, monkeypatch, capsys, m
     assert captured.err == "ERROR: " + _refusal("Live execution", "candidate", feature) + "\n"
 
 
-@pytest.mark.parametrize("route", ["single", "batch", "parallel"])
-@pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)
-def test_cache_evaluator_refuses_before_cache_resolution(tmp_path, monkeypatch, route, block, feature):
-    from backend_nautilus.backtest import nautilus_cache_evaluator as cache
-    from backend_nautilus.backtest import nautilus_cache_parallel as parallel
-
-    _save(tmp_path, block)
-    monkeypatch.setattr(cache, "_resolve_cache_context", lambda **_: pytest.fail("accessed cache context"))
-    routes = {
-        "single": lambda **kw: cache.evaluate_from_nautilus_cache("candidate", **kw),
-        "batch": lambda **kw: cache.batch_evaluate_from_nautilus_cache(["candidate"], **kw),
-        "parallel": lambda **kw: parallel.batch_evaluate_parallel(["candidate"], workers=1, **kw),
-    }
-    with pytest.raises(ValueError) as exc:
-        routes[route](date_from="2026-03-10", date_to="2026-03-10", strategies_dir=str(tmp_path))
-    assert str(exc.value) == _refusal("Cribado (cache)", "candidate", feature)
-
-
 @pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)
 @pytest.mark.parametrize(("mode", "live", "lane"), [
     ("compat_fixed_slippage", False, "compat_fixed_slippage"),
@@ -282,36 +264,3 @@ def test_cache_evaluator_default_reaches_cache_resolution(tmp_path, monkeypatch,
             cache.batch_evaluate_from_nautilus_cache(["candidate"], **kwargs)
         else:
             parallel.batch_evaluate_parallel(["candidate"], workers=1, **kwargs)
-
-
-def test_generator_records_maker_skips_and_screens_default(tmp_path, monkeypatch):
-    from backend_nautilus.backtest import nautilus_cache_parallel as parallel
-    from backend_nautilus.generator.nautilus_batch_worker import _run
-    from backend_nautilus.tests.test_nautilus_batch_worker import (
-        _MockStrategy, _mock_metrics, _read_run, _read_strategies, _setup_test_db,
-    )
-
-    default = _save(tmp_path, "{}", "market_default")
-    rejected = {}
-    generated = [{"name": default.stem, "yaml": default.read_text(encoding="utf-8")}]
-    for i, (block, feature) in enumerate(LIMIT_CASES):
-        path = _save(tmp_path, block, f"maker_{i}")
-        rejected[path.stem] = "NAUTILUS_UNSUPPORTED: " + _refusal("Cribado (cache)", path.stem, feature)
-        generated.append({"name": path.stem, "yaml": path.read_text(encoding="utf-8")})
-    db_path = str(tmp_path / "generator.db")
-    _setup_test_db(db_path, "maker_run", generated)
-
-    def fake_evaluate(*, strategy_names, **_):
-        assert strategy_names == [default.stem]
-        return {default.stem: ([], _mock_metrics(), _MockStrategy())}
-
-    monkeypatch.setattr(parallel, "batch_evaluate_parallel", fake_evaluate)
-    _run("maker_run", db_path, str(tmp_path / "cache"))
-    assert _read_run(db_path, "maker_run")["status"] == "completed"
-    rows = {r["strategy_name"]: r for r in _read_strategies(db_path, "maker_run")}
-    assert set(rows) == {default.stem, *rejected}
-    assert not any(reason.startswith("NAUTILUS_UNSUPPORTED:") for reason in json.loads(rows[default.stem]["filter_failures"]))
-    for name, reason in rejected.items():
-        assert rows[name]["passes_filters"] == 0
-        assert rows[name]["result_class"] == "SCREENING"
-        assert json.loads(rows[name]["filter_failures"]) == [reason]

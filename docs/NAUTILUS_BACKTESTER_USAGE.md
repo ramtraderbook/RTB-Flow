@@ -369,6 +369,15 @@ bar-close heuristic. Campaign integration is separate. Both lanes wait for maker
 orders and exposure to reconcile before re-entry. At EOF, maker replay adds no
 synthetic trade tick; any reconciled stop-time flatten is unscored.
 
+**Cribado is signals only.** The Python cache evaluator (single or batch)
+accepts maker YAML and evaluates it as MARKET with regular TP. It leaves the
+YAML unchanged and reports `entry_times`, `execution_ignored: "maker"`,
+`approximate: true`, and a note that maker PnL requires fresh Replay Nautilus.
+It does not export trades, equity, PnL or win rate for maker YAML. The standalone
+`run_backtest_nautilus.py --use-nautilus-cache` CLI still rejects maker YAML;
+use the Generator or Python evaluator for this screening path. Replay compat
+does not execute maker orders.
+
 **Limits.** Replay uses aggTrades and synthetic quotes where enabled, not
 captured L2 or real Binance FIFO. The simulated queue cannot recover orders
 ahead, real cancels or actual queue priority; LIMIT amendments can reset
