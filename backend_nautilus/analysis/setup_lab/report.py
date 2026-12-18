@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .engine import Config, Result
+from .liquidations import PERCENTILES
 
 
 def _summary(result: Result, config: Config, schema: str) -> str:
@@ -33,6 +34,13 @@ def _summary(result: Result, config: Config, schema: str) -> str:
             f'- OI: {oi}/{expected*288} five-minute samples',
             f'- long/short ratio: {ratio}/{expected*288} five-minute samples',
             f'- funding: {funding}/{expected*3} scheduled settlements',
+        ])
+        if label in result.liquidation_gaps:
+            gaps = result.liquidation_gaps[label]
+            lines.append(f'- liquidation files: {expected-len(gaps)}/{expected} UTC days ({len(gaps)} missing)')
+            if gaps:
+                lines.append(f'- liquidation missing UTC days: {", ".join(map(str, gaps))}')
+        lines.extend([
             f'- Same-bar ambiguous: {ambiguous}/{n}' + (f' ({ambiguous/n:.2%})' if n else ' (no scored trades)'),
             '- Missing signal inputs (one count per unavailable family/variant opportunity):',
         ])
@@ -49,8 +57,17 @@ def _summary(result: Result, config: Config, schema: str) -> str:
     lines.extend(['## Frozen design thresholds', '', f'- Funding deciles: {fit.funding}',
                   f'- Ratio deciles by TF: {dict(sorted(fit.ratio.items()))}',
                   f'- OI quintiles by (TF, hours): {dict(sorted(fit.oi.items()))}',
-                  f'- 1h OI change (mean, SD) by TF: {dict(sorted(fit.oi_z.items()))}', '',
-                  '## Survivors', ''])
+                  f'- 1h OI change (mean, SD) by TF: {dict(sorted(fit.oi_z.items()))}', ''])
+    if fit.cascades:
+        lines.extend(['Liquidation notional thresholds (USDT):', '',
+                      '| Minutes | Force order side | Known design windows | '
+                      + ' | '.join(tail for tail, _ in PERCENTILES) + ' |',
+                      '|---:|---|---:|---:|---:|---:|'])
+        for (tf, side), threshold in sorted(fit.cascades.items()):
+            levels = ' | '.join(f'{v:.12g}' for v in threshold.levels)
+            lines.append(f'| {tf} | {side} | {threshold.n} | {levels} |')
+        lines.append('')
+    lines.extend(['## Survivors', ''])
     if not survivors:
         lines.append('No survivors.')
     else:
