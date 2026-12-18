@@ -120,6 +120,131 @@ def test_operator_flatten_closes_fill_that_beats_a_pending_entry_cancel():
     assert len(r.orders['other']) == 1 and r.net == 0.
 
 
+@pytest.mark.parametrize('brackets', [False, True])
+def test_operator_flatten_retries_after_synchronous_close_failure(brackets):
+    attempts = []
+
+    class RetryProbe(_LiveProbe):
+        def close_all_positions(self, *args, **kwargs):
+            attempts.append(self.snapshots[-1][0])
+            if len(attempts) == 1:
+                raise RuntimeError('transient')
+            return super().close_all_positions(*args, **kwargs)
+
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            if self.snapshots[-1][0] == 2:
+                with pytest.raises(RuntimeError, match='not submitted'):
+                    self.request_maker_flatten()
+                assert self._pending_native_exit is None
+                if brackets:
+                    stop = self.cache.order(self._bracket_sl_id)
+                    assert stop.is_open and not stop.is_pending_cancel and float(stop.leaves_qty) == .010
+            if self.snapshots[-1][0] == 3:
+                self.request_maker_flatten()
+                self.request_maker_flatten()  # A genuinely dispatched close is still deduplicated.
+
+    r = _run([(0, 50000, 1), (1, 49949, .010), (2, 50000, 1),
+              (3, 50000, 1), (8, 48900, 1)], brackets=brackets, probe_type=RetryProbe)
+    assert attempts == [2, 3]
+    assert r.orders['other'] == [('FILLED', .010, .010, True, False, 'GTC')]
+    assert r.net == 0.
+
+
+def test_operator_flatten_closes_in_flight_market_entry_with_post_only_tp():
+    from scripts import run_live_nautilus as live
+
+    observed_net = {}
+
+    class MarketRaceProbe(_LiveProbe):
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            sec = self.snapshots[-1][0]
+            observed_net[sec] = float(self.portfolio.net_position(tick.instrument_id))
+            if sec == 1:
+                live._flatten_strategy_position(self, tick.instrument_id)
+                assert live._maker_flatten_pending(self)
+                assert self._pending_native_exit is None
+
+    r = _run([(0, 50000, 1), (1, 50000, 1), (2, 50000, 1),
+              (3, 50000, 1), (8, 50000, 1), (9, 51100, 1)], market=True,
+             tp_post_only=True, insert_ms=1500., brackets=False, probe_type=MarketRaceProbe)
+    assert observed_net[1] == observed_net[8] == 0.
+    assert r.orders['other'] == [('FILLED', .010, .010, True, False, 'GTC')]
+    assert 'take_profit_1' not in r.orders
+    assert [(row['exit_reason'], row['exit_fill_quantity']) for row in r.ledger] == [('operator_flatten', .010)]
+
+
+@pytest.mark.parametrize('always_fails', [True, False])
+def test_stop_resize_recovers_from_synchronous_cancel_failure(always_fails):
+    attempts = []
+    observed = {}
+
+    class CancelFailure(_LiveProbe):
+        def on_start(self):
+            self._config.maker_stop_requires_replace = True
+            super().on_start()
+
+        def cancel_order(self, order, *args, **kwargs):
+            if order.order_type.name == 'STOP_MARKET':
+                attempts.append(float(order.quantity))
+                if (always_fails and self.snapshots[-1][0] < 11) or len(attempts) == 1:
+                    raise RuntimeError('transport')
+            return super().cancel_order(order, *args, **kwargs)
+
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            sec = self.snapshots[-1][0]
+            observed[sec] = (
+                float(self.portfolio.net_position(tick.instrument_id)),
+                [float(o.leaves_qty) for o in self.cache.orders_open()
+                 if o.order_type.name == 'STOP_MARKET'],
+            )
+            if always_fails and sec == 11:
+                # Transport is back; existing orphan cleanup must drain the old stop.
+                self._live_sweep_orphan_protective_orders()
+
+    r = _run([(0, 50000, 1), (1, 49949, .004), (2, 49948, .006), (3, 50000, 1),
+              (8, 50000, 1), (9, 51100, 1), (10, 51100, 1), (11, 51100, 1)],
+             brackets=True, tp_post_only=True, probe_type=CancelFailure)
+    assert attempts[:2] == [.004, .004]
+    if always_fails:
+        assert observed[8][0] == 0.
+        assert r.orders['other'] == [('FILLED', .010, .010, True, False, 'GTC')]
+    else:
+        assert observed[8] == (.010, [.010])
+        assert 'other' not in r.orders
+    assert r.net == 0.
+
+
+def test_stop_resize_flattens_after_synchronous_replacement_submission_failure():
+    attempts = []
+    observed_net = {}
+
+    class SubmitFailure(_LiveProbe):
+        def on_start(self):
+            self._config.maker_stop_requires_replace = True
+            super().on_start()
+
+        def submit_order(self, order, *args, **kwargs):
+            if order.order_type.name == 'STOP_MARKET' and float(order.quantity) > .004:
+                attempts.append(float(order.quantity))
+                raise RuntimeError('submission unavailable')
+            return super().submit_order(order, *args, **kwargs)
+
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            observed_net[self.snapshots[-1][0]] = float(self.portfolio.net_position(tick.instrument_id))
+
+    r = _run([(0, 50000, 1), (1, 49949, .004), (2, 49948, .006), (3, 50000, 1),
+              (8, 48900, 1), (9, 51100, 1)], brackets=True, probe_type=SubmitFailure)
+    assert attempts == [.010]
+    assert observed_net[8] == 0.
+    assert r.orders['stop_loss'] == [('CANCELED', .004, 0., True, False, 'GTC')]
+    assert r.orders['other'] == [('FILLED', .010, .010, True, False, 'GTC')]
+    assert r.net == 0.
+
+
 def test_binance_native_stop_replaced_at_confirmed_quantity():
     attempts = []
 

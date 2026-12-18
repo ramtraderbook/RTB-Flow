@@ -61,6 +61,7 @@ class MakerDrain:
     first_ledger_row: int
     exit_ids: set[ClientOrderId] = field(default_factory=set)
     eof_close_tag: str | None = None
+    market_full_exit: tuple[ExitSignal, float, float] | None = None
 
 
 @dataclass

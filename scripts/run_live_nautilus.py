@@ -4144,6 +4144,7 @@ def _maker_flatten_pending(strategy: Any) -> bool:
     if getattr(strategy, "_maker_drain", None) is None:
         return False
     return (getattr(strategy, "_limit_entry", None) is not None
+            or getattr(strategy, "_pending_native_entry", None) is not None
             or strategy.has_open_protective_orders())
 
 
