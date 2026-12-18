@@ -100,3 +100,51 @@ def test_bin_removed_when_absent_from_window() -> None:
 
     bin_transient = float((transient // BIN_SIZE) * BIN_SIZE)
     assert bin_transient not in acc._bin_stats, "el bin transitorio debió eliminarse"
+
+
+def test_depth_history_http_keeps_real_columns_and_masks_declared_gaps(tmp_path, monkeypatch, caplog):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.tests.test_depth_l2_report_gaps import BASE, _raw_dirs, _write_checkpoints, cp, marker
+    from backend.api.routes import router
+    from backend.config import settings
+
+    monkeypatch.setattr(settings, 'symbol', 'BTCUSDT')
+    monkeypatch.chdir(tmp_path)
+    _, ckpt = _raw_dirs('data')
+    _write_checkpoints(ckpt, [cp(BASE, 10, 1), cp(BASE+2_000, 11, 4)])
+    app = FastAPI()
+    app.include_router(router)
+    url = '/api/dom/depth-history'
+    params = {'window': '2m', 'bucket': 100, 'end': BASE+2_000}
+    gap_column = {'ts': BASE+1_000, 'mid': None, 'buckets': {}, 'gap': True}
+    with TestClient(app) as client:
+        native = client.get(url, params=params)
+        assert native.status_code == 200
+        assert native.json()['columns'][-2]['buckets']['100.0']['bid'] == 1.0
+
+        path = marker('data', BASE, [(BASE, BASE+2_000, {})])
+        converted = client.get(url, params=params)
+        assert converted.status_code == 200
+        expected = native.json()
+        expected['columns'][-2] = gap_column
+        assert converted.json() == expected
+
+        # All samples are in a report-proven gap, with no loaded Parquet seed.
+        start = BASE+1_200_000
+        marker('data', BASE, [(start, None, {})])
+        only_gap = client.get(url, params=dict(params, end=start+1_000_000))
+        assert only_gap.status_code == 200
+        assert only_gap.json() == {
+            'columns': [dict(gap_column, ts=start+880_000+i*1_000) for i in range(121)],
+            'available': True, 'window': '2m', 'bucket_size': 100, 'sample_interval_ms': 1000,
+        }
+
+        path.write_text('{', encoding='utf-8')
+        malformed = client.get(url, params=params)
+        assert malformed.status_code == 200
+        assert malformed.json() == {
+            'columns': [], 'available': False, 'window': '2m', 'bucket_size': 100, 'sample_interval_ms': 1000,
+        }
+        assert '_done.json' in caplog.text

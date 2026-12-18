@@ -175,6 +175,125 @@ def test_run_launches_subprocess_and_returns_run_id(client, tmp_path):
         assert data["strategy"] == "momentum_long"
 
 
+@pytest.mark.parametrize("maker", [False, True])
+@pytest.mark.parametrize(("label", "profile", "levels", "code", "detail"), [
+    (None, None, None, 200, None),
+    ("live", None, None, 200, None),
+    ("cryptohftdata", None, None, 200, None),
+    ("other", None, None, 422, "depth_provider"),
+    (None, "full", None, 200, None),
+    (None, "full", None, 400, "depth_profile is not supported with nautilus_l2_fill"),
+    ("cryptohftdata", "live-like", None, 200, None),
+    ("live", "live-like", 1, 200, None),
+    ("live", "live-like", 100000, 200, None),
+    (None, "live-like", None, 400, "depth_profile live-like requires depth_provider"),
+    ("live", "full", 2, 400, "depth_levels requires depth_profile live-like"),
+    ("live", "live-like", 0, 422, "depth_levels"),
+    ("live", "live-like", 100001, 422, "depth_levels"),
+    ("live", "live-like", True, 422, "depth_levels"),
+    ("live", "other", None, 422, "depth_profile"),
+])
+def test_depth_provider_projection(client, tmp_path, monkeypatch, label, profile, levels, code, detail, maker):
+    from backend.recorder import depth_l2_providers
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    repo = tmp_path / "repo"
+    roots = {"live": repo / "data",
+             "cryptohftdata": repo / "results/data-recovery/historical/cryptohftdata"}
+    for root in roots.values():
+        root.mkdir(parents=True)
+    output = tmp_path / "output"
+    output.mkdir()
+    monkeypatch.setattr(depth_l2_providers, "_REPO_ROOT", repo)
+    mock_proc = MagicMock(pid=22422)
+    mock_proc.poll.return_value = None
+    data_dir = tmp_path / "aggTrades-root"
+    body = _valid_run_body(**{
+        key: value for key, value in dict(depth_provider=label, depth_profile=profile, depth_levels=levels).items()
+        if value is not None
+    })
+    if detail == "depth_profile is not supported with nautilus_l2_fill":
+        body["execution_mode"] = "nautilus_l2_fill"
+    if maker:
+        body.update(limit_fill_rule="touch", maker_fees_pct=0.03)
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_DATA_DIR", data_dir),
+        patch.object(routes_mod, "_RESULTS_DIR", output),
+        patch.object(routes_mod, "_LOGS_DIR", output),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(f"{_BASE}/run", json=body)
+
+    assert resp.status_code == code, resp.text
+    if code != 200:
+        if code == 422:
+            assert resp.json()["detail"][0]["loc"] == ["body", detail]
+        else:
+            assert resp.json()["detail"] == detail
+        popen.assert_not_called()
+        assert list(output.iterdir()) == []
+        return
+    cmd = popen.call_args.args[0]
+    assert cmd[cmd.index("--data-dir") + 1] == str(data_dir)
+    launch = resp.json()
+    run_id = launch["run_id"]
+    status = client.get(f"{_BASE}/runs/{run_id}/status")
+    listed = client.get(f"{_BASE}/runs")
+    assert status.status_code == listed.status_code == 200
+    payloads = (launch, status.json(), next(run for run in listed.json() if run["run_id"] == run_id))
+    if maker:
+        assert cmd[cmd.index("--limit-fill-rule") + 1] == "touch"
+        assert cmd[cmd.index("--maker-fees-pct") + 1] == "0.03"
+        assert all(payload["requested_limit_fill_rule"] == "touch" for payload in payloads)
+    else:
+        assert "--limit-fill-rule" not in cmd
+        assert all("requested_limit_fill_rule" not in payload for payload in payloads)
+    if label is None:
+        assert "--depth-provider" not in cmd
+        assert all("depth_provider" not in payload for payload in payloads)
+    else:
+        assert cmd[cmd.index("--depth-provider") + 1] == label
+        expected = {"provider": label, "root": str(roots[label].resolve()),
+                    "fidelity": "uncertified" if label == "cryptohftdata" else "native"}
+        assert all(payload["depth_provider"] == expected for payload in payloads)
+
+    for flag, value in (("--l2-depth-profile", profile), ("--l2-depth-levels", levels)):
+        if value is None:
+            assert flag not in cmd
+        else:
+            assert cmd[cmd.index(flag) + 1] == str(value)
+    for payload in payloads:
+        if profile is None:
+            assert "depth_profile" not in payload and "depth_levels" not in payload
+        else:
+            assert payload["depth_profile"] == profile
+            assert payload["depth_levels"] == ((levels or 2000) if profile == "live-like" else None)
+        if profile == "live-like":
+            assert payload["depth_profile_label"] == "depth live-like top-N (approximation)"
+
+
+@pytest.mark.parametrize("lane", [
+    {"cache_mode": "nautilus_native", "execution_mode": "compat_fixed_slippage"},
+    {"parity_report": True},
+    {"expected_binding": {}},
+    {"generator_association": {}},
+])
+@pytest.mark.parametrize(("selector", "detail"), [
+    ({"depth_provider": "live"}, "depth_provider requires a standalone raw-L2 Replay without cache or parity report"),
+    ({"depth_profile": "full"}, "depth_profile requires a standalone Replay without cache or parity report"),
+])
+def test_depth_controls_reject_nonstandalone_lanes(client, lane, selector, detail):
+    before = client.get(f"{_BASE}/runs").json()
+    with patch("subprocess.Popen") as popen:
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body(**lane, **selector))
+    assert resp.status_code == 400
+    assert resp.json() == {"detail": detail}
+    assert client.get(f"{_BASE}/runs").json() == before
+    popen.assert_not_called()
+
+
 def test_status_after_launch(client, tmp_path):
     """GET /runs/{run_id}/status returns status dict for a running run."""
     import backend_nautilus.api.backtest_routes as routes_mod

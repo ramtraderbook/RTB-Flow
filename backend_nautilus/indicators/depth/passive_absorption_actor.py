@@ -13,7 +13,7 @@ from backend.indicators.depth.absorption_passive import (
 )
 from backend_nautilus.data.depth_data import RawL2Snapshot
 from backend_nautilus.indicators.depth.pulling_actor import _book
-from backend_nautilus.indicators.depth.raw_book_tracker import RawBookTracker
+from backend_nautilus.indicators.depth.raw_book_tracker import RawBookTracker, _OwnedFloatBook
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 KEYS = ('passive_absorption_active', 'passive_absorption_levels',
@@ -77,8 +77,11 @@ class PassiveAbsorptionActor(Actor):
                 if data.gap or data.no_data or data.reseed:
                     self._reset()
                     return
-                bids = _book(data.bid_prices, data.bid_qtys)
-                asks = _book(data.ask_prices, data.ask_qtys)
+                # El tracker conserva estos mapas nuevos; el detector solo los lee.
+                bids = (_OwnedFloatBook.from_arrays(data.bid_prices, data.bid_qtys)
+                        or _book(data.bid_prices, data.bid_qtys))
+                asks = (_OwnedFloatBook.from_arrays(data.ask_prices, data.ask_qtys)
+                        or _book(data.ask_prices, data.ask_qtys))
                 result = self._tracker.process_snapshot(data.ts_event / 1_000_000, bids, asks)
                 if result.status == 'seed':
                     self._publish({})

@@ -45,10 +45,17 @@ import logging
 import math
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from itertools import islice
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
+
+from backend.recorder.depth_l2_gaps import DeclaredDepthCuts
 
 logger = logging.getLogger(__name__)
 
@@ -118,8 +125,110 @@ def bucket_book(
     return {k: acc[k] for k in sorted(acc)}
 
 
-def _empty_book_result(ts: int, checkpoint_ts: int = -1, gap: bool = False) -> dict:
+def _empty_book_result(ts: int, checkpoint_ts: int | None = -1, gap: bool = False) -> dict:
     return {"bids": {}, "asks": {}, "ts": int(ts), "gap": gap, "checkpoint_ts": checkpoint_ts}
+
+
+# Only Replay opts in. Bind to the resolved provider root; no process env,
+# heatmap grid changes, or leakage to concurrent callers or later runs.
+_REPLAY_DEPTH: ContextVar[tuple[Path, int] | None] = ContextVar("replay_depth", default=None)
+
+
+@contextmanager
+def replay_depth_projection(root: str | Path, levels: int) -> Iterator[None]:
+    """Project point snapshots from this provider while constructing Replay readers."""
+    token = _REPLAY_DEPTH.set((Path(root).resolve(), levels))
+    try:
+        yield
+    finally:
+        _REPLAY_DEPTH.reset(token)
+
+
+class _SortedBookSide:
+    """Keep price-ordered blocks so a new level only requires a local sort."""
+
+    _BLOCK_SIZE = 512
+
+    def __init__(self, levels: dict[float, float], *, reverse: bool) -> None:
+        # Preserve insertion order for the original sort's behavior on NaN prices.
+        self._levels = dict(levels)
+        self._reverse = reverse
+        self._dirty: set[int] = set()
+        keys = sorted(levels)
+        self._starts = keys[self._BLOCK_SIZE::self._BLOCK_SIZE]
+        self._blocks: list[dict[float, float]] | None = None
+        if not any(k != k for k in keys):
+            self._blocks = []
+            for i in range(0, len(keys), self._BLOCK_SIZE):
+                part = keys[i:i + self._BLOCK_SIZE]
+                self._blocks.append({k: levels[k] for k in (reversed(part) if reverse else part)})
+            if not self._blocks:
+                self._blocks.append({})
+
+    def __setitem__(self, price: float, qty: float) -> None:
+        self._levels[price] = qty
+        if self._blocks is None:
+            return
+        if price != price:
+            self._blocks = None
+            return
+        index = bisect.bisect_right(self._starts, price)
+        block = self._blocks[index]
+        if price not in block:
+            self._dirty.add(index)
+        block[price] = qty
+
+    def pop(self, price: float, default: None) -> None:
+        self._levels.pop(price, default)
+        if self._blocks is not None and price == price:
+            self._blocks[bisect.bisect_right(self._starts, price)].pop(price, default)
+
+    def snapshot(self, limit: int | None = None) -> dict[float, float]:
+        blocks = self._blocks
+        if blocks is None:
+            keys = sorted(self._levels, reverse=self._reverse)
+            return {k: self._levels[k] for k in (keys if limit is None else keys[:limit])}
+        result: dict[float, float] = {}
+        if limit is None:
+            for index in self._dirty:
+                self._sort_block(blocks, index)
+            self._dirty.clear()
+            for block in (reversed(blocks) if self._reverse else blocks):
+                result.update(block)
+            return result
+
+        # Keep the full state for diffs: removing a near-touch level can expose
+        # a previously hidden price. Only visit/sort blocks needed for output.
+        indices = range(len(blocks))
+        for index in (reversed(indices) if self._reverse else indices):
+            if index in self._dirty:
+                self._sort_block(blocks, index)
+                self._dirty.remove(index)
+            block = blocks[index]
+            remaining = limit - len(result)
+            if remaining >= len(block):
+                result.update(block)
+            else:
+                result.update(islice(block.items(), remaining))
+            if len(result) == limit:
+                break
+        return result
+
+    def _sort_block(self, blocks: list[dict[float, float]], index: int) -> None:
+        block = blocks[index]
+        blocks[index] = {k: block[k] for k in sorted(block, reverse=self._reverse)}
+
+
+class _PointWalk:
+    """Private state for consecutive point queries on one loaded checkpoint."""
+
+    def __init__(self, index: int, checkpoint: dict) -> None:
+        self.index = index
+        self.ts: int | None = None
+        self.bids = _SortedBookSide(checkpoint["bids"], reverse=True)
+        self.asks = _SortedBookSide(checkpoint["asks"], reverse=False)
+        self.prev_u = checkpoint["last_u"] if checkpoint["last_u"] >= 0 else None
+        self.gap = False
 
 
 class DepthL2Reconstructor:
@@ -138,6 +247,10 @@ class DepthL2Reconstructor:
     def __init__(self, data_dir: str = "data", symbol: str = "btcusdt") -> None:
         self._data_dir = data_dir
         self._symbol = symbol.lower()
+        projection = _REPLAY_DEPTH.get()
+        self._point_limit = (
+            projection[1] if projection is not None and Path(data_dir).resolve() == projection[0] else None
+        )
         # diffs: list de dicts {ts, U, u, pu, bids:[(p,q)...], asks:[(p,q)...]}
         # ordenados ascendente por (ts, u).
         self._diffs: list[dict] = []
@@ -148,6 +261,8 @@ class DepthL2Reconstructor:
         self._ckpt_ts: list[int] = []
         self._diff_ts: list[int] = []
         self._reference_changes: dict[int, bool] = {}
+        self._declared: DeclaredDepthCuts | None = None
+        self._point_walk: _PointWalk | None = None
 
     # ── Rutas ──────────────────────────────────────────────────────────────
 
@@ -245,11 +360,19 @@ class DepthL2Reconstructor:
             label="checkpoint",
         )
 
+        checkpoint_times = [c["ts"] for c in checkpoints]
+        # L21 puts the full interval straddling midnight in the arriving
+        # report. Look ahead one report only; don't load future Parquet.
+        next_day = (datetime.fromtimestamp(end_ts_ms / 1000, tz=timezone.utc).date()
+                    + timedelta(days=1)).isoformat()
+        declared = DeclaredDepthCuts(self._base_dir, [*dates, next_day], checkpoint_times)
         self._diffs = diffs
         self._reference_changes.clear()
+        self._declared = declared if declared else None
         self._checkpoints = checkpoints
-        self._ckpt_ts = [c["ts"] for c in checkpoints]
+        self._ckpt_ts = checkpoint_times
         self._diff_ts = [d["ts"] for d in diffs]
+        self._point_walk = None
 
     @staticmethod
     def _drop_adjacent_duplicates(rows: list[dict], key, payload=None,
@@ -422,6 +545,18 @@ class DepthL2Reconstructor:
         idx = bisect.bisect_right(self._ckpt_ts, target_ts_ms) - 1
         return idx
 
+    def _declared_availability(self, ts: int, checkpoint_index: int) -> tuple[int, bool]:
+        """Return the eligible seed and whether a report masks this sample."""
+        if self._declared is None:
+            return checkpoint_index, False
+        checkpoint_ts = self._ckpt_ts[checkpoint_index] if checkpoint_index >= 0 else -1
+        # Explicit intervals remain meaningful even without a loaded seed.
+        if self._declared.gap_at(ts, -1):
+            return checkpoint_index, True
+        if self._declared.cold_at(ts, checkpoint_ts):
+            return -1, False
+        return checkpoint_index, self._declared.gap_at(ts, checkpoint_ts)
+
     def has_reference_boundary(self, start_ts_ms: int, end_ts_ms: int) -> bool:
         """Detecta referencias discontinuas en (start, end], sin alterar el book.
 
@@ -431,6 +566,8 @@ class DepthL2Reconstructor:
         """
         if end_ts_ms <= start_ts_ms:
             return False
+        if self._declared is not None and self._declared.crosses_boundary(start_ts_ms, end_ts_ms):
+            return True
         first = self._seed_checkpoint_index(start_ts_ms)
         last = self._seed_checkpoint_index(end_ts_ms)
         if first == last:
@@ -438,6 +575,9 @@ class DepthL2Reconstructor:
         if first < 0:
             return False  # Primera referencia: no hay book previo para comparar.
         for index in range(first + 1, last + 1):
+            checkpoint_ts = self._ckpt_ts[index]
+            if self._declared is not None and self._declared.gap_at(checkpoint_ts, checkpoint_ts):
+                continue  # Una referencia oculta (p. ej. carry a medianoche) no reinicia el book.
             if index not in self._reference_changes:
                 self._reference_changes[index] = self._checkpoint_reference_changed(index)
             if self._reference_changes[index]:
@@ -466,39 +606,42 @@ class DepthL2Reconstructor:
 
         Returns dict {bids, asks, ts, gap, checkpoint_ts}. bids/asks son dicts
         {price: qty} con claves ordenadas (determinismo). Si no hay checkpoint
-        semilla, retorna book vacío con checkpoint_ts=-1.
+        semilla, retorna book vacío con checkpoint_ts=-1. Un gap declarado
+        también retorna book vacío, con checkpoint_ts=None si no hay checkpoint
+        cargado: -1 se reserva para no_data en el consumidor Nautilus.
         """
         target_ts_ms = int(target_ts_ms)
-        ci = self._seed_checkpoint_index(target_ts_ms)
+        ci, declared_gap = self._declared_availability(target_ts_ms, self._seed_checkpoint_index(target_ts_ms))
+        walk = self._point_walk
+        self._point_walk = None  # Don't retain a partially advanced book on failure.
+        if declared_gap:
+            return _empty_book_result(target_ts_ms, self._ckpt_ts[ci] if ci >= 0 else None, gap=True)
         if ci < 0:
             return _empty_book_result(target_ts_ms, checkpoint_ts=-1, gap=False)
 
         cp = self._checkpoints[ci]
-        bids: dict[float, float] = dict(cp["bids"])
-        asks: dict[float, float] = dict(cp["asks"])
+        if walk is None or walk.index != ci or (walk.ts is not None and target_ts_ms < walk.ts):
+            walk = _PointWalk(ci, cp)
+        # Keep the checkpoint's last_u filter even when resuming later in the
+        # stream. prev_u checks continuity; it is not the eligibility filter.
+        for d in self._iter_applicable_diffs(cp, target_ts_ms, after_ts=walk.ts):
+            if walk.prev_u is not None and d["pu"] != -1 and d["pu"] != walk.prev_u:
+                walk.gap = True
+            self._apply_diff(walk.bids, walk.asks, d)
+            walk.prev_u = d["u"]
 
-        gap = False
-        # Sembrar prev_u con el last_u del checkpoint (si es válido) para que el
-        # PRIMER diff aplicado tras el checkpoint también sea gap-checkeado
-        # contra la secuencia — de lo contrario un salto de u justo después del
-        # checkpoint (ej. diffs perdidos) pasaría desapercibido (gap:false
-        # falso negativo). Ver FIX C1.
-        prev_u: int | None = cp["last_u"] if cp["last_u"] >= 0 else None
-        for d in self._iter_applicable_diffs(cp, target_ts_ms):
-            if prev_u is not None and d["pu"] != -1 and d["pu"] != prev_u:
-                gap = True
-            self._apply_diff(bids, asks, d)
-            prev_u = d["u"]
-
-        return {
-            "bids": {k: bids[k] for k in sorted(bids, reverse=True)},
-            "asks": {k: asks[k] for k in sorted(asks)},
+        result = {
+            "bids": walk.bids.snapshot(self._point_limit),
+            "asks": walk.asks.snapshot(self._point_limit),
             "ts": target_ts_ms,
-            "gap": gap,
+            "gap": walk.gap,
             "checkpoint_ts": int(cp["ts"]),
         }
+        walk.ts = target_ts_ms
+        self._point_walk = walk
+        return result
 
-    def _iter_applicable_diffs(self, cp: dict, target_ts_ms: int):
+    def _iter_applicable_diffs(self, cp: dict, target_ts_ms: int, *, after_ts: int | None = None):
         """Diffs a aplicar sobre el checkpoint `cp` hasta target, en orden.
 
         Guarda de secuencia: si el checkpoint trae `last_u >= 0`, se aplica todo
@@ -511,7 +654,8 @@ class DepthL2Reconstructor:
         cp_ts = cp["ts"]
         # Ventana candidata por timestamp: [cp_ts, target]. Los diffs están
         # ordenados por (ts, u); recortamos por ts para no escanear todo.
-        lo = bisect.bisect_left(self._diff_ts, cp_ts)
+        lo = (bisect.bisect_left(self._diff_ts, cp_ts) if after_ts is None
+              else bisect.bisect_right(self._diff_ts, after_ts))
         hi = bisect.bisect_right(self._diff_ts, target_ts_ms)
         for i in range(lo, hi):
             d = self._diffs[i]
@@ -524,7 +668,11 @@ class DepthL2Reconstructor:
             yield d
 
     @staticmethod
-    def _apply_diff(bids: dict[float, float], asks: dict[float, float], diff: dict) -> None:
+    def _apply_diff(
+        bids: dict[float, float] | _SortedBookSide,
+        asks: dict[float, float] | _SortedBookSide,
+        diff: dict,
+    ) -> None:
         for price, qty in diff["bids"]:
             if qty == 0:
                 bids.pop(price, None)
@@ -575,7 +723,11 @@ class DepthL2Reconstructor:
         gap = False
 
         for sample_ts in samples:
-            ci = self._seed_checkpoint_index(sample_ts)
+            ci, declared_gap = self._declared_availability(sample_ts, self._seed_checkpoint_index(sample_ts))
+            if declared_gap:
+                columns.append({"ts": sample_ts, "mid": None, "buckets": {}, "gap": True})
+                seed_ci = -2  # Nunca conservar el cursor/book de un segmento cortado.
+                continue
             if ci != seed_ci:
                 # Cruzamos a un checkpoint distinto → re-sembrar.
                 seed_ci = ci

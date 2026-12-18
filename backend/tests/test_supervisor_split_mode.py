@@ -42,6 +42,8 @@ def test_split_persists_allowlisted_env_and_reinjects_backend(monkeypatch, tmp_p
     for key, value in values.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv('RTB_SECRET_TOKEN', 'do-not-persist')
+    monkeypatch.delenv('DEPTH_L2_RAW_MAX_GB', raising=False)
+    expected_env = {**values, 'DEPTH_L2_RAW_MAX_GB': '400'}
     disk = {'supervisor_pid': None}
     monkeypatch.setattr(supervisor, '_load_state', disk.copy)
     monkeypatch.setattr(supervisor, '_save_state', lambda state: disk.update(state))
@@ -52,7 +54,7 @@ def test_split_persists_allowlisted_env_and_reinjects_backend(monkeypatch, tmp_p
     monkeypatch.setattr(supervisor, '_sweep_stale_depthhf_marker', lambda state: (_ for _ in ()).throw(BootReached()))
     with pytest.raises(BootReached):
         supervisor.cmd_start(daemon=False, split=True)
-    assert disk['split_environment'] == values
+    assert disk['split_environment'] == expected_env
     assert 'do-not-persist' not in str(disk)
     for key in values:
         monkeypatch.delenv(key)
@@ -64,7 +66,7 @@ def test_split_persists_allowlisted_env_and_reinjects_backend(monkeypatch, tmp_p
     monkeypatch.setattr(supervisor, '_backend_python_executable', lambda env: 'python-test')
     monkeypatch.setattr(supervisor.subprocess, 'Popen', lambda args, **kwargs: calls.append(kwargs) or SimpleNamespace(pid=44))
     supervisor._start_uvicorn(state=disk)
-    assert {key: calls[0]['env'][key] for key in values} == values
+    assert {key: calls[0]['env'][key] for key in expected_env} == expected_env
 
 
 @pytest.mark.parametrize('split,port', [(True, 5174), (False, 5173)])
@@ -107,6 +109,7 @@ def test_status_frontend_port(monkeypatch, capsys, split, port, tracked):
 def test_backend_launch_mode(monkeypatch, tmp_path, split):
     calls = []
     monkeypatch.delenv("RTB_LAB_EXTERNAL", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_MAX_GB", raising=False)
     monkeypatch.setattr(supervisor, "LOGS_DIR", tmp_path)
     monkeypatch.setattr(supervisor, "BACKEND_LOG_PATH", tmp_path / "backend.log")
     monkeypatch.setattr(supervisor, "_rotate_backend_log", lambda **kwargs: False)
@@ -120,7 +123,7 @@ def test_backend_launch_mode(monkeypatch, tmp_path, split):
     expected_env = supervisor.os.environ.copy()
     expected_env.update(RTB_BACKEND_INSTANCE_TOKEN="token-16", RTB_BACKEND_STOP_TOKEN="token-32")
     if split:
-        expected_env["RTB_LAB_EXTERNAL"] = "1"
+        expected_env.update(RTB_LAB_EXTERNAL="1", DEPTH_L2_RAW_MAX_GB="400")
     assert kwargs["env"] == expected_env
 
 

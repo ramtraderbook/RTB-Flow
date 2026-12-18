@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import useStore from '../hooks/useStore'
 import useDepthHistory, { columnFromApiRow, isDepthHistorySeeded, seedDepthHistory } from '../hooks/useDepthHistory'
 import type { Column } from '../hooks/useDepthHistory'
+import useHistoricalDepth, { historicalEndMs, HISTORICAL_MIN, HISTORICAL_MAX } from '../hooks/useHistoricalDepth'
 import { formatPriceLevel, formatQty, formatTimeMs } from '../utils/format'
 
 const DEPTH_HISTORY_API = '/api/dom/depth-history'
@@ -191,7 +192,7 @@ export function cellFromXY(
 
   const bucketPrice = topBucket - rowIdx * bucketSize
   const col = columns[i]
-  if (!col) return null
+  if (!col || !Number.isFinite(col.price)) return null
   const depth = col.buckets.get(bucketPrice)
   return {
     colIndex: i,
@@ -203,6 +204,33 @@ export function cellFromXY(
 }
 
 export default function LiquidityHeatmap() {
+  const [historical, setHistorical] = useState(false)
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div role="group" aria-label="Fuente de liquidez" className="border-b border-border bg-panel-alt"
+        style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', padding: '4px 8px' }}>
+        {[{ archive: false, label: 'Live' }, { archive: true, label: 'Histórico CryptoHFTData' }].map(({ archive, label }) => (
+          <button key={label} type="button" aria-pressed={historical === archive} onClick={() => setHistorical(archive)}
+            style={{
+              background: historical === archive ? 'var(--color-primary-wash)' : 'transparent',
+              color: historical === archive ? 'var(--color-focus-ring)' : TEXT_DIM,
+              border: `1px solid ${historical === archive ? 'var(--color-primary)' : BORDER}`,
+              borderRadius: '3px', padding: '1px 5px', fontSize: '10px', cursor: 'pointer',
+            }}>
+            {label}
+          </button>
+        ))}
+        {historical && <span style={{ color: PRICE_COLOR, fontSize: '10px', fontWeight: 600 }}>
+          CryptoHFTData · fidelidad no certificada
+        </span>}
+      </div>
+      <HeatmapView key={historical ? 'archive' : 'live'} historical={historical} />
+    </div>
+  )
+}
+
+function HeatmapView({ historical }: { historical: boolean }) {
+  const [endInput, setEndInput] = useState(HISTORICAL_MAX)
   const [windowKey, setWindowKey] = useState(() => {
     const stored = localStorage.getItem(LS_WINDOW_KEY)
     return WINDOWS.some((w) => w.key === stored) ? (stored as string) : '2m'
@@ -224,11 +252,17 @@ export default function LiquidityHeatmap() {
 
   const activeWindow = WINDOWS.find((w) => w.key === windowKey) || WINDOWS[0]
 
-  const { columns, connected, revision } = useDepthHistory({
+  const live = useDepthHistory({
+    enabled: !historical,
     maxCols: activeWindow.cols,
     bucketSize,
     sampleIntervalMs: SAMPLE_INTERVAL_MS,
   })
+  const endMs = historical ? historicalEndMs(endInput) : null
+  const archive = useHistoricalDepth(windowKey, bucketSize, endMs)
+  const { connected, revision } = live
+  const columns = historical ? archive.columns : live.columns
+  const showLiveTrades = !historical && showTrades
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -259,7 +293,7 @@ export default function LiquidityHeatmap() {
   useEffect(() => {
     // Already seeded for this bucket size (even by an empty-columns
     // response) — skip the redundant network fetch on remount.
-    if (isDepthHistorySeeded(bucketSize)) return
+    if (historical || isDepthHistorySeeded(bucketSize)) return
 
     const ctrl = new AbortController()
     let cancelled = false
@@ -290,22 +324,24 @@ export default function LiquidityHeatmap() {
     }
     // Seed once per bucket size; window is read via ref (see above).
 
-  }, [bucketSize])
+  }, [bucketSize, historical])
 
   const handleWindow = (k: string) => {
     if (k === windowKey) return
     setWindowKey(k)
-    localStorage.setItem(LS_WINDOW_KEY, k)
+    if (historical) setHoverInfo(null)
+    else localStorage.setItem(LS_WINDOW_KEY, k)
   }
   const handleBucket = (b: number) => {
     if (b === bucketSize) return
     setBucketSize(b)
-    localStorage.setItem(LS_BUCKET_KEY, String(b))
+    if (historical) setHoverInfo(null)
+    else localStorage.setItem(LS_BUCKET_KEY, String(b))
   }
   const handleScale = (s: 'log' | 'linear') => {
     if (s === scale) return
     setScale(s)
-    localStorage.setItem(LS_SCALE_KEY, s)
+    if (!historical) localStorage.setItem(LS_SCALE_KEY, s)
   }
   const handleTrades = () => {
     setShowTrades((prev) => {
@@ -364,8 +400,11 @@ export default function LiquidityHeatmap() {
     ctx.fillStyle = background
     ctx.fillRect(0, 0, width, height)
 
-    const lastCol = columns[columns.length - 1]
-    const currentPrice = lastCol.price
+    // A masked archive tail has no price. Center on the last known book;
+    // draw only gap ticks if the whole window lacks a valid reference.
+    let lastPriced = columns.length - 1
+    while (lastPriced >= 0 && !Number.isFinite(columns[lastPriced].price)) lastPriced--
+    const currentPrice = columns[lastPriced]?.price ?? NaN
     const currentBucket = Math.floor(currentPrice / bucketSize) * bucketSize
 
     const rowCount = VISIBLE_ROWS_HALF * 2 + 1
@@ -428,6 +467,11 @@ export default function LiquidityHeatmap() {
       }
     }
 
+    if (!Number.isFinite(currentPrice)) {
+      geomRef.current = null
+      return
+    }
+
     // Current price line — interpolated within the current bucket row
     // instead of quantized to the row center, so it tracks the live price
     // continuously (up to ±bucketSize/2 of visual error otherwise).
@@ -459,7 +503,7 @@ export default function LiquidityHeatmap() {
     // redraws/sec (the 100ms flush). The overlay instead refreshes on the
     // existing ~1s revision-driven redraw — acceptable latency for a
     // monitoring view. So `aggressiveOrders` is intentionally NOT in the deps.
-    if (showTrades && columns.length > 0) {
+    if (showLiveTrades && columns.length > 0) {
       const trades = useStore.getState().aggressiveOrders
       const xyCtx: TradeXYContext = {
         columns,
@@ -515,7 +559,7 @@ export default function LiquidityHeatmap() {
     // `columns` array reference from useDepthHistory can stay stable while
     // the buffer is below its window size (module singleton mutates in
     // place). Do not rely on `columns` identity alone to detect new data.
-  }, [columns, revision, bucketSize, scale, showTrades, activeWindow.cols])
+  }, [columns, revision, bucketSize, scale, showLiveTrades, activeWindow.cols])
 
   const drawRef = useRef(draw)
   useEffect(() => {
@@ -551,7 +595,7 @@ export default function LiquidityHeatmap() {
   // see the comment on `draw`'s deps above.
   useEffect(() => {
     draw()
-  }, [columns, revision, bucketSize, scale, showTrades, connected, activeWindow.cols, draw])
+  }, [columns, revision, bucketSize, scale, showLiveTrades, connected, activeWindow.cols, draw])
 
   // ── Hover hit-testing (HTML overlays only — no canvas repaint) ─────────
   const handleMouseMove = useCallback(
@@ -572,9 +616,14 @@ export default function LiquidityHeatmap() {
 
   const hasData = columns.length > 0
   const geom = geomRef.current
+  const emptyMessage = !historical ? 'Accumulating liquidity…'
+    : endMs === null ? 'Elegí una fecha y hora UTC dentro del rango disponible.'
+    : archive.pending ? 'Cargando histórico CryptoHFTData…'
+    : archive.error ? 'No se pudo cargar el histórico CryptoHFTData.'
+    : 'Sin datos para esta ventana UTC.'
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', opacity: connected ? 1 : 0.5, transition: 'opacity 0.3s ease' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, opacity: connected ? 1 : 0.5, transition: 'opacity 0.3s ease' }}>
       {/* Controls bar */}
       <div className="border-b border-border bg-panel-alt" style={{
         padding: '4px 8px',
@@ -583,7 +632,18 @@ export default function LiquidityHeatmap() {
         justifyContent: 'flex-end',
         gap: '8px',
         flexShrink: 0,
+        flexWrap: 'wrap',
       }}>
+        {historical && (
+          <label style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px', fontSize: '10px', color: TEXT_DIM }}>
+            Fin de ventana (UTC)
+            <input type="datetime-local" min={HISTORICAL_MIN} max={HISTORICAL_MAX} step={1}
+              value={endInput} aria-invalid={endMs === null}
+              className="border border-border bg-panel-alt"
+              style={{ color: 'inherit', colorScheme: 'dark', fontFamily: 'monospace' }}
+              onChange={(e) => { setEndInput(e.currentTarget.value); setHoverInfo(null) }} />
+          </label>
+        )}
         {!connected && (
           <span style={{ color: PRICE_COLOR, fontSize: '9px', fontWeight: 600, marginRight: 'auto' }}>
             stale
@@ -664,7 +724,7 @@ export default function LiquidityHeatmap() {
         </div>
 
         {/* Trades overlay toggle */}
-        <div role="group" aria-label="trades" style={{ display: 'flex', gap: '2px' }}>
+        {!historical && <div role="group" aria-label="trades" style={{ display: 'flex', gap: '2px' }}>
           <button
             onClick={handleTrades}
             title="Toggle aggressive-trade overlay"
@@ -684,13 +744,13 @@ export default function LiquidityHeatmap() {
           >
             TRADES
           </button>
-        </div>
+        </div>}
       </div>
 
       {/* Body */}
       <div ref={containerRef} style={{ flex: 1, position: 'relative', minHeight: 0 }}>
         {!hasData && (
-          <div className="text-fg-dim" style={{
+          <div className="text-fg-dim" role={historical ? (archive.error ? 'alert' : 'status') : undefined} style={{
             position: 'absolute',
             inset: 0,
             display: 'flex',
@@ -699,7 +759,7 @@ export default function LiquidityHeatmap() {
             fontSize: '11px',
             fontStyle: 'italic',
           }}>
-            Accumulating liquidity…
+            {emptyMessage}
           </div>
         )}
         {hasData && (

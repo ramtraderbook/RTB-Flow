@@ -279,6 +279,9 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--fees-pct N` | `0.055` | Taker fee % (Binance futures default). `0.055`/`0.02` (maker, see `--maker-fees-pct` below) reflect Binance USDT-M **VIP0** tiers as of 2026-07 and are **NOT auto-synced** to the live fee schedule — verify against the account's real fee tier before promotion (the H3 comparison harness, `scripts/compare_fills_vs_backtest.py`, surfaces real commissions). |
 | `--symbol` | `btcusdt` | Symbol in lowercase |
 | `--data-dir PATH` | `data/` | Historical data root directory |
+| `--depth-provider {live,cryptohftdata}` | Omitted: existing source under `--data-dir` | Explicit raw-L2 source for standalone Replay only |
+| `--l2-depth-profile {full,live-like}` | `full` | Explicit profiles are standalone Replay only; `live-like` requires an explicit `--depth-provider` |
+| `--l2-depth-levels N` | 2000 with `live-like` | Keep at most N levels per side (1–100000); invalid outside `live-like` |
 | `--strategies-dir PATH` | `backend/signals/strategies/` | YAML strategies directory |
 | `--output DIR` | `results/nautilus_<ts>_<strat>/` | Output directory |
 | `--verbose` / `-v` | Off | Enable detailed logging and progress |
@@ -557,6 +560,49 @@ high leverage / large notional:**
   drives the force-close price used above.
 
 ---
+
+### Raw-L2 research provider
+
+Add `--depth-provider cryptohftdata` to a standalone Replay Nautilus run
+with a raw-L2 actor (Lab API: `"depth_provider": "cryptohftdata"`). It reads
+the separate BTCUSDT archive for 2026-06-17 through 2026-12-13 UTC (180
+days) without falling back to the recorder. Ticks, klines, OI and bucketed
+depth still follow their normal paths. CryptoHFTData is research/backtest
+only: the CLI summary, report, and Lab launch/status/list responses identify
+the source as uncertified. These runs are never `VALIDATED` and cannot be
+loaded by fidelity-requiring robustness analysis. Omission preserves the
+existing source and adds no provenance field. Explicit `live` chooses
+repository `data/` for raw L2 and labels it `native` (recorder source,
+not certification). Fidelity-requiring robustness analysis also refuses an
+explicit `live` selection. Select only once. With an explicit provider, keep
+`--output` outside the historical root and `data/btcusdt/depth_l2_raw`.
+Other locations (such as `data/replay-results`) are allowed. Omitting the
+selector preserves existing output handling.
+See [raw-L2 Replay](NAUTILUS_RAW_DEPTH_REPLAY.md#select-the-separate-cryptohftdata-history)
+for the example and scope.
+
+#### Optional live-like depth
+
+On raw-L2 Replay, add `--l2-depth-profile live-like --l2-depth-levels 2000`
+(Lab: `"depth_profile": "live-like", "depth_levels": 2000`) with an explicit
+depth provider. The cap applies to each side, retaining levels nearest the
+touch before raw-L2 actors see the book. This approximates live depth; it is
+not live-equivalent. Results and Lab run metadata show
+`depth live-like top-N (approximation)`, alongside any CryptoHFTData
+uncertified label. Live-like results stay `WARNING` / `EXPERIMENTAL` and
+non-promotable. The default `full` leaves the book and existing artifacts
+unchanged when the flags are omitted.
+
+Explicit depth selectors (including an explicit `full` profile) are rejected
+in Cribado, parity comparisons, and bound or Generator-associated Replay.
+They are not Campaign inputs: Campaign action bodies and CLI parsers reject
+unknown controls (the sensitivity wrapper forwards extra arguments to the
+robustness CLI, which rejects these flags). Generator's strict LLM and
+milestone request schemas reject these fields; the older `/run` (AUTO) and
+`/run-manual` request schemas ignore unknown top-level fields, including
+`depth_provider`, `depth_profile`, and `depth_levels`. Those fields do not
+select an archive or a profile in Generator. Maker settings do not change
+any of these restrictions.
 
 ## Output Files
 

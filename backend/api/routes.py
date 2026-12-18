@@ -8,6 +8,8 @@ import os
 import time
 import uuid
 from dataclasses import asdict
+from datetime import date, datetime, time as utc_time, timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
@@ -2110,13 +2112,30 @@ _DEPTH_HISTORY_WINDOW_MS = {
 _DEPTH_HISTORY_VALID_BUCKETS = (100, 500)
 _DEPTH_HISTORY_SAMPLE_MS = 1_000
 _DEPTH_HISTORY_MAX_COLUMNS = 1_200
+_HEATMAP_ARCHIVE_FIRST_DAY = date(2026, 6, 17)
+_HEATMAP_ARCHIVE_LAST_DAY = date(2026, 12, 13)
+_HEATMAP_ARCHIVE_START_MS = int(datetime.combine(_HEATMAP_ARCHIVE_FIRST_DAY, utc_time.min, timezone.utc).timestamp() * 1000)
+_HEATMAP_ARCHIVE_STOP_MS = int(datetime.combine(_HEATMAP_ARCHIVE_LAST_DAY + timedelta(days=1), utc_time.min, timezone.utc).timestamp() * 1000)
+
+
+def _require_heatmap_archive_reports(reports: Path, days: list[str]) -> None:
+    # The shared reader intentionally accepts absent reports for native data.
+    # In the consolidated archive every covered day must have one, including
+    # the day's neighbors consulted for checkpoint carry and seam masking.
+    for day in days:
+        if _HEATMAP_ARCHIVE_FIRST_DAY <= date.fromisoformat(day) <= _HEATMAP_ARCHIVE_LAST_DAY:
+            path = reports / day / "_done.json"
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing depth L2 report: {path}")
 
 
 @router.get("/dom/depth-history")
 async def get_depth_history(
+    request: Request,
     window: str = Query(default="2m", description="Ventana: 2m | 5m | 10m | 20m"),
     bucket: int = Query(default=100, description="Tamaño de bucket en USD: 100 | 500"),
-    end: Optional[int] = Query(default=None, description="Fin de ventana en ms epoch (default: ahora)"),
+    end: Optional[int] = Query(default=None, description="Fin de ventana en ms epoch (default: ahora en live)"),
+    provider: Optional[str] = Query(default=None, description="Fuente única: live (default) | cryptohftdata (requiere end UTC)"),
 ) -> dict:
     """Liquidez L2 histórica reconstruida desde los diffs + checkpoints crudos.
 
@@ -2124,22 +2143,17 @@ async def get_depth_history(
     y lo bucketiza por lado para que un heatmap pueda backfillear liquidez
     histórica. Solo lectura, determinístico (usa el `timestamp` grabado).
 
-    Si todavía no hay datos L2 grabados (dirs/archivos ausentes o vacíos),
-    devuelve 200 con `available=false` y `columns=[]` — nunca 500 (es el estado
-    esperado hoy, con el recorder recién mergeado).
-
-    Args:
-        window: Duración de la ventana — `2m`, `5m`, `10m` o `20m`.
-        bucket: Tamaño de bucket en USD — `100` o `500` (convención floor).
-        end: Fin de ventana en ms epoch. Default: ahora (wall-clock).
-
-    Returns:
-        {columns, bucket_size, window, sample_interval_ms, available}
+    Sin datos live devuelve `available=false` y `columns=[]`. Sólo con un
+    proveedor explícito añade `provider` y `fidelity`; el histórico exige
+    `end` dentro de la cobertura UTC y falla si faltan reportes válidos.
     """
-    import math
-
     from backend.config import settings
+    from backend.recorder import depth_l2_providers
     from backend.recorder.depth_l2_reconstructor import DepthL2Reconstructor
+
+    # FastAPI only exposes the last occurrence of a scalar query parameter.
+    if len(request.query_params.getlist("provider")) > 1:
+        raise HTTPException(status_code=400, detail="Specify at most one raw-L2 depth provider")
 
     if window not in _DEPTH_HISTORY_WINDOW_MS:
         raise HTTPException(
@@ -2151,6 +2165,14 @@ async def get_depth_history(
             status_code=400,
             detail=f"bucket inválido: {bucket!r}. Válidos: {list(_DEPTH_HISTORY_VALID_BUCKETS)}",
         )
+
+    if provider is not None and provider not in depth_l2_providers.PROVIDER_LABELS:
+        raise HTTPException(status_code=400, detail=f"Unknown raw-L2 depth provider: {provider!r}")
+
+    historical = provider == "cryptohftdata"
+    provenance = {"provider": provider, "fidelity": "uncertified" if historical else "native"} if provider is not None else {}
+    if historical and (end is None or not _HEATMAP_ARCHIVE_START_MS <= end < _HEATMAP_ARCHIVE_STOP_MS):
+        raise HTTPException(status_code=400, detail={**provenance, "error": "historical_depth_end_out_of_range"})
 
     duration_ms = _DEPTH_HISTORY_WINDOW_MS[window]
     # El clamp de frozen-tail (ver `_reconstruct_depth_history_grid`) SOLO
@@ -2180,40 +2202,39 @@ async def get_depth_history(
         "available": False,
     }
 
-    try:
-        reconstructor = DepthL2Reconstructor(data_dir="data", symbol=symbol)
-        # Reconstrucción CPU-bound (I/O parquet + apply de diffs): fuera del
-        # event loop, en el default executor.
-        columns = await asyncio.to_thread(
-            _reconstruct_depth_history_grid,
-            reconstructor,
-            start_ms,
-            end_ms,
-            sample_interval_ms,
-            float(bucket),
-            clamp_to_last_data,
+    def reconstruct() -> tuple[list[dict], dict[str, str]]:
+        data_dir = "data"
+        grid_start = start_ms
+        metadata = {}
+        if provider is not None:
+            root, metadata = depth_l2_providers.resolve(provider)
+            data_dir = str(root)
+            metadata = {key: metadata[key] for key in ("provider", "fidelity")}
+            if historical:
+                grid_start = max(start_ms, _HEATMAP_ARCHIVE_START_MS)
+                days = DepthL2Reconstructor._dates_for_range(grid_start, end_ms)
+                next_day = (date.fromisoformat(days[-1]) + timedelta(days=1)).isoformat()
+                _require_heatmap_archive_reports(root / symbol / "depth_l2_raw" / "reports", [*days, next_day])
+
+        reconstructor = DepthL2Reconstructor(data_dir=data_dir, symbol=symbol)
+        columns = _reconstruct_depth_history_grid(
+            reconstructor, grid_start, end_ms, sample_interval_ms, float(bucket), clamp_to_last_data,
         )
-    except Exception as exc:  # nunca 500: degradar a vacío
+        return columns, metadata
+
+    try:
+        # Parquet, reportes y reconstrucción fuera del event loop.
+        columns, source_metadata = await asyncio.to_thread(reconstruct)
+    except Exception as exc:
+        if historical:
+            logger.warning("get_depth_history: histórico CryptoHFTData no disponible (%s)", exc)
+            raise HTTPException(status_code=503, detail={**provenance, "error": "historical_depth_unavailable"}) from exc
         logger.warning("get_depth_history: fallo reconstruyendo L2 (%s) — devuelvo vacío", exc)
-        return empty_payload
+        return {**empty_payload, **provenance}
 
-    if reconstructor.checkpoint_count == 0:
-        return empty_payload
-
-    # `available` significa "hay columnas para renderizar" — no alcanza con
-    # haber cargado un checkpoint semilla si el clamp de frozen-tail (o un
-    # checkpoint stale) terminó vaciando la grilla. Contrato consistente con
-    # el frontend: available:false ⇒ columns:[] siempre, y viceversa nunca
-    # available:true con columns:[] (salvo el caso legado ya cubierto arriba).
-    available = reconstructor.checkpoint_count > 0 and len(columns) > 0
-
-    return {
-        "columns": columns,
-        "bucket_size": bucket,
-        "window": window,
-        "sample_interval_ms": sample_interval_ms,
-        "available": available,
-    }
+    # Un gap declarado también se puede renderizar, aunque no haya semilla
+    # en lookback. Un resultado sin columnas conserva available=false.
+    return {**empty_payload, **source_metadata, "columns": columns, "available": bool(columns)}
 
 
 def _reconstruct_depth_history_grid(
@@ -2225,8 +2246,6 @@ def _reconstruct_depth_history_grid(
     clamp_to_last_data: bool = True,
 ) -> list[dict]:
     reconstructor.load(start_ms, end_ms)
-    if reconstructor.checkpoint_count == 0:
-        return []
     # Frozen-tail clamp: nunca reconstruir columnas más allá del último dato
     # real en disco. El recorder bufferea hasta ~5 min en memoria; sin este
     # recorte, las columnas cuyo sample_ts cae después del último dato flusheado
@@ -2247,4 +2266,7 @@ def _reconstruct_depth_history_grid(
         effective_end = min(end_ms, last_ts)
     if effective_end < start_ms:
         return []  # todo el dato es más viejo que la ventana → nada fresco que servir
-    return reconstructor.iter_reconstructed_grid(start_ms, effective_end, sample_interval_ms, bucket_size)
+    columns = reconstructor.iter_reconstructed_grid(start_ms, effective_end, sample_interval_ms, bucket_size)
+    if reconstructor.checkpoint_count == 0 and not any(column["gap"] for column in columns):
+        return []
+    return columns

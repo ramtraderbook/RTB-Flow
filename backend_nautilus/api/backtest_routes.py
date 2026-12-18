@@ -50,6 +50,8 @@ import yaml as _yaml
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.recorder.depth_l2_providers import MAX_DEPTH_LEVELS, depth_profile_metadata
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/nautilus/backtest")
@@ -143,6 +145,8 @@ class _BacktestRun:
         yaml_inline: bool = False,
         cache_mode: str = "none",
         cache_dir: Optional[str] = None,
+        depth_provider: dict[str, str] | None = None,
+        depth_profile: dict | None = None,
         requested_limit_fill_rule: Optional[LimitFillRule] = None,
     ):
         self.run_id = run_id
@@ -160,6 +164,8 @@ class _BacktestRun:
         self.yaml_inline = yaml_inline  # True when launched from paste mode
         self.cache_mode = cache_mode
         self.cache_dir = cache_dir
+        self.depth_provider = depth_provider
+        self.depth_profile = depth_profile
         self.requested_limit_fill_rule = requested_limit_fill_rule
 
         self.status = "queued"
@@ -224,6 +230,10 @@ class _BacktestRun:
             "result_class": self._load_result_class(),
             **self.limit_fill_request_metadata(),
         }
+        if self.depth_provider is not None:
+            out["depth_provider"] = self.depth_provider
+        if self.depth_profile:
+            out.update(self.depth_profile)
         return out
 
     def limit_fill_request_metadata(self) -> dict:
@@ -883,6 +893,9 @@ class RunBody(BaseModel):
     fees_pct: float = 0.055
     execution_mode: str = "nautilus_trade_fill"
     planner_mode: str = "warn"
+    depth_provider: Literal["live", "cryptohftdata"] | None = None
+    depth_profile: Literal["full", "live-like"] | None = None
+    depth_levels: int | None = Field(default=None, strict=True, ge=1, le=MAX_DEPTH_LEVELS)
     max_ticks: Optional[int] = None
     cache_mode: Literal["none", "nautilus_native", "legacy"] = "none"
     cache_dir: Optional[str] = None
@@ -972,6 +985,24 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     run_id and status=running. Poll /runs/{run_id}/status for progress.
     """
     is_l2 = body.execution_mode == "nautilus_l2_fill"
+    if body.depth_levels is not None and body.depth_profile != "live-like":
+        raise HTTPException(status_code=400, detail="depth_levels requires depth_profile live-like")
+    if body.depth_profile == "live-like" and body.depth_provider is None:
+        raise HTTPException(status_code=400, detail="depth_profile live-like requires depth_provider")
+    nonstandalone = (
+        body.cache_mode != "none" or body.use_indicator_cache or body.parity_report
+        or body.generator_association is not None or body.expected_binding is not None
+    )
+    if body.depth_provider is not None and (is_l2 or nonstandalone):
+        raise HTTPException(
+            status_code=400,
+            detail="depth_provider requires a standalone raw-L2 Replay without cache or parity report",
+        )
+    if body.depth_profile is not None:
+        if is_l2:
+            raise HTTPException(status_code=400, detail="depth_profile is not supported with nautilus_l2_fill")
+        if nonstandalone:
+            raise HTTPException(status_code=400, detail="depth_profile requires a standalone Replay without cache or parity report")
     tracking_context = None
     generator_fill_rule = None
     # Bound replays do not seal this Lab-only execution override.
@@ -1183,6 +1214,15 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             "will be execution-cost-blind"
         )
 
+    depth_provider = None
+    if body.depth_provider is not None:
+        from backend.recorder.depth_l2_providers import resolve
+
+        try:
+            _, depth_provider = resolve(body.depth_provider)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # A coordinator-sealed dispatch identity makes the external spawn
     # idempotent across the post-spawn/pre-record crash window. Legacy/manual
     # runs retain their random identity.
@@ -1262,6 +1302,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         yaml_inline=yaml_inline,
         cache_mode=resolved_cache_mode,
         cache_dir=resolved_cache_dir,
+        depth_provider=depth_provider,
+        depth_profile=depth_profile_metadata(body.depth_profile, body.depth_levels),
         requested_limit_fill_rule=body.limit_fill_rule,
     )
     run.maker_fees_pct = body.maker_fees_pct
@@ -1326,6 +1368,14 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         # Preserve the existing output directory for already-valid names.
         safe_strat = artifact_key.lower() if artifact_key == strategy_name else artifact_key
         run.out_dir = _RESULTS_DIR / f"nautilus_{run_id}_{safe_strat}"
+        if depth_provider is not None:
+            from backend.recorder.depth_l2_providers import require_external_output
+
+            try:
+                require_external_output(run.out_dir)
+                require_external_output(_LOGS_DIR)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         run.out_dir.mkdir(parents=True, exist_ok=True)
 
         # For inline mode: write YAML to a file named after the strategy inside the output dir.
@@ -1389,6 +1439,12 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 "--output", str(run.out_dir),
                 "--progress",
             ]
+            if body.depth_provider is not None:
+                cmd.extend(["--depth-provider", body.depth_provider])
+            if body.depth_profile is not None:
+                cmd.extend(["--l2-depth-profile", body.depth_profile])
+            if body.depth_levels is not None:
+                cmd.extend(["--l2-depth-levels", str(body.depth_levels)])
             if body.signal_start is not None:
                 cmd.extend(["--signal-start", body.signal_start])
             if body.max_ticks is not None:

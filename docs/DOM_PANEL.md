@@ -431,13 +431,38 @@ read-only, sin impacto en signal-engine/backtest:
   aplica los diffs @depth de Binance subsiguientes (qty==0 → remove) con guard anti-double-count
   `u > last_u`, y detecta gaps de secuencia (`pu != prev.u`, incluida la frontera checkpoint→primer-diff).
   Puro y determinístico; validado por un fidelity oracle checkpoint-a-checkpoint (reconstruir desde CP_n +
-  diffs debe igualar un CP_{n+1} capturado independientemente).
+  diffs debe igualar un CP_{n+1} capturado independientemente). Si el mismo root contiene reportes de
+  conversión `depth_l2_raw/reports/YYYY-MM-DD/_done.json`, el reconstructor también usa sus `gaps`.
+  Dentro de un gap declarado no devuelve niveles; después del corte exige un checkpoint nuevo. Los
+  extremos de un gap finito están abiertos (el último evento válido y el checkpoint de reinicio quedan
+  utilizables). Los gaps superpuestos y los que cruzan medianoche no exponen un checkpoint de carry
+  intermedio. Un inicio frío sin semilla se muestra vacío, sin `gap`, fuera de los intervalos declarados.
+  Las grabaciones nativas sin reportes conservan su comportamiento.
 - **Endpoint** `GET /api/dom/depth-history?window=&bucket=&end=`: read-only, thread-offloaded, devuelve un
-  grid precio×tiempo; degrada a `{available:false, columns:[]}` (nunca 500) cuando aún no hay data L2.
-  Lecturas parquet acotadas (pyarrow predicate pushdown + `CHECKPOINT_LOOKBACK_MS`) limitan memoria y
-  descartan seeds stale de un día.
-- **Frontend:** `LiquidityHeatmap` fetchea el endpoint una vez por bucket size en mount y siembra el buffer
-  singleton (prepend cronológico), luego sigue con append live. Las columnas gap llevan un tick ámbar arriba.
+  grid precio×tiempo. Un gap declarado produce `{mid:null,buckets:{},gap:true}` (con el timestamp de la
+  columna), incluso en una ventana histórica sin checkpoint en lookback. Sin columnas renderizables
+  devuelve `{available:false, columns:[]}`. En Live, si un reporte presente es inválido, registra la
+  advertencia y devuelve la misma respuesta vacía. Las lecturas Parquet acotadas (pyarrow predicate pushdown
+  + `CHECKPOINT_LOOKBACK_MS`) limitan memoria y descartan seeds stale.
+- **Frontend Live:** `LiquidityHeatmap` fetchea el endpoint una vez por bucket size en mount y siembra el
+  buffer singleton (prepend cronológico), luego sigue con append live.
+
+### Fuente separada: Histórico CryptoHFTData
+
+- **Live** es el valor por defecto. **Histórico CryptoHFTData** permite elegir el fin de ventana en UTC,
+  del **17/06/2026** al **13/12/2026** inclusive. La ventana, el bucket y la escala se ajustan sin modificar
+  los controles ni el buffer de Live. El gráfico histórico sólo muestra datos de su consulta; no usa
+  muestras ni trades agresivos del WebSocket. Volver a Live recupera su buffer habitual.
+- El histórico es de sólo lectura y lleva siempre el distintivo **CryptoHFTData · fidelidad no certificada**.
+  Es una vista de investigación, no evidencia de fidelidad ni de promoción. Las columnas con gaps declarados
+  no muestran liquidez y llevan un tick ámbar; el libro no se vuelve a mostrar hasta un reseed válido.
+- La consulta histórica añade `provider=cryptohftdata` y exige un `end` explícito en ms epoch dentro del rango.
+  La respuesta identifica `provider: "cryptohftdata"` y `fidelity: "uncertified"`. Si falta o es inválido un
+  reporte requerido, responde HTTP 503 con `detail.error: "historical_depth_unavailable"`, sin fallback a Live.
+  Un `end` histórico ausente o fuera del rango responde HTTP 400, igual que un proveedor desconocido o un
+  parámetro `provider` repetido. Una consulta con `provider` repetido se rechaza sin resolver ningún origen.
+  `provider=live` añade `provider: "live"` y `fidelity: "native"`; omitir `provider` conserva el payload anterior.
+  La selección sólo afecta a este GET: la grabación y la purga siguen usando exclusivamente su root live.
 
 ### Limitaciones conocidas
 
