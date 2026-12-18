@@ -1262,6 +1262,9 @@ def _run_day_chunked_by_subwindow(
             if batch:
                 engine.add_data(batch, client_id=client_id, sort=False)
                 added_anything = True
+            # After clear_data(), the previous batch must not overlap the next
+            # one while the iterator reconstructs it.
+            del batch
 
         if added_anything:
             engine.sort_data()
@@ -1285,10 +1288,13 @@ def _run_day_chunked_by_subwindow(
             )
 
     if raw_l2_active:
-        _residual = list(raw_l2_batches)
-        if _residual:
+        residual_count = 0
+        for batch in raw_l2_batches:
+            residual_count += 1
+            del batch
+        if residual_count:
             raise RuntimeError(
-                f"[Nautilus] day {day_str}: {len(_residual)} raw-L2 engine "
+                f"[Nautilus] day {day_str}: {residual_count} raw-L2 engine "
                 f"batch(es) left unconsumed after {window_count} sub-window(s) "
                 "— the sub-window grid and iter_raw_l2()'s internal 20min "
                 "grid drifted out of alignment (expected an exact 1:1 "
