@@ -223,6 +223,8 @@ class YAMLSignalStrategyConfig:
     live_snapshot_flush_callback: Optional[Callable[[], None]] = None
     live_maker_fee: float = 0.0002
     live_taker_fee: Optional[float] = None
+    # Binance USD-M supports LIMIT amendments, but not STOP_MARKET amendments.
+    maker_stop_requires_replace: bool = False
 
 
 def _l2_binding(config: YAMLSignalStrategyConfig) -> tuple[object, tuple[Any, ...]] | None:
@@ -2077,11 +2079,11 @@ class YAMLSignalStrategy(Strategy):
         if not maker_strategies:
             return
         cfg = self._config
-        if cfg.live_mode or cfg.execution_mode != "nautilus_trade_fill" or self._sim is not None:
+        if cfg.execution_mode != "nautilus_trade_fill" or self._sim is not None:
             require_replay_for_maker_execution(
                 maker_strategies, lane="Live" if cfg.live_mode else cfg.execution_mode,
             )
-        if not getattr(self, "_maker_replay_quotes_loaded", False):
+        if not cfg.live_mode and not getattr(self, "_maker_replay_quotes_loaded", False):
             raise MakerExecutionUnsupportedError(
                 "Maker execution requires the synthetic Replay quote feed; use the fresh Replay CLI."
             )
@@ -2451,15 +2453,16 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_entry = None  # MARKET-only tentative lock/refund machinery.
         if self._has_canceling_bracket_legs():
             return False
-        # The alert takes uint64 nanoseconds, not the signal's millisecond timestamp.
-        sim_ns = self.clock.timestamp_ns()
-        deadline_ns = sim_ns + timeout * NANOSECONDS_PER_SECOND
+        # Strategy clock: simulation time in Replay, live time on a TradingNode.
+        # Do not derive the deadline from a potentially stale signal timestamp.
+        clock_ns = self.clock.timestamp_ns()
+        deadline_ns = clock_ns + timeout * NANOSECONDS_PER_SECOND
         if deadline_ns > MAX_CLOCK_NS:
             self._limit_entry_stats.timeout_overflow_rejected += 1
             logger.warning(
                 "[maker][%s] LIMIT entry rejected: sim-time %d ns + timeout %d s "
                 "exceeds the uint64 nanosecond clock range",
-                sig.strategy_name, sim_ns, timeout,
+                sig.strategy_name, clock_ns, timeout,
             )
             return False
         order = self.order_factory.limit(
@@ -2752,7 +2755,9 @@ class YAMLSignalStrategy(Strategy):
         and ExecutionGate.allow_exit are untouched.
         """
         self._native_brackets_start_blocked = False
-        if not (self._config.live_mode and getattr(self, "_native_bracket_exits", False)):
+        if not self._config.live_mode:
+            return
+        if not (getattr(self, "_native_bracket_exits", False) or YAMLSignalStrategy._uses_limit_execution(self)):
             return
         inst = self._instrument_id
         try:
@@ -2848,11 +2853,15 @@ class YAMLSignalStrategy(Strategy):
                 self._open_native_position_id = None
                 return True
             return False
-        logger.critical(
-            "[native][%s] Entry blocked: native brackets latched fail-closed at "
-            "start (venue had open orders/positions). Flatten, cancel all orders, restart.",
-            sig.strategy_name,
-        )
+        if getattr(self, "_native_bracket_exits", False):
+            logger.critical(
+                "[native][%s] Entry blocked: native brackets latched fail-closed at "
+                "start (venue had open orders/positions). Flatten, cancel all orders, restart.",
+                sig.strategy_name,
+            )
+        else:
+            logger.critical("[maker][%s] Entry blocked: venue was dirty or unknown at start. "
+                            "Flatten, cancel all orders, restart.", sig.strategy_name)
         self._current_position = None
         self._pending_native_entry = None
         self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
@@ -2896,7 +2905,35 @@ class YAMLSignalStrategy(Strategy):
         elif total_qty <= order.filled_qty:
             self._cancel_routine_bracket_order(order)
         elif total_qty != order.quantity:
-            self.modify_order(order, quantity=total_qty)
+            from nautilus_trader.model.enums import OrderType
+
+            if (order.order_type == OrderType.STOP_MARKET
+                    and getattr(self._config, "maker_stop_requires_replace", False)):
+                self._limit_pending_bracket_totals[order.client_order_id] = total_qty
+                self._cancel_routine_bracket_order(order)
+            else:
+                self.modify_order(order, quantity=total_qty)
+
+    def _submit_bracket_sl(self, side, quantity, trigger_price) -> None:
+        from nautilus_trader.model.enums import TriggerType
+
+        sl = self.order_factory.stop_market(
+            instrument_id=self._instrument_id, order_side=side,
+            quantity=quantity, trigger_price=trigger_price,
+            trigger_type=TriggerType.LAST_PRICE, reduce_only=True,
+            tags=["RTB-LEG:stop_loss"],
+        )
+        try:
+            self._record_fresh_order_role(sl, "exit")
+            self.submit_order(sl)
+            self._bracket_sl_id = sl.client_order_id
+            self._record_submitted_client_order_id(sl)
+        except Exception as exc:
+            logger.critical(
+                "[native][bracket] SL submit failed: %s: %s; "
+                "position protection incomplete", type(exc).__name__, exc,
+            )
+            self._bracket_sl_id = None
 
     def _remaining_protective_qty(self, order, total_qty):
         return self._safe_native_quantity(float(total_qty) - float(order.filled_qty))
@@ -2959,7 +2996,8 @@ class YAMLSignalStrategy(Strategy):
     def _legacy_post_only_tp(self, pos: OpenPosition | None) -> bool:
         if pos is None or getattr(self, "_native_bracket_exits", False):
             return False
-        if not getattr(self, "_maker_replay_quotes_loaded", False):
+        if not (getattr(getattr(self, "_config", None), "live_mode", False)
+                or getattr(self, "_maker_replay_quotes_loaded", False)):
             return False
         strategy = getattr(self, "_strategies", {}).get(getattr(pos, "strategy_name", None))
         return getattr(getattr(strategy, "execution", None), "tp_order", None) == "limit_post_only"
@@ -3004,7 +3042,7 @@ class YAMLSignalStrategy(Strategy):
         resized to the exchange-confirmed remainder on the TP1 partial close (see
         `_resize_bracket_sl_to_remaining`), not because reduce_only would cap it.
         """
-        from nautilus_trader.model.enums import OrderSide, TriggerType
+        from nautilus_trader.model.enums import OrderSide
 
         pos = self._current_position
         inst = (
@@ -3048,25 +3086,7 @@ class YAMLSignalStrategy(Strategy):
         if sl_level:
             sl_qty = self._safe_native_quantity(full_qty)
             if sl_qty is not None and not (grow and self._grow_protective_leg(self._bracket_sl_id, sl_qty)):
-                sl = self.order_factory.stop_market(
-                    instrument_id=self._instrument_id, order_side=exit_side,
-                    quantity=sl_qty, trigger_price=inst.make_price(float(sl_level)),
-                    trigger_type=TriggerType.LAST_PRICE, reduce_only=True,
-                    tags=["RTB-LEG:stop_loss"],
-                )
-                try:
-                    self._record_fresh_order_role(sl, "exit")
-                    self.submit_order(sl)
-                    self._bracket_sl_id = sl.client_order_id
-                    self._record_submitted_client_order_id(sl)
-                except Exception as exc:
-                    logger.critical(
-                        "[native][bracket] SL submit failed: %s: %s; "
-                        "position protection incomplete",
-                        type(exc).__name__,
-                        exc,
-                    )
-                    self._bracket_sl_id = None
+                self._submit_bracket_sl(exit_side, sl_qty, inst.make_price(float(sl_level)))
 
         # TP1 — partial (tp1_close_pct) when < 100, else full. TP2 (remainder) only
         # when TP1 is partial AND a tp2_price exists.
@@ -3253,7 +3273,11 @@ class YAMLSignalStrategy(Strategy):
         # trigger (booked as stop_loss) and the strategy level is enforced by the
         # bar-close backstop. reduce-only caps an oversized SL quantity.
         if self._live_native_brackets_active():
-            self._bracket_sl_venue_stale = True
+            if (getattr(self, "_native_open_trade", None) or {}).get("limit_entry"):
+                qty = self._safe_native_quantity(self._native_float(remaining_qty))
+                self._grow_protective_leg(self._bracket_sl_id, qty)
+            else:
+                self._bracket_sl_venue_stale = True
             return
         cid = getattr(self, "_bracket_sl_id", None)
         if cid is None or self._instrument_id is None:
@@ -3437,6 +3461,25 @@ class YAMLSignalStrategy(Strategy):
                 self._native_routine_cancel_ids.discard(str(order.client_order_id))
                 logger.warning("[native][bracket] orphan cancel %s failed: %s", order.client_order_id, exc)
 
+    def request_maker_flatten(self) -> None:
+        """Cancel resting entry and retain the close intent if a fill beats the cancel."""
+        entry = self._limit_entry
+        pos = self._current_position
+        if entry is None and pos is None:
+            return
+        price = self._get_current_price() or (pos.entry_price if pos is not None else entry.signal.price)
+        now_ms = self.clock.timestamp_ns() // 1_000_000
+        exit_signal = ExitSignal("operator_flatten", price)
+        if pos is None:
+            entry.full_exit = (exit_signal, price, now_ms)
+            self._cancel_limit_entry()
+            return
+        pending = self._pending_native_exit or {}
+        if pending.get("source") == "limit_full_exit":
+            return  # Do not issue a second market exit while the first is in flight.
+        if not self._submit_native_exit(exit_signal, price, now_ms):
+            raise RuntimeError("Maker flatten was not submitted; verify exposure on the venue.")
+
     def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> bool:
         """Submit a native reduce-only exit order for the current position."""
         # ExecutionGate check (WU 4.5): FIRST — before cancelling brackets or any
@@ -3507,7 +3550,7 @@ class YAMLSignalStrategy(Strategy):
             if self._sim is None and self._pending_native_exit is not None:
                 pending = self._pending_native_exit
                 if (
-                    not self._config.live_mode and not self._has_venue_protection()
+                    not self._has_venue_protection()
                     and (self._native_open_trade or {}).get("limit_entry")
                     and self._native_float(pending.get("close_pct")) < 100.0
                     and pending.get("exit_client_order_id") is not None
@@ -5125,6 +5168,19 @@ class YAMLSignalStrategy(Strategy):
             cid, getattr(event, "reason", ""),
         )
 
+    def on_order_cancel_rejected(self, event: Any) -> None:
+        entry = getattr(self, "_limit_entry", None)
+        cid = event.client_order_id
+        if entry is not None and cid == entry.order.client_order_id and entry.cancel_requested:
+            logger.critical("[maker] LIMIT entry cancel refused (%s); drain remains locked. "
+                            "Verify and cancel the resting order on the venue.", cid)
+        elif (cid == getattr(self, "_bracket_sl_id", None)
+              and cid in getattr(self, "_limit_pending_bracket_totals", ())
+              and getattr(self._config, "maker_stop_requires_replace", False)):
+            self._bracket_sl_venue_stale = True
+            logger.critical("[maker] STOP_MARKET resize cancel refused (%s); no replacement sent. "
+                            "Verify protection on the venue.", cid)
+
     def on_order_canceled(self, event: Any) -> None:
         """Maneja OrderCanceled de Nautilus para órdenes en vuelo (entrada o salida).
 
@@ -5158,6 +5214,17 @@ class YAMLSignalStrategy(Strategy):
             routine = total_qty is not None and str(client_order_id) in self._native_routine_cancel_ids
             self._handle_exit_rejection("canceled", reason, client_order_id=client_order_id)
             if routine and (self._native_open_trade or {}).get("limit_entry"):
+                if client_order_id == self._bracket_sl_id:
+                    # No amend endpoint for a Binance STOP_MARKET. Replace only
+                    # after a terminal cancel ACK, never during a full flatten.
+                    self._bracket_sl_id = None
+                    pending_exit = self._pending_native_exit
+                    if pending_exit is None or pending_exit.get("source") == "bracket_fill":
+                        order = self.cache.order(client_order_id)
+                        qty = self._remaining_protective_qty(order, total_qty) if order is not None else None
+                        if qty is not None:
+                            self._submit_bracket_sl(order.side, qty, order.trigger_price)
+                    return
                 # A zero-sized TP was canceling when exposure grew again.
                 # Wait for the terminal ack before restoring that TP slot.
                 for leg, active_cid in ((1, self._bracket_tp1_id), (2, self._bracket_tp2_id)):

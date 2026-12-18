@@ -4133,6 +4133,20 @@ class _StopFileWatcherThread(threading.Thread):
         self._watcher_stop.set()
 
 
+def _flatten_strategy_position(strategy: Any, instrument_id: Any) -> None:
+    if getattr(strategy, "_maker_drain", None) is not None:
+        strategy.request_maker_flatten()
+    else:
+        strategy.close_all_positions(instrument_id)
+
+
+def _maker_flatten_pending(strategy: Any) -> bool:
+    if getattr(strategy, "_maker_drain", None) is None:
+        return False
+    return (getattr(strategy, "_limit_entry", None) is not None
+            or strategy.has_open_protective_orders())
+
+
 class _FlattenFileWatcherThread(threading.Thread):
     """Background thread that polls for a flatten-request file (panic button).
 
@@ -4248,7 +4262,7 @@ class _FlattenFileWatcherThread(threading.Thread):
         silent no-op panic button.
         """
         try:
-            self._strategy.close_all_positions(instrument_id)
+            _flatten_strategy_position(self._strategy, instrument_id)
             # G10: submission succeeding is NOT a confirmed flat — the venue
             # fill is async. Report "pending" and arm the confirmation poll;
             # `_check_pending_confirmation` (called every poll tick from
@@ -4298,7 +4312,7 @@ class _FlattenFileWatcherThread(threading.Thread):
         _has_open = getattr(self._strategy, "has_open_protective_orders", None)
         if is_flat and callable(_has_open) and getattr(self._strategy, "_native_bracket_exits", False):
             is_flat = not _has_open()
-        if is_flat:
+        if is_flat and not _maker_flatten_pending(self._strategy):
             self.last_result = "ok"
             self.last_error = None
             self._pending_confirmation = False
@@ -4580,7 +4594,7 @@ class _StalePositionWatchdogThread(threading.Thread):
         loop's default exception handler.
         """
         try:
-            self._strategy.close_all_positions(instrument_id)
+            _flatten_strategy_position(self._strategy, instrument_id)
             # G1 (JD RONDA 2 re-audit): a successful SUBMISSION is NOT a
             # confirmed flat — the venue fill is async, and during the exact
             # connectivity incident that made aggTrade stale the exec channel
@@ -4669,7 +4683,7 @@ class _StalePositionWatchdogThread(threading.Thread):
         _has_open = getattr(self._strategy, "has_open_protective_orders", None)
         if is_flat and callable(_has_open) and getattr(self._strategy, "_native_bracket_exits", False):
             is_flat = not _has_open()
-        if is_flat:
+        if is_flat and not _maker_flatten_pending(self._strategy):
             self.last_result = "ok"
             self.last_error = None
             self._pending_confirmation = False
@@ -4972,6 +4986,18 @@ def _native_bracket_venue_precheck(api_key, api_secret, environment, *, symbol="
     return None
 
 
+def _require_flat_maker_venue(api_key, api_secret, environment) -> None:
+    """Resting GTC orders can survive a crash even if the snapshot was flat."""
+    problem = _native_bracket_venue_precheck(api_key, api_secret, environment)
+    if problem is not None:
+        # Do not echo signed request or transport details from private errors.
+        if problem.startswith("venue state could not be read"):
+            problem = "venue state could not be verified"
+        print(f"ERROR: Maker execution refused: {problem}. Flatten and cancel all orders, then restart.",
+              file=sys.stderr)
+        sys.exit(2)
+
+
 def main() -> None:
     # ── Process-start timestamp — captured as early as possible ──────────────
     # Used for stale stop-file cleanup when no parent-provided cutoff is available
@@ -5112,10 +5138,6 @@ def main() -> None:
     # `_check_live_feed_coverage`'s docstring for the required-vs-optional
     # policy.
     _loaded_strategy_path = _find_strategy_file(args.strategies_dir, args.strategy)
-    from backend_nautilus.signals.execution_config import (
-        MakerExecutionUnsupportedError,
-        require_replay_for_maker_execution,
-    )
     from backend_nautilus.signals.strategy_loader import load_loaded_strategy
     from backend_nautilus.signals.strategy_validator import StrategyValidationError
     try:
@@ -5126,10 +5148,20 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(2)
-    try:
-        require_replay_for_maker_execution(loaded_strategy.strategies.values(), lane="Live execution")
-    except MakerExecutionUnsupportedError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    maker_strategies = [s for s in loaded_strategy.strategies.values() if s.execution.uses_maker_execution]
+    if getattr(args, "mainnet_exec", False):
+        for strategy in maker_strategies:
+            if strategy.execution.tp_order == "limit_post_only":
+                print(
+                    "ERROR: Mainnet execution does not support execution.tp_order=limit_post_only for "
+                    f"strategy '{strategy.name}': post-only take-profit orders are not yet validated on testnet.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+    if (maker_strategies and getattr(args, "testnet_exec", False)
+            and os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() == "false"):
+        print("ERROR: Maker execution requires reduce-only exits. Unset TESTNET_USE_REDUCE_ONLY=false.",
+              file=sys.stderr)
         sys.exit(2)
     args.strategy_yaml_sha256 = loaded_strategy.sha256
     _reject_replay_only_depth_live(loaded_strategy)
@@ -5546,6 +5578,10 @@ def main() -> None:
         # Called here so binance_env is already resolved (ADR-4).
         assert_testnet_safe(binance_env)
 
+        # The existing native-bracket precheck also covers resting maker orders.
+        if maker_strategies and not live_config.native_bracket_exits and not live_config.exec_dry_run:
+            _require_flat_maker_venue(testnet_exec_api_key, testnet_exec_api_secret, binance_env)
+
         # Import testnet exec client classes (ADR-3)
         try:
             from nautilus_trader.adapters.binance.config import (
@@ -5635,6 +5671,8 @@ def main() -> None:
                 exec_gate.max_leverage,
             )
             sys.exit(1)
+        if maker_strategies and live_config.native_bracket_exits:
+            strategy_inst._config.maker_stop_requires_replace = True
         strategy_inst._config.execution_gate = exec_gate
         log.info(
             "ExecutionGate injected: enabled=%s dry_run=%s "
@@ -5679,6 +5717,13 @@ def main() -> None:
                 "(or the token is unset). Refusing to build TradingNode."
             )
             sys.exit(2)
+
+        if maker_strategies and not live_config.mainnet_use_reduce_only:
+            print("ERROR: Maker execution requires reduce-only exits. Unset MAINNET_USE_REDUCE_ONLY=false.",
+                  file=sys.stderr)
+            sys.exit(2)
+        if maker_strategies and not live_config.mainnet_exec_dry_run:
+            _require_flat_maker_venue(mainnet_exec_api_key, mainnet_exec_api_secret, binance_env)
 
         # Import mainnet exec client classes (same stock factory as testnet, only
         # `environment` differs — design decision "Exec-client factory").
@@ -5791,6 +5836,12 @@ def main() -> None:
         #     so ExecEngine/portfolio must be registered before the client builds.
         # TradeSimulator (compat) is NOT used for paper; it is the legacy bridge for
         # backtest regression only (see LiveConfig docstring).
+        if maker_strategies:
+            log.warning(
+                "Paper maker fills are diagnostic only: Sandbox matches live aggTrades with touch enabled "
+                "and no paired Replay quotes, liquidity consumption or queue model. "
+                "Do not use these fills to establish maker fill or PnL fidelity."
+            )
         paper_exec_cfg = SandboxExecutionClientConfig(
             venue="BINANCE",
             oms_type="NETTING",

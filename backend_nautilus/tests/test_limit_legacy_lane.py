@@ -34,6 +34,21 @@ def test_legacy_short_partial_tp_then_stop_preserves_fill_identity(first_qty):
     assert r.net == 0.
 
 
+@pytest.mark.parametrize('depth', [.001, .006])
+def test_legacy_partial_tp_and_stop_with_delayed_thin_fills(depth):
+    tape = [(0, 50000, 1), (1, 50000, 1), (2, 50051, .010), (3, 48800, .003),
+            (4, 51200, .001), (5, 50000, depth), (6, 50001, depth), (7, 50002, depth),
+            (8, 50003, 1), (10, 50004, 1)]
+    r = _run(tape, legacy_exit=5, short=True, brackets=False, tp1_pct=50., cli_eof=True,
+             probe_type=_TwoSidedEntryBar, insert_ms=500., cancel_ms=500.)
+    assert [(x['exit_reason'], x['exit_fill_quantity']) for x in r.ledger] == [
+        ('take_profit_1', .005), ('stop_loss', .005),
+    ]
+    assert len(r.orders['other']) == 1
+    assert r.metrics['limit_execution']['taker_fill_count'] == 3
+    assert r.net == 0.
+
+
 def test_legacy_long_stop_precedes_partial_tp_when_both_levels_cross():
     # The legacy low→high→close checks reach the LONG stop before TP1.
     tape = [(0, 50000, 1), (1, 49949, .010), (2, 51200, 1), (3, 48800, 1),

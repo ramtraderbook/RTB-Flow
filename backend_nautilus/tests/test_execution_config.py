@@ -137,9 +137,9 @@ def test_loader_preserves_every_repo_yaml(tmp_path):
     assert hashlib.sha256(serialized).hexdigest() == "d94b8645fb4057c18a31c854f2dd329c356c51bbada300c82262b85f64f80097"
 
 
-@pytest.mark.parametrize("mode", [(), ("--testnet",), ("--testnet-exec",), ("--real",), ("--mainnet-exec",)])
-@pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)
-def test_live_refuses_before_depth_feed_or_node(tmp_path, monkeypatch, capsys, mode, block, feature):
+@pytest.mark.parametrize("mode", [("--real",), ("--mainnet-exec",)])
+@pytest.mark.parametrize(("block", "_feature"), LIMIT_CASES[1:])
+def test_mainnet_refuses_post_only_tp_before_depth_feed_or_node(tmp_path, monkeypatch, capsys, mode, block, _feature):
     from nautilus_trader.live import node
     from scripts import run_live_nautilus as live
 
@@ -149,20 +149,22 @@ def test_live_refuses_before_depth_feed_or_node(tmp_path, monkeypatch, capsys, m
                         "--strategies-dir", str(tmp_path), "--session-id", "maker-test", *mode])
     monkeypatch.setattr(live, "_reject_replay_only_depth_live", lambda *_: pytest.fail("reached depth gate"))
     monkeypatch.setattr(node, "TradingNode", lambda *_a, **_kw: pytest.fail("attempted node construction"))
+    monkeypatch.setattr(live, "_precheck_market_data_or_exit", lambda *_: pytest.fail("attempted market-data connection"))
 
     with pytest.raises(SystemExit) as exc:
         live.main()
     assert exc.value.code == 2
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == "ERROR: " + _refusal("Live execution", "candidate", feature) + "\n"
+    assert capsys.readouterr() == (
+        "", "ERROR: Mainnet execution does not support execution.tp_order=limit_post_only for "
+        "strategy 'candidate': post-only take-profit orders are not yet validated on testnet.\n",
+    )
 
 
 @pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)
 @pytest.mark.parametrize(("mode", "live", "lane"), [
     ("compat_fixed_slippage", False, "compat_fixed_slippage"),
     ("nautilus_l2_fill", False, "nautilus_l2_fill"),
-    ("nautilus_trade_fill", True, "Live"),
+    ("compat_fixed_slippage", True, "Live"),
 ])
 def test_yaml_signal_start_refuses_maker_outside_replay(tmp_path, block, feature, mode, live, lane):
     from types import SimpleNamespace
@@ -222,13 +224,23 @@ def test_l2_bundle_refuses_maker_yaml_at_strategy_binding(tmp_path, block, featu
         path.chmod(0o644)
 
 
-def test_live_default_reaches_existing_depth_gate(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(('block', 'mode'), [
+    ('{entry_order: market, tp_order: limit}', ()),
+    *[(block, mode) for block, _ in LIMIT_CASES for mode in (
+        (), ('--testnet',), ('--testnet-exec',), ('--native-brackets',),
+        ('--testnet-exec', '--native-brackets'),
+    )],
+    (LIMIT_CASES[0][0], ('--real',)),
+    (LIMIT_CASES[0][0], ('--mainnet-exec',)),
+])
+def test_live_admitted_execution_reaches_existing_depth_gate(tmp_path, monkeypatch, capsys, block, mode):
     from scripts import run_live_nautilus as live
 
-    _save(tmp_path, "{entry_order: market, tp_order: limit}")
+    _save(tmp_path, block)
     monkeypatch.setattr(live, "_load_dotenv", lambda _: None)
+    monkeypatch.delenv('TESTNET_USE_REDUCE_ONLY', raising=False)
     monkeypatch.setattr(sys, "argv", ["run_live_nautilus.py", "--strategy", "candidate",
-                        "--strategies-dir", str(tmp_path)])
+                        "--strategies-dir", str(tmp_path), "--session-id", "maker-test", *mode])
 
     def existing_depth_gate(loaded):
         assert loaded.yaml_name == "candidate"

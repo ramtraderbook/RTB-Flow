@@ -227,9 +227,11 @@ def test_backstop_runs_before_the_trailing_recompute():
 
 def test_modify_rejection_of_the_stop_marks_the_venue_stop_stale():
     stub = SimpleNamespace(_bracket_sl_id="SL-1", _bracket_sl_venue_stale=False)
+    stub._apply_pending_protective_resize = yss.YAMLSignalStrategy._apply_pending_protective_resize.__get__(stub)
     yss.YAMLSignalStrategy.on_order_modify_rejected(stub, SimpleNamespace(client_order_id="SL-1", reason="only LIMIT"))
     assert stub._bracket_sl_venue_stale is True
     other = SimpleNamespace(_bracket_sl_id="SL-1", _bracket_sl_venue_stale=False)
+    other._apply_pending_protective_resize = yss.YAMLSignalStrategy._apply_pending_protective_resize.__get__(other)
     yss.YAMLSignalStrategy.on_order_modify_rejected(other, SimpleNamespace(client_order_id="TP-1", reason="x"))
     assert other._bracket_sl_venue_stale is False
 
@@ -345,6 +347,7 @@ _cancel_stub_raw = _cancel_stub
 def _cancel_stub(orders, fail=()):
     stub, calls = _cancel_stub_raw(orders, fail)
     stub._live_native_brackets_active = lambda: yss.YAMLSignalStrategy._live_native_brackets_active(stub)
+    stub._cancel_routine_bracket_order = yss.YAMLSignalStrategy._cancel_routine_bracket_order.__get__(stub)
     return stub, calls
 
 

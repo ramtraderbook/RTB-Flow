@@ -450,6 +450,25 @@ Helper: `scripts/run_wfo_nautilus.py`.
 Nautilus `SimulatedExchange` (same engine as backtest). Then replay the
 captured live ticks back through the backtester and verify structural parity.
 
+### Maker paper (diagnostic fills only)
+
+YAML `execution.entry_order: limit` is a post-only LIMIT. The strategy clock
+requests cancellation after `entry_timeout_seconds`; the strategy neither
+reprices the order nor replaces it with a MARKET entry. Only confirmed fills
+consume the signal's daily slot and cooldown. A new trade waits for the prior
+maker cycle's orders, position and ledger to reconcile.
+
+Paper starts a stock NautilusTrader 1.231.0 Sandbox: it matches live Binance
+aggTrades (`trade_execution=True`, `bar_execution=False`) directly in the L1
+simulated book, without the paired size-bearing quotes of fresh Replay.
+The default fill model can fill on touch, with no queue-position or liquidity
+consumption model. A trade updates one side of the book, so the opposite side
+can be stale. Startup warns about this for maker YAMLs. These fills may be
+optimistic: paper is useful for wiring and lifecycle checks, **not** to prove
+maker fill rates, partial sizes, paired-quote parity or PnL. Use fresh maker
+Replay (`cross`, compare `touch`) and inspect individual testnet fills before
+relying on a fill-rate or transaction-cost claim.
+
 **API exposure requirement (paper and testnet):** if `BACKEND_HOST` is not a
 loopback host, configure a non-empty `RTB_LIVE_API_TOKEN` before starting the
 backend. The startup warning is advisory only; the token protects the mutating
@@ -702,7 +721,26 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_live_nautilus.py --strategy <name> --testnet-exec
 ```
 `--testnet-exec` auto-implies `--testnet`. Without the flag, the paper
-(Sandbox) path is byte-for-byte unchanged.
+(Sandbox) path is byte-for-byte unchanged by that flag.
+
+**Maker on testnet:** Binance USD-M maps the strategy's post-only GTC LIMIT
+entry to `GTX`. In Default B, `execution.tp_order: limit_post_only` places
+reduce-only post-only TP orders sized to confirmed exposure, with at most one
+plain reduce-only LIMIT retry on a post-only rejection. SL, trailing and the
+other exits remain bar-close. `--native-brackets` opts paper/testnet into
+native SL/TP; on Binance a maker `STOP_MARKET` size change requires cancel
+acknowledgment before replacement. The bar-close SL backstop still applies;
+a resize is not atomic, and any size increase is not fully covered intrabar
+by the old stop. These cases require per-order testnet verification. Maker
+execution refuses `TESTNET_USE_REDUCE_ONLY=false`.
+
+An order can fill before its timeout cancellation arrives. A venue cancel
+rejection is not a terminal order: check the exchange when a maker cancel is
+refused or the process stops unexpectedly. An armed maker startup refuses
+open orders (including conditional orders), open positions, or an unreadable
+venue state for the symbol, even with a flat local snapshot. This is a
+point-in-time check, not an account lock: don't share that venue account and
+symbol with another trading process or manual orders during the session.
 
 **Manual operator reference (ad-hoc / debug / real-lifecycle verification only)** —
 the authoritative *promotion* gate is the automated test (R03 +
@@ -793,6 +831,15 @@ local con env vars del operador (ningún endpoint HTTP arma mainnet), y armar el
 además de todos los defaults invertidos, evidencia sostenida de testnet más un enable manual
 multi-paso. Ver el runbook secuencial abajo.
 
+**Maker on mainnet:** `execution.entry_order: limit` uses Binance `GTX`
+through the same five gates. Nothing in the YAML enables real orders;
+`MAINNET_EXEC_DRY_RUN` still defaults to true. Default B remains in force:
+`--native-brackets` and `execution.tp_order: limit_post_only` exit with code 2
+before connecting; the latter is not yet validated on testnet. Mainnet maker
+requires reduce-only exits. Before building an armed maker node, the runner
+also checks venue orders and positions directly: a resting GTX order can
+survive a process crash even when the last saved position was flat.
+
 ### Operator runbook (once genuinely ready)
 
 ### Candidate evidence is not a mainnet arming authorization
@@ -874,11 +921,12 @@ before being made the backtest default:
 | 5 | Sample size | ≥ N intrabar SL/TP exits across ≥ M sessions |
 
 **IMPORTANT — LIVE is NOT flipped:** the flip above covers **BACKTEST only**.
-`YAMLSignalStrategy` still pins `_native_bracket_exits=False` when
-`config.live_mode=True`, unconditionally, regardless of
-`BacktestConfig.native_bracket_exits` — the LIVE path (paper/testnet/real) stays
-on the legacy bar-close heuristic until the owner separately validates native
-brackets against real paper fills (Default B, see `docs/NAUTILUS_STATUS.md`).
+`YAMLSignalStrategy` initializes `_native_bracket_exits=False` in live mode,
+regardless of `BacktestConfig.native_bracket_exits`. `--native-brackets` is
+an opt-in only for paper/testnet. Default B remains the bar-close model for SL
+and other exits; maker paper/testnet may opt into a resting post-only TP
+without changing the SL model. See `docs/NAUTILUS_STATUS.md` for the default-flip
+criteria.
 Historical backtest baselines shifted when the backtest flip landed; any
 finalist promoted BEFORE the flip must be re-baselined under the new exit model
 before its PnL is trusted again. Any strategy validated under bracket mode
@@ -899,8 +947,8 @@ verify-report), `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep" a
 > by itself — it is validated only up to criteria 1-3 above (paper structural
 > parity); criterion 4 (testnet fill-price fidelity) is what would make it
 > live-faithful, and per Default B that gate is still open. Do not treat a
-> `native_bracket` PnL as equivalent to what the LIVE path (which is pinned to
-> `bar_close_heuristic` regardless of the backtest flag) will actually produce.
+> `native_bracket` PnL as equivalent to what the default live bar-close
+> path will actually produce.
 
 ---
 
