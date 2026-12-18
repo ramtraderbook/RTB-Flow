@@ -62,6 +62,24 @@ describe('ResultsPanel — ejecución maker', () => {
 })
 
 describe('ResultsPanel — SCREENING', () => {
+  it.each([{ entry_signal_count: 0, entry_times: [100], count: 0 }, { entry_times: [100, 200], count: 2 }])(
+    'shows only maker screening signals ($count), not execution metrics',
+    ({ count, ...signalEvidence }) => {
+      const result = makeResult('SCREENING')
+      result.metrics = {
+        result_class: 'SCREENING', execution_ignored: 'maker',
+        execution_note: 'Maker execution ignored for screening; maker PnL requires a fresh Replay Nautilus.',
+        ...signalEvidence,
+      }
+      render(<ResultsPanel result={result} onPromote={vi.fn()} />)
+      expect(screen.getByText('Ejecución maker ignorada')).toBeInTheDocument()
+      expect(screen.getByText(result.metrics.execution_note as string)).toBeInTheDocument()
+      expect(screen.getByText(`${count} señales de entrada`)).toBeInTheDocument()
+      expect(screen.queryByText('PnL neto')).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Aplicar preset Validación' })).toBeInTheDocument()
+    },
+  )
+
   it('uses the informational data colour for compat execution', () => {
     render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)
     expect(screen.getByText('compat_fixed_slippage').style.color).toBe('var(--color-info)')

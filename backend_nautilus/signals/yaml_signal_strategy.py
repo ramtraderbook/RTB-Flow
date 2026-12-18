@@ -326,6 +326,8 @@ class YAMLSignalStrategy(Strategy):
         self._maker_drain: MakerDrain | None = None
         self._legacy_limit_bar: LegacyEntryBar | None = None
         self._maker_replay_stopped = False
+        self._maker_cycle_undrained_at_stop = False
+        self._armed_venue_start_check = False
         self._limit_entry_stats = LimitEntryStats()
         self._tp_post_only_fallbacks = 0
         self._limit_pending_bracket_totals: dict[Any, Any] = {}
@@ -759,7 +761,14 @@ class YAMLSignalStrategy(Strategy):
         """Force-close any open position at end of replay (FR-SIM-1)."""
         self._maker_replay_quotes_loaded = False
         if getattr(self, "_maker_drain", None) is not None:
-            self._maker_replay_stopped = True
+            if self._config.live_mode:
+                try:
+                    self._maker_cycle_undrained_at_stop = self._maker_drain_issue() is not None
+                except Exception:
+                    self._maker_cycle_undrained_at_stop = True
+                    logger.exception("[maker] Could not verify drain at live shutdown.")
+            else:
+                self._maker_replay_stopped = True
         if getattr(self, "_limit_entry", None) is not None:
             self._cancel_limit_entry()
         # Preserve the final bar-close decision on rows that are still open
@@ -1576,7 +1585,7 @@ class YAMLSignalStrategy(Strategy):
             or self._pending_native_exit is not None
         )
         if not position_gate_blocked and getattr(self, "_limit_entry", None) is None:
-            if self._maker_drain_issue() is not None:
+            if self._maker_drain_issue(log_block=True) is not None:
                 return
         if position_gate_blocked and getattr(self, "_limit_entry", None) is None:
             if self._current_position is None and self._pending_native_exit is not None:
@@ -1607,7 +1616,7 @@ class YAMLSignalStrategy(Strategy):
                 or self._pending_native_exit is not None
             )
             resting = getattr(self, "_limit_entry", None) is not None
-            if not resting and (in_loop_blocked or self._maker_drain_issue() is not None):
+            if not resting and (in_loop_blocked or self._maker_drain_issue(log_block=True) is not None):
                 break
             if not strategy.enabled:
                 continue
@@ -1659,6 +1668,8 @@ class YAMLSignalStrategy(Strategy):
                 if resting:
                     if evaluation.signal in ("LONG", "SHORT"):
                         self._limit_entry_stats.ignored_signals_while_resting += 1
+                        if self._config.live_mode:
+                            self._maker_drain_issue(log_block=True)
                     continue
                 sig = self._create_signal(strategy, evaluation, price, now_ms)
                 logger.debug(
@@ -2381,12 +2392,24 @@ class YAMLSignalStrategy(Strategy):
             for cid in self._native_routine_cancel_ids
         )
 
-    def _maker_drain_issue(self, *, at_replay_end: bool = False) -> str | None:
+    def _maker_drain_issue(self, *, at_replay_end: bool = False, log_block: bool = False) -> str | None:
+        issue = self._check_maker_drain(at_replay_end=at_replay_end)
+        if issue and log_block and self._config.live_mode:
+            # Keep changing quantities/order IDs in the message, not in the rate-limit key.
+            cause = issue.split(":", 1)[0]
+            if cause not in self._maker_drain.logged_issues:
+                self._maker_drain.logged_issues.add(cause)
+                logger.warning("[maker] Entry deferred: %s", issue)
+        return issue
+
+    def _check_maker_drain(self, *, at_replay_end: bool) -> str | None:
         """No libera el próximo ingreso hasta conciliar órdenes y exposición maker."""
         drain = getattr(self, "_maker_drain", None)
         if drain is None:
             return None
         resting = self._limit_entry
+        if resting is not None and resting.submit_status_unknown:
+            return "maker LIMIT entry venue status unresolved"
         # Nautilus can cancel during stop without dispatching OrderCanceled.
         # Only at EOF can the matching cached order supersede that stale pointer;
         # the terminal-status and quantity checks below still apply.
@@ -2570,6 +2593,24 @@ class YAMLSignalStrategy(Strategy):
         if entry.alert_name in self.clock.timer_names:
             self.clock.cancel_timer(entry.alert_name)
 
+    def _hold_unknown_live_limit_entry(self, client_order_id) -> bool:
+        """Conservar el slot y reconciliar la orden por client ID, sin reenviarla."""
+        entry = getattr(self, "_limit_entry", None)
+        if entry is None or entry.order.client_order_id != client_order_id:
+            return False
+        if not entry.submit_status_unknown:
+            entry.submit_status_unknown = True
+            entry.cancel_requested = True
+            logger.error("[maker] LIMIT entry %s has unknown venue status; reconciling and canceling "
+                         "any remainder. Entries stay blocked until confirmed.", client_order_id)
+            try:
+                self.query_order(entry.order)
+                self._cancel_limit_entry()
+            except Exception:
+                logger.exception("[maker] Failed to dispatch LIMIT entry reconciliation/cancel; "
+                                 "verify the order at the venue. Entries remain blocked.")
+        return True
+
     def _limit_entry_terminal(self, event: Any, terminal: str) -> bool:
         entry = getattr(self, "_limit_entry", None)
         if entry is None or entry.order.client_order_id != getattr(event, "client_order_id", None):
@@ -2601,6 +2642,14 @@ class YAMLSignalStrategy(Strategy):
             self._open_native_position_id = self._TENTATIVE_POSITION_ID
         if entry.order.is_closed:
             self._finish_limit_entry(entry)
+        elif entry.submit_status_unknown:
+            # A fill can be the first authoritative venue event after a timeout.
+            # Cancel its remainder without interrupting confirmed-fill protection.
+            try:
+                self._cancel_limit_entry()
+            except Exception:
+                logger.exception("[maker] Could not cancel remaining LIMIT entry %s; drain remains locked.",
+                                 entry.order.client_order_id)
 
     def _refund_tentative_entry_counters(self) -> None:
         """Undo the D1 entry consumption after an async ENTRY-order rejection.
@@ -2750,10 +2799,10 @@ class YAMLSignalStrategy(Strategy):
         return True
 
     def _check_native_bracket_start_state(self) -> None:
-        """Live native brackets S4 (layer A): latch fail-closed on a dirty start.
+        """Latch fail-closed on dirty startup, including armed MARKET sessions.
 
-        Bracket orders are not persisted across restarts, so a live session with
-        native brackets must not arm on top of venue state it cannot manage.
+        Protective and resting GTX orders can outlive a crash, including when
+        the new session does not use either type of order.
         Evidence (parent-verified, nautilus_trader 1.227.0): TradingNodeConfig()
         defaults to LiveExecEngineConfig(reconciliation=True), and
         NautilusKernel.start_async awaits execution reconciliation (returning
@@ -2765,7 +2814,9 @@ class YAMLSignalStrategy(Strategy):
         self._native_brackets_start_blocked = False
         if not self._config.live_mode:
             return
-        if not (getattr(self, "_native_bracket_exits", False) or YAMLSignalStrategy._uses_limit_execution(self)):
+        if not (getattr(self, "_armed_venue_start_check", False)
+                or getattr(self, "_native_bracket_exits", False)
+                or YAMLSignalStrategy._uses_limit_execution(self)):
             return
         inst = self._instrument_id
         try:
@@ -2773,7 +2824,7 @@ class YAMLSignalStrategy(Strategy):
             open_positions = self.cache.positions_open(instrument_id=inst)
         except Exception as exc:  # unknown venue state: fail closed
             logger.critical(
-                "[native] native brackets: venue state unknown at start (%s: %s); entries blocked.",
+                "[live] venue state unknown at start (%s: %s); entries blocked.",
                 type(exc).__name__, exc,
             )
             self._native_brackets_start_blocked = True
@@ -2781,7 +2832,7 @@ class YAMLSignalStrategy(Strategy):
         if open_orders or open_positions:
             self._native_brackets_start_blocked = True
             logger.critical(
-                "[native] native brackets: venue has %d open order(s) and %d open position(s) at start; "
+                "[live] venue has %d open order(s) and %d open position(s) at start; "
                 "entries blocked for this session. Flatten and cancel all orders, then restart.",
                 len(open_orders), len(open_positions),
             )
@@ -2868,7 +2919,7 @@ class YAMLSignalStrategy(Strategy):
                 sig.strategy_name,
             )
         else:
-            logger.critical("[maker][%s] Entry blocked: venue was dirty or unknown at start. "
+            logger.critical("[live][%s] Entry blocked: venue was dirty or unknown at start. "
                             "Flatten, cancel all orders, restart.", sig.strategy_name)
         self._current_position = None
         self._pending_native_entry = None
@@ -3972,10 +4023,9 @@ class YAMLSignalStrategy(Strategy):
             }
             if limit_entry is not None:
                 self._native_open_trade["limit_entry"] = True
-                if not getattr(self, "_native_bracket_exits", False):
-                    self._legacy_limit_bar = LegacyEntryBar(
-                        fill["ts_event"], self._native_float(fill["price"]),
-                    )
+                self._legacy_limit_bar = LegacyEntryBar(
+                    fill["ts_event"], self._native_float(fill["price"]),
+                )
             else:
                 self._legacy_limit_bar = None
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)

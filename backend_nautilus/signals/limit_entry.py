@@ -23,6 +23,7 @@ class LimitEntry:
     has_fill: bool = False
     saw_partial: bool = False
     cancel_requested: bool = False
+    submit_status_unknown: bool = False
     timed_out: bool = False
     full_exit: tuple[ExitSignal, float, float] | None = None
 
@@ -62,6 +63,7 @@ class MakerDrain:
     exit_ids: set[ClientOrderId] = field(default_factory=set)
     eof_close_tag: str | None = None
     market_full_exit: tuple[ExitSignal, float, float] | None = None
+    logged_issues: set[str] = field(default_factory=set)
 
 
 @dataclass

@@ -133,8 +133,9 @@ full replays. Lane A of the two-lane architecture.
 **Rule (inviolable):** Cache-backed results are `SCREENING` only.
 A `SCREENING` result is a signal to investigate, never a promotion credential.
 For maker YAMLs, Cribado ignores execution and reports entry signals only, not
-maker PnL, win rate or fills. Validate the original execution settings in fresh
-Replay; Generator-bound maker validation uses `cross`.
+maker PnL, win rate or fills. Lab shows the execution-ignored note and signal
+count instead of financial metrics. Validate the original execution settings in
+fresh Replay; Generator-bound maker validation uses `cross`.
 
 **Enforcement (code-level, not just convention):** the no-shortcut rule is enforced
 server-side and fails closed at three layers, so no UI action or client call can
@@ -732,18 +733,25 @@ reduce-only post-only TP orders sized to confirmed exposure, with at most one
 plain reduce-only LIMIT retry on a post-only rejection. SL, trailing and the
 other exits remain bar-close. `--native-brackets` opts paper/testnet into
 native SL/TP; on Binance a maker `STOP_MARKET` size change requires cancel
-acknowledgment before replacement. The bar-close SL backstop still applies;
-a resize is not atomic, and any size increase is not fully covered intrabar
-by the old stop. These cases require per-order testnet verification. Maker
-execution refuses `TESTNET_USE_REDUCE_ONLY=false`.
+acknowledgment before replacement. The bar-close SL backstop uses only
+post-fill prices in the LIMIT entry bar. A resize is not atomic, and the old
+stop does not fully cover the increased size intrabar. These cases require
+per-order testnet verification. Maker execution refuses
+`TESTNET_USE_REDUCE_ONLY=false`.
 
-An order can fill before its timeout cancellation arrives. A venue cancel
-rejection is not a terminal order: check the exchange when a maker cancel is
-refused or the process stops unexpectedly. An armed maker startup refuses
-open orders (including conditional orders), open positions, or an unreadable
-venue state for the symbol, even with a flat local snapshot. This is a
-point-in-time check, not an account lock: don't share that venue account and
-symbol with another trading process or manual orders during the session.
+An order can fill before its timeout cancellation arrives. If a GTX submission
+returns an unknown status, the session keeps the entry slot, looks up the
+original client order ID and cancels any confirmed resting remainder. A cancel
+rejection or a missing report is not terminal. Check the exchange if the order
+cannot be reconciled or the process stops unexpectedly. A final live snapshot
+can contain `OPEN` ledger rows and `maker_cycle_undrained: true`; neither is
+proof that the venue is flat.
+
+Every armed testnet or mainnet startup, including MARKET-only strategies,
+refuses open orders (including conditional orders), open positions, or an
+unreadable venue state for the symbol, even with a flat local snapshot. This
+is not an account lock: don't share that venue account and symbol with another
+trading process or manual orders during the session.
 
 **Manual operator reference (ad-hoc / debug / real-lifecycle verification only)** —
 the authoritative *promotion* gate is the automated test (R03 +

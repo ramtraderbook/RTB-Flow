@@ -169,7 +169,9 @@ MARKET ya supere el costo maker de ida y vuelta. Ver el registro L22 en
   distintas de inserción y cancelación (exit 2); usar `--latency-ms` común.
 - **Cribado.** Evaluador, CLI y batch evalúan señales como MARKET con TP normal,
   sin reescribir el YAML. El resultado `SCREENING` es aproximado y marca
-  `execution_ignored: maker`: no mide fills, equity, PnL ni WR maker. Para
+  `execution_ignored: maker`: no mide fills, equity, PnL ni WR maker. Lab
+  muestra el motivo (`execution_note`) y el recuento `entry_signal_count` o
+  la longitud de `entry_times`, en vez de métricas financieras vacías. Para
   medir PnL histórico se requiere Replay Nautilus fresco con el YAML maker.
 - **Campaign.** Replay y WFO conservan los dos carriles exigidos (brackets
   nativos y `--legacy-bar-exits`). Cada Replay maker usa `cross` y los recibos
@@ -190,8 +192,23 @@ MARKET ya supere el costo maker de ida y vuelta. Ver el registro L22 en
   consumo de liquidez ni modelo de cola: solo sirve como diagnóstico. Mainnet
   mantiene los cinco gates fail-closed y dry-run por defecto, sin otra vía de
   armado. Rechaza `--native-brackets` y `tp_order: limit_post_only` antes de
-  conectar. El arranque armado verifica que no haya posición ni órdenes
-  abiertas. No hay validación empírica maker en testnet/mainnet en esta entrega;
+  conectar. Antes de armar testnet o mainnet se comprueba que la cuenta no
+  tenga posiciones ni órdenes abiertas (incluidas las condicionales) para
+  BTCUSDT, incluso si la nueva estrategia es MARKET. También se comprueba
+  el estado reconciliado al iniciar la estrategia; si está sucio o no puede
+  verificarse, no se permiten entradas. No es un lock de cuenta.
+- **Incidentes live maker.** Un rechazo GTX definitivo termina la entrada.
+  Un error de envío con estado incierto no se aplica como un rechazo terminal
+  de Nautilus: conserva el slot, consulta por ID de cliente y solicita cancelar
+  el remanente cuando la orden se confirma. Una cancelación inferida sin
+  confirmación no libera la barrera. Si no se puede conciliar, verificar la
+  orden y la exposición en Binance antes de reiniciar. El log de entradas
+  bloqueadas registra cada causa una vez por ciclo. El backstop SL nativo
+  no usa extremos anteriores al fill LIMIT en la vela de entrada. Al parar,
+  el snapshot live conserva el ledger, incluidas filas `OPEN`, y marca
+  `maker_cycle_undrained: true` si el ciclo no estaba drenado al iniciar la
+  parada. No cambia la negativa de Replay a puntuar un ciclo ambiguo.
+  No hay validación empírica maker en testnet/mainnet en esta entrega;
   el soporte de órdenes no demuestra fidelidad ni autoriza trading.
 
 ## Pendientes

@@ -721,7 +721,7 @@ NOTE: Must be run with .venv-nautilus Python:
             "BINANCE_FUTURES_TESTNET_API_SECRET env vars. "
             "Gate defaults to enabled=False + dry_run=True (scaffold mode). "
             "Set TESTNET_EXEC_ENABLED=true + TESTNET_EXEC_DRY_RUN=false to "
-            "allow actual order submission."
+            "allow actual order submission. Armed startup requires no open positions or orders for BTCUSDT."
         ),
     )
     parser.add_argument(
@@ -750,7 +750,7 @@ NOTE: Must be run with .venv-nautilus Python:
             "--confirm-mainnet matching MAINNET_CONFIRM_TOKEN. Gate defaults to "
             "enabled=False + dry_run=True (scaffold mode) even if the other gates pass. "
             "CLI-only — cannot be armed via HTTP/FastAPI. --real and --mainnet-exec are "
-            "aliases for the same flag."
+            "aliases for the same flag. Armed startup requires no open positions or orders for BTCUSDT."
         ),
     )
     parser.add_argument(
@@ -3751,6 +3751,8 @@ class _PublisherThread(threading.Thread):
             "position": position_data,
             "equity_history": [list(p) for p in self._equity_history],
             "trade_history": all_trades,
+            **({"maker_cycle_undrained": True}
+               if getattr(self._strategy, "_maker_cycle_undrained_at_stop", False) else {}),
             "recent_trades": all_trades[-10:],  # backwards compat: last 10
             "signal_log": signal_log,
             "ohlc_5m": list(self._ohlc_5m_buffer),
@@ -4396,6 +4398,8 @@ class _FlattenFileWatcherThread(threading.Thread):
             self._log.warning(
                 "Flatten-file detected — closing ALL open positions NOW (panic button)."
             )
+        elif _maker_flatten_pending(self._strategy):
+            self._log.warning("Flatten-file detected — no open position; canceling pending maker orders.")
         else:
             self._log.info(
                 "Flatten-file detected — no open position, clean no-op (nothing to flatten)."
@@ -4929,7 +4933,7 @@ def _should_delete_stale_stop_file(stop_file_path: str, cutoff: float) -> Option
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def _native_bracket_venue_precheck(api_key, api_secret, environment, *, symbol="BTCUSDT", api_factory=None):
-    """Fail-closed venue truth for --native-brackets before arming (T5).
+    """Fail-closed venue truth for armed USD-M sessions and testnet native brackets.
 
     Nautilus reconciliation cannot prove a flat start: the Binance adapter turns
     report errors (e.g. HTTP 503 on the algo-order query) into empty lists, which
@@ -4972,16 +4976,63 @@ def _native_bracket_venue_precheck(api_key, api_secret, environment, *, symbol="
     return None
 
 
-def _require_flat_maker_venue(api_key, api_secret, environment) -> None:
+def _require_flat_live_venue(api_key, api_secret, environment) -> None:
     """Resting GTC orders can survive a crash even if the snapshot was flat."""
     problem = _native_bracket_venue_precheck(api_key, api_secret, environment)
     if problem is not None:
         # Do not echo signed request or transport details from private errors.
         if problem.startswith("venue state could not be read"):
             problem = "venue state could not be verified"
-        print(f"ERROR: Maker execution refused: {problem}. Flatten and cancel all orders, then restart.",
+        print(f"ERROR: Armed live execution refused: {problem}. Flatten and cancel all orders, then restart.",
               file=sys.stderr)
         sys.exit(2)
+
+
+def _install_live_maker_rejection_guard(engine, strategy) -> None:
+    """Keep ambiguous GTX events out of Nautilus's terminal order FSM.
+
+    Nautilus 1.231.0 dispatches both Binance submit failures and synthetic
+    reconciliation events here, before applying them to the cache. REJECTED
+    cannot transition back to ACCEPTED/FILLED, so an on_order_rejected handler
+    would be too late to reconcile or cancel a resting order safely.
+    """
+    from nautilus_trader.model.enums import OrderStatus
+    from nautilus_trader.model.events import OrderCanceled, OrderExpired, OrderRejected
+
+    handle_event = engine._handle_event_with_tracking
+    reconcile_report = engine._reconcile_order_report
+    venue_report = None
+
+    def reconcile(report, *args, **kwargs):
+        nonlocal venue_report
+        previous, venue_report = venue_report, report
+        try:
+            return reconcile_report(report, *args, **kwargs)
+        finally:
+            venue_report = previous
+
+    def handle(event):
+        if isinstance(event, (OrderRejected, OrderCanceled, OrderExpired)):
+            entry = strategy._limit_entry
+            if entry is not None and entry.order.client_order_id == event.client_order_id:
+                reported = (venue_report is not None
+                            and venue_report.client_order_id == event.client_order_id)
+                if isinstance(event, OrderRejected):
+                    # Do not interpret free-form timeout/error text as venue proof.
+                    if not ((event.due_post_only and not entry.submit_status_unknown)
+                            or (reported and venue_report.order_status == OrderStatus.REJECTED)):
+                        strategy._hold_unknown_live_limit_entry(event.client_order_id)
+                        return
+                elif entry.submit_status_unknown and event.reconciliation:
+                    # A synthetic cancel is not a venue ACK. Also, the adapter's
+                    # terminal status report can omit the individual fills.
+                    if not (reported and venue_report.order_status in (OrderStatus.CANCELED, OrderStatus.EXPIRED)
+                            and venue_report.filled_qty == entry.order.filled_qty):
+                        return
+        return handle_event(event)
+
+    engine._reconcile_order_report = reconcile
+    engine._handle_event_with_tracking = handle
 
 
 def main() -> None:
@@ -5564,9 +5615,12 @@ def main() -> None:
         # Called here so binance_env is already resolved (ADR-4).
         assert_testnet_safe(binance_env)
 
-        # The existing native-bracket precheck also covers resting maker orders.
-        if maker_strategies and not live_config.native_bracket_exits and not live_config.exec_dry_run:
-            _require_flat_maker_venue(testnet_exec_api_key, testnet_exec_api_secret, binance_env)
+        armed = live_config.exec_enabled and not live_config.exec_dry_run
+        if armed:
+            # Native-bracket testnet sessions already ran the same REST check.
+            if not live_config.native_bracket_exits:
+                _require_flat_live_venue(testnet_exec_api_key, testnet_exec_api_secret, binance_env)
+            strategy_inst._armed_venue_start_check = True
 
         # Import testnet exec client classes (ADR-3)
         try:
@@ -5616,6 +5670,8 @@ def main() -> None:
             node.add_data_client_factory("BINANCE", data_client_factory)
             node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
             node.build()
+            if armed and maker_strategies:
+                _install_live_maker_rejection_guard(node.kernel.exec_engine, strategy_inst)
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
@@ -5708,8 +5764,9 @@ def main() -> None:
             print("ERROR: Maker execution requires reduce-only exits. Unset MAINNET_USE_REDUCE_ONLY=false.",
                   file=sys.stderr)
             sys.exit(2)
-        if maker_strategies and not live_config.mainnet_exec_dry_run:
-            _require_flat_maker_venue(mainnet_exec_api_key, mainnet_exec_api_secret, binance_env)
+        if not live_config.mainnet_exec_dry_run:
+            _require_flat_live_venue(mainnet_exec_api_key, mainnet_exec_api_secret, binance_env)
+            strategy_inst._armed_venue_start_check = True
 
         # Import mainnet exec client classes (same stock factory as testnet, only
         # `environment` differs — design decision "Exec-client factory").
@@ -5762,6 +5819,8 @@ def main() -> None:
             node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
             node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
             node.build()
+            if not live_config.mainnet_exec_dry_run and maker_strategies:
+                _install_live_maker_rejection_guard(node.kernel.exec_engine, strategy_inst)
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)

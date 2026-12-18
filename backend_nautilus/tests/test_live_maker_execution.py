@@ -453,19 +453,192 @@ def test_live_legacy_tp_and_stop_keep_separate_fill_identity():
     assert len(r.orders['other']) == 1 and r.net == 0.
 
 
+@pytest.mark.parametrize('brackets', [False, True])
+def test_stopped_live_maker_snapshot_preserves_open_ledger(tmp_path, brackets):
+    from backend_nautilus.tests.test_live_shutdown_persistence import _make_publisher
+    from scripts import run_live_nautilus as live
+
+    snapshots = []
+
+    class StopProbe(_LiveProbe):
+        def on_stop(self):
+            super().on_stop()
+            self._native_current_equity = 10_042.5
+            publisher = _make_publisher(live, tmp_path / 'snapshot.json', [])
+            publisher._strategy = self
+            snapshots.append(publisher._build_snapshot())
+
+    result = _run([(0, 50000., 1.), (1, 49949., .010), (2, 50000., 1.)],
+                  brackets=brackets, probe_type=StopProbe)
+    row, = result.rows
+    snapshot, = snapshots
+    assert row['status'] == 'OPEN'
+    assert snapshot['capital'] == 10_042.5
+    assert snapshot['maker_cycle_undrained'] is True
+    trade, = snapshot['trade_history']
+    assert trade['status'] == 'OPEN' and trade['entry_price'] == 49950.
+
+
+def test_unknown_entry_rejection_holds_slot_and_cancels_when_venue_accepts():
+    from nautilus_trader.core.uuid import UUID4
+    from nautilus_trader.model.events import OrderRejected
+    from nautilus_trader.model.identifiers import AccountId
+    from scripts import run_live_nautilus as live
+
+    queries = []
+    forwarded = []
+
+    class Ambiguous(_LiveProbe):
+        def query_order(self, order, *args, **kwargs):
+            queries.append(order.client_order_id)
+
+        def submit_order(self, order, *args, **kwargs):
+            if order.is_post_only and not order.is_reduce_only and not queries:
+                engine = SimpleNamespace(_handle_event_with_tracking=forwarded.append,
+                                         _reconcile_order_report=Mock())
+                live._install_live_maker_rejection_guard(engine, self)
+                event = OrderRejected(order.trader_id, order.strategy_id, order.instrument_id,
+                                      order.client_order_id, AccountId('BINANCE-001'), 'Request timed out',
+                                      UUID4(), self.clock.timestamp_ns(), self.clock.timestamp_ns())
+                engine._handle_event_with_tracking(event)
+                engine._handle_event_with_tracking(event)
+                assert self._limit_entry.order is order and self._maker_drain is not None
+                assert forwarded == []
+            return super().submit_order(order, *args, **kwargs)
+
+    result = _run([(0, 50000., 1.), (1, 50000., 1.), (2, 49949., .010), (4, 50000., 1.)],
+                  brackets=False, probe_type=Ambiguous)
+    assert len(queries) == 1
+    assert result.orders == {'entry': [('CANCELED', .010, 0., False, True, 'GTC')]}
+    assert result.rows == [] and result.net == 0.
+    assert result.snapshots[-1][1:] == (0, 0, None, False)
+    assert result.metrics['limit_entry']['post_only_rejected'] == 0
+
+
+@pytest.mark.parametrize('outcome', ['definitive', 'cancel_confirmed', 'cancel_missing_fill'])
+def test_rejection_guard_preserves_nautilus_order_state(outcome):
+    from contextlib import closing
+
+    from nautilus_trader.cache.cache import Cache
+    from nautilus_trader.common.component import LiveClock, MessageBus
+    from nautilus_trader.core.uuid import UUID4
+    from nautilus_trader.execution.reports import OrderStatusReport
+    from nautilus_trader.live.execution_engine import LiveExecutionEngine
+    from nautilus_trader.live.reconciliation import create_order_canceled_event
+    from nautilus_trader.model.enums import OrderStatus
+    from nautilus_trader.model.events import OrderRejected
+    from nautilus_trader.model.identifiers import AccountId, TraderId
+    from nautilus_trader.test_kit.stubs.events import TestEventStubs
+    from nautilus_trader.test_kit.stubs.execution import TestExecStubs
+    from nautilus_trader.test_kit.providers import TestInstrumentProvider
+
+    from scripts import run_live_nautilus as live
+
+    definitive = outcome == 'definitive'
+    instrument = TestInstrumentProvider.btcusdt_perp_binance()
+    order = TestExecStubs.limit_order(instrument=instrument)
+    entry = SimpleNamespace(order=order, submit_status_unknown=False)
+
+    def flag_unknown(cid):
+        assert cid == order.client_order_id
+        entry.submit_status_unknown = True
+
+    strategy = SimpleNamespace(_limit_entry=entry, _hold_unknown_live_limit_entry=flag_unknown)
+    with closing(asyncio.new_event_loop()) as loop:
+        cache, clock = Cache(), LiveClock()
+        engine = LiveExecutionEngine(loop, MessageBus(TraderId('PROBE-001'), clock), cache, clock)
+        cache.add_instrument(instrument)
+        cache.add_order(order)
+        account = AccountId('BINANCE-001')
+        engine._handle_event_with_tracking(TestEventStubs.order_submitted(order, account_id=account))
+        live._install_live_maker_rejection_guard(engine, strategy)
+        now = clock.timestamp_ns()
+        reject = OrderRejected(order.trader_id, order.strategy_id, order.instrument_id, order.client_order_id,
+                               account, 'GTX_ORDER_REJECT' if definitive else 'UNKNOWN', UUID4(),
+                               now, now, due_post_only=definitive)
+        engine._handle_event_with_tracking(reject)
+        if definitive:
+            assert order.status == OrderStatus.REJECTED and not entry.submit_status_unknown
+        else:
+            assert order.status == OrderStatus.SUBMITTED and entry.submit_status_unknown
+            engine._handle_event_with_tracking(TestEventStubs.order_accepted(order, account_id=account))
+            assert order.status == OrderStatus.ACCEPTED
+            engine._handle_event_with_tracking(create_order_canceled_event(order, clock.timestamp_ns()))
+            assert order.status == OrderStatus.ACCEPTED
+            report = OrderStatusReport(
+                account, order.instrument_id, order.venue_order_id, order.side, order.order_type,
+                order.time_in_force, OrderStatus.CANCELED, order.quantity,
+                order.quantity if outcome == 'cancel_missing_fill' else order.filled_qty,
+                UUID4(), now, now, now, client_order_id=order.client_order_id, price=order.price,
+            )
+            assert engine._reconcile_order_report(report, [])
+            assert order.status == (OrderStatus.CANCELED if outcome == 'cancel_confirmed' else OrderStatus.ACCEPTED)
+
+
+def test_live_logs_resting_drain_cause_once(caplog):
+    result = _run([(second, 50000., 1.) for second in range(6)], brackets=False,
+                  evaluations=(0, 1, 2, 3), probe_type=_LiveProbe)
+    assert result.metrics['limit_entry']['ignored_signals_while_resting'] == 3
+    assert caplog.text.count('Entry deferred: maker entry or exposure still open') == 1
+
+
+@pytest.mark.parametrize('probe_type', [type('TwoSidedLiveProbe', (_LiveProbe, _TwoSidedEntryBar), {}),
+                                        _TwoSidedEntryBar], ids=['live', 'replay'])
+def test_native_stop_backstop_ignores_pre_fill_extrema(probe_type):
+    tape = [(0, 50000, 1), (1, 48800, 1), (2, 51200, 1), (3, 49949, .010),
+            (4, 50000, 1), (5, 50000, 1), (6, 50000, 1), (8, 50000, 1), (10, 51100, 1)]
+    result = _run(tape, brackets=True, legacy_exit=5, evaluations=(2,), probe_type=probe_type)
+    assert [(row['exit_reason'], row['exit_fill_quantity']) for row in result.ledger] == [
+        ('take_profit_1', .010),
+    ]
+    assert result.snapshots[6][-1] is True and result.net == 0.
+
+
+@pytest.mark.parametrize('dirty', [False, True])
+def test_armed_market_start_checks_reconciled_orders(dirty):
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    inst = object()
+    strategy = SimpleNamespace(_instrument_id=inst, _config=SimpleNamespace(live_mode=True),
+                               _armed_venue_start_check=True, _native_bracket_exits=False,
+                               cache=Mock(**{'orders_open.return_value': [object()] if dirty else [],
+                                             'positions_open.return_value': []}))
+    YAMLSignalStrategy._check_native_bracket_start_state(strategy)
+    assert strategy._native_brackets_start_blocked is dirty
+    strategy.cache.orders_open.assert_called_once_with(instrument_id=inst)
+    strategy.cache.positions_open.assert_called_once_with(instrument_id=inst)
+
+
+def test_flatten_file_describes_resting_entry_action(tmp_path, caplog):
+    from scripts import run_live_nautilus as live
+
+    request = tmp_path / 'flatten.request'
+    request.touch()
+    node = Mock()
+    strategy = SimpleNamespace(_config=SimpleNamespace(live_mode=True), _current_position=None,
+                               _maker_drain=object(), _limit_entry=object())
+    watcher = live._FlattenFileWatcherThread(node, strategy, 'BTCUSDT-PERP.BINANCE', str(request))
+    with caplog.at_level('INFO'):
+        assert watcher.check_once()
+    node.kernel.loop.call_soon_threadsafe.assert_called_once()
+    assert 'canceling pending maker orders' in caplog.text
+    assert 'nothing to flatten' not in caplog.text
+
+
 class _GateInjected(Exception):
     pass
 
 
 @pytest.mark.parametrize('stop_at', ['environment', 'enable', 'evidence', 'confirm',
-                                     'reduce_only', 'dirty_venue', 'dry_run'])
+                                     'reduce_only', 'dirty_venue', 'market_dirty_venue', 'dry_run'])
 def test_mainnet_maker_uses_existing_gates_in_order(tmp_path, monkeypatch, caplog, capsys, stop_at):
     from nautilus_trader.live import node
     from backend_nautilus.live import execution_gate as gates
     from backend_nautilus.tests.test_mainnet_execution_gate import _positive_sessions, _write_evidence
     from scripts import run_live_nautilus as live
 
-    _save(tmp_path, '{entry_order: limit, entry_offset_bps: 10, entry_timeout_seconds: 4}')
+    _save(tmp_path, '{}' if stop_at == 'market_dirty_venue' else
+          '{entry_order: limit, entry_offset_bps: 10, entry_timeout_seconds: 4}')
     evidence = _write_evidence(tmp_path, _positive_sessions(1))
     for key, value in {
         'BINANCE_API_KEY': 'fake-key', 'BINANCE_API_SECRET': 'fake-secret',
@@ -478,7 +651,7 @@ def test_mainnet_maker_uses_existing_gates_in_order(tmp_path, monkeypatch, caplo
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv('MAINNET_EXEC_DRY_RUN', raising=False)
-    if stop_at in ('reduce_only', 'dirty_venue'):
+    if stop_at in ('reduce_only', 'dirty_venue', 'market_dirty_venue'):
         monkeypatch.setenv('MAINNET_EXEC_DRY_RUN', 'false')
     monkeypatch.delenv('MAINNET_EVIDENCE_MAX_AGE_DAYS', raising=False)
     monkeypatch.setattr(sys, 'argv', ['run_live_nautilus.py', '--strategy', 'candidate',
@@ -495,7 +668,7 @@ def test_mainnet_maker_uses_existing_gates_in_order(tmp_path, monkeypatch, caplo
     seen = []
 
     def venue_precheck(_key, _secret, env):
-        assert stop_at == 'dirty_venue' and env is BinanceEnvironment.LIVE
+        assert stop_at in ('dirty_venue', 'market_dirty_venue') and env is BinanceEnvironment.LIVE
         seen.append('venue')
         return 'venue has 1 open order(s), 0 open algo order(s) and 0 open position(s) for BTCUSDT'
 
@@ -541,7 +714,7 @@ def test_mainnet_maker_uses_existing_gates_in_order(tmp_path, monkeypatch, caplo
 
     def build_strategy(**kwargs):
         entry, = kwargs['preloaded_strategies'].values()
-        assert entry.execution.entry_order == 'limit'
+        assert entry.execution.entry_order == ('market' if stop_at == 'market_dirty_venue' else 'limit')
         return [], SimpleNamespace(_config=Config())
 
     class MockNode:
@@ -576,7 +749,8 @@ def test_mainnet_maker_uses_existing_gates_in_order(tmp_path, monkeypatch, caplo
             'evidence': (['evidence'], 'evidence gate failed'),
             'confirm': (['evidence', 'confirm'], '--confirm-mainnet does not match'),
             'reduce_only': (['evidence', 'confirm'], 'Maker execution requires reduce-only exits.'),
-            'dirty_venue': (['evidence', 'confirm', 'venue'], 'Maker execution refused: venue has 1 open order(s)'),
+            'dirty_venue': (['evidence', 'confirm', 'venue'], 'venue has 1 open order(s)'),
+            'market_dirty_venue': (['evidence', 'confirm', 'venue'], 'venue has 1 open order(s)'),
         }[stop_at]
         assert seen == ['assert_mainnet_safe', *steps]
         assert message in caplog.text + capsys.readouterr().err
