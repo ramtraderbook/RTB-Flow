@@ -54,6 +54,28 @@ function getDefaultNotificationSoundEnabled(): boolean {
 
 // ── Config por defecto ────────────────────────────────────────────────────────
 
+export type RunExecution = {
+  entry_order: 'market' | 'limit'
+  entry_offset_bps: number | null
+  entry_timeout_seconds: number | null
+  tp_order: 'limit' | 'limit_post_only'
+}
+
+export const DEFAULT_RUN_EXECUTION: RunExecution = {
+  entry_order: 'market', entry_offset_bps: 2, entry_timeout_seconds: 300, tp_order: 'limit_post_only',
+}
+
+export function validRunExecution(execution?: RunExecution) {
+  if (execution?.entry_order !== 'limit') return true
+  const { entry_offset_bps: offset, entry_timeout_seconds: timeout } = execution
+  return offset != null && Number.isFinite(offset) && offset >= 0 && offset <= 1000 &&
+    timeout != null && Number.isInteger(timeout) && timeout > 0 && timeout <= 18446744073
+}
+
+export function runExecutionRequest(execution?: RunExecution) {
+  return execution?.entry_order === 'limit' ? { execution } : {}
+}
+
 export const DEFAULT_CONFIG = {
   mode: 'auto',
   manual_yaml: '',
@@ -168,7 +190,8 @@ export const DEFAULT_CONFIG = {
   },
 }
 
-export type GeneratorConfig = typeof DEFAULT_CONFIG
+// MARKET is implicit in the default config; only an explicit selection adds execution state.
+export type GeneratorConfig = typeof DEFAULT_CONFIG & { execution?: RunExecution }
 
 export const supportsLLMCritic = (provider: string) => provider === 'openai' || provider === 'anthropic'
 
@@ -201,6 +224,7 @@ export function buildLLMRunBody(config: GeneratorConfig) {
       exit_constraints: llm.exit_constraints,
       fitness_targets: llm.fitness_targets,
       screening_gates: config.screening_gates,
+      ...runExecutionRequest(config.execution),
       indicator_filters: llm.indicator_filters,
       ...(llm.composition?.enabled && (llm.composition.required_modules.length || requiredPatterns.length || forbiddenPatterns.length) ? { composition: {
         required_modules: llm.composition.required_modules,
@@ -402,7 +426,8 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       }
     }
     set((s) => {
-      const config = { ...s.config, ...partial }
+      const config: GeneratorConfig = { ...s.config, ...partial }
+      if (Object.hasOwn(partial, 'execution') && config.execution === undefined) delete config.execution
       const changed = config.llm.launch_lane !== s.config.llm.launch_lane || JSON.stringify(buildLLMRunBody(config)) !== JSON.stringify(buildLLMRunBody(s.config))
       if (changed) preflightRevision++
       return { config, llmPreflight: changed ? null : s.llmPreflight }

@@ -431,7 +431,7 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Fresh Replay Nautilus only: for maker execution, cross (default) "
              "requires a trade through the resting price; touch uses the legacy "
              "fill-on-touch model. Run both; a result that only wins on touch "
-             "is not trustworthy. Ignored for market-only strategies.",
+             "is not trustworthy. Ignored for market-only strategies and in Cribado.",
     )
     parser.add_argument(
         "--l2-manifest-path", default=None,
@@ -524,7 +524,7 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Opt OUT of native intrabar bracket exits; use the legacy 5m bar-close "
              "SL/TP heuristic (low->high->close) instead. Escape hatch for the "
              "ADR-0009 default flip (deprecated, one-release removal window). "
-             "Only affects nautilus_trade_fill. Incompatible with maker execution. "
+             "Only affects nautilus_trade_fill. Maker post-only TP still rests intrabar. "
              "Never touches the Cribado cache.",
     )
     parser.add_argument(
@@ -560,7 +560,8 @@ NOTE: Must be run with .venv-nautilus Python:
     )
     parser.add_argument(
         "--use-nautilus-cache", action="store_true",
-        help="Use Nautilus-native indicator cache (SCREENING only; fresh replay required for validation).",
+        help="Use Nautilus-native indicator cache with compat_fixed_slippage "
+             "(SCREENING only; maker signals only, no maker PnL). Fresh replay required for validation.",
     )
     parser.add_argument(
         "--imbalance-warmup-days",
@@ -1586,6 +1587,24 @@ def _build_report_text(
         if days_missing
         else None
     )
+    if m.get("execution_ignored") == "maker":
+        return "\n".join([
+            "=" * 60,
+            "RTB-Flow v1.0 -- Nautilus Backtester Report",
+            "=" * 60,
+            f"Strategy:   {strategy_name}",
+            f"Period:     {date_from} -> {date_to}",
+            *(["[WARNING] " + coverage_line] if coverage_line else []),
+            "Mode:       SCREENING (approximate, signals only)",
+            "Engine:     backend_nautilus (NautilusTrader)",
+            "-" * 30 + " RESULT " + "-" * 22,
+            m["execution_note"],
+            f"Entry signals:  {m['entry_signal_count']}",
+            "PnL Total:      N/A",
+            "Win Rate:       N/A",
+            "",
+        ])
+
     # A1: the Mode line must NOT hardcode PRECISE — a Cribado (cache) run is
     # SCREENING (5m bar-close), and reporting it as tick-by-tick PRECISE lies.
     # Derive from the result classification (cache runs carry result_class
@@ -3088,7 +3107,7 @@ def main() -> None:
         print("\n  Fix the YAML (or pick a valid --strategy) and re-run.")
         print(f"{'='*60}\n")
         sys.exit(1)
-    if args.use_nautilus_cache or args.execution_mode != "nautilus_trade_fill":
+    if not args.use_nautilus_cache and args.execution_mode != "nautilus_trade_fill":
         from backend_nautilus.signals.execution_config import (
             MakerExecutionUnsupportedError,
             require_replay_for_maker_execution,
@@ -3097,7 +3116,7 @@ def main() -> None:
         try:
             require_replay_for_maker_execution(
                 strategies_for_plan.values(),
-                lane="Cribado (cache)" if args.use_nautilus_cache else args.execution_mode,
+                lane=args.execution_mode,
             )
         except MakerExecutionUnsupportedError:
             print(
@@ -3107,19 +3126,12 @@ def main() -> None:
             )
             sys.exit(2)
 
-    if args.legacy_bar_exits:
-        from backend_nautilus.signals.execution_config import (
-            MakerExecutionUnsupportedError,
-            require_native_brackets_for_maker_execution,
-        )
-
-        try:
-            require_native_brackets_for_maker_execution(strategies_for_plan.values())
-        except MakerExecutionUnsupportedError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            sys.exit(2)
-
-    limit_fill_rule = _resolve_limit_fill_rule(args, strategies_for_plan.values())
+    maker_cache = args.use_nautilus_cache and any(
+        strategy.execution.uses_maker_execution for strategy in strategies_for_plan.values()
+    )
+    limit_fill_rule = (
+        None if args.use_nautilus_cache else _resolve_limit_fill_rule(args, strategies_for_plan.values())
+    )
     planner_mode = PlannerMode(args.planner_mode)
     plan = plan_for_strategies(
         strategies_for_plan.values(),
@@ -3407,7 +3419,13 @@ def main() -> None:
 
         print(f"\n[Nautilus] Cache mode: NAUTILUS-NATIVE (indicators from Nautilus actors)")
         print(f"[Nautilus] Fidelity: only the indicator/registry VALUES are bit-equal to a full engine replay (NOT trades/PnL — see note)")
-        print(f"[Nautilus] NOTE: SCREENING only — trades/PnL are simulated from 5m OHLC bars, not tick-by-tick. Re-run finalists with a fresh replay (drop --use-nautilus-cache).")
+        if maker_cache:
+            print("[Nautilus] NOTE: SCREENING (approximate, signals only).")
+            if args.limit_fill_rule is not None:
+                print(f"Note: --limit-fill-rule {args.limit_fill_rule} ignored in Cribado (signals only).",
+                      file=sys.stderr)
+        else:
+            print(f"[Nautilus] NOTE: SCREENING only — trades/PnL are simulated from 5m OHLC bars, not tick-by-tick. Re-run finalists with a fresh replay (drop --use-nautilus-cache).")
 
         import time as _t
         t_start = _t.monotonic()
@@ -3436,16 +3454,17 @@ def main() -> None:
         # (cache/screening) lane too, so a PnL desync never ships silently on ANY
         # lane. Screening PnL is approximate by design (5m bar-close), but the
         # ledger→equity→report arithmetic should still reconcile internally.
-        _cache_trades = [t for t in all_trades if t.get("status") != "OPEN"]
-        metrics["reconciliation"] = BacktestMetrics.reconcile_three_way(
-            metrics, _cache_trades, args.capital
-        )
-        if not metrics["reconciliation"]["ok"]:
-            logger.warning(
-                "[RECONCILIATION][cribado] 3-way PnL mismatch (diff=%.8f): %s",
-                metrics["reconciliation"]["max_abs_diff"],
-                metrics["reconciliation"],
+        if metrics.get("execution_ignored") != "maker":
+            _cache_trades = [t for t in all_trades if t.get("status") != "OPEN"]
+            metrics["reconciliation"] = BacktestMetrics.reconcile_three_way(
+                metrics, _cache_trades, args.capital
             )
+            if not metrics["reconciliation"]["ok"]:
+                logger.warning(
+                    "[RECONCILIATION][cribado] 3-way PnL mismatch (diff=%.8f): %s",
+                    metrics["reconciliation"]["max_abs_diff"],
+                    metrics["reconciliation"],
+                )
 
         # FIX #4: cache was always built with the full canonical actor plan.
         # Passing dependency_plan_active=False ensures runtime_plan="full_canonical"
@@ -3511,9 +3530,15 @@ def main() -> None:
                 f"  Coverage:      {_days_covered_count}/{_days_requested_total} day(s) "
                 f"(PARTIAL — {len(_days_missing_list)} day(s) missing)"
             )
-        print(f"  Trades:        {m.get('total_trades', 0)}")
-        print(f"  Win Rate:      {m.get('win_rate', 0):.1f}%")
-        print(f"  PnL Net:       ${m.get('total_pnl', 0):+,.2f}  ({m.get('total_pnl_pct', 0):+.1f}%)")
+        if m.get("execution_ignored") == "maker":
+            print(f"  {m['execution_note']}")
+            print(f"  Entry signals: {m['entry_signal_count']}")
+            print("  Win Rate:      N/A")
+            print("  PnL Net:       N/A")
+        else:
+            print(f"  Trades:        {m.get('total_trades', 0)}")
+            print(f"  Win Rate:      {m.get('win_rate', 0):.1f}%")
+            print(f"  PnL Net:       ${m.get('total_pnl', 0):+,.2f}  ({m.get('total_pnl_pct', 0):+.1f}%)")
         validation = m.get("validation_status", plan.validation_status)
         if validation != "VALIDATED":
             print(f"  Validation:    {validation}")
@@ -3539,9 +3564,9 @@ def main() -> None:
         trade_ticks_from_df,
         bars_from_df,
     )
-    # Option A: when native bracket exits are on, the replay venue needs synthetic
-    # quotes so native SL STOP_MARKET triggers fire intrabar (see catalog_helpers).
-    _feed_bracket_quotes = bool(getattr(config, "native_bracket_exits", False))
+    # Native brackets need quotes for STOP_MARKET; maker in either lane needs
+    # paired size-bearing quotes for LIMIT matching.
+    _feed_bracket_quotes = config.native_bracket_exits or limit_fill_rule is not None
     instrument = make_instrument(
         taker_fee=args.fees_pct / 100.0,
         # Distinct maker fee (5.1): a resting TP LIMIT in bracket mode fills as MAKER

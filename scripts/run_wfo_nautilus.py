@@ -716,7 +716,8 @@ def _run(args: argparse.Namespace) -> int:
         report = build_report(fold_results, identity=identity, decay_metric="total_pnl_pct")
 
     output_path = args.output or os.path.join(out_root, "wfo.json")
-    report_dict = dataclasses.asdict(report)
+    from backend_nautilus.analysis.wfo.contracts import segment_receipt_dict
+    report_dict = dataclasses.asdict(report, dict_factory=segment_receipt_dict)
     # Task 4.0 (campaign-governance-layer): content-bind hash for the WFO
     # gate (campaign/gates/analysis_gates.py::WfoGate), same field name/
     # mechanism `scenarios.json`'s `meta.strategy_yaml_sha256` already uses

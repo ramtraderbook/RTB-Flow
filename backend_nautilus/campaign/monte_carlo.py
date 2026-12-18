@@ -273,6 +273,8 @@ def _adapt(trades, metrics, brief):
 
 def evaluate(models, declaration, brief):
     """Re-read and authenticate the pair before deriving either verdict."""
+    from backend_nautilus.campaign.maker_replay import maker_metrics
+
     try:
         config = validate_monte_carlo(declaration)
         verify_dual_pair('replay', models)
@@ -311,7 +313,8 @@ def evaluate(models, declaration, brief):
                     label = 'applied'
             entries[name] = {'verdict': evaluate_policy(stats, config['policy'], capital), 'stats': stats, 'iid_comparison': iid, 'funding_stress': label,
                              'unexplained_pnl_residual': detail if adapted is not None else None, 'pnl_tolerance_usdt': 1e-6,
-                             'input_hashes': {'metrics': item['artifact_sha256'], 'trades': item['companion_artifacts']['trades']['sha256']}}
+                             'input_hashes': {'metrics': item['artifact_sha256'], 'trades': item['companion_artifacts']['trades']['sha256']},
+                             **maker_metrics(metrics)}
         verdicts = [Verdict(entries[n]['verdict']) for n in ('native', 'legacy')]
         combined = Verdict.INCONCLUSIVE if Verdict.INCONCLUSIVE in verdicts else worst_verdict(verdicts)
         return {'rule': 'mc-v1', 'trade_order': 'exit_time', 'config': config, 'config_sha256': _hash(config), 'seed': config['seed'], 'models': entries, 'verdict': combined.value}

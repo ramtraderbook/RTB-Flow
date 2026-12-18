@@ -499,7 +499,8 @@ def _run(args: argparse.Namespace) -> int:
     report = build_report(identity, baseline_metrics, scenario_results_raw)
 
     output_path = args.output or os.path.join(out_root, "scenarios.json")
-    report_dict = dataclasses.asdict(report)
+    from backend_nautilus.analysis.wfo.contracts import segment_receipt_dict
+    report_dict = dataclasses.asdict(report, dict_factory=segment_receipt_dict)
     # Gate 6C: stamp a CLI-layer meta block (strategy, content-bind hash,
     # generated_at) -- see docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md decision
     # #2. Additive envelope key, NOT a ScenarioReport dataclass field --

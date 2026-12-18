@@ -28,7 +28,7 @@ def canonical(value, run_id):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind,endpoint', [('auto', 'run'), ('manual', 'run-manual'), ('manual_in_run', 'run'), ('llm', 'llm/runs')])
+@pytest.mark.parametrize('kind,endpoint', [('auto', 'run'), ('auto_maker', 'run'), ('manual', 'run-manual'), ('manual_in_run', 'run'), ('llm', 'llm/runs')])
 async def test_launch_and_actual_watcher(kind, endpoint, tmp_path, monkeypatch):
     db_path = tmp_path / 'run.sqlite3'
     db = Database(str(db_path))
@@ -68,6 +68,13 @@ async def test_launch_and_actual_watcher(kind, endpoint, tmp_path, monkeypatch):
             {'yaml_content': 'name: Fixture\ndirection: LONG\n', **WINDOW} if kind == 'manual' else
             {'mode': 'manual', 'manual_yaml': 'name: Fixture\ndirection: LONG\n', **WINDOW} if kind == 'manual_in_run' else
             {'strategy_brief': 'Trade order flow', 'run_config': {**WINDOW, 'indicator_filters': {'modules': ['orderflow']}}})
+    if kind == 'auto_maker':
+        engine.combinator.generate_auto.return_value = [
+            {'name': 'Fixture', 'direction': 'LONG'},
+            {'name': 'Second', 'direction': 'SHORT'},
+        ]
+        body = {'mode': 'auto', **WINDOW, 'combinator': {'max_strategies': 10},
+                'execution': {'entry_order': 'limit', 'entry_offset_bps': 0, 'tp_order': 'limit'}}
     app = FastAPI()
     app.include_router(routes.router)
     task = None
@@ -104,7 +111,16 @@ async def test_launch_and_actual_watcher(kind, endpoint, tmp_path, monkeypatch):
                                   'screening_config': {k: config[k] for k in ('mode', 'combinator', 'generated_strategies', 'fitness_targets', 'use_nautilus', 'effective_fitness_targets', 'screening_gates', 'result_class', 'cache_mode', 'cache_source', 'result_usage', 'min_profit_factor', 'max_drawdown_pct', 'min_trades', 'min_win_rate', 'max_consecutive_losses', 'min_avg_trade_pnl', 'min_avg_trade_pnl_enabled', 'max_stagnation_pct', 'fees_pct') if k in config}}, run_id)
             if kind != 'llm':
                 assert (ws['tested'], ws['passed'], ws['failed'], ws['elapsed_seconds']) == (10, 2, 8, 87.29)
-            if TREE == 'work':
+            if kind == 'auto_maker':
+                import yaml
+
+                execution = {'entry_order': 'limit', 'entry_offset_bps': 0.0,
+                             'entry_timeout_seconds': 300, 'tp_order': 'limit'}
+                assert config['execution'] == listing['execution'] == execution
+                assert len(config['generated_strategies']) == 2
+                assert all(yaml.safe_load(item['yaml'])['execution'] == execution
+                           for item in config['generated_strategies'])
+            elif TREE == 'work':
                 baseline = json.loads((PROBE_DIR / f'baseline-{kind}.json').read_text(encoding='utf8'))
                 assert snapshot['list'].pop('launch_mode', None) == ({'manual_in_run': 'manual', 'llm': None}.get(kind, kind))
                 if kind == 'auto':

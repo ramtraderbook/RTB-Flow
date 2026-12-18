@@ -12,7 +12,7 @@ from backend_nautilus.campaign.store import CampaignStore
 
 
 @pytest.fixture
-def inputs(tmp_path):
+def inputs(tmp_path, request):
     db = tmp_path / 'campaign.db'
     data = b'''name: test_valid_strategy
 direction: LONG
@@ -31,6 +31,8 @@ position_size:
   fixed_usd_amount: 100
 # preserve original
 '''
+    if getattr(request, 'param', False):
+        data += b'execution:\n  tp_order: limit_post_only\n'
     brief = StrategyBrief(symbol='BTCUSDT', timeframe='5m', directions='both',
         reference_capital=1000, sizing={}, execution={}, is_from='2024-01-01',
         is_to='2024-02-01', oos_from='2024-03-01', oos_to='2024-04-01',
@@ -541,7 +543,8 @@ def test_checkpoint_then_approved_empty_parameters(inputs, monkeypatch):
     assert len(outputs) == 2
 
 
-def test_failed_smoke_is_technical_and_uses_fresh_directories(inputs, monkeypatch):
+@pytest.mark.parametrize('inputs', [False, True], indirect=True)
+def test_failed_smoke_is_technical_and_uses_fresh_directories(inputs, monkeypatch, request):
     from backend_nautilus.approval import library_execution as execution
     import subprocess
     outputs = []
@@ -549,6 +552,10 @@ def test_failed_smoke_is_technical_and_uses_fresh_directories(inputs, monkeypatc
         def __init__(self, **kwargs):
             pass
         def __call__(self, args, **kwargs):
+            maker = request.node.callspec.params['inputs']
+            assert ('--limit-fill-rule' in args) == maker
+            if maker:
+                assert args[args.index('--limit-fill-rule') + 1] == 'cross'
             outputs.append(args[args.index('--output') + 1])
             return subprocess.CompletedProcess(args, 2, '', 'failure')
     monkeypatch.setattr(execution, 'BoundedSubprocessRunner', FailingRunner)

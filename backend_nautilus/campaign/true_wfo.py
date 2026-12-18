@@ -6,6 +6,7 @@ import statistics
 
 from backend_nautilus.analysis.wfo.purged_folds import generate_folds
 from backend_nautilus.campaign.contracts import Verdict
+from backend_nautilus.campaign.maker_replay import MAKER_SHORTLIST_REASON, maker_grid_shortlist
 from backend_nautilus.campaign.optimization_policy import select_winner, shortlist, prefilter, _trades_pnl, verdict as optimization_verdict
 from backend_nautilus.campaign.verdicts import worst_verdict
 
@@ -44,19 +45,25 @@ def complete_cribado_coverage(metrics, window):
         return False
 
 
-def order_train(points, cribado_metrics, *, policy='cribado-rank-v2', min_trades=10):
+def train_shortlist(points, cribado_metrics, *, policy='cribado-rank-v2', min_trades=10):
     if not 1 <= len(points) <= 50 or points[0].get('point_id') != 'p0000':
         raise ValueError('invalid grid')
+    if policy not in ('cribado-rank-v2', 'cribado-plateau-v1'):
+        raise ValueError('invalid shortlist policy')
+    if (maker := maker_grid_shortlist(points, cribado_metrics, 2)) is not None:
+        return maker, MAKER_SHORTLIST_REASON
     if any(_trades_pnl(cribado_metrics.get(p['point_id']), cribado=True) is None for p in points):
         raise ValueError('missing or invalid cribado metrics')
     if policy == 'cribado-plateau-v1':
         from backend_nautilus.campaign.plateau import select_plateau
-        return select_plateau(points, cribado_metrics, 2, min_trades)['shortlist']
-    if policy != 'cribado-rank-v2':
-        raise ValueError('invalid shortlist policy')
+        return select_plateau(points, cribado_metrics, 2, min_trades)['shortlist'], None
     kept = {p['point_id']: _trades_pnl(cribado_metrics[p['point_id']], cribado=True)[1]
             for p in points if prefilter(cribado_metrics[p['point_id']], min_trades)}
-    return shortlist(points, kept, 2)
+    return shortlist(points, kept, 2), None
+
+
+def order_train(points, cribado_metrics, *, policy='cribado-rank-v2', min_trades=10):
+    return train_shortlist(points, cribado_metrics, policy=policy, min_trades=min_trades)[0]
 
 
 def select_train(points, replay_metrics, *, min_trades=10):
@@ -471,8 +478,10 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 return verified_partial()
             if not coverage_ok:
                 return reject('incomplete cribado coverage')
-            chosen = order_train(grid, cribado, policy=expected['shortlist_policy'],
-                                 min_trades=expected['min_trades'])
+            chosen, shortlist_reason = train_shortlist(grid, cribado, policy=expected['shortlist_policy'],
+                                                        min_trades=expected['min_trades'])
+            if fold.get('shortlist_reason') != shortlist_reason or (shortlist_reason is None and 'shortlist_reason' in fold):
+                return reject('shortlist reason mismatch')
             if [p['point_id'] for p in points] != chosen:
                 return reject('shortlist mismatch')
             identities = ([selection_identity(p, fold['train_window'], economics, 'cribado') for p in grid]

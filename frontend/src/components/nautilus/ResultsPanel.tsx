@@ -11,6 +11,7 @@ import type { ReactNode } from 'react'
 import MetricsGrid from './MetricsGrid'
 import EquityCurveChart from './EquityCurveChart'
 import ExecutionQualityPanel from './ExecutionQualityPanel'
+import MakerExecutionPanel from './MakerExecutionPanel'
 import TradesDetailTable from './TradesDetailTable'
 import { RESULT_CLASS_META, type ResultClass, type Severity } from './nautilusDoctrine'
 import type { L2ExperimentalAudit, RunResult } from './nautilusApi'
@@ -246,6 +247,10 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
       : null
 
   const degraded = resultClass === 'SCREENING'
+  const makerScreening = degraded && m.execution_ignored === 'maker'
+  const entrySignalCount = typeof m.entry_signal_count === 'number'
+    ? m.entry_signal_count
+    : Array.isArray(m.entry_times) ? m.entry_times.length : null
 
   const handleExportCsv = () => {
     const csv = tradesToCsv((result.trades || []) as TradeRow[], {
@@ -329,6 +334,12 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
       )}
       {actorWarning && <Callout tone="warn">{actorWarning}</Callout>}
       {isL2 && <L2AuditPanel audit={l2Audit} />}
+      <MakerExecutionPanel
+        rule={m.limit_fill_rule}
+        requestedRule={result.requested_limit_fill_rule}
+        entry={m.limit_entry}
+        execution={m.limit_execution}
+      />
 
       {/* ── SCREENING promotion CTA ─────────────────────────────────────── */}
       {degraded && (
@@ -365,8 +376,25 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
       )}
 
       {/* ── Metrics ─────────────────────────────────────────────────────── */}
-      <SectionHeader>MÉTRICAS</SectionHeader>
-      <MetricsGrid metrics={m} degraded={degraded} />
+      {makerScreening ? (
+        <>
+          <SectionHeader>SEÑALES DE ENTRADA</SectionHeader>
+          <Callout tone="warn">
+            <strong>Ejecución maker ignorada</strong>
+            <div>{typeof m.execution_note === 'string'
+              ? m.execution_note
+              : 'Cribado solo evalúa señales. El PnL maker requiere un Replay Nautilus fresco.'}</div>
+            <div>{entrySignalCount === null
+              ? 'Recuento de señales no disponible'
+              : `${entrySignalCount.toLocaleString('es-AR')} señales de entrada`}</div>
+          </Callout>
+        </>
+      ) : (
+        <>
+          <SectionHeader>MÉTRICAS</SectionHeader>
+          <MetricsGrid metrics={m} degraded={degraded} />
+        </>
+      )}
 
       {/* ── Equity curve ────────────────────────────────────────────────── */}
       {result.equity_curve && result.equity_curve.length > 1 && (

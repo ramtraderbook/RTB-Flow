@@ -721,7 +721,7 @@ NOTE: Must be run with .venv-nautilus Python:
             "BINANCE_FUTURES_TESTNET_API_SECRET env vars. "
             "Gate defaults to enabled=False + dry_run=True (scaffold mode). "
             "Set TESTNET_EXEC_ENABLED=true + TESTNET_EXEC_DRY_RUN=false to "
-            "allow actual order submission."
+            "allow actual order submission. Armed startup requires no open positions or orders for BTCUSDT."
         ),
     )
     parser.add_argument(
@@ -750,7 +750,7 @@ NOTE: Must be run with .venv-nautilus Python:
             "--confirm-mainnet matching MAINNET_CONFIRM_TOKEN. Gate defaults to "
             "enabled=False + dry_run=True (scaffold mode) even if the other gates pass. "
             "CLI-only — cannot be armed via HTTP/FastAPI. --real and --mainnet-exec are "
-            "aliases for the same flag."
+            "aliases for the same flag. Armed startup requires no open positions or orders for BTCUSDT."
         ),
     )
     parser.add_argument(
@@ -3751,6 +3751,8 @@ class _PublisherThread(threading.Thread):
             "position": position_data,
             "equity_history": [list(p) for p in self._equity_history],
             "trade_history": all_trades,
+            **({"maker_cycle_undrained": True}
+               if getattr(self._strategy, "_maker_cycle_undrained_at_stop", False) else {}),
             "recent_trades": all_trades[-10:],  # backwards compat: last 10
             "signal_log": signal_log,
             "ohlc_5m": list(self._ohlc_5m_buffer),
@@ -4133,6 +4135,21 @@ class _StopFileWatcherThread(threading.Thread):
         self._watcher_stop.set()
 
 
+def _flatten_strategy_position(strategy: Any, instrument_id: Any) -> None:
+    if getattr(strategy, "_maker_drain", None) is not None:
+        strategy.request_maker_flatten()
+    else:
+        strategy.close_all_positions(instrument_id)
+
+
+def _maker_flatten_pending(strategy: Any) -> bool:
+    if getattr(strategy, "_maker_drain", None) is None:
+        return False
+    return (getattr(strategy, "_limit_entry", None) is not None
+            or getattr(strategy, "_pending_native_entry", None) is not None
+            or strategy.has_open_protective_orders())
+
+
 class _FlattenFileWatcherThread(threading.Thread):
     """Background thread that polls for a flatten-request file (panic button).
 
@@ -4248,7 +4265,7 @@ class _FlattenFileWatcherThread(threading.Thread):
         silent no-op panic button.
         """
         try:
-            self._strategy.close_all_positions(instrument_id)
+            _flatten_strategy_position(self._strategy, instrument_id)
             # G10: submission succeeding is NOT a confirmed flat — the venue
             # fill is async. Report "pending" and arm the confirmation poll;
             # `_check_pending_confirmation` (called every poll tick from
@@ -4298,7 +4315,7 @@ class _FlattenFileWatcherThread(threading.Thread):
         _has_open = getattr(self._strategy, "has_open_protective_orders", None)
         if is_flat and callable(_has_open) and getattr(self._strategy, "_native_bracket_exits", False):
             is_flat = not _has_open()
-        if is_flat:
+        if is_flat and not _maker_flatten_pending(self._strategy):
             self.last_result = "ok"
             self.last_error = None
             self._pending_confirmation = False
@@ -4381,6 +4398,12 @@ class _FlattenFileWatcherThread(threading.Thread):
             self._log.warning(
                 "Flatten-file detected — closing ALL open positions NOW (panic button)."
             )
+        elif _maker_flatten_pending(self._strategy):
+            if (getattr(self._strategy, "_limit_entry", None) is not None
+                    or getattr(self._strategy, "_pending_native_entry", None) is not None):
+                self._log.warning("Flatten-file detected — no open position; maker entry remains pending.")
+            else:
+                self._log.warning("Flatten-file detected — no open position; protective orders remain pending.")
         else:
             self._log.info(
                 "Flatten-file detected — no open position, clean no-op (nothing to flatten)."
@@ -4580,7 +4603,12 @@ class _StalePositionWatchdogThread(threading.Thread):
         loop's default exception handler.
         """
         try:
-            self._strategy.close_all_positions(instrument_id)
+            if getattr(self._strategy, "_maker_drain", None) is not None:
+                # Record late-fill close intent, but do not make the close
+                # depend on submission or confirmation of the entry cancel.
+                self._strategy.request_maker_flatten(cancel_entry=False)
+            else:
+                _flatten_strategy_position(self._strategy, instrument_id)
             # G1 (JD RONDA 2 re-audit): a successful SUBMISSION is NOT a
             # confirmed flat — the venue fill is async, and during the exact
             # connectivity incident that made aggTrade stale the exec channel
@@ -4649,6 +4677,11 @@ class _StalePositionWatchdogThread(threading.Thread):
             self._entry_cancel_since_wall_s = None
             self.last_result = "entry_cancel_noop"
 
+    def _run_entry_cancel_and_flatten(self, instrument_id: Any) -> None:
+        """Run both due actions on the node loop; each handles failure independently."""
+        self._run_entry_cancel_and_capture()
+        self._run_flatten_and_capture(instrument_id)
+
     def _check_pending_confirmation(self) -> None:
         """G1: poll for terminal confirmation of a PENDING defensive flatten.
 
@@ -4669,7 +4702,7 @@ class _StalePositionWatchdogThread(threading.Thread):
         _has_open = getattr(self._strategy, "has_open_protective_orders", None)
         if is_flat and callable(_has_open) and getattr(self._strategy, "_native_bracket_exits", False):
             is_flat = not _has_open()
-        if is_flat:
+        if is_flat and not _maker_flatten_pending(self._strategy):
             self.last_result = "ok"
             self.last_error = None
             self._pending_confirmation = False
@@ -4696,13 +4729,9 @@ class _StalePositionWatchdogThread(threading.Thread):
             )
 
     def check_once(self) -> bool:
-        """Check staleness once; if a position is open and critically stale
-        beyond the threshold, schedule a defensive flatten. G4 (JD RONDA 2
-        re-audit): if instead there is only a still-in-flight (unconfirmed)
-        ENTRY order and no confirmed position yet, schedule a defensive cancel
-        of that order instead — see the branch below for why these two cases
-        must be told apart (flattening a phantom, never-filled entry would be
-        a phantom close on an order that never opened a position).
+        """Cancel a pending entry and independently flatten confirmed exposure
+        when aggTrades are critically stale. A partial maker fill can require
+        both actions; an optimistic, unfilled MARKET entry only needs cancel.
 
         Returns True iff a defensive action (flatten OR entry-cancel) was
         actually SCHEDULED this call (used by tests). Fail-closed on
@@ -4741,11 +4770,11 @@ class _StalePositionWatchdogThread(threading.Thread):
         # unambiguous discriminator for "still in flight" is
         # `_pending_native_entry is not None` (nulled the instant a fill OR a
         # terminal rejection/cancel/expiry resolves it) — check that FIRST.
-        has_pending_entry = (
-            getattr(self._strategy, "_pending_native_entry", None) is not None
-        )
+        has_pending_market = getattr(self._strategy, "_pending_native_entry", None) is not None
+        # Maker orders use a separate slot even while flat or partially filled.
+        has_pending_entry = has_pending_market or getattr(self._strategy, "_limit_entry", None) is not None
         has_confirmed_position = (
-            not has_pending_entry
+            not has_pending_market
             and getattr(self._strategy, "_current_position", None) is not None
         )
 
@@ -4763,11 +4792,6 @@ class _StalePositionWatchdogThread(threading.Thread):
             self.last_stale_age_s = None
             return False
 
-        if has_confirmed_position and self._flatten_in_flight:
-            # A defensive flatten is already scheduled/in-flight for this
-            # stale episode — do not spam close_all_positions() every poll
-            # tick while the position stays open (async fill takes time).
-            return False
         if has_pending_entry and self._entry_cancel_in_flight:
             # WU-F fix: confirm-timeout re-arm (mirror of the flatten branch). A
             # cancel that was SUBMITTED but never resolved the pending entry
@@ -4783,11 +4807,10 @@ class _StalePositionWatchdogThread(threading.Thread):
                     "entry still pending; RETRYING on this poll.",
                     self.confirm_timeout_s,
                 )
-                # fall through to re-fire below (age re-checked next)
-            else:
-                # A defensive entry-cancel is already scheduled/in-flight for
-                # this stale episode — do not spam cancel_order() every poll.
-                return False
+        should_cancel = has_pending_entry and not self._entry_cancel_in_flight
+        should_flatten = has_confirmed_position and not self._flatten_in_flight
+        if not (should_cancel or should_flatten):
+            return False
 
         # JD RONDA 2 (F-A4): measure staleness age in the watchdog's OWN
         # wall-clock domain, never `wall_now - exchange_ts` (a local-clock offset
@@ -4813,16 +4836,7 @@ class _StalePositionWatchdogThread(threading.Thread):
         if age_s <= self.stale_threshold_s:
             return False
 
-        if has_pending_entry:
-            # G4: no confirmed fill yet — cancel the still-working entry order
-            # instead of flattening a phantom position. Scheduled on the event
-            # loop's own thread (same call_soon_threadsafe pattern as the
-            # flatten branch below); the strategy-side rollback/refund runs
-            # asynchronously off the resulting OrderCanceled/OrderRejected/
-            # OrderExpired event (see `cancel_pending_native_entry`'s docstring
-            # for the full routing). NEEDS-LIVE-EVIDENCE: whether the exec/
-            # user-data channel is independently reachable during this same
-            # staleness gap has not been validated — this is best-effort.
+        if should_cancel:
             self._log.critical(
                 "STALE PENDING ENTRY — defensively CANCELLING after %.0fs of "
                 "critical aggTrade staleness (threshold=%.0fs); an entry order "
@@ -4830,49 +4844,43 @@ class _StalePositionWatchdogThread(threading.Thread):
                 "into an unmanaged position (on_bar is not running either).",
                 age_s, self.stale_threshold_s,
             )
-            try:
-                self._node.kernel.loop.call_soon_threadsafe(
-                    self._run_entry_cancel_and_capture
-                )
-            except Exception as exc:
-                self._log.warning(
-                    "Scheduling defensive pending-entry cancel failed: %s — "
-                    "will retry on the next poll tick (fail-closed).",
-                    exc,
-                )
-                self.last_result = "schedule_failed"
-                self.last_error = str(exc)
-                return False
-
-            self._entry_cancel_in_flight = True
-            self._entry_cancel_since_wall_s = time.time()
-            self.entry_cancel_fired_count += 1
-            return True
-
-        self._log.critical(
-            "STALE POSITION FORCE-FLATTENED after %.0fs of critical aggTrade "
-            "staleness (threshold=%.0fs) — the WS gap also stopped on_bar, so "
-            "this position was running unmanaged. Submitting defensive "
-            "reduce-only MARKET close now.",
-            age_s, self.stale_threshold_s,
-        )
-
-        try:
-            self._node.kernel.loop.call_soon_threadsafe(
-                self._run_flatten_and_capture, self._instrument_id
+        if should_flatten:
+            self._log.critical(
+                "STALE POSITION FORCE-FLATTENED after %.0fs of critical aggTrade "
+                "staleness (threshold=%.0fs) — the WS gap also stopped on_bar, so "
+                "this position was running unmanaged. Submitting defensive "
+                "reduce-only MARKET close now.",
+                age_s, self.stale_threshold_s,
             )
+
+        if should_cancel and should_flatten:
+            callback, args = self._run_entry_cancel_and_flatten, (self._instrument_id,)
+            action = "pending-entry cancel and stale-position flatten"
+        elif should_cancel:
+            callback, args = self._run_entry_cancel_and_capture, ()
+            action = "pending-entry cancel"
+        else:
+            callback, args = self._run_flatten_and_capture, (self._instrument_id,)
+            action = "stale-position flatten"
+        try:
+            self._node.kernel.loop.call_soon_threadsafe(callback, *args)
         except Exception as exc:
             self._log.warning(
-                "Scheduling defensive stale-position flatten failed: %s — "
+                "Scheduling defensive %s failed: %s — "
                 "will retry on the next poll tick (fail-closed).",
-                exc,
+                action, exc,
             )
             self.last_result = "schedule_failed"
             self.last_error = str(exc)
             return False
 
-        self._flatten_in_flight = True
-        self.fired_count += 1
+        if should_cancel:
+            self._entry_cancel_in_flight = True
+            self._entry_cancel_since_wall_s = time.time()
+            self.entry_cancel_fired_count += 1
+        if should_flatten:
+            self._flatten_in_flight = True
+            self.fired_count += 1
         return True
 
     def stop(self) -> None:
@@ -4929,7 +4937,7 @@ def _should_delete_stale_stop_file(stop_file_path: str, cutoff: float) -> Option
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def _native_bracket_venue_precheck(api_key, api_secret, environment, *, symbol="BTCUSDT", api_factory=None):
-    """Fail-closed venue truth for --native-brackets before arming (T5).
+    """Fail-closed venue truth for armed USD-M sessions and testnet native brackets.
 
     Nautilus reconciliation cannot prove a flat start: the Binance adapter turns
     report errors (e.g. HTTP 503 on the algo-order query) into empty lists, which
@@ -4970,6 +4978,204 @@ def _native_bracket_venue_precheck(api_key, api_secret, environment, *, symbol="
         return (f"venue has {len(orders)} open order(s), {len(algos)} open algo order(s) "
                 f"and {len(positions)} open position(s) for {symbol}")
     return None
+
+
+def _require_flat_live_venue(api_key, api_secret, environment) -> None:
+    """Resting GTC orders can survive a crash even if the snapshot was flat."""
+    problem = _native_bracket_venue_precheck(api_key, api_secret, environment)
+    if problem is not None:
+        # Do not echo signed request or transport details from private errors.
+        if problem.startswith("venue state could not be read"):
+            problem = "venue state could not be verified"
+        print(f"ERROR: Armed live execution refused: {problem}. Flatten and cancel all orders, then restart.",
+              file=sys.stderr)
+        sys.exit(2)
+
+
+def _is_definitive_binance_submit_rejection(reason: str) -> bool:
+    """Recognize Binance USD-M submit refusals, not transport/duplicate-ID errors."""
+    from ast import literal_eval
+    from nautilus_trader.adapters.binance.common.enums import BinanceErrorCode
+
+    try:
+        # The installed adapter uses str(error) (often a Python dict repr).
+        try:
+            payload = json.loads(reason)
+        except ValueError:
+            payload = literal_eval(reason)
+        raw_code = payload["code"]
+        if type(raw_code) not in (int, str):
+            return False
+        code = BinanceErrorCode(int(raw_code))
+    except (ValueError, SyntaxError, KeyError, TypeError, OverflowError):
+        return False
+    number = code.value
+    # Known validation, order/filter and risk refusals in BinanceErrorCode.
+    # Unknown codes and duplicate client IDs are not proof of absence.
+    if code is BinanceErrorCode.NEW_ORDER_REJECTED:
+        message = str(payload.get("msg", "")).lower()
+        return "duplicate" not in message and "not unique" not in message
+    return (
+        -1128 <= number <= -1100
+        or -2028 <= number <= -2018
+        or -4031 <= number <= -4001
+        or number in {
+            -1002, -1013, -1014, -1015, -1020, -1021, -1022, -1130, -1136,
+            -2014, -2015, -2016, -2017, -4045, -4060, -4061, -4062,
+            -4087, -4088, -4104, -4120, -4131, -4135, -4137, -4138, -4139,
+            -4140, -4141, -4142, -4144, -4164, -4184, -4192, -4210, -4211,
+            -4400, -4401, -4402, -5021, -5022, -5028, -5040,
+        }
+    )
+
+
+def _install_live_maker_rejection_guard(engine, strategy, *, binance_client=None) -> None:
+    """Keep ambiguous GTX events out of Nautilus's terminal order FSM.
+
+    Nautilus 1.231.0 dispatches both Binance submit failures and synthetic
+    reconciliation events here, before applying them to the cache. REJECTED
+    cannot transition back to ACCEPTED/FILLED, so an on_order_rejected handler
+    would be too late to reconcile or cancel a resting order safely.
+    """
+    from nautilus_trader.model.enums import OrderStatus
+    from nautilus_trader.model.events import OrderCanceled, OrderExpired, OrderRejected
+
+    handle_event = engine._handle_event_with_tracking
+    reconcile_report = engine._reconcile_order_report
+    venue_report = None
+    submitting = set()
+    absence_after = None
+
+    if binance_client is not None:
+        from contextvars import ContextVar
+        from nautilus_trader.adapters.binance.common.enums import BinanceErrorCode
+        from nautilus_trader.adapters.binance.http.error import BinanceClientError, BinanceError, get_binance_error_code
+        from nautilus_trader.live.reconciliation import create_order_rejected_event
+
+        loop = engine._loop
+        # Give an uncertain request time to age out before accepting absence.
+        absence_delay = binance_client._recv_window / 1000 + 1.0
+        submit_order = binance_client._submit_order
+        status_report = binance_client.generate_order_status_report
+        query_order = binance_client._http_account.query_order
+        lookup_context = ContextVar("maker_order_lookup", default=None)
+        log = logging.getLogger(__name__)
+
+        class MakerLookupWithoutReport(Exception):
+            """Stop the stock adapter from synthesizing a rejection on lookup failure."""
+
+        def schedule_absence_check(entry):
+            nonlocal absence_after
+            absence_after = (entry, loop.time() + absence_delay)
+
+            def probe():
+                if strategy._limit_entry is entry and not entry.order.is_closed:
+                    try:
+                        strategy.query_order(entry.order)
+                    except Exception:
+                        log.exception("[maker] Could not query unresolved GTX entry; drain remains locked.")
+
+            loop.call_later(absence_delay, probe)
+
+        async def submit(command):
+            entry = strategy._limit_entry
+            if entry is None or entry.order.client_order_id != command.order.client_order_id:
+                return await submit_order(command)
+            cid = entry.order.client_order_id
+            submitting.add(cid)
+            try:
+                return await submit_order(command)
+            finally:
+                submitting.discard(cid)
+                if strategy._limit_entry is entry and entry.submit_status_unknown:
+                    schedule_absence_check(entry)
+
+        async def status(command):
+            entry = strategy._limit_entry
+            if entry is None or entry.order.client_order_id != command.client_order_id:
+                return await status_report(command)
+            late = (absence_after is not None and absence_after[0] is entry
+                    and loop.time() >= absence_after[1])
+            token = lookup_context.set((entry, late))
+            try:
+                return await status_report(command)
+            except MakerLookupWithoutReport:
+                return None
+            finally:
+                lookup_context.reset(token)
+
+        async def query(*args, **kwargs):
+            lookup = lookup_context.get()
+            if lookup is None:
+                return await query_order(*args, **kwargs)
+            entry, late = lookup
+            try:
+                return await query_order(*args, **kwargs)
+            except (BinanceError, OSError) as exc:
+                order = entry.order
+                code = get_binance_error_code(exc)
+                if (late and strategy._limit_entry is entry and entry.submit_status_unknown
+                        and order.client_order_id not in submitting and order.status == OrderStatus.SUBMITTED
+                        and order.venue_order_id is None and not float(order.filled_qty)
+                        and kwargs.get("orig_client_order_id") == order.client_order_id.value
+                        and isinstance(exc, BinanceClientError) and code is BinanceErrorCode.NO_SUCH_ORDER):
+                    # Route proven absence through the normal terminal handler.
+                    handle_event(create_order_rejected_event(
+                        order, strategy.clock.timestamp_ns(), reason="Binance confirmed no such GTX order (-2013)",
+                    ))
+                    log.warning("[maker] Binance confirmed GTX entry %s is absent; releasing its entry slot.",
+                                order.client_order_id)
+                elif late and strategy._limit_entry is entry:
+                    log.warning("[maker] GTX status lookup did not prove absence (code=%s); drain remains locked.",
+                                code.value if code is not None else None)
+                # The stock adapter otherwise emits a submit-style rejection
+                # after status-query errors. Neither None nor an arbitrary
+                # lookup error proves that the original submit was rejected.
+                raise MakerLookupWithoutReport from None
+
+        binance_client._submit_order = submit
+        binance_client.generate_order_status_report = status
+        binance_client._http_account.query_order = query
+
+    def reconcile(report, *args, **kwargs):
+        nonlocal venue_report
+        previous, venue_report = venue_report, report
+        try:
+            return reconcile_report(report, *args, **kwargs)
+        finally:
+            venue_report = previous
+
+    def handle(event):
+        if isinstance(event, (OrderRejected, OrderCanceled, OrderExpired)):
+            entry = strategy._limit_entry
+            if entry is not None and entry.order.client_order_id == event.client_order_id:
+                reported = (venue_report is not None
+                            and venue_report.client_order_id == event.client_order_id)
+                if isinstance(event, OrderRejected):
+                    if not (event.due_post_only
+                            or (not event.reconciliation and _is_definitive_binance_submit_rejection(event.reason))
+                            or (reported and venue_report.order_status == OrderStatus.REJECTED)):
+                        if (binance_client is not None and not entry.submit_status_unknown
+                                and event.client_order_id not in submitting):
+                            schedule_absence_check(entry)
+                        strategy._hold_unknown_live_limit_entry(event.client_order_id)
+                        return
+                elif entry.submit_status_unknown and event.reconciliation:
+                    # A synthetic cancel is not a venue ACK. Also, the adapter's
+                    # terminal status report can omit the individual fills.
+                    if not (reported and venue_report.order_status in (OrderStatus.CANCELED, OrderStatus.EXPIRED)
+                            and venue_report.filled_qty == entry.order.filled_qty):
+                        return
+        return handle_event(event)
+
+    engine._reconcile_order_report = reconcile
+    engine._handle_event_with_tracking = handle
+
+
+def _install_armed_maker_guard(engine, strategy) -> None:
+    from nautilus_trader.model.identifiers import Venue
+
+    _install_live_maker_rejection_guard(engine, strategy, binance_client=engine._routing_map[Venue("BINANCE")])
 
 
 def main() -> None:
@@ -5112,10 +5318,6 @@ def main() -> None:
     # `_check_live_feed_coverage`'s docstring for the required-vs-optional
     # policy.
     _loaded_strategy_path = _find_strategy_file(args.strategies_dir, args.strategy)
-    from backend_nautilus.signals.execution_config import (
-        MakerExecutionUnsupportedError,
-        require_replay_for_maker_execution,
-    )
     from backend_nautilus.signals.strategy_loader import load_loaded_strategy
     from backend_nautilus.signals.strategy_validator import StrategyValidationError
     try:
@@ -5126,10 +5328,20 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(2)
-    try:
-        require_replay_for_maker_execution(loaded_strategy.strategies.values(), lane="Live execution")
-    except MakerExecutionUnsupportedError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    maker_strategies = [s for s in loaded_strategy.strategies.values() if s.execution.uses_maker_execution]
+    if getattr(args, "mainnet_exec", False):
+        for strategy in maker_strategies:
+            if strategy.execution.tp_order == "limit_post_only":
+                print(
+                    "ERROR: Mainnet execution does not support execution.tp_order=limit_post_only for "
+                    f"strategy '{strategy.name}': post-only take-profit orders are not yet validated on testnet.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+    if (maker_strategies and getattr(args, "testnet_exec", False)
+            and os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() == "false"):
+        print("ERROR: Maker execution requires reduce-only exits. Unset TESTNET_USE_REDUCE_ONLY=false.",
+              file=sys.stderr)
         sys.exit(2)
     args.strategy_yaml_sha256 = loaded_strategy.sha256
     _reject_replay_only_depth_live(loaded_strategy)
@@ -5546,6 +5758,13 @@ def main() -> None:
         # Called here so binance_env is already resolved (ADR-4).
         assert_testnet_safe(binance_env)
 
+        armed = live_config.exec_enabled and not live_config.exec_dry_run
+        if armed:
+            # Native-bracket testnet sessions already ran the same REST check.
+            if not live_config.native_bracket_exits:
+                _require_flat_live_venue(testnet_exec_api_key, testnet_exec_api_secret, binance_env)
+            strategy_inst._armed_venue_start_check = True
+
         # Import testnet exec client classes (ADR-3)
         try:
             from nautilus_trader.adapters.binance.config import (
@@ -5594,6 +5813,8 @@ def main() -> None:
             node.add_data_client_factory("BINANCE", data_client_factory)
             node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
             node.build()
+            if armed and maker_strategies:
+                _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
@@ -5635,6 +5856,8 @@ def main() -> None:
                 exec_gate.max_leverage,
             )
             sys.exit(1)
+        if maker_strategies and live_config.native_bracket_exits:
+            strategy_inst._config.maker_stop_requires_replace = True
         strategy_inst._config.execution_gate = exec_gate
         log.info(
             "ExecutionGate injected: enabled=%s dry_run=%s "
@@ -5679,6 +5902,14 @@ def main() -> None:
                 "(or the token is unset). Refusing to build TradingNode."
             )
             sys.exit(2)
+
+        if maker_strategies and not live_config.mainnet_use_reduce_only:
+            print("ERROR: Maker execution requires reduce-only exits. Unset MAINNET_USE_REDUCE_ONLY=false.",
+                  file=sys.stderr)
+            sys.exit(2)
+        if not live_config.mainnet_exec_dry_run:
+            _require_flat_live_venue(mainnet_exec_api_key, mainnet_exec_api_secret, binance_env)
+            strategy_inst._armed_venue_start_check = True
 
         # Import mainnet exec client classes (same stock factory as testnet, only
         # `environment` differs — design decision "Exec-client factory").
@@ -5731,6 +5962,8 @@ def main() -> None:
             node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
             node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
             node.build()
+            if not live_config.mainnet_exec_dry_run and maker_strategies:
+                _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
@@ -5791,6 +6024,12 @@ def main() -> None:
         #     so ExecEngine/portfolio must be registered before the client builds.
         # TradeSimulator (compat) is NOT used for paper; it is the legacy bridge for
         # backtest regression only (see LiveConfig docstring).
+        if maker_strategies:
+            log.warning(
+                "Paper maker fills are diagnostic only: Sandbox matches live aggTrades with touch enabled "
+                "and no paired Replay quotes, liquidity consumption or queue model. "
+                "Do not use these fills to establish maker fill or PnL fidelity."
+            )
         paper_exec_cfg = SandboxExecutionClientConfig(
             venue="BINANCE",
             oms_type="NETTING",

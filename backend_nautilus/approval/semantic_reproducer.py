@@ -11,11 +11,12 @@ from backend_nautilus.campaign.authoring import (
     AcceptanceExample, AcceptanceExamplesFile, ReproducedOutcome,
 )
 from backend_nautilus.campaign.errors import AcceptanceExamplesInvalid
+from backend_nautilus.campaign.maker_replay import maker_replay_argv
 from backend_nautilus.campaign.semantic_inputs import (
     ReplayDayWindow, SemanticInputs, _replay_day_window,
 )
 
-from .bridge import verify_staged_yaml
+from .bridge import read_verified_staged_yaml
 from .contracts import UnsafeArtifact, sha256_bytes
 
 
@@ -106,7 +107,7 @@ class NautilusReproductionRunner:
         )
 
     def __call__(self, example: AcceptanceExample) -> ReproducedOutcome:
-        verify_staged_yaml(self.staged_yaml, self.yaml_sha256)
+        yaml_bytes = read_verified_staged_yaml(self.staged_yaml, self.yaml_sha256)
         window_from, window_to = example.window_from, example.window_to
         if self._day_windows is None:
             output = self.output_root / example.example_id
@@ -131,6 +132,7 @@ class NautilusReproductionRunner:
                 window_from,
                 "--to",
                 window_to,
+                *maker_replay_argv(yaml_bytes),
                 "--output",
                 str(output),
                 "--yes",

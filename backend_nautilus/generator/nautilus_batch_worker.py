@@ -166,8 +166,18 @@ def _save_results(
         if rejection_evidence is not None:
             fitness_d["min_notional_rejections"] = rejection_evidence
         screening_evidence = getattr(r, "screening_evidence", None)
+        signals_only = (screening_evidence or {}).get("execution_ignored") == "maker"
         if screening_evidence is not None:
             fitness_d["screening_evidence"] = screening_evidence
+            if signals_only:
+                # Persist missing financial observations as NULL, not as measured zeroes.
+                for key in (
+                    "net_profit", "profit_factor", "win_rate", "max_drawdown_pct",
+                    "total_trades", "ret_dd_ratio", "stagnation_pct", "stability",
+                    "sharpe", "sortino", "avg_duration_minutes", "payout_ratio",
+                    "max_consecutive_losses", "avg_trade_pnl",
+                ):
+                    fitness_d[key] = None
         # Direction must reflect the strategy YAML. The synthetic skipped-strategy
         # FitnessResult (and the screening eval path) leave r.direction empty;
         # derive it from the YAML so SHORT strategies are NOT silently stored —
@@ -196,18 +206,18 @@ def _save_results(
                 _direction,
                 getattr(r, "yaml_content", ""),
                 r.fitness_score,
-                r.profit_factor,
-                r.win_rate,
-                r.max_drawdown_pct,
-                r.total_trades,
-                r.net_profit,
-                r.ret_dd_ratio,
-                r.stagnation_pct,
-                r.stability,
-                r.sharpe,
-                r.avg_duration_minutes,
-                r.payout_ratio,
-                r.max_consecutive_losses,
+                None if signals_only else r.profit_factor,
+                None if signals_only else r.win_rate,
+                None if signals_only else r.max_drawdown_pct,
+                None if signals_only else r.total_trades,
+                None if signals_only else r.net_profit,
+                None if signals_only else r.ret_dd_ratio,
+                None if signals_only else r.stagnation_pct,
+                None if signals_only else r.stability,
+                None if signals_only else r.sharpe,
+                None if signals_only else r.avg_duration_minutes,
+                None if signals_only else r.payout_ratio,
+                None if signals_only else r.max_consecutive_losses,
                 1 if r.passes_filters else 0,
                 json.dumps(r.filter_failures),
                 json.dumps(fitness_d, default=str),
@@ -544,8 +554,8 @@ def _validate_candidate_config(yaml_str: str, name: str) -> str | None:
     """Structurally validate a generated candidate's YAML via the CANONICAL loader/validator.
 
     Returns None when the candidate is structurally valid, or a short reason string
-    (WITHOUT the "INVALID_CONFIG:" prefix) when it is not. A structurally
-    valid maker strategy raises MakerExecutionUnsupportedError for Cribado.
+    (WITHOUT the "INVALID_CONFIG:" prefix) when it is not. Valid maker YAML
+    remains intact for fresh Replay; Cribado alone ignores its execution block.
 
     Mirrors exactly what strategy_loader._load_from_file does at runtime
     (parse_strategy_dict → validate_and_normalize_strategy), so a candidate rejected
@@ -554,7 +564,6 @@ def _validate_candidate_config(yaml_str: str, name: str) -> str | None:
     DB entirely, leaving the operator unable to tell "structural config bug" from
     "no edge". Pure + side-effect free → unit-testable in isolation.
     """
-    from backend_nautilus.signals.execution_config import require_replay_for_maker_execution
     from backend_nautilus.signals.strategy_loader import parse_strategy_dict
     from backend_nautilus.signals.strategy_validator import (
         StrategyValidationError,
@@ -583,7 +592,6 @@ def _validate_candidate_config(yaml_str: str, name: str) -> str | None:
     except Exception as exc:
         # YAML syntax error, TypeError, or any other build-time failure.
         return str(exc)
-    require_replay_for_maker_execution((strat,), lane="Cribado (cache)")
     return None
 
 
@@ -725,7 +733,6 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
             find_unsupported_nautilus_indicators,
             build_unsupported_error_message,
         )
-        from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
 
         valid_strategies: list[dict] = []
         skipped_fitness_results: list = []
@@ -762,17 +769,12 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
             # Gate ordering is deterministic: Gate A (unsupported) `continue`s before
             # Gate B runs, so a candidate that is BOTH unsupported AND invalid is
             # labeled NAUTILUS_UNSUPPORTED (never double-counted / never both labels).
-            try:
-                _invalid_reason = _validate_candidate_config(s.get("yaml", ""), s["name"])
-            except MakerExecutionUnsupportedError as exc:
-                _reason = f"NAUTILUS_UNSUPPORTED: {exc}"
-                skipped_unsupported_count += 1
-            else:
-                if _invalid_reason is None:
-                    valid_strategies.append(s)
-                    continue
-                _reason = f"INVALID_CONFIG: {_invalid_reason}"
-                skipped_invalid_count += 1
+            _invalid_reason = _validate_candidate_config(s.get("yaml", ""), s["name"])
+            if _invalid_reason is None:
+                valid_strategies.append(s)
+                continue
+            _reason = f"INVALID_CONFIG: {_invalid_reason}"
+            skipped_invalid_count += 1
 
             logger.warning("NautilusBatchWorker: skipping strategy %s — %s", s["name"], _reason)
             skipped_fitness_results.append(
@@ -864,6 +866,7 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
 
         for strat_name, (trades, metrics, strategy_obj) in batch_result.items():
             metrics = _adapt_metrics(metrics)
+            signals_only = metrics.get("execution_ignored") == "maker"
             from backend.generator.screening_priority import canonical_yaml_sha256
             from backend_nautilus.signals.signal_observations import serialize_entry_signals
 
@@ -888,7 +891,7 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
                 backtest_mode="precise",
                 period_days=period_days,
             )
-            if capture_enabled:
+            if capture_enabled and not signals_only:
                 evidence = {"run_id": run_id, "strategy_name": strat_name,
                             "by_exit_reason": metrics.get("by_exit_reason")}
                 try:
@@ -923,7 +926,11 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
             result.yaml_content = yaml_map.get(strat_name, "")
             # Operator's financial filters as an opt-in, approximate pre-filter:
             # captured here, before integrity/authority rewrite passes_filters.
-            financial_prefilter = _build_financial_prefilter(config, result)
+            financial_prefilter = None
+            if signals_only:
+                result.filter_failures = []  # No financial filters were applied to this evidence.
+            else:
+                financial_prefilter = _build_financial_prefilter(config, result)
 
             # Enforce eval integrity (eval_clean=False → fail filters + zero score).
             _apply_eval_integrity(result, metrics)
@@ -935,6 +942,9 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
                 _build_activity_gate(config, metrics),
                 financial_prefilter,
             )
+            if signals_only:
+                for key in ("execution_ignored", "approximate", "execution_note"):
+                    result.screening_evidence[key] = metrics[key]
             rejection_evidence = getattr(sim, "min_notional_rejections", None)
             if rejection_evidence is not None:
                 result.min_notional_rejections = dict(rejection_evidence)

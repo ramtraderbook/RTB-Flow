@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 import useStore from '../../hooks/useStore'
 import HelpPopover from './HelpPopover'
+import { makerExecutionLabel } from './launch/ExecutionSection'
 import LLMSummaryBar from './LLMSummaryBar'
 import LLMTopPanel from './LLMTopPanel'
 import LLMIterationsTable from './LLMIterationsTable'
@@ -514,6 +515,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
   const passedCount = currentIterations.filter((i) => i.outcome === 'pass').length
   const historyRun = llmHistory.find((run) => run.run_id === runId)
   const runData = { ...historyRun, ...runStatus }
+  const makerExecution = makerExecutionLabel(runData.execution)
   const completedElapsed = terminalElapsed(runData)
   const shownElapsed = TERMINAL_STATES.has(status) ? (completedElapsed ?? elapsedSeconds) : elapsedSeconds
   const model = runData.model ?? runData.llm_model ?? runData.config?.model ?? currentIterations.find(i => i.llm_model)?.llm_model
@@ -617,6 +619,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false, hide
       <LLMQualitySection active={!section || section === 'quality'}><section aria-label="Tablero de calidad" className="llm-quality-board">{runType !== 'milestone' && <QualityPanelGate runId={runId} board />}{section === 'quality' && !hideQualityArchive && <NicheArchive runId={runId} />}</section></LLMQualitySection>
       <LLMResultsSection active={!section || section === 'results'}><div className="gen-results-layout llm-results-board">
         <section className="llm-results-summary" aria-label="Resumen de la corrida">
+          {makerExecution && <div><span>Ejecución de órdenes</span><strong>{makerExecution}</strong><small>Cribado: solo señales · Replay: cruce</small></div>}
           {[['Run ID', runId], ['Carril', runType === 'milestone' ? 'Milestone' : 'Classic'], ['Modelo', model], ['Diseño', runData.design_window && (runData.design_window.from ?? runData.design_window.date_from) && (runData.design_window.to ?? runData.design_window.date_to) ? `${runData.design_window.from ?? runData.design_window.date_from} → ${runData.design_window.to ?? runData.design_window.date_to}` : null], ['Holdout', runData.holdout_window && (runData.holdout_window.from ?? runData.holdout_window.date_from) && (runData.holdout_window.to ?? runData.holdout_window.date_to) ? `${runData.holdout_window.from ?? runData.holdout_window.date_from} → ${runData.holdout_window.to ?? runData.holdout_window.date_to}` : null], ['Estado', repeatedAbstention ? `${resolvedStatus.label} · ${milestoneReasonLabel('repeated_abstention')}` : runData.terminal_reason ? `${resolvedStatus.label} · ${milestoneReasonLabel(runData.terminal_reason)}` : resolvedStatus.label], ['Iteraciones', liveCount == null ? null : `${liveCount}${liveMax != null ? ` / ${liveMax}` : ''}`], ['Costo', liveCost.total == null ? null : `${formatNumber(liveCost.total, 2)} USD`], ['Duración', activeRunStartTs || completedElapsed != null ? fmtSeconds(shownElapsed) : null]].map(([label, value]) => <div key={String(label)}><span>{label}</span><strong>{value ?? 'Sin datos'}</strong></div>)}
         </section>
         <section className="llm-results-funnel" aria-label="Embudo de resultados"><strong>Embudo · % etapa anterior</strong>{[['Iteraciones', funnel?.attempts], ['Candidatas', funnel?.candidates], ['Lista corta', Array.isArray(runStatus?.shortlist) ? runStatus.shortlist.length : null], ['Validada', runStatus?.state === 'VALIDATED' ? 1 : runStatus?.state === 'COMPLETED_NO_VALIDATED_CANDIDATE' ? 0 : null]].map(([label, count], index, stages) => <div className="llm-results-stage" key={String(label)}><span>{label}: {typeof count === 'number' ? count : 'Sin datos'} · {index > 0 && typeof count === 'number' && typeof stages[index - 1][1] === 'number' && Number(stages[index - 1][1]) > 0 ? `${formatNumber(count / Number(stages[index - 1][1]) * 100, 1)}%` : '—'}</span><div className="llm-results-track"><i style={{ width: typeof count === 'number' && typeof stages[0][1] === 'number' && Number(stages[0][1]) > 0 ? `${Math.min(100, count / Number(stages[0][1]) * 100)}%` : '0%' }} /></div></div>)}</section>

@@ -2,6 +2,8 @@ import hashlib
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from scripts.run_campaign_sensitivity import execute
 
 
@@ -92,9 +94,11 @@ def test_cli_remaining_failures(tmp_path, monkeypatch, capsys):
         assert captured.err == f'ERROR: {message}\n'
 
 
-def test_wrapper_resume_and_dsr(tmp_path):
+@pytest.mark.parametrize('maker', [False, True])
+def test_wrapper_resume_and_dsr(tmp_path, maker):
     source = tmp_path / 'candidate.yaml'
-    source.write_bytes(b'name: sample\ncooldown_seconds: 10\n')
+    source.write_bytes(b'name: sample\ncooldown_seconds: 10\n' + (
+        b'execution:\n  tp_order: limit_post_only\n' if maker else b''))
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     output = tmp_path / 'out'
     args = SimpleNamespace(candidate_yaml=str(source), oat_json=json.dumps({'parameters': {'cooldown_seconds': {'step': 1, 'n_steps': 1}}}), is_from='2026-02-01', is_to='2026-02-28', capital=1000, leverage=5, dsr_min=0.5, oat_min_robust_fraction=0.5, out_dir=str(output), robustness_args=['--input', str(tmp_path), '--n-trials', '2'])
@@ -108,6 +112,9 @@ def test_wrapper_resume_and_dsr(tmp_path):
             p.write_text(json.dumps({'strategy_yaml_sha256': digest, 'run': {'strategy': 'sample', 'date_from': args.is_from, 'date_to': args.is_to, 'execution_mode': 'nautilus_trade_fill', 'validation_status': 'VALIDATED'}, 'overfit_stats': {'dsr': dsr[0], 'n_trials': 2}}), encoding='utf-8')
         else:
             assert '--use-nautilus-cache' not in argv
+            assert ('--limit-fill-rule' in argv) == maker
+            if maker:
+                assert argv[argv.index('--limit-fill-rule') + 1] == 'cross'
             assert argv[argv.index('--from') + 1] == args.is_from
             assert argv[argv.index('--to') + 1] == args.is_to
             directory = argv[argv.index('--output') + 1]
@@ -116,7 +123,10 @@ def test_wrapper_resume_and_dsr(tmp_path):
             data = (Path(argv[argv.index('--strategies-dir') + 1]) / (strategy + '.yaml')).read_bytes()
             p = Path(directory) / 'metrics.json'
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps({'result_class': 'VALIDATED', 'execution_mode': 'nautilus_trade_fill', 'strategy_yaml_sha256': hashlib.sha256(data).hexdigest(), 'total_trades': 10, 'total_pnl_haircut': 100, 'date_from': args.is_from, 'date_to': args.is_to, 'initial_capital': 1000, 'leverage': 5, 'fees_pct': .05, 'maker_fees_pct': .02, 'slippage_pct': .01}), encoding='utf-8')
+            metrics = {'result_class': 'VALIDATED', 'execution_mode': 'nautilus_trade_fill', 'strategy_yaml_sha256': hashlib.sha256(data).hexdigest(), 'total_trades': 10, 'total_pnl_haircut': 100, 'date_from': args.is_from, 'date_to': args.is_to, 'initial_capital': 1000, 'leverage': 5, 'fees_pct': .05, 'maker_fees_pct': .02, 'slippage_pct': .01}
+            if maker:
+                metrics.update(limit_fill_rule='cross', limit_execution={'maker_fill_count': 10})
+            p.write_text(json.dumps(metrics), encoding='utf-8')
         return SimpleNamespace(returncode=0)
     assert execute(args, run) == 0
     assert json.loads((output / 'oat.json').read_text())['status'] == 'skipped_dsr_failed'
@@ -127,6 +137,12 @@ def test_wrapper_resume_and_dsr(tmp_path):
     assert artifact['candidate_yaml_sha256'] == digest
     assert artifact['verdict'] == 'PASS'
     assert len(artifact['points']) == 3
+    for point in artifact['points']:
+        if maker:
+            assert point['limit_fill_rule'] == 'cross'
+            assert point['limit_execution'] == {'maker_fill_count': 10}
+        else:
+            assert 'limit_execution' not in point
     assert artifact['plan_sha256'] and artifact['evaluation'] and artifact['threshold'] == 0.5
     assert len(calls) == 5
     assert execute(args, run) == 0

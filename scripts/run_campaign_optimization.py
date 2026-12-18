@@ -11,9 +11,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend_nautilus.analysis.optimization_grid import build_grid_plan
+from backend_nautilus.campaign.maker_replay import (
+    MAKER_SHORTLIST_REASON, is_maker_screening, maker_grid_shortlist, maker_metrics, maker_replay_argv,
+)
 from backend_nautilus.campaign.oat_policy import replay_identity
 from backend_nautilus.campaign.optimization_policy import (
-    SHORTLIST_POLICY, _number, _trades_pnl, complete_cribado, objective, prefilter, select_winner, shortlist,
+    SHORTLIST_POLICY, _number, _trades_pnl, complete_cribado, cribado_point_evidence, objective, select_winner, shortlist,
     validate_declaration, verdict,
 )
 from backend_nautilus.signals.strategy_loader import parse_strategy_dict
@@ -74,12 +77,15 @@ def execute(args, runner=None):
             key = stage + '/' + point_id
             previous = progress['points'].get(key)
             mode = 'compat_fixed_slippage' if stage == 'cribado' else 'nautilus_trade_fill'
+            maker_flags = maker_replay_argv(files[point_id])
 
             def read_valid():
                 data = metrics_path.read_bytes()
                 item = json.loads(data)
                 if not isinstance(item, dict) or item.get('strategy_yaml_sha256') != point['yaml_sha256'] or (item.get('date_from'), item.get('date_to')) != (args.is_from, args.is_to) or item.get('execution_mode') != mode:
                     raise ValueError('metrics context mismatch')
+                if stage == 'cribado' and is_maker_screening(item) != bool(maker_flags):
+                    raise ValueError('Cribado execution labeling differs from the strategy')
                 return data, item
 
             try:
@@ -105,6 +111,8 @@ def execute(args, runner=None):
                         command += ['--leverage', str(args.leverage)]
                 if stage == 'cribado':
                     command += ['--use-nautilus-cache', '--execution-mode', 'compat_fixed_slippage']
+                else:
+                    command += maker_flags
                 command += ['--output', str(directory), '--yes']
                 # JD-A-106: mark the dispatch BEFORE running so an interrupted point is
                 # still counted as a DSR trial by the parent.
@@ -142,11 +150,13 @@ def execute(args, runner=None):
                 data, item = read_valid()
                 progress['points'][key] = {'yaml_sha256': point['yaml_sha256'], 'metrics_sha256': _digest(data)}
                 progress_path.write_text(json.dumps(progress, sort_keys=True), encoding='utf-8')
-            values = _trades_pnl(item, cribado=(stage == 'cribado'))
-            entry = {'result_dir': str(directory), 'metrics_sha256': _digest(data), 'trades': values[0] if values else None, 'pnl': values[1] if values else None}
+            entry = {'result_dir': str(directory), 'metrics_sha256': _digest(data)}
             if stage == 'cribado':
-                entry['kept'] = prefilter(item, config['min_trades'])
+                entry.update(cribado_point_evidence(item, config['min_trades']))
             else:
+                values = _trades_pnl(item)
+                entry.update(trades=values[0] if values else None, pnl=values[1] if values else None)
+                entry.update(maker_metrics(item))
                 dd = item.get('max_drawdown_abs')
                 score = objective(item, config['min_trades'])
                 entry.update(max_drawdown_abs=dd if _number(dd) else None, objective=score, selectable=score is not None)
@@ -155,7 +165,7 @@ def execute(args, runner=None):
         points, kept, cribado_metrics = [], {}, {}
         for point in plan['points']:
             entry, metrics = run_point(point, 'cribado')
-            if config.get('shortlist_policy') == 'cribado-plateau-v1' and not complete_cribado(metrics, args.is_from, args.is_to):
+            if (is_maker_screening(metrics) or config.get('shortlist_policy') == 'cribado-plateau-v1') and not complete_cribado(metrics, args.is_from, args.is_to):
                 raise ValueError('incomplete or invalid cribado coverage')
             cribado_metrics[point['point_id']] = metrics
             points.append({'point_id': point['point_id'], 'yaml_sha256': point['yaml_sha256'], 'cribado': entry})
@@ -163,7 +173,10 @@ def execute(args, runner=None):
                 kept[point['point_id']] = entry['pnl']
         policy = config.get('shortlist_policy', SHORTLIST_POLICY)
         selection_diagnostics = None
-        if policy == 'cribado-plateau-v1':
+        maker_chosen = maker_grid_shortlist(plan['points'], cribado_metrics, config['shortlist_k'])
+        if maker_chosen is not None:
+            chosen = maker_chosen
+        elif policy == 'cribado-plateau-v1':
             from backend_nautilus.campaign.plateau import select_plateau
             selection_diagnostics = select_plateau(plan['points'], cribado_metrics, config['shortlist_k'], config['min_trades'])
             chosen = selection_diagnostics['shortlist']
@@ -181,6 +194,8 @@ def execute(args, runner=None):
         if winner is not None:
             (out / 'winner.yaml').write_bytes(files[winner['point_id']])
         artifact = {'status': 'complete', 'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': _digest(source), 'replay_identity': identity, 'thresholds': config, 'points': points, 'shortlist': chosen, 'shortlist_policy': policy, 'winner': winner, 'verdict': result.value}
+        if maker_chosen is not None:
+            artifact['shortlist_reason'] = MAKER_SHORTLIST_REASON
         if selection_diagnostics is not None:
             artifact['selection_diagnostics'] = selection_diagnostics
         artifact_path.write_text(json.dumps(artifact, sort_keys=True, allow_nan=False), encoding='utf-8')

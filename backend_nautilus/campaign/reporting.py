@@ -85,6 +85,9 @@ from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count, _r
 from backend_nautilus.campaign.verdicts import worst_verdict
 from backend_nautilus.campaign.gates.base import assert_content_bound
 from backend_nautilus.campaign.gates.analysis_gates import _wfo_concentration
+from backend_nautilus.campaign.maker_replay import (
+    MAKER_SHORTLIST_REASON, cribado_activity_count, is_maker_screening, maker_metrics,
+)
 from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_summary, oat_verdict
 
 
@@ -535,7 +538,8 @@ def _recompute_verdict(
                         raise ValueError("OAT verdict or threshold disagrees")
                     stored = {key: value for key, value in _plain(oat).items()
                               if key not in ("artifact_path", "artifact_sha256")}
-                    if stored != oat_summary(artifact.get("evaluation"), artifact.get("threshold"), verdict, declaration):
+                    if stored != oat_summary(artifact.get("evaluation"), artifact.get("threshold"), verdict, declaration,
+                                             receipts=artifact.get('points', ())):
                         raise ValueError("OAT summary differs from the hashed evaluation")
                     return verdict
                 except (ValueError, UnicodeError, TypeError) as exc:
@@ -760,9 +764,15 @@ def _verify_activity_artifact(*, candidate_id: str, gate_id: str, row: Mapping[s
         payload = json.loads(data.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ReportIntegrityError(f"candidate_id={candidate_id!r} gate_id={gate_id!r}: invalid metrics artifact") from exc
-    count = payload.get("total_trades") if isinstance(payload, Mapping) else None
+    maker = gate_id == 'cribado' and is_maker_screening(payload)
+    count = cribado_activity_count(payload) if maker else (payload.get('total_trades') if isinstance(payload, Mapping) else None)
     if not _is_integer_count(count):
-        raise ReportIntegrityError(f"candidate_id={candidate_id!r} gate_id={gate_id!r}: invalid total_trades")
+        field = 'entry_times' if maker else 'total_trades'
+        raise ReportIntegrityError(f"candidate_id={candidate_id!r} gate_id={gate_id!r}: invalid {field}")
+    if gate_id == 'cribado' and (maker != ('execution_ignored' in details) or maker != ('signal_count' in details)
+            or maker and (details['execution_ignored'] != 'maker' or type(details['signal_count']) is not int
+                          or details['signal_count'] != count or 'total_trades' in details)):
+        raise ReportIntegrityError('Cribado maker activity disagrees with artifact')
     if gate_id == "smoke" and (count < 0 or not _is_integer_count(details.get("total_trades")) or details["total_trades"] != count):
         raise ReportIntegrityError("smoke total_trades disagrees with artifact")
     if gate_id == "cribado":
@@ -1083,7 +1093,7 @@ _OOS_ENUMS = {
 }
 
 
-_PUBLIC_NUMERIC_FIELDS = frozenset('version min_total_pnl_haircut_exclusive total_pnl_haircut total_trades min_trades max_ticks age_days live_trade_count replay_trade_count trade_count bar_window_tolerance n_trials value bound threshold robust_fraction n_neighbours n_robust n_invalid offset trades pnl max_profitable_fold_share max_fold_profit_share oos_profitable_count median_decay_pct dsr total_pnl discarded_by_prefilter not_shortlisted dispatch_count objective min_profitable_fraction min_median_retention profitable_fraction median_pnl p25_pnl id index bar_diff min_sessions max_age_days now_ms'.split())
+_PUBLIC_NUMERIC_FIELDS = frozenset('version signal_count min_total_pnl_haircut_exclusive total_pnl_haircut total_trades min_trades max_ticks age_days live_trade_count replay_trade_count trade_count bar_window_tolerance n_trials value bound threshold robust_fraction n_neighbours n_robust n_invalid offset trades pnl max_profitable_fold_share max_fold_profit_share oos_profitable_count median_decay_pct dsr total_pnl discarded_by_prefilter not_shortlisted dispatch_count objective min_profitable_fraction min_median_retention profitable_fraction median_pnl p25_pnl id index bar_diff min_sessions max_age_days now_ms'.split())
 _PUBLIC_BOOLEAN_FIELDS = frozenset('loaded_ok has_evaluation_evidence signals_present gate_status_present days_missing is_promotable window_matched below_min live_content_bound matched robust accept_warning_opt_in accept_caution_opt_in any_bound_fresh_but_failing'.split())
 _PUBLIC_OBJECT_FIELDS = frozenset('oos_policy criteria dsr pbo bootstrap montecarlo bootstrap_pnl_ci_low mc_p_value oat min_trades_check scenarios latency details winner oos_metrics evidence_links replay paper testnet policy artifact_refs metrics trades snapshot'.split())
 _PUBLIC_LIST_FIELDS = frozenset('points comparisons folds shortlist bound_fresh_verdicts'.split())
@@ -1104,7 +1114,7 @@ _PUBLIC_DIGEST_FIELDS = frozenset(('sha256', 'yaml_sha256', 'base_config_id', 'p
 _PUBLIC_REPLAY_FIELDS = frozenset('result_class gate_status gate_status_present validation_status historical_feed_coverage_validation_status days_missing max_ticks is_promotable total_trades companion_artifacts'.split())
 _PUBLIC_GATE_FIELDS = {
     'smoke': frozenset('total_trades gate_status validation_status loaded_ok has_evaluation_evidence'.split()),
-    'cribado': frozenset(('result_class', 'signals_present')),
+    'cribado': frozenset(('result_class', 'signals_present', 'execution_ignored', 'signal_count')),
     'replay': _PUBLIC_REPLAY_FIELDS | {'execution_mode', 'min_trades_check'},
     'oos': _PUBLIC_REPLAY_FIELDS | {'window_matched', 'oos_policy', 'oos_metrics'},
     'wfo': frozenset('max_profitable_fold_share max_fold_profit_share folds wfo_verdict accept_warning_opt_in oos_profitable_count median_decay_pct dsr'.split()),
@@ -1115,7 +1125,7 @@ _PUBLIC_GATE_FIELDS = {
     'testnet': frozenset(('min_sessions', 'max_age_days', 'policy')),
     'approved_for_real': frozenset(('evidence_links',)),
     'approved_for_paper': frozenset(('scenarios', 'latency')),
-    'optimization': frozenset('verdict shortlist winner discarded_by_prefilter not_shortlisted dispatch_count base_config_id promoted_config_id'.split()),
+    'optimization': frozenset('verdict shortlist shortlist_reason winner discarded_by_prefilter not_shortlisted dispatch_count base_config_id promoted_config_id'.split()),
 }
 _PUBLIC_CHILD_FIELDS = {
     'criteria': frozenset(('dsr', 'pbo', 'bootstrap', 'montecarlo', 'bootstrap_pnl_ci_low', 'mc_p_value')),
@@ -1161,6 +1171,10 @@ def _public_details(details, gate_id, verdict):
                 known_codes = {'sensitivity': {'dsr_failed', 'oat_not_robust'}, 'paper': {'trade_count_mismatch'}}
                 result[key] = (item if isinstance(item, str) and item in known_codes.get(gate_id, set())
                                else _PUBLIC_REASON.get((gate_id, verdict), 'Motivo registrado no público (ver logs)'))
+            elif key == 'shortlist_reason' and item == MAKER_SHORTLIST_REASON:
+                result[key] = item
+            elif key == 'execution_ignored' and item == 'maker':
+                result[key] = item
             elif key == 'companion_artifacts':
                 result[key] = {name: {'available': True, 'sha256': ref['sha256']}
                                for name, ref in item.items() if name in ('equity', 'trades') and isinstance(ref, Mapping) and isinstance(ref.get('sha256'), str) and re.fullmatch(r'[0-9a-f]{64}', ref['sha256'])} if isinstance(item, Mapping) else {}
@@ -1191,6 +1205,8 @@ def _public_details(details, gate_id, verdict):
                             or (key == 'bound_fresh_verdicts' and entry in _SCENARIO_RECEIPT_VERDICTS)):
                         values.append(entry)
                 result[key] = values
+        if gate_id == 'sensitivity' and context == 'points':
+            result.update(maker_metrics(value))
         return result
 
     result = project(details)
@@ -1273,6 +1289,8 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
                     'train_objective': winner['objective'] if winner else None,
                     'train_selection_verdict': fold['selection']['verdict'] if fold['selection'] else None,
                     'train': {}, 'forward': {}}
+            if fold.get('shortlist_reason') == MAKER_SHORTLIST_REASON:
+                item['shortlist_reason'] = MAKER_SHORTLIST_REASON
             if winner:
                 point = points_by_id[winner['point_id']]
                 winners.append(dict(zip(axes, point['offsets'])))
@@ -1286,6 +1304,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
                         'trades': trades if type(trades) is int and trades >= 0 else None,
                         'pnl_haircut': pnl if type(pnl) in (int, float) and math.isfinite(pnl) else None,
                         'objective': objective(metrics, config['min_trades']),
+                        **maker_metrics(metrics),
                     }
                 stopped = evidence.get('partial') is True and evidence['stopped_at']['fold'] == index
                 for model in (() if stopped else ('native', 'legacy')):
@@ -1295,7 +1314,8 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
                     train, forward = sample['train_pct'], sample['forward_pct']
                     pnl = metrics.get('total_pnl_haircut')
                     item['forward'][model] = {'pnl': pnl if type(pnl) in (int, float) and math.isfinite(pnl) else None,
-                        'pnl_pct': forward, 'decay': (forward - train) / abs(train) if train > 0 else None}
+                        'pnl_pct': forward, 'decay': (forward - train) / abs(train) if train > 0 else None,
+                        **maker_metrics(metrics)}
             projected.append(item)
         bounds = {axis: (-spec['n_steps'], spec['n_steps']) for axis, spec in config['parameters'].items()}
         diagnostic = stability(winners, bounds) if len(winners) == 3 else None
@@ -1525,6 +1545,7 @@ def build_candidate_status_report(
                                            **{key: iid[key] for key in fields if key in iid}},
                         'funding_stress': model['funding_stress'],
                         'unexplained_pnl_residual': model['unexplained_pnl_residual'],
+                        **maker_metrics(model),
                     }
                 mc_public = {'rule': derived['rule'], 'trade_order': derived['trade_order'],
                              'config_sha256': derived['config_sha256'], 'seed': config['seed'],
@@ -1596,12 +1617,14 @@ def build_candidate_status_report(
                         if get_config_candidate_link(store, promoted, candidate_id) is None:
                             raise ValueError('candidate is not linked to the optimization winner')
                 details = {'verdict': verdict.value, 'shortlist': summary['shortlist'], 'winner': summary['winner'],
+                           **({'shortlist_reason': summary['shortlist_reason']} if 'shortlist_reason' in summary else {}),
                            'discarded_by_prefilter': sum(p['cribado']['kept'] is False and p['point_id'] not in summary['shortlist'] for p in artifact['points']),
                            'not_shortlisted': sum(p['cribado']['kept'] is True and p['point_id'] not in summary['shortlist'] for p in artifact['points']),
                            'dispatch_count': len(dispatches), 'base_config_id': details['base_config_id'], 'promoted_config_id': promoted}
                 integrity_checked = True
             except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
                 raise ReportIntegrityError('invalid optimization evidence') from exc
+        replay_maker = {}
         if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id == "replay":
             try:
                 raw = _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row)
@@ -1610,6 +1633,8 @@ def build_candidate_status_report(
                     if not isinstance(payload, Mapping):
                         raise ValueError('invalid replay artifact')
                     assert_content_bound(artifact_path=row['artifact_path'], stored_hash=payload.get('strategy_yaml_sha256'), expected_yaml_sha256=candidate_row['yaml_sha256'])
+                    if diagnostics := maker_metrics(payload):
+                        replay_maker['native'] = diagnostics
                     models = details.get('exit_models')
                     versioned = details.get('dual_verdict_rule') == 'severity-v1' and isinstance(models, Mapping)
                     native_details = models.get('native', {}) if versioned else details
@@ -1674,6 +1699,8 @@ def build_candidate_status_report(
                                 or legacy_path == row['artifact_path']):
                             raise ValueError('legacy replay identity differs')
                         assert_content_bound(artifact_path=legacy_path, stored_hash=other.get('strategy_yaml_sha256'), expected_yaml_sha256=candidate_row['yaml_sha256'])
+                        if diagnostics := maker_metrics(other):
+                            replay_maker['legacy'] = diagnostics
                         if versioned and legacy.get('verdict') != 'ENGINE_ERROR':
                             for key in ('result_class', 'execution_mode', 'total_trades', 'validation_status', 'is_promotable', 'gate_status'):
                                 if key in legacy and legacy[key] != other.get(key):
@@ -1791,6 +1818,11 @@ def build_candidate_status_report(
             if not all(isinstance(point, Mapping) for point in oat["points"]):
                 raise ReportIntegrityError("malformed OAT points")
 
+        public_details = (true_wfo_public if true_wfo_public is not None else
+                          {'monte_carlo': mc_public} if mc_public is not None else
+                          _public_details(details, gate_id, stored_verdict))
+        if replay_maker:
+            public_details['maker_by_exit_model'] = replay_maker
         stages.append(
             StagePanel(
                 gate_id=gate_id,
@@ -1801,7 +1833,7 @@ def build_candidate_status_report(
                 artifact_sha256=row["artifact_sha256"] if isinstance(row["artifact_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", row["artifact_sha256"]) else None,
                 produced_at_ms=row["produced_at_ms"],
                 linked_to_transition=row["id"] in linked_gate_result_ids,
-                details=true_wfo_public if true_wfo_public is not None else ({'monte_carlo': mc_public} if mc_public is not None else _public_details(details, gate_id, stored_verdict)),
+                details=public_details,
                 integrity_checked=integrity_checked,
                 mc_stress=mc_stress,
             )

@@ -53,6 +53,7 @@ from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
 from backend.generator.llm_designer.prompt_builder import PromptBuilder, planned_niche_direction
 from backend.generator.llm_designer.response_parser import ResponseParser
 from backend.generator.models import LLMRunConfig
+from backend.generator.run_execution import apply_run_execution
 from backend.generator.storage import GeneratorStorage
 from backend.llm.base import LLMProvider
 from backend.llm.budget_guard import BudgetGuard, BudgetReservationExhausted
@@ -894,7 +895,8 @@ class StrategyIterator:
                     # use_memory controla solo si se INYECTA en el prompt; el guardado
                     # post-validación es siempre activo.
                     try:
-                        self._persist_winner_to_memory(iter_result)
+                        if not getattr(self._run, "execution", None):
+                            self._persist_winner_to_memory(iter_result)
                     except Exception as exc:
                         logger.warning(
                             "[StrategyIterator] No se pudo persistir winner a memoria: %s", exc,
@@ -930,7 +932,8 @@ class StrategyIterator:
                     # o falló por un solo criterio de fitness).
                     # NO guardar parse/validate fails (sin yaml → sin señal útil).
                     try:
-                        self._persist_nearmiss_to_memory(iter_result)
+                        if not getattr(self._run, "execution", None):
+                            self._persist_nearmiss_to_memory(iter_result)
                     except Exception as exc:
                         logger.debug(
                             "[StrategyIterator] No se pudo persistir near-miss: %s", exc,
@@ -1547,38 +1550,37 @@ class StrategyIterator:
         """
         import types
 
-        total_trades = int(row.get("total_trades") or 0)
-        net_profit = float(row.get("net_profit") or 0.0)
-
-        metrics = {
-            "total_trades": total_trades,
-            "total_pnl": net_profit,
-            "profit_factor": float(row.get("profit_factor") or 0.0),
-            "win_rate": float(row.get("win_rate") or 0.0),
-            "max_drawdown_pct": float(row.get("max_drawdown_pct") or 0.0),
-            "avg_trade": net_profit / total_trades if total_trades > 0 else 0.0,
-            "sharpe_ratio": float(row.get("sharpe") or 0.0),
-            # sortino_ratio ausente en FitnessResult de Nautilus → defecto 0.0
-            "sortino_ratio": 0.0,
-            "avg_duration_seconds": float(row.get("avg_duration_minutes") or 0.0) * 60.0,
-            "max_consecutive_losses": int(row.get("max_consecutive_losses") or 0),
-            # Propagate result_class (e.g. SCREENING for Nautilus Cribado micro-runs)
-            # so save_llm_iteration tags the persisted row correctly and the
-            # SCREENING→production gate actually fires for the LLM auto path. Without
-            # this the key is dropped here and the row defaults to LEGACY (gate bypass).
-            "result_class": row.get("result_class") or "LEGACY",
-        }
-
         try:
             fitness_json = row.get("fitness_json") or "{}"
             fitness_payload = (
                 json.loads(fitness_json) if isinstance(fitness_json, str) else fitness_json
             )
             screening_evidence = fitness_payload.get("screening_evidence")
-            if isinstance(screening_evidence, dict):
-                metrics["screening_evidence"] = screening_evidence
         except Exception:
-            pass
+            screening_evidence = None
+
+        # Preserve the SCREENING class so save_llm_iteration never defaults to LEGACY.
+        result_class = row.get("result_class") or "LEGACY"
+        if isinstance(screening_evidence, dict) and screening_evidence.get("execution_ignored") == "maker":
+            metrics = {"result_class": result_class, "entry_signal_count": screening_evidence["entry_signal_count"]}
+        else:
+            total_trades = int(row.get("total_trades") or 0)
+            net_profit = float(row.get("net_profit") or 0.0)
+            metrics = {
+                "total_trades": total_trades,
+                "total_pnl": net_profit,
+                "profit_factor": float(row.get("profit_factor") or 0.0),
+                "win_rate": float(row.get("win_rate") or 0.0),
+                "max_drawdown_pct": float(row.get("max_drawdown_pct") or 0.0),
+                "avg_trade": net_profit / total_trades if total_trades > 0 else 0.0,
+                "sharpe_ratio": float(row.get("sharpe") or 0.0),
+                "sortino_ratio": 0.0,
+                "avg_duration_seconds": float(row.get("avg_duration_minutes") or 0.0) * 60.0,
+                "max_consecutive_losses": int(row.get("max_consecutive_losses") or 0),
+                "result_class": result_class,
+            }
+        if isinstance(screening_evidence, dict):
+            metrics["screening_evidence"] = screening_evidence
 
         try:
             _ff_raw = row.get("filter_failures") or "[]"
@@ -2512,6 +2514,13 @@ class StrategyIterator:
             except Exception:
                 pass
             return result
+
+        # A partir del último borrador válido, la ejecución pertenece al operador.
+        execution = getattr(self._run, "execution", None)
+        if execution:
+            yaml_dict = apply_run_execution(yaml_dict, execution)
+            result.yaml_content = yaml.dump(yaml_dict, allow_unicode=True, default_flow_style=False,
+                                            sort_keys=False, width=120)
 
         # ── 4a-critic. Crítico causal determinístico (M6, hypothesis_critic_v1) ──
         # Solo cubre huecos no cubiertos por R01-R08/RA01/fire-rate (ver
@@ -4204,7 +4213,8 @@ class StrategyIterator:
                         "net_profit": _m.get("total_pnl_haircut", _m.get("total_pnl")),
                         "max_consecutive_losses": _m.get("max_consecutive_losses"),
                         "sharpe": _m.get("sharpe_ratio_haircut", _m.get("sharpe_ratio")),
-                        "avg_duration_minutes": (_m.get("avg_duration_seconds") or 0.0) / 60.0,
+                        "avg_duration_minutes": None if (_m.get("screening_evidence") or {}).get("execution_ignored") == "maker"
+                        else (_m.get("avg_duration_seconds") or 0.0) / 60.0,
                     })
 
             # Keep the Cribado gate evidence (activity rule / approximate prefilter)

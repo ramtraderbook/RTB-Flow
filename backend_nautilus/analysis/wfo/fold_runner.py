@@ -202,6 +202,9 @@ def run_segment(
         legacy_bar_exits=legacy_bar_exits,
     )
 
+    from backend_nautilus.campaign.maker_replay import maker_metrics, maker_replay_argv_for_strategy
+    argv += maker_replay_argv_for_strategy(strategies_dir, strategy)
+
     seg_days = (date.fromisoformat(seg_to) - date.fromisoformat(seg_from)).days + 1
     # Fixed overhead (data load, warmup, indicator seeding) is amortized in
     # multi-day runs but dominates short (e.g. 1-day) replays: a real 1-day
@@ -437,6 +440,7 @@ def run_segment(
         total_pnl_raw=float(m.get("total_pnl", 0.0)),
         total_pnl_pct_raw=float(m.get("total_pnl_pct", 0.0)),
         haircut_roundtrip_bps=float(_hc.get("roundtrip_bps", 0.0)),
+        **maker_metrics(m),
     )
 
 

@@ -12,6 +12,8 @@ import type { ExecutionMode, PlannerMode, CacheMode, ResultClass } from './nauti
 
 const API_BASE = '/api/nautilus/backtest'
 
+export type LimitFillRule = 'cross' | 'touch'
+
 // ── Request shapes ────────────────────────────────────────────────────────────
 
 export interface RunRequest {
@@ -30,6 +32,7 @@ export interface RunRequest {
   cache_dir?: string
   legacy_bar_exits?: boolean
   maker_fees_pct?: number
+  limit_fill_rule?: LimitFillRule | null
   latency_ms?: number
   insert_latency_ms?: number
   cancel_latency_ms?: number
@@ -67,8 +70,34 @@ export interface RunStatus {
   error_msg?: string | null
   out_dir?: string | null
   yaml_inline?: boolean
+  requested_limit_fill_rule?: LimitFillRule
   log_tail?: string
   result_class?: ResultClass
+}
+
+export interface LimitEntryMetrics {
+  submitted?: number
+  filled?: number
+  partially_filled?: number
+  cancelled_on_timeout?: number
+  post_only_rejected?: number
+  invalid_stop_rejected?: number
+  invalid_price_rejected?: number
+  timeout_overflow_rejected?: number
+}
+
+export type MakerLeg = 'entry' | 'tp' | 'sl' | 'other_exit'
+
+export interface MakerFillMetrics {
+  maker_fill_count?: number
+  taker_fill_count?: number
+  maker_fees?: number
+  taker_fees?: number
+}
+
+export interface LimitExecutionMetrics extends MakerFillMetrics {
+  tp_post_only_fallbacks?: number
+  by_leg?: Partial<Record<MakerLeg, MakerFillMetrics>>
 }
 
 export interface ExecutionQuality {
@@ -190,6 +219,9 @@ export interface Metrics {
   gate_metadata?: GateMetadata
   gate_status?: string
   result_class?: ResultClass
+  limit_fill_rule?: LimitFillRule
+  limit_entry?: LimitEntryMetrics
+  limit_execution?: LimitExecutionMetrics
   l2_experimental_audit?: L2ExperimentalAudit
   validation_status?: string
   execution_mode?: string
@@ -202,6 +234,7 @@ export type EquityPoint = number | { timestamp?: number; equity: number; [k: str
 
 export interface RunResult {
   run_id: string
+  requested_limit_fill_rule?: LimitFillRule
   strategy?: string
   date_from?: string
   date_to?: string

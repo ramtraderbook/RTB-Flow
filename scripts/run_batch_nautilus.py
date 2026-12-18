@@ -20,6 +20,7 @@ Usage:
 Notes:
   - Requires the .venv-nautilus environment (nautilus_trader must be importable).
   - Results are SCREENING only; finalists must be re-run with run_backtest_nautilus.py.
+  - Maker strategies are evaluated for signals only; financial results are unavailable.
   - Output goes to results/batch_{timestamp}/ (per-strategy metrics.json + summary).
 """
 
@@ -57,7 +58,7 @@ except ImportError:
 
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Batch SCREENING backtest via Nautilus-native cache.",
+        description="Batch SCREENING backtest via Nautilus-native cache (maker signals only, no maker PnL).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument(
@@ -90,6 +91,19 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _summary_row(name: str, metrics: dict) -> dict:
+    if metrics.get("execution_ignored") == "maker":
+        return {
+            "strategy": name,
+            "total_trades": None,
+            "win_rate": None,
+            "pnl_net": None,
+            "final_capital": None,
+            "result_class": metrics["result_class"],
+            "cache_source": metrics["cache_source"],
+            "execution_ignored": metrics["execution_ignored"],
+            "approximate": metrics["approximate"],
+            "execution_note": metrics["execution_note"],
+        }
     return {
         "strategy": name,
         "total_trades": metrics.get("total_trades", 0),
@@ -99,6 +113,10 @@ def _summary_row(name: str, metrics: dict) -> dict:
         "result_class": metrics.get("result_class", "SCREENING"),
         "cache_source": metrics.get("cache_source", ""),
     }
+
+
+def _format_pnl(pnl: float | None) -> str:
+    return "N/A" if pnl is None else f"${pnl:+,.2f}"
 
 
 def _print_summary(rows: list[dict]) -> None:
@@ -113,12 +131,15 @@ def _print_summary(rows: list[dict]) -> None:
     print(hdr)
     print(sep)
     for r in rows:
+        trade_count = r["total_trades"]
+        win_rate = r["win_rate"]
+        capital = r["final_capital"]
         cols = [
             r["strategy"],
-            str(r["total_trades"]),
-            f"{r['win_rate']:.1f}%" if r["total_trades"] else "—",
-            f"${r['pnl_net']:+,.2f}",
-            f"${r['final_capital']:,.2f}",
+            "N/A" if trade_count is None else str(trade_count),
+            "N/A" if win_rate is None else (f"{win_rate:.1f}%" if trade_count else "—"),
+            _format_pnl(r["pnl_net"]),
+            "N/A" if capital is None else f"${capital:,.2f}",
             r["result_class"],
         ]
         print("|" + "|".join(f" {c:<{w}} " for c, w in zip(cols, widths)) + "|")
@@ -219,20 +240,21 @@ def main() -> None:
         with open(metrics_path, "w") as fh:
             json.dump(metrics, fh, indent=2, default=str)
 
-        summary_rows.append(_summary_row(name, metrics))
+        row = _summary_row(name, metrics)
+        summary_rows.append(row)
         if result_class in ("UNRELIABLE", "INVALID"):
             flagged_rows.append({"strategy": name, "result_class": result_class})
 
         if args.verbose:
-            print(
-                f"  {name}: {len(trades)} trades  "
-                f"PnL=${metrics.get('total_pnl', 0):+,.2f}  "
-                f"[{result_class}]"
-            )
+            activity = (f"{len(metrics['entry_times'])} entry signals" if row.get("execution_ignored") == "maker"
+                        else f"{len(trades)} trades")
+            print(f"  {name}: {activity}  PnL={_format_pnl(row['pnl_net'])}  [{result_class}]")
 
     # Summary table
     print("\nBatch summary:")
     _print_summary(summary_rows)
+    for note in dict.fromkeys(row["execution_note"] for row in summary_rows if "execution_note" in row):
+        print(f"  {note}")
 
     if flagged_rows:
         print(

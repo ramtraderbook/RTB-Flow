@@ -46,11 +46,20 @@ def verify_replay_snapshots(models):
             content[key] = data
         payloads.append(payload)
         companions.append(content)
+    from backend_nautilus.campaign.maker_replay import LIMIT_FILL_RULE, maker_metrics
+
+    rules = [payload.get('limit_fill_rule') for payload in payloads]
+    if any(rule is not None for rule in rules) and rules != [LIMIT_FILL_RULE, LIMIT_FILL_RULE]:
+        raise ValueError('both maker Replay lanes must use the Campaign cross fill rule')
     duplicates = [key for key in ('equity', 'trades') if companions[0][key] == companions[1][key]]
     if duplicates:
-        # Equal results are legitimate if neither run reached a bracket exit.
-        # Both ledgers must be readable: equality alone does not prove that.
+        # Equal results are legitimate when neither run reaches an exit
+        # governed by the differing models. Maker TP can rest in both lanes:
+        # a legacy venue TP fill is the evidence, not just maker entry opt-in.
         bracket_exits = {'stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop'}
+        legacy_tp = maker_metrics(payloads[1]).get('limit_execution', {}).get('by_leg', {}).get('tp', {})
+        if rules[1] == LIMIT_FILL_RULE and sum(legacy_tp.get(k, 0) for k in ('maker_fill_count', 'taker_fill_count')) > 0:
+            bracket_exits -= {'take_profit_1', 'take_profit_2'}
         for content in companions:
             trades = json.loads(content['trades'])
             if not isinstance(trades, list) or any(

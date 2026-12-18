@@ -3423,6 +3423,8 @@ class GeneratorStorage:
                     config = {}
                 launch_mode = config.get("launch_mode", config.get("mode")) if isinstance(config, dict) else None
                 d["launch_mode"] = launch_mode if launch_mode in ("auto", "manual") else None
+                if isinstance(config, dict) and config.get("execution"):
+                    d["execution"] = config["execution"]
                 # Defaults seguros para filas antiguas
                 if d.get("run_type") is None:
                     d["run_type"] = "combinator"
