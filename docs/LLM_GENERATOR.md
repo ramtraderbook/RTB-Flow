@@ -22,7 +22,10 @@ Cribado ignora la ejecución maker, usa el conteo de señales para el gate de
 actividad y no aplica prefiltros financieros a esas candidatas: no mide PnL,
 WR ni fills maker. La validación financiera usa Replay Nautilus fresco con
 `--limit-fill-rule cross`, derivado del YAML vinculado a la validación. Eso no
-certifica paridad con Binance ni habilita operativa en vivo.
+certifica paridad con Binance ni habilita operativa en vivo. Un YAML guardado
+con `tp_order: limit_post_only` no puede lanzarse en mainnet: el runner lo
+rechaza aunque la entrada LIMIT sí esté soportada detrás de los gates.
+Ver [ADR-0016](ADR/ADR-0016-maker-limit-execution.md).
 
 Las nuevas iteraciones LLM MARKET capturan equity y, cuando están disponibles y vinculados al micro-run, trades cerrados y desglose de salidas de Cribado. Son diagnósticos aproximados, no evidencia de edge ni sustituto de Replay Nautilus fresco; datos ausentes o inválidos no se reconstruyen. Si algún trade opcional está abierto o tiene campos requeridos o diagnósticos inválidos, se omite la lista de trades, sin impedir la persistencia del resultado de la iteración. El historial y el detalle recuperan del YAML disponible la dirección de `fail_backtest`, incluso si falló antes de Cribado.
 

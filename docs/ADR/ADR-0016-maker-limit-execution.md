@@ -123,32 +123,16 @@ real del exchange.
 
 ## Carriles y consecuencias
 
-- **Admitido:** Replay Nautilus fresco (`nautilus_trade_fill`, sin caché), con brackets
-  nativos o con `--legacy-bar-exits` (ver addendum). En el carril nativo, el
-  trailing usa solo el cierre de la vela en que abrió una entrada LIMIT; no usa
-  extremos previos al fill.
-- **Bloqueado en fase 1:** live paper/testnet/mainnet, Cribado y Replay compat.
-  El LLM Generator no emite el bloque y su Cribado rechaza configuraciones maker.
-  El carril L2 experimental no es un sustituto de este replay ni una validación
-  de maker. No se cambia la superficie de hash de Cribado ni se habilita promoción.
+- **Replay Nautilus fresco** (`nautilus_trade_fill`, sin caché) simula fills maker.
+  En el carril nativo, el trailing usa solo el cierre de la vela en que abrió
+  una entrada LIMIT; no usa extremos previos al fill. El addendum describe
+  las salidas por vela y los demás carriles.
+- **Replay compat** sin caché y el carril L2 experimental no admiten estos
+  opt-ins maker. El soporte maker no cambia la superficie de hash de Cribado
+  ni concede promoción.
 - Menos órdenes pueden ejecutarse y la muestra de trades puede cambiar respecto
   de MARKET, incluso con las mismas señales. Comparar fill rate, remanentes,
   costos por leg y PnL neto antes de atribuir una mejora al costo maker.
-
-### Addendum: salidas al cierre de vela
-
-[Maker everywhere, S2](../../odd/tasks/maker-everywhere.md#specs) retira el rechazo
-por `--legacy-bar-exits`. Ambos carriles emparejan cada trade con la misma quote
-de precio y tamaño y aplican `cross` o `touch`. En el carril por vela, para una
-entrada LIMIT que llena dentro de una vela, el rango y el cierre usados en los
-checks de salida y trailing empiezan en el fill confirmado, no en la apertura de
-la vela. Desde la siguiente vela se vuelve a usar el OHLC completo.
-
-Con `tp_order: limit_post_only`, TP1/TP2 quedan en el venue como LIMIT reduce-only
-por la cantidad confirmada, con un único reenvío LIMIT normal por rechazo
-post-only. SL, trailing y las otras salidas mantienen la evaluación al cierre de
-vela. Se mantiene la barrera de drenaje entre operaciones y al fin de datos. No
-habilita Campaign ni live por sí solo ni valida prioridad FIFO real.
 
 ### Resultado real (T7)
 
@@ -166,6 +150,50 @@ Próximo paso sugerido: evaluar maker solo en candidatas cuyo edge bruto en
 MARKET ya supere el costo maker de ida y vuelta. Ver el registro L22 en
 [maker-execution](../../odd/tasks/maker-execution.md#log).
 
+## Maker en todo el programa (2026-12-18)
+
+[Maker everywhere](../../odd/tasks/maker-everywhere.md#specs) amplía el opt-in
+`execution` sin cambiar el default MARKET:
+
+- **Replay y Lab.** El selector **Regla de fill LIMIT** del Replay fresco envía
+  `cross` (default) o `touch` al CLI; no cambia el matching de YAML sin opt-in
+  maker. Ambos modelos de salida usan las mismas cotizaciones sintéticas con
+  tamaño. Con `--legacy-bar-exits`, los checks de salida y trailing de la vela
+  de entrada LIMIT solo usan precios desde el fill confirmado; la vela siguiente
+  vuelve al OHLC completo. Con `tp_order: limit_post_only`, TP1/TP2 descansan
+  como LIMIT reduce-only sobre cantidad confirmada, con un reenvío LIMIT normal
+  ante rechazo post-only. SL, trailing y las demás salidas siguen al cierre de
+  vela. Sigue vigente el drenaje de órdenes y exposición antes de reentrar y al
+  fin de datos. Lab muestra `limit_entry` para entrada LIMIT y `limit_execution`
+  para fills y comisiones maker/taker por pata. El Replay maker rechaza latencias
+  distintas de inserción y cancelación (exit 2); usar `--latency-ms` común.
+- **Cribado.** Evaluador, CLI y batch evalúan señales como MARKET con TP normal,
+  sin reescribir el YAML. El resultado `SCREENING` es aproximado y marca
+  `execution_ignored: maker`: no mide fills, equity, PnL ni WR maker. Para
+  medir PnL histórico se requiere Replay Nautilus fresco con el YAML maker.
+- **Campaign.** Replay y WFO conservan los dos carriles exigidos (brackets
+  nativos y `--legacy-bar-exits`). Cada Replay maker usa `cross` y los recibos
+  exponen métricas maker donde corresponden. En la optimización pre-mint y el
+  train de true WFO, Cribado no aplica prefiltro ni ranking financiero: la
+  shortlist empieza por `p0000` y sigue el orden de grilla; decide Replay fresco.
+- **Generator.** El operador elige MARKET o maker en cada corrida (offset,
+  timeout y tipo de TP). La misma configuración se aplica a todas las
+  candidatas sin cambiar el prompt ni el contrato estructurado del LLM.
+  Cribado solo cuenta señales; la validación usa Replay fresco con `cross`.
+- **Live.** Paper, testnet y mainnet admiten entrada LIMIT post-only (GTX en
+  Binance): se solicita cancelar el remanente al vencer el plazo del reloj de
+  estrategia, sin perseguir el precio ni reintentar como MARKET. La protección
+  se dimensiona por cantidad confirmada. Paper/testnet admiten TP post-only
+  con o sin `--native-brackets`; en Binance, redimensionar un `STOP_MARKET`
+  nativo maker exige cancelar y reemplazar, no enmendar. Paper avisa que su
+  Sandbox usa matching al toque con aggTrades, sin cotizaciones emparejadas,
+  consumo de liquidez ni modelo de cola: solo sirve como diagnóstico. Mainnet
+  mantiene los cinco gates fail-closed y dry-run por defecto, sin otra vía de
+  armado. Rechaza `--native-brackets` y `tp_order: limit_post_only` antes de
+  conectar. El arranque armado verifica que no haya posición ni órdenes
+  abiertas. No hay validación empírica maker en testnet/mainnet en esta entrega;
+  el soporte de órdenes no demuestra fidelidad ni autoriza trading.
+
 ## Pendientes
 
 1. Ampliar la comparación de `cross` y `touch` contra MARKET a otras candidatas
@@ -173,9 +201,10 @@ MARKET ya supere el costo maker de ida y vuelta. Ver el registro L22 en
    el resumen.
 2. Calibrar book/queue/fills con L2 capturado y medir selección adversa, fills
    parciales, expiraciones y coste por leg; no extrapolar desde aggTrades.
-3. Antes de habilitar soporte live, validar paper/testnet con trazas por orden:
-   GTX/rechazos, carreras de cancelación, protección parcial y reconciliación.
-   Cualquier apertura de live requiere decisión separada del owner.
+3. Validar paper/testnet con trazas por orden: GTX/rechazos, carreras de
+   cancelación, protección parcial y reconciliación. Antes de armar mainnet
+   sigue haciendo falta la validación exigida por los gates y una decisión
+   separada del owner.
 
 Ver el [manual YAML](../../manual/MANUAL_YAML.md#execution-opcional) y la
-[guía operativa](../NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).
+[guía operativa](../NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution).

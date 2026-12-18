@@ -29,7 +29,9 @@ vencer la espera (por defecto 300 segundos enteros) y permite elegir un TP
 de la corrida y se conserva al guardarlos. En Cribado solo cuenta la actividad
 de señales: no hay fills ni PnL maker. Para validar resultados financieros,
 los finalistas necesitan Replay Nautilus fresco con regla de cruce
-(`--limit-fill-rule cross`). No es validación de ejecución live.
+(`--limit-fill-rule cross`). El bloque lo añade el Generator con los ajustes
+del operador; el contrato estructurado del LLM no cambia. El Replay no valida
+fills live ni autoriza el lanzamiento del YAML en mainnet.
 Ver [Ejecución de órdenes por corrida](../docs/LLM_GENERATOR.md#ejecución-de-órdenes-por-corrida).
 
 **Arquitectura general:**

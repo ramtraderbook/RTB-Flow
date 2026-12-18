@@ -132,6 +132,9 @@ full replays. Lane A of the two-lane architecture.
 
 **Rule (inviolable):** Cache-backed results are `SCREENING` only.
 A `SCREENING` result is a signal to investigate, never a promotion credential.
+For maker YAMLs, Cribado ignores execution and reports entry signals only, not
+maker PnL, win rate or fills. Validate the original execution settings in fresh
+Replay; Generator-bound maker validation uses `cross`.
 
 **Enforcement (code-level, not just convention):** the no-shortcut rule is enforced
 server-side and fails closed at three layers, so no UI action or client call can
@@ -838,7 +841,10 @@ through the same five gates. Nothing in the YAML enables real orders;
 before connecting; the latter is not yet validated on testnet. Mainnet maker
 requires reduce-only exits. Before building an armed maker node, the runner
 also checks venue orders and positions directly: a resting GTX order can
-survive a process crash even when the last saved position was flat.
+survive a process crash even when the last saved position was flat. Maker
+support is implemented, but no empirical testnet or mainnet maker validation
+was performed for this change. Paper diagnostics and mocked adapter behavior
+do not replace order-by-order venue evidence or any of the five gates.
 
 ### Operator runbook (once genuinely ready)
 
