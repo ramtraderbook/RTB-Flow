@@ -123,29 +123,110 @@ real del exchange.
 
 ## Carriles y consecuencias
 
-- **Admitido:** Replay Nautilus fresco (`nautilus_trade_fill`, sin caché), con brackets
-  nativos. `--legacy-bar-exits` rechaza ambos opt-ins maker con exit 2: ese carril
-  carece de las quotes para matching conservador y usa extremos de vela que
-  pueden preceder al fill. Campaign exige también ese carril, por lo que aún no
-  admite estas estrategias. En el carril nativo, el trailing usa solo el cierre
-  de la vela en que abrió una entrada LIMIT; no usa extremos previos al fill.
-- **Bloqueado en fase 1:** live paper/testnet/mainnet, Cribado y Replay compat.
-  El LLM Generator no emite el bloque y su Cribado rechaza configuraciones maker.
-  El carril L2 experimental no es un sustituto de este replay ni una validación
-  de maker. No se cambia la superficie de hash de Cribado ni se habilita promoción.
+- **Replay Nautilus fresco** (`nautilus_trade_fill`, sin caché) simula fills maker.
+  En el carril nativo, el trailing usa solo el cierre de la vela en que abrió
+  una entrada LIMIT; no usa extremos previos al fill. El addendum describe
+  las salidas por vela y los demás carriles.
+- **Replay compat** sin caché y el carril L2 experimental no admiten estos
+  opt-ins maker. El soporte maker no cambia la superficie de hash de Cribado
+  ni concede promoción.
 - Menos órdenes pueden ejecutarse y la muestra de trades puede cambiar respecto
   de MARKET, incluso con las mismas señales. Comparar fill rate, remanentes,
   costos por leg y PnL neto antes de atribuir una mejora al costo maker.
 
+### Resultado real (T7)
+
+En Replay Nautilus con brackets nativos, para la candidata 3867, variante B
+(TP1 0,8 %), del 2026-08-12 al 2026-10-26 (señales desde el 2026-08-26),
+maker redujo las comisiones alrededor de un 40 % (de 3,93 a 2,36 USDT), pero el
+PnL neto empeoró 0,20 USDT (de -0,6975 a -0,8981 USDT). Cuatro señales
+vencieron sin fill y los fills parciales redujeron el tamaño de las operaciones
+ganadoras. `cross` y `touch` dieron el mismo PnL: el resultado no depende del
+supuesto optimista de `touch`.
+
+Las comisiones no eran el problema principal y maker no volvió rentable a esta
+estrategia. Es una estrategia y un período, no un veredicto general sobre maker.
+Próximo paso sugerido: evaluar maker solo en candidatas cuyo edge bruto en
+MARKET ya supere el costo maker de ida y vuelta. Ver el registro L22 en
+[maker-execution](../../odd/tasks/maker-execution.md#log).
+
+## Maker en todo el programa (2026-12-18)
+
+[Maker everywhere](../../odd/tasks/maker-everywhere.md#specs) amplía el opt-in
+`execution` sin cambiar el default MARKET:
+
+- **Replay y Lab.** El selector **Regla de fill LIMIT** del Replay fresco envía
+  `cross` (default) o `touch` al CLI; no cambia el matching de YAML sin opt-in
+  maker. Ambos modelos de salida usan las mismas cotizaciones sintéticas con
+  tamaño. Con `--legacy-bar-exits`, los checks de salida y trailing de la vela
+  de entrada LIMIT solo usan precios desde el fill confirmado; la vela siguiente
+  vuelve al OHLC completo. Con `tp_order: limit_post_only`, TP1/TP2 descansan
+  como LIMIT reduce-only sobre cantidad confirmada, con un reenvío LIMIT normal
+  ante rechazo post-only. SL, trailing y las demás salidas siguen al cierre de
+  vela. Sigue vigente el drenaje de órdenes y exposición antes de reentrar y al
+  fin de datos. Lab muestra `limit_entry` para entrada LIMIT y `limit_execution`
+  para fills y comisiones maker/taker por pata. El Replay maker rechaza latencias
+  distintas de inserción y cancelación (exit 2); usar `--latency-ms` común.
+- **Cribado.** Evaluador, CLI y batch evalúan señales como MARKET con TP normal,
+  sin reescribir el YAML. El resultado `SCREENING` es aproximado y marca
+  `execution_ignored: maker`: no mide fills, equity, PnL ni WR maker. Lab
+  muestra el motivo (`execution_note`) y el recuento `entry_signal_count` o
+  la longitud de `entry_times`, en vez de métricas financieras vacías. Para
+  medir PnL histórico se requiere Replay Nautilus fresco con el YAML maker.
+- **Campaign.** Replay y WFO conservan los dos carriles exigidos (brackets
+  nativos y `--legacy-bar-exits`). Cada Replay maker usa `cross` y los recibos
+  exponen métricas maker donde corresponden. En la optimización pre-mint y el
+  train de true WFO, Cribado no aplica prefiltro ni ranking financiero: la
+  shortlist empieza por `p0000` y sigue el orden de grilla; decide Replay fresco.
+- **Generator.** El operador elige MARKET o maker en cada corrida (offset,
+  timeout y tipo de TP). La misma configuración se aplica a todas las
+  candidatas sin cambiar el prompt ni el contrato estructurado del LLM.
+  Cribado solo cuenta señales; la validación usa Replay fresco con `cross`.
+- **Live.** Paper, testnet y mainnet admiten entrada LIMIT post-only (GTX en
+  Binance): se solicita cancelar el remanente al vencer el plazo del reloj de
+  estrategia, sin perseguir el precio ni reintentar como MARKET. La protección
+  se dimensiona por cantidad confirmada. Paper/testnet admiten TP post-only
+  con o sin `--native-brackets`; en Binance, redimensionar un `STOP_MARKET`
+  nativo maker exige cancelar y reemplazar, no enmendar. Paper avisa que su
+  Sandbox usa matching al toque con aggTrades, sin cotizaciones emparejadas,
+  consumo de liquidez ni modelo de cola: solo sirve como diagnóstico. Mainnet
+  mantiene los cinco gates fail-closed y dry-run por defecto, sin otra vía de
+  armado. Rechaza `--native-brackets` y `tp_order: limit_post_only` antes de
+  conectar. Antes de armar testnet o mainnet se comprueba que la cuenta no
+  tenga posiciones ni órdenes abiertas (incluidas las condicionales) para
+  BTCUSDT, incluso si la nueva estrategia es MARKET. También se comprueba
+  el estado reconciliado al iniciar la estrategia; si está sucio o no puede
+  verificarse, no se permiten entradas. No es un lock de cuenta.
+- **Incidentes live maker.** Un rechazo definitivo de envío (por ejemplo,
+  GTX, margen, nocional o precisión) termina la entrada incluso tras una
+  alerta local de estado incierto. Un timeout de envío conserva el slot,
+  consulta por ID de cliente y solicita cancelar el remanente si la orden
+  se confirma. Si nunca fue aceptada localmente, solo el `-2013` de una consulta
+  por ese ID después de terminar el envío y esperar `recvWindow + 1 s` prueba
+  ausencia. Un error distinto, un reporte ausente o una cancelación inferida
+  no liberan la barrera. Si no se puede conciliar, verificar la orden y la
+  exposición en Binance antes de reiniciar. Si un flatten encuentra la
+  posición plana con solo protección pendiente, informa esa condición y la
+  deja al barrido existente; no inicia otra cancelación desde el watcher. El log de entradas
+  bloqueadas registra cada causa una vez por ciclo. El backstop SL nativo
+  no usa extremos anteriores al fill LIMIT en la vela de entrada. Al parar,
+  el snapshot live conserva el ledger, incluidas filas `OPEN`, y marca
+  `maker_cycle_undrained: true` si el ciclo no estaba drenado al iniciar la
+  parada. No cambia la negativa de Replay a puntuar un ciclo ambiguo.
+  No hay validación empírica maker en testnet/mainnet en esta entrega;
+  el soporte de órdenes no demuestra fidelidad ni autoriza trading.
+
 ## Pendientes
 
-1. Comparar ambos fills y el baseline MARKET sobre candidatas reales, fuera de
-   muestra y con estrés de latencia; revisar trades, no solo el resumen.
+1. Ampliar la comparación de `cross` y `touch` contra MARKET a otras candidatas
+   reales, fuera de muestra y con estrés de latencia; revisar trades, no solo
+   el resumen.
 2. Calibrar book/queue/fills con L2 capturado y medir selección adversa, fills
    parciales, expiraciones y coste por leg; no extrapolar desde aggTrades.
-3. Antes de habilitar soporte live, validar paper/testnet con trazas por orden:
-   GTX/rechazos, carreras de cancelación, protección parcial y reconciliación.
-   Cualquier apertura de live requiere decisión separada del owner.
+3. Validar paper/testnet con trazas por orden: GTX/rechazos, carreras de
+   cancelación, protección parcial y reconciliación. Antes de armar mainnet
+   sigue haciendo falta la validación exigida por los gates y una decisión
+   separada del owner.
 
 Ver el [manual YAML](../../manual/MANUAL_YAML.md#execution-opcional) y la
-[guía operativa](../NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).
+[guía operativa](../NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution).

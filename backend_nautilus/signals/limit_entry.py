@@ -23,12 +23,35 @@ class LimitEntry:
     has_fill: bool = False
     saw_partial: bool = False
     cancel_requested: bool = False
+    submit_status_unknown: bool = False
     timed_out: bool = False
     full_exit: tuple[ExitSignal, float, float] | None = None
 
     @property
     def alert_name(self) -> str:
         return f"limit-entry:{self.order.client_order_id}"
+
+
+@dataclass
+class LegacyEntryBar:
+    """Extremos de la primera vela desde el fill confirmado, no desde su apertura."""
+
+    fill_time_ns: int
+    fill_price: float
+    prices: tuple[float, float, float] | None = None
+
+    def observe(self, ts_ns: int, price: float) -> None:
+        if ts_ns < self.fill_time_ns:
+            return
+        if self.prices is None:
+            self.prices = (price, price, price)
+        else:
+            low, high, _ = self.prices
+            self.prices = (min(low, price), max(high, price), price)
+
+    def range(self) -> tuple[float, float, float]:
+        # A fill at the close need not have a later TradeTick in this bar.
+        return self.prices or (self.fill_price, self.fill_price, self.fill_price)
 
 
 @dataclass
@@ -39,6 +62,8 @@ class MakerDrain:
     first_ledger_row: int
     exit_ids: set[ClientOrderId] = field(default_factory=set)
     eof_close_tag: str | None = None
+    market_full_exit: tuple[ExitSignal, float, float] | None = None
+    logged_issues: set[str] = field(default_factory=set)
 
 
 @dataclass

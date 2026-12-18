@@ -138,11 +138,17 @@ def oat_binding(yaml_bytes, declaration, is_from, is_to, load_strategy):
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
-def oat_summary(evaluation, threshold, verdict, declaration=None):
+def oat_summary(evaluation, threshold, verdict, declaration=None, *, receipts=()):
+    from backend_nautilus.campaign.maker_replay import maker_metrics
+
+    if not isinstance(receipts, (list, tuple)) or any(not isinstance(item, dict) for item in receipts):
+        raise ValueError('invalid OAT point receipts')
+    diagnostics = {item.get('point_id'): maker_metrics(item) for item in receipts}
     points = []
     for point in evaluation.get('per_point', ()) if isinstance(evaluation, dict) else ():
-        points.append({key: point.get(key) for key in
-                       ('point_id', 'parameter', 'value', 'offset', 'trades', 'pnl', 'robust', 'status')})
+        points.append({**{key: point.get(key) for key in
+                         ('point_id', 'parameter', 'value', 'offset', 'trades', 'pnl', 'robust', 'status')},
+                       **diagnostics.get(point.get('point_id'), {})})
     result = {'verdict': verdict.value, 'threshold': threshold,
             'robust_fraction': evaluation.get('robust_fraction') if isinstance(evaluation, dict) else None,
             'n_neighbours': evaluation.get('n_neighbours') if isinstance(evaluation, dict) else None,
@@ -167,6 +173,8 @@ def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strat
     INCONCLUSIVE (nonterminal): the evidence cannot be trusted, which says nothing
     about the strategy.
     """
+    from backend_nautilus.campaign.maker_replay import MAKER_FIELDS, maker_metrics
+
     def fail(reason):
         return Verdict.INCONCLUSIVE, None, reason
 
@@ -212,6 +220,8 @@ def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strat
             return fail(f'oat point {point["point_id"]} metrics malformed')
         if is_window is not None and (metrics.get('date_from'), metrics.get('date_to')) != tuple(is_window):
             return fail(f'oat point {point["point_id"]} is not on the frozen IS window')
+        if {key: point[key] for key in MAKER_FIELDS if key in point} != maker_metrics(metrics):
+            return fail(f'oat point {point["point_id"]} maker metrics mismatch')
         metrics_by_point[point['point_id']] = metrics
     try:
         evaluation = evaluate_oat_metrics(plan, metrics_by_point, min_trades=OAT_MIN_TRADES, retention=OAT_RETENTION)
@@ -224,4 +234,4 @@ def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strat
     verdict = oat_verdict(evaluation, threshold, declaration)
     if artifact.get('verdict') != verdict.value:
         return fail('stored oat verdict differs from the re-derived verdict')
-    return verdict, oat_summary(evaluation, threshold, verdict, declaration), None
+    return verdict, oat_summary(evaluation, threshold, verdict, declaration, receipts=stored), None

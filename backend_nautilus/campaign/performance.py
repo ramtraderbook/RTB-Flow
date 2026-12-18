@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from backend_nautilus.campaign.errors import ContentMismatchError, ReportIntegrityError
+from backend_nautilus.campaign.maker_replay import maker_metrics
 from backend_nautilus.campaign.reporting import (
     _guard_identity_read_only, _verify_artifact_hash, assert_content_bound,
     _reject_reserved_window_leak, _parse_details_json, _oos_status_literal, _recompute_verdict,
@@ -74,8 +75,9 @@ def _number(v):
         return False
 
 
-def _metrics(data):
-    return {k: v for k, v in data.items() if k in METRICS and _number(v)} if isinstance(data, Mapping) else {}
+def _metrics(data, fields=METRICS):
+    return ({**{k: v for k, v in data.items() if k in fields and _number(v)}, **maker_metrics(data)}
+            if isinstance(data, Mapping) else {})
 
 
 def _latest(store, candidate_id):
@@ -529,7 +531,10 @@ def build_performance(store, *, campaign_id, candidate_id):
                 if not isinstance(fold, Mapping):
                     raise ReportIntegrityError('invalid WFO fold')
                 fid, decay = fold.get('fold_id'), fold.get('decay_pct')
-                folds.append({'fold_id': fid if isinstance(fid, int) and not isinstance(fid, bool) else index, 'decay_pct': decay if _number(decay) else None, 'is_metrics': {k: v for k, v in (fold.get('is_metrics') or {}).items() if k in WFO_METRICS and _number(v)} if isinstance(fold.get('is_metrics'), Mapping) else {}, 'oos_metrics': {k: v for k, v in (fold.get('oos_metrics') or {}).items() if k in WFO_METRICS and _number(v)} if isinstance(fold.get('oos_metrics'), Mapping) else {}})
+                folds.append({'fold_id': fid if isinstance(fid, int) and not isinstance(fid, bool) else index,
+                              'decay_pct': decay if _number(decay) else None,
+                              'is_metrics': _metrics(fold.get('is_metrics'), WFO_METRICS),
+                              'oos_metrics': _metrics(fold.get('oos_metrics'), WFO_METRICS)})
                 if isinstance(fold.get('decay_scoreable'), bool):
                     folds[-1]['decay_scoreable'] = fold['decay_scoreable']
             panel = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'summary': summary, 'folds': folds}
@@ -553,4 +558,5 @@ def build_summary(store, *, campaign_id, candidate_id):
     stages = {stage.gate_id: stage.verdict for stage in report.stages if stage.present
               and (stage.gate_id not in ('wfo', 'oos') or stage.verdict == 'ENGINE_ERROR' or panels[stage.gate_id] is not None)}
     keys = ('total_trades', 'total_pnl', 'total_pnl_haircut', 'total_pnl_pct', 'profit_factor', 'win_rate', 'max_drawdown_pct', 'sharpe_ratio')
-    return {'replay_verdict': replay['verdict'], **{k: replay['metrics'].get(k) for k in keys}, 'window_from': replay['window']['from'], 'window_to': replay['window']['to'], 'stages': stages}
+    return {'replay_verdict': replay['verdict'], **{k: replay['metrics'].get(k) for k in keys},
+            **maker_metrics(replay['metrics']), 'window_from': replay['window']['from'], 'window_to': replay['window']['to'], 'stages': stages}

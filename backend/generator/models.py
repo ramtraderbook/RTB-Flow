@@ -319,6 +319,7 @@ class LLMRunConfig:
     """
 
     screening_gates: dict[str, Any] = field(default_factory=dict)
+    execution: dict[str, Any] | None = None
 
     @property
     def timeframes(self) -> list[str]:
@@ -452,6 +453,7 @@ class LLMRunConfig:
             "exit_constraints": self.exit_constraints,
             "fitness_targets": self.fitness_targets,
             **({"screening_gates": self.screening_gates} if self.screening_gates else {}),
+            **({"execution": self.execution} if self.execution else {}),
             "indicator_filters": self.indicator_filters,
             **({"composition": self.composition} if self.composition is not None else {}),
             "catalog_snapshot": self.catalog_snapshot,
@@ -520,6 +522,7 @@ class LLMRunConfig:
             exit_constraints=_json_field("exit_constraints", payload.get("exit_constraints", {})),
             fitness_targets=_json_field("fitness_targets", payload.get("fitness_targets", {})),
             screening_gates=_json_field("screening_gates", payload.get("screening_gates", {})),
+            execution=payload.get("execution"),
             indicator_filters=_json_field("indicator_filters", payload.get("indicator_filters", {})),
             composition=payload.get("composition"),
             catalog_snapshot=_json_field("catalog_snapshot", payload.get("catalog_snapshot", {})),

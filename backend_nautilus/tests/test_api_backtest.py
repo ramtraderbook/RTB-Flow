@@ -175,6 +175,7 @@ def test_run_launches_subprocess_and_returns_run_id(client, tmp_path):
         assert data["strategy"] == "momentum_long"
 
 
+@pytest.mark.parametrize("maker", [False, True])
 @pytest.mark.parametrize(("label", "profile", "levels", "code", "detail"), [
     (None, None, None, 200, None),
     ("live", None, None, 200, None),
@@ -192,7 +193,7 @@ def test_run_launches_subprocess_and_returns_run_id(client, tmp_path):
     ("live", "live-like", True, 422, "depth_levels"),
     ("live", "other", None, 422, "depth_profile"),
 ])
-def test_depth_provider_projection(client, tmp_path, monkeypatch, label, profile, levels, code, detail):
+def test_depth_provider_projection(client, tmp_path, monkeypatch, label, profile, levels, code, detail, maker):
     from backend.recorder import depth_l2_providers
     import backend_nautilus.api.backtest_routes as routes_mod
 
@@ -213,6 +214,8 @@ def test_depth_provider_projection(client, tmp_path, monkeypatch, label, profile
     })
     if detail == "depth_profile is not supported with nautilus_l2_fill":
         body["execution_mode"] = "nautilus_l2_fill"
+    if maker:
+        body.update(limit_fill_rule="touch", maker_fees_pct=0.03)
     with (
         patch.object(routes_mod, "_strategy_exists", return_value=True),
         patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
@@ -240,6 +243,13 @@ def test_depth_provider_projection(client, tmp_path, monkeypatch, label, profile
     listed = client.get(f"{_BASE}/runs")
     assert status.status_code == listed.status_code == 200
     payloads = (launch, status.json(), next(run for run in listed.json() if run["run_id"] == run_id))
+    if maker:
+        assert cmd[cmd.index("--limit-fill-rule") + 1] == "touch"
+        assert cmd[cmd.index("--maker-fees-pct") + 1] == "0.03"
+        assert all(payload["requested_limit_fill_rule"] == "touch" for payload in payloads)
+    else:
+        assert "--limit-fill-rule" not in cmd
+        assert all("requested_limit_fill_rule" not in payload for payload in payloads)
     if label is None:
         assert "--depth-provider" not in cmd
         assert all("depth_provider" not in payload for payload in payloads)
@@ -262,6 +272,26 @@ def test_depth_provider_projection(client, tmp_path, monkeypatch, label, profile
             assert payload["depth_levels"] == ((levels or 2000) if profile == "live-like" else None)
         if profile == "live-like":
             assert payload["depth_profile_label"] == "depth live-like top-N (approximation)"
+
+
+@pytest.mark.parametrize("lane", [
+    {"cache_mode": "nautilus_native", "execution_mode": "compat_fixed_slippage"},
+    {"parity_report": True},
+    {"expected_binding": {}},
+    {"generator_association": {}},
+])
+@pytest.mark.parametrize(("selector", "detail"), [
+    ({"depth_provider": "live"}, "depth_provider requires a standalone raw-L2 Replay without cache or parity report"),
+    ({"depth_profile": "full"}, "depth_profile requires a standalone Replay without cache or parity report"),
+])
+def test_depth_controls_reject_nonstandalone_lanes(client, lane, selector, detail):
+    before = client.get(f"{_BASE}/runs").json()
+    with patch("subprocess.Popen") as popen:
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body(**lane, **selector))
+    assert resp.status_code == 400
+    assert resp.json() == {"detail": detail}
+    assert client.get(f"{_BASE}/runs").json() == before
+    popen.assert_not_called()
 
 
 def test_status_after_launch(client, tmp_path):
@@ -423,6 +453,7 @@ def test_l2_api_rejects_metacharacter_binding_values_before_popen(client, tmp_pa
         ({"cache_mode": "nautilus_native"}, "cache"),
         ({"yaml_content": "name: inline"}, "inline"),
         ({"allow_native_experimental": True}, "removed"),
+        ({"limit_fill_rule": "touch"}, "removed"),
     ],
 )
 def test_l2_api_rejects_cache_inline_and_removed_controls_before_popen(

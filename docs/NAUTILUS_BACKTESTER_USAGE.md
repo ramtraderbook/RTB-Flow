@@ -280,7 +280,7 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--symbol` | `btcusdt` | Symbol in lowercase |
 | `--data-dir PATH` | `data/` | Historical data root directory |
 | `--depth-provider {live,cryptohftdata}` | Omitted: existing source under `--data-dir` | Explicit raw-L2 source for standalone Replay only |
-| `--l2-depth-profile {full,live-like}` | `full` | `live-like` requires an explicit `--depth-provider`; not supported with `nautilus_l2_fill` |
+| `--l2-depth-profile {full,live-like}` | `full` | Explicit profiles are standalone Replay only; `live-like` requires an explicit `--depth-provider` |
 | `--l2-depth-levels N` | 2000 with `live-like` | Keep at most N levels per side (1–100000); invalid outside `live-like` |
 | `--strategies-dir PATH` | `backend/signals/strategies/` | YAML strategies directory |
 | `--output DIR` | `results/nautilus_<ts>_<strat>/` | Output directory |
@@ -291,8 +291,8 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--force-native` | Off | No-op retained for backward compatibility (native is now default) |
 | `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
 | `--latency-ms N` | `0.0` | Base network latency (ms) on the replay venue (recv→send). `0` = optimistic zero-latency baseline (current behavior). Opt-in only; applies to the fresh replay venue, **never** to the Cribado cache. Try `30`–`80` to gauge how optimistic zero-latency entries are. Recorded in `metrics.json` as `latency_model_ms`. |
-| `--native-bracket-exits` | **On (default)** | **(Option A, now DEFAULT — ADR-0008)** Submit SL/TP1/TP2 as native reduce-only orders to the `SimulatedExchange` so they fill **intrabar in true tick order** (resolving the `same_bar_sl_tp` ambiguity) instead of the 5m bar-close `low→high→close` heuristic. Native OCO/cancel, partial TP1+TP2, condition exits (max_hold/context) and trailing (SL `modify`) all preserved. Kept as an explicit affirm/no-op of the new default. Recorded as `metrics["exit_model"]`. Only affects `nautilus_trade_fill`; **never** the Cribado cache. **Ledger attribution:** when a full-qty **terminal** leg partial-fills across thin slices and a sibling SL then closes the remainder, the ledger SPLITS into two attributed rows (the terminal leg's own `take_profit_1`/`take_profit_2` `is_partial` portion + a `stop_loss` remainder) instead of one merged mislabeled row. This now covers **both** TP1 and TP2 terminal partials (TP2 always closes 100% of the remainder). Money always conserved (per-leg deltas sum to `Position.realized_pnl`); the split only recovers per-reason attribution (win-rate / exit-reason). Condition exits (`max_hold`/`context`) keep their single-row contract. **BACKTEST ONLY** — the LIVE path (paper/testnet/real) is pinned to the legacy bar-close heuristic regardless of this flag or `BacktestConfig.native_bracket_exits`, until the owner explicitly validates native brackets against real paper fills (Default B). |
-| `--legacy-bar-exits` | Off | Escape hatch back to the pre-ADR-0009 default: 5m bar-close `low→high→close` SL/TP heuristic (`bar_close_heuristic`). Use this to reproduce the old baseline behavior. If both `--native-bracket-exits` and `--legacy-bar-exits` are passed, `--legacy-bar-exits` wins (with a warning printed to stderr), except that maker execution (LIMIT entry or post-only TP) is rejected (exit 2). |
+| `--native-bracket-exits` | **On (default)** | **(Option A, now DEFAULT — ADR-0008)** Submit SL/TP1/TP2 as native reduce-only orders to the `SimulatedExchange` so they fill **intrabar in true tick order** (resolving the `same_bar_sl_tp` ambiguity) instead of the 5m bar-close `low→high→close` heuristic. Native OCO/cancel, partial TP1+TP2, condition exits (max_hold/context) and trailing (SL `modify`) all preserved. Kept as an explicit affirm/no-op of the new default. Recorded as `metrics["exit_model"]`. Only affects `nautilus_trade_fill`; **never** the Cribado cache. **Ledger attribution:** when a full-qty **terminal** leg partial-fills across thin slices and a sibling SL then closes the remainder, the ledger SPLITS into two attributed rows (the terminal leg's own `take_profit_1`/`take_profit_2` `is_partial` portion + a `stop_loss` remainder) instead of one merged mislabeled row. This now covers **both** TP1 and TP2 terminal partials (TP2 always closes 100% of the remainder). Money always conserved (per-leg deltas sum to `Position.realized_pnl`); the split only recovers per-reason attribution (win-rate / exit-reason). Condition exits (`max_hold`/`context`) keep their single-row contract. **BACKTEST FLAG ONLY** — live defaults to bar-close exits (Default B), with opt-in native brackets limited to paper/testnet via `--native-brackets`. Paper/testnet maker YAML may rest a post-only TP even under Default B. |
+| `--legacy-bar-exits` | Off | Uses the 5m bar-close `low→high→close` heuristic (`bar_close_heuristic`). Without maker opt-in this reproduces the old baseline. With `tp_order: limit_post_only`, TP orders still rest at the venue; SL, trailing and other exits remain bar-close. If both exit flags are passed, `--legacy-bar-exits` wins (stderr warning). |
 | `--limit-fill-rule cross\|touch` | `cross` for maker-enabled YAML | Picks conservative cross or legacy touch matching for the fresh replay venue; ignored for MARKET entry / regular TP YAMLs. |
 | `--maker-fees-pct N` | `0.02` | Maker fee %. Applies to maker fills (e.g. a resting LIMIT entry or TP), while ordinary SL/market fills stay taker — Nautilus charges the actual liquidity side per fill. Consequence: native `total_fees` diverges from the `compat_fixed_slippage` lane **by design** (compat has no maker/taker model), so the full-day compat-vs-native parity test asserts `trade_count` + `win_rate` structurally but treats the `total_fees` divergence as an intended warning, not a failure (`test_native_parity.py`). |
 | `--insert-latency-ms N` | `0.0` | Extra latency on order submissions, on top of `--latency-ms` |
@@ -306,12 +306,16 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--no-liquidation-halt` | Off (halt is on by default) | Disables the bar-close maintenance-margin liquidation halt (v1, `nautilus_trade_fill` only — see "Liquidation Halt" below). Rollback/debug escape hatch; no-op on non-liquidating runs either way. |
 | `--no-funding-settlement` | Off (funding is on by default when a table is provisioned) | Disables real funding-settlement modeling (v1, `nautilus_trade_fill` only — see "Funding Settlement" below). Rollback/debug escape hatch; no-op on runs with no funding table, no boundary crossed, or a compat/live lane. |
 
-### Maker limit execution (Replay Nautilus only)
+### Maker limit execution
 
 Opt in through the strategy's [`execution` block](../manual/MANUAL_YAML.md#execution-opcional).
 A fresh `nautilus_trade_fill` run defaults to **cross** when the YAML uses a
 post-only LIMIT entry or post-only TP. Standard MARKET entry / regular TP YAMLs
-keep the previous venue configuration and do not report a fill rule.
+keep the previous venue configuration and do not report a fill rule. In Lab,
+**Regla de fill LIMIT** is shown for fresh `nautilus_trade_fill` runs; the API
+passes `limit_fill_rule` (`cross` or `touch`) to the CLI. This override is not
+available on bound Replay requests. Results show `limit_entry` for LIMIT
+entries and `limit_execution` for maker/taker fills and fees by leg.
 
 The entry offset still defaults to `0` bps. With zero-spread synthetic quotes,
 bid and ask coincide: a zero-offset LIMIT at that price would take liquidity
@@ -362,11 +366,33 @@ Check `limit_fill_rule` in `metrics.json` and the “Limit fills” line in
 and net PnL—not just win rate. **A strategy that only wins with touch is not
 trustworthy.** Passing cross is not proof of venue fidelity or promotion.
 
-`entry_order: limit` and `tp_order: limit_post_only` both require native bracket
-exits (the default). The CLI exits 2 before creating output for
-`--legacy-bar-exits`. Campaign requires that lane as well, so maker strategies
-cannot yet complete Campaign validation. At EOF, maker replay adds no synthetic
-trade tick; any reconciled stop-time flatten is unscored.
+`entry_order: limit` and `tp_order: limit_post_only` work with native brackets
+(the default) or `--legacy-bar-exits`. Both use the same paired quote feed and
+fill rules. In the legacy lane, the LIMIT entry bar uses only the high, low
+and close observed from the confirmed fill onward for exit checks and trailing.
+Post-only TP orders rest reduce-only on confirmed exposure, with one plain LIMIT
+retry per post-only rejection. SL, trailing and other exits still use the
+bar-close heuristic. Both lanes wait for maker orders and exposure to reconcile
+before re-entry. At EOF, maker replay adds no synthetic trade tick; any
+reconciled stop-time flatten is unscored.
+
+**Cribado is signals only.** The Python cache evaluator, single-run CLI
+(`run_backtest_nautilus.py --use-nautilus-cache`) and `run_batch_nautilus.py`
+accept maker YAML and evaluate it as MARKET with regular TP. They leave the YAML
+unchanged. Per-strategy metrics report `entry_times`, `execution_ignored: "maker"`,
+`approximate: true`, and a note that maker PnL requires fresh Replay Nautilus.
+The single-run CLI writes empty trade and equity arrays; PnL and win rate
+are unavailable (`N/A`, not zero). The fill-rule selector does not affect Cribado. Replay compat without
+cache and the experimental L2 lane do not execute maker opt-ins.
+
+[Campaign](CAMPAIGN_PIPELINE.md#ejecución-maker-en-campaign) uses `cross` in
+fresh maker Replay stages and keeps both exit models where required. The
+[Generator](LLM_GENERATOR.md#ejecución-de-órdenes-por-corrida) applies its per-run
+order settings to candidate YAMLs; screening is signals-only and bound Replay
+uses `cross`. [Live](STRATEGY_PROMOTION_WORKFLOW.md#maker-paper-diagnostic-fills-only)
+accepts maker LIMIT entries in paper/testnet and gated mainnet. Mainnet still
+rejects post-only TP and native brackets. Paper's touch fills are diagnostic,
+not evidence of exchange fill or PnL parity.
 
 **Limits.** Replay uses aggTrades and synthetic quotes where enabled, not
 captured L2 or real Binance FIFO. The simulated queue cannot recover orders
@@ -566,6 +592,17 @@ not live-equivalent. Results and Lab run metadata show
 uncertified label. Live-like results stay `WARNING` / `EXPERIMENTAL` and
 non-promotable. The default `full` leaves the book and existing artifacts
 unchanged when the flags are omitted.
+
+Explicit depth selectors (including an explicit `full` profile) are rejected
+in Cribado, parity comparisons, and bound or Generator-associated Replay.
+They are not Campaign inputs: Campaign action bodies and CLI parsers reject
+unknown controls (the sensitivity wrapper forwards extra arguments to the
+robustness CLI, which rejects these flags). Generator's strict LLM and
+milestone request schemas reject these fields; the older `/run` (AUTO) and
+`/run-manual` request schemas ignore unknown top-level fields, including
+`depth_provider`, `depth_profile`, and `depth_levels`. Those fields do not
+select an archive or a profile in Generator. Maker settings do not change
+any of these restrictions.
 
 ## Output Files
 

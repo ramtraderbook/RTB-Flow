@@ -437,15 +437,19 @@ class CribadoGate:
             window_to=payload.get("date_to"),
         )
 
+        from backend_nautilus.campaign.maker_replay import cribado_activity_count, is_maker_screening
+
         result_class = payload.get("result_class")
-        total_trades = payload.get("total_trades")
-        if not _is_integer_count(total_trades):
+        maker = is_maker_screening(payload)
+        activity = cribado_activity_count(payload)
+        if not _is_integer_count(activity):
             return engine_error_result(
                 gate_id=self.gate_id, ctx=ctx, artifact_path=str(path),
                 artifact_sha256=digest,
-                reason=f"total_trades ausente o mal tipado: {total_trades!r}",
+                reason=("entry_times ausente o mal tipado para Cribado maker" if maker else
+                        f"total_trades ausente o mal tipado: {activity!r}"),
             )
-        signals_present = total_trades >= 1
+        signals_present = activity >= 1
         verdict = (
             Verdict.PASS
             if (result_class == RESULT_CLASS_SCREENING and signals_present)
@@ -462,6 +466,7 @@ class CribadoGate:
                 # DELIBERADAMENTE sin PnL/WR -- ver docstring de clase.
                 "result_class": result_class,
                 "signals_present": signals_present,
+                **({'execution_ignored': 'maker', 'signal_count': activity} if maker else {}),
             },
             produced_at_ms=ctx.now_ms,
         )

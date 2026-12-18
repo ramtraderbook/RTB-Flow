@@ -8,6 +8,7 @@
  */
 
 import type { ReactNode } from 'react'
+import type { LimitFillRule } from './nautilusApi'
 import type { CacheMode, ExecutionMode, PlannerMode } from './nautilusDoctrine'
 
 export interface OptionHelp {
@@ -51,6 +52,26 @@ export const EXECUTION_MODE_OPTIONS: Record<ExecutionMode, OptionHelp> = {
     detail:
       'Reproduce un bundle L2 validado contra el order book reconstruido con cola conservadora. Es EXPERIMENTAL y solo sirve para sensibilidad en backtest: no prueba FIFO del exchange, no habilita paper ni live y nunca promociona una estrategia.',
     pickWhen: 'Cuando tenés manifest, autoridad y proyecto L2 explícitos y querés inspeccionar sensibilidad, nunca para decidir promoción.',
+  },
+}
+
+export const LIMIT_FILL_RULE_HELP =
+  'Solo aplica si el bloque execution activa órdenes maker. Si la estrategia solo gana con toque, no es confiable.'
+
+export const LIMIT_FILL_RULE_OPTIONS: Record<LimitFillRule, OptionHelp> = {
+  cross: {
+    value: 'cross',
+    label: 'Cruce (conservadora)',
+    summary: 'El precio tiene que cruzar el límite para que una orden pasiva pueda llenar.',
+    detail: 'Un toque no alcanza. El replay no reproduce una cola real de órdenes.',
+    pickWhen: 'Usá esta regla como referencia para evaluar la estrategia.',
+  },
+  touch: {
+    value: 'touch',
+    label: 'Toque (optimista)',
+    summary: 'Un toque en el precio límite puede llenar una orden pasiva.',
+    detail: 'Asume fills más favorables que cruce; no certifica que se llenaría en el mercado.',
+    pickWhen: 'Compará contra cruce en la misma ventana para medir sensibilidad.',
   },
 }
 

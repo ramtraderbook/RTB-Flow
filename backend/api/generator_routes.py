@@ -46,6 +46,7 @@ from backend.generator.engine_policy import (
     LEGACY_ENGINE_RETIRED_MSG,
     is_legacy_engine_requested,
 )
+from backend.generator.run_execution import apply_run_execution, normalize_run_execution
 from backend.generator.strategy_intent import (
     STRATEGY_BRIEF_MAX_LENGTH,
     StrategyIntent,
@@ -533,7 +534,16 @@ def _validate_activity_window(date_from: str, date_to: str, gates: ScreeningGate
         raise ValueError(f'activity minimum {low} exceeds maximum {high} for {days} days')
 
 
-class RunBody(BaseModel):
+class _RunExecutionBody(BaseModel):
+    execution: dict[str, Any] | None = None
+
+    @field_validator("execution", mode="before")
+    @classmethod
+    def _normalize_execution(cls, raw: object) -> dict[str, Any] | None:
+        return normalize_run_execution(raw)
+
+
+class RunBody(_RunExecutionBody):
     mode: str = "auto"
     manual_yaml: str | None = None
     combinator: CombinatorConfigBody = CombinatorConfigBody()
@@ -562,6 +572,8 @@ class RunBody(BaseModel):
     def _check_activity_window(self):
         if self.mode == "auto":
             _validate_activity_window(self.date_from, self.date_to, self.screening_gates, self.min_trades)
+        elif self.execution:
+            raise ValueError("execution is only supported for AUTO runs on this endpoint")
         return self
 
 
@@ -646,7 +658,7 @@ class CompositionBody(_StrictLLMBody):
         return self
 
 
-class LLMRunConfigBody(_StrictLLMBody):
+class LLMRunConfigBody(_StrictLLMBody, _RunExecutionBody):
     """Configuración del run LLM (qué backtest hacer, qué datos usar)."""
     direction: str = "BOTH"
     trigger_timeframes: list[str] = ["5m", "15m", "1h"]
@@ -933,6 +945,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         exit_constraints=dict(rc.exit_constraints),
         fitness_targets=dict(rc.fitness_targets),
         screening_gates=rc.screening_gates.model_dump(exclude_unset=True, exclude_none=True),
+        execution=rc.execution,
         indicator_filters={'modules': ['general', 'orderflow', 'technical'], **dict(rc.indicator_filters)},
         composition=rc.composition.model_dump() if rc.composition is not None else None,
         slippage_pct=rc.slippage_pct,
@@ -1435,6 +1448,8 @@ async def _start_run_locked(body: RunBody) -> dict:
     try:
         if config.mode == "auto":
             strategies = engine.combinator.generate_auto(config.combinator)
+            if body.execution:
+                strategies = [apply_run_execution(candidate, body.execution) for candidate in strategies]
         else:
             strategies = engine.combinator.generate_manual(config.manual_yaml or "")
         total = len(strategies)
@@ -1498,6 +1513,7 @@ async def _start_run_locked(body: RunBody) -> dict:
     config_dict = {
         "mode": "auto",
         "launch_mode": config.mode,
+        **({"execution": body.execution} if body.execution and config.mode == "auto" else {}),
         "date_from": body.date_from,
         "date_to": body.date_to,
         "initial_capital": body.initial_capital,
@@ -3788,6 +3804,9 @@ async def _start_llm_run_locked(
         if problems:
             raise HTTPException(status_code=400, detail='; '.join(p['message_es'] for p in problems))
 
+    if supplied_request is not None and prior is not None and getattr(existing_config, "execution", None) != run_config.execution:
+        raise HTTPException(status_code=409, detail="Generator request execution differs from the original run")
+
     # A staged retry will launch the persisted configuration, not the new body.
     # Check its rules against the newly constructed catalog before any DB write.
     if supplied_request is not None and prior is not None:
@@ -4251,6 +4270,7 @@ async def get_screening_milestone(run_id: str) -> dict:
 
     return {
         **milestone,
+        **({"execution": config["execution"]} if config.get("execution") else {}),
         "design_window": window("design_window"),
         "holdout_window": window("holdout_window"),
         "terminal_reason": milestone.get("terminal_reason") if milestone.get("state") in ("VALIDATED", "COMPLETED_NO_VALIDATED_CANDIDATE", "FAILED") else None,
@@ -4466,6 +4486,7 @@ async def llm_run_status(run_id: str) -> dict:
         pause_requested = bool(control_flags.get("pause_requested"))
         return {
             "run_id": run_id,
+            **({"execution": config["execution"]} if isinstance(config, dict) and config.get("execution") else {}),
             **({'design_window': run_config.design_window, 'holdout_window': run_config.holdout_window} if run_config.holdout_window is not None else {}),
             "status": "paused" if proc_alive and pause_requested else (run_config.status if not proc_alive else "in_progress"),
             "run_type": "llm",
@@ -4525,6 +4546,7 @@ async def llm_run_status(run_id: str) -> dict:
 
     return {
         "run_id": run_id,
+        **({"execution": config["execution"]} if isinstance(config, dict) and config.get("execution") else {}),
         **({'design_window': run_config.design_window, 'holdout_window': run_config.holdout_window} if run_config.holdout_window is not None else {}),
         "status": run_config.status,
         "run_type": "llm",
@@ -4753,6 +4775,7 @@ async def list_llm_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[di
         candidate = await storage.get_validated_candidate(run_id) if milestone else None
         state = milestone.get("state") if milestone else None
         run.update({
+            **({"execution": config["execution"]} if config.get("execution") else {}),
             "provider": designer.get("provider") or next((s.get("llm_provider") for s in strategies if s.get("llm_provider")), None),
             "model": designer.get("model") or next((s.get("llm_model") for s in strategies if s.get("llm_model")), None),
             "lane": "milestone" if milestone else "classic",

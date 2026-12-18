@@ -122,6 +122,9 @@ def _resolve_nautilus_python() -> str:
 
 # ── In-memory run store ────────────────────────────────────────────────────────
 
+LimitFillRule = Literal["cross", "touch"]
+
+
 class _BacktestRun:
     """Lifecycle: queued → running → done | error | cancelled."""
 
@@ -144,6 +147,7 @@ class _BacktestRun:
         cache_dir: Optional[str] = None,
         depth_provider: dict[str, str] | None = None,
         depth_profile: dict | None = None,
+        requested_limit_fill_rule: Optional[LimitFillRule] = None,
     ):
         self.run_id = run_id
         self.strategy = strategy
@@ -162,6 +166,7 @@ class _BacktestRun:
         self.cache_dir = cache_dir
         self.depth_provider = depth_provider
         self.depth_profile = depth_profile
+        self.requested_limit_fill_rule = requested_limit_fill_rule
 
         self.status = "queued"
         self.progress_pct: float = 0.0
@@ -223,12 +228,18 @@ class _BacktestRun:
             "yaml_inline": self.yaml_inline,
             # FIX-10: surface result_class for the RunHistory badge (done runs only).
             "result_class": self._load_result_class(),
+            **self.limit_fill_request_metadata(),
         }
         if self.depth_provider is not None:
             out["depth_provider"] = self.depth_provider
         if self.depth_profile:
             out.update(self.depth_profile)
         return out
+
+    def limit_fill_request_metadata(self) -> dict:
+        if self.requested_limit_fill_rule is None:
+            return {}
+        return {"requested_limit_fill_rule": self.requested_limit_fill_rule}
 
 
 _RUNS: dict[str, _BacktestRun] = {}
@@ -898,6 +909,10 @@ class RunBody(BaseModel):
     # launched from the UI was silently pinned to the zero-latency,
     # taker-only, no-parity-check baseline.
     maker_fees_pct: float = 0.02
+    limit_fill_rule: Optional[LimitFillRule] = Field(
+        default=None,
+        description="Maker Replay fill rule. Omit for the CLI default (cross); ignored for non-maker strategies.",
+    )
     latency_ms: float = 0.0
     insert_latency_ms: float = 0.0
     cancel_latency_ms: float = 0.0
@@ -917,7 +932,7 @@ _L2_SHELL_METACHARACTERS = frozenset(";&|`$<>\r\n")
 def _validate_l2_api_request(body: RunBody) -> tuple[str, str, str]:
     """Validate the API's narrow L2 admission before any legacy discovery."""
     extra = body.model_extra or {}
-    if extra:
+    if extra or "limit_fill_rule" in body.model_fields_set:
         raise HTTPException(
             status_code=400,
             detail="nautilus_l2_fill rejects removed or unknown controls",
@@ -974,17 +989,25 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         raise HTTPException(status_code=400, detail="depth_levels requires depth_profile live-like")
     if body.depth_profile == "live-like" and body.depth_provider is None:
         raise HTTPException(status_code=400, detail="depth_profile live-like requires depth_provider")
-    if body.depth_provider is not None and (
-        is_l2 or body.cache_mode != "none" or body.use_indicator_cache or body.parity_report
+    nonstandalone = (
+        body.cache_mode != "none" or body.use_indicator_cache or body.parity_report
         or body.generator_association is not None or body.expected_binding is not None
-    ):
+    )
+    if body.depth_provider is not None and (is_l2 or nonstandalone):
         raise HTTPException(
             status_code=400,
             detail="depth_provider requires a standalone raw-L2 Replay without cache or parity report",
         )
-    if is_l2 and body.depth_profile is not None:
-        raise HTTPException(status_code=400, detail="depth_profile is not supported with nautilus_l2_fill")
+    if body.depth_profile is not None:
+        if is_l2:
+            raise HTTPException(status_code=400, detail="depth_profile is not supported with nautilus_l2_fill")
+        if nonstandalone:
+            raise HTTPException(status_code=400, detail="depth_profile requires a standalone Replay without cache or parity report")
     tracking_context = None
+    generator_fill_rule = None
+    # Bound replays do not seal this Lab-only execution override.
+    if body.limit_fill_rule is not None and (body.expected_binding is not None or body.generator_association is not None):
+        raise HTTPException(status_code=409, detail="limit_fill_rule is not supported on bound Replay requests")
     if body.signal_start is not None and (is_l2 or body.cache_mode != "none" or body.generator_association is not None):
         raise HTTPException(status_code=422, detail="signal_start solo está disponible para Fresh Replay sin asociación de Generator")
     if body.generator_association is not None:
@@ -1158,6 +1181,13 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                         "warnings": validation["warnings"],
                     },
                 )
+            if (body.execution_mode == "nautilus_trade_fill" and body.cache_mode == "none"
+                    and (body.expected_binding is not None or tracking_context is not None)):
+                from backend_nautilus.signals.execution_config import parse_execution_config
+
+                strategy_data = _yaml.safe_load(validation_content)
+                if "execution" in strategy_data and parse_execution_config(strategy_data["execution"]).uses_maker_execution:
+                    generator_fill_rule = "cross"
             strategy_name = validation["strategy_name"] or "inline"
             if body.generator_association is None:
                 strategy_name = strategy_name.replace(" ", "_")
@@ -1274,6 +1304,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         cache_dir=resolved_cache_dir,
         depth_provider=depth_provider,
         depth_profile=depth_profile_metadata(body.depth_profile, body.depth_levels),
+        requested_limit_fill_rule=body.limit_fill_rule,
     )
     run.maker_fees_pct = body.maker_fees_pct
     run.expected_binding = body.expected_binding
@@ -1437,6 +1468,9 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 cmd.extend(["--imbalance-warmup-days", str(body.imbalance_warmup_days)])
             if body.parity_report:
                 cmd.append("--parity-report")
+            fill_rule = body.limit_fill_rule or generator_fill_rule
+            if fill_rule is not None:
+                cmd.extend(["--limit-fill-rule", fill_rule])
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
         fresh_artifact_dir = None
@@ -1912,6 +1946,7 @@ async def get_run_result(run_id: str, response: Response) -> dict:
         "cache_dir": run.cache_dir,
         "actor_plan": actor_plan,
         "cache_stats": cache_stats,
+        **run.limit_fill_request_metadata(),
         **result,
     }
     return out

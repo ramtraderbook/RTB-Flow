@@ -42,6 +42,11 @@ from typing import Any, Optional
 
 # Repo root = parent of this scripts/ directory.
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend_nautilus.campaign.maker_replay import maker_metrics, maker_replay_argv  # noqa: E402
+
 DEFAULT_PYTHON = ROOT / ".venv-nautilus" / "Scripts" / "python.exe"
 RUNNER = ROOT / "scripts" / "run_backtest_nautilus.py"
 DEFAULT_STRATEGIES_DIR = ROOT / "backend" / "signals" / "strategies"
@@ -116,6 +121,23 @@ def _parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _maker_cell_argv(args: argparse.Namespace) -> list[str]:
+    strategies_dir = getattr(args, 'strategies_dir', None)
+    path = _resolve_strategy_yaml_path(args.strategy, Path(strategies_dir) if strategies_dir else None)
+    return maker_replay_argv(path.read_bytes()) if path is not None else []
+
+
+def _maker_cell_mismatch(args, metrics):
+    if not (flags := _maker_cell_argv(args)):
+        return None
+    if metrics.get('limit_fill_rule') != flags[-1]:
+        return f"limit_fill_rule must be {flags[-1]} for maker latency sweep"
+    latency = metrics.get('latency_model_ms')
+    if not isinstance(latency, dict) or latency.get('insert') != 0 or latency.get('cancel') != 0:
+        return 'maker latency sweep requires common base latency with zero extra insert/cancel delay'
+    return None
+
+
 def _run_cell(args: argparse.Namespace, latency_ms: float, out_dir: Path) -> None:
     """Run one fresh native replay at the given base latency. No cache, ever."""
     cmd = [
@@ -146,6 +168,8 @@ def _run_cell(args: argparse.Namespace, latency_ms: float, out_dir: Path) -> Non
         cmd += ["--capital", str(args.capital)]
     if args.leverage is not None:
         cmd += ["--leverage", str(args.leverage)]
+    # --latency-ms applies symmetrically; no extra insert/cancel delays.
+    cmd += _maker_cell_argv(args)
 
     print(f"[sweep] latency={latency_ms}ms -> {out_dir}", flush=True)
     # Inherit stdout/stderr so the operator sees backtester progress live.
@@ -233,7 +257,7 @@ def _fingerprint_mismatch(args: argparse.Namespace, latency_ms: float, m: dict[s
         if int(got_leverage) != int(args.leverage):
             return f"leverage={got_leverage!r} != requested {args.leverage}"
 
-    return None
+    return _maker_cell_mismatch(args, m)
 
 
 def _date_span(date_from: str, date_to: str) -> list[str]:
@@ -269,6 +293,7 @@ def _cell_view(latency_ms: float, m: dict[str, Any]) -> dict[str, Any]:
         "result_class": m.get("result_class"),
         "cache_source": m.get("cache_source"),
         "gate_status": m.get("gate_status"),
+        **maker_metrics(m),
     }
 
 
@@ -568,6 +593,9 @@ def main() -> int:
             print("ERROR: staged strategy YAML changed during the sweep; receipt not written.", file=sys.stderr)
             return 2
         m = _load_metrics(out_dir)
+        if mismatch := _maker_cell_mismatch(args, m):
+            print(f"ERROR: {mismatch}; receipt not written.", file=sys.stderr)
+            return 2
         if args.strategies_dir and m.get("strategy_yaml_sha256") != meta["strategy_yaml_sha256"]:
             print("ERROR: replay strategy digest mismatch; receipt not written.", file=sys.stderr)
             return 2

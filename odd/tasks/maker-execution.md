@@ -22,7 +22,7 @@ Let YAML strategies enter with a post-only LIMIT order (maker) instead of MARKET
 - T4. S6: post-only TP + maker/taker report. Route: gentle-ai-worker after T3. Commit: pending.
 - T5. S9: docs/ADR. Route: worker with T4 or separate. Commit: pending.
 - T6. Judgment Day (dual blind adversarial review) on the full diff; fix rounds. Route: judgment-day skill.
-- T7. Evaluate a real strategy (candidate 3867 variant B) market vs limit with cross and touch rules. Route: parent.
+- T7. Hecho: comparación con datos reales de la candidata 3867, variante B, en MARKET, maker `cross` y maker `touch`. Ver L22.
 
 ## Log
 
@@ -47,3 +47,16 @@ Let YAML strategies enter with a post-only LIMIT order (maker) instead of MARKET
 - L19. Seguimiento del verificador, T3/T4 (S5): la modificación pendiente guarda el total objetivo, no los leaves observados al calcularlo. Los fills entre el cálculo y la confirmación consumen ese total; para rearmar una pata cancelada se descuenta lo que ya llenó la orden anterior. El repro recibió 0,001 BTC de TP1 con un amend pendiente: corregido de 0,005/0,003 BTC a 0,004/0,004 BTC (TP1/TP2).
 - L20. `D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B -m pytest -p no:cacheprovider backend_nautilus/tests/test_limit_entry_replay.py -k 'growth_during_amend_then_partial_tp or split_on_equal_latency_stop_then_growth or thin_tp_at_latency_eof' --tb=short`: RED exit 1 (1 regresión, 2 controles aprobados), GREEN exit 0 (3 aprobados). Suite focalizada de L12: exit 0, 201 aprobados (82/34/55/6/19/3/1/1). Diferencial MARKET de L18 repetido contra `6177fa5e`: ambos exit 0, mismos streams y artefactos byte a byte; mismo SHA-256 agregado. Sin commits, builds ni replays reales.
 - L21. T3/T4 (S5): regresión en `dd9831fd`, sin cambios de producción; si la exposición crece durante la cancelación, TP1 o TP2 se rearma una sola vez. `D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B -m pytest -p no:cacheprovider backend_nautilus/tests/test_limit_entry_replay.py --tb=short` → exit 0, 56 aprobados, 130 advertencias.
+- L22. T7: comparación con datos reales de la candidata 3867, `long_trapped_longs_sell_flush_below_vwap`, variante B (TP1 0,8 %). Replay Nautilus `nautilus_trade_fill` con brackets nativos, del 2026-08-12 al 2026-10-26 con `--signal-start 2026-08-26`, capital de 1.000 USDT, apalancamiento 1×, nocional fijo de 250 USDT, comisión taker de 0,055 %, maker de 0,020 % y haircut por slippage de 0,010 % por lado. Sin datos de liquidaciones (76 de 76 días sin datos en las tres corridas). Variante maker: `execution: {entry_order: limit, entry_offset_bps: 2, entry_timeout_seconds: 300, tp_order: limit_post_only}`. MARKET en `afdcaaa8` (carril solo MARKET idéntico byte a byte hasta `dd9831fd` según los diferenciales); `cross` y `touch` en `dd9831fd` (worktree `.worktrees/maker-t7`).
+
+  | Corrida | Trades | PnL neto (USDT) | PnL con haircut (USDT) | Comisiones (USDT) | PF | WR (%) | Max DD (%) |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | MARKET | 22 | -0,6975 | -1,4861 | 3,9333 | 0,946 | 59,1 | 1,18 |
+  | maker `cross` | 21 | -0,8981 | -1,6360 | 2,3629 | 0,932 | 57,1 | 1,19 |
+  | maker `touch` | 21 | -0,8981 | -1,6360 | 2,3629 | 0,932 | 57,1 | 1,19 |
+
+  - `limit_entry` (`cross`): `submitted` 19, `filled` 15, `partially_filled` 7, `cancelled_on_timeout` 4, `post_only_rejected` 0, `ignored_signals_while_resting` 4. En `touch`, los mismos valores salvo `partially_filled`: 10.
+  - `limit_execution` (`cross`): 34 fills maker y 16 taker; comisiones de 0,969 USDT maker y 1,394 USDT taker; `tp_post_only_fallbacks`: 0. En `touch`: 35 fills maker, mismas comisiones. Por pata en `cross`: entradas y TP 100 % maker; SL y otras salidas (max hold, EOF) taker.
+  - Un `cross` anterior a `62afa97b`/`6177fa5e` dio los mismos números: las correcciones de EOF y del feed de cotizaciones no cambiaron este resultado.
+  - Maker redujo las comisiones alrededor de un 40 % (de 3,93 a 2,36 USDT), pero el PnL neto empeoró 0,20 USDT: cuatro señales vencieron sin fill y los fills parciales redujeron el tamaño de las operaciones ganadoras. `cross` y `touch` dieron el mismo PnL; el resultado no depende del supuesto optimista de `touch`. Para esta estrategia las comisiones no eran el problema principal y maker no la vuelve rentable. Es una estrategia y un período, no un veredicto general sobre maker. Próximo paso sugerido: evaluar maker solo en candidatas cuyo edge bruto en MARKET ya supere el costo maker de ida y vuelta.
+  - Artefactos: MARKET en `C:\Users\ADMINI~1\AppData\Local\Temp\2\gp8r8V9x\rtb-maker-t7-90yfjpqk\market`; maker en `C:\Users\ADMINI~1\AppData\Local\Temp\2\gp8r8V9x\rtb-maker-t7c-fdsvu98y\{cross,touch}`.

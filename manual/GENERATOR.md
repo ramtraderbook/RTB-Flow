@@ -21,6 +21,19 @@ contra datos históricos.
 | **AUTO** | Genera combinaciones automáticas de indicadores según restricciones | Descubrir estrategias nuevas que no habías pensado |
 | **MANUAL** | Backtestea un YAML que tú escribes directamente | Validar una idea específica antes de ponerla en producción |
 
+**Tipo de órdenes (AUTO y LLM):** en **Revisión previa**, elegí **MARKET (actual)**
+o **Maker (órdenes limit)**. Maker coloca una entrada LIMIT post-only a una
+distancia pasiva (por defecto 2 bps, rango 0–1000), cancela el remanente al
+vencer la espera (por defecto 300 segundos enteros) y permite elegir un TP
+`limit_post_only` (por defecto) o `limit`. La opción aplica a todos los YAML
+de la corrida y se conserva al guardarlos. En Cribado solo cuenta la actividad
+de señales: no hay fills ni PnL maker. Para validar resultados financieros,
+los finalistas necesitan Replay Nautilus fresco con regla de cruce
+(`--limit-fill-rule cross`). El bloque lo añade el Generator con los ajustes
+del operador; el contrato estructurado del LLM no cambia. El Replay no valida
+fills live ni autoriza el lanzamiento del YAML en mainnet.
+Ver [Ejecución de órdenes por corrida](../docs/LLM_GENERATOR.md#ejecución-de-órdenes-por-corrida).
+
 **Arquitectura general:**
 
 ```

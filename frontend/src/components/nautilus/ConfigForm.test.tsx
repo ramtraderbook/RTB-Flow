@@ -93,6 +93,30 @@ describe('ConfigForm — field relevance', () => {
   })
 })
 
+describe('ConfigForm — regla de fill maker', () => {
+  it('defaults to cross and submits touch when selected', () => {
+    const onRun = vi.fn()
+    render(<Harness initial={{ strategy: 'momentum_long' }} onRun={onRun} />)
+    const selector = screen.getByRole('combobox', { name: 'Regla de fill LIMIT' })
+    expect(selector).toHaveValue('cross')
+    expect(screen.getByRole('option', { name: 'Cruce (conservadora)' })).toBeInTheDocument()
+    expect(screen.getByText(/bloque execution.*solo gana con toque.*no es confiable/i)).toBeInTheDocument()
+    const run = screen.getByRole('button', { name: 'CORRER BACKTEST' })
+    fireEvent.click(run)
+    expect(onRun).toHaveBeenLastCalledWith(expect.objectContaining({ limit_fill_rule: 'cross' }))
+    fireEvent.change(selector, { target: { value: 'touch' } })
+    expect(screen.getByRole('option', { name: 'Toque (optimista)' })).toBeInTheDocument()
+    fireEvent.click(run)
+    expect(onRun).toHaveBeenLastCalledWith(expect.objectContaining({ limit_fill_rule: 'touch' }))
+  })
+
+  it('does not send a maker rule in compat or Cribado', () => {
+    const cfg = { ...DEFAULT_CONFIG, executionMode: 'compat_fixed_slippage' as const }
+    expect(buildRunRequest(cfg)).not.toHaveProperty('limit_fill_rule')
+    expect(buildRunRequest({ ...cfg, cacheMode: 'nautilus_native' })).not.toHaveProperty('limit_fill_rule')
+  })
+})
+
 describe('buildRunRequest — L2 authority projection', () => {
   it('passes only the explicit L2 triple instead of a saved strategy or inline YAML', () => {
     const request = buildRunRequest({
@@ -112,6 +136,7 @@ describe('buildRunRequest — L2 authority projection', () => {
     })
     expect(request.strategy).toBeUndefined()
     expect(request.yaml_content).toBeUndefined()
+    expect(request).not.toHaveProperty('limit_fill_rule')
   })
 })
 

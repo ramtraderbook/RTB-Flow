@@ -4,6 +4,7 @@ import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor, isLiquidated } from '../../utils/metricFormat'
 import { validateWithFreshReplay, failedReplayFilters } from '../../utils/freshReplayValidation'
 import HelpPopover from './HelpPopover'
+import { makerExecutionLabel } from './launch/ExecutionSection'
 import { rejectionCount, MIN_NOTIONAL_USDT } from './minNotional'
 import DetailPanel from './DetailPanel'
 import CandidateDetailPanel from './CandidateDetailPanel'
@@ -179,6 +180,7 @@ export default function ResultsTable() {
     expandedId,
     showAllResults,
     runType,
+    runHistory,
     selectedRunId,
     setSort,
     setExpanded,
@@ -189,6 +191,7 @@ export default function ResultsTable() {
   } = useGeneratorStore()
 
   const isManual = runType === 'manual'
+  const makerExecution = runType === 'auto' ? makerExecutionLabel(runHistory?.find(run => run.run_id === selectedRunId)?.execution) : null
 
   const [hoverRow, setHoverRow] = useState(null)
   const [savingId, setSavingId] = useState(null)
@@ -395,6 +398,7 @@ export default function ResultsTable() {
       <div style={S.header}>
         <div style={S.title}>
           Estrategias
+          {makerExecution && <small> · {makerExecution} · Cribado: solo señales</small>}
           {isManual ? (
             // Manual: mostrar total evaluadas, sin distinción passed/failed
             allResults.length > 0 && (
@@ -536,6 +540,9 @@ export default function ResultsTable() {
                 const screeningMuted = !partialEval && isScreening(s)
                 let fitness: any = s.fitness_json
                 if (typeof fitness === 'string') { try { fitness = JSON.parse(fitness) } catch { fitness = null } }
+                const screeningEvidence = fitness?.screening_evidence
+                const signalsOnly = screeningEvidence?.execution_ignored === 'maker'
+                const screeningMetricTitle = signalsOnly ? 'No medido: Cribado solo señales' : 'sin trades'
                 const approval = fitness?.replay_approval ?? s.replay_approval
                 const verdict = approval?.verdict === 'REJECTED' ? 'RECHAZADA' : approval?.verdict === 'APPROVED' ? 'APROBADA' : '—'
                 const reasons = failedReplayFilters(approval).join(' · ')
@@ -594,6 +601,7 @@ export default function ResultsTable() {
                       }}>
                         {s.strategy_name || '—'}
                       </span>
+                      {signalsOnly && <small>{screeningEvidence.entry_signal_count?.toLocaleString('es-AR') ?? '—'} señales · ejecución ignorada</small>}
                       {runType === 'auto' && (rejectionCount(s) ?? 0) > 0 && <span style={{ display: 'block', color: 'var(--color-warning)', whiteSpace: 'normal' }}>{rejectionCount(s)?.toLocaleString('es-AR')} entradas rechazadas por mínimo de {MIN_NOTIONAL_USDT} USDT</span>}
                       {s.result_class === 'SCREENING' && (
                         <span
@@ -667,13 +675,13 @@ export default function ResultsTable() {
                     </td>
 
                     {/* PF, WR and drawdown are undefined without trades. */}
-                    <td style={metricCell(pfColor(s.profit_factor))} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                    <td style={metricCell(pfColor(s.profit_factor))} title={isScreening(s) && noTrades ? screeningMetricTitle : metricTitle}>
                       {isScreening(s) && !noTrades ? fmtRatio(s.profit_factor) : '—'}
                     </td>
-                    <td style={metricCell(wrColor(s.win_rate))} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                    <td style={metricCell(wrColor(s.win_rate))} title={isScreening(s) && noTrades ? screeningMetricTitle : metricTitle}>
                       {isScreening(s) && !noTrades ? fmtPct(s.win_rate) : '—'}
                     </td>
-                    <td style={metricCell(ddColor(s.max_drawdown_pct))} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                    <td style={metricCell(ddColor(s.max_drawdown_pct))} title={isScreening(s) && noTrades ? screeningMetricTitle : metricTitle}>
                       {isScreening(s) && !noTrades ? fmtPct(s.max_drawdown_pct) : '—'}
                     </td>
 
@@ -683,12 +691,12 @@ export default function ResultsTable() {
                     </td>
 
                     {/* Ret/DD */}
-                    <td style={metricCell((s.ret_dd_ratio || 0) > 0 ? 'var(--color-text-secondary)' : 'var(--color-text-muted)')} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                    <td style={metricCell((s.ret_dd_ratio || 0) > 0 ? 'var(--color-text-secondary)' : 'var(--color-text-muted)')} title={isScreening(s) && noTrades ? screeningMetricTitle : metricTitle}>
                       {isScreening(s) && !noTrades ? `${s.ret_dd_ratio > 0 ? '+' : ''}${fmt(s.ret_dd_ratio)}` : '—'}
                     </td>
 
                     {/* Stag% */}
-                    <td style={metricCell((s.stagnation_pct || 0) < 30 ? 'var(--color-text)' : 'var(--color-warning)')} title={isScreening(s) && noTrades ? 'sin trades' : metricTitle}>
+                    <td style={metricCell((s.stagnation_pct || 0) < 30 ? 'var(--color-text)' : 'var(--color-warning)')} title={isScreening(s) && noTrades ? screeningMetricTitle : metricTitle}>
                       {isScreening(s) && !noTrades ? fmtPct(s.stagnation_pct) : '—'}
                     </td>
 

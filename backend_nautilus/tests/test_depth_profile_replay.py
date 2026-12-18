@@ -13,8 +13,8 @@ from backend_nautilus.tests.test_depth_provider_replay import _DAY, _run_cli
 from scripts import run_backtest_nautilus as cli
 
 
-# Long and short option spellings from the parser at 8b708cc4. Keep this
-# inventory frozen so additions cannot redefine which prefixes used to work.
+# Union of the pre-profile parser (8b708cc4) and PR #396's parser.
+# Freeze this inventory so later additions cannot redefine working prefixes.
 _BASE_OPTIONS = """
 -h --help --strategy --from --to --signal-start --mode --capital --leverage
 --slippage-pct --fees-pct --maker-fees-pct --symbol --data-dir --depth-provider
@@ -41,6 +41,9 @@ def test_every_existing_unique_abbreviation_preserves_its_destination(monkeypatc
         patch.setattr(argparse.ArgumentParser, "parse_args", capture)
         cli._parse_args([])
     parser, = parsers
+    assert {option for action in parser._actions for option in action.option_strings} == (
+        set(_BASE_OPTIONS) | {"--l2-depth-profile", "--l2-depth-levels"}
+    )
     errors = []
     for option in _BASE_OPTIONS:
         dest = _BASE_DEST_OVERRIDES.get(option, option.lstrip("-").replace("-", "_"))
@@ -98,6 +101,10 @@ def test_existing_provider_abbreviations_remain_full_depth(prefix, equals, capsy
     (["--l2-depth-profile", "live-like"], "--l2-depth-profile live-like requires --depth-provider"),
     (["--l2-depth-profile", "full", "--execution-mode", "nautilus_l2_fill"],
      "--l2-depth-profile is not supported with nautilus_l2_fill"),
+    (["--l2-depth-profile", "full", "--use-nautilus-cache", "--limit-fill-rule", "touch"],
+     "--l2-depth-profile requires a standalone Replay without cache, catalog, or parity report"),
+    (["--depth-provider", "live", "--use-nautilus-cache", "--limit-fill-rule", "touch"],
+     "--depth-provider requires a standalone raw-L2 Replay without cache, catalog, or parity report"),
     (["--l2-depth-levels", "1"], "--l2-depth-levels requires --l2-depth-profile live-like"),
     (["--l2-depth-profile", "full", "--l2-depth-levels", "2000"],
      "--l2-depth-levels requires --l2-depth-profile live-like"),

@@ -148,8 +148,8 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                     {**window, 'holding_bound_days': declaration['holding_bound_days'], 'points': [],
                      'cribado': cribado, 'train': {}, 'selection': None,
                      'selection_identities': selection_identities})
-            ordered = true_wfo.order_train(plan_points, cribado_metrics,
-                                           policy=bindings['shortlist_policy'], min_trades=bindings['min_trades'])
+            ordered, shortlist_reason = true_wfo.train_shortlist(
+                plan_points, cribado_metrics, policy=bindings['shortlist_policy'], min_trades=bindings['min_trades'])
             points = [by_id[p] for p in ordered]
             train = {}
             for point in points:
@@ -172,6 +172,8 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             fold = {**window, 'holding_bound_days': declaration['holding_bound_days'], 'points': points,
                     'cribado': cribado, 'train': train, 'selection': selection,
                     'selection_identities': selection_identities}
+            if shortlist_reason is not None:
+                fold['shortlist_reason'] = shortlist_reason
             if selection['verdict'] == 'INCONCLUSIVE':
                 if eligible:
                     raise ValueError(selection['reason'])

@@ -6,6 +6,10 @@ from pathlib import Path
 
 from backend_nautilus.analysis.optimization_grid import build_grid_plan
 from backend_nautilus.campaign.contracts import Verdict
+from backend_nautilus.campaign.maker_replay import (
+    MAKER_FIELDS, MAKER_SHORTLIST_REASON, cribado_activity_count, is_maker_screening,
+    maker_grid_shortlist, maker_metrics, maker_replay_argv,
+)
 
 
 def _number(value):
@@ -103,7 +107,7 @@ def validate_true_wfo(declaration, optimization, yaml_document=None):
 
 
 def _trades_pnl(metrics, *, cribado=False):
-    if not isinstance(metrics, dict):
+    if not isinstance(metrics, dict) or (cribado and is_maker_screening(metrics)):
         return None
     trades = metrics.get('total_trades')
     pnl = metrics.get('total_pnl_haircut', metrics.get('total_pnl') if cribado else None)
@@ -115,6 +119,15 @@ def _trades_pnl(metrics, *, cribado=False):
 def prefilter(cribado_metrics, min_trades):
     values = _trades_pnl(cribado_metrics, cribado=True)
     return bool(values is not None and values[0] >= min_trades and values[1] > 0)
+
+
+def cribado_point_evidence(metrics, min_trades):
+    if is_maker_screening(metrics):
+        return {'trades': None, 'pnl': None, 'kept': None,
+                'signal_count': cribado_activity_count(metrics)}
+    values = _trades_pnl(metrics, cribado=True)
+    return {'trades': values[0] if values else None, 'pnl': values[1] if values else None,
+            'kept': prefilter(metrics, min_trades)}
 
 
 SHORTLIST_POLICY = 'cribado-rank-v2'
@@ -216,7 +229,7 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
 
     try:
         config = validate_declaration(declaration)
-        plan, _ = build_grid_plan(yaml_bytes, config['parameters'], config['max_points'], load_strategy=load_strategy)
+        plan, files = build_grid_plan(yaml_bytes, config['parameters'], config['max_points'], load_strategy=load_strategy)
         # JD-A-110/116: callers pass the exact bytes they hash; verify those bytes only.
         artifact = json.loads(artifact_bytes if artifact_bytes is not None else Path(path).read_bytes())
         if not isinstance(artifact, dict) or artifact.get('status') != 'complete':
@@ -245,12 +258,17 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
             if not isinstance(metrics, dict) or (metrics.get('date_from'), metrics.get('date_to')) != tuple(is_window) or metrics.get('strategy_yaml_sha256') != point['yaml_sha256'] or metrics.get('execution_mode') != mode:
                 raise ValueError('metrics context mismatch')
             # JD-A-114: every point of a phase must share the same execution settings.
-            required = ('initial_capital', 'leverage', 'fees_pct', 'slippage_pct') + (
+            screening = mode == 'compat_fixed_slippage'
+            maker = bool(maker_replay_argv(files[point['point_id']]))
+            if screening and is_maker_screening(metrics) != maker:
+                raise ValueError('Cribado execution labeling differs from the strategy')
+            capital_key = 'capital' if screening and maker else 'initial_capital'
+            required = (capital_key, 'leverage', 'fees_pct', 'slippage_pct') + (
                 ('maker_fees_pct',) if mode == 'nautilus_trade_fill' else ())
             for key in required:
                 if not _number(metrics.get(key)):
                     raise ValueError(f'execution setting {key} missing')
-            current = tuple(metrics.get(key) for key in ('initial_capital', 'leverage', 'fees_pct', 'maker_fees_pct', 'slippage_pct'))
+            current = tuple(metrics.get(key) for key in (capital_key, 'leverage', 'fees_pct', 'maker_fees_pct', 'slippage_pct'))
             if settings.setdefault(mode, current) != current:
                 raise ValueError('execution settings differ across points')
             return metrics
@@ -260,20 +278,28 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
         for point in stored:
             entry = point.get('cribado')
             metrics = read_metrics(entry, point, 'compat_fixed_slippage')
-            values = _trades_pnl(metrics, cribado=True)
-            if config.get('shortlist_policy') == 'cribado-plateau-v1' and not complete_cribado(metrics, *is_window):
+            if (is_maker_screening(metrics) or config.get('shortlist_policy') == 'cribado-plateau-v1') and not complete_cribado(metrics, *is_window):
                 raise ValueError('incomplete or invalid cribado coverage')
             cribado_metrics[point['point_id']] = metrics
-            keep = prefilter(metrics, config['min_trades'])
-            if entry.get('trades') != (values[0] if values else None) or entry.get('pnl') != (values[1] if values else None) or entry.get('kept') is not keep:
+            evidence = cribado_point_evidence(metrics, config['min_trades'])
+            if entry.get('kept') is not evidence['kept'] or any(entry.get(k) != v for k, v in evidence.items()):
                 raise ValueError('cribado evaluation mismatch')
-            if keep:
-                kept[point['point_id']] = values[1]
+            if evidence['kept']:
+                kept[point['point_id']] = evidence['pnl']
         # JD-A-201: artifacts carry the shortlist policy that produced them; legacy
         # artifacts (no field) are re-derived with the rule they were written under.
         policy = artifact.get('shortlist_policy')
         declared_policy = config.get('shortlist_policy', SHORTLIST_POLICY)
-        if policy == 'cribado-plateau-v1' and declared_policy == policy:
+        maker_chosen = maker_grid_shortlist(plan['points'], cribado_metrics, config['shortlist_k'])
+        selection = {}
+        if maker_chosen is not None:
+            if policy != declared_policy or artifact.get('shortlist_reason') != MAKER_SHORTLIST_REASON or 'selection_diagnostics' in artifact:
+                raise ValueError('maker shortlist reason or policy mismatch')
+            chosen = maker_chosen
+            selection['shortlist_reason'] = MAKER_SHORTLIST_REASON
+        elif 'shortlist_reason' in artifact:
+            raise ValueError('unexpected shortlist reason')
+        elif policy == 'cribado-plateau-v1' and declared_policy == policy:
             from backend_nautilus.campaign.plateau import select_plateau
             diagnostics = select_plateau(plan['points'], cribado_metrics, config['shortlist_k'], config['min_trades'])
             if artifact.get('selection_diagnostics') != diagnostics:
@@ -301,12 +327,14 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
             dd = dd if _number(dd) else None
             if entry.get('trades') != (values[0] if values else None) or entry.get('pnl') != (values[1] if values else None) or entry.get('max_drawdown_abs') != dd or entry.get('objective') != score or entry.get('selectable') is not (score is not None):
                 raise ValueError('replay evaluation mismatch')
+            if {k: entry[k] for k in MAKER_FIELDS if k in entry} != maker_metrics(metrics):
+                raise ValueError('replay maker metrics mismatch')
             results[point['point_id']] = metrics
         selected_points = [p for p in plan['points'] if p['point_id'] in chosen]
         winner = select_winner(selected_points, results, config['min_trades'])
         result = verdict(selected_points, results, config['min_trades'])
         if artifact.get('winner') != winner or artifact.get('verdict') != result.value:
             raise ValueError('winner or verdict mismatch')
-        return result, {'shortlist': chosen, 'winner': winner, 'verdict': result.value}, None
+        return result, {'shortlist': chosen, 'winner': winner, 'verdict': result.value, **selection}, None
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
         return fail(f'optimization evidence invalid: {exc}')
