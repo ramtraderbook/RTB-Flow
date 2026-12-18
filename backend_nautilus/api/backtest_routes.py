@@ -48,7 +48,9 @@ from typing import Any, Callable, Literal, Optional
 import yaml as _yaml
 
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+from backend.recorder.depth_l2_providers import MAX_DEPTH_LEVELS, depth_profile_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +143,7 @@ class _BacktestRun:
         cache_mode: str = "none",
         cache_dir: Optional[str] = None,
         depth_provider: dict[str, str] | None = None,
+        depth_profile: dict | None = None,
     ):
         self.run_id = run_id
         self.strategy = strategy
@@ -158,6 +161,7 @@ class _BacktestRun:
         self.cache_mode = cache_mode
         self.cache_dir = cache_dir
         self.depth_provider = depth_provider
+        self.depth_profile = depth_profile
 
         self.status = "queued"
         self.progress_pct: float = 0.0
@@ -222,6 +226,8 @@ class _BacktestRun:
         }
         if self.depth_provider is not None:
             out["depth_provider"] = self.depth_provider
+        if self.depth_profile:
+            out.update(self.depth_profile)
         return out
 
 
@@ -877,6 +883,8 @@ class RunBody(BaseModel):
     execution_mode: str = "nautilus_trade_fill"
     planner_mode: str = "warn"
     depth_provider: Literal["live", "cryptohftdata"] | None = None
+    depth_profile: Literal["full", "live-like"] | None = None
+    depth_levels: int | None = Field(default=None, strict=True, ge=1, le=MAX_DEPTH_LEVELS)
     max_ticks: Optional[int] = None
     cache_mode: Literal["none", "nautilus_native", "legacy"] = "none"
     cache_dir: Optional[str] = None
@@ -962,6 +970,10 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     run_id and status=running. Poll /runs/{run_id}/status for progress.
     """
     is_l2 = body.execution_mode == "nautilus_l2_fill"
+    if body.depth_levels is not None and body.depth_profile != "live-like":
+        raise HTTPException(status_code=400, detail="depth_levels requires depth_profile live-like")
+    if body.depth_profile == "live-like" and body.depth_provider is None:
+        raise HTTPException(status_code=400, detail="depth_profile live-like requires depth_provider")
     if body.depth_provider is not None and (
         is_l2 or body.cache_mode != "none" or body.use_indicator_cache or body.parity_report
         or body.generator_association is not None or body.expected_binding is not None
@@ -970,6 +982,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             status_code=400,
             detail="depth_provider requires a standalone raw-L2 Replay without cache or parity report",
         )
+    if is_l2 and body.depth_profile is not None:
+        raise HTTPException(status_code=400, detail="depth_profile is not supported with nautilus_l2_fill")
     tracking_context = None
     if body.signal_start is not None and (is_l2 or body.cache_mode != "none" or body.generator_association is not None):
         raise HTTPException(status_code=422, detail="signal_start solo está disponible para Fresh Replay sin asociación de Generator")
@@ -1259,6 +1273,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         cache_mode=resolved_cache_mode,
         cache_dir=resolved_cache_dir,
         depth_provider=depth_provider,
+        depth_profile=depth_profile_metadata(body.depth_profile, body.depth_levels),
     )
     run.maker_fees_pct = body.maker_fees_pct
     run.expected_binding = body.expected_binding
@@ -1395,6 +1410,10 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             ]
             if body.depth_provider is not None:
                 cmd.extend(["--depth-provider", body.depth_provider])
+            if body.depth_profile is not None:
+                cmd.extend(["--depth-profile", body.depth_profile])
+            if body.depth_levels is not None:
+                cmd.extend(["--depth-levels", str(body.depth_levels)])
             if body.signal_start is not None:
                 cmd.extend(["--signal-start", body.signal_start])
             if body.max_ticks is not None:

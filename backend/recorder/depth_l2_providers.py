@@ -7,6 +7,23 @@ _REPO_ROOT = Path(__file__).absolute().parents[2]
 _HISTORY_RELATIVE = Path("results/data-recovery/historical/cryptohftdata")
 _RAW_RELATIVE = Path("btcusdt/depth_l2_raw")
 PROVIDER_LABELS = ("live", "cryptohftdata")
+DEPTH_PROFILES = ("full", "live-like")
+DEFAULT_DEPTH_LEVELS = 2_000
+MAX_DEPTH_LEVELS = 100_000
+LIVE_LIKE_DEPTH_LABEL = "depth live-like top-N (approximation)"
+
+
+def depth_profile_metadata(profile: str | None, levels: int | None) -> dict:
+    """Describe explicit selections only; omission preserves existing artifacts."""
+    if profile is None:
+        return {}
+    if profile == "full":
+        return {"depth_profile": profile, "depth_levels": None}
+    return {
+        "depth_profile": profile,
+        "depth_levels": DEFAULT_DEPTH_LEVELS if levels is None else levels,
+        "depth_profile_label": LIVE_LIKE_DEPTH_LABEL,
+    }
 
 
 def _roots() -> dict[str, Path]:

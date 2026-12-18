@@ -45,7 +45,12 @@ import logging
 import math
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from itertools import islice
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -124,6 +129,21 @@ def _empty_book_result(ts: int, checkpoint_ts: int | None = -1, gap: bool = Fals
     return {"bids": {}, "asks": {}, "ts": int(ts), "gap": gap, "checkpoint_ts": checkpoint_ts}
 
 
+# Only Replay opts in. Bind to the resolved provider root; no process env,
+# heatmap grid changes, or leakage to concurrent callers or later runs.
+_REPLAY_DEPTH: ContextVar[tuple[Path, int] | None] = ContextVar("replay_depth", default=None)
+
+
+@contextmanager
+def replay_depth_projection(root: str | Path, levels: int) -> Iterator[None]:
+    """Project point snapshots from this provider while constructing Replay readers."""
+    token = _REPLAY_DEPTH.set((Path(root).resolve(), levels))
+    try:
+        yield
+    finally:
+        _REPLAY_DEPTH.reset(token)
+
+
 class _SortedBookSide:
     """Keep price-ordered blocks so a new level only requires a local sort."""
 
@@ -163,19 +183,40 @@ class _SortedBookSide:
         if self._blocks is not None and price == price:
             self._blocks[bisect.bisect_right(self._starts, price)].pop(price, default)
 
-    def snapshot(self) -> dict[float, float]:
+    def snapshot(self, limit: int | None = None) -> dict[float, float]:
         blocks = self._blocks
         if blocks is None:
-            return {k: self._levels[k] for k in sorted(self._levels, reverse=self._reverse)}
-        for index in self._dirty:
-            block = blocks[index]
-            blocks[index] = {k: block[k] for k in sorted(block, reverse=self._reverse)}
-        self._dirty.clear()
-        # Merge whole dicts rather than sorting and hashing every level again.
+            keys = sorted(self._levels, reverse=self._reverse)
+            return {k: self._levels[k] for k in (keys if limit is None else keys[:limit])}
         result: dict[float, float] = {}
-        for block in (reversed(blocks) if self._reverse else blocks):
-            result.update(block)
+        if limit is None:
+            for index in self._dirty:
+                self._sort_block(blocks, index)
+            self._dirty.clear()
+            for block in (reversed(blocks) if self._reverse else blocks):
+                result.update(block)
+            return result
+
+        # Keep the full state for diffs: removing a near-touch level can expose
+        # a previously hidden price. Only visit/sort blocks needed for output.
+        indices = range(len(blocks))
+        for index in (reversed(indices) if self._reverse else indices):
+            if index in self._dirty:
+                self._sort_block(blocks, index)
+                self._dirty.remove(index)
+            block = blocks[index]
+            remaining = limit - len(result)
+            if remaining >= len(block):
+                result.update(block)
+            else:
+                result.update(islice(block.items(), remaining))
+            if len(result) == limit:
+                break
         return result
+
+    def _sort_block(self, blocks: list[dict[float, float]], index: int) -> None:
+        block = blocks[index]
+        blocks[index] = {k: block[k] for k in sorted(block, reverse=self._reverse)}
 
 
 class _PointWalk:
@@ -206,6 +247,10 @@ class DepthL2Reconstructor:
     def __init__(self, data_dir: str = "data", symbol: str = "btcusdt") -> None:
         self._data_dir = data_dir
         self._symbol = symbol.lower()
+        projection = _REPLAY_DEPTH.get()
+        self._point_limit = (
+            projection[1] if projection is not None and Path(data_dir).resolve() == projection[0] else None
+        )
         # diffs: list de dicts {ts, U, u, pu, bids:[(p,q)...], asks:[(p,q)...]}
         # ordenados ascendente por (ts, u).
         self._diffs: list[dict] = []
@@ -586,8 +631,8 @@ class DepthL2Reconstructor:
             walk.prev_u = d["u"]
 
         result = {
-            "bids": walk.bids.snapshot(),
-            "asks": walk.asks.snapshot(),
+            "bids": walk.bids.snapshot(self._point_limit),
+            "asks": walk.asks.snapshot(self._point_limit),
             "ts": target_ts_ms,
             "gap": walk.gap,
             "checkpoint_ts": int(cp["ts"]),

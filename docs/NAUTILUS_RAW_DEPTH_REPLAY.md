@@ -61,6 +61,25 @@ must resolve outside the historical provider root and
 Omitting the selector leaves output handling unchanged. The selector does not
 configure the recorder or its purge.
 
+## Optional live-like depth profile
+
+For a standalone raw-L2 Replay, add `--depth-profile live-like` to an explicit
+`--depth-provider`. It keeps the best bids and asks nearest the touch in each
+snapshot, before conversion and delivery to raw-L2 actors. Set the cap per
+side with `--depth-levels N` (1–100000; default 2000). Gaps, missing seeds, and
+reference boundaries are unchanged. The heatmap is unaffected.
+
+This approximates the depth available in live RTB-Flow; it is **not live
+equivalence or fidelity certification**. Levels can enter or leave the
+top-N window as the touch moves, even when their exchange quantity did
+not change. This profile does not apply to the manifest-bound
+`nautilus_l2_fill` lane. Live-like runs are marked
+`depth live-like top-N (approximation)`, `WARNING`, and `EXPERIMENTAL`, and
+cannot be promoted. The CryptoHFTData uncertified label still applies. Lab
+accepts `depth_profile` and `depth_levels` on the same Replay endpoint.
+The default is `full` (no clipping); omitting the profile preserves the
+existing output and argv.
+
 ## Reference replacements are not market withdrawals
 
 `RawL2Snapshot.reseed` is optional metadata (default `False`), separate from

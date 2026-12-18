@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -313,7 +314,9 @@ class _SingleDepthProvider(argparse.Action):
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments. Accepts optional argv for test injection."""
-    from backend.recorder.depth_l2_providers import PROVIDER_LABELS
+    from backend.recorder.depth_l2_providers import (
+        DEFAULT_DEPTH_LEVELS, DEPTH_PROFILES, MAX_DEPTH_LEVELS, PROVIDER_LABELS,
+    )
 
     parser = argparse.ArgumentParser(
         description="RTB-Flow v1.0 — Nautilus Backtester (precise mode, single-strategy)",
@@ -400,6 +403,15 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Select once: raw-L2 source for standalone BTCUSDT Replay only. Omit to keep the live/default "
              "source under --data-dir. Explicit live uses <project_root>/data; "
              "cryptohftdata is separate research history (fidelity not certified).",
+    )
+    parser.add_argument(
+        "--depth-profile", choices=DEPTH_PROFILES, action=_SingleDepthProvider,
+        help="Raw-L2 book depth (default: full; not used by nautilus_l2_fill). "
+             "live-like is an approximation and requires --depth-provider.",
+    )
+    parser.add_argument(
+        "--depth-levels", type=int, action=_SingleDepthProvider,
+        help=f"Levels per side for live-like only (1..{MAX_DEPTH_LEVELS}; default: {DEFAULT_DEPTH_LEVELS}).",
     )
     parser.add_argument(
         "--data-quality-report", default=None,
@@ -607,6 +619,15 @@ NOTE: Must be run with .venv-nautilus Python:
     )
 
     args = parser.parse_args(argv)
+    if args.depth_levels is not None and args.depth_profile != "live-like":
+        parser.error("--depth-levels requires --depth-profile live-like")
+    if args.depth_profile == "live-like":
+        if args.depth_provider is None:
+            parser.error("--depth-profile live-like requires --depth-provider")
+        if args.depth_levels is None:
+            args.depth_levels = DEFAULT_DEPTH_LEVELS
+        if not 1 <= args.depth_levels <= MAX_DEPTH_LEVELS:
+            parser.error(f"--depth-levels must be between 1 and {MAX_DEPTH_LEVELS}")
     if args.depth_provider is not None and (
         args.info or args.use_nautilus_cache or args.use_catalog or args.parity_report
         or args.execution_mode == "nautilus_l2_fill"
@@ -614,6 +635,10 @@ NOTE: Must be run with .venv-nautilus Python:
         parser.error("--depth-provider requires a standalone raw-L2 Replay without cache, catalog, or parity report")
     if args.depth_provider is not None and args.symbol != "btcusdt":
         parser.error("--depth-provider is only supported for --symbol btcusdt")
+    if args.depth_profile is not None and args.execution_mode == "nautilus_l2_fill":
+        parser.error("--depth-profile is not supported with nautilus_l2_fill")
+    args.depth_profile_explicit = args.depth_profile is not None
+    args.depth_profile = args.depth_profile or "full"
     if args.signal_start is not None:
         if args.use_nautilus_cache:
             parser.error("--signal-start no es compatible con --use-nautilus-cache")
@@ -1662,6 +1687,7 @@ def _build_report_text(
         f"Execution:  {execution_mode}",
         *([f"Depth provider: {_depth_provider_description(depth_provider)} "
            f"({depth_provider['root']})"] if depth_provider else []),
+        *([_describe_depth_profile(m)] if "depth_profile" in m else []),
         *([f"Limit fills: {m['limit_fill_rule']}"] if "limit_fill_rule" in m else []),
         f"Capital:    ${capital:,.2f} USDT | Leverage: {leverage}x",
         f"Fees:       Taker {fees_pct:.3f}%"
@@ -2992,6 +3018,15 @@ def _depth_provider_description(provenance: dict[str, str]) -> str:
     return "live (native)"
 
 
+def _describe_depth_profile(metadata: dict) -> str:
+    if metadata["depth_profile"] == "full":
+        return "Depth profile: full (all levels)"
+    return (
+        f"Depth profile: live-like ({metadata['depth_levels']} levels per side) "
+        f"· {metadata['depth_profile_label']}"
+    )
+
+
 def main() -> None:
     # Force UTF-8 stdout/stderr so summary glyphs (e.g. the warning sign in the
     # non-VALIDATED validation line) don't crash the run on cp1252 consoles (Windows).
@@ -3003,6 +3038,18 @@ def main() -> None:
             pass
 
     args = parse_args()
+    with ExitStack() as replay_scope:
+        _run(args, replay_scope)
+
+
+def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
+    from backend.recorder.depth_l2_providers import depth_profile_metadata
+
+    depth_metadata = depth_profile_metadata(
+        args.depth_profile if getattr(args, "depth_profile_explicit", False) else None,
+        getattr(args, "depth_levels", None),
+    )
+    live_like = depth_metadata.get("depth_profile") == "live-like"
     provider_label = getattr(args, "depth_provider", None)
     if provider_label is not None and getattr(args, "output", None):
         _check_replay_output(args.output)
@@ -3300,6 +3347,11 @@ def main() -> None:
         raw_l2_data_dir = str(root)
         if depth_provider["fidelity"] == "uncertified":
             print(f"WARNING: {_depth_provider_description(depth_provider)}", file=sys.stderr)
+        if live_like:
+            from backend.recorder.depth_l2_reconstructor import replay_depth_projection
+
+            replay_scope.enter_context(replay_depth_projection(root, depth_metadata["depth_levels"]))
+            print(f"WARNING: {_describe_depth_profile(depth_metadata)}; not promotion evidence.", file=sys.stderr)
 
     # ── Validate dates ─────────────────────────────────────────────────────────
     days = _date_range_ms(args.date_from, args.date_to)
@@ -3535,6 +3587,7 @@ def main() -> None:
         metrics["validation_status"] = plan.validation_status
         metrics["is_promotable"] = plan.is_promotable
         metrics["execution_mode"] = config.execution_mode
+        metrics.update(depth_metadata)
         cache_stats = dict(metrics.get("cache_stats") or {})
         cache_stats["elapsed_s"] = round(elapsed, 1)
         cache_stats["fidelity"] = "nautilus_actors"
@@ -3579,6 +3632,8 @@ def main() -> None:
         print(f"  Strategy:      {args.strategy}")
         print(f"  Period:        {args.date_from} -> {args.date_to}")
         print(f"  Execution:     {config.execution_mode}")
+        if depth_metadata:
+            print(f"  {_describe_depth_profile(depth_metadata)}")
         print(f"  Speed:         {days_n} days in {elapsed:.1f}s ({elapsed/days_n:.1f}s/day)")
         if _days_missing_list:
             print(
@@ -4204,13 +4259,15 @@ def main() -> None:
     )
     metrics["indicator_coverage"] = coverage
     uncertified_depth = depth_provider is not None and depth_provider["fidelity"] == "uncertified"
-    metrics["validation_status"] = "WARNING" if uncertified_depth else plan.validation_status
+    depth_warning = uncertified_depth or live_like
+    metrics["validation_status"] = "WARNING" if depth_warning else plan.validation_status
     metrics["historical_feed_coverage"] = _historical_feed_coverage
     metrics["historical_feed_coverage_validation_status"] = _coverage_validation
     metrics["liquidations_required"] = _liquidations_required
-    is_promotable = plan.is_promotable if not uncertified_depth else False
+    is_promotable = plan.is_promotable if not depth_warning else False
     if depth_provider is not None:
         metrics["depth_provider"] = depth_provider
+    metrics.update(depth_metadata)
     metrics["is_promotable"] = is_promotable
     # FIX #2: honest coverage — requested vs. actually replayed days.
     metrics["days_requested"] = _days_requested_total
@@ -4229,11 +4286,13 @@ def main() -> None:
         used_cache=False,
         cache_source="none",
         gate_status=native_gate_status,
-        validation_status="WARNING" if uncertified_depth else _coverage_validation,
+        validation_status="WARNING" if depth_warning else _coverage_validation,
         days_missing=_days_missing_list,
         max_ticks=args.max_ticks,
         is_promotable=is_promotable,
     )
+    if live_like:
+        metrics["result_class"] = RESULT_EXPERIMENTAL
     # Structural parity divergence overrides the classification to BLOCKED.
     # _annotate_result_class runs first (normal classification), then this
     # guard demotes any VALIDATED label when parity has failed — applied AFTER
@@ -4290,6 +4349,7 @@ def main() -> None:
         )
         if depth_provider is not None:
             evidence["depth_provider"] = depth_provider
+        evidence.update(depth_metadata)
         write_execution_evidence(out_dir, evidence)
     except Exception as exc:
         logger.warning("Could not write execution evidence: %s", exc)
@@ -4305,6 +4365,8 @@ def main() -> None:
     print(f"  Execution:     {config.execution_mode}")
     if depth_provider is not None:
         print(f"  Depth provider: {_depth_provider_description(depth_provider)}")
+    if depth_metadata:
+        print(f"  {_describe_depth_profile(depth_metadata)}")
     if _days_missing_list:
         print(
             f"  Coverage:      {_days_covered_count}/{_days_requested_total} day(s) "

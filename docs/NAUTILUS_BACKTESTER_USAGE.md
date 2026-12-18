@@ -280,6 +280,8 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--symbol` | `btcusdt` | Symbol in lowercase |
 | `--data-dir PATH` | `data/` | Historical data root directory |
 | `--depth-provider {live,cryptohftdata}` | Omitted: existing source under `--data-dir` | Explicit raw-L2 source for standalone Replay only |
+| `--depth-profile {full,live-like}` | `full` | `live-like` requires an explicit `--depth-provider`; not supported with `nautilus_l2_fill` |
+| `--depth-levels N` | 2000 with `live-like` | Keep at most N levels per side (1–100000); invalid outside `live-like` |
 | `--strategies-dir PATH` | `backend/signals/strategies/` | YAML strategies directory |
 | `--output DIR` | `results/nautilus_<ts>_<strat>/` | Output directory |
 | `--verbose` / `-v` | Off | Enable detailed logging and progress |
@@ -551,6 +553,18 @@ Other locations (such as `data/replay-results`) are allowed. Omitting the
 selector preserves existing output handling.
 See [raw-L2 Replay](NAUTILUS_RAW_DEPTH_REPLAY.md#select-the-separate-cryptohftdata-history)
 for the example and scope.
+
+#### Optional live-like depth
+
+On raw-L2 Replay, add `--depth-profile live-like --depth-levels 2000`
+(Lab: `"depth_profile": "live-like", "depth_levels": 2000`) with an explicit
+depth provider. The cap applies to each side, retaining levels nearest the
+touch before raw-L2 actors see the book. This approximates live depth; it is
+not live-equivalent. Results and Lab run metadata show
+`depth live-like top-N (approximation)`, alongside any CryptoHFTData
+uncertified label. Live-like results stay `WARNING` / `EXPERIMENTAL` and
+non-promotable. The default `full` leaves the book and existing artifacts
+unchanged when the flags are omitted.
 
 ## Output Files
 

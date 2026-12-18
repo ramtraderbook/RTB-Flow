@@ -175,8 +175,24 @@ def test_run_launches_subprocess_and_returns_run_id(client, tmp_path):
         assert data["strategy"] == "momentum_long"
 
 
-@pytest.mark.parametrize("label", [None, "live", "cryptohftdata", "other"])
-def test_depth_provider_projection(client, tmp_path, label, monkeypatch):
+@pytest.mark.parametrize(("label", "profile", "levels", "code", "detail"), [
+    (None, None, None, 200, None),
+    ("live", None, None, 200, None),
+    ("cryptohftdata", None, None, 200, None),
+    ("other", None, None, 422, "depth_provider"),
+    (None, "full", None, 200, None),
+    (None, "full", None, 400, "depth_profile is not supported with nautilus_l2_fill"),
+    ("cryptohftdata", "live-like", None, 200, None),
+    ("live", "live-like", 1, 200, None),
+    ("live", "live-like", 100000, 200, None),
+    (None, "live-like", None, 400, "depth_profile live-like requires depth_provider"),
+    ("live", "full", 2, 400, "depth_levels requires depth_profile live-like"),
+    ("live", "live-like", 0, 422, "depth_levels"),
+    ("live", "live-like", 100001, 422, "depth_levels"),
+    ("live", "live-like", True, 422, "depth_levels"),
+    ("live", "other", None, 422, "depth_profile"),
+])
+def test_depth_provider_projection(client, tmp_path, monkeypatch, label, profile, levels, code, detail):
     from backend.recorder import depth_l2_providers
     import backend_nautilus.api.backtest_routes as routes_mod
 
@@ -191,7 +207,12 @@ def test_depth_provider_projection(client, tmp_path, label, monkeypatch):
     mock_proc = MagicMock(pid=22422)
     mock_proc.poll.return_value = None
     data_dir = tmp_path / "aggTrades-root"
-    body = _valid_run_body(**({"depth_provider": label} if label is not None else {}))
+    body = _valid_run_body(**{
+        key: value for key, value in dict(depth_provider=label, depth_profile=profile, depth_levels=levels).items()
+        if value is not None
+    })
+    if detail == "depth_profile is not supported with nautilus_l2_fill":
+        body["execution_mode"] = "nautilus_l2_fill"
     with (
         patch.object(routes_mod, "_strategy_exists", return_value=True),
         patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
@@ -202,13 +223,15 @@ def test_depth_provider_projection(client, tmp_path, label, monkeypatch):
     ):
         resp = client.post(f"{_BASE}/run", json=body)
 
-    if label == "other":
-        assert resp.status_code == 422
-        assert resp.json()["detail"][0]["loc"] == ["body", "depth_provider"]
+    assert resp.status_code == code, resp.text
+    if code != 200:
+        if code == 422:
+            assert resp.json()["detail"][0]["loc"] == ["body", detail]
+        else:
+            assert resp.json()["detail"] == detail
         popen.assert_not_called()
         assert list(output.iterdir()) == []
         return
-    assert resp.status_code == 200, resp.text
     cmd = popen.call_args.args[0]
     assert cmd[cmd.index("--data-dir") + 1] == str(data_dir)
     launch = resp.json()
@@ -225,6 +248,20 @@ def test_depth_provider_projection(client, tmp_path, label, monkeypatch):
         expected = {"provider": label, "root": str(roots[label].resolve()),
                     "fidelity": "uncertified" if label == "cryptohftdata" else "native"}
         assert all(payload["depth_provider"] == expected for payload in payloads)
+
+    for flag, value in (("--depth-profile", profile), ("--depth-levels", levels)):
+        if value is None:
+            assert flag not in cmd
+        else:
+            assert cmd[cmd.index(flag) + 1] == str(value)
+    for payload in payloads:
+        if profile is None:
+            assert "depth_profile" not in payload and "depth_levels" not in payload
+        else:
+            assert payload["depth_profile"] == profile
+            assert payload["depth_levels"] == ((levels or 2000) if profile == "live-like" else None)
+        if profile == "live-like":
+            assert payload["depth_profile_label"] == "depth live-like top-N (approximation)"
 
 
 def test_status_after_launch(client, tmp_path):
