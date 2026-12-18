@@ -19,9 +19,7 @@ from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.metrics import BacktestMetrics
 from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument
 from backend_nautilus.registry.adapter import RegistryAdapter
-from backend_nautilus.signals.execution_config import (
-    ExecutionConfig, MakerExecutionUnsupportedError,
-)
+from backend_nautilus.signals.execution_config import ExecutionConfig
 from backend_nautilus.signals.exit_manager import ExitConfig, ExitManager
 from backend_nautilus.signals.models import Signal, SignalType
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
@@ -149,8 +147,8 @@ def _run(tape, *, short=False, market=False, brackets=True, offset=10., evaluati
                 data.append(Bar(_BAR, px, px, px, px, quote_size, ts, ts))
         if cli_eof or rule is not None:
             ticks = [tick for tick in data if isinstance(tick, TradeTick)]
-            _add_replay_trade_batch(engine, instrument, ticks, feed_bracket_quotes=brackets,
-                                    maker_strategy=probe if rule is not None and brackets else None)
+            _add_replay_trade_batch(engine, instrument, ticks, feed_bracket_quotes=brackets or rule is not None,
+                                    maker_strategy=probe if rule is not None else None)
             bars = [bar for bar in data if isinstance(bar, Bar)]
             if bars:
                 engine.add_data(bars, sort=False)
@@ -293,16 +291,73 @@ def test_native_trailing_ignores_pre_entry_bar_extreme():
     assert row['exit_fill_time_ms'] == _START // 1_000_000 + 4000
 
 
-def test_legacy_replay_refuses_maker_with_pre_entry_bar_extreme():
-    with pytest.raises(MakerExecutionUnsupportedError, match='requires native bracket exits'):
-        _run(_PRE_ENTRY_EXTREME_TAPE, brackets=False, legacy_exit=3, probe_type=_PreEntryExtremeProbe)
+@pytest.mark.parametrize('short', [False, True])
+@pytest.mark.parametrize('breach_after_fill', [False, True])
+def test_legacy_replay_uses_only_post_fill_bar_extremes(short, breach_after_fill):
+    class EntryBar(_Probe):
+        def on_bar(self, bar):
+            high, low = (52000., 48900.)
+            super().on_bar(Bar(bar.bar_type, Price.from_str('50000.0'),
+                               Price.from_str(f'{high:.1f}'), Price.from_str(f'{low:.1f}'),
+                               bar.close, bar.volume, bar.ts_event, bar.ts_init))
+
+    pre_tp, cross, post_stop = (48900., 50051., 52000.) if short else (52000., 49949., 48900.)
+    # Submit only after the pre-fill extremes: otherwise the pre-fill stop
+    # observation would itself cross the resting entry.
+    tape = [(0, pre_tp, 1.), (1, post_stop, 1.), (2, 50000., 1.), (3, cross, .010),
+            (4, post_stop if breach_after_fill else 50000., 1.),
+            (5, 50000., 1.), (6, 50000., 1.)]
+    r = _run(tape, short=short, brackets=False, evaluations=(2,), legacy_exit=5,
+             probe_type=EntryBar, cli_eof=True)
+    row, = r.rows
+    assert row['exit_reason'] == ('stop_loss' if breach_after_fill else 'END_OF_DATA')
+    assert r.net == 0.
+    assert 'stop_loss' not in r.orders  # No native STOP_MARKET in this lane.
+    if breach_after_fill:
+        assert row['exit_time'] >= _START + 5_000_000_000
+    else:
+        assert row['exit_source'] == 'native_end_of_data_synthetic'
+        assert row['pnl_net'] is None
+        assert r.metrics['total_pnl'] == 0.
 
 
-def test_legacy_replay_refuses_maker_with_stale_trade_only_quote():
-    tape = [(0, 50000, 1), (1, 49949, .003), (2, 49960, .5),
-            (3, 49970, .5), (6, 51010, 1), (7, 51010, 1)]
-    with pytest.raises(MakerExecutionUnsupportedError, match='requires native bracket exits'):
-        _run(tape, brackets=False, legacy_exit=6)
+@pytest.mark.parametrize('favorable_tick_after_fill', [False, True])
+def test_legacy_maker_trailing_uses_post_fill_watermark(favorable_tick_after_fill):
+    class Trailing(_Probe):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.tp = 53000.
+
+        def on_bar(self, bar):
+            super().on_bar(Bar(bar.bar_type, Price.from_str('51200.0'), Price.from_str('51200.0'),
+                               Price.from_str('49890.0'), bar.close, bar.volume, bar.ts_event, bar.ts_init))
+
+        def _load_exit_config(self, strategy):
+            return ExitConfig(trailing_enabled=True, trailing_type='breakeven', trailing_activation_rr=1.)
+
+    tape = [(0, 51200., 1.), (1, 50000., 1.), (2, 49949., .010),
+            (3, 51200. if favorable_tick_after_fill else 50000., 1.),
+            (4, 49890., 1.), (5, 49890., 1.)]
+    r = _run(tape, brackets=False, evaluations=(1,), legacy_exit=4, probe_type=Trailing, cli_eof=True)
+    row, = r.rows
+    assert row['exit_reason'] == ('trailing_stop' if favorable_tick_after_fill else 'END_OF_DATA')
+    assert r.net == 0.
+
+
+@pytest.mark.parametrize('rule,entry_second', [('cross', 2), ('touch', 1)])
+def test_legacy_replay_does_not_fill_remainder_on_off_limit_trades(rule, entry_second):
+    tape = [(0, 50000, 1), (1, 49950, .003), (2, 49949, .003),
+            (3, 49960, .5), (4, 49970, .5), (6, 51010, 1), (7, 51010, 1)]
+    if rule == 'touch':
+        tape[2] = (2, 49960, .5)
+    r = _run(tape, brackets=False, legacy_exit=6, cli_eof=True, limit_fill_rule=rule)
+    assert r.orders['entry'] == [('CANCELED', .01, .003, False, True, 'GTC')]
+    assert r.snapshots[1][1:3] == ((1, 1) if rule == 'touch' else (0, 0))
+    assert r.metrics['limit_entry']['cancelled_on_timeout'] == 1
+    row, = r.rows
+    assert row['entry_time'] == _START + entry_second * 1_000_000_000
+    assert row['exit_reason'] == 'take_profit_1'
+    assert r.net == 0.
 
 
 @pytest.mark.parametrize('off_limit_second,off_limit_price', [(2, 49960), (2, 50000), (1, 49960)])
@@ -690,11 +745,6 @@ def test_limit_entry_price_out_of_range(maker_warnings, short, price, rounded):
     assert maker_warnings() == [
         f'[maker][s] LIMIT entry rejected: tick-rounded price {rounded} is outside the instrument price range'
     ]
-
-
-def test_strategy_refuses_post_only_tp_without_native_brackets():
-    with pytest.raises(MakerExecutionUnsupportedError, match='requires native bracket exits'):
-        _run([(0, 50000., 1.)], market=True, tp_post_only=True, brackets=False)
 
 
 def test_growth_during_amend_then_partial_tp():

@@ -524,7 +524,7 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Opt OUT of native intrabar bracket exits; use the legacy 5m bar-close "
              "SL/TP heuristic (low->high->close) instead. Escape hatch for the "
              "ADR-0009 default flip (deprecated, one-release removal window). "
-             "Only affects nautilus_trade_fill. Incompatible with maker execution. "
+             "Only affects nautilus_trade_fill. Maker post-only TP still rests intrabar. "
              "Never touches the Cribado cache.",
     )
     parser.add_argument(
@@ -3107,18 +3107,6 @@ def main() -> None:
             )
             sys.exit(2)
 
-    if args.legacy_bar_exits:
-        from backend_nautilus.signals.execution_config import (
-            MakerExecutionUnsupportedError,
-            require_native_brackets_for_maker_execution,
-        )
-
-        try:
-            require_native_brackets_for_maker_execution(strategies_for_plan.values())
-        except MakerExecutionUnsupportedError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            sys.exit(2)
-
     limit_fill_rule = _resolve_limit_fill_rule(args, strategies_for_plan.values())
     planner_mode = PlannerMode(args.planner_mode)
     plan = plan_for_strategies(
@@ -3539,9 +3527,9 @@ def main() -> None:
         trade_ticks_from_df,
         bars_from_df,
     )
-    # Option A: when native bracket exits are on, the replay venue needs synthetic
-    # quotes so native SL STOP_MARKET triggers fire intrabar (see catalog_helpers).
-    _feed_bracket_quotes = bool(getattr(config, "native_bracket_exits", False))
+    # Native brackets need quotes for STOP_MARKET; maker in either lane needs
+    # paired size-bearing quotes for LIMIT matching.
+    _feed_bracket_quotes = config.native_bracket_exits or limit_fill_rule is not None
     instrument = make_instrument(
         taker_fee=args.fees_pct / 100.0,
         # Distinct maker fee (5.1): a resting TP LIMIT in bracket mode fills as MAKER

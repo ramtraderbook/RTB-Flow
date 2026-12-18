@@ -201,8 +201,8 @@ def test_yaml_signal_start_refuses_maker_outside_replay(tmp_path, block, feature
     assert str(exc.value) == _refusal(lane, "candidate", feature)
 
 
-@pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)
-def test_yaml_signal_start_refuses_maker_without_native_brackets(tmp_path, block, feature):
+@pytest.mark.parametrize(("block", "_feature"), LIMIT_CASES)
+def test_yaml_signal_start_refuses_legacy_maker_without_paired_feed(tmp_path, block, _feature):
     from backend_nautilus.backtest.config import BacktestConfig
     from backend_nautilus.registry.adapter import RegistryAdapter
     from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
@@ -214,8 +214,9 @@ def test_yaml_signal_start_refuses_maker_without_native_brackets(tmp_path, block
         backtest_config=BacktestConfig(strategy_file="", native_bracket_exits=False),
         preloaded_strategies={"candidate": _load(tmp_path)},
     ))
-    with pytest.raises(MakerExecutionUnsupportedError, match="requires native bracket exits"):
+    with pytest.raises(MakerExecutionUnsupportedError) as exc:
         strategy.on_start()
+    assert str(exc.value) == "Maker execution requires the synthetic Replay quote feed; use the fresh Replay CLI."
 
 
 @pytest.mark.parametrize(("block", "feature"), LIMIT_CASES)

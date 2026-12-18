@@ -68,12 +68,11 @@ from backend_nautilus.signals.context_evaluator import ContextEvaluator
 from backend_nautilus.signals.context_state import ContextState
 from backend_nautilus.signals.execution_config import (
     MAX_CLOCK_NS, NANOSECONDS_PER_SECOND, ExecutionConfig,
-    MakerExecutionUnsupportedError, require_native_brackets_for_maker_execution,
-    require_replay_for_maker_execution,
+    MakerExecutionUnsupportedError, require_replay_for_maker_execution,
 )
 from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend_nautilus.signals.freshness import FreshnessTracker
-from backend_nautilus.signals.limit_entry import LimitEntry, LimitEntryStats, MakerDrain, passive_price
+from backend_nautilus.signals.limit_entry import LegacyEntryBar, LimitEntry, LimitEntryStats, MakerDrain, passive_price
 from backend_nautilus.signals.market_mode import MarketModeClassifier
 from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
@@ -322,6 +321,7 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_entry: Optional[dict] = None
         self._limit_entry: LimitEntry | None = None
         self._maker_drain: MakerDrain | None = None
+        self._legacy_limit_bar: LegacyEntryBar | None = None
         self._maker_replay_stopped = False
         self._limit_entry_stats = LimitEntryStats()
         self._tp_post_only_fallbacks = 0
@@ -842,7 +842,7 @@ class YAMLSignalStrategy(Strategy):
                 # NOTE: cancel still-working bracket SL/TP before the
                 # force-close so they don't orphan (benign in backtest, a live-mode
                 # landmine — mirrors the condition-exit path in _submit_native_exit).
-                if getattr(self, "_native_bracket_exits", False):
+                if self._has_venue_protection():
                     self._cancel_bracket_orders()
                 try:
                     drain = getattr(self, "_maker_drain", None)
@@ -1291,6 +1291,9 @@ class YAMLSignalStrategy(Strategy):
         call will degrade to HOLD until ticks resume.
         """
         now_ms: float = tick.ts_event // 1_000_000
+        entry_bar = getattr(self, "_legacy_limit_bar", None)
+        if entry_bar is not None:
+            entry_bar.observe(tick.ts_event, float(tick.price))
         if self._freshness_tracker is not None:
             # B4 (live-only): touch + detect a reconnect/data gap (jump > 30s
             # since the previous aggTrade tick) and arm a warm-up cool-down
@@ -1341,6 +1344,14 @@ class YAMLSignalStrategy(Strategy):
             self._last_bar_close_price = float(bar.close)
             self._last_bar_close_ms = float(now_ms)
 
+            seg_low, seg_high, seg_close = float(bar.low), float(bar.high), float(bar.close)
+            entry_bar = getattr(self, "_legacy_limit_bar", None)
+            if entry_bar is not None and entry_bar.fill_time_ns < bar.ts_event:
+                # The production 5m bar closes before the next interval's first
+                # tick. Only observations after the fill belong to this position.
+                self._legacy_limit_bar = None
+                seg_low, seg_high, seg_close = entry_bar.range()
+
             # Liquidation halt (v1): sample bar-start position state + the
             # breach_but_escaped snapshot BEFORE the exit loop runs (R3-001 —
             # by the time `_check_liquidation` runs post-exit-loop, a
@@ -1370,7 +1381,7 @@ class YAMLSignalStrategy(Strategy):
             # R5-2: sample the intra-trade MTM drawdown from this bar's
             # low/high while a position is open (no-op when flat). Separate from the
             # realized equity curve — pure risk disclosure, no money metric changes.
-            self._update_mtm_drawdown(float(bar.low), float(bar.high))
+            self._update_mtm_drawdown(seg_low, seg_high)
 
             # ── Exit loop (FR-EXIT-1): BEFORE _evaluate ─────────────────────
             # Check SL/TP/trailing with seg_low → seg_high → seg_close (LOW FIRST
@@ -1423,10 +1434,7 @@ class YAMLSignalStrategy(Strategy):
             if self._current_position is None:
                 self._live_sweep_orphan_protective_orders()
             if self._current_position is not None and not _entry_in_flight:
-                seg_low   = float(bar.low)
-                seg_high  = float(bar.high)
-                seg_close = float(bar.close)
-                ts_last   = now_ms  # ts_last = bar close timestamp
+                ts_last = now_ms  # ts_last = bar close timestamp
 
                 # Fidelity diagnostic (read-only, no behavior change): does this bar
                 # contain BOTH the active SL and TP1? If so, the bar-level exit check
@@ -1508,7 +1516,7 @@ class YAMLSignalStrategy(Strategy):
             # position closed intrabar by SL/TP/condition exit is already flat
             # here and the check no-ops; only a position that genuinely
             # survives the bar reaches it. See design.md "Seam placement".
-            self._check_liquidation(float(bar.low), float(bar.high))
+            self._check_liquidation(seg_low, seg_high)
 
             signal_start = getattr(self, "_signal_start_ms", None)
             signal_end = getattr(self, "_signal_end_ms", None)
@@ -1934,18 +1942,26 @@ class YAMLSignalStrategy(Strategy):
             return False
 
         pos.update_extremes(price)
-        exit_sig = self._exit_manager.check_exit(
+        check_kwargs = dict(
             position=pos,
             current_price=price,
             context=self._context,
             now_ms=float(timestamp),
-            # Bracket mode: SL/TP/trailing are owned by the SimulatedExchange (native
-            # orders); only condition exits (context_invalidation, max_hold) run here.
             price_levels_owned_externally=conditions_only,
-            # C2: on the compat seg_low/seg_high passes, suppress the price-independent
-            # condition exits so they book at seg_close (neutral), not the bar extreme.
             skip_condition_exits=skip_condition_exits,
         )
+        if self._legacy_post_only_tp(pos):
+            # The venue owns TP only. Mask its levels for the synchronous
+            # ExitManager call, retaining its stop/trailing mutations and restoring
+            # the targets before any order dispatch or fill callback.
+            tp1, tp2 = pos.tp1_price, pos.tp2_price
+            pos.tp1_price, pos.tp2_price = 0.0, None
+            try:
+                exit_sig = self._exit_manager.check_exit(**check_kwargs)
+            finally:
+                pos.tp1_price, pos.tp2_price = tp1, tp2
+        else:
+            exit_sig = self._exit_manager.check_exit(**check_kwargs)
         # B1: after ExitManager (SL/TP/trailing/context/max_hold) yields nothing,
         # evaluate the strategy's declared YAML exit_conditions — the legacy engine
         # does this (backend/signals/engine.py::_check_exit_conditions) and the
@@ -2065,8 +2081,6 @@ class YAMLSignalStrategy(Strategy):
             require_replay_for_maker_execution(
                 maker_strategies, lane="Live" if cfg.live_mode else cfg.execution_mode,
             )
-        if not self._native_bracket_exits:
-            require_native_brackets_for_maker_execution(maker_strategies)
         if not getattr(self, "_maker_replay_quotes_loaded", False):
             raise MakerExecutionUnsupportedError(
                 "Maker execution requires the synthetic Replay quote feed; use the fresh Replay CLI."
@@ -2942,6 +2956,21 @@ class YAMLSignalStrategy(Strategy):
             return True
         return False
 
+    def _legacy_post_only_tp(self, pos: OpenPosition | None) -> bool:
+        if pos is None or getattr(self, "_native_bracket_exits", False):
+            return False
+        if not getattr(self, "_maker_replay_quotes_loaded", False):
+            return False
+        strategy = getattr(self, "_strategies", {}).get(getattr(pos, "strategy_name", None))
+        return getattr(getattr(strategy, "execution", None), "tp_order", None) == "limit_post_only"
+
+    def _has_venue_protection(self) -> bool:
+        return bool(
+            getattr(self, "_native_bracket_exits", False)
+            or getattr(self, "_bracket_tp1_id", None)
+            or getattr(self, "_bracket_tp2_id", None)
+        )
+
     def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None,
                                   *, grow: bool = False) -> None:
         """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
@@ -2997,7 +3026,7 @@ class YAMLSignalStrategy(Strategy):
         # zero qty below and is skipped cleanly (consistent with FIX I).
         _tp1_pct_cfg = getattr(exit_cfg, "tp1_close_pct", 100.0)
         tp1_close_pct = float(_tp1_pct_cfg if _tp1_pct_cfg is not None else 100.0)
-        sl_level = getattr(pos, "current_sl", None)
+        sl_level = None if self._legacy_post_only_tp(pos) else getattr(pos, "current_sl", None)
         tp1_level = getattr(pos, "tp1_price", None)
         tp2_level = getattr(pos, "tp2_price", None)
         exit_side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
@@ -3455,7 +3484,7 @@ class YAMLSignalStrategy(Strategy):
         # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
         # the still-working native SL/TP first so they don't orphan onto the next
         # position (OCO only auto-cancels on a bracket-leg fill, not on this close).
-        if getattr(self, "_native_bracket_exits", False) and self._sim is None:
+        if self._has_venue_protection() and self._sim is None:
             self._cancel_bracket_orders()
 
         if close_pct >= 100.0:
@@ -3478,15 +3507,15 @@ class YAMLSignalStrategy(Strategy):
                 self._finalize_deferred_partial_leg_before_full_close({})
             # A limit-entry remainder can fill before its cancel arrives.
             # Keep the original trade bound until the venue confirms flat.
-            maker_entry = (self._native_open_trade or {}).get("limit_entry")
+            maker_cycle = getattr(self, "_maker_drain", None) is not None
             self._pending_native_exit_reason = exit_signal.reason
             self._pending_native_exit = {
                 "reason": exit_signal.reason,
                 "intended_price": price,
                 "exit_price": exit_signal.exit_price,
                 "intended_time": now_ms,
-                "close_pct": close_pct if maker_entry else exit_signal.close_pct,
-                **({"source": "limit_full_exit"} if maker_entry else {}),
+                "close_pct": close_pct if maker_cycle else exit_signal.close_pct,
+                **({"source": "limit_full_exit"} if maker_cycle else {}),
             }
             try:
                 self.close_all_positions(self._instrument_id)
@@ -3505,7 +3534,7 @@ class YAMLSignalStrategy(Strategy):
             # for the ledger update in on_position_closed.
             # In live mode, the fill is truly async — keep _current_position
             # set until on_position_closed confirms.
-            if not self._config.live_mode and not maker_entry:
+            if not self._config.live_mode and not maker_cycle:
                 self._process_exit_inline(exit_signal)
                 # A2 diagnostic: record the sim-time of this inline full close
                 # (never wall-clock — fidelity rule) so _evaluate can detect a
@@ -3846,6 +3875,12 @@ class YAMLSignalStrategy(Strategy):
             }
             if limit_entry is not None:
                 self._native_open_trade["limit_entry"] = True
+                if not getattr(self, "_native_bracket_exits", False):
+                    self._legacy_limit_bar = LegacyEntryBar(
+                        fill["ts_event"], self._native_float(fill["price"]),
+                    )
+            else:
+                self._legacy_limit_bar = None
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
             # C1: seed the VWAP notional accumulator Σ(price·qty) from the FIRST
             # entry-fill slice. Additional slices fold into it in
@@ -3888,13 +3923,15 @@ class YAMLSignalStrategy(Strategy):
                 )
             elif getattr(self, "_native_bracket_exits", False) and self._sim is None:
                 self._submit_protective_orders(fill, intended_qty=_intended_qty)
+            elif self._legacy_post_only_tp(self._current_position):
+                self._submit_protective_orders(fill)
         elif limit_entry is not None or self._is_native_entry_partial_fill(fill):
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
-            if limit_entry is None:
+            if limit_entry is None and not self._legacy_post_only_tp(self._current_position):
                 self._aggregate_native_entry_fill(fill)
             else:
                 self._aggregate_native_entry_fill(fill, maker=True)
-                self._native_open_trade["_limit_entry_growth"] = True
+                self._native_open_trade["_maker_entry_growth"] = True
                 pos = self._current_position
                 if pos is not None:
                     pos.entry_price = self._native_float(self._native_open_trade["entry_price"])
@@ -3912,7 +3949,7 @@ class YAMLSignalStrategy(Strategy):
             ):
                 return
             stale_leg = (
-                self._native_open_trade.get("limit_entry")
+                getattr(self, "_maker_drain", None) is not None
                 and (self._pending_native_exit or {}).get("source") == "limit_full_exit"
                 and str(cid) in self._native_routine_cancel_ids
             )
@@ -3927,7 +3964,7 @@ class YAMLSignalStrategy(Strategy):
             # Bracket exit (Option A): tag the exit reason from which protective
             # order filled so on_position_closed records stop_loss / take_profit_1
             # instead of the generic nautilus_position_closed.
-            if getattr(self, "_native_bracket_exits", False):
+            if self._has_venue_protection():
                 _cid = fill.get("client_order_id")
                 _bracket_reason = None
                 if _cid is not None and str(_cid) == str(getattr(self, "_bracket_sl_id", None)):
@@ -4196,7 +4233,7 @@ class YAMLSignalStrategy(Strategy):
         synchronously before the SL can fire, the SL never overfills, net never
         flips sign, and this guard never submits — behavior is byte-unchanged.
         """
-        if not getattr(self, "_native_bracket_exits", False):
+        if not (getattr(self, "_native_bracket_exits", False) or getattr(self, "_maker_drain", None)):
             return
         instrument_id = getattr(self, "_instrument_id", None)
         if instrument_id is None:
@@ -4381,12 +4418,14 @@ class YAMLSignalStrategy(Strategy):
             event_pid or self._native_open_trade.get("position_id")
         )
         trade = self._native_open_trade
-        if trade.pop("_limit_entry_growth", False):
+        if trade.pop("_maker_entry_growth", False):
             # Nautilus delivers PositionChanged immediately after its OrderFilled.
             # Use that fill's identity, not a comparison against accumulated size.
             trade["remaining_quantity"] = position["quantity"]
             pending = self._pending_native_exit
-            if self._native_bracket_exits and (pending is None or pending.get("source") == "bracket_fill"):
+            if (self._native_bracket_exits or self._legacy_post_only_tp(self._current_position)) and (
+                pending is None or pending.get("source") == "bracket_fill"
+            ):
                 self._submit_protective_orders({}, intended_qty=self._native_float(position["quantity"]), grow=True)
             return
         if trade.get("exit_fill_quantity") is not None and self._pending_native_exit_reason is not None:
@@ -4952,7 +4991,7 @@ class YAMLSignalStrategy(Strategy):
         # net that also resets the ids. (_cancel_bracket_orders clears all three ids.)
         # FIX A1b: gate cancel on position identity — after same-bar re-entry the
         # async close of the OLD position must not cancel the NEW position's brackets.
-        if getattr(self, "_native_bracket_exits", False):
+        if self._has_venue_protection():
             if self._close_applies_to_tracked_position(closing_pid):
                 self._cancel_bracket_orders()
 
@@ -6896,7 +6935,7 @@ class YAMLSignalStrategy(Strategy):
 
         # Cancel any still-working native protective orders before flattening
         # (mirrors the on_stop / on_position_closed cleanup pattern).
-        if getattr(self, "_native_bracket_exits", False):
+        if self._has_venue_protection():
             self._cancel_bracket_orders()
 
         # Ledger-neutral reduce-only flatten to keep SimulatedExchange flat

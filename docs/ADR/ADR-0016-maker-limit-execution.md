@@ -124,11 +124,9 @@ real del exchange.
 ## Carriles y consecuencias
 
 - **Admitido:** Replay Nautilus fresco (`nautilus_trade_fill`, sin caché), con brackets
-  nativos. `--legacy-bar-exits` rechaza ambos opt-ins maker con exit 2: ese carril
-  carece de las quotes para matching conservador y usa extremos de vela que
-  pueden preceder al fill. Campaign exige también ese carril, por lo que aún no
-  admite estas estrategias. En el carril nativo, el trailing usa solo el cierre
-  de la vela en que abrió una entrada LIMIT; no usa extremos previos al fill.
+  nativos o con `--legacy-bar-exits` (ver addendum). En el carril nativo, el
+  trailing usa solo el cierre de la vela en que abrió una entrada LIMIT; no usa
+  extremos previos al fill.
 - **Bloqueado en fase 1:** live paper/testnet/mainnet, Cribado y Replay compat.
   El LLM Generator no emite el bloque y su Cribado rechaza configuraciones maker.
   El carril L2 experimental no es un sustituto de este replay ni una validación
@@ -136,6 +134,21 @@ real del exchange.
 - Menos órdenes pueden ejecutarse y la muestra de trades puede cambiar respecto
   de MARKET, incluso con las mismas señales. Comparar fill rate, remanentes,
   costos por leg y PnL neto antes de atribuir una mejora al costo maker.
+
+### Addendum: salidas al cierre de vela
+
+[Maker everywhere, S2](../../odd/tasks/maker-everywhere.md#specs) retira el rechazo
+por `--legacy-bar-exits`. Ambos carriles emparejan cada trade con la misma quote
+de precio y tamaño y aplican `cross` o `touch`. En el carril por vela, para una
+entrada LIMIT que llena dentro de una vela, el rango y el cierre usados en los
+checks de salida y trailing empiezan en el fill confirmado, no en la apertura de
+la vela. Desde la siguiente vela se vuelve a usar el OHLC completo.
+
+Con `tp_order: limit_post_only`, TP1/TP2 quedan en el venue como LIMIT reduce-only
+por la cantidad confirmada, con un único reenvío LIMIT normal por rechazo
+post-only. SL, trailing y las otras salidas mantienen la evaluación al cierre de
+vela. Se mantiene la barrera de drenaje entre operaciones y al fin de datos. No
+habilita Campaign ni live por sí solo ni valida prioridad FIFO real.
 
 ### Resultado real (T7)
 

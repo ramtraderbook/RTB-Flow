@@ -208,7 +208,7 @@ Configuración de órdenes del Motor Nautilus. Omitir el bloque, o usar
 | `entry_order` | `market` | `market` o `limit`. `limit` siempre es LIMIT **post-only** GTC. |
 | `entry_offset_bps` | `0` | Número finito entre `0` y `1000` (inclusive; 1000 bps = 10 %). Solo con entrada `limit`: distancia pasiva en bps respecto al precio de la señal (1 bps = 0,01 %). |
 | `entry_timeout_seconds` | Sin valor | Entero de `1` a `18446744073`, obligatorio con `entry_order: limit`. Cancela el remanente en tiempo de simulación desde el envío; no persigue el precio con una MARKET. |
-| `tp_order` | `limit` | `limit` o `limit_post_only`. Con brackets nativos, TP1/TP2 son LIMIT reduce-only; con `limit_post_only`, si el venue rechaza por cruce, se reenvía la misma orden (precio/cantidad) sin post-only. No cambia el stop-loss. |
+| `tp_order` | `limit` | `limit` o `limit_post_only`. Con brackets nativos, TP1/TP2 son LIMIT reduce-only. Con salidas por vela solo `limit_post_only` coloca esos TP en el venue. Si el venue los rechaza por cruce, se reenvían una sola vez (mismo precio y cantidad) sin post-only. El stop-loss conserva el comportamiento del carril elegido. |
 
 Ejemplo LONG — con referencia `50.000,04` USDT y tick de `0,1`, compra
 al `50.000,04 × (1 − 10/10.000)`, redondeado hacia abajo a `49.950,0`:
@@ -257,11 +257,14 @@ sobre la cantidad confirmada.
 **Dónde se admite.** La ejecución maker requiere **Replay Nautilus fresco**
 (`nautilus_trade_fill`, sin `--use-nautilus-cache`). Live (paper/testnet/real),
 Cribado y Replay compat rechazan los valores maker. El LLM Generator no emite el
-bloque y su Cribado rechaza las estrategias maker. Tanto `entry_order: limit`
-como `tp_order: limit_post_only` requieren brackets nativos (default); con
-`--legacy-bar-exits` el CLI sale con código 2. Por ahora no admiten el carril
-de salidas legacy que exige Campaign. El matching maker usa las cotizaciones
-sintéticas del CLI; un `BacktestConfig` programático sin ese feed no lo habilita.
+bloque y su Cribado rechaza las estrategias maker. Replay admite tanto
+`entry_order: limit` como `tp_order: limit_post_only` con brackets nativos
+(default) y con `--legacy-bar-exits`. En este último carril, el SL, el trailing
+y las otras salidas siguen evaluándose al cierre de vela; para la primera vela
+de una entrada LIMIT se usan solo los precios observados desde el fill. Los TP
+post-only sí quedan en el venue antes del cierre de vela. Campaign aún no admite
+estrategias maker. Ambos carriles usan las cotizaciones sintéticas del CLI; un
+`BacktestConfig` programático sin ese feed no habilita maker.
 Ver [reglas de fill y reporte](../docs/NAUTILUS_BACKTESTER_USAGE.md#maker-limit-execution-replay-nautilus-only).
 
 **Errores de validación:** el loader rechaza un bloque que no sea un mapping,

@@ -96,23 +96,21 @@ def test_limit_execution_rejects_non_replay_lanes(monkeypatch, tmp_path, capsys,
 
 @pytest.mark.parametrize("execution", [{"entry_order": "limit"}, {"tp_order": "limit_post_only"}])
 @pytest.mark.parametrize("extra_flags", [[], ["--native-bracket-exits"]])
-def test_legacy_bar_exits_reject_maker(monkeypatch, tmp_path, capsys, caplog, execution, extra_flags):
-    # The strategy loader emits a timestamped INFO log independently of CLI output.
-    caplog.set_level(logging.WARNING, logger="signals.strategy_loader")
+def test_legacy_bar_exits_accept_maker(monkeypatch, tmp_path, capsys, execution, extra_flags):
     output = tmp_path / "output"
-    with pytest.raises(SystemExit) as exc:
-        _main(monkeypatch, _argv(
-            output, *_execution_args(tmp_path, **execution),
-            "--legacy-bar-exits", *extra_flags,
-        ))
-    assert exc.value.code == 2
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == (
-        "Error: Maker execution (execution.entry_order=limit or execution.tp_order=limit_post_only) "
-        "requires native bracket exits; remove --legacy-bar-exits.\n"
+    _main(monkeypatch, _argv(
+        output, *_execution_args(tmp_path, **execution),
+        "--legacy-bar-exits", *extra_flags,
+    ))
+    expected = (
+        "Warning: both --native-bracket-exits and --legacy-bar-exits were passed; "
+        "--legacy-bar-exits takes precedence (legacy bar-close heuristic will be used).\n"
+        if extra_flags else ""
     )
-    assert not output.exists()
+    captured = capsys.readouterr()
+    assert expected in captured.err
+    assert "Error:" not in captured.err
+    assert json.loads((output / "metrics.json").read_text(encoding="utf-8"))["limit_fill_rule"] == "cross"
 
 
 @pytest.mark.parametrize("execution", [{"entry_order": "limit"}, {"tp_order": "limit_post_only"}])
@@ -187,7 +185,7 @@ def test_market_only_keeps_legacy_venue_and_output(monkeypatch, tmp_path):
     assert "limit_fill_rule" not in json.loads((explicit / "metrics.json").read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize('lane', ['single', 'parquet-midnight', 'catalog-midnight', 'subwindow', 'missing-quotes'])
+@pytest.mark.parametrize('lane', ['single', 'legacy', 'parquet-midnight', 'catalog-midnight', 'subwindow', 'missing-quotes'])
 def test_cli_maker_matches_only_the_current_observation(monkeypatch, tmp_path, capsys, lane):
     import pandas as pd
     from nautilus_trader.backtest import engine as engine_module
@@ -206,8 +204,8 @@ def test_cli_maker_matches_only_the_current_observation(monkeypatch, tmp_path, c
     signal = start + (86398 if boundary else 1198 if lane == 'subwindow' else 0)
     warmup = start - 60
     observations = [(signal + i, px, qty) for i, px, qty in [
-        (0, 50000, 1), (1, 49949, .003), (2, 49960, .5), (3, 49970, .5),
-        (6, 51010, 1), (7, 51010, 1),
+        (0, 50000, 1), (1, 49950, .5), (2, 49949, .003), (2, 49960, .5),
+        (3, 49970, .5), (6, 51010, 1), (7, 51010, 1),
     ]]
     if boundary:
         observations.insert(0, (warmup, 50000, 1))
@@ -221,11 +219,13 @@ def test_cli_maker_matches_only_the_current_observation(monkeypatch, tmp_path, c
             agg_trades / f'{day}.parquet',
         )
 
-    probe = _Probe(short=False, market=False, brackets=True, offset=10.,
+    probe = _Probe(short=False, market=False, brackets=lane != 'legacy', offset=10.,
                    evaluations=(signal - _START // 10**9,),
                    legacy_exit=None, tp1_pct=100., tp_post_only=False)
     monkeypatch.setattr(engine_runner, 'build_raw_actors_and_strategy', lambda **_: ([], probe))
     options = ['--signal-start', DAY] if boundary else []
+    if lane == 'legacy':
+        options += ['--legacy-bar-exits']
     if lane == 'catalog-midnight':
         class Catalog:
             def __init__(self, _):
@@ -281,6 +281,8 @@ def test_cli_maker_matches_only_the_current_observation(monkeypatch, tmp_path, c
             entry, = [o for o in engine.cache.orders() if o.is_post_only and not o.is_reduce_only]
             assert (entry.status.name, float(entry.filled_qty)) == ('CANCELED', .003)
             assert [snapshot[0] for snapshot in probe.snapshots] == [ts - _START // 10**9 for ts, *_ in observations]
+            assert next(snapshot[1] for snapshot in probe.snapshots
+                        if snapshot[0] == signal + 1 - _START // 10**9) == 0
         finally:
             engine.dispose()
         raise ObservedReplay  # No metrics/files needed to inspect the venue fills.

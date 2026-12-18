@@ -32,6 +32,28 @@ class LimitEntry:
 
 
 @dataclass
+class LegacyEntryBar:
+    """Extremos de la primera vela desde el fill confirmado, no desde su apertura."""
+
+    fill_time_ns: int
+    fill_price: float
+    prices: tuple[float, float, float] | None = None
+
+    def observe(self, ts_ns: int, price: float) -> None:
+        if ts_ns < self.fill_time_ns:
+            return
+        if self.prices is None:
+            self.prices = (price, price, price)
+        else:
+            low, high, _ = self.prices
+            self.prices = (min(low, price), max(high, price), price)
+
+    def range(self) -> tuple[float, float, float]:
+        # A fill at the close need not have a later TradeTick in this bar.
+        return self.prices or (self.fill_price, self.fill_price, self.fill_price)
+
+
+@dataclass
 class MakerDrain:
     """Orden de entrada y órdenes de reducción de un solo ciclo maker."""
 
