@@ -197,12 +197,17 @@ MARKET ya supere el costo maker de ida y vuelta. Ver el registro L22 en
   BTCUSDT, incluso si la nueva estrategia es MARKET. También se comprueba
   el estado reconciliado al iniciar la estrategia; si está sucio o no puede
   verificarse, no se permiten entradas. No es un lock de cuenta.
-- **Incidentes live maker.** Un rechazo GTX definitivo termina la entrada.
-  Un error de envío con estado incierto no se aplica como un rechazo terminal
-  de Nautilus: conserva el slot, consulta por ID de cliente y solicita cancelar
-  el remanente cuando la orden se confirma. Una cancelación inferida sin
-  confirmación no libera la barrera. Si no se puede conciliar, verificar la
-  orden y la exposición en Binance antes de reiniciar. El log de entradas
+- **Incidentes live maker.** Un rechazo definitivo de envío (por ejemplo,
+  GTX, margen, nocional o precisión) termina la entrada incluso tras una
+  alerta local de estado incierto. Un timeout de envío conserva el slot,
+  consulta por ID de cliente y solicita cancelar el remanente si la orden
+  se confirma. Si nunca fue aceptada localmente, solo el `-2013` de una consulta
+  por ese ID después de terminar el envío y esperar `recvWindow + 1 s` prueba
+  ausencia. Un error distinto, un reporte ausente o una cancelación inferida
+  no liberan la barrera. Si no se puede conciliar, verificar la orden y la
+  exposición en Binance antes de reiniciar. Si un flatten encuentra la
+  posición plana con solo protección pendiente, informa esa condición y la
+  deja al barrido existente; no inicia otra cancelación desde el watcher. El log de entradas
   bloqueadas registra cada causa una vez por ciclo. El backstop SL nativo
   no usa extremos anteriores al fill LIMIT en la vela de entrada. Al parar,
   el snapshot live conserva el ledger, incluidas filas `OPEN`, y marca

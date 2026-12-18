@@ -3552,8 +3552,9 @@ class YAMLSignalStrategy(Strategy):
             return
         if pos is None and entry is not None:
             entry.full_exit = (exit_signal, price, now_ms)
-            if cancel_entry:
-                self._cancel_limit_entry()
+            if cancel_entry and self._cancel_limit_entry():
+                logger.warning("[maker] Flatten: canceling pending maker orders (entry %s).",
+                               entry.order.client_order_id)
             return
         pending = self._pending_native_exit or {}
         if pending.get("source") == "limit_full_exit":

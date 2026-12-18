@@ -84,7 +84,7 @@ def test_testnet_refuses_maker_without_reduce_only_before_connect(tmp_path, monk
     )
 
 
-def test_operator_flatten_cancels_a_resting_entry_even_while_flat():
+def test_operator_flatten_cancels_a_resting_entry_even_while_flat(caplog):
     from scripts import run_live_nautilus as live
 
     class FlattenProbe(_LiveProbe):
@@ -101,6 +101,7 @@ def test_operator_flatten_cancels_a_resting_entry_even_while_flat():
     assert r.orders == {'entry': [('CANCELED', .010, 0., False, True, 'GTC')]}
     assert r.snapshots[-1][1:] == (0, 0, None, False)
     assert r.net == 0
+    assert 'canceling pending maker orders' in caplog.text
 
 
 def test_operator_flatten_closes_fill_that_beats_a_pending_entry_cancel():
@@ -621,8 +622,134 @@ def test_flatten_file_describes_resting_entry_action(tmp_path, caplog):
     with caplog.at_level('INFO'):
         assert watcher.check_once()
     node.kernel.loop.call_soon_threadsafe.assert_called_once()
-    assert 'canceling pending maker orders' in caplog.text
+    assert 'maker entry remains pending' in caplog.text
+    assert 'canceling pending maker orders' not in caplog.text  # Callback has not run.
     assert 'nothing to flatten' not in caplog.text
+
+
+@pytest.mark.parametrize('code,msg', [(-2019, 'Margin is insufficient.'), (-4164, 'MIN_NOTIONAL'),
+                                     (-5022, 'GTX_ORDER_REJECT'), (-1111, 'BAD_PRECISION'),
+                                     (-1013, 'INVALID_MESSAGE'), (-4003, 'QTY_LESS_THAN_ZERO')])
+def test_definitive_submit_rejection_reaches_fsm(code, msg):
+    from nautilus_trader.core.uuid import UUID4
+    from nautilus_trader.live.reconciliation import create_order_rejected_event
+    from nautilus_trader.model.events import OrderRejected
+    from nautilus_trader.model.identifiers import AccountId
+    from nautilus_trader.test_kit.providers import TestInstrumentProvider
+    from nautilus_trader.test_kit.stubs.events import TestEventStubs
+    from nautilus_trader.test_kit.stubs.execution import TestExecStubs
+    from scripts import run_live_nautilus as live
+
+    order = TestExecStubs.limit_order(instrument=TestInstrumentProvider.btcusdt_perp_binance(), post_only=True)
+    account = AccountId('BINANCE-001')
+    order.apply(TestEventStubs.order_submitted(order, account_id=account))
+    entry = SimpleNamespace(order=order, submit_status_unknown=False)
+    strategy = SimpleNamespace(_limit_entry=entry, _hold_unknown_live_limit_entry=lambda _: setattr(entry, 'submit_status_unknown', True))
+    engine = SimpleNamespace(_handle_event_with_tracking=order.apply, _reconcile_order_report=Mock())
+    live._install_live_maker_rejection_guard(engine, strategy)
+    if code == -5022:
+        engine._handle_event_with_tracking(create_order_rejected_event(order=order, ts_now=1, reason='UNKNOWN'))
+        assert entry.submit_status_unknown and not order.is_closed
+    engine._handle_event_with_tracking(OrderRejected(
+        order.trader_id, order.strategy_id, order.instrument_id, order.client_order_id, account,
+        str(dict(code=code, msg=msg)), UUID4(), 2, 2, due_post_only=code == -5022,
+    ))
+    assert order.status.name == 'REJECTED'
+
+
+def test_flatten_with_lone_protection_does_not_claim_cancel(tmp_path, caplog):
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    from scripts import run_live_nautilus as live
+
+    path = tmp_path / 'flatten.request'
+    path.touch()
+    strategy = SimpleNamespace(_config=SimpleNamespace(live_mode=True), _maker_drain=object(),
+                               _current_position=None, _limit_entry=None, _pending_native_entry=None,
+                               _native_open_trade=None, has_open_protective_orders=lambda: True, cancel_order=Mock())
+    strategy.request_maker_flatten = YAMLSignalStrategy.request_maker_flatten.__get__(strategy)
+    node = Mock()
+    node.kernel.loop.call_soon_threadsafe.side_effect = lambda cb, *args: cb(*args)
+    watcher = live._FlattenFileWatcherThread(node, strategy, 'BTCUSDT-PERP.BINANCE', str(path))
+    with caplog.at_level('INFO'):
+        assert watcher.check_once()
+    assert watcher.last_result == 'pending'
+    assert 'nothing to flatten' not in caplog.text
+    assert 'canceling pending maker orders' not in caplog.text or strategy.cancel_order.called
+    assert 'protective orders remain pending' in caplog.text
+    strategy.cancel_order.assert_not_called()
+
+
+@pytest.mark.parametrize('submit_reason', ["{'code': -1007, 'msg': 'Timeout'}", 'network disconnected'])
+@pytest.mark.parametrize('lookup_code', [-2013, -1021, None])
+def test_unknown_gtx_waits_for_definitive_absent_order_lookup(submit_reason, lookup_code):
+    from nautilus_trader.adapters.binance.http.error import BinanceClientError
+    from nautilus_trader.core.uuid import UUID4
+    from nautilus_trader.model.events import OrderRejected
+    from nautilus_trader.model.identifiers import AccountId
+    from nautilus_trader.test_kit.providers import TestInstrumentProvider
+    from nautilus_trader.test_kit.stubs.events import TestEventStubs
+    from nautilus_trader.test_kit.stubs.execution import TestExecStubs
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    from scripts import run_live_nautilus as live
+
+    order = TestExecStubs.limit_order(instrument=TestInstrumentProvider.btcusdt_perp_binance(), post_only=True)
+    account = AccountId('BINANCE-001')
+    order.apply(TestEventStubs.order_submitted(order, account_id=account))
+    entry = SimpleNamespace(order=order, submit_status_unknown=False, alert_name='entry')
+    strategy = SimpleNamespace(_limit_entry=entry, _limit_entry_stats=SimpleNamespace(post_only_rejected=0),
+                               clock=SimpleNamespace(timer_names=[], timestamp_ns=lambda: 1))
+    strategy._finish_limit_entry = YAMLSignalStrategy._finish_limit_entry.__get__(strategy)
+
+    def forward(event):
+        order.apply(event)
+        YAMLSignalStrategy._limit_entry_terminal(strategy, event, 'rejected')
+
+    def hold(_):
+        entry.submit_status_unknown = True
+
+    strategy._hold_unknown_live_limit_entry = hold
+    strategy.query_order = Mock()
+    failure = (BinanceClientError(400, {'code': lookup_code, 'msg': 'lookup failure'}, {})
+               if lookup_code is not None else TimeoutError('lookup timed out'))
+    http_query = AsyncMock(side_effect=failure)
+    account_api = SimpleNamespace(query_order=http_query)
+    loop = Mock()
+    loop.time.return_value = 10.
+    engine = SimpleNamespace(_handle_event_with_tracking=forward, _reconcile_order_report=Mock(), _loop=loop)
+    status_command = SimpleNamespace(client_order_id=order.client_order_id, venue_order_id=None,
+                                     instrument_id=order.instrument_id)
+    reject = OrderRejected(order.trader_id, order.strategy_id, order.instrument_id, order.client_order_id,
+                           account, submit_reason, UUID4(), 2, 2)
+
+    async def submit(_command):
+        engine._handle_event_with_tracking(reject)
+        assert entry.submit_status_unknown and order.status.name == 'SUBMITTED'
+        loop.time.return_value = 20.  # Even a late lookup is too early if submit is still in flight.
+        assert await client.generate_order_status_report(status_command) is None
+        assert strategy._limit_entry is entry and not order.is_closed
+        loop.call_later.assert_not_called()
+
+    client = SimpleNamespace(_http_account=account_api, _recv_window=5000, _max_retries=1, _submit_order=submit,
+                             _generate_order_status_retries={}, _log=Mock(), generate_order_rejected=Mock())
+    client.generate_order_status_report = BinanceCommonExecutionClient.generate_order_status_report.__get__(client)
+    live._install_live_maker_rejection_guard(engine, strategy, binance_client=client)
+    asyncio.run(client._submit_order(SimpleNamespace(order=order)))
+    assert asyncio.run(client.generate_order_status_report(status_command)) is None
+    assert strategy._limit_entry is entry and not order.is_closed
+    delay, callback, *args = loop.call_later.call_args.args
+    assert delay >= 5.
+    loop.time.return_value += delay
+    callback(*args)
+    strategy.query_order.assert_called_once_with(order)
+    assert asyncio.run(client.generate_order_status_report(status_command)) is None
+    assert http_query.await_count == 3
+    for call in http_query.await_args_list:
+        assert call.kwargs['orig_client_order_id'] == order.client_order_id.value
+    client.generate_order_rejected.assert_not_called()
+    if lookup_code == -2013:
+        assert strategy._limit_entry is None and order.status.name == 'REJECTED'
+    else:
+        assert strategy._limit_entry is entry and order.status.name == 'SUBMITTED'
 
 
 class _GateInjected(Exception):

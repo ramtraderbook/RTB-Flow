@@ -741,9 +741,15 @@ per-order testnet verification. Maker execution refuses
 
 An order can fill before its timeout cancellation arrives. If a GTX submission
 returns an unknown status, the session keeps the entry slot, looks up the
-original client order ID and cancels any confirmed resting remainder. A cancel
-rejection or a missing report is not terminal. Check the exchange if the order
-cannot be reconciled or the process stops unexpectedly. A final live snapshot
+original client order ID and cancels any confirmed resting remainder. An
+explicit venue submission refusal is terminal, even after an unknown-status
+alert. A lookup can clear an entry that was never accepted locally only if
+Binance returns `-2013` for that ID after submission has finished and the
+receive window plus one second has elapsed. Other lookup errors, missing
+reports, and rejected cancels do not clear it. A flat position with only
+protective orders outstanding stays pending after flatten; the watcher does
+not retry those cancels. Check the exchange if the order cannot be reconciled
+or the process stops unexpectedly. A final live snapshot
 can contain `OPEN` ledger rows and `maker_cycle_undrained: true`; neither is
 proof that the venue is flat.
 

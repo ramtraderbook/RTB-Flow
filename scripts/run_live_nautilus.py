@@ -4399,7 +4399,11 @@ class _FlattenFileWatcherThread(threading.Thread):
                 "Flatten-file detected — closing ALL open positions NOW (panic button)."
             )
         elif _maker_flatten_pending(self._strategy):
-            self._log.warning("Flatten-file detected — no open position; canceling pending maker orders.")
+            if (getattr(self._strategy, "_limit_entry", None) is not None
+                    or getattr(self._strategy, "_pending_native_entry", None) is not None):
+                self._log.warning("Flatten-file detected — no open position; maker entry remains pending.")
+            else:
+                self._log.warning("Flatten-file detected — no open position; protective orders remain pending.")
         else:
             self._log.info(
                 "Flatten-file detected — no open position, clean no-op (nothing to flatten)."
@@ -4988,7 +4992,44 @@ def _require_flat_live_venue(api_key, api_secret, environment) -> None:
         sys.exit(2)
 
 
-def _install_live_maker_rejection_guard(engine, strategy) -> None:
+def _is_definitive_binance_submit_rejection(reason: str) -> bool:
+    """Recognize Binance USD-M submit refusals, not transport/duplicate-ID errors."""
+    from ast import literal_eval
+    from nautilus_trader.adapters.binance.common.enums import BinanceErrorCode
+
+    try:
+        # The installed adapter uses str(error) (often a Python dict repr).
+        try:
+            payload = json.loads(reason)
+        except ValueError:
+            payload = literal_eval(reason)
+        raw_code = payload["code"]
+        if type(raw_code) not in (int, str):
+            return False
+        code = BinanceErrorCode(int(raw_code))
+    except (ValueError, SyntaxError, KeyError, TypeError, OverflowError):
+        return False
+    number = code.value
+    # Known validation, order/filter and risk refusals in BinanceErrorCode.
+    # Unknown codes and duplicate client IDs are not proof of absence.
+    if code is BinanceErrorCode.NEW_ORDER_REJECTED:
+        message = str(payload.get("msg", "")).lower()
+        return "duplicate" not in message and "not unique" not in message
+    return (
+        -1128 <= number <= -1100
+        or -2028 <= number <= -2018
+        or -4031 <= number <= -4001
+        or number in {
+            -1002, -1013, -1014, -1015, -1020, -1021, -1022, -1130, -1136,
+            -2014, -2015, -2016, -2017, -4045, -4060, -4061, -4062,
+            -4087, -4088, -4104, -4120, -4131, -4135, -4137, -4138, -4139,
+            -4140, -4141, -4142, -4144, -4164, -4184, -4192, -4210, -4211,
+            -4400, -4401, -4402, -5021, -5022, -5028, -5040,
+        }
+    )
+
+
+def _install_live_maker_rejection_guard(engine, strategy, *, binance_client=None) -> None:
     """Keep ambiguous GTX events out of Nautilus's terminal order FSM.
 
     Nautilus 1.231.0 dispatches both Binance submit failures and synthetic
@@ -5002,6 +5043,99 @@ def _install_live_maker_rejection_guard(engine, strategy) -> None:
     handle_event = engine._handle_event_with_tracking
     reconcile_report = engine._reconcile_order_report
     venue_report = None
+    submitting = set()
+    absence_after = None
+
+    if binance_client is not None:
+        from contextvars import ContextVar
+        from nautilus_trader.adapters.binance.common.enums import BinanceErrorCode
+        from nautilus_trader.adapters.binance.http.error import BinanceClientError, BinanceError, get_binance_error_code
+        from nautilus_trader.live.reconciliation import create_order_rejected_event
+
+        loop = engine._loop
+        # Give an uncertain request time to age out before accepting absence.
+        absence_delay = binance_client._recv_window / 1000 + 1.0
+        submit_order = binance_client._submit_order
+        status_report = binance_client.generate_order_status_report
+        query_order = binance_client._http_account.query_order
+        lookup_context = ContextVar("maker_order_lookup", default=None)
+        log = logging.getLogger(__name__)
+
+        class MakerLookupWithoutReport(Exception):
+            """Stop the stock adapter from synthesizing a rejection on lookup failure."""
+
+        def schedule_absence_check(entry):
+            nonlocal absence_after
+            absence_after = (entry, loop.time() + absence_delay)
+
+            def probe():
+                if strategy._limit_entry is entry and not entry.order.is_closed:
+                    try:
+                        strategy.query_order(entry.order)
+                    except Exception:
+                        log.exception("[maker] Could not query unresolved GTX entry; drain remains locked.")
+
+            loop.call_later(absence_delay, probe)
+
+        async def submit(command):
+            entry = strategy._limit_entry
+            if entry is None or entry.order.client_order_id != command.order.client_order_id:
+                return await submit_order(command)
+            cid = entry.order.client_order_id
+            submitting.add(cid)
+            try:
+                return await submit_order(command)
+            finally:
+                submitting.discard(cid)
+                if strategy._limit_entry is entry and entry.submit_status_unknown:
+                    schedule_absence_check(entry)
+
+        async def status(command):
+            entry = strategy._limit_entry
+            if entry is None or entry.order.client_order_id != command.client_order_id:
+                return await status_report(command)
+            late = (absence_after is not None and absence_after[0] is entry
+                    and loop.time() >= absence_after[1])
+            token = lookup_context.set((entry, late))
+            try:
+                return await status_report(command)
+            except MakerLookupWithoutReport:
+                return None
+            finally:
+                lookup_context.reset(token)
+
+        async def query(*args, **kwargs):
+            lookup = lookup_context.get()
+            if lookup is None:
+                return await query_order(*args, **kwargs)
+            entry, late = lookup
+            try:
+                return await query_order(*args, **kwargs)
+            except (BinanceError, OSError) as exc:
+                order = entry.order
+                code = get_binance_error_code(exc)
+                if (late and strategy._limit_entry is entry and entry.submit_status_unknown
+                        and order.client_order_id not in submitting and order.status == OrderStatus.SUBMITTED
+                        and order.venue_order_id is None and not float(order.filled_qty)
+                        and kwargs.get("orig_client_order_id") == order.client_order_id.value
+                        and isinstance(exc, BinanceClientError) and code is BinanceErrorCode.NO_SUCH_ORDER):
+                    # Route proven absence through the normal terminal handler.
+                    handle_event(create_order_rejected_event(
+                        order, strategy.clock.timestamp_ns(), reason="Binance confirmed no such GTX order (-2013)",
+                    ))
+                    log.warning("[maker] Binance confirmed GTX entry %s is absent; releasing its entry slot.",
+                                order.client_order_id)
+                elif late and strategy._limit_entry is entry:
+                    log.warning("[maker] GTX status lookup did not prove absence (code=%s); drain remains locked.",
+                                code.value if code is not None else None)
+                # The stock adapter otherwise emits a submit-style rejection
+                # after status-query errors. Neither None nor an arbitrary
+                # lookup error proves that the original submit was rejected.
+                raise MakerLookupWithoutReport from None
+
+        binance_client._submit_order = submit
+        binance_client.generate_order_status_report = status
+        binance_client._http_account.query_order = query
 
     def reconcile(report, *args, **kwargs):
         nonlocal venue_report
@@ -5018,9 +5152,12 @@ def _install_live_maker_rejection_guard(engine, strategy) -> None:
                 reported = (venue_report is not None
                             and venue_report.client_order_id == event.client_order_id)
                 if isinstance(event, OrderRejected):
-                    # Do not interpret free-form timeout/error text as venue proof.
-                    if not ((event.due_post_only and not entry.submit_status_unknown)
+                    if not (event.due_post_only
+                            or (not event.reconciliation and _is_definitive_binance_submit_rejection(event.reason))
                             or (reported and venue_report.order_status == OrderStatus.REJECTED)):
+                        if (binance_client is not None and not entry.submit_status_unknown
+                                and event.client_order_id not in submitting):
+                            schedule_absence_check(entry)
                         strategy._hold_unknown_live_limit_entry(event.client_order_id)
                         return
                 elif entry.submit_status_unknown and event.reconciliation:
@@ -5033,6 +5170,12 @@ def _install_live_maker_rejection_guard(engine, strategy) -> None:
 
     engine._reconcile_order_report = reconcile
     engine._handle_event_with_tracking = handle
+
+
+def _install_armed_maker_guard(engine, strategy) -> None:
+    from nautilus_trader.model.identifiers import Venue
+
+    _install_live_maker_rejection_guard(engine, strategy, binance_client=engine._routing_map[Venue("BINANCE")])
 
 
 def main() -> None:
@@ -5671,7 +5814,7 @@ def main() -> None:
             node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
             node.build()
             if armed and maker_strategies:
-                _install_live_maker_rejection_guard(node.kernel.exec_engine, strategy_inst)
+                _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
@@ -5820,7 +5963,7 @@ def main() -> None:
             node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
             node.build()
             if not live_config.mainnet_exec_dry_run and maker_strategies:
-                _install_live_maker_rejection_guard(node.kernel.exec_engine, strategy_inst)
+                _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
