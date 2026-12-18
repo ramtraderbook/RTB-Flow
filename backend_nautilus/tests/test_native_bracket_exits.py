@@ -202,6 +202,8 @@ def _bare_protect_strategy(direction, sl, tp1, tp2, tp1_close_pct):
     strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
     strat._instrument_id = "BTCUSDT-PERP.BINANCE"
     strat._native_bracket_exits = True
+    strat._native_open_trade = None
+    strat._pending_native_exit = None
     strat._bracket_sl_id = None
     strat._bracket_tp1_id = None
     strat._bracket_tp2_id = None
