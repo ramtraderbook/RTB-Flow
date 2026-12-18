@@ -1411,9 +1411,9 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             if body.depth_provider is not None:
                 cmd.extend(["--depth-provider", body.depth_provider])
             if body.depth_profile is not None:
-                cmd.extend(["--depth-profile", body.depth_profile])
+                cmd.extend(["--l2-depth-profile", body.depth_profile])
             if body.depth_levels is not None:
-                cmd.extend(["--depth-levels", str(body.depth_levels)])
+                cmd.extend(["--l2-depth-levels", str(body.depth_levels)])
             if body.signal_start is not None:
                 cmd.extend(["--signal-start", body.signal_start])
             if body.max_ticks is not None:

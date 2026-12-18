@@ -51,7 +51,8 @@ rejects them. The metrics bind their provenance to `trades.json` and
 Omitting the flag keeps the existing raw-L2 source under `--data-dir`
 (normally `data/`) and adds no metadata. Explicit `--depth-provider live`
 selects the repository's `data/` for raw L2 and labels it `native`, meaning
-the recorder's source, not certification. Ticks, klines, OI and bucketed
+the recorder's source, not certification. Any explicit provider selection
+is ineligible for fidelity-requiring robustness analysis. Ticks, klines, OI and bucketed
 depth still follow the normal paths. The selector does not apply to
 Cribado, catalog or parity runs, or the manifest-bound `nautilus_l2_fill`
 lane. Specify the flag only once. The resolver rejects links and junctions in
@@ -63,10 +64,10 @@ configure the recorder or its purge.
 
 ## Optional live-like depth profile
 
-For a standalone raw-L2 Replay, add `--depth-profile live-like` to an explicit
+For a standalone raw-L2 Replay, add `--l2-depth-profile live-like` to an explicit
 `--depth-provider`. It keeps the best bids and asks nearest the touch in each
 snapshot, before conversion and delivery to raw-L2 actors. Set the cap per
-side with `--depth-levels N` (1–100000; default 2000). Gaps, missing seeds, and
+side with `--l2-depth-levels N` (1–100000; default 2000). Gaps, missing seeds, and
 reference boundaries are unchanged. The heatmap is unaffected.
 
 This approximates the depth available in live RTB-Flow; it is **not live

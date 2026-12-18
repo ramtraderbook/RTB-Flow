@@ -404,13 +404,14 @@ NOTE: Must be run with .venv-nautilus Python:
              "source under --data-dir. Explicit live uses <project_root>/data; "
              "cryptohftdata is separate research history (fidelity not certified).",
     )
+    # Keep the existing unique argparse abbreviations of --depth-provider.
     parser.add_argument(
-        "--depth-profile", choices=DEPTH_PROFILES, action=_SingleDepthProvider,
+        "--l2-depth-profile", dest="depth_profile", choices=DEPTH_PROFILES, action=_SingleDepthProvider,
         help="Raw-L2 book depth (default: full; not used by nautilus_l2_fill). "
              "live-like is an approximation and requires --depth-provider.",
     )
     parser.add_argument(
-        "--depth-levels", type=int, action=_SingleDepthProvider,
+        "--l2-depth-levels", dest="depth_levels", type=int, action=_SingleDepthProvider,
         help=f"Levels per side for live-like only (1..{MAX_DEPTH_LEVELS}; default: {DEFAULT_DEPTH_LEVELS}).",
     )
     parser.add_argument(
@@ -620,14 +621,14 @@ NOTE: Must be run with .venv-nautilus Python:
 
     args = parser.parse_args(argv)
     if args.depth_levels is not None and args.depth_profile != "live-like":
-        parser.error("--depth-levels requires --depth-profile live-like")
+        parser.error("--l2-depth-levels requires --l2-depth-profile live-like")
     if args.depth_profile == "live-like":
         if args.depth_provider is None:
-            parser.error("--depth-profile live-like requires --depth-provider")
+            parser.error("--l2-depth-profile live-like requires --depth-provider")
         if args.depth_levels is None:
             args.depth_levels = DEFAULT_DEPTH_LEVELS
         if not 1 <= args.depth_levels <= MAX_DEPTH_LEVELS:
-            parser.error(f"--depth-levels must be between 1 and {MAX_DEPTH_LEVELS}")
+            parser.error(f"--l2-depth-levels must be between 1 and {MAX_DEPTH_LEVELS}")
     if args.depth_provider is not None and (
         args.info or args.use_nautilus_cache or args.use_catalog or args.parity_report
         or args.execution_mode == "nautilus_l2_fill"
@@ -636,7 +637,7 @@ NOTE: Must be run with .venv-nautilus Python:
     if args.depth_provider is not None and args.symbol != "btcusdt":
         parser.error("--depth-provider is only supported for --symbol btcusdt")
     if args.depth_profile is not None and args.execution_mode == "nautilus_l2_fill":
-        parser.error("--depth-profile is not supported with nautilus_l2_fill")
+        parser.error("--l2-depth-profile is not supported with nautilus_l2_fill")
     args.depth_profile_explicit = args.depth_profile is not None
     args.depth_profile = args.depth_profile or "full"
     if args.signal_start is not None:

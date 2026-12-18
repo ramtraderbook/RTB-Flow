@@ -280,8 +280,8 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--symbol` | `btcusdt` | Symbol in lowercase |
 | `--data-dir PATH` | `data/` | Historical data root directory |
 | `--depth-provider {live,cryptohftdata}` | Omitted: existing source under `--data-dir` | Explicit raw-L2 source for standalone Replay only |
-| `--depth-profile {full,live-like}` | `full` | `live-like` requires an explicit `--depth-provider`; not supported with `nautilus_l2_fill` |
-| `--depth-levels N` | 2000 with `live-like` | Keep at most N levels per side (1–100000); invalid outside `live-like` |
+| `--l2-depth-profile {full,live-like}` | `full` | `live-like` requires an explicit `--depth-provider`; not supported with `nautilus_l2_fill` |
+| `--l2-depth-levels N` | 2000 with `live-like` | Keep at most N levels per side (1–100000); invalid outside `live-like` |
 | `--strategies-dir PATH` | `backend/signals/strategies/` | YAML strategies directory |
 | `--output DIR` | `results/nautilus_<ts>_<strat>/` | Output directory |
 | `--verbose` / `-v` | Off | Enable detailed logging and progress |
@@ -547,7 +547,8 @@ the source as uncertified. These runs are never `VALIDATED` and cannot be
 loaded by fidelity-requiring robustness analysis. Omission preserves the
 existing source and adds no provenance field. Explicit `live` chooses
 repository `data/` for raw L2 and labels it `native` (recorder source,
-not certification). Select only once. With an explicit provider, keep
+not certification). Fidelity-requiring robustness analysis also refuses an
+explicit `live` selection. Select only once. With an explicit provider, keep
 `--output` outside the historical root and `data/btcusdt/depth_l2_raw`.
 Other locations (such as `data/replay-results`) are allowed. Omitting the
 selector preserves existing output handling.
@@ -556,7 +557,7 @@ for the example and scope.
 
 #### Optional live-like depth
 
-On raw-L2 Replay, add `--depth-profile live-like --depth-levels 2000`
+On raw-L2 Replay, add `--l2-depth-profile live-like --l2-depth-levels 2000`
 (Lab: `"depth_profile": "live-like", "depth_levels": 2000`) with an explicit
 depth provider. The cap applies to each side, retaining levels nearest the
 touch before raw-L2 actors see the book. This approximates live depth; it is

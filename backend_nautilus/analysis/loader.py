@@ -177,7 +177,8 @@ def load_run(
             no trae la key `"capital"`.
         require_fidelity: HARD-FAIL (fail-closed, default True) si
             `metrics.json` no trae `execution_mode == "nautilus_trade_fill"`
-            y `validation_status == "VALIDATED"` o si usa CryptoHFTData — sin este guard, un
+            y `validation_status == "VALIDATED"`, o si usa profundidad live-like
+            o un proveedor depth explícito — sin este guard, un
             resultado de Cribado/compat podria alimentar un
             `robustness.json` "ROBUSTO" silenciosamente (judgment-day G2).
             Poner en `False` es un opt-out DELIBERADO, solo para call sites
@@ -227,16 +228,21 @@ def load_run(
         )
 
     depth_provider = raw_metrics.get("depth_provider")
+    depth_fidelity_error = None
     if isinstance(depth_provider, dict) and (
         depth_provider.get("provider") == "cryptohftdata"
         or depth_provider.get("fidelity") == "uncertified"
     ):
+        depth_fidelity_error = "CryptoHFTData raw L2 — fidelity not certified."
+    elif raw_metrics.get("depth_profile") == "live-like":
+        depth_fidelity_error = "depth live-like top-N (approximation) is not fidelity evidence."
+    elif "depth_provider" in raw_metrics:
+        depth_fidelity_error = "explicit depth provider is not the default Replay source."
+
+    if depth_fidelity_error is not None:
         if require_fidelity:
-            raise RobustnessInputError(
-                "Fidelity guard failed: CryptoHFTData raw L2 — fidelity not certified."
-            )
-        # Older artifacts may claim VALIDATED even with uncertified provenance.
-        # Keep the source identity intact, but never pass that claim downstream.
+            raise RobustnessInputError(f"Fidelity guard failed: {depth_fidelity_error}")
+        # Preserve provenance without passing an unearned VALIDATED claim downstream.
         if raw_metrics.get("validation_status") == "VALIDATED":
             raw_metrics = {**raw_metrics, "validation_status": "WARNING"}
 

@@ -249,7 +249,7 @@ def test_depth_provider_projection(client, tmp_path, monkeypatch, label, profile
                     "fidelity": "uncertified" if label == "cryptohftdata" else "native"}
         assert all(payload["depth_provider"] == expected for payload in payloads)
 
-    for flag, value in (("--depth-profile", profile), ("--depth-levels", levels)):
+    for flag, value in (("--l2-depth-profile", profile), ("--l2-depth-levels", levels)):
         if value is None:
             assert flag not in cmd
         else:

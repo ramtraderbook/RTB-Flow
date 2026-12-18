@@ -1,3 +1,4 @@
+import argparse
 from datetime import datetime, timezone
 import json
 import sys
@@ -12,17 +13,102 @@ from backend_nautilus.tests.test_depth_provider_replay import _DAY, _run_cli
 from scripts import run_backtest_nautilus as cli
 
 
+# Long and short option spellings from the parser at 8b708cc4. Keep this
+# inventory frozen so additions cannot redefine which prefixes used to work.
+_BASE_OPTIONS = """
+-h --help --strategy --from --to --signal-start --mode --capital --leverage
+--slippage-pct --fees-pct --maker-fees-pct --symbol --data-dir --depth-provider
+--data-quality-report --strategies-dir --output --verbose -v --progress --yes
+-y --execution-mode --limit-fill-rule --l2-manifest-path --l2-authority-path
+--l2-project-id --force-native --parity-report --latency-ms --insert-latency-ms
+--cancel-latency-ms --prob-fill-on-limit --prob-slippage --fill-model-seed
+--native-bracket-exits --legacy-bar-exits --no-liquidation-halt
+--no-funding-settlement --max-ticks --info --use-catalog --use-nautilus-cache
+--imbalance-warmup-days --cache-dir --catalog-dir --planner-mode
+""".split()
+_BASE_DEST_OVERRIDES = {"-h": "help", "-v": "verbose", "-y": "yes", "--from": "date_from", "--to": "date_to"}
+
+
+def test_every_existing_unique_abbreviation_preserves_its_destination(monkeypatch, capsys):
+    parsers = []
+    original = argparse.ArgumentParser.parse_args
+
+    def capture(parser, *args, **kwargs):
+        parsers.append(parser)
+        return original(parser, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(argparse.ArgumentParser, "parse_args", capture)
+        cli._parse_args([])
+    parser, = parsers
+    errors = []
+    for option in _BASE_OPTIONS:
+        dest = _BASE_DEST_OVERRIDES.get(option, option.lstrip("-").replace("-", "_"))
+        action = next(a for a in parser._actions if option in a.option_strings)
+        assert action.dest == dest
+        abbreviations = [option] + [
+            option[:end] for end in range(3, len(option))
+            if option.startswith("--") and sum(o.startswith(option[:end]) for o in _BASE_OPTIONS) == 1
+        ]
+        for prefix in abbreviations:
+            if dest == "help":
+                with pytest.raises(SystemExit) as exc:
+                    parser.parse_args([prefix])
+                assert exc.value.code == 0
+                assert "usage:" in capsys.readouterr().out
+                continue
+            value = str(next(iter(action.choices))) if action.choices else "1"
+            suffixes = [()] if action.nargs == 0 else [(value,), ("=" + value,)]
+            for suffix in suffixes:
+                if suffix and suffix[0].startswith("="):
+                    full, abbrev = [option + suffix[0]], [prefix + suffix[0]]
+                else:
+                    full, abbrev = [option, *suffix], [prefix, *suffix]
+                # Parse through the real ArgumentParser; leave unrelated CLI
+                # cross-option requirements (e.g. signal-start dates) out.
+                expected = vars(parser.parse_args(full))
+                try:
+                    assert vars(parser.parse_args(abbrev)) == expected
+                except SystemExit as exc:
+                    errors.append((abbrev, dest, exc.code, capsys.readouterr().err.splitlines()[-1]))
+    assert not errors
+
+
+_PROVIDER_PREFIXES = ("--de", "--dep", "--dept", "--depth", "--depth-", "--depth-p", "--depth-pr", "--depth-pro")
+
+
+@pytest.mark.parametrize("prefix", _PROVIDER_PREFIXES)
+@pytest.mark.parametrize("equals", [False, True])
+def test_existing_provider_abbreviations_remain_full_depth(prefix, equals, capsys):
+    argv = [f"{prefix}=live"] if equals else [prefix, "live"]
+    args = cli._parse_args(argv)
+    assert (args.depth_provider, args.depth_profile, args.depth_levels) == ("live", "full", None)
+    assert args.depth_profile_explicit is False
+    assert capsys.readouterr() == ("", "")
+    with pytest.raises(SystemExit) as exc:
+        cli._parse_args([*argv, "--depth-provider=live"])
+    assert exc.value.code == 2
+    stdout, stderr = capsys.readouterr()
+    assert stdout == ""
+    assert stderr.splitlines()[-1].endswith("argument --depth-provider: may only be specified once")
+
+
 @pytest.mark.parametrize(("args", "error"), [
-    (["--depth-profile", "other"], "argument --depth-profile: invalid choice: 'other'"),
-    (["--depth-profile", "live-like"], "--depth-profile live-like requires --depth-provider"),
-    (["--depth-profile", "full", "--execution-mode", "nautilus_l2_fill"],
-     "--depth-profile is not supported with nautilus_l2_fill"),
-    (["--depth-levels", "1"], "--depth-levels requires --depth-profile live-like"),
-    (["--depth-profile", "full", "--depth-levels", "2000"], "--depth-levels requires --depth-profile live-like"),
-    (["--depth-provider", "live", "--depth-profile", "live-like", "--depth-levels", "0"],
-     "--depth-levels must be between 1 and 100000"),
-    (["--depth-provider", "live", "--depth-profile", "live-like", "--depth-levels", "100001"],
-     "--depth-levels must be between 1 and 100000"),
+    (["--l2-depth-profile", "other"], "argument --l2-depth-profile: invalid choice: 'other'"),
+    (["--l2-depth-profile", "live-like"], "--l2-depth-profile live-like requires --depth-provider"),
+    (["--l2-depth-profile", "full", "--execution-mode", "nautilus_l2_fill"],
+     "--l2-depth-profile is not supported with nautilus_l2_fill"),
+    (["--l2-depth-levels", "1"], "--l2-depth-levels requires --l2-depth-profile live-like"),
+    (["--l2-depth-profile", "full", "--l2-depth-levels", "2000"],
+     "--l2-depth-levels requires --l2-depth-profile live-like"),
+    (["--depth-provider", "live", "--l2-depth-profile", "live-like", "--l2-depth-levels", "0"],
+     "--l2-depth-levels must be between 1 and 100000"),
+    (["--depth-provider", "live", "--l2-depth-profile", "live-like", "--l2-depth-levels", "100001"],
+     "--l2-depth-levels must be between 1 and 100000"),
+    (["--l2-depth-profile", "full", "--l2-depth-p=full"],
+     "argument --l2-depth-profile: may only be specified once"),
+    (["--l2-depth-levels", "2000", "--l2-depth-l=2000"],
+     "argument --l2-depth-levels: may only be specified once"),
 ])
 def test_depth_profile_validation(args, error, capsys):
     with pytest.raises(SystemExit) as exc:
@@ -35,9 +121,9 @@ def test_depth_profile_validation(args, error, capsys):
 
 @pytest.mark.parametrize("levels", [1, 100000, None])
 def test_valid_depth_levels(levels):
-    argv = ["--depth-provider", "cryptohftdata", "--depth-profile", "live-like"]
+    argv = ["--depth-provider", "cryptohftdata", "--l2-depth-profile", "live-like"]
     if levels is not None:
-        argv += ["--depth-levels", str(levels)]
+        argv += ["--l2-depth-levels", str(levels)]
     assert cli._parse_args(argv).depth_levels == (2000 if levels is None else levels)
 
 
@@ -83,7 +169,7 @@ take_profit: {type: rr_ratio, value: 2.0}
     monkeypatch.setattr(data_loader.DataLoader, "_raw_l2_snapshot_from_book", staticmethod(record_book))
     runs = []
     label = "depth live-like top-N (approximation)"
-    for extra in ([], ["--depth-profile", "live-like", "--depth-levels", "2"], []):
+    for extra in ([], ["--l2-depth-profile", "live-like", "--l2-depth-levels", "2"], []):
         out = tmp_path / f"out{len(runs)}"
         monkeypatch.setattr(sys, "argv", ["run_backtest_nautilus.py", "--strategy", "layering_probe",
             "--strategies-dir", str(strategy_dir), "--from", _DAY, "--to", _DAY,
