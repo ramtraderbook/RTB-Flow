@@ -50,9 +50,11 @@ def plan_for(store, *, two=False, identity="authored"):
     return load(store, payload)
 
 
-def runner_for(tmp_path, calls, *, plan=None, failure=None):
+def runner_for(tmp_path, calls, *, plan=None, failure=None, yaml_bytes=YAML):
+    import hashlib
     staged = tmp_path / "staged.yaml"
-    staged.write_bytes(YAML)
+    staged.write_bytes(yaml_bytes)
+    digest = hashlib.sha256(yaml_bytes).hexdigest()
 
     def execute(argv, **kwargs):
         calls.append((argv, kwargs))
@@ -66,7 +68,7 @@ def runner_for(tmp_path, calls, *, plan=None, failure=None):
             "date_from": argv[argv.index("--from") + 1],
             "date_to": argv[argv.index("--to") + 1],
             "entry_signal_observations": {
-                "strategy_yaml_sha256": SHA, "observations": [], "count": 0,
+                "strategy_yaml_sha256": digest, "observations": [], "count": 0,
             },
         }
         if failure == "hash":
@@ -85,6 +87,15 @@ def runner_for(tmp_path, calls, *, plan=None, failure=None):
         output_root=tmp_path / "outputs", python="fixture-python",
         run_process=execute, **options,
     )
+
+
+def test_maker_reproducer_requests_cross(tmp_path, store):
+    example = plan_for(store).examples_file.examples[0]
+    calls = []
+    runner_for(tmp_path, calls, yaml_bytes=YAML + b'\nexecution:\n  tp_order: limit_post_only\n')(example)
+    assert len(calls) == 1
+    argv, _ = calls[0]
+    assert argv[argv.index('--limit-fill-rule') + 1] == 'cross'
 
 
 def test_legacy_runner_keeps_original_argv_callback_and_outcome(tmp_path, store):

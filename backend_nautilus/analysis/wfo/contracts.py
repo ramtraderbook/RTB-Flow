@@ -124,6 +124,15 @@ class SegmentMetrics:
     total_pnl_raw: float = 0.0
     total_pnl_pct_raw: float = 0.0
     haircut_roundtrip_bps: float = 0.0
+    limit_fill_rule: str | None = None
+    limit_entry: dict | None = None
+    limit_execution: dict | None = None
+
+
+def segment_receipt_dict(items):
+    """Keep the old serialized shape for segments without maker diagnostics."""
+    from backend_nautilus.campaign.maker_replay import MAKER_FIELDS
+    return {key: value for key, value in items if key not in MAKER_FIELDS or value is not None}
 
 
 @dataclass(frozen=True)

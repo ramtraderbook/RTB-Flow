@@ -3,6 +3,7 @@ import json
 import hashlib
 from pathlib import Path
 
+from backend_nautilus.campaign.maker_replay import cribado_activity_count, is_maker_screening
 from backend_nautilus.campaign.store import CampaignStore, _open_db
 from backend_nautilus.campaign.stage_runs import verified_dual_replay
 
@@ -137,21 +138,22 @@ class FunnelStore:
                 data = Path(gate['artifact_path']).read_bytes()
                 if hashlib.sha256(data).hexdigest() != gate['artifact_sha256']:
                     raise ValueError('hash mismatch')
-                trades = json.loads(data)['total_trades']
-                if type(trades) is not int or trades < 0:
-                    raise ValueError('invalid trade count')
+                payload = json.loads(data)
+                activity = cribado_activity_count(payload)
+                if type(activity) is not int or activity < 0 or (activity == 0 and is_maker_screening(payload)):
+                    raise ValueError('invalid Cribado activity count')
             except (OSError, TypeError, ValueError, KeyError, UnicodeError):
                 conn.execute('INSERT OR IGNORE INTO campaign_funnel_discards VALUES (?,?,?,?)',
                              (campaign_id, cid, 'unverifiable Cribado artifact', now_ms))
                 continue
-            eligible.append((trades, cid, gate['id'], gate['artifact_sha256']))
+            eligible.append((activity, cid, gate['id'], gate['artifact_sha256']))
         if pending:
             raise FunnelNotReady(pending)
         boundary = conn.execute('SELECT COALESCE(MAX(id),0) FROM campaign_gate_results WHERE campaign_id=?', (campaign_id,)).fetchone()[0]
         conn.execute('INSERT INTO campaign_funnel_boundaries VALUES (?,?)', (campaign_id, boundary))
         eligible.sort(key=lambda item: (-item[0], item[1]))
-        for pos, (trades, cid, gid, sha) in enumerate(eligible[:funnel['shortlist_k']], 1):
-            conn.execute('INSERT INTO campaign_funnel_members VALUES (?,?,?,?,?,?)', (campaign_id, pos, cid, trades, gid, sha))
+        for pos, (activity, cid, gid, sha) in enumerate(eligible[:funnel['shortlist_k']], 1):
+            conn.execute('INSERT INTO campaign_funnel_members VALUES (?,?,?,?,?,?)', (campaign_id, pos, cid, activity, gid, sha))
         conn.execute('UPDATE campaign_funnels SET status=?, frozen_at_ms=?, version=version+1 WHERE campaign_id=?',
                      ('FROZEN' if eligible else 'NONE_PASS', now_ms, campaign_id))
 

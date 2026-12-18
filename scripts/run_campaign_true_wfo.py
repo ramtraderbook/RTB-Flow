@@ -182,10 +182,14 @@ def execute(args, runner=None):
                     value = getattr(args, key, None)
                     if value is not None:
                         command += ['--' + key, str(value)]
+            from backend_nautilus.campaign.maker_replay import is_maker_screening, maker_replay_argv
+            maker_flags = maker_replay_argv(files[point_id])
             if model is None:
                 command += ['--use-nautilus-cache', '--execution-mode', 'compat_fixed_slippage']
-            elif model == 'bar_close_heuristic':
-                command += ['--legacy-bar-exits']
+            else:
+                command += maker_flags
+                if model == 'bar_close_heuristic':
+                    command += ['--legacy-bar-exits']
             command += ['--output', str(directory), '--yes']
             try:
                 child = runner(command)
@@ -204,7 +208,8 @@ def execute(args, runner=None):
                 (metrics.get('date_from'), metrics.get('date_to')) != tuple(window) or
                 metrics.get('execution_mode') != mode or
                 metrics.get('result_class') != ('SCREENING' if model is None else 'VALIDATED') or
-                (model is not None and metrics.get('exit_model') != model)):
+                (model is not None and metrics.get('exit_model') != model) or
+                (model is None and is_maker_screening(metrics) != bool(maker_flags))):
                 raise ValueError('metrics context mismatch')
             result = {'metrics_path': str(metrics_path), 'metrics_sha256': digest(raw)}
             if model is not None:

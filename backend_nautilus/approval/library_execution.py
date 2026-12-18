@@ -183,9 +183,11 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
             try:
                 results_root.mkdir(parents=True, exist_ok=True)
                 output = Path(tempfile.mkdtemp(prefix='smoke-', dir=results_root))
+                from backend_nautilus.campaign.maker_replay import maker_replay_argv
                 result = runner([str(sys.executable), str(PROJECT_ROOT / 'scripts/run_backtest_nautilus.py'),
                                  '--strategy', ctx.strategy_name, '--strategies-dir', ctx.results_root,
-                                 '--from', smoke_from, '--to', smoke_to, '--output', str(output), '--yes'],
+                                 '--from', smoke_from, '--to', smoke_to, *maker_replay_argv(data),
+                                 '--output', str(output), '--yes'],
                                 cwd=PROJECT_ROOT, text=True, capture_output=True, check=False)
                 metrics = list(output.rglob('metrics.json'))
                 if result.returncode != 0 or len(metrics) != 1:

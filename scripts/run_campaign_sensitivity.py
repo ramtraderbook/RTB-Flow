@@ -211,6 +211,8 @@ def execute(args, runner=None):
             progress = {'binding': binding, 'points': {}}
     except (OSError, ValueError, AttributeError):
         progress = {'binding': binding, 'points': {}}
+    from backend_nautilus.campaign.maker_replay import maker_metrics, maker_replay_argv
+
     result_dirs, points = {}, []
     for point in plan['points']:
         point_id = point['point_id']
@@ -242,6 +244,7 @@ def execute(args, runner=None):
                 command += ['--capital', str(args.capital)]
             if args.leverage is not None:
                 command += ['--leverage', str(args.leverage)]
+            command += maker_replay_argv(files[point_id])
             result = runner(command + ['--output', str(directory), '--yes'])
             if result.returncode != 0:
                 return _error(1, f'replay child failed with exit {result.returncode}')
@@ -258,7 +261,8 @@ def execute(args, runner=None):
                 os.fsync(handle.fileno())
             os.replace(temporary, progress_path)
         result_dirs[point_id] = str(directory)
-        points.append({'point_id': point_id, 'yaml_sha256': point['yaml_sha256'], 'result_dir': str(directory), 'metrics_sha256': previous['metrics_sha256']})
+        points.append({'point_id': point_id, 'yaml_sha256': point['yaml_sha256'], 'result_dir': str(directory),
+                       'metrics_sha256': previous['metrics_sha256'], **maker_metrics(item)})
     evaluation = evaluate_oat(plan, result_dirs, min_trades=OAT_MIN_TRADES, retention=OAT_RETENTION)
     if replay_identity(args.is_from, args.is_to) != identity:
         return _error(1, 'replay identity changed while points were replaying')

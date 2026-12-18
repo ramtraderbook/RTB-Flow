@@ -204,6 +204,7 @@ from backend_nautilus.campaign.gates.live_gates import (
     TestnetEvidenceGate,
 )
 from backend_nautilus.campaign.machine import apply_gate_result, mint, SnapshotVerificationError
+from backend_nautilus.campaign.maker_replay import is_maker_screening, maker_metrics, maker_replay_argv_for_strategy
 from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_binding, replay_identity, verify_oat_artifact
 
 
@@ -919,7 +920,7 @@ class CampaignDriver:
                     payload = json.loads(artifact)
                     if funnel is not None and gate_id == 'replay' and payload.get('execution_mode') != 'nautilus_trade_fill':
                         raise ValueError('funnel replay requires execution_mode nautilus_trade_fill')
-                    if funnel is not None and gate_id == 'cribado':
+                    if funnel is not None and gate_id == 'cribado' and not is_maker_screening(payload):
                         gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                             'total_trades': payload.get('total_trades')})
                     config = execution_config_from_metrics(payload)
@@ -1374,6 +1375,8 @@ class CampaignDriver:
         result = gate.evaluate(ctx, results_dir=results_dir, metrics_path=snapshot,
                                artifact_bytes=artifact, **(extra_evaluate_kwargs or {}))
         details = {**result.to_plain_dict(), 'source_results_dir': str(results_dir)}
+        if gate_id == 'replay' and result.verdict is not Verdict.ENGINE_ERROR:
+            details.update(maker_metrics(json.loads(artifact)))
         if gate_id in {'replay', 'oos'}:
             companions = {}
             for name in ('equity', 'trades'):
@@ -1540,7 +1543,8 @@ class CampaignDriver:
             except (OSError, ValueError):
                 continue
             companions[name] = {'path': path, 'sha256': hashlib.sha256(data).hexdigest()}
-        return replace(result, artifact_path=snapshot, details={**result.to_plain_dict(),
+        diagnostics = (maker_metrics(json.loads(artifact)) if result.verdict is not Verdict.ENGINE_ERROR else {})
+        return replace(result, artifact_path=snapshot, details={**result.to_plain_dict(), **diagnostics,
                        'companion_artifacts': companions,
                        'companion_binding': {'candidate_id': ctx.candidate_id, 'gate_id': gate.gate_id,
                                              'metrics_sha256': result.artifact_sha256,
@@ -2082,6 +2086,11 @@ class CampaignDriver:
             cmd_args.extend(
                 ["--use-nautilus-cache", "--execution-mode", "compat_fixed_slippage"]
             )
+        else:
+            try:
+                cmd_args += maker_replay_argv_for_strategy(self._strategies_dir, self._strategy_name)
+            except OSError as exc:
+                return None, f"cannot read strategy execution for {gate_id}: {exc}"
         if legacy_bar_exits:
             if gate_id != 'replay':
                 raise ValueError('legacy exit model is only supported for replay')

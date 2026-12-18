@@ -22,6 +22,35 @@ siendo falso. Para Cribado expone la metadata de cada día y señala como huecos
 provenance faltante, degradada o con menos de los 60 días recomendados por
 ADR-0012. Esto no aprueba trading ni modifica true WFO. Ver `CAMPAIGN_OPERATOR_RUNBOOK.md`.
 
+## Ejecución maker en Campaign
+
+Las estrategias con `execution.entry_order: limit` o `execution.tp_order: limit_post_only`
+usan `--limit-fill-rule cross` en cada Replay Nautilus fresco: smoke y ejemplos
+semánticos, optimización, ambos carriles de Replay y WFO, true WFO, sensibilidad
+OAT, escenarios, latencia y OOS. Campaign fija `cross`; no ofrece un selector
+`touch`. Sin opt-in maker no agrega el flag ni cambia las métricas. Se conservan
+los gates y la cantidad de carriles de cada etapa: Replay/WFO siguen exigiendo
+nativo y `--legacy-bar-exits`, y OOS sigue siendo una sola mirada.
+
+Cribado maker devuelve `execution_ignored: maker` y `entry_times`; no devuelve
+PnL, WR ni conteos de fills. El gate de actividad y el funnel cuentan esas
+señales. En la optimización pre-mint y en el train de true WFO no hay prefiltro
+financiero ni ranking de Cribado para maker: entra `p0000` y se completan los
+lugares por orden de grilla. La evidencia registra `shortlist_reason:
+maker_screening_signals_only`. Solo el Replay fresco decide ganador y resultado.
+Monte Carlo reutiliza los dos Replay IS sellados y no
+lanza un Replay adicional; si la evidencia no permite verificar los costos o la
+exposición solicitados, permanece INCONCLUSIVE.
+
+Escenarios y latencia consumen recibos de sus herramientas existentes, no
+lanzan un trabajo desde el gate. El sweep de latencia maker usa `--latency-ms`
+como retardo común (sin extras distintos de inserción y cancelación) y no
+publica un recibo si la celda maker no confirma esa configuración. Los recibos
+y las vistas de Replay muestran `limit_entry` cuando hay entrada LIMIT y
+`limit_execution` para la ejecución maker, con fills, comisiones por pata y
+fallbacks de TP. Son métricas del simulador, no evidencia de prioridad FIFO real
+ni autorización para operar en vivo.
+
 ## Monte Carlo opt-in
 
 Después de sensibilidad y antes de escenarios, `monte_carlo` reutiliza los trades IS de ambos Replay Nautilus frescos, nunca Cribado ni OOS. `mc-v1` autentica ambos inputs antes de decidir: evidencia insuficiente en cualquier modelo es INCONCLUSIVE; con evidencia completa, cualquier violación es FAIL; ambos deben pasar. El piloto exige al menos 30 trades por modelo, DD P90 ≤ 30% del capital y profit P10 ≥ 0%; ruina (equity ≤ 50% del capital) se informa, no gatea. No autoriza trading.
@@ -70,7 +99,7 @@ New parameter approvals must explicitly declare `"campaign_oos_policy":{"version
 
 A winner terminally rejected downstream before any OOS reservation is reconciled to the next frozen finalist, with an append-only `REJECTED_DOWNSTREAM` audit event preserving the original PASS. The decisive boundary advances, so the next finalist requires its own fresh admitted Replay; exhaustion yields `NONE_PASS`. A reserved or consumed OOS look prevents advancement, and a rejected winner is never OOS-eligible.
 
-The `campaign.funnel.FunnelStore` library freezes up to K Cribado PASS candidates by descending activity trade count from hash-verified Cribado artifact bytes, then candidate ID. Invalid or missing artifacts are discarded with a reason. PnL, win rate and Sharpe never order or approve candidates; the discard-only financial prefilter available elsewhere is not offered in campaigns v1. Pending, INCONCLUSIVE and ENGINE_ERROR results prevent freezing; terminal rejected candidates do not. Operators can call `FunnelStore.discard(campaign_id, candidate_id, reason, now_ms)` while OPEN to exclude a variant that cannot screen. Frozen members are evaluated sequentially using transition-backed Replay evidence with an artifact hash, newer than both freeze and the preceding decisive attempt. FAIL advances, PASS selects the winner, and inconclusive or engine errors remain retryable. Rejected candidates are discarded before pending checks and ranking, including those with earlier PASS or inconclusive evidence. A terminal rejected frozen member is recorded as SKIPPED with the campaign's current maximum gate ID as its boundary; the next turn starts after that boundary. Decisive Replay evidence must carry the driver's `funnel_decisive` admission marker matching the member position and current boundary; unmarked or mismatched evidence is ignored during reconciliation and refused by direct recording. Only the winner is OOS-eligible when a funnel exists. Opening a new funnel after a Replay result or OOS reservation, or while Replay/OOS is in flight, is refused. Funnels frozen without a recorded boundary (possible only with an unreleased intermediate build) fail closed. This is an RTB-MT5 funnel-v1 analogue, adapted for Nautilus.
+The `campaign.funnel.FunnelStore` library freezes up to K Cribado PASS candidates by descending activity count from hash-verified Cribado artifact bytes, then candidate ID (historical trade count for MARKET; `entry_times` signal count for maker). Invalid or missing artifacts are discarded with a reason. PnL, win rate and Sharpe never order or approve candidates; the discard-only financial prefilter available elsewhere is not offered in campaigns v1. Pending, INCONCLUSIVE and ENGINE_ERROR results prevent freezing; terminal rejected candidates do not. Operators can call `FunnelStore.discard(campaign_id, candidate_id, reason, now_ms)` while OPEN to exclude a variant that cannot screen. Frozen members are evaluated sequentially using transition-backed Replay evidence with an artifact hash, newer than both freeze and the preceding decisive attempt. FAIL advances, PASS selects the winner, and inconclusive or engine errors remain retryable. Rejected candidates are discarded before pending checks and ranking, including those with earlier PASS or inconclusive evidence. A terminal rejected frozen member is recorded as SKIPPED with the campaign's current maximum gate ID as its boundary; the next turn starts after that boundary. Decisive Replay evidence must carry the driver's `funnel_decisive` admission marker matching the member position and current boundary; unmarked or mismatched evidence is ignored during reconciliation and refused by direct recording. Only the winner is OOS-eligible when a funnel exists. Opening a new funnel after a Replay result or OOS reservation, or while Replay/OOS is in flight, is refused. Funnels frozen without a recorded boundary (possible only with an unreleased intermediate build) fail closed. This is an RTB-MT5 funnel-v1 analogue, adapted for Nautilus.
 
 The driver attempts freeze automatically after every Cribado result. Before Replay or OOS enforcement it reconciles committed gate evidence under a single transaction, repairing interrupted freeze or decisive-attempt recording. Replay refuses with BUSY (`funnel_not_frozen`, `not_shortlisted`, `funnel_out_of_order`, or `funnel_closed`); A nonwinner OOS request refuses with `dual_replay_required` before reveal. Only the winner can reveal OOS. These BUSY refusals use CLI exit 3. Reconciliation does not itself execute Replay or grant approval.
 
@@ -127,7 +156,7 @@ The library-only Python intake `campaign.library.import_strategy_version` accept
 
 `python scripts/run_campaign.py create --config-id ID --campaign-id ID --candidate-id ID --ts-ms INTEGER --db EXPLICIT.db` atomically creates an IDEA candidate and REQUESTED_UNVERIFIED link. It does not mint, run gates, execute or grant financial approval. Duplicate identities are refused rather than adopted. Empty parameters remain pending the existing owner checkpoint; explicit parameters retain authoring semantics. The bounded library-bound CLI `run` starts or resumes persisted progress; see [execution](CAMPAIGN_EXECUTION.md).
 
-Smoke and Cribado reject boolean, missing or non-integer `total_trades` as technical errors, not financial failures. Reports recheck the linked artifact bytes and activity count; Cribado also checks its minted YAML binding and the recorded result class and signal flag. Missing or inconsistent evidence prevents the report from rendering. Existing zero-count behavior and Replay thresholds remain unchanged.
+Smoke and MARKET Cribado reject boolean, missing or non-integer `total_trades` as technical errors, not financial failures. Maker Cribado instead validates the `entry_times` signal list. Reports recheck the linked artifact bytes and activity count; Cribado also checks its minted YAML binding and the recorded result class and signal flag. Missing or inconsistent evidence prevents the report from rendering. Existing zero-count behavior and Replay thresholds remain unchanged.
 
 The revised Campaign coordinator projects parameters from the same staged YAML bytes whose hash it verifies; its existing candidate-specific owner checkpoint continues to bind parameters, YAML, semantic, economics and window hashes. This is not financial approval. Its shared `campaign.pre_mint.advance_pre_mint_step` dispatches only one existing IDEA, static, smoke or semantic step; unsupported states return control without side effects. The caller remains responsible for verified input, candidate creation and approval/mint. This helper does not yet provide orchestration or a CLI. The legacy multi-candidate bundle repair is deferred.
 
