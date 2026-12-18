@@ -133,6 +133,47 @@ def test_depth_queue_accumulates_all_messages_in_order() -> None:
     assert manager._queues["depth"].get_nowait().data["seq"] == 3
 
 
+def test_aligned_depth_reports_queue_loss_and_never_relays_closed_generation(monkeypatch) -> None:
+    monkeypatch.setattr(ws_manager_module, "WS_DEPTH_QUEUE_MAXSIZE", 1)
+
+    async def run() -> None:
+        events = []
+
+        async def on_depth(frame):
+            if frame["final_update_id"] == 4:
+                raise asyncio.QueueFull
+            events.append(("frame", frame["source_generation"], frame["final_update_id"]))
+
+        manager = BinanceWSManager(
+            "wss://example.test/stream", queue_maxsize=1, on_depth=on_depth,
+            on_depth_lost=lambda gen: events.append(("lost", gen)),
+        )
+
+        def enqueue(last, gen):
+            manager._enqueue("depth", {"U": last, "u": last, "pu": last - 1, "T": last}, gen)
+
+        manager._running = True
+        manager._active_generation = 2
+        try:
+            enqueue(1, 1)  # closed generation
+            manager._ensure_workers()
+            await asyncio.wait_for(manager._queues["depth"].join(), 1)
+            assert events == []
+            enqueue(2, 2)
+            enqueue(3, 2)  # WS FIFO overflow
+            assert events == [("lost", 2)]
+            await asyncio.wait_for(manager._queues["depth"].join(), 1)
+            enqueue(4, 2)  # callback's downstream FIFO overflow
+            await asyncio.wait_for(manager._queues["depth"].join(), 1)
+            assert events == [("lost", 2), ("frame", 2, 3), ("lost", 2)]
+            assert manager.get_stats()["queues"]["depth"]["dropped"] == 1
+        finally:
+            manager._running = False
+            await manager._stop_workers()
+
+    asyncio.run(run())
+
+
 def test_manager_accepts_split_futures_urls() -> None:
     """El manager debe soportar /market y /public en conexiones separadas."""
 

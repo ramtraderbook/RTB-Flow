@@ -333,7 +333,10 @@ class DepthL2RawRecorder:
 
     # ── Callback del stream (HOT PATH — debe ser O(1), sin I/O) ────────────
 
-    def on_depth(self, diff_message: dict[str, Any], book_snapshot: dict | None = None) -> None:
+    def on_depth(
+        self, diff_message: dict[str, Any], book_snapshot: dict | None = None,
+        *, aligned: bool = False, seed: bool = False,
+    ) -> None:
         """Llamar desde el handler depth de main.py por cada diff APLICADO.
 
         `diff_message`: dict ya parseado/aplicado (parse_depth), con
@@ -344,8 +347,10 @@ class DepthL2RawRecorder:
         decide y arma el snapshot solo en ese caso). B4: llega en forma CRUDA
         (`DOMProcessor.copy_book_raw()`, dicts {price: qty} congelados,
         copiados SÍNCRONOS en el loop justo después de aplicar el diff — el
-        acople con `last_u` se preserva); el filtro q>0 + round(q, 4) legacy
-        se aplica en `_checkpoint_row()` dentro del executor del flush.
+        acople con `last_u` se preserva). En el carril alineado se preserva la
+        precisión de los diffs; el redondeo legacy vive en `_checkpoint_row()`.
+        `seed` guarda solo el checkpoint post-puente (sin diff duplicado ni
+        predecesor sintético).
 
         Estrictamente O(1): solo appends a deques acotados en memoria (C4:
         `deque(maxlen=...)` — drop-oldest O(1) si el hard cap se alcanza,
@@ -364,14 +369,22 @@ class DepthL2RawRecorder:
         if not self._running:
             return
 
-        self._append_bounded(self._diff_buffer, self._diff_row(diff_message), "diff")
-        self._session_diffs += 1
+        if seed:
+            if book_snapshot is None:
+                raise ValueError("un segmento L2 requiere checkpoint inicial")
+            # El puente ya está plegado en el checkpoint. Publicarlo como diff
+            # podría conectar dos segmentos que no comparten la misma semilla.
+        else:
+            self._append_bounded(self._diff_buffer, self._diff_row(diff_message), "diff")
+            self._session_diffs += 1
 
         if book_snapshot is not None:
             ts = int(diff_message.get("timestamp", 0) or 0)
             self._last_checkpoint_ts_ms = ts
             last_u = int(diff_message.get("final_update_id", 0) or 0)
             pending_entry = {"snapshot": book_snapshot, "timestamp": ts, "last_u": last_u}
+            if aligned:
+                pending_entry["exact"] = True
             self._append_bounded(self._checkpoint_buffer, pending_entry, "checkpoint")
             self._session_checkpoints += 1
 
@@ -493,7 +506,9 @@ class DepthL2RawRecorder:
             "ask_qtys": [float(q) for _, q in asks],
         }
 
-    def _checkpoint_row(self, book_snapshot: dict, event_ts_ms: int, last_u: int = -1) -> dict:
+    def _checkpoint_row(
+        self, book_snapshot: dict, event_ts_ms: int, last_u: int = -1, *, exact: bool = False,
+    ) -> dict:
         """Construye un row de checkpoint a partir de un book snapshot crudo.
 
         B4: el tap de main.py ahora entrega la forma CRUDA de
@@ -502,7 +517,8 @@ class DepthL2RawRecorder:
         `q > 0` y el MISMO `round(q, 4)` que aplicaba el
         `get_book_snapshot()` legacy (el round se movió acá junto con la
         materialización), así los bytes del parquet quedan idénticos a los
-        de antes. También se acepta la forma lista legacy
+        de antes para callers legacy. Con `exact=True` no se redondea.
+        También se acepta la forma lista legacy
         `[[price, qty], ...]` (tests/oráculo de paridad).
 
         C5 honestidad / G1 fix: NO es O(1) — acá se ordena el book completo:
@@ -521,11 +537,9 @@ class DepthL2RawRecorder:
         bids_src = book_snapshot.get("bids") or []
         asks_src = book_snapshot.get("asks") or []
         if isinstance(bids_src, dict):
-            # Forma cruda: mismo filtro q>0 + round(q, 4) que el legacy
-            # get_book_snapshot() aplicaba ANTES de llegar acá.
-            bids_src = [[p, round(q, 4)] for p, q in bids_src.items() if q > 0]
+            bids_src = [[p, q if exact else round(q, 4)] for p, q in bids_src.items() if q > 0]
         if isinstance(asks_src, dict):
-            asks_src = [[p, round(q, 4)] for p, q in asks_src.items() if q > 0]
+            asks_src = [[p, q if exact else round(q, 4)] for p, q in asks_src.items() if q > 0]
         bids = sorted(bids_src, key=lambda x: x[0], reverse=True)
         asks = sorted(asks_src, key=lambda x: x[0])
         if self._level_cap > 0:
@@ -698,7 +712,8 @@ class DepthL2RawRecorder:
         la granularidad real de la falla) y lanza `_PartialFlushError` para
         que `_flush_async()` re-encole SOLO eso."""
         ckpt_rows = [
-            self._checkpoint_row(entry["snapshot"], entry["timestamp"], last_u=entry.get("last_u", -1))
+            self._checkpoint_row(entry["snapshot"], entry["timestamp"], last_u=entry.get("last_u", -1),
+                                 exact=entry.get("exact", False))
             for entry in ckpt_entries
         ]
         failed_diff_rows, failed_ckpt_rows, causes = self._write_parquet(diff_rows, ckpt_rows)

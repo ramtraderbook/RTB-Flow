@@ -1,27 +1,20 @@
-"""Tests bit-exact para H5 (resync REST del DOM fuera del event loop).
-
-`_parse_depth_snapshot` (función pura de módulo en backend.main) hace el
-`json.loads` + build de dicts float que antes corría inline en
-`_periodic_depth_rest_fetch`. `DOMProcessor.swap_book` reemplaza el libro
-de forma atómica con el MISMO post-estado que `initialize_book`. Ningún
-test acá toca un path de backtest/replay — H5 es exclusivamente del carril
-live (ver docstring de `swap_book`/`get_depth_raw`).
-
-Run:
-    python -m pytest backend/tests/test_dom_resync_offload.py -v
-"""
+"""Offline tests of serialized REST/WS alignment and persisted checkpoints."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
+from types import SimpleNamespace
+
+import pytest
+
+import pyarrow.parquet as pq
 
 import backend.main as main_mod
 from backend.engine.dom import DOMProcessor
-from backend.main import _parse_depth_snapshot
+from backend.recorder.depth_l2_raw_recorder import DepthL2RawRecorder
+from backend.recorder.depth_l2_reconstructor import DepthL2Reconstructor
 
-
-# ── (a) swap_book == initialize_book, mismo post-estado ──────────────────
+BASE = 1767225600000
 
 
 class TestSwapBookMatchesInitializeBook:
@@ -57,315 +50,292 @@ class TestSwapBookMatchesInitializeBook:
         assert proc._asks == {12.0: 3.0}
 
 
-# ── Parseo puro fuera del loop ─────────────────────────────────────────
-
-
 class TestParseDepthSnapshot:
     def test_parse_depth_snapshot_filters_zero_qty_like_initialize_book(self) -> None:
-        raw = json.dumps(
-            {
-                "bids": [["100.5", "1.2"], ["99.0", "0"]],
-                "asks": [["101.0", "0.5"], ["103.25", "0.0"]],
-            }
-        ).encode()
+        raw = rest(42, bids=(("100.5", "1.2"), ("99.0", "0")),
+                   asks=(("101.0", "0.5"), ("103.25", "0.0")))
 
-        bids, asks = _parse_depth_snapshot(raw)
+        last_u, bids, asks = main_mod._parse_depth_snapshot(raw)
 
+        assert last_u == 42
         assert bids == {100.5: 1.2}
         assert asks == {101.0: 0.5}
 
     def test_parse_depth_snapshot_output_feeds_swap_book_bit_exact(self) -> None:
-        """El output de `_parse_depth_snapshot` alimentado a `swap_book` debe
-        producir el MISMO book que `initialize_book` recibiendo la forma
-        lista original (mismo contrato de filtrado, otra ruta)."""
         raw_bids = [["100.5", "1.2"], ["99.0", "3.4"]]
         raw_asks = [["101.0", "0.5"]]
-        raw = json.dumps({"bids": raw_bids, "asks": raw_asks}).encode()
-
-        proc_legacy = DOMProcessor()
-        proc_legacy.initialize_book(
+        legacy = DOMProcessor()
+        legacy.initialize_book(
             bids=[[float(p), float(q)] for p, q in raw_bids],
             asks=[[float(p), float(q)] for p, q in raw_asks],
         )
 
-        bids, asks = _parse_depth_snapshot(raw)
-        proc_offloaded = DOMProcessor()
-        proc_offloaded.swap_book(bids, asks)
+        _, bids, asks = main_mod._parse_depth_snapshot(rest(42, bids=raw_bids, asks=raw_asks))
+        parsed = DOMProcessor()
+        parsed.swap_book(bids, asks)
 
-        assert proc_offloaded._bids == proc_legacy._bids
-        assert proc_offloaded._asks == proc_legacy._asks
-
-
-# ── (b) resync corre el parseo en executor + diff-ordering preservado ────
+        assert parsed._bids == legacy._bids
+        assert parsed._asks == legacy._asks
 
 
-class TestPeriodicDepthRestFetchOffload:
-    def test_resync_offloads_parse_to_executor_and_applies_swap(self, monkeypatch) -> None:
-        """El parseo debe pasar por `run_in_executor` con `_parse_depth_snapshot`
-        como función pura — el loop nunca ejecuta el json.loads/comprehensions
-        inline."""
+def depth(U, u, pu, offset, *, bids=(), asks=(), generation=1):
+    return {"first_update_id": U, "final_update_id": u, "prev_final_update_id": pu,
+            "timestamp": BASE + offset, "bids": list(bids), "asks": list(asks),
+            "source_generation": generation}
 
-        async def run() -> None:
-            state = main_mod.state
-            monkeypatch.setattr(state, "dom_processor", DOMProcessor())
-            # Fresh Event() atado al loop de ESTE asyncio.run() — el objeto
-            # module-level pudo quedar atado a un loop de un test anterior.
-            monkeypatch.setattr(state, "_dom_resync_event", asyncio.Event())
+
+def rest(last_u, *, bids=((47516, 1),), asks=((47516.3, .014),)):
+    return json.dumps({"lastUpdateId": last_u, "bids": bids, "asks": asks}).encode()
+
+
+async def send(state, frame):
+    await main_mod._on_depth(frame)
+    await asyncio.wait_for(state._critical_event_queue.join(), 2)
+
+
+async def close_tasks(*tasks):
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def test_startup_offloads_parse_and_checkpoints_replay_across_healthy_timer(monkeypatch, tmp_path):
+    async def run():
+        state = main_mod.AppState()
+        monkeypatch.setattr(main_mod, "state", state)
+        monkeypatch.setattr(state, "_dom_emergency_resync_min_interval_s", 0)
+        recorder = DepthL2RawRecorder(data_dir=str(tmp_path), symbol="btcusdt",
+                                      checkpoint_interval_s=1, max_gb=0)
+        state.depth_l2_raw_recorder = recorder
+        assert await recorder.start()
+        requested = asyncio.Event()
+        parsing = asyncio.Event()
+        release = asyncio.Event()
+        real_executor = asyncio.get_running_loop().run_in_executor
+        calls = []
+
+        async def get_depth_raw(**kwargs):
+            calls.append(kwargs)
+            requested.set()
+            return rest(10)
+
+        async def delayed(executor, fn, *args):
+            if fn is main_mod._parse_depth_snapshot:
+                parsing.set()
+                await release.wait()
+            return await real_executor(executor, fn, *args)
+
+        state.rest_client = SimpleNamespace(get_depth_raw=get_depth_raw)
+        monkeypatch.setattr(asyncio.get_running_loop(), "run_in_executor", delayed)
+        critical = asyncio.create_task(state._critical_event_worker())
+        fetch = asyncio.create_task(main_mod._periodic_depth_rest_fetch())
+        try:
+            await send(state, depth(8, 9, 7, 100, asks=((47516.3, .9),)))
+            await asyncio.wait_for(requested.wait(), 2)
+            await asyncio.wait_for(parsing.wait(), 2)
+            await send(state, depth(10, 11, 9, 200, bids=((40000, 7),)))
+            await send(state, depth(12, 12, 11, 300, bids=((40000, 7.123456),), asks=((47516.3, .003),)))
+            assert not state.dom_processor.is_book_valid()
+            release.set()
+            for _ in range(200):
+                if state.dom_processor.is_book_valid():
+                    break
+                await asyncio.sleep(.005)
+            assert state.dom_processor.copy_book_raw() == {
+                "bids": {47516: 1, 40000: 7.123456}, "asks": {47516.3: .003},
+                "timestamp": BASE + 300,
+            }
+            # Healthy timer wake must not fetch/replace a limited REST book.
             state._dom_resync_event.set()
+            await send(state, depth(13, 13, 12, 1200))
+            await send(state, depth(14, 14, 13, 2200, bids=((40000, 0),)))
+            assert len(calls) == 1
+            assert state.dom_processor.copy_book_raw()["asks"] == {47516.3: .003}
+        finally:
+            await close_tasks(fetch, critical)
+            await recorder.stop()
 
-            raw = json.dumps(
-                {"bids": [["200.0", "5.0"]], "asks": [["210.0", "5.0"]]}
-            ).encode()
+        def rows(kind):
+            paths = (tmp_path / "btcusdt" / "depth_l2_raw" / kind).glob("*/*.parquet")
+            return [r for p in paths for r in pq.read_table(p).to_pylist()]
 
-            class _FakeRestClient:
-                async def get_depth_raw(self, symbol: str, limit: int) -> bytes:
-                    return raw
+        checkpoints = sorted(rows("checkpoint"), key=lambda r: r["last_u"])
+        diffs = sorted(rows("diff"), key=lambda r: r["u"])
+        assert [c["last_u"] for c in checkpoints] == [11, 13, 14]
+        assert [(d["U"], d["u"], d["pu"]) for d in diffs] == [(12, 12, 11), (13, 13, 12), (14, 14, 13)]
+        assert checkpoints[0]["ask_qtys"] == [.014]
+        assert checkpoints[1]["ask_qtys"] == [.003]
+        assert checkpoints[1]["bid_prices"] == [47516, 40000]
+        for previous, current in zip(checkpoints, checkpoints[1:]):
+            last_u = previous["last_u"]
+            book = unpack(previous)
+            for diff in diffs:
+                if not previous["last_u"] < diff["u"] <= current["last_u"]:
+                    continue
+                assert diff["pu"] == last_u
+                last_u = diff["u"]
+                for side, levels in unpack(diff).items():
+                    for price, qty in levels.items():
+                        if qty:
+                            book[side][price] = qty
+                        else:
+                            book[side].pop(price, None)
+            assert last_u == current["last_u"]
+            assert book == unpack(current)
 
-            monkeypatch.setattr(state, "rest_client", _FakeRestClient())
+    asyncio.run(run())
 
-            loop = asyncio.get_running_loop()
-            executor_calls: list[tuple] = []
-            real_run_in_executor = loop.run_in_executor
 
-            async def spy_run_in_executor(executor, fn, *args):
-                executor_calls.append((executor, fn))
-                return await real_run_in_executor(executor, fn, *args)
+@pytest.mark.parametrize("loss", ["gap", "disconnect", "buffer_overflow"])
+def test_loss_rejects_stale_completion_and_reseeds_without_inventing_pu(monkeypatch, tmp_path, loss):
+    async def run():
+        state = main_mod.AppState()
+        monkeypatch.setattr(main_mod, "state", state)
+        state._dom_emergency_resync_min_interval_s = 0
+        requests = asyncio.Queue()
+        finished = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        real_executor = loop.run_in_executor
 
-            monkeypatch.setattr(loop, "run_in_executor", spy_run_in_executor)
+        async def observed_executor(executor, fn, *args):
+            value = await real_executor(executor, fn, *args)
+            if fn is main_mod._parse_depth_snapshot:
+                # The poller consumes the parsed result synchronously before
+                # this callback releases the test.
+                loop.call_soon(finished.put_nowait, None)
+            return value
 
-            task = asyncio.create_task(main_mod._periodic_depth_rest_fetch())
-            try:
-                # Esperar a que se aplique el swap (book pasa a tener 200.0/210.0).
-                for _ in range(50):
-                    if state.dom_processor._bids:
-                        break
-                    await asyncio.sleep(0.01)
-            finally:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        async def get_depth_raw(**kwargs):
+            call = loop.create_future()
+            requests.put_nowait(call)
+            return await call
 
-            assert executor_calls, "el parseo NO pasó por run_in_executor"
-            assert executor_calls[0][1] is main_mod._parse_depth_snapshot
-            assert state.dom_processor._bids == {200.0: 5.0}
-            assert state.dom_processor._asks == {210.0: 5.0}
-            assert state.dom_processor._last_update_id is None
+        async def reply(payload, request=None):
+            if request is None:
+                request = await asyncio.wait_for(requests.get(), 2)
+            request.set_result(payload)
+            await asyncio.wait_for(finished.get(), 2)
+
+        monkeypatch.setattr(loop, "run_in_executor", observed_executor)
+        state.rest_client = SimpleNamespace(get_depth_raw=get_depth_raw)
+        recorder = DepthL2RawRecorder(data_dir=str(tmp_path), symbol="btcusdt", max_gb=0)
+        state.depth_l2_raw_recorder = recorder
+        assert await recorder.start()
+        critical = asyncio.create_task(state._critical_event_worker())
+        fetch = asyncio.create_task(main_mod._periodic_depth_rest_fetch())
+        try:
+            await send(state, depth(9, 11, 8, 100))
+            await reply(rest(10))
+            await send(state, depth(12, 12, 11, 200))
             assert state.dom_processor.is_book_valid()
 
-        asyncio.run(run())
+            await send(state, depth(19, 20, 18, 300, asks=((47516.3, 99),)))
+            assert not state.dom_processor.is_book_valid()
+            assert state.dom_processor.copy_book_raw()["asks"] == {47516.3: .014}
+            pending = await asyncio.wait_for(requests.get(), 2)
+            if loss == "disconnect":
+                state._on_depth_transport_closed(1)
+                await send(state, depth(20, 21, 20, 350))  # queued old generation
+            elif loss == "buffer_overflow":
+                state.depth_alignment.buffer_limit = 1
+                await send(state, depth(21, 22, 20, 350))
+            else:
+                await send(state, depth(22, 23, 21, 350))  # second gap while REST awaits
+            await reply(rest(19, asks=((47516.3, 99),)), pending)
+            assert not state.dom_processor.is_book_valid()
+            generation = 2 if loss == "disconnect" else 1
+            await send(state, depth(30, 31, 29, 400, generation=generation))
+            # Below the last valid book ID: must never publish even if buffered.
+            await reply(rest(10, asks=((47516.3, 88),)))
+            assert not state.dom_processor.is_book_valid()
+            await reply(rest(30, asks=((47516.3, .003),)))
+            await send(state, depth(32, 32, 31, 500, generation=generation))
+            assert state.dom_processor.is_book_valid()
+            assert state.dom_processor.copy_book_raw()["asks"] == {47516.3: .003}
+        finally:
+            await close_tasks(fetch, critical)
+            await recorder.stop()
 
-    def test_diff_ordering_around_resync_swap_is_preserved(self, monkeypatch) -> None:
-        """Semántica de ordering NO cambiada por H5:
-        - Un diff pre-swap con gap de secuencia se DESCARTA (False, book
-          crudo sin tocar) — mismo comportamiento que siempre tuvo
-          `apply_depth_update` ante una discontinuidad.
-        - El swap reemplaza el libro entero y resetea el baseline de secuencia.
-        - El primer diff post-swap fija el nuevo baseline sin importar su
-          `prev_final_update_id` (alineación pragmática, sin cambios)."""
+        root = tmp_path / "btcusdt" / "depth_l2_raw"
+        checkpoints = [r for p in (root / "checkpoint").glob("*/*.parquet") for r in pq.read_table(p).to_pylist()]
+        diffs = [r for p in (root / "diff").glob("*/*.parquet") for r in pq.read_table(p).to_pylist()]
+        assert sorted((c["last_u"], c["ask_qtys"]) for c in checkpoints) == [(11, [.014]), (31, [.003])]
+        assert sorted((d["U"], d["u"], d["pu"]) for d in diffs) == [(12, 12, 11), (32, 32, 31)]
+        reader = DepthL2Reconstructor(str(tmp_path))
+        reader.load(BASE, BASE + 500)
+        assert reader.has_reference_boundary(BASE + 200, BASE + 500)
+        recovered = reader.reconstruct_book_at(BASE + 500)
+        assert not recovered["gap"] and recovered["asks"] == {47516.3: .003}
 
-        async def run() -> None:
-            state = main_mod.state
-            proc = DOMProcessor()
-            proc.initialize_book(bids=[[50.0, 1.0]], asks=[[60.0, 1.0]])
-            proc.apply_depth_update(
-                {
-                    "first_update_id": 1, "final_update_id": 1,
-                    "prev_final_update_id": -1,
-                    "bids": [], "asks": [], "timestamp": 1,
-                }
-            )
-            assert proc._last_update_id == 1
-            assert proc.is_book_valid()
-            monkeypatch.setattr(state, "dom_processor", proc)
-            monkeypatch.setattr(state, "_dom_resync_event", asyncio.Event())
+    asyncio.run(run())
 
-            raw = json.dumps(
-                {"bids": [["200.0", "5.0"]], "asks": [["210.0", "5.0"]]}
-            ).encode()
 
-            class _FakeRestClient:
-                async def get_depth_raw(self, symbol: str, limit: int) -> bytes:
-                    return raw
+def test_queued_depth_loss_fences_old_frames_and_persists_same_book_restart(monkeypatch, tmp_path):
+    async def run():
+        state = main_mod.AppState()
+        monkeypatch.setattr(main_mod, "state", state)
+        recorder = DepthL2RawRecorder(data_dir=str(tmp_path), symbol="btcusdt", max_gb=0)
+        state.depth_l2_raw_recorder = recorder
+        assert await recorder.start()
+        owner = state.depth_alignment
+        critical = asyncio.create_task(state._critical_event_worker())
+        try:
+            await send(state, depth(9, 11, 8, 100))
+            initial_ticket = owner.request_ticket
+            assert initial_ticket is not None
+            owner.complete(initial_ticket, main_mod._parse_depth_snapshot(rest(10)))
+            assert state.dom_processor.is_book_valid()
+            initial_book = state.dom_processor.copy_book_raw()
 
-            monkeypatch.setattr(state, "rest_client", _FakeRestClient())
+            # A gap starts a REST attempt in the still-active WS generation.
+            await send(state, depth(12, 13, 10, 200))
+            stale_ticket = owner.request_ticket
+            assert stale_ticket is not None
+            # _on_depth enqueues without yielding to the FIFO worker. Cut the
+            # ingress while this same-generation frame is still queued.
+            await main_mod._on_depth(depth(14, 15, 13, 300, asks=((47516.3, 99),)))
+            assert state._critical_event_queue.qsize() == 1
+            state._on_depth_transport_lost(1)
+            await asyncio.wait_for(state._critical_event_queue.join(), 2)
+            assert owner.request_ticket is None
+            assert not state.dom_processor.is_book_valid()
+            assert state.dom_processor.copy_book_raw() == initial_book
 
-            parse_started = asyncio.Event()
-            release_parse = asyncio.Event()
+            await send(state, depth(16, 17, 15, 400))
+            next_ticket = owner.request_ticket
+            assert next_ticket is not None and next_ticket != stale_ticket
+            # The old response has an ID that *could* bridge the new frame;
+            # only its pre-loss ticket makes it ineligible.
+            owner.complete(stale_ticket, main_mod._parse_depth_snapshot(rest(16, asks=((47516.3, 88),))))
+            assert owner.request_ticket == next_ticket
+            assert not state.dom_processor.is_book_valid()
+            assert state.dom_processor.copy_book_raw() == initial_book
+            status = recorder.get_status()
+            assert (status["current_session_checkpoints"], status["current_session_diffs"]) == (1, 0)
 
-            async def slow_run_in_executor(executor, fn, *args):
-                parse_started.set()
-                await release_parse.wait()
-                return fn(*args)
+            owner.complete(next_ticket, main_mod._parse_depth_snapshot(rest(16)))
+            assert state.dom_processor.is_book_valid()
+            assert state.dom_processor.copy_book_raw() == {**initial_book, "timestamp": BASE + 400}
+        finally:
+            await close_tasks(critical)
+            stopped = await recorder.stop()
 
-            loop = asyncio.get_running_loop()
-            monkeypatch.setattr(loop, "run_in_executor", slow_run_in_executor)
+        assert (stopped["session_checkpoints"], stopped["session_diffs"]) == (2, 0)
+        root = tmp_path / "btcusdt" / "depth_l2_raw"
+        checkpoints = sorted(
+            (row for path in (root / "checkpoint").glob("*/*.parquet") for row in pq.read_table(path).to_pylist()),
+            key=lambda row: row["timestamp"],
+        )
+        assert [(row["timestamp"], row["last_u"]) for row in checkpoints] == [(BASE + 100, 11), (BASE + 400, 17)]
+        assert unpack(checkpoints[0]) == unpack(checkpoints[1]) == {"bid": {47516: 1}, "ask": {47516.3: .014}}
+        assert not list((root / "diff").glob("*/*.parquet"))
+        reader = DepthL2Reconstructor(str(tmp_path))
+        reader.load(BASE + 100, BASE + 400)
+        assert reader.has_reference_boundary(BASE + 100, BASE + 400)
 
-            state._dom_resync_event.set()
-            task = asyncio.create_task(main_mod._periodic_depth_rest_fetch())
-            try:
-                await asyncio.wait_for(parse_started.wait(), timeout=1.0)
+    asyncio.run(run())
 
-                # Diff PRE-swap con gap de secuencia (prev_u=40 != last_u=1) —
-                # se descarta, el book crudo queda intacto.
-                applied_pre = proc.apply_depth_update(
-                    {
-                        "first_update_id": 50, "final_update_id": 50,
-                        "prev_final_update_id": 40,
-                        "bids": [[999.0, 9.0]], "asks": [], "timestamp": 2,
-                    }
-                )
-                assert applied_pre is False
-                assert not proc.is_book_valid()
-                assert proc._bids == {50.0: 1.0}
 
-                release_parse.set()
-                for _ in range(50):
-                    if proc._bids == {200.0: 5.0}:
-                        break
-                    await asyncio.sleep(0.01)
-
-                assert proc._bids == {200.0: 5.0}
-                assert proc._asks == {210.0: 5.0}
-                assert proc._last_update_id is None
-                assert proc.is_book_valid()
-
-                # Primer diff POST-swap: fija baseline pese a prev_u arbitrario.
-                applied_post = proc.apply_depth_update(
-                    {
-                        "first_update_id": 500, "final_update_id": 500,
-                        "prev_final_update_id": 999,
-                        "bids": [[201.0, 1.0]], "asks": [], "timestamp": 3,
-                    }
-                )
-                assert applied_post is True
-                assert proc._last_update_id == 500
-                assert proc._bids == {200.0: 5.0, 201.0: 1.0}
-            finally:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-
-        asyncio.run(run())
-
-    def test_periodic_resync_swap_discards_valid_diffs_applied_during_parse_window(
-        self, monkeypatch
-    ) -> None:
-        """PIN del trade-off aceptado de H5 (resync PERIÓDICO, libro VÁLIDO).
-
-        Durante la ventana off-loop del parseo (~5-20ms), un diff WS con
-        cadena VÁLIDA sí se aplica al libro vivo (esto NO pasaba antes de
-        H5: el parseo on-loop bloqueaba el loop). El `swap_book` posterior
-        lo DESCARTA: el snapshot REST gana y el post-estado es EXACTAMENTE
-        el snapshot (no snapshot+diff). Acotado y auto-corregible (diffs de
-        Binance absolutos por nivel) — misma semántica "sin buffer
-        pre-snapshot" que `initialize_book`. Si un refactor futuro cambia
-        esta semántica silenciosamente (ej: buffer de diffs, o el diff
-        sobrevive al swap), este test lo caza."""
-
-        async def run() -> None:
-            state = main_mod.state
-            proc = DOMProcessor()
-            proc.initialize_book(bids=[[50.0, 1.0]], asks=[[60.0, 1.0]])
-            proc.apply_depth_update(
-                {
-                    "first_update_id": 1, "final_update_id": 1,
-                    "prev_final_update_id": -1,
-                    "bids": [], "asks": [], "timestamp": 1,
-                }
-            )
-            assert proc._last_update_id == 1
-            assert proc.is_book_valid()
-            monkeypatch.setattr(state, "dom_processor", proc)
-            monkeypatch.setattr(state, "_dom_resync_event", asyncio.Event())
-
-            raw = json.dumps(
-                {"bids": [["200.0", "5.0"]], "asks": [["210.0", "5.0"]]}
-            ).encode()
-
-            class _FakeRestClient:
-                async def get_depth_raw(self, symbol: str, limit: int) -> bytes:
-                    return raw
-
-            monkeypatch.setattr(state, "rest_client", _FakeRestClient())
-
-            parse_started = asyncio.Event()
-            release_parse = asyncio.Event()
-
-            async def slow_run_in_executor(executor, fn, *args):
-                parse_started.set()
-                await release_parse.wait()
-                return fn(*args)
-
-            loop = asyncio.get_running_loop()
-            monkeypatch.setattr(loop, "run_in_executor", slow_run_in_executor)
-
-            # Caso PERIÓDICO: sin gap previo — NO seteamos el resync event;
-            # el fetch se dispara por el timeout de 60s (acá lo forzamos
-            # parcheando wait_for para simular el timeout inmediato).
-            real_wait_for = asyncio.wait_for
-            fired_once = asyncio.Event()
-
-            async def timeout_once(awaitable, timeout):
-                if timeout == 60.0 and not fired_once.is_set():
-                    fired_once.set()
-                    # Consumir el awaitable para no dejar coroutine colgada.
-                    inner = asyncio.ensure_future(awaitable)
-                    inner.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await inner
-                    raise asyncio.TimeoutError
-                return await real_wait_for(awaitable, timeout)
-
-            monkeypatch.setattr(main_mod.asyncio, "wait_for", timeout_once)
-
-            task = asyncio.create_task(main_mod._periodic_depth_rest_fetch())
-            try:
-                await real_wait_for(parse_started.wait(), timeout=1.0)
-
-                # Diff con cadena VÁLIDA (prev_u=1 == last_u=1) DURANTE la
-                # ventana del parseo: SÍ se aplica al libro vivo.
-                applied_mid = proc.apply_depth_update(
-                    {
-                        "first_update_id": 2, "final_update_id": 2,
-                        "prev_final_update_id": 1,
-                        "bids": [[55.0, 7.0]], "asks": [], "timestamp": 2,
-                    }
-                )
-                assert applied_mid is True
-                assert proc.is_book_valid()
-                assert proc._bids == {50.0: 1.0, 55.0: 7.0}
-                assert proc._last_update_id == 2
-
-                release_parse.set()
-                for _ in range(50):
-                    if proc._bids == {200.0: 5.0}:
-                        break
-                    await asyncio.sleep(0.01)
-
-                # El swap DESCARTA el diff aplicado en la ventana: el
-                # post-estado es EXACTAMENTE el snapshot (55.0 NO sobrevive)
-                # y el baseline de secuencia queda reseteado — determinístico.
-                assert proc._bids == {200.0: 5.0}
-                assert proc._asks == {210.0: 5.0}
-                assert 55.0 not in proc._bids
-                assert proc._last_update_id is None
-                assert proc.is_book_valid()
-
-                # Auto-corrección: el siguiente diff (absoluto por nivel)
-                # re-publica el nivel y fija el nuevo baseline sin gap.
-                applied_post = proc.apply_depth_update(
-                    {
-                        "first_update_id": 3, "final_update_id": 3,
-                        "prev_final_update_id": 2,
-                        "bids": [[55.0, 7.0]], "asks": [], "timestamp": 3,
-                    }
-                )
-                assert applied_post is True
-                assert proc._bids == {200.0: 5.0, 55.0: 7.0}
-                assert proc._last_update_id == 3
-            finally:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-
-        asyncio.run(run())
+def unpack(row):
+    return {side: dict(zip(row[f"{side}_prices"], row[f"{side}_qtys"]))
+            for side in ("bid", "ask")}

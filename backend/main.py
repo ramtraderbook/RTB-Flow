@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import json
+from math import isfinite
 import logging
 import os
 import time
@@ -25,6 +26,7 @@ from backend.config import INDICATOR_SCHEDULER_INTERVAL_S
 from backend.engine.aggregator import TimeframeAggregator
 from backend.engine.aggressive_orders import AggressiveOrderTracker
 from backend.engine.delta import DeltaAccumulator
+from backend.engine.depth_alignment import DepthAlignment, DepthSnapshot
 from backend.engine.dom import DOMProcessor
 from backend.engine.liquidations import LiquidationTracker
 from backend.engine.open_interest import OpenInterestTracker
@@ -167,10 +169,10 @@ class AppState:
         self._mark_source_failed = False
         self._mark_source_fence = 0
 
-        # Resync emergente del libro DOM ante gap de secuencia Binance.
-        # _dom_resync_event lo dispara el handler de depth; _periodic_depth_rest_fetch
-        # lo escucha. Rate-limit: máximo 1 resync emergente cada 5s para evitar
-        # storm de REST calls si la cadena se rompe repetidamente.
+        # Un owner del loop para diffs, cortes y completions REST.
+        # El poller nunca toca un libro sano y limita los reintentos a 1/5 s.
+        self.depth_alignment = DepthAlignment(self.dom_processor, self._publish_applied_depth)
+        self._depth_ingress_fence = 0
         self._dom_resync_event: asyncio.Event = asyncio.Event()
         self._last_emergency_resync_ts: float = 0.0
         self._dom_emergency_resync_min_interval_s: float = 5.0
@@ -351,7 +353,21 @@ class AppState:
         if event_type == "mark_price":
             # Metadata de la FIFO, nunca parte del payload legacy ni del HTTP.
             event["mark_source_fence"] = self._mark_source_fence
+        if event_type == "depth":
+            event["depth_ingress_fence"] = self._depth_ingress_fence
         self._critical_event_queue.put_nowait(event)
+
+    def _on_depth_transport_lost(self, generation: int) -> None:
+        if self.depth_alignment.transport_loss(generation):
+            self._depth_ingress_fence += 1
+
+    def _on_depth_transport_closed(self, generation: int) -> None:
+        self.depth_alignment.transport_closed(generation)
+        self.mark_source.on_transport_disconnect(generation)
+
+    def _wake_depth_resync(self) -> None:
+        if self.depth_alignment.request_ticket is not None:
+            self._dom_resync_event.set()
 
     def enqueue_ui_update(self, message_type: str, payload: dict[str, Any] | None = None) -> None:
         """Encola una actualización UI en la cola apropiada.
@@ -415,6 +431,95 @@ class AppState:
         """Alias de compatibilidad para el worker UI descartable."""
         await self._discardable_ui_worker()
 
+    def _publish_applied_depth(self, depth: dict[str, Any], seed: bool) -> None:
+        # Dedupe guard (B4): `copy_book_raw()` es una copia C-level del
+        # book crudo (dict copy, sin comprensiones por nivel) — la
+        # materialización a listas se difiere al worker thread del
+        # scheduler (DOMProcessor.materialize_snapshot, 1x por ciclo
+        # de 2s en vez de ~10x/s en el loop). `checkpoint_snapshot` se
+        # captura una vez acá y la MISMA copia cruda se comparte con
+        # el `indicator_scheduler.push_depth()` de más abajo cuando
+        # ambos disparan en el MISMO evento depth.
+        checkpoint_snapshot: dict | None = None
+
+        if self.depth_l2_raw_recorder and self.depth_l2_raw_recorder.is_running:
+            # C1: el tap del L2 raw recorder (checkpoint_due/
+            # copy_book_raw/on_depth) queda AISLADO — una excepción
+            # acá NO debe saltear el push al scheduler ni el broadcast
+            # DOM de más abajo (que dependen de ESTE MISMO evento
+            # "depth"). Antes del fix, cualquier excepción sin capturar
+            # en el tap se propagaba fuera de _handle_critical_event y
+            # el worker (_critical_event_worker) descartaba TODO el
+            # evento — perdiendo también el push al scheduler y el
+            # broadcast, aunque el fallo estuviera aislado al recorder.
+            try:
+                checkpoint_due = seed or self.depth_l2_raw_recorder.checkpoint_due(depth["timestamp"])
+                if checkpoint_due:
+                    # Fidelity-critical (B4): la copia cruda se toma acá,
+                    # SÍNCRONA en el loop, inmediatamente después de
+                    # aplicar el diff — ningún otro diff puede
+                    # intercalarse, preservando el acople del
+                    # checkpoint con `last_u`.
+                    checkpoint_snapshot = self.dom_processor.copy_book_raw()
+                with self._telemetry_span("runtime.critical_event.depth.depth_l2_raw_recorder.on_depth"):
+                    if "source_generation" in depth:
+                        self.depth_l2_raw_recorder.on_depth(depth, checkpoint_snapshot, aligned=True, seed=seed)
+                    else:
+                        self.depth_l2_raw_recorder.on_depth(depth, checkpoint_snapshot)
+            except Exception as exc:
+                # G2: el log sigue rate-limited (evita saturar bajo un
+                # fallo sostenido), pero record_tap_error() SIEMPRE
+                # corre -- get_status() debe reflejar un tap roto
+                # aunque el log esté silenciado por el rate-limit.
+                self.depth_l2_raw_recorder.record_tap_error(exc)
+                now_mono = time.monotonic()
+                if now_mono - self._last_l2_tap_error_log_ts >= self._l2_tap_error_log_min_interval_s:
+                    self._last_l2_tap_error_log_ts = now_mono
+                    logger.warning("Error en tap del L2 raw recorder (aislado): %s", exc)
+
+        if self.signal_engine:
+            self.signal_engine.touch_source("depth", depth["timestamp"])
+
+        if self.depth_hf_recorder:
+            with self._telemetry_span("runtime.critical_event.depth.depth_hf_recorder.on_depth"):
+                self.depth_hf_recorder.on_depth()
+
+        now = time.monotonic()
+        dom_broadcast_due = now - self._last_dom_broadcast >= 0.5
+
+        if self.indicator_scheduler:
+            # Pasar el SNAPSHOT COMPLETO del book (no el diff WS) — el diff
+            # solo contiene los niveles que cambiaron en los últimos ~100ms.
+            # Los indicadores del Módulo 3.2 necesitan ver TODO el orderbook
+            # para detectar walls que persisten sin cambios (ej: walls
+            # institucionales estáticos). Bug detectado en v6 — los walls
+            # de >100 BTC no aparecían porque solo recibíamos diffs.
+            # B4: se pushea la forma CRUDA (dicts) — el scheduler la
+            # materializa a listas en su worker thread, 1x por ciclo.
+            self.indicator_scheduler.push_depth(
+                checkpoint_snapshot
+                if checkpoint_snapshot is not None
+                else self.dom_processor.copy_book_raw()
+            )
+        else:
+            depth_indicator_due = now - self._last_depth_indicator_update >= self._depth_indicator_throttle_s
+            if depth_indicator_due:
+                # C1 (fallback sin scheduler): `checkpoint_snapshot` es
+                # la forma CRUDA de copy_book_raw() ({price: qty}) —
+                # materializarla acá antes de entrar al path legacy.
+                # BookTracker.process_depth() espera la forma lista
+                # [[price, qty], ...]; con el dict crudo revienta con
+                # TypeError ('float' object is not subscriptable).
+                self.queue_depth_indicator_update(
+                    DOMProcessor.materialize_snapshot(checkpoint_snapshot)
+                    if checkpoint_snapshot is not None
+                    else self.dom_processor.get_book_snapshot()
+                )
+
+        if dom_broadcast_due:
+            self._last_dom_broadcast = now
+            self.enqueue_ui_update("dom_update")
+
     async def _handle_critical_event(self, event: dict[str, Any]) -> None:
         """Procesa un evento crítico de Binance en orden FIFO."""
         event_type = event.get("type")
@@ -463,104 +568,12 @@ class AppState:
             if event_type == "depth":
                 depth = payload
                 with self._telemetry_span("runtime.critical_event.depth.dom.apply_depth_update"):
-                    applied = self.dom_processor.apply_depth_update(depth)
-
-                if not applied:
-                    # Libro inválido (gap de secuencia o init pendiente). NO
-                    # tocar freshness, NO empujar al scheduler, NO broadcast.
-                    # Disparar resync emergente con rate-limit.
-                    if not self.dom_processor.is_book_valid():
-                        now_mono = time.monotonic()
-                        if now_mono - self._last_emergency_resync_ts >= self._dom_emergency_resync_min_interval_s:
-                            self._last_emergency_resync_ts = now_mono
-                            self._dom_resync_event.set()
-                            logger.warning("DOM gap detectado -> resync REST emergente disparado")
-                    return
-
-                if self.signal_engine:
-                    self.signal_engine.touch_source("depth", depth["timestamp"])
-
-                if self.depth_hf_recorder:
-                    with self._telemetry_span("runtime.critical_event.depth.depth_hf_recorder.on_depth"):
-                        self.depth_hf_recorder.on_depth()
-
-                # Dedupe guard (B4): `copy_book_raw()` es una copia C-level del
-                # book crudo (dict copy, sin comprensiones por nivel) — la
-                # materialización a listas se difiere al worker thread del
-                # scheduler (DOMProcessor.materialize_snapshot, 1x por ciclo
-                # de 2s en vez de ~10x/s en el loop). `checkpoint_snapshot` se
-                # captura una vez acá y la MISMA copia cruda se comparte con
-                # el `indicator_scheduler.push_depth()` de más abajo cuando
-                # ambos disparan en el MISMO evento depth.
-                checkpoint_snapshot: dict | None = None
-
-                if self.depth_l2_raw_recorder and self.depth_l2_raw_recorder.is_running:
-                    # C1: el tap del L2 raw recorder (checkpoint_due/
-                    # copy_book_raw/on_depth) queda AISLADO — una excepción
-                    # acá NO debe saltear el push al scheduler ni el broadcast
-                    # DOM de más abajo (que dependen de ESTE MISMO evento
-                    # "depth"). Antes del fix, cualquier excepción sin capturar
-                    # en el tap se propagaba fuera de _handle_critical_event y
-                    # el worker (_critical_event_worker) descartaba TODO el
-                    # evento — perdiendo también el push al scheduler y el
-                    # broadcast, aunque el fallo estuviera aislado al recorder.
-                    try:
-                        checkpoint_due = self.depth_l2_raw_recorder.checkpoint_due(depth["timestamp"])
-                        if checkpoint_due:
-                            # Fidelity-critical (B4): la copia cruda se toma acá,
-                            # SÍNCRONA en el loop, inmediatamente después de
-                            # aplicar el diff — ningún otro diff puede
-                            # intercalarse, preservando el acople del
-                            # checkpoint con `last_u`.
-                            checkpoint_snapshot = self.dom_processor.copy_book_raw()
-                        with self._telemetry_span("runtime.critical_event.depth.depth_l2_raw_recorder.on_depth"):
-                            self.depth_l2_raw_recorder.on_depth(depth, checkpoint_snapshot)
-                    except Exception as exc:
-                        # G2: el log sigue rate-limited (evita saturar bajo un
-                        # fallo sostenido), pero record_tap_error() SIEMPRE
-                        # corre -- get_status() debe reflejar un tap roto
-                        # aunque el log esté silenciado por el rate-limit.
-                        self.depth_l2_raw_recorder.record_tap_error(exc)
-                        now_mono = time.monotonic()
-                        if now_mono - self._last_l2_tap_error_log_ts >= self._l2_tap_error_log_min_interval_s:
-                            self._last_l2_tap_error_log_ts = now_mono
-                            logger.warning("Error en tap del L2 raw recorder (aislado): %s", exc)
-
-                now = time.monotonic()
-                dom_broadcast_due = now - self._last_dom_broadcast >= 0.5
-
-                if self.indicator_scheduler:
-                    # Pasar el SNAPSHOT COMPLETO del book (no el diff WS) — el diff
-                    # solo contiene los niveles que cambiaron en los últimos ~100ms.
-                    # Los indicadores del Módulo 3.2 necesitan ver TODO el orderbook
-                    # para detectar walls que persisten sin cambios (ej: walls
-                    # institucionales estáticos). Bug detectado en v6 — los walls
-                    # de >100 BTC no aparecían porque solo recibíamos diffs.
-                    # B4: se pushea la forma CRUDA (dicts) — el scheduler la
-                    # materializa a listas en su worker thread, 1x por ciclo.
-                    self.indicator_scheduler.push_depth(
-                        checkpoint_snapshot
-                        if checkpoint_snapshot is not None
-                        else self.dom_processor.copy_book_raw()
-                    )
-                else:
-                    depth_indicator_due = now - self._last_depth_indicator_update >= self._depth_indicator_throttle_s
-                    if depth_indicator_due:
-                        # C1 (fallback sin scheduler): `checkpoint_snapshot` es
-                        # la forma CRUDA de copy_book_raw() ({price: qty}) —
-                        # materializarla acá antes de entrar al path legacy.
-                        # BookTracker.process_depth() espera la forma lista
-                        # [[price, qty], ...]; con el dict crudo revienta con
-                        # TypeError ('float' object is not subscriptable).
-                        self.queue_depth_indicator_update(
-                            DOMProcessor.materialize_snapshot(checkpoint_snapshot)
-                            if checkpoint_snapshot is not None
-                            else self.dom_processor.get_book_snapshot()
-                        )
-
-                if dom_broadcast_due:
-                    self._last_dom_broadcast = now
-                    self.enqueue_ui_update("dom_update")
+                    if "source_generation" in depth:
+                        if event.get("depth_ingress_fence") == self._depth_ingress_fence:
+                            self.depth_alignment.on_depth(depth)
+                            self._wake_depth_resync()
+                    elif self.dom_processor.apply_depth_update(depth):
+                        self._publish_applied_depth(depth, False)
                 return
 
             if event_type == "mark_price":
@@ -752,7 +765,8 @@ async def _on_trade(trade: dict) -> None:
 
 
 async def _on_depth(depth: dict) -> None:
-    """Aplica diff del stream @depth@100ms al libro local y broadcast con throttle."""
+    """Encola depth, invalidando el segmento si la FIFO crítica pierde datos."""
+    # QueueFull se propaga al worker WS, que notifica la pérdida.
     state.enqueue_critical_event("depth", depth)
 
 
@@ -916,62 +930,46 @@ async def _periodic_db_flush() -> None:
 
 
 
-def _parse_depth_snapshot(raw: bytes) -> tuple[dict[float, float], dict[float, float]]:
-    """Parsea+filtra un snapshot REST del order book (H5, live-only).
-
-    Función pura de módulo — pensada para correr en `run_in_executor`, así
-    el `json.loads` + las comprehensions de conversión a float (~5-20ms de
-    CPU en snapshots de 1000 niveles) quedan FUERA del event loop durante un
-    resync de emergencia. Mismo contrato de filtrado que
-    `DOMProcessor.initialize_book` (descarta niveles con qty <= 0). Toca
-    solo locals — no muta estado compartido, seguro de invocar desde el
-    thread pool default de asyncio.
-    """
+def _parse_depth_snapshot(raw: bytes) -> DepthSnapshot:
+    """Decodifica y valida REST fuera del loop, sin mutar el libro."""
     data = json.loads(raw)
-    bids = {float(p): float(q) for p, q in data.get("bids", []) if float(q) > 0}
-    asks = {float(p): float(q) for p, q in data.get("asks", []) if float(q) > 0}
-    return bids, asks
+    last_u = data["lastUpdateId"]
+    if type(last_u) is not int or last_u <= 0:
+        raise ValueError("lastUpdateId REST inválido")
+
+    def levels(side: str) -> dict[float, float]:
+        result = {}
+        for price, qty in data[side]:
+            p, q = float(price), float(qty)
+            if not isfinite(p) or p <= 0 or not isfinite(q) or q < 0:
+                raise ValueError("nivel REST inválido")
+            if q > 0:
+                result[p] = q
+        if not result:
+            raise ValueError("lado REST vacío")
+        return result
+
+    return last_u, levels("bids"), levels("asks")
 
 
 async def _periodic_depth_rest_fetch() -> None:
-    """Re-sincroniza el libro local con REST.
-
-    Dos disparadores:
-    - Timer periódico (60s): corrección anti-drift por defecto.
-    - `state._dom_resync_event`: gap de secuencia detectado en el stream WS
-      (rate-limit aplicado en el handler para no inundar a Binance).
-
-    El libro se mantiene principalmente via diffs del stream @depth@100ms;
-    REST actúa como corrección periódica y de emergencia.
-
-    H5: el parseo JSON + build de los dicts finales corre en un worker
-    thread (`run_in_executor`) — el event loop solo espera el resultado y
-    hace un `swap_book()` O(1). El único trabajo síncrono en el loop es la
-    asignación de atributos, no la iteración de hasta 1000 niveles.
-
-    Trade-off aceptado (resync periódico con libro VÁLIDO): durante el
-    `await` del parseo (~5-20ms) el loop sigue vivo y puede aplicar diffs WS
-    válidos al libro; el `swap_book()` posterior los DESCARTA — el snapshot
-    REST (levemente más viejo) gana. Antes de H5 el parseo on-loop bloqueaba
-    el loop, así que esa ventana era ~0; H5 la ensancha marginalmente a
-    cambio de sacar el parseo del hot path. Acotado y auto-corregible: los
-    diffs de Binance son absolutos por nivel (el nivel pisado se corrige en
-    su próximo update o en el próximo resync de 60s). Misma semántica de
-    "alineación pragmática, sin buffer de eventos pre-snapshot" que
-    `initialize_book`. Pinned en
-    backend/tests/test_dom_resync_offload.py.
-    """
+    """Recupera segmentos inválidos; nunca sustituye un libro WS sano."""
     while True:
         try:
             await asyncio.wait_for(state._dom_resync_event.wait(), timeout=60.0)
-            triggered_by_gap = True
         except asyncio.TimeoutError:
-            triggered_by_gap = False
-        finally:
-            state._dom_resync_event.clear()
+            pass
+        state._dom_resync_event.clear()
 
-        if not state.rest_client:
+        if not state.rest_client or state.depth_alignment.request_ticket is None:
             continue
+        delay = state._last_emergency_resync_ts + state._dom_emergency_resync_min_interval_s - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        ticket = state.depth_alignment.request_ticket
+        if ticket is None:
+            continue
+        state._last_emergency_resync_ts = time.monotonic()
         try:
             with state._telemetry_span("runtime.periodic.depth_rest.total"):
                 raw_bytes = await state._telemetry_measure_async(
@@ -980,23 +978,12 @@ async def _periodic_depth_rest_fetch() -> None:
                     metadata={"symbol": settings.symbol, "limit": 1000},
                 )
                 with state._telemetry_span("runtime.periodic.depth_rest.parse"):
-                    loop = asyncio.get_running_loop()
-                    bids, asks = await loop.run_in_executor(None, _parse_depth_snapshot, raw_bytes)
-                with state._telemetry_span(
-                    "runtime.periodic.depth_rest.apply",
-                    {"bids": len(bids), "asks": len(asks)},
-                ):
-                    # El snapshot REST gana: cualquier diff WS aplicado al
-                    # libro durante la ventana off-loop del parseo de arriba
-                    # se descarta acá (trade-off aceptado de H5 — ver
-                    # docstring de esta función y de `swap_book`).
-                    state.dom_processor.swap_book(bids, asks)
-            logger.info(
-                "Libro DOM re-sincronizado desde REST (%s)",
-                "emergente por gap" if triggered_by_gap else "periódico 60s",
-            )
+                    snapshot = await asyncio.get_running_loop().run_in_executor(None, _parse_depth_snapshot, raw_bytes)
+                with state._telemetry_span("runtime.periodic.depth_rest.apply"):
+                    state.depth_alignment.complete(ticket, snapshot)
         except Exception as exc:
             logger.warning("Error en resync REST del libro DOM: %s", exc)
+        state._wake_depth_resync()
 
 
 async def _periodic_indicator_broadcast() -> None:
@@ -1646,17 +1633,13 @@ async def lifespan(app: FastAPI):
         on_depth=_on_depth,
         on_mark_price=_on_mark_price,
         on_liquidation=_on_liquidation,
-        on_disconnect=state.mark_source.on_transport_disconnect,
+        on_disconnect=state._on_depth_transport_closed,
+        on_depth_lost=state._on_depth_transport_lost,
         on_mark_invalid=state.invalidate_mark_source,
         next_generation=state.mark_source.begin_connection,
     )
 
-    # 6. Inicializar libro DOM desde REST snapshot
-    try:
-        depth_init = await state.rest_client.get_depth(symbol=settings.symbol, limit=1000)
-        state.dom_processor.initialize_book(depth_init["bids"], depth_init["asks"])
-    except Exception as exc:
-        logger.warning("No se pudo inicializar libro DOM al arrancar: %s", exc)
+    # Startup DOM usa el mismo handshake que recuperación: esperar WS.
 
     # Módulo 6 — AI Analysis Engine
     try:

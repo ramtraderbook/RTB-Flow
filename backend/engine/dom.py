@@ -29,8 +29,8 @@ class DOMProcessor:
     para mostrar BUYS, SELLS, DELTA y VOLUME en cada fila del DOM.
 
     Flujo:
-    1. initialize_book() desde REST snapshot al arrancar.
-    2. apply_diff() por cada mensaje @depth@100ms del WebSocket.
+    1. DepthAlignment valida REST + WS antes de instalar el libro live.
+    2. apply_depth_update() aplica la cadena @depth@100ms.
     3. process_trade() por cada aggTrade — acumula buys/sells por nivel.
     4. get_raw_levels() agrupa en buckets de $10 y envía al frontend.
     """
@@ -87,14 +87,8 @@ class DOMProcessor:
         parseo hecho en `run_in_executor`, atómica respecto al único thread
         que muta el libro.
 
-        Trade-off aceptado (H5): el snapshot pisa TODO el estado previo —
-        diffs WS válidos aplicados durante la ventana del parseo off-loop
-        (~5-20ms en `_periodic_depth_rest_fetch`) se descartan. Acotado y
-        auto-corregible (los diffs de Binance son absolutos por nivel: el
-        nivel pisado se corrige en su próximo update o en el próximo resync
-        de 60s); misma semántica "sin buffer pre-snapshot" que
-        `initialize_book`, con ventana marginalmente más ancha que el viejo
-        parseo on-loop. Pinned en backend/tests/test_dom_resync_offload.py.
+        Solo para inicialización legacy/sintética; el camino live debe validar
+        el puente con DepthAlignment antes de reemplazar el libro.
         """
         self._book_generation += 1
         self._bids = bids
@@ -105,6 +99,17 @@ class DOMProcessor:
         self._last_update_id = None
         self._book_valid = True
         self._initialized = True
+
+    @property
+    def book_level_count(self) -> int:
+        return len(self._bids) + len(self._asks)
+
+    def install_aligned_book(
+        self, bids: dict[float, float], asks: dict[float, float], bridge: dict[str, Any],
+    ) -> None:
+        """Instala un snapshot y su puente ya validado por el owner."""
+        self.swap_book(bids, asks)
+        self.apply_depth_update(bridge)
 
     def is_book_valid(self) -> bool:
         """True si el libro está inicializado y la cadena de diffs no tiene gap."""

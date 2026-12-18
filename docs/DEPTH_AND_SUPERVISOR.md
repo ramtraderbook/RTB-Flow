@@ -92,13 +92,30 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   ver endpoints abajo). `start()` NO se llama en el startup ni en el supervisor.
 - **Qué graba:** DOS streams separados, con los IDs de secuencia REALES de Binance
   (`U`/`u`/`pu`, no sintetizados):
-  - `diff/` — un row por mensaje `@depth@100ms` APLICADO
-  - `checkpoint/` — un row por snapshot completo del book
-    (`copy_book_raw()`, forma cruda; el filtro `q>0` + `round(q,4)` legacy se aplica en
-    `_checkpoint_row()` dentro del executor del flush — bytes de parquet idénticos), a
-    cadencia configurable (`checkpoint_interval_s`, default 5.0s)
-  - Checkpoint + diffs subsiguientes permiten reconstruir el book en cualquier punto
-    de la sesión sin reproducir todo desde el inicio.
+  - `diff/` — un row por mensaje `@depth@100ms` aplicado después del puente.
+  - `checkpoint/` — semilla tras el puente de cada segmento, más snapshots a cadencia
+    configurable (`checkpoint_interval_s`, default 5.0s). Se toma `copy_book_raw()` justo
+    después del update; el executor materializa el Parquet sin redondear las cantidades
+    del carril alineado, para que coincidan con los diffs absolutos.
+  - Dentro de un segmento, con `level_cap=0`, se puede reconstruir cada checkpoint
+    desde el checkpoint anterior y los diffs intermedios. Un `level_cap` explícito
+    sigue truncando las fotos y no ofrece esa garantía de libro completo.
+- **Alineación REST/WS (también en startup):** Data espera el stream antes de pedir
+  `/depth`. Conserva `lastUpdateId`, descarta `u < lastUpdateId` y exige
+  `U <= lastUpdateId <= u` para el primer diff. Después, exige `pu == u` anterior.
+  REST se parsea fuera del loop; un solo owner síncrono del loop aplica el puente,
+  los diffs y el tap al recorder. Una respuesta de una generación de alineación
+  invalidada no puede activar un libro; el timer no reemplaza un libro sano ni
+  elimina niveles profundos. REST solo vuelve al recuperar un libro inválido.
+- **Cortes:** un gap, reconnect, pérdida de cola o agotamiento del buffer de alineación
+  (512 mensajes) cierra el segmento. Se pausa la grabación de diffs hasta otro puente.
+  Si el libro supera 50.000 niveles activos totales, también se corta en vez de podar
+  niveles en silencio. La nueva semilla usa timestamp y `u` reales del puente, que se
+  pliega al checkpoint sin emitir un diff de enlace ni reescribir `pu`. Ese checkpoint
+  es una referencia independiente: `DepthL2Reconstructor.has_reference_boundary()`
+  detecta el salto sin modificar el esquema. Esto no declara automáticamente un
+  intervalo de gap a todos los lectores puntuales ni recupera los niveles que nunca
+  llegaron en el REST de 1.000 niveles por lado o en diffs.
 - **Formato:** nested list-columns (`bid_prices`/`bid_qtys`/`ask_prices`/`ask_qtys` como
   `list<float>`), validado empíricamente (round-trip pyarrow snappy, ancho variable,
   lado vacío, qty=0 — ver tests).
@@ -1055,13 +1072,10 @@ python -m pytest backend/tests/test_depth_hf_recorder.py -v
 > ya mergeados y validados en producción). Ninguno bloquea operar; endurecen observabilidad y
 > robustez para que la próxima anomalía real sea legible.
 
-- **H5 — El resync periódico del DOM (cada 60 s) puede congelar el event loop.** El único stall
-  real de la corrida estable (**1.268 ms**) coincidió exacto con `Libro DOM re-sincronizado desde
-  REST (periódico 60s)`: el `get_depth(limit=1000)` de httpx + reprocesamiento del book corren en
-  el loop. Es 1 de ~330 resyncs (raro), pero es una operación de rutina cada minuto que toca el
-  loop y puede, bajo latencia de red, freezarlo >1 s. **Solución:** mover el `get_depth` REST y el
-  rebuild del book fuera del event loop (a un executor), igual que el fix B3/B4 hizo con el
-  snapshot.
+- **H5 — Stall histórico en el resync REST del DOM.** La corrida estable observó un stall
+  de **1.268 ms** coincidiendo con el antiguo reemplazo periódico. El carril alineado
+  ya no reemplaza libros sanos; parsea REST en el executor y aplica en el loop un
+  buffer acotado de diffs. El costo de esa recuperación no se ha medido en producción.
 
 - **H6 — El endpoint de salud subreporta stalls (`eventloop_monitor` vs `[LOOP-LAG]`).**
   `/api/health/hot-path.eventloop.max_lag_ms` reportó **155 ms** en la misma ventana en que el
