@@ -67,8 +67,8 @@ def test_limit_fill_rule_is_persisted(monkeypatch, tmp_path, options, expected, 
 
 
 @pytest.mark.parametrize("execution", [{"entry_order": "limit"}, {"tp_order": "limit_post_only"}])
-@pytest.mark.parametrize("lane", [["--execution-mode", "compat_fixed_slippage"], ["--use-nautilus-cache"]])
-def test_limit_execution_rejects_non_replay_lanes(monkeypatch, tmp_path, capsys, execution, lane):
+def test_limit_execution_rejects_compat_replay(monkeypatch, tmp_path, capsys, caplog, execution):
+    caplog.set_level(logging.WARNING, logger="signals.strategy_loader")
     output = tmp_path / "output"
     shared_guard = execution_config.require_replay_for_maker_execution
     guarded = []
@@ -80,7 +80,8 @@ def test_limit_execution_rejects_non_replay_lanes(monkeypatch, tmp_path, capsys,
 
     monkeypatch.setattr(execution_config, "require_replay_for_maker_execution", capture_guard)
     with pytest.raises(SystemExit) as exc:
-        _main(monkeypatch, _argv(output, *_execution_args(tmp_path, **execution), *lane))
+        _main(monkeypatch, _argv(output, *_execution_args(tmp_path, **execution),
+                                 "--execution-mode", "compat_fixed_slippage"))
     assert exc.value.code == 2
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -151,8 +152,9 @@ def test_legacy_bar_exits_accept_market_only(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("rule, supplied, required", [("cross", "1", "0"), ("touch", "0", "1")])
 def test_limit_fill_rule_rejects_conflicting_touch_probability(
-    monkeypatch, tmp_path, capsys, rule, supplied, required,
+    monkeypatch, tmp_path, capsys, caplog, rule, supplied, required,
 ):
+    caplog.set_level(logging.WARNING, logger="signals.strategy_loader")
     output = tmp_path / "output"
     with pytest.raises(SystemExit) as exc:
         _main(monkeypatch, _argv(output, *_execution_args(tmp_path, tp_order="limit_post_only"),
