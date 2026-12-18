@@ -26,7 +26,7 @@ def cli_main(argv=None) -> int:
     parser.add_argument('--data-dir', default='data', type=Path, help='Read-only data root containing btcusdt/.')
     parser.add_argument('--extra-klines-dir', type=Path, help='Optional directory of daily 1m Parquet files; fills missing primary slots only.')
     parser.add_argument('--out', type=Path, help='New output directory; default results/setup_lab/<UTC timestamp>.')
-    parser.add_argument('--setups', default='all', help='Comma-separated family names: ' + ', '.join(FAMILIES))
+    parser.add_argument('--setups', default='all', help='All families, or comma-separated names: ' + ', '.join(FAMILIES))
     parser.add_argument('--taker-bps', type=float, default=5.5, help='Taker cost per side in bps.')
     parser.add_argument('--slippage-bps', type=float, default=1., help='Slippage cost per side in bps.')
     parser.add_argument('--min-n', type=int, default=60, help='Minimum design N for significance; holdout needs max(30, ceil(min-n/2)).')

@@ -9,9 +9,12 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow.parquet as pq
+from pyarrow import types as arrow_types
 
 MINUTES = 1440
 MINUTE_MS = 60_000
+# forceOrder order side: SELL closes a long, BUY closes a short.
+LIQUIDATION_SIDES = ('SELL', 'BUY')
 EPOCH = date(1970, 1, 1)
 OHLCV = ('open', 'high', 'low', 'close', 'volume')
 
@@ -80,6 +83,38 @@ class MarketSource:
                     raise ValueError(f'{funding_file}: duplicate funding timestamp {t}')
                 self.funding[t] = float(rate)
         self.day = lru_cache(maxsize=4)(self._load_day)
+        self.liquidations = lru_cache(maxsize=2)(self._load_liquidations)
+
+    def _load_liquidations(self, day: date) -> np.ndarray | None:
+        """Return minute notional by forceOrder side; no file means unknown."""
+        path = self.root / 'liquidations' / f'{day}.parquet'
+        if not path.is_file():
+            return None
+        columns = ('timestamp', 'price', 'quantity', 'side')
+        with pq.ParquetFile(path) as reader:
+            schema = reader.schema_arrow
+            if not set(columns).issubset(schema.names):
+                raise ValueError(f'{path}: expected liquidation columns {", ".join(columns)}')
+            if not all(arrow_types.is_integer(schema.field(c).type) or
+                       arrow_types.is_floating(schema.field(c).type) for c in columns[:3]):
+                raise ValueError(f'{path}: expected numeric liquidation timestamp, price and quantity')
+            table = reader.read(columns=list(columns), use_threads=False)
+        delta = table['timestamp'].to_numpy().astype(float) - start_ms(day)
+        price = table['price'].to_numpy().astype(float)
+        quantity = table['quantity'].to_numpy().astype(float)
+        sides = table['side'].to_numpy()
+        with np.errstate(over='ignore', invalid='ignore'):
+            notional = price * quantity
+        if not (np.all((delta >= 0) & (delta < MINUTES * MINUTE_MS) & (delta % 1 == 0))
+                and np.all((price > 0) & (quantity > 0) & (notional > 0) & np.isfinite(notional))
+                and np.isin(sides, LIQUIDATION_SIDES).all()):
+            raise ValueError(f'{path}: invalid liquidation row (UTC millisecond, positive notional, SELL/BUY)')
+        slots = (delta // MINUTE_MS).astype(int)
+        result = np.column_stack([np.bincount(slots[sides == side], weights=notional[sides == side],
+                                              minlength=MINUTES) for side in LIQUIDATION_SIDES])
+        if not np.isfinite(result).all():
+            raise ValueError(f'{path}: liquidation minute notional overflow')
+        return result
 
     def _load_day(self, day: date) -> MarketDay:
         filename = f'{day}.parquet'

@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Iterable, Iterator
 
 import numpy as np
 
 from .features import Frame, SESSIONS, TFS, NAN
+from .liquidations import CascadeThreshold, FAMILY as LIQUIDATION_FAMILY, HYPOTHESES, PERCENTILES
 
 _RANGES = tuple(f'{name}_{width}' for name, _ in SESSIONS for width in (30,60))
 _QUADRANTS = tuple(f'{hours}h_price_{price}_oi_{oi}' for hours in (1,4)
@@ -25,6 +26,7 @@ FAMILIES = {
     'oi_spike': ('1h',),
     'funding_extreme': ('pre','post'),
     'ratio_extreme': ('decile',),
+    LIQUIDATION_FAMILY: tuple(f'{mode}_{tail}' for mode in HYPOTHESES for tail, _ in PERCENTILES),
 }
 _CLOCKS = {'quarter_hour', 'funding_clock'}
 
@@ -54,6 +56,7 @@ class Thresholds:
     oi_z: dict[int, tuple[float,float]]
     ratio: dict[int, tuple[float,float]]
     funding: tuple[float,float]
+    cascades: dict[tuple[int, str], CascadeThreshold] = field(default_factory=dict)
 
 
 def _tails(values, probability):
