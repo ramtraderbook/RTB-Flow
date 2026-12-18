@@ -11,6 +11,7 @@ import type { ReactNode } from 'react'
 import MetricsGrid from './MetricsGrid'
 import EquityCurveChart from './EquityCurveChart'
 import ExecutionQualityPanel from './ExecutionQualityPanel'
+import MakerExecutionPanel from './MakerExecutionPanel'
 import TradesDetailTable from './TradesDetailTable'
 import { RESULT_CLASS_META, type ResultClass, type Severity } from './nautilusDoctrine'
 import type { L2ExperimentalAudit, RunResult } from './nautilusApi'
@@ -329,6 +330,12 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
       )}
       {actorWarning && <Callout tone="warn">{actorWarning}</Callout>}
       {isL2 && <L2AuditPanel audit={l2Audit} />}
+      <MakerExecutionPanel
+        rule={m.limit_fill_rule}
+        requestedRule={result.requested_limit_fill_rule}
+        entry={m.limit_entry}
+        execution={m.limit_execution}
+      />
 
       {/* ── SCREENING promotion CTA ─────────────────────────────────────── */}
       {degraded && (

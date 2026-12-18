@@ -38,6 +38,29 @@ function makeResult(resultClass: ResultClass): RunResult {
   }
 }
 
+describe('ResultsPanel — ejecución maker', () => {
+  it('shows the reported rule separately from the request', () => {
+    const result = makeResult('VALIDATED')
+    result.requested_limit_fill_rule = 'touch'
+    result.metrics!.limit_fill_rule = 'cross'
+    result.metrics!.limit_entry = { submitted: 1234 }
+    render(<ResultsPanel result={result} onPromote={vi.fn()} />)
+    expect(screen.getByRole('region', { name: 'Ejecución maker' })).toBeInTheDocument()
+    expect(screen.getByText('Cruce (conservadora)')).toBeInTheDocument()
+    expect(screen.getByText('Toque (optimista)')).toBeInTheDocument()
+    expect(screen.getByText('1.234')).toBeInTheDocument()
+  })
+
+  it('does not show maker metrics or an effective rule on MARKET-only results', () => {
+    const result = makeResult('VALIDATED')
+    result.requested_limit_fill_rule = 'touch'
+    render(<ResultsPanel result={result} onPromote={vi.fn()} />)
+    expect(screen.queryByRole('region', { name: 'Ejecución maker' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Regla aplicada')).not.toBeInTheDocument()
+    expect(screen.getByText(/Toque \(optimista\).*no aplicada/)).toBeInTheDocument()
+  })
+})
+
 describe('ResultsPanel — SCREENING', () => {
   it('uses the informational data colour for compat execution', () => {
     render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)

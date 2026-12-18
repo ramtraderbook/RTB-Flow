@@ -33,6 +33,8 @@ import {
 } from './nautilusDoctrine'
 import {
   EXECUTION_MODE_OPTIONS,
+  LIMIT_FILL_RULE_HELP,
+  LIMIT_FILL_RULE_OPTIONS,
   PLANNER_MODE_OPTIONS,
   CACHE_MODE_OPTIONS,
   FIELD_HELP,
@@ -40,7 +42,7 @@ import {
   LADDER_INTRO,
   type OptionHelp,
 } from './nautilusHelp'
-import type { RunRequest, DataRange, ValidationResult } from './nautilusApi'
+import type { RunRequest, DataRange, LimitFillRule, ValidationResult } from './nautilusApi'
 import { listStrategies, validateYaml } from './nautilusApi'
 import { numericParamsValid } from '../../utils/numericGuards'
 
@@ -64,6 +66,7 @@ export interface FormConfig {
   slippagePct: string
   feesPct: string
   makerFeesPct: string
+  limitFillRule: LimitFillRule
   executionMode: ExecutionMode
   plannerMode: PlannerMode
   cacheMode: CacheMode
@@ -93,6 +96,7 @@ export const DEFAULT_CONFIG: FormConfig = {
   slippagePct: '0.01',
   feesPct: '0.055',
   makerFeesPct: '0.02',
+  limitFillRule: 'cross',
   executionMode: 'nautilus_trade_fill',
   plannerMode: 'warn',
   cacheMode: 'none',
@@ -141,6 +145,7 @@ export function applyPreset(cfg: FormConfig, preset: Preset): FormConfig {
   return {
     ...cfg,
     executionMode: preset.config.executionMode,
+    limitFillRule: DEFAULT_CONFIG.limitFillRule,
     plannerMode: preset.config.plannerMode,
     cacheMode: preset.config.cacheMode,
     maxTicks: preset.config.maxTicks == null ? '' : String(preset.config.maxTicks),
@@ -156,6 +161,10 @@ export function applyPreset(cfg: FormConfig, preset: Preset): FormConfig {
       preset.config.imbalanceWarmupDays > 0 ? String(preset.config.imbalanceWarmupDays) : '',
     cacheDir: preset.config.cacheMode === 'nautilus_native' ? DEFAULT_CACHE_DIR : '',
   }
+}
+
+function showsLimitFillRule(cfg: FormConfig): boolean {
+  return cfg.executionMode === 'nautilus_trade_fill' && cfg.cacheMode === 'none'
 }
 
 /** Build the typed request body the backend expects. */
@@ -187,6 +196,7 @@ export function buildRunRequest(cfg: FormConfig): RunRequest {
     body.l2_project_id = cfg.l2ProjectId.trim()
   } else if (cfg.activeTab === 'saved') body.strategy = cfg.strategy
   else body.yaml_content = cfg.yamlContent
+  if (showsLimitFillRule(cfg)) body.limit_fill_rule = cfg.limitFillRule
   if (cfg.cacheMode === 'nautilus_native' && cfg.cacheDir.trim()) {
     body.cache_dir = cfg.cacheDir.trim()
   }
@@ -354,6 +364,7 @@ function HelpSelect<T extends string>({
         />
       </div>
       <select
+        aria-label={title}
         value={value}
         disabled={disabled}
         onChange={(e) => onChange(e.target.value as T)}
@@ -973,6 +984,19 @@ export default function ConfigForm({
         </div>
         <div style={{ flex: 1 }} />
       </div>
+
+      {showsLimitFillRule(config) && (
+        <div style={{ marginTop: 8 }}>
+          <HelpSelect
+            title="Regla de fill LIMIT"
+            value={config.limitFillRule}
+            onChange={(limitFillRule) => onChange({ limitFillRule })}
+            options={LIMIT_FILL_RULE_OPTIONS}
+            disabled={isRunning || launching}
+            intro={LIMIT_FILL_RULE_HELP}
+          />
+        </div>
+      )}
 
       {/* ── Advanced ────────────────────────────────────────────────────── */}
       <details style={{ marginTop: 10 }}>

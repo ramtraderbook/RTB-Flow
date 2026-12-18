@@ -334,6 +334,7 @@ def test_l2_api_rejects_metacharacter_binding_values_before_popen(client, tmp_pa
         ({"cache_mode": "nautilus_native"}, "cache"),
         ({"yaml_content": "name: inline"}, "inline"),
         ({"allow_native_experimental": True}, "removed"),
+        ({"limit_fill_rule": "touch"}, "removed"),
     ],
 )
 def test_l2_api_rejects_cache_inline_and_removed_controls_before_popen(

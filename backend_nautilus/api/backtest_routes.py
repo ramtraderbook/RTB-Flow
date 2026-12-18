@@ -48,7 +48,7 @@ from typing import Any, Callable, Literal, Optional
 import yaml as _yaml
 
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +120,9 @@ def _resolve_nautilus_python() -> str:
 
 # ── In-memory run store ────────────────────────────────────────────────────────
 
+LimitFillRule = Literal["cross", "touch"]
+
+
 class _BacktestRun:
     """Lifecycle: queued → running → done | error | cancelled."""
 
@@ -140,6 +143,7 @@ class _BacktestRun:
         yaml_inline: bool = False,
         cache_mode: str = "none",
         cache_dir: Optional[str] = None,
+        requested_limit_fill_rule: Optional[LimitFillRule] = None,
     ):
         self.run_id = run_id
         self.strategy = strategy
@@ -156,6 +160,7 @@ class _BacktestRun:
         self.yaml_inline = yaml_inline  # True when launched from paste mode
         self.cache_mode = cache_mode
         self.cache_dir = cache_dir
+        self.requested_limit_fill_rule = requested_limit_fill_rule
 
         self.status = "queued"
         self.progress_pct: float = 0.0
@@ -217,8 +222,14 @@ class _BacktestRun:
             "yaml_inline": self.yaml_inline,
             # FIX-10: surface result_class for the RunHistory badge (done runs only).
             "result_class": self._load_result_class(),
+            **self.limit_fill_request_metadata(),
         }
         return out
+
+    def limit_fill_request_metadata(self) -> dict:
+        if self.requested_limit_fill_rule is None:
+            return {}
+        return {"requested_limit_fill_rule": self.requested_limit_fill_rule}
 
 
 _RUNS: dict[str, _BacktestRun] = {}
@@ -885,6 +896,10 @@ class RunBody(BaseModel):
     # launched from the UI was silently pinned to the zero-latency,
     # taker-only, no-parity-check baseline.
     maker_fees_pct: float = 0.02
+    limit_fill_rule: Optional[LimitFillRule] = Field(
+        default=None,
+        description="Maker Replay fill rule. Omit for the CLI default (cross); ignored for non-maker strategies.",
+    )
     latency_ms: float = 0.0
     insert_latency_ms: float = 0.0
     cancel_latency_ms: float = 0.0
@@ -904,7 +919,7 @@ _L2_SHELL_METACHARACTERS = frozenset(";&|`$<>\r\n")
 def _validate_l2_api_request(body: RunBody) -> tuple[str, str, str]:
     """Validate the API's narrow L2 admission before any legacy discovery."""
     extra = body.model_extra or {}
-    if extra:
+    if extra or "limit_fill_rule" in body.model_fields_set:
         raise HTTPException(
             status_code=400,
             detail="nautilus_l2_fill rejects removed or unknown controls",
@@ -958,6 +973,9 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     """
     is_l2 = body.execution_mode == "nautilus_l2_fill"
     tracking_context = None
+    # Bound replays do not seal this Lab-only execution override.
+    if body.limit_fill_rule is not None and (body.expected_binding is not None or body.generator_association is not None):
+        raise HTTPException(status_code=409, detail="limit_fill_rule is not supported on bound Replay requests")
     if body.signal_start is not None and (is_l2 or body.cache_mode != "none" or body.generator_association is not None):
         raise HTTPException(status_code=422, detail="signal_start solo está disponible para Fresh Replay sin asociación de Generator")
     if body.generator_association is not None:
@@ -1236,6 +1254,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         yaml_inline=yaml_inline,
         cache_mode=resolved_cache_mode,
         cache_dir=resolved_cache_dir,
+        requested_limit_fill_rule=body.limit_fill_rule,
     )
     run.maker_fees_pct = body.maker_fees_pct
     run.expected_binding = body.expected_binding
@@ -1385,6 +1404,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 cmd.extend(["--imbalance-warmup-days", str(body.imbalance_warmup_days)])
             if body.parity_report:
                 cmd.append("--parity-report")
+            if body.limit_fill_rule is not None:
+                cmd.extend(["--limit-fill-rule", body.limit_fill_rule])
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
         fresh_artifact_dir = None
@@ -1860,6 +1881,7 @@ async def get_run_result(run_id: str, response: Response) -> dict:
         "cache_dir": run.cache_dir,
         "actor_plan": actor_plan,
         "cache_stats": cache_stats,
+        **run.limit_fill_request_metadata(),
         **result,
     }
     return out
