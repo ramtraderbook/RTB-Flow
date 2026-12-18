@@ -15,6 +15,18 @@ D:/RTB-Flow/.venv-nautilus/Scripts/python.exe scripts/research/setup_lab.py \
   --low-priority --min-free-ram-gb 15 --max-rss-gb 4
 ```
 
+To run only the liquidation family on the full research split (use a new
+output directory each time):
+
+```bash
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/setup_lab.py \
+  --setups liquidation_cascade --data-dir D:/RTB-Flow/data \
+  --extra-klines-dir D:/RTB-Flow/results/research_data/btcusdt/klines_1m \
+  --design-from 2025-06-28 --design-to 2026-06-30 \
+  --holdout-from 2026-07-01 --holdout-to 2026-12-13 \
+  --out D:/RTB-Flow/results/setup_lab/liquidation_cascade_2025_2026 --low-priority
+```
+
 `--help` lists the switches. Dates are inclusive UTC calendar dates; design
 must end before holdout starts. `--setups` accepts `all` or comma-separated
 family names from the table below. `--out` is a **new** directory; default
@@ -35,6 +47,7 @@ Under `--data-dir` (default `data`), read only:
 | `oi_history/YYYY-MM-DD.parquet` | 5m `timestamp` (ms), `sum_open_interest`, `sum_open_interest_value` |
 | `net_positions/YYYY-MM-DD.parquet` | 5m `timestamp` (ms), `longAccount`, `shortAccount`, `longShortRatio` |
 | `funding_rate/funding_rates.json` | Object with `schema_version`, `symbol`, `source_url`, `retrieved_at_utc`, and `rows`: `[timestamp_ms, rate]` pairs. Rates are fractions; the observed schema version is `1.0`. |
+| `liquidations/YYYY-MM-DD.parquet` | Read only for `liquidation_cascade`: `timestamp` (ms), `price`, `quantity`, `side` (forceOrder `SELL` = long liquidated; `BUY` = short liquidated). |
 
 `--extra-klines-dir` points directly to optional daily 1m files of the same
 schema; valid primary slots always win. Missing, invalid and duplicate
@@ -45,10 +58,22 @@ observed slots against expected 1,440 / 288 / 288 / 3. Price bars are streamed
 in daily slices with up to 12h next-day execution lookahead, and trade history
 is reduced to running stats and entry-day sums/counts rather than retained.
 
+Liquidation file coverage for this study: 347/347 days from 2026-01-01
+through 2026-12-13, but only 89/187 from 2025-06-28 through 2025-12-31.
+`SUMMARY.md` counts present and missing days per window and lists missing
+UTC dates. A missing file is **unknown**, never zero: it produces no events
+and any rolling window touching it is excluded from fitting and signaling.
+An observed minute with no recorded orders contributes zero. File presence
+does not certify uninterrupted capture, and Binance forceOrder is a sampled
+stream (at most one reported liquidation per symbol per second), not total
+market liquidation flow.
+
 ## Signal definitions
 
-All bars align to UTC and decisions use only data available by the last
+Bars align to UTC and decisions use only data available by the last
 millisecond of the signal bar. OI, ratio and funding never read later slots.
+Liquidations evaluate rolling windows at every 1m close, not just aligned
+5m/15m/1h closes.
 Direction is mirrored unless a specific quadrant fixes the side.
 
 | `--setups` name | Rule |
@@ -63,12 +88,25 @@ Direction is mirrored unless a specific quadrant fixes the side.
 | `oi_spike` | 1h OI-change z-score > 2 using design mean/population SD by TF; trade the 1h price direction. |
 | `funding_extreme` | Within the 1h before/after a settlement, trade against the latest known extreme funding (design top/bottom decile; before settlement, use the previous published rate). Funding is a signal input, not a modeled cash transfer. |
 | `ratio_extreme` | Trade against a top design decile of long/short account ratio; trade long on its bottom decile. |
+| `liquidation_cascade` | Sum recorded `price × quantity` over the last 5/15/60 complete minutes, separately for `SELL` and `BUY`. A cascade starts strictly above a frozen design p95/p99/p99.5 (CSV suffix `p95`/`p99`/`p99_5`). Fade goes long after `SELL` and short after `BUY`; continuation does the opposite. |
 
 Design thresholds (including spike center/scale) are computed on the whole
 design window and frozen before holdout. Design results are in-sample, not a
 walk-forward claim. Insufficient or constant calibration data do not create
 signals. The day before each window seeds causal Wilder ATR(14) and supplies
 prior-day levels when available. A gap resets ATR warm-up.
+
+Cascade percentiles use every known design window for that side and horizon,
+including observed zero notionals. Rolling windows can cross UTC midnight
+between adjacent observed days, but not a missing day or the start of either
+research split. Per side, horizon and percentile, an above-threshold close
+can start a new event only if at least one lookback-length has elapsed since
+the last above-threshold close. This prevents a sustained burst from emitting
+repeated entries. Cascades require a known 1m signal close, use the most recent
+completed UTC-aligned ATR bar for their horizon, and enter at the next 1m
+open. No price-displacement filter is applied. The two hypotheses at three
+percentile levels share the exit simulator and contribute 2,592 rows to the
+selected BH grid.
 
 ## Execution and reports
 

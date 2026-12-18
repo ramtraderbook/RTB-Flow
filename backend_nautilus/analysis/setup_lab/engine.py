@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date
+from itertools import groupby
 import math
 from typing import Callable
 
 import numpy as np
 
-from .features import DAY, iter_features
-from .setups import Thresholds, fit_thresholds, keys, signals
+from .features import DAY, TFS, iter_features
+from .liquidations import CascadeEvents, FAMILY as LIQUIDATION_FAMILY, fit_cascades, rolling_notionals
+from .setups import Key, Thresholds, fit_thresholds, keys, signals
 from .simulation import PositionBook, exit_grid
 from .source import MarketSource, MINUTES, MINUTE_MS, start_ms
 from .statistics import TradeStats, adjust_pvalues, is_survivor
@@ -34,6 +36,7 @@ class Result:
     coverage: dict
     missing: dict
     thresholds: Thresholds
+    liquidation_gaps: dict[str, list[date]] = field(default_factory=dict)
 
 
 def _coverage(source, day, data):
@@ -47,27 +50,54 @@ def _window(source, config, window, variants, thresholds, check):
     stats = {key: [TradeStats() for _ in book.configs] for key, book in books.items()}
     missing = Counter()
     coverage = {}
-    day = None
-    bars = None
-    for f in iter_features(source, *window, safety_check=check):
-        if f.day != day:
-            day = f.day
-            market = source.day(day)
-            coverage[day] = _coverage(source, day, market)
-            bars = market.bars
-            if day < window[1]:
-                # Trade execution only: feature computation never sees this buffer.
-                bars = np.concatenate((bars, source.day(day+DAY).bars[:720]))
-            offset = (day-window[0]).days*MINUTES
-        if f.minute % 60 == 0:
-            check()
-        if not math.isfinite(f.close):
-            missing[f'incomplete_{f.tf}m'] += 1
-        for key, target in signals(f, thresholds, config.selected, missing):
-            trades = books[key].consume(bars, f.minute, key.side, f.atr, offset=offset, target_cap=target)
-            for i, trade in enumerate(trades):
-                if trade is not None:
-                    stats[key][i].record((offset+f.minute)//MINUTES, trade)
+    cascade_events = CascadeEvents(thresholds.cascades) if LIQUIDATION_FAMILY in config.selected else None
+    previous_liquidations = None
+    liquidation_gaps = []
+    previous_atr = dict.fromkeys(TFS, math.nan)
+
+    def consume(key, target, minute, atr, bars, offset):
+        trades = books[key].consume(bars, minute, key.side, atr, offset=offset, target_cap=target)
+        for i, trade in enumerate(trades):
+            if trade is not None:
+                stats[key][i].record((offset+minute)//MINUTES, trade)
+
+    frames = iter_features(source, *window, safety_check=check)
+    for day, daily_frames in groupby(frames, key=lambda f: f.day):
+        market = source.day(day)
+        coverage[day] = _coverage(source, day, market)
+        bars = market.bars
+        if day < window[1]:
+            # Trade execution only: signal computation never sees this buffer.
+            bars = np.concatenate((bars, source.day(day+DAY).bars[:720]))
+        offset = (day-window[0]).days*MINUTES
+        atr_at_close = {(tf, 0): atr for tf, atr in previous_atr.items()}
+        for f in daily_frames:
+            if f.minute % 60 == 0:
+                check()
+            if not math.isfinite(f.close):
+                missing[f'incomplete_{f.tf}m'] += 1
+            for key, target in signals(f, thresholds, config.selected, missing):
+                consume(key, target, f.minute, f.atr, bars, offset)
+            if cascade_events is not None:
+                atr_at_close[f.tf, f.minute] = f.atr
+        if cascade_events is not None:
+            current = source.liquidations(day)
+            if current is None:
+                liquidation_gaps.append(day)
+            else:
+                rolling = rolling_notionals(previous_liquidations, current)
+                for event in cascade_events.day(rolling, offset):
+                    check()
+                    if not math.isfinite(market.bars[event.minute-1, 3]):
+                        missing[f'{LIQUIDATION_FAMILY}_close'] += 1
+                        continue
+                    # Use only the most recent aligned ATR at or before this 1m close.
+                    atr = atr_at_close[event.tf, event.minute // event.tf * event.tf]
+                    for mode, side in (('fade', event.fade_side), ('continuation', -event.fade_side)):
+                        key = Key(LIQUIDATION_FAMILY, f'{mode}_{event.percentile}', event.tf, side)
+                        consume(key, None, event.minute, atr, bars, offset)
+            previous_liquidations = current
+            previous_atr = {tf: atr_at_close[tf, MINUTES] for tf in TFS}
     result = {}
     for key, book in books.items():
         check()
@@ -79,7 +109,7 @@ def _window(source, config, window, variants, thresholds, check):
                 'skipped_invalid_levels_or_atr': int(book.invalid_levels[i]),
                 'skipped_overlap': int(book.overlapping[i]),
             }
-    return result, missing, coverage
+    return result, missing, coverage, liquidation_gaps
 
 
 def _neighbors(grid):
@@ -98,8 +128,10 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
     variants = tuple(keys(config.selected))
     needs_fit = config.selected & {'oi_quadrant', 'oi_spike', 'ratio_extreme', 'funding_extreme'}
     thresholds = fit_thresholds(iter_features(source, *config.design, safety_check=safety_check) if needs_fit else ())
-    design, md, cd = _window(source, config, config.design, variants, thresholds, safety_check)
-    holdout, mh, ch = _window(source, config, config.holdout, variants, thresholds, safety_check)
+    if LIQUIDATION_FAMILY in config.selected:
+        thresholds = replace(thresholds, cascades=fit_cascades(source, *config.design, safety_check=safety_check))
+    design, md, cd, ld = _window(source, config, config.design, variants, thresholds, safety_check)
+    holdout, mh, ch, lh = _window(source, config, config.holdout, variants, thresholds, safety_check)
     adjusted = adjust_pvalues([row['p'] for row in design.values()], config.bh_q)
     neighbors = {tf: _neighbors(exit_grid(tf)) for tf in (5,15,60)}
     rows = []
@@ -121,4 +153,5 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
                          robustness=robust/len(grid_neighbors),
                          **{f'{label}_{k}':v for label, metrics in [('design',d),('holdout',h)]
                             for k,v in metrics.items()}))
-    return Result(rows, {'design':cd, 'holdout':ch}, {'design':md, 'holdout':mh}, thresholds)
+    gaps = {'design': ld, 'holdout': lh} if LIQUIDATION_FAMILY in config.selected else {}
+    return Result(rows, {'design':cd, 'holdout':ch}, {'design':md, 'holdout':mh}, thresholds, gaps)
