@@ -4594,7 +4594,12 @@ class _StalePositionWatchdogThread(threading.Thread):
         loop's default exception handler.
         """
         try:
-            _flatten_strategy_position(self._strategy, instrument_id)
+            if getattr(self._strategy, "_maker_drain", None) is not None:
+                # Record late-fill close intent, but do not make the close
+                # depend on submission or confirmation of the entry cancel.
+                self._strategy.request_maker_flatten(cancel_entry=False)
+            else:
+                _flatten_strategy_position(self._strategy, instrument_id)
             # G1 (JD RONDA 2 re-audit): a successful SUBMISSION is NOT a
             # confirmed flat — the venue fill is async, and during the exact
             # connectivity incident that made aggTrade stale the exec channel
@@ -4663,6 +4668,11 @@ class _StalePositionWatchdogThread(threading.Thread):
             self._entry_cancel_since_wall_s = None
             self.last_result = "entry_cancel_noop"
 
+    def _run_entry_cancel_and_flatten(self, instrument_id: Any) -> None:
+        """Run both due actions on the node loop; each handles failure independently."""
+        self._run_entry_cancel_and_capture()
+        self._run_flatten_and_capture(instrument_id)
+
     def _check_pending_confirmation(self) -> None:
         """G1: poll for terminal confirmation of a PENDING defensive flatten.
 
@@ -4710,13 +4720,9 @@ class _StalePositionWatchdogThread(threading.Thread):
             )
 
     def check_once(self) -> bool:
-        """Check staleness once; if a position is open and critically stale
-        beyond the threshold, schedule a defensive flatten. G4 (JD RONDA 2
-        re-audit): if instead there is only a still-in-flight (unconfirmed)
-        MARKET entry or a resting maker entry, schedule a defensive cancel
-        of that order first — see the branch below for why these cases
-        must be told apart (flattening a phantom, never-filled entry would be
-        a phantom close on an order that never opened a position).
+        """Cancel a pending entry and independently flatten confirmed exposure
+        when aggTrades are critically stale. A partial maker fill can require
+        both actions; an optimistic, unfilled MARKET entry only needs cancel.
 
         Returns True iff a defensive action (flatten OR entry-cancel) was
         actually SCHEDULED this call (used by tests). Fail-closed on
@@ -4777,11 +4783,6 @@ class _StalePositionWatchdogThread(threading.Thread):
             self.last_stale_age_s = None
             return False
 
-        if not has_pending_entry and has_confirmed_position and self._flatten_in_flight:
-            # A defensive flatten is already scheduled/in-flight for this
-            # stale episode — do not spam close_all_positions() every poll
-            # tick while the position stays open (async fill takes time).
-            return False
         if has_pending_entry and self._entry_cancel_in_flight:
             # WU-F fix: confirm-timeout re-arm (mirror of the flatten branch). A
             # cancel that was SUBMITTED but never resolved the pending entry
@@ -4797,11 +4798,10 @@ class _StalePositionWatchdogThread(threading.Thread):
                     "entry still pending; RETRYING on this poll.",
                     self.confirm_timeout_s,
                 )
-                # fall through to re-fire below (age re-checked next)
-            else:
-                # A defensive entry-cancel is already scheduled/in-flight for
-                # this stale episode — do not spam cancel_order() every poll.
-                return False
+        should_cancel = has_pending_entry and not self._entry_cancel_in_flight
+        should_flatten = has_confirmed_position and not self._flatten_in_flight
+        if not (should_cancel or should_flatten):
+            return False
 
         # JD RONDA 2 (F-A4): measure staleness age in the watchdog's OWN
         # wall-clock domain, never `wall_now - exchange_ts` (a local-clock offset
@@ -4827,17 +4827,7 @@ class _StalePositionWatchdogThread(threading.Thread):
         if age_s <= self.stale_threshold_s:
             return False
 
-        if has_pending_entry:
-            # G4: cancel the still-working entry before it can add exposure.
-            # This does not touch protection for any confirmed maker fills.
-            # Scheduled on the event
-            # loop's own thread (same call_soon_threadsafe pattern as the
-            # flatten branch below); the strategy-side rollback/refund runs
-            # asynchronously off the resulting OrderCanceled/OrderRejected/
-            # OrderExpired event (see `cancel_pending_native_entry`'s docstring
-            # for the full routing). NEEDS-LIVE-EVIDENCE: whether the exec/
-            # user-data channel is independently reachable during this same
-            # staleness gap has not been validated — this is best-effort.
+        if should_cancel:
             self._log.critical(
                 "STALE PENDING ENTRY — defensively CANCELLING after %.0fs of "
                 "critical aggTrade staleness (threshold=%.0fs); an entry order "
@@ -4845,49 +4835,43 @@ class _StalePositionWatchdogThread(threading.Thread):
                 "into an unmanaged position (on_bar is not running either).",
                 age_s, self.stale_threshold_s,
             )
-            try:
-                self._node.kernel.loop.call_soon_threadsafe(
-                    self._run_entry_cancel_and_capture
-                )
-            except Exception as exc:
-                self._log.warning(
-                    "Scheduling defensive pending-entry cancel failed: %s — "
-                    "will retry on the next poll tick (fail-closed).",
-                    exc,
-                )
-                self.last_result = "schedule_failed"
-                self.last_error = str(exc)
-                return False
-
-            self._entry_cancel_in_flight = True
-            self._entry_cancel_since_wall_s = time.time()
-            self.entry_cancel_fired_count += 1
-            return True
-
-        self._log.critical(
-            "STALE POSITION FORCE-FLATTENED after %.0fs of critical aggTrade "
-            "staleness (threshold=%.0fs) — the WS gap also stopped on_bar, so "
-            "this position was running unmanaged. Submitting defensive "
-            "reduce-only MARKET close now.",
-            age_s, self.stale_threshold_s,
-        )
-
-        try:
-            self._node.kernel.loop.call_soon_threadsafe(
-                self._run_flatten_and_capture, self._instrument_id
+        if should_flatten:
+            self._log.critical(
+                "STALE POSITION FORCE-FLATTENED after %.0fs of critical aggTrade "
+                "staleness (threshold=%.0fs) — the WS gap also stopped on_bar, so "
+                "this position was running unmanaged. Submitting defensive "
+                "reduce-only MARKET close now.",
+                age_s, self.stale_threshold_s,
             )
+
+        if should_cancel and should_flatten:
+            callback, args = self._run_entry_cancel_and_flatten, (self._instrument_id,)
+            action = "pending-entry cancel and stale-position flatten"
+        elif should_cancel:
+            callback, args = self._run_entry_cancel_and_capture, ()
+            action = "pending-entry cancel"
+        else:
+            callback, args = self._run_flatten_and_capture, (self._instrument_id,)
+            action = "stale-position flatten"
+        try:
+            self._node.kernel.loop.call_soon_threadsafe(callback, *args)
         except Exception as exc:
             self._log.warning(
-                "Scheduling defensive stale-position flatten failed: %s — "
+                "Scheduling defensive %s failed: %s — "
                 "will retry on the next poll tick (fail-closed).",
-                exc,
+                action, exc,
             )
             self.last_result = "schedule_failed"
             self.last_error = str(exc)
             return False
 
-        self._flatten_in_flight = True
-        self.fired_count += 1
+        if should_cancel:
+            self._entry_cancel_in_flight = True
+            self._entry_cancel_since_wall_s = time.time()
+            self.entry_cancel_fired_count += 1
+        if should_flatten:
+            self._flatten_in_flight = True
+            self.fired_count += 1
         return True
 
     def stop(self) -> None:

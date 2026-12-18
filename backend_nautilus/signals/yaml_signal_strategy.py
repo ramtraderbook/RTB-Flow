@@ -3474,8 +3474,8 @@ class YAMLSignalStrategy(Strategy):
                 self._native_routine_cancel_ids.discard(str(order.client_order_id))
                 logger.warning("[native][bracket] orphan cancel %s failed: %s", order.client_order_id, exc)
 
-    def request_maker_flatten(self) -> None:
-        """Cancel resting entry and retain the close intent if a fill beats the cancel."""
+    def request_maker_flatten(self, *, cancel_entry: bool = True) -> None:
+        """Retain close intent for late fills; the stale watchdog cancels independently."""
         entry = self._limit_entry
         pos = self._current_position
         if entry is None and pos is None:
@@ -3485,15 +3485,18 @@ class YAMLSignalStrategy(Strategy):
         exit_signal = ExitSignal("operator_flatten", price)
         if pos is None:
             entry.full_exit = (exit_signal, price, now_ms)
-            self._cancel_limit_entry()
+            if cancel_entry:
+                self._cancel_limit_entry()
             return
         pending = self._pending_native_exit or {}
         if pending.get("source") == "limit_full_exit":
             return  # Do not issue a second market exit while the first is in flight.
-        if not self._submit_native_exit(exit_signal, price, now_ms):
+        if not self._submit_native_exit(exit_signal, price, now_ms, cancel_entry=cancel_entry):
             raise RuntimeError("Maker flatten was not submitted; verify exposure on the venue.")
 
-    def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> bool:
+    def _submit_native_exit(
+        self, exit_signal: ExitSignal, price: float, now_ms: float, *, cancel_entry: bool = True,
+    ) -> bool:
         """Submit a native reduce-only exit order for the current position."""
         # ExecutionGate check (WU 4.5): FIRST — before cancelling brackets or any
         # submit. FIX J: the bracket cancel used to run BEFORE this check, so a
@@ -3535,7 +3538,8 @@ class YAMLSignalStrategy(Strategy):
         if entry is not None:
             if close_pct >= 100.0:
                 entry.full_exit = (exit_signal, price, now_ms)
-            self._cancel_limit_entry()
+            if cancel_entry:
+                self._cancel_limit_entry()
 
         # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
         # the still-working native SL/TP first so they don't orphan onto the next

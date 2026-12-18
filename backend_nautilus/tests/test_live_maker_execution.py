@@ -211,7 +211,7 @@ def test_live_maker_safety(incident):
 
 
 @pytest.mark.parametrize("filled", [0., .004])
-def test_stale_watchdog_executes_maker_cancel_without_disturbing_coverage(filled):
+def test_stale_watchdog_cancels_maker_remainder_and_closes_confirmed_fill(filled):
     from scripts import run_live_nautilus as live
 
     class CancelProbe(_LiveProbe):
@@ -231,9 +231,9 @@ def test_stale_watchdog_executes_maker_cancel_without_disturbing_coverage(filled
                 assert not watchdog.check_once()
             with patch.object(live.time, "time", return_value=1121.):
                 assert watchdog.check_once()
-            callback, = node.kernel.loop.call_soon_threadsafe.call_args.args
-            callback()
-            assert watchdog.last_result == "entry_cancel_pending"
+            callback, *args = node.kernel.loop.call_soon_threadsafe.call_args.args
+            callback(*args)
+            assert watchdog.last_result == ("pending" if filled else "entry_cancel_pending")
             self._freshness_tracker = None
 
     r = _run([(0, 50000, 1), (1, 49949, filled) if filled else (1, 50000, 1),
@@ -242,14 +242,64 @@ def test_stale_watchdog_executes_maker_cancel_without_disturbing_coverage(filled
              cancel_ms=1500., probe_type=CancelProbe)
     assert r.orders['entry'] == [('CANCELED', .010, filled, False, True, 'GTC')]
     assert r.metrics['limit_entry']['cancelled_on_timeout'] == 0
-    assert r.snapshots[5][1:] == ((1, 1, r.snapshots[1][3], True) if filled else (0, 0, None, False))
+    assert r.snapshots[5][1:] == ((1, 1, r.snapshots[1][3], False) if filled else (0, 0, None, False))
     assert r.net == 0.
     if filled:
-        assert r.orders['stop_loss'] == [('FILLED', filled, filled, True, False, 'GTC')]
-        assert [(row['exit_reason'], row['exit_fill_quantity']) for row in r.ledger] == [('stop_loss', filled)]
+        assert r.orders['stop_loss'] == [('CANCELED', filled, 0., True, False, 'GTC')]
+        assert r.orders['other'] == [('FILLED', filled, filled, True, False, 'GTC')]
+        assert [(row['exit_reason'], row['exit_fill_quantity']) for row in r.ledger] == [('operator_flatten', filled)]
     else:
         assert r.orders.keys() == {'entry'}
         assert r.ledger == []
+
+
+@pytest.mark.parametrize("brackets", [False, True])
+@pytest.mark.parametrize("late_fill", [False, True])
+def test_stale_partial_maker_cancel_refused(brackets, late_fill):
+    from scripts import run_live_nautilus as live
+
+    class Watch(_LiveProbe):
+        def on_start(self):
+            s = self._strategies["s"]
+            s.execution = replace(s.execution, entry_timeout_seconds=300)
+            super().on_start()
+
+        def cancel_order(self, order, *args, **kw):
+            if not order.is_reduce_only and self.snapshots[-1][0] == 2:
+                self.on_order_cancel_rejected(SimpleNamespace(client_order_id=order.client_order_id))
+                return
+            return super().cancel_order(order, *args, **kw)
+
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            sec = self.snapshots[-1][0]
+            if sec == 2:
+                self._freshness_tracker = SimpleNamespace(last_touch_ms=lambda _: 100)
+                node = Mock()
+                watchdog = live._StalePositionWatchdogThread(node, self, tick.instrument_id, 120.)
+                for now in (1000, 1121, 1126, 1156, 1191):
+                    with patch.object(live.time, "time", return_value=now):
+                        if watchdog.check_once():
+                            callback, *args = node.kernel.loop.call_soon_threadsafe.call_args.args
+                            callback(*args)
+                self._freshness_tracker = None
+            if sec == 195:
+                net = float(self.portfolio.net_position(tick.instrument_id))
+                assert net == 0., net
+
+    tape = [(0, 50000, 1), (1, 49949, .004), (2, 50000, 1), (195, 50000, 1),
+            (302, 50000, 1), (305, 50000, 1)]
+    if late_fill:
+        tape[4:4] = [(196, 49948, .006), (197, 50000, 1)]
+    r = _run(tape, probe_type=Watch, brackets=brackets)
+    if late_fill:
+        assert r.orders["entry"] == [("FILLED", .010, .010, False, True, "GTC")]
+        assert r.orders["other"] == [("FILLED", qty, qty, True, False, "GTC") for qty in (.004, .006)]
+    else:
+        assert r.orders["other"] == [("FILLED", .004, .004, True, False, "GTC")]
+    assert r.net == 0.
+    if brackets:
+        assert r.orders["stop_loss"] == [("CANCELED", .004, 0., True, False, "GTC")]
 
 
 def test_live_legacy_post_only_tp_protects_only_the_confirmed_entry():
