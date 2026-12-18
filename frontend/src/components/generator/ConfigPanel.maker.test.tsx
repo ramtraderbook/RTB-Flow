@@ -42,3 +42,18 @@ it.each(['auto', 'llm'] as const)('selects maker for %s and omits the option for
     expect(buildLLMRunBody(useGeneratorStore.getState().config).run_config).not.toHaveProperty('execution')
   }
 })
+
+it('restores the AUTO MARKET defaults without storing or posting execution', async () => {
+  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, json: async () => ({ run_id: 'test' }) }))
+  vi.stubGlobal('fetch', fetcher)
+  render(<ConfigPanel mode="auto" />)
+  const selector = screen.getByLabelText('Ejecución de órdenes')
+  fireEvent.change(selector, { target: { value: 'limit' } })
+  expect(selector).toHaveValue('limit')
+  fireEvent.click(screen.getByRole('button', { name: 'Restablecer valores iniciales' }))
+  expect(selector).toHaveValue('market')
+  expect(useGeneratorStore.getState().config).not.toHaveProperty('execution')
+  fireEvent.click(screen.getByRole('button', { name: 'Lanzar búsqueda AUTO' }))
+  await waitFor(() => expect(fetcher.mock.calls.find(([url]) => url === '/api/generator/run')).toBeDefined())
+  expect(JSON.parse(fetcher.mock.calls.find(([url]) => url === '/api/generator/run')![1]!.body as string)).not.toHaveProperty('execution')
+})

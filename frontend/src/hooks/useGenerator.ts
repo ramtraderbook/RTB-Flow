@@ -78,7 +78,6 @@ export function runExecutionRequest(execution?: RunExecution) {
 
 export const DEFAULT_CONFIG = {
   mode: 'auto',
-  execution: DEFAULT_RUN_EXECUTION,
   manual_yaml: '',
   combinator: {
     modules: ['orderflow'],
@@ -191,7 +190,8 @@ export const DEFAULT_CONFIG = {
   },
 }
 
-export type GeneratorConfig = typeof DEFAULT_CONFIG
+// MARKET is implicit in the default config; only an explicit selection adds execution state.
+export type GeneratorConfig = typeof DEFAULT_CONFIG & { execution?: RunExecution }
 
 export const supportsLLMCritic = (provider: string) => provider === 'openai' || provider === 'anthropic'
 
@@ -426,7 +426,8 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       }
     }
     set((s) => {
-      const config = { ...s.config, ...partial }
+      const config: GeneratorConfig = { ...s.config, ...partial }
+      if (Object.hasOwn(partial, 'execution') && config.execution === undefined) delete config.execution
       const changed = config.llm.launch_lane !== s.config.llm.launch_lane || JSON.stringify(buildLLMRunBody(config)) !== JSON.stringify(buildLLMRunBody(s.config))
       if (changed) preflightRevision++
       return { config, llmPreflight: changed ? null : s.llmPreflight }

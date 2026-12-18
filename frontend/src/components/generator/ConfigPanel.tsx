@@ -539,7 +539,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
   const resetAuto = () => {
     const defaults = structuredClone(DEFAULT_CONFIG)
     const { llm, mode, manual_yaml, ...autoDefaults } = defaults
-    setConfig(autoDefaults)
+    setConfig({ ...autoDefaults, execution: undefined })
     setAutoReviewed(false)
   }
 
