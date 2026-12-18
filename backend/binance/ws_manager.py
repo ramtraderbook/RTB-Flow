@@ -115,6 +115,7 @@ class BinanceWSManager:
         queue_maxsize: int = WS_STREAM_QUEUE_MAXSIZE,
         on_disconnect: Callable[[int], None] | None = None,
         next_generation: Callable[[], int] | None = None,
+        on_depth_lost: Callable[[int], None] | None = None,
         on_mark_invalid: Callable[[int, Any], None] | None = None,
     ) -> None:
         self._urls = [stream_url] if isinstance(stream_url, str) else list(stream_url)
@@ -122,6 +123,7 @@ class BinanceWSManager:
             raise ValueError("BinanceWSManager requiere al menos una URL de stream")
         self._on_trade = on_trade
         self._on_depth = on_depth
+        self._on_depth_lost = on_depth_lost
         self._on_mark_price = on_mark_price
         self._on_liquidation = on_liquidation
         # Hook de ciclo de vida opcional (backward-compatible: default None).
@@ -148,8 +150,8 @@ class BinanceWSManager:
                 # rompía la cadena pu↔last_u cuando el handler tardaba más de
                 # 100ms (común con push_depth + snapshot del scheduler). Ahora
                 # procesamos todos los diffs en orden. Si bajo carga extrema
-                # la cola se llena a 1024, drop-oldest dispara gap detectado
-                # por DOMProcessor → resync REST emergente (red de seguridad).
+                # la cola se llena, Data recibe un corte explícito por el hook
+                # de pérdida antes de que otro diff llegue al owner.
                 latest_only=False,
             ),
             "markPrice": _StreamPolicy(
@@ -487,6 +489,8 @@ class BinanceWSManager:
                     continue
 
         if dropped:
+            if stream_name == "depth" and self._on_depth_lost is not None:
+                self._on_depth_lost(generation)
             stats["dropped"] = int(stats["dropped"]) + dropped
             if self._should_log_pressure(stream_name, dropped=dropped):
                 log_fn = logger.debug if stream_name == "depth" else logger.warning
@@ -553,11 +557,16 @@ class BinanceWSManager:
                             int(stats["dropped"]),
                         )
 
+                aligned_depth = stream_name == "depth" and self._on_depth_lost is not None
+                if aligned_depth and item.generation != self._active_generation:
+                    continue
                 parsed = parser(item.data)
                 if stream_name == "markPrice":
                     # Sello inmutable capturado por el reader al conectar: viaja
                     # por la cola -> callback de mark -> FIFO crítico sin que un
                     # reader viejo pueda re-sellarse con la generación global.
+                    parsed["source_generation"] = item.generation
+                elif aligned_depth:
                     parsed["source_generation"] = item.generation
                 callback = getattr(self, callback_attr)
                 if callback:
@@ -567,6 +576,8 @@ class BinanceWSManager:
             except (KeyError, ValueError, TypeError, OverflowError) as exc:
                 if stream_name == "markPrice":
                     self._notify_mark_invalid(item)
+                elif stream_name == "depth" and self._on_depth_lost is not None:
+                    self._on_depth_lost(item.generation)
                 stats["parse_errors"] = int(stats["parse_errors"]) + 1
                 logger.warning("Error parseando stream '%s': %s", stream_name, exc)
             except asyncio.CancelledError:
@@ -574,6 +585,8 @@ class BinanceWSManager:
             except Exception as exc:
                 if stream_name == "markPrice":
                     self._notify_mark_invalid(item)
+                elif stream_name == "depth" and self._on_depth_lost is not None:
+                    self._on_depth_lost(item.generation)
                 stats["callback_errors"] = int(stats["callback_errors"]) + 1
                 logger.error(
                     "Error inesperado en handler '%s': %s — mensaje descartado, worker continúa",
