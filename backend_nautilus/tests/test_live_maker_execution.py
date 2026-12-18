@@ -752,6 +752,45 @@ def test_unknown_gtx_waits_for_definitive_absent_order_lookup(submit_reason, loo
         assert strategy._limit_entry is entry and order.status.name == 'SUBMITTED'
 
 
+def test_late_absence_requires_matching_original_client_id():
+    from nautilus_trader.adapters.binance.http.error import BinanceClientError
+    from nautilus_trader.model.identifiers import AccountId, ClientOrderId, VenueOrderId
+    from nautilus_trader.test_kit.providers import TestInstrumentProvider
+    from nautilus_trader.test_kit.stubs.events import TestEventStubs
+    from nautilus_trader.test_kit.stubs.execution import TestExecStubs
+    from scripts import run_live_nautilus as live
+
+    order = TestExecStubs.limit_order(instrument=TestInstrumentProvider.btcusdt_perp_binance(), post_only=True)
+    order.apply(TestEventStubs.order_submitted(order, account_id=AccountId("BINANCE-001")))
+    entry = SimpleNamespace(order=order, submit_status_unknown=True)
+    strategy = SimpleNamespace(_limit_entry=entry, clock=SimpleNamespace(timestamp_ns=lambda: 3))
+    loop = Mock()
+    loop.time.return_value = 10.
+    engine = SimpleNamespace(_loop=loop, _handle_event_with_tracking=order.apply, _reconcile_order_report=Mock())
+    query = AsyncMock(side_effect=BinanceClientError(400, {"code": -2013, "msg": "Order does not exist."}, {}))
+    client = SimpleNamespace(
+        _http_account=SimpleNamespace(query_order=query), _recv_window=7500, _submit_order=AsyncMock(),
+        _max_retries=3, _generate_order_status_retries={}, _log=Mock(),
+    )
+    client.generate_order_status_report = BinanceCommonExecutionClient.generate_order_status_report.__get__(client)
+    live._install_live_maker_rejection_guard(engine, strategy, binance_client=client)
+    asyncio.run(client._submit_order(SimpleNamespace(order=order)))
+
+    def lookup(cid, venue=None):
+        cmd = SimpleNamespace(instrument_id=order.instrument_id, client_order_id=cid, venue_order_id=venue)
+        assert asyncio.run(client.generate_order_status_report(cmd)) is None
+
+    loop.time.return_value = 18.499
+    lookup(order.client_order_id)
+    assert not order.is_closed
+    loop.time.return_value = 18.5
+    lookup(ClientOrderId("OTHER-ENTRY"))
+    lookup(order.client_order_id, VenueOrderId("1234"))
+    assert not order.is_closed
+    lookup(order.client_order_id)
+    assert order.status.name == "REJECTED"
+
+
 class _GateInjected(Exception):
     pass
 
