@@ -137,10 +137,27 @@ real del exchange.
   de MARKET, incluso con las mismas señales. Comparar fill rate, remanentes,
   costos por leg y PnL neto antes de atribuir una mejora al costo maker.
 
+### Resultado real (T7)
+
+En Replay Nautilus con brackets nativos, para la candidata 3867, variante B
+(TP1 0,8 %), del 2026-08-12 al 2026-10-26 (señales desde el 2026-08-26),
+maker redujo las comisiones alrededor de un 40 % (de 3,93 a 2,36 USDT), pero el
+PnL neto empeoró 0,20 USDT (de -0,6975 a -0,8981 USDT). Cuatro señales
+vencieron sin fill y los fills parciales redujeron el tamaño de las operaciones
+ganadoras. `cross` y `touch` dieron el mismo PnL: el resultado no depende del
+supuesto optimista de `touch`.
+
+Las comisiones no eran el problema principal y maker no volvió rentable a esta
+estrategia. Es una estrategia y un período, no un veredicto general sobre maker.
+Próximo paso sugerido: evaluar maker solo en candidatas cuyo edge bruto en
+MARKET ya supere el costo maker de ida y vuelta. Ver el registro L22 en
+[maker-execution](../../odd/tasks/maker-execution.md#log).
+
 ## Pendientes
 
-1. Comparar ambos fills y el baseline MARKET sobre candidatas reales, fuera de
-   muestra y con estrés de latencia; revisar trades, no solo el resumen.
+1. Ampliar la comparación de `cross` y `touch` contra MARKET a otras candidatas
+   reales, fuera de muestra y con estrés de latencia; revisar trades, no solo
+   el resumen.
 2. Calibrar book/queue/fills con L2 capturado y medir selección adversa, fills
    parciales, expiraciones y coste por leg; no extrapolar desde aggTrades.
 3. Antes de habilitar soporte live, validar paper/testnet con trazas por orden:
