@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -328,6 +329,7 @@ class YAMLSignalStrategy(Strategy):
         self._limit_entry_stats = LimitEntryStats()
         self._tp_post_only_fallbacks = 0
         self._limit_pending_bracket_totals: dict[Any, Any] = {}
+        self._maker_stop_resize_retried_id: ClientOrderId | None = None
         self._pending_native_exit: Optional[dict] = None
         self._native_submitted_client_ids: set[str] = set()
         self._fresh_order_roles: dict[str, str] = {}
@@ -2531,15 +2533,17 @@ class YAMLSignalStrategy(Strategy):
             entry.timed_out = True
             self._cancel_limit_entry()
 
-    def _cancel_limit_entry(self) -> None:
+    def _cancel_limit_entry(self) -> bool:
         entry = getattr(self, "_limit_entry", None)
         if entry is None or entry.order.is_closed:
-            return
+            return False
         entry.cancel_requested = True
         # A delayed insert can reach the venue *after* the cancel. Wait for
         # acceptance in that case, then cancel without releasing the fill lock.
         if entry.order.venue_order_id is not None and not entry.order.is_pending_cancel:
             self.cancel_order(entry.order)
+            return True
+        return False
 
     def on_order_accepted(self, event: Any) -> None:
         entry = getattr(self, "_limit_entry", None)
@@ -2695,6 +2699,10 @@ class YAMLSignalStrategy(Strategy):
         """
         if not getattr(self._config, "live_mode", False):
             return False
+        if getattr(self, "_limit_entry", None) is not None:
+            # Staleness only cancels the unfilled remainder. Confirmed fills
+            # retain their protection and do not enter MARKET rollback/refund.
+            return self._cancel_limit_entry()
         if self._pending_native_entry is None:
             return False
         if self._pending_entry_cancel_in_flight:
@@ -3087,6 +3095,11 @@ class YAMLSignalStrategy(Strategy):
             sl_qty = self._safe_native_quantity(full_qty)
             if sl_qty is not None and not (grow and self._grow_protective_leg(self._bracket_sl_id, sl_qty)):
                 self._submit_bracket_sl(exit_side, sl_qty, inst.make_price(float(sl_level)))
+
+        if (self._native_open_trade or {}).get("limit_entry") and (
+            (self._pending_native_exit or {}).get("source") == "limit_full_exit"
+        ):
+            return  # A synchronous stop-resize refusal already initiated a safe close.
 
         # TP1 — partial (tp1_close_pct) when < 100, else full. TP2 (remainder) only
         # when TP1 is partial AND a tp2_price exists.
@@ -5129,11 +5142,17 @@ class YAMLSignalStrategy(Strategy):
         trade = getattr(self, "_native_open_trade", None)
         if (
             trade and trade.get("limit_entry") and client_order_id is not None
-            and client_order_id == self._bracket_sl_id and "was in the market" in reason
+            and client_order_id == self._bracket_sl_id
+            and self._current_position is not None
+            and (
+                "was in the market" in str(reason)
+                # Binance ORDER_WOULD_IMMEDIATELY_TRIGGER. Match the code field
+                # in adapter dict/JSON text (possibly wrapped by a retry error).
+                or re.search(r"\bcode['\"]?\s*[:=]\s*(['\"]?)-2021\1(?=\s*[,}\])]|$)", str(reason))
+            )
         ):
-            # Nautilus rejects a newly submitted STOP_MARKET if the entry gapped
-            # through it. The stop has already been breached: exit reduce-only
-            # at the actual market instead of leaving the fill unprotected.
+            # The stop has already been breached: exit reduce-only at the
+            # market instead of leaving the confirmed fill unprotected.
             self._limit_pending_bracket_totals.pop(client_order_id, None)
             self._bracket_sl_id = None
             stop = self._current_position.current_sl
@@ -5177,9 +5196,32 @@ class YAMLSignalStrategy(Strategy):
         elif (cid == getattr(self, "_bracket_sl_id", None)
               and cid in getattr(self, "_limit_pending_bracket_totals", ())
               and getattr(self._config, "maker_stop_requires_replace", False)):
-            self._bracket_sl_venue_stale = True
-            logger.critical("[maker] STOP_MARKET resize cancel refused (%s); no replacement sent. "
-                            "Verify protection on the venue.", cid)
+            self._recover_maker_stop_resize(event)
+
+    def _recover_maker_stop_resize(self, event: Any) -> None:
+        cid = event.client_order_id
+        # Reconcile the current order after the venue reject has been applied
+        # to the cache. Retry the cancel once; only a terminal cancel ACK may
+        # submit a replacement. If retry is unavailable/refused, take the
+        # existing reduce-only full-exit path rather than add a second stop
+        # or keep trading with only partial coverage.
+        self._bracket_sl_venue_stale = True
+        order = self.cache.order(cid)
+        if (order is not None and order.is_open and not order.is_pending_cancel
+                and self._maker_stop_resize_retried_id != cid):
+            self._maker_stop_resize_retried_id = cid
+            logger.warning("[maker] STOP_MARKET resize cancel refused (%s); retrying once.", cid)
+            if self._cancel_routine_bracket_order(order):
+                return
+        self._limit_pending_bracket_totals.pop(cid, None)  # Do not replace on a late ACK.
+        pos = self._current_position
+        if pos is None or (self._pending_native_exit or {}).get("source") == "limit_full_exit":
+            return
+        logger.critical("[maker] STOP_MARKET resize cancel unresolved (%s); closing reduce-only.", cid)
+        ts_event = getattr(event, "ts_event", None)
+        now_ms = (self.clock.timestamp_ns() if ts_event is None else ts_event) // 1_000_000
+        price = self._get_current_price() or pos.current_sl
+        self._submit_native_exit(ExitSignal("stop_resize_cancel_rejected", price), price, now_ms)
 
     def on_order_canceled(self, event: Any) -> None:
         """Maneja OrderCanceled de Nautilus para órdenes en vuelo (entrada o salida).

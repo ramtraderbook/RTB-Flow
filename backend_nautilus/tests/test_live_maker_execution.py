@@ -2,8 +2,9 @@
 
 import asyncio
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from nautilus_trader.adapters.binance.common.enums import BinanceAccountType, BinanceEnvironment
@@ -142,6 +143,113 @@ def test_binance_native_stop_replaced_at_confirmed_quantity():
     ]
     assert [(row['exit_reason'], row['exit_fill_quantity']) for row in r.ledger] == [('stop_loss', .010)]
     assert r.net == 0
+
+
+@pytest.mark.parametrize("incident", ["refused", "triggered", "stale", "refused_twice", "triggered_json"])
+def test_live_maker_safety(incident):
+    from scripts import run_live_nautilus as live
+
+    class Risk(_LiveProbe):
+        refusals = 0
+
+        def on_start(self):
+            self._config.maker_stop_requires_replace = True
+            s = self._strategies["s"]
+            s.execution = replace(s.execution, entry_timeout_seconds=300)
+            super().on_start()
+
+        def cancel_order(self, order, *args, **kwargs):
+            refusal_limit = {"refused": 1, "refused_twice": 2}.get(incident, 0)
+            if self.refusals < refusal_limit and order.order_type.name == "STOP_MARKET":
+                self.refusals += 1
+                self.on_order_cancel_rejected(SimpleNamespace(client_order_id=order.client_order_id))
+                return
+            return super().cancel_order(order, *args, **kwargs)
+
+        def on_order_rejected(self, event):
+            if incident.startswith("triggered") and self.cache.order(event.client_order_id).order_type.name == "STOP_MARKET":
+                reason = ("{'code': -2021, 'msg': 'Order would immediately trigger.'}" if incident == "triggered"
+                          else 'Binance rejected: {"msg":"Localized venue text", "code": "-2021"}')
+                event = SimpleNamespace(client_order_id=event.client_order_id, ts_event=event.ts_event,
+                                        due_post_only=False, reason=reason)
+            super().on_order_rejected(event)
+
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            sec = self.snapshots[-1][0]
+            if sec == 1 and incident == "stale":
+                self._freshness_tracker = SimpleNamespace(last_touch_ms=lambda _: 123)
+                node = Mock()
+                watchdog = live._StalePositionWatchdogThread(node, self, tick.instrument_id, 120.)
+                with patch.object(live.time, "time", return_value=1000.):
+                    watchdog.check_once()
+                with patch.object(live.time, "time", return_value=1121.):
+                    assert watchdog.check_once(), "No defensive cancel scheduled"
+                self._freshness_tracker = None
+                node.kernel.loop.call_soon_threadsafe.assert_called_once()
+            if sec == 8 and incident != "stale":
+                net = abs(float(self.portfolio.net_position(tick.instrument_id)))
+                stops = [float(o.leaves_qty) for o in self.cache.orders_open()
+                         if o.order_type.name == "STOP_MARKET" and o.is_reduce_only]
+                if incident.startswith("triggered") or incident == "refused_twice":
+                    assert net == 0., net
+                if not incident.startswith("triggered"):
+                    assert stops == ([net] if net else []), (net, stops)
+
+    tape = [(0, 50000, 1), (1, 49949, .004), (2, 49948, .006)]
+    if incident == "stale":
+        tape = [(0, 50000, 1), (1, 50000, 1), (302, 50000, 1), (305, 50000, 1)]
+    else:
+        px = 48900 if incident.startswith("triggered") else 50000
+        tape += [(3, px, 1), (5, px, 1), (8, px, 1), (9, 51100, 1), (12, 51100, 1)]
+    r = _run(tape, brackets=incident != "stale", cancel_ms=1500., probe_type=Risk)
+    if incident == "refused_twice":
+        assert r.orders["stop_loss"] == [("CANCELED", .004, 0., True, False, "GTC")]
+        assert [(row["exit_reason"], row["exit_fill_quantity"]) for row in r.ledger] == [
+            ("stop_resize_cancel_rejected", .010),
+        ]
+
+
+@pytest.mark.parametrize("filled", [0., .004])
+def test_stale_watchdog_executes_maker_cancel_without_disturbing_coverage(filled):
+    from scripts import run_live_nautilus as live
+
+    class CancelProbe(_LiveProbe):
+        def on_start(self):
+            s = self._strategies['s']
+            s.execution = replace(s.execution, entry_timeout_seconds=300)
+            super().on_start()
+
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            if self.snapshots[-1][0] != 2:
+                return
+            self._freshness_tracker = SimpleNamespace(last_touch_ms=lambda _: 123)
+            node = Mock()
+            watchdog = live._StalePositionWatchdogThread(node, self, tick.instrument_id, 120.)
+            with patch.object(live.time, "time", return_value=1000.):
+                assert not watchdog.check_once()
+            with patch.object(live.time, "time", return_value=1121.):
+                assert watchdog.check_once()
+            callback, = node.kernel.loop.call_soon_threadsafe.call_args.args
+            callback()
+            assert watchdog.last_result == "entry_cancel_pending"
+            self._freshness_tracker = None
+
+    r = _run([(0, 50000, 1), (1, 49949, filled) if filled else (1, 50000, 1),
+              (2, 50000, 1), (3, 50000, 1), (4, 50000, 1), (5, 49948, .010),
+              (6, 48900, 1), (7, 48900, 1)], brackets=True,
+             cancel_ms=1500., probe_type=CancelProbe)
+    assert r.orders['entry'] == [('CANCELED', .010, filled, False, True, 'GTC')]
+    assert r.metrics['limit_entry']['cancelled_on_timeout'] == 0
+    assert r.snapshots[5][1:] == ((1, 1, r.snapshots[1][3], True) if filled else (0, 0, None, False))
+    assert r.net == 0.
+    if filled:
+        assert r.orders['stop_loss'] == [('FILLED', filled, filled, True, False, 'GTC')]
+        assert [(row['exit_reason'], row['exit_fill_quantity']) for row in r.ledger] == [('stop_loss', filled)]
+    else:
+        assert r.orders.keys() == {'entry'}
+        assert r.ledger == []
 
 
 def test_live_legacy_post_only_tp_protects_only_the_confirmed_entry():

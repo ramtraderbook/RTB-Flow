@@ -4713,8 +4713,8 @@ class _StalePositionWatchdogThread(threading.Thread):
         """Check staleness once; if a position is open and critically stale
         beyond the threshold, schedule a defensive flatten. G4 (JD RONDA 2
         re-audit): if instead there is only a still-in-flight (unconfirmed)
-        ENTRY order and no confirmed position yet, schedule a defensive cancel
-        of that order instead — see the branch below for why these two cases
+        MARKET entry or a resting maker entry, schedule a defensive cancel
+        of that order first — see the branch below for why these cases
         must be told apart (flattening a phantom, never-filled entry would be
         a phantom close on an order that never opened a position).
 
@@ -4755,11 +4755,11 @@ class _StalePositionWatchdogThread(threading.Thread):
         # unambiguous discriminator for "still in flight" is
         # `_pending_native_entry is not None` (nulled the instant a fill OR a
         # terminal rejection/cancel/expiry resolves it) — check that FIRST.
-        has_pending_entry = (
-            getattr(self._strategy, "_pending_native_entry", None) is not None
-        )
+        has_pending_market = getattr(self._strategy, "_pending_native_entry", None) is not None
+        # Maker orders use a separate slot even while flat or partially filled.
+        has_pending_entry = has_pending_market or getattr(self._strategy, "_limit_entry", None) is not None
         has_confirmed_position = (
-            not has_pending_entry
+            not has_pending_market
             and getattr(self._strategy, "_current_position", None) is not None
         )
 
@@ -4777,7 +4777,7 @@ class _StalePositionWatchdogThread(threading.Thread):
             self.last_stale_age_s = None
             return False
 
-        if has_confirmed_position and self._flatten_in_flight:
+        if not has_pending_entry and has_confirmed_position and self._flatten_in_flight:
             # A defensive flatten is already scheduled/in-flight for this
             # stale episode — do not spam close_all_positions() every poll
             # tick while the position stays open (async fill takes time).
@@ -4828,8 +4828,9 @@ class _StalePositionWatchdogThread(threading.Thread):
             return False
 
         if has_pending_entry:
-            # G4: no confirmed fill yet — cancel the still-working entry order
-            # instead of flattening a phantom position. Scheduled on the event
+            # G4: cancel the still-working entry before it can add exposure.
+            # This does not touch protection for any confirmed maker fills.
+            # Scheduled on the event
             # loop's own thread (same call_soon_threadsafe pattern as the
             # flatten branch below); the strategy-side rollback/refund runs
             # asynchronously off the resulting OrderCanceled/OrderRejected/
