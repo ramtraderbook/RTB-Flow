@@ -1,9 +1,52 @@
 """Legacy maker Replay via the production paired feed and native venue."""
 
+from dataclasses import replace
+
 import pytest
 
-from backend_nautilus.tests.test_limit_entry_replay import _START, _bytes, _run
+from backend_nautilus.tests.test_limit_entry_replay import Bar, Price, _Probe, _START, _bytes, _run
 from backend_nautilus.tests.test_limit_jd_replay import _FollowupProbe
+
+
+class _TwoSidedEntryBar(_Probe):
+    def _create_signal(self, *args, **kwargs):
+        signal = super()._create_signal(*args, **kwargs)
+        return replace(signal, take_profit_2=48_000.) if signal.take_profit < 50_000. else signal
+
+    def on_bar(self, b):
+        px = Price.from_str
+        super().on_bar(Bar(b.bar_type, px('50000.0'), px('51200.0'), px('48800.0'),
+                           b.close, b.volume, b.ts_event + 1_000_000, b.ts_init))
+
+
+@pytest.mark.parametrize('first_qty', [.004, .010])
+def test_legacy_short_partial_tp_then_stop_preserves_fill_identity(first_qty):
+    tape = [(0, 50000, 1), (1, 50051, first_qty), (2, 48800, .003), (3, 51200, .001),
+            (4, 50000, 1), (5, 50000, 1), (6, 50000, 1)]
+    r = _run(tape, legacy_exit=4, short=True, brackets=False, tp1_pct=50., cli_eof=True,
+             probe_type=_TwoSidedEntryBar)
+    assert [row['exit_reason'] for row in r.ledger] == ['take_profit_1', 'stop_loss']
+    tp, = r.orders['exit:take_profit_1']
+    stop, = r.orders['other']
+    assert tp[0] == stop[0] == 'FILLED'
+    assert [row['exit_fill_quantity'] for row in r.ledger] == [tp[2], stop[2]]
+    assert sum(row['exit_fill_quantity'] for row in r.ledger) == pytest.approx(r.orders['entry'][0][2])
+    assert r.net == 0.
+
+
+def test_legacy_long_stop_precedes_partial_tp_when_both_levels_cross():
+    # The legacy low→high→close checks reach the LONG stop before TP1.
+    tape = [(0, 50000, 1), (1, 49949, .010), (2, 51200, 1), (3, 48800, 1),
+            (4, 50000, 1), (5, 50000, 1), (6, 50000, 1)]
+    r = _run(tape, legacy_exit=4, brackets=False, tp1_pct=50., cli_eof=True,
+             probe_type=_TwoSidedEntryBar)
+    row, = r.ledger
+    other, = r.orders['other']
+    assert row['exit_reason'] == 'stop_loss'
+    assert row['exit_fill_quantity'] == r.orders['entry'][0][2] == other[2] == .010
+    assert other[0] == 'FILLED'
+    assert 'exit:take_profit_1' not in r.orders
+    assert r.net == 0.
 
 
 def test_legacy_post_only_tp_fallback_and_bar_stop_on_confirmed_remainder():

@@ -3503,8 +3503,20 @@ class YAMLSignalStrategy(Strategy):
             # this on the bracket flag left default mode exposed to the identical
             # attribution-corruption class. `self._sim is None` is what actually scopes
             # this to native execution (vs the TradeSimulator compat lane).
+            preceding_partial = None
             if self._sim is None and self._pending_native_exit is not None:
-                self._finalize_deferred_partial_leg_before_full_close({})
+                pending = self._pending_native_exit
+                if (
+                    not self._config.live_mode and not self._has_venue_protection()
+                    and (self._native_open_trade or {}).get("limit_entry")
+                    and self._native_float(pending.get("close_pct")) < 100.0
+                    and pending.get("exit_client_order_id") is not None
+                ):
+                    # The legacy low/high/close checks can submit a full close
+                    # before Nautilus delivers the preceding partial's fill.
+                    preceding_partial = pending
+                else:
+                    self._finalize_deferred_partial_leg_before_full_close({})
             # A limit-entry remainder can fill before its cancel arrives.
             # Keep the original trade bound until the venue confirms flat.
             maker_cycle = getattr(self, "_maker_drain", None) is not None
@@ -3516,6 +3528,7 @@ class YAMLSignalStrategy(Strategy):
                 "intended_time": now_ms,
                 "close_pct": close_pct if maker_cycle else exit_signal.close_pct,
                 **({"source": "limit_full_exit"} if maker_cycle else {}),
+                **({"preceding_partial": preceding_partial} if preceding_partial is not None else {}),
             }
             try:
                 self.close_all_positions(self._instrument_id)
@@ -4173,6 +4186,19 @@ class YAMLSignalStrategy(Strategy):
                         self._pending_native_exit["intended_price"] = _bracket_intended
                         self._pending_native_exit["exit_price"] = _bracket_intended
             audit = {} if stale_leg else (self._pending_native_exit or {})
+            partial = audit.get("preceding_partial")
+            if partial is not None:
+                if fill.get("client_order_id") == partial["exit_client_order_id"]:
+                    audit = partial
+                else:
+                    # If the partial filled only some of its order, split
+                    # those confirmed slices before recording the full exit.
+                    audit.pop("preceding_partial")
+                    self._pending_native_exit = partial
+                    self._pending_native_exit_reason = partial["reason"]
+                    self._finalize_deferred_partial_leg_before_full_close(fill)
+                    self._pending_native_exit = audit
+                    self._pending_native_exit_reason = audit["reason"]
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
@@ -4430,6 +4456,18 @@ class YAMLSignalStrategy(Strategy):
             return
         if trade.get("exit_fill_quantity") is not None and self._pending_native_exit_reason is not None:
             pending = self._pending_native_exit or {}
+            partial = pending.get("preceding_partial")
+            if partial is not None and trade.get("exit_client_order_id") == partial["exit_client_order_id"]:
+                self._pending_native_exit = partial
+                self._pending_native_exit_reason = partial["reason"]
+                self._record_native_partial_close(position)
+                if self._native_open_trade is not trade:
+                    pending.pop("preceding_partial")
+                # This fill belongs to the partial, not to the full close
+                # already in flight. Do not retry the full close here.
+                self._pending_native_exit = pending
+                self._pending_native_exit_reason = pending["reason"]
+                return
             if trade.pop("_stale_bracket_fill", False):
                 self._record_native_partial_close(position, force=True)
                 self._pending_native_exit = pending
@@ -4930,6 +4968,10 @@ class YAMLSignalStrategy(Strategy):
             # For a non-partial trade _partial_pnl_baseline is absent → 0.0 → no change.
             _cum_pnl = self._native_float(position.get("realized_pnl"))
             _baseline = self._native_float(trade_to_close.get("_partial_pnl_baseline"))
+            partial = (self._pending_native_exit or {}).get("preceding_partial")
+            exit_reason = self._pending_native_exit_reason
+            if partial is not None and trade_to_close.get("exit_client_order_id") == partial["exit_client_order_id"]:
+                exit_reason = partial["reason"]
             trade_to_close.update(
                 {
                     "exit_time": exit_time,
@@ -4939,7 +4981,7 @@ class YAMLSignalStrategy(Strategy):
                     "exit_reason": ("end_of_data_force_close"
                                     if trade_to_close.get('_replay_eod_close_requested')
                                     and self._pending_native_exit is None
-                                    else self._pending_native_exit_reason or "nautilus_position_closed"),
+                                    else exit_reason or "nautilus_position_closed"),
                     "status": "CLOSED",
                     "exit_source": "nautilus_position_closed",
                 }
@@ -5414,6 +5456,11 @@ class YAMLSignalStrategy(Strategy):
         #     swallow — see FIX D precedent above) and return WITHOUT
         #     touching the retry budget.
         if client_order_id is not None:
+            partial = self._pending_native_exit.get("preceding_partial")
+            if partial is not None and str(client_order_id) == partial["exit_client_order_id"]:
+                # The full reduce-only order already covers any unfilled TP
+                # quantity. Retain the partial intent for ledger attribution.
+                return
             _pending_own_cid = self._pending_native_exit.get("exit_client_order_id")
             if _pending_own_cid is not None and str(_pending_own_cid) != str(client_order_id):
                 logger.warning(
