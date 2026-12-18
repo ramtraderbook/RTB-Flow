@@ -1,6 +1,30 @@
 # LLM Generator — RTB-Flow v1.0
 
-Las nuevas iteraciones LLM capturan equity y, cuando están disponibles y vinculados al micro-run, trades cerrados y desglose de salidas de Cribado. Son diagnósticos aproximados, no evidencia de edge ni sustituto de Replay Nautilus fresco; datos ausentes o inválidos no se reconstruyen. Si algún trade opcional está abierto o tiene campos requeridos o diagnósticos inválidos, se omite la lista de trades, sin impedir la persistencia del resultado de la iteración. El historial y el detalle recuperan del YAML disponible la dirección de `fail_backtest`, incluso si falló antes de Cribado.
+## Ejecución de órdenes por corrida
+
+En **Revisión previa → Tipo de órdenes**, **MARKET (actual)** conserva el flujo
+sin añadir un bloque al YAML. **Maker (órdenes limit)** se aplica a todas las
+candidatas, tanto en Milestone como en Classic y en AUTO. La entrada es una
+LIMIT post-only a una distancia pasiva `entry_offset_bps` (por defecto 2;
+0–1000 inclusive). Se cancela el remanente tras `entry_timeout_seconds`
+(por defecto 300; entero positivo dentro del rango del reloj de Nautilus),
+sin perseguir el precio ni convertir a MARKET. El take profit admite
+`limit_post_only` (por defecto) o `limit`.
+
+En la API, enviar `execution: {entry_order: limit, entry_offset_bps: 2,
+entry_timeout_seconds: 300, tp_order: limit_post_only}` en `run_config` para
+LLM o en el body de `POST /api/generator/run` para AUTO. Los tres parámetros se
+pueden omitir para usar sus defaults. La configuración se valida con el mismo
+parser que el YAML. Se añade al borrador final, no al prompt ni al contrato
+estructurado, y queda en los YAML guardados, el historial y los resultados.
+
+Cribado ignora la ejecución maker, usa el conteo de señales para el gate de
+actividad y no aplica prefiltros financieros a esas candidatas: no mide PnL,
+WR ni fills maker. La validación financiera usa Replay Nautilus fresco con
+`--limit-fill-rule cross`, derivado del YAML vinculado a la validación. Eso no
+certifica paridad con Binance ni habilita operativa en vivo.
+
+Las nuevas iteraciones LLM MARKET capturan equity y, cuando están disponibles y vinculados al micro-run, trades cerrados y desglose de salidas de Cribado. Son diagnósticos aproximados, no evidencia de edge ni sustituto de Replay Nautilus fresco; datos ausentes o inválidos no se reconstruyen. Si algún trade opcional está abierto o tiene campos requeridos o diagnósticos inválidos, se omite la lista de trades, sin impedir la persistencia del resultado de la iteración. El historial y el detalle recuperan del YAML disponible la dirección de `fail_backtest`, incluso si falló antes de Cribado.
 
 Sistema de generación autónoma de estrategias de trading usando LLMs. El LLM Designer es el tercer
 modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML directo).

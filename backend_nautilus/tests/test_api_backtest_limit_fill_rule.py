@@ -22,7 +22,7 @@ def launch(monkeypatch, tmp_path):
     popen = Mock(return_value=Mock(pid=31337))
     for key, value in {
         "_RESULTS_DIR": tmp_path, "_LOGS_DIR": tmp_path, "_RUNS": {},
-        "_STRATEGIES_DIR": tmp_path, "_DATA_DIR": tmp_path,
+        "_STRATEGIES_DIR": tmp_path, "_DATA_DIR": tmp_path, "_REPLAY_TRACKING_DIR": tmp_path / "tracking",
         "_resolve_nautilus_python": lambda: "nautilus-python",
         "_check_data_available": lambda *_: [BODY["date_from"]],
         "_start_process_watcher": started,
@@ -102,3 +102,33 @@ def test_rule_override_cannot_change_sealed_replay(launch, binding):
     assert resp.json() == {"detail": "limit_fill_rule is not supported on bound Replay requests"}
     popen.assert_not_called()
     started.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("maker", [True, False])
+async def test_milestone_launch_seals_cross_only_for_maker(launch, maker):
+    from backend.generator.milestone_runtime import launch_fresh
+    from backend.generator.screening_priority import canonical_yaml_sha256
+    from backend.tests.generator.test_associated_replay_launch_e2e import YAML
+
+    _, popen, _ = launch
+    strategy_yaml = YAML + ("execution:\n  entry_order: limit\n  entry_timeout_seconds: 300\n" if maker else "")
+    binding = {
+        "date_from": "2026-03-10", "date_to": "2026-03-11",
+        "window_semantics": "exclusive_end", "purpose": "BOUNDED_EXECUTABILITY_FIDELITY",
+        "generation_id": "test_gen",
+        "economics": {"capital_e8": 50_000_000_000, "leverage": 5,
+                      "slippage_rate_ppb": 0, "taker_fee_rate_ppb": 0,
+                      "maker_fee_rate_ppb": 0},
+        "yaml_sha256": canonical_yaml_sha256(strategy_yaml),
+        "cache_mode": "none", "execution_mode": "nautilus_trade_fill", "planner_mode": "strict",
+    }
+    result = await launch_fresh(binding, strategy_yaml)
+    manifest = json.loads((Path(result["artifact_dir"]) / "run-manifest.json").read_text(encoding="utf-8"))
+    argv = popen.call_args.args[0]
+    assert manifest["argv"] == argv
+    assert "--use-nautilus-cache" not in argv
+    if maker:
+        assert argv[-2:] == ["--limit-fill-rule", "cross"]
+    else:
+        assert "--limit-fill-rule" not in argv

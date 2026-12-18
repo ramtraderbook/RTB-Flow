@@ -21,6 +21,22 @@ it.each(['SCREENING', 'VALIDATED'].flatMap(result_class => [0, null].map(total_t
   expect(screen.getByRole('button', { name: 'View' }).closest('td')).toHaveClass('gen-results-sticky-actions')
 })
 
+it('shows maker activity without representing missing PnL as zero', () => {
+  const execution = { entry_order: 'limit', entry_offset_bps: 2, entry_timeout_seconds: 300, tp_order: 'limit_post_only' }
+  const row = { id: 3, strategy_name: 'Signal candidate', result_class: 'SCREENING', total_trades: null,
+    fitness_json: JSON.stringify({ screening_evidence: { execution_ignored: 'maker', entry_signal_count: 7 } }) }
+  vi.mocked(useGeneratorStore).mockReturnValue({ results: [row], allResults: [row], status: 'completed',
+    sortKey: 'fitness_score', sortDir: 'desc', runType: 'auto', setExpanded: vi.fn(),
+    selectedRunId: 'auto_maker', runHistory: [{ run_id: 'auto_maker', execution }] } as any)
+  render(<ResultsTable />)
+  expect(screen.getByText(/Maker · 2 bps · 300 s · TP limit_post_only/)).toBeInTheDocument()
+  expect(screen.getByText('7 señales · ejecución ignorada')).toBeInTheDocument()
+  const cells = within(screen.getByText('Signal candidate').closest('tr')!).getAllByRole('cell')
+  expect(cells[3]).toHaveTextContent('—')
+  expect(cells[3]).toHaveAttribute('title', 'No medido: Cribado solo señales')
+  expect(screen.getByRole('button', { name: 'Validate fresh' })).toBeEnabled()
+})
+
 it('retains real zero metrics when trades exist and renders null fitness as undefined', () => {
   const row = { id: 2, strategy_name: 'Real', result_class: 'SCREENING', total_trades: 1, profit_factor: 0, win_rate: 0, max_drawdown_pct: 0, ret_dd_ratio: 0, stagnation_pct: 0, fitness_score: null }
   vi.mocked(useGeneratorStore).mockReturnValue({ results: [row], allResults: [row], status: 'completed', sortKey: 'fitness_score', sortDir: 'desc', runType: 'auto', setExpanded: vi.fn() } as any)

@@ -973,6 +973,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     """
     is_l2 = body.execution_mode == "nautilus_l2_fill"
     tracking_context = None
+    generator_fill_rule = None
     # Bound replays do not seal this Lab-only execution override.
     if body.limit_fill_rule is not None and (body.expected_binding is not None or body.generator_association is not None):
         raise HTTPException(status_code=409, detail="limit_fill_rule is not supported on bound Replay requests")
@@ -1149,6 +1150,13 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                         "warnings": validation["warnings"],
                     },
                 )
+            if (body.execution_mode == "nautilus_trade_fill" and body.cache_mode == "none"
+                    and (body.expected_binding is not None or tracking_context is not None)):
+                from backend_nautilus.signals.execution_config import parse_execution_config
+
+                strategy_data = _yaml.safe_load(validation_content)
+                if "execution" in strategy_data and parse_execution_config(strategy_data["execution"]).uses_maker_execution:
+                    generator_fill_rule = "cross"
             strategy_name = validation["strategy_name"] or "inline"
             if body.generator_association is None:
                 strategy_name = strategy_name.replace(" ", "_")
@@ -1404,8 +1412,9 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 cmd.extend(["--imbalance-warmup-days", str(body.imbalance_warmup_days)])
             if body.parity_report:
                 cmd.append("--parity-report")
-            if body.limit_fill_rule is not None:
-                cmd.extend(["--limit-fill-rule", body.limit_fill_rule])
+            fill_rule = body.limit_fill_rule or generator_fill_rule
+            if fill_rule is not None:
+                cmd.extend(["--limit-fill-rule", fill_rule])
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
         fresh_artifact_dir = None

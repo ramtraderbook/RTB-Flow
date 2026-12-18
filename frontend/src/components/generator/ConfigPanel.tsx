@@ -1,5 +1,6 @@
 import { Fragment, useState, useEffect } from 'react'
-import { DEFAULT_CONFIG, useGeneratorStore } from '../../hooks/useGenerator'
+import { DEFAULT_CONFIG, runExecutionRequest, useGeneratorStore, validRunExecution } from '../../hooks/useGenerator'
+import ExecutionSection from './launch/ExecutionSection'
 import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/generatorSound'
 import { clampRangePair } from '../../utils/rangeHelpers'
 import { formatNumber } from '../../utils/format'
@@ -485,6 +486,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
   const hasRequiredModules = c.modules.includes('orderflow') || c.modules.includes('general')
   const strategyBrief = typeof config.llm.strategy_brief === 'string' ? config.llm.strategy_brief : ''
   const llmBriefMissing = !strategyBrief.trim()
+  const invalidExecution = !validRunExecution(config.execution)
 
   // ── Handlers ────────────────────────────────────────────────────────────
 
@@ -497,6 +499,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
   }
 
   const handleRun = async () => {
+    if (invalidExecution) return
     if (config.notification_sound_enabled) primeGeneratorDoneSound()
 
     if (activeTab === 'llm') {
@@ -521,6 +524,7 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
         min_avg_trade_pnl: config.min_avg_trade_pnl,
         min_avg_trade_pnl_enabled: config.min_avg_trade_pnl_enabled,
         screening_gates: config.screening_gates,
+        ...runExecutionRequest(config.execution),
         max_stagnation_pct: config.max_stagnation_pct,
         shuffle: config.shuffle,
         seed: config.seed || null,
@@ -575,6 +579,8 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
 
       </div><aside className="gen-launch-review" aria-label="Revisión previa">
       <h2>Revisión previa</h2>
+      <ExecutionSection execution={config.execution} onChange={execution => setConfig({ execution })} S={S} />
+      {invalidExecution && <p role="alert">Ingresá una distancia de 0 a 1000 bps y una espera en segundos enteros positivos (máximo 18.446.744.073).</p>}
       {activeTab === 'llm' ? <><LLMLaunchPreflight onFidelityStatusChange={setFidelityStatus} />
         <section className="gen-rail-summary" aria-label="Resumen de lanzamiento">
           <h3>Ventanas {llmPreflight && <HelpPopover label="Ayuda: Ventanas de revisión"><p>Ventanas de la última revisión; pueden no corresponder a la configuración actual.</p></HelpPopover>}</h3>
@@ -637,9 +643,9 @@ export default function ConfigPanel({ mode, onModeChange }: { mode?: 'auto' | 'l
       ) : (
         <button
           className="gen-launch-primary"
-          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || ['missing_or_stale', 'refreshing', 'failed'].includes(fidelityStatus))))}
+          style={S.btnRun(invalidExecution || loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || ['missing_or_stale', 'refreshing', 'failed'].includes(fidelityStatus))))}
           onClick={handleRun}
-          disabled={loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || ['missing_or_stale', 'refreshing', 'failed'].includes(fidelityStatus)))}
+          disabled={invalidExecution || loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && (llmBriefMissing || (llmPreflight != null && !llmPreflight.ready) || ['missing_or_stale', 'refreshing', 'failed'].includes(fidelityStatus)))}
         >
           {loading
             ? '...'
