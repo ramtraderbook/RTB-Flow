@@ -14,6 +14,38 @@ def valid_number(value, *, positive=False):
             and math.isfinite(value) and (value > 0 if positive else value >= 0))
 
 
+class _OwnedFloatBook(dict):
+    """Private handoff from raw arrays: fresh, nonempty, never mutated after validation."""
+
+    @classmethod
+    def from_arrays(cls, prices, quantities):
+        # Only optimize built-ins; the caller uses its existing validator for other Reals.
+        if type(prices) not in (list, tuple) or type(quantities) not in (list, tuple):
+            return None
+        if not prices or len(prices) != len(quantities):
+            raise ValueError('invalid book arrays')
+        book = cls()
+        for price, quantity in zip(prices, quantities):
+            if type(price) is not float or type(quantity) is not float:
+                return None
+            if not (0 < price < math.inf and 0 < quantity < math.inf):
+                raise ValueError('invalid book level')
+            book[price] = quantity
+        if len(book) != len(prices):
+            raise ValueError('invalid book level')
+        return book
+
+
+def _changed_prices(old: dict, new: dict) -> list[float]:
+    old_qty = old.get
+    changed = [price for price, qty in new.items() if old_qty(price) != qty]
+    # Equal-sized books can still have removals if a new level took their place.
+    if len(old) > len(new) or any(price not in old for price in changed):
+        changed.extend(price for price in old if price not in new)
+    changed.sort()
+    return changed
+
+
 def classify_change(before: float, after: float, trade_volume: float) -> str | None:
     """Clasifica un delta con la misma regla para emisión y validación."""
     delta = after - before
@@ -68,9 +100,10 @@ class RawBookTracker:
     def process_snapshot(self, timestamp_ms: int, bids: dict, asks: dict,
                          gap: bool = False, no_data: bool = False) -> SnapshotResult:
         def valid_book(book):
-            return (isinstance(book, dict) and bool(book)
-                    and all(valid_number(p, positive=True) and valid_number(q, positive=True)
-                            for p, q in book.items()))
+            return (type(book) is _OwnedFloatBook
+                    or (isinstance(book, dict) and bool(book)
+                        and all(valid_number(p, positive=True) and valid_number(q, positive=True)
+                                for p, q in book.items())))
 
         status = None
         if self._overflow:
@@ -87,7 +120,8 @@ class RawBookTracker:
             self.reset()
             return SnapshotResult(status, timestamp_ms if valid_number(timestamp_ms) else None)
 
-        current = (dict(bids), dict(asks))
+        current = tuple(book if type(book) is _OwnedFloatBook else dict(book)
+                        for book in (bids, asks))
         if self._book is None:
             self._book, self._timestamp = current, timestamp_ms
             self._trades.clear()
@@ -105,7 +139,10 @@ class RawBookTracker:
         self._trades.extend(future)
         changes = []
         for side, old, new in zip(('bid', 'ask'), self._book, current):
-            for price in sorted(old.keys() | new.keys()):
+            # Keep the original ordering and numeric behavior for general dict callers.
+            prices = (_changed_prices(old, new) if type(old) is type(new) is _OwnedFloatBook
+                      else sorted(old.keys() | new.keys()))
+            for price in prices:
                 before, after = old.get(price, 0.0), new.get(price, 0.0)
                 delta = after - before
                 volume = volumes.get((side, price), 0.0)
