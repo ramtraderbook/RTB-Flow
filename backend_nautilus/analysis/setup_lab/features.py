@@ -13,6 +13,11 @@ from .volume_profile import (
     BUCKET_WIDTH, NAKED_DAYS, REL_VOLUME_DAYS, VPState, complete_bars,
     first_touch_index, levels_from_bucket_volumes, profile_levels, taker_delta,
 )
+from .market_profile import (
+    IB_MINUTES, MP_SESSIONS, MPState, SESSION_END, SESSION_START,
+    bucket_volumes, day_type as mp_day_type, init_mp_state, poor_extremes,
+    profile_shape, session_at, smoothed_extrema, value_area_migration,
+)
 
 TFS = (5, 15, 60)
 SESSIONS = (('asia', 0), ('europe', 480), ('us', 810))
@@ -84,6 +89,36 @@ class Frame:
     cvd_div_long: float
     cvd_div_short: float
     recent_closes: tuple[float, ...]
+    mp_session: str = ''
+    mp_session_end: int = 0
+    mp_ib_high: float = NAN
+    mp_ib_low: float = NAN
+    mp_ib_ext1_high: float = NAN
+    mp_ib_ext15_high: float = NAN
+    mp_ib_ext1_low: float = NAN
+    mp_ib_ext15_low: float = NAN
+    mp_prior_day_type: str = ''
+    mp_prior_day_shape: str = ''
+    mp_prior_day_vah: float = NAN
+    mp_prior_day_val: float = NAN
+    mp_prior_day_vpoc: float = NAN
+    mp_dev_vah: float = NAN
+    mp_dev_val: float = NAN
+    mp_dev_vpoc: float = NAN
+    mp_va_migration: str = ''
+    mp_prior_lvns: tuple[float, ...] = ()
+    mp_prior_hvns: tuple[float, ...] = ()
+    mp_prior_poor_high: float = NAN
+    mp_prior_poor_low: float = NAN
+    mp_weekly_vah: float = NAN
+    mp_weekly_val: float = NAN
+    mp_weekly_vpoc: float = NAN
+    mp_prior_session_name: str = ''
+    mp_prior_session_vah: float = NAN
+    mp_prior_session_val: float = NAN
+    mp_prior_session_vpoc: float = NAN
+    mp_rv_percentile: float = NAN
+    mp_daily_trend: float = NAN
 
 
 def value_area(bars: np.ndarray) -> tuple[float, float]:
@@ -215,7 +250,7 @@ def _init_vp_state(source: MarketSource, first: date, safety_check) -> VPState:
 
 
 def iter_features(source: MarketSource, first: date, last: date, *, safety_check=lambda: None,
-                  vp_levels: bool = False) -> Iterator[Frame]:
+                  vp_levels: bool = False, mp_structure: bool = False) -> Iterator[Frame]:
     """Yield features in chronological close order; previous UTC day seeds ATR."""
     atr_states = {tf: _ATR() for tf in TFS}
     previous = source.day(first-DAY)
@@ -223,6 +258,7 @@ def iter_features(source: MarketSource, first: date, last: date, *, safety_check
         for high, low, close in zip(*_ohlc(previous.bars, tf)):
             state.update(float(high), float(low), float(close) if math.isfinite(high) else NAN)
     vp_state = _init_vp_state(source, first, safety_check) if vp_levels else None
+    mp_state = init_mp_state(source, first, safety_check) if mp_structure else None
     for day in days(first, last):
         safety_check()
         market = source.day(day)
@@ -230,18 +266,21 @@ def iter_features(source: MarketSource, first: date, last: date, *, safety_check
             vp_state.candidates = [c for c in vp_state.candidates
                                    if c[0] >= day - timedelta(days=NAKED_DAYS) and
                                    c[0] < day and c[2] is None]
-        yield from _day_frames(source, day, previous, market, atr_states, vp_state)
+        yield from _day_frames(source, day, previous, market, atr_states, vp_state, mp_state)
         if vp_state is not None:
             if complete_bars(market.bars, MINUTES):
                 _, _, vpoc = profile_levels(market.bars)
                 if math.isfinite(vpoc):
                     vp_state.candidates.append([day, vpoc, None])
             vp_state.volume_days = (vp_state.volume_days + [market.bars[:, 4].copy()])[-REL_VOLUME_DAYS:]
+        if mp_state is not None:
+            mp_state.append_day(market.bars)
         previous = market
 
 
 def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: MarketDay,
-                atr_states: dict[int, _ATR], vp_state: VPState | None = None) -> Iterator[Frame]:
+                atr_states: dict[int, _ATR], vp_state: VPState | None = None,
+                mp_state: MPState | None = None) -> Iterator[Frame]:
     bars = np.concatenate((previous.bars, market.bars))
     oi = np.concatenate((previous.oi, market.oi))
     good_prices = np.r_[0, np.cumsum(np.isfinite(bars[:, 0]))]
@@ -253,6 +292,49 @@ def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: Ma
     seen_reentry = set()
     stamp = start_ms(day)
     vp = vp_state is not None
+    mp = mp_state is not None
+    if mp:
+        bars_day = market.bars
+        if complete_bars(previous.bars, MINUTES):
+            mp_prior_vah, mp_prior_val, mp_prior_vpoc = profile_levels(previous.bars)
+            prior_buckets = bucket_volumes(previous.bars)
+            mp_prior_lvns, mp_prior_hvns = smoothed_extrema(prior_buckets)
+            mp_prior_poor_high, mp_prior_poor_low = poor_extremes(previous.bars)
+            mp_prior_day_type = mp_day_type(previous.bars)
+            prev_high = float(previous.bars[:, 1].max())
+            prev_low = float(previous.bars[:, 2].min())
+            mp_prior_day_shape = profile_shape(mp_prior_vpoc, prev_low, prev_high)
+        else:
+            mp_prior_vah = mp_prior_val = mp_prior_vpoc = NAN
+            mp_prior_lvns = mp_prior_hvns = ()
+            mp_prior_poor_high = mp_prior_poor_low = NAN
+            mp_prior_day_type = mp_prior_day_shape = ''
+        mp_weekly_vah, mp_weekly_val, mp_weekly_vpoc = mp_state.weekly_levels()
+        mp_rv = mp_state.rv_percentile()
+        mp_trend = mp_state.trend_sign()
+        prev_us = profile_levels(previous.bars[780:1260])
+        cur_asia = profile_levels(market.bars[0:480])
+        cur_europe = profile_levels(market.bars[480:780])
+        prior_session_levels = {'asia': prev_us, 'europe': cur_asia, 'us': cur_europe}
+        ib_levels: dict[str, tuple[float, float, float, float, float, float]] = {}
+        for name, start, _end in MP_SESSIONS:
+            ib = market.bars[start:start + IB_MINUTES]
+            if (len(ib) == IB_MINUTES and np.isfinite(ib[:, :4]).all() and
+                    float(ib[:, 1].max()) > float(ib[:, 2].min())):
+                ib_hi = float(ib[:, 1].max())
+                ib_lo = float(ib[:, 2].min())
+                span = ib_hi - ib_lo
+                ib_levels[name] = (ib_hi, ib_lo, ib_hi + span, ib_hi + 1.5 * span,
+                                   ib_lo - span, ib_lo - 1.5 * span)
+            else:
+                ib_levels[name] = (NAN, NAN, NAN, NAN, NAN, NAN)
+        mp_dev_buckets: dict[int, float] = {}
+        mp_dev_total = 0.
+        mp_dev_invalid = False
+        mp_dev_vah = mp_dev_val = mp_dev_vpoc = NAN
+        mp_va_migration = ''
+    if vp or mp:
+        close_history = {tf: [] for tf in TFS}
     if vp:
         bars_day = market.bars
         if complete_bars(previous.bars, MINUTES):
@@ -280,9 +362,27 @@ def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: Ma
         dev_buckets: dict[int, float] = {}
         dev_total = 0.
         dev_invalid = False
-        close_history = {tf: [] for tf in TFS}
         day_abs = day.toordinal() * MINUTES
     for minute in range(5, MINUTES+1, 5):
+        if mp:
+            for idx in range(minute - 5, minute):
+                row = bars_day[idx]
+                if not np.isfinite(row[:5]).all() or row[4] < 0:
+                    mp_dev_invalid = True
+                else:
+                    volume = float(row[4])
+                    typical_price = float((row[1] + row[2] + row[3]) / 3.)
+                    bucket = int(math.floor(typical_price / BUCKET_WIDTH))
+                    mp_dev_buckets[bucket] = mp_dev_buckets.get(bucket, 0.) + volume
+                    mp_dev_total += volume
+            if mp_dev_invalid or mp_dev_total <= 0:
+                mp_dev_vah = mp_dev_val = mp_dev_vpoc = NAN
+                mp_va_migration = ''
+            else:
+                mp_dev_vah, mp_dev_val, mp_dev_vpoc = levels_from_bucket_volumes(
+                    mp_dev_buckets, BUCKET_WIDTH)
+                mp_va_migration = value_area_migration(
+                    mp_dev_val, mp_dev_vah, mp_prior_val, mp_prior_vah)
         if vp:
             for idx in range(minute-5, minute):
                 row = bars_day[idx]
@@ -372,19 +472,50 @@ def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: Ma
                     cvd_div_short = 1. if high > prior_high_cvd and cvd_end <= prior_cvd_max else 0.
                 else:
                     cvd_div_long = cvd_div_short = NAN
-                recent_closes = tuple(close_history[tf][-3:])
-                close_history[tf].append(close)
             else:
-                bar_open = prior_vah = prior_val = prior_vpoc = NAN
+                bar_open = float(arr[0, 0]) if mp else NAN
+                prior_vah = prior_val = prior_vpoc = NAN
                 dev_vah = dev_val = dev_vpoc = NAN
                 naked_vpocs = ()
                 day_vwap = bar_delta = bar_rel_volume = NAN
                 cvd_div_long = cvd_div_short = NAN
+            if vp or mp:
+                recent_closes = tuple(close_history[tf][-3:])
+                close_history[tf].append(close)
+            else:
                 recent_closes = ()
+            if mp:
+                mp_session = session_at(minute)
+                mp_session_end = SESSION_END.get(mp_session, 0)
+                if mp_session and minute >= SESSION_START[mp_session] + IB_MINUTES:
+                    (mp_ib_high, mp_ib_low, mp_ib_ext1_high, mp_ib_ext15_high,
+                     mp_ib_ext1_low, mp_ib_ext15_low) = ib_levels[mp_session]
+                else:
+                    mp_ib_high = mp_ib_low = mp_ib_ext1_high = mp_ib_ext15_high = NAN
+                    mp_ib_ext1_low = mp_ib_ext15_low = NAN
+                if mp_session:
+                    ps_name = {'asia': 'us', 'europe': 'asia', 'us': 'europe'}[mp_session]
+                    mp_prior_session_name = ps_name
+                    mp_prior_session_vah, mp_prior_session_val, mp_prior_session_vpoc = (
+                        prior_session_levels[mp_session])
+                else:
+                    mp_prior_session_name = ''
+                    mp_prior_session_vah = mp_prior_session_val = mp_prior_session_vpoc = NAN
+                mp_fields = (mp_session, mp_session_end, mp_ib_high, mp_ib_low,
+                             mp_ib_ext1_high, mp_ib_ext15_high, mp_ib_ext1_low, mp_ib_ext15_low,
+                             mp_prior_day_type, mp_prior_day_shape, mp_prior_vah, mp_prior_val,
+                             mp_prior_vpoc, mp_dev_vah, mp_dev_val, mp_dev_vpoc,
+                             mp_va_migration, mp_prior_lvns, mp_prior_hvns,
+                             mp_prior_poor_high, mp_prior_poor_low, mp_weekly_vah,
+                             mp_weekly_val, mp_weekly_vpoc, mp_prior_session_name,
+                             mp_prior_session_vah, mp_prior_session_val,
+                             mp_prior_session_vpoc, mp_rv, mp_trend)
+            else:
+                mp_fields = ()
             yield Frame(day, minute, tf, high, low, close, prev, atr, day_open, prior_high,
                         prior_low, vah, val, reentry, session_ranges, *map(float, moments[minute-1]),
                         prev_move, close-float(arr[0, 0]), tf < 60 and (minute-tf)%15 == 0,
                         tf < 60 and (minute-tf)%480 == 0, positioning, ratio, phase, funding,
                         bar_open, prior_vah, prior_val, prior_vpoc, dev_vah, dev_val, dev_vpoc,
                         naked_vpocs, day_vwap, bar_delta, bar_rel_volume, cvd_div_long,
-                        cvd_div_short, recent_closes)
+                        cvd_div_short, recent_closes, *mp_fields)

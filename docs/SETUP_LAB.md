@@ -105,6 +105,7 @@ Direction is mirrored unless a specific quadrant fixes the side.
 | `liquidation_cascade` | Sum recorded `price × quantity` over the last 5/15/60 complete minutes, separately for `SELL` and `BUY`. A cascade starts strictly above a frozen design p95/p99/p99.5 (CSV suffix `p95`/`p99`/`p99_5`). Fade goes long after `SELL` and short after `BUY`; continuation does the opposite. |
 | `liquidation_context` | Same causal 5/15/60-minute forceOrder cascades, filtered by design-frozen relative intensity (notional / traded quote volume), forced-flow price displacement in ATR, and event context (24h trend, session VWAP side/distance, OI change). Enters either next bar or after exhaustion (1 or 3 below-median minutes, 30-minute cap). 13 predeclared variant combinations; see below. |
 | `vp_levels` | Causal daily Volume Profile levels (prior UTC day VAH/VAL/VPOC, developing current-day VAH/VAL/VPOC, naked VPOCs of the previous 5 days), events (rejection, accepted breakout, failed breakout, VPOC magnet) and predeclared flow confirmations on 5m/15m/1h bars. 14 variants, 6,048 rows including the exit grid; see below. |
+| `mp_structure` | Causal Market Profile structure (session Initial Balance and extensions, completed-day type and P/b/D shape, developing value-area migration, prior-day LVN/HVN and poor highs/lows, prior-session and prior-5-day composite VAH/VAL), events (IB acceptance/failure, LVN traverse, HVN rejection, poor-extreme retest, weekly/session VA rejection), regime filters and management exits on 5m/15m/1h bars. 72 variants × 12 exit/management configs = 5,184 rows; see below. |
 
 Design thresholds (including spike center/scale) are computed on the whole
 design window and frozen before holdout. Design results are in-sample, not a
@@ -270,6 +271,105 @@ corresponding `vp_levels_*_unknown` missing counter and produces no signal.
 `SUMMARY.md` includes trade-count weighted per-dimension gross/net summaries
 for level, event, timeframe, confirmation and side when `vp_levels` is
 selected; reports with only other families are unchanged.
+
+### Market Profile structure and management family
+
+`mp_structure` builds causal structure features from completed 1m bars on
+UTC sessions **Asia 00–08, Europe 08–13, US 13–21** and on completed UTC
+days. No feature uses a later minute or an unfinished day/session:
+
+- **Initial Balance (IB).** Each session's first 60 minutes (indices
+  `start..start+59`) must be complete and valid; otherwise its IB is unknown.
+  IB high/low are exposed only once the hour completes. Extensions are IB
+  high/low shifted by 1.0× and 1.5× the IB range.
+- **Day type and profile shape.** A completed UTC day is `trend` when its
+  full-day range is ≥1.5× its first-60m IB range, otherwise `balance`.
+  Profile shape uses the completed prior day's VPOC location within its
+  range: `P` in the upper third, `b` in the lower third, `D` in the middle.
+  These classifications are used only for subsequent session/day decisions.
+- **Developing value area and migration.** The current UTC day's $10-bucket
+  profile (typical price HLC/3, 70% value area via the existing contiguous
+  expansion rule) is recomputed from completed minutes up to the event
+  close. Migration vs the prior completed day is `higher` when both
+  developing VAL and VAH are above the prior VAL/VAH, `lower` when both are
+  below, and `overlapping` otherwise.
+- **LVN/HVN.** The prior complete day's $10-bucket histogram is smoothed
+  with a 3-bucket centred moving average. Interior strict local minima with
+  smoothed volume ≤0.5× the mean smoothed volume are LVNs; strict local
+  maxima ≥1.5× the mean are HVNs. Levels are bucket centres, capped to the
+  16 strongest per side, sorted. Unknown without a complete valid prior day.
+- **Poor highs/lows.** From the prior complete day: the extreme minute has a
+  poor high/low when its excess tail (upper/lower wick beyond the candle
+  body) is <10% of the day range, and the summed volume of the 3 minutes
+  ending at the extreme minute is ≥1.5× the day's mean 1m volume.
+- **Composite weekly profile.** VAH/VAL/VPOC of the prior 5 complete UTC days
+  merged from their $10-bucket histograms; unknown if any of the 5 days is
+  incomplete.
+- **Session profile.** Prior-session VAH/VAL/VPOC from its completed 60m+
+  session bars: Asia uses yesterday's US session (13:00–21:00), Europe uses
+  today's Asia, US uses today's Europe.
+- **Regime inputs.** Realized volatility is the percentile rank of the last
+  completed day's daily range/close within the trailing 20 completed days;
+  design-quantile thresholds are measured on the design window and frozen
+  (low ≤1/3 quantile, high ≥2/3 quantile). Daily trend is the sign of the
+  trailing 5-day return (`close(previous day) / close(5 days earlier) − 1`,
+  i.e. six completed daily closes).
+
+Events on 5m/15m/1h bars (only inside a session, with the bar ending before
+the session end; IB events require the IB hour completed):
+
+- **IB acceptance and failure.** `ib_accept_ext1`/`ib_accept_ext15` require a
+  fresh close beyond the session IB high (LONG) or low (SHORT) plus one
+  subsequent close beyond; structural target is the 1.0×/1.5× IB extension
+  in the trade direction. `ib_fail` requires a close beyond then back inside
+  the IB, trading back toward the opposite IB boundary.
+- **LVN fast-traverse.** A fresh close across a prior-day LVN (`prev_close`
+  on one side, `close` beyond) toward the next prior-day HVN ahead of the
+  close; structural target is that next HVN, trigger level the crossed LVN.
+- **HVN rejection.** Bar touches a prior-day HVN and closes back on the
+  approach side; structural target is the opposite prior-day value-area
+  boundary.
+- **Poor high/low retest.** Retest of a prior-day poor high/low trading
+  toward the unfinished extreme (distance ≥1 ATR), structural target the
+  extreme; trigger level for invalidation is the retest bar's adverse
+  extreme.
+- **Weekly/Session VA rejection.** Rejection at the prior-5-day composite
+  VAH/VAL or the prior-session VAH/VAL, structural target the opposite
+  boundary.
+
+Predeclared regime filters (each compared with `none`) are `vol_low`,
+`vol_high`, `trend_up`, `trend_down`, `prior_balance`, `prior_trend`,
+`va_align` and `va_against` (VA migration aligned/opposed to the trade side).
+Unknown regime inputs emit no event and increment the corresponding
+`mp_structure_*_unknown` counter.
+
+Eight event bases (`ib_accept_ext1`, `ib_accept_ext15`, `ib_fail`,
+`lvn_traverse`, `hvn_reject`, `poor_retest`, `weekly_va_reject`,
+`session_va_reject`) × 9 filters × 3 TFs × 2 sides × **12 exit/management
+configs = 5,184 rows**. The 12 predeclared configs per TF are 4 ATR/R grid
+points (including one partial TP1/breakeven), 2 structural-target exits, 2
+invalidation exits, 2 ATR trailing exits (`trail_1r`) and 2 session-close
+hold exits. Management semantics:
+
+- `atr`: pure ATR stop/target grid (ignores the structural cap); `structural`:
+  target forced to the variant's structural cap (rejected if not at least the
+  grid minimum).
+- `invalidation`: exit at the first 1m close back beyond the triggering level
+  (LONG close below, SHORT above); risk exits take priority over targets on
+  the same bar and mark ambiguity.
+- `trail_1r`: initial stop and ATR target; once completed favorable
+  excursion reaches +1R, a 1×ATR trailing stop (`best − ATR`, never looser
+  than the initial stop) is active from the next bar, evaluated stop-first.
+- `session_close`: ATR stop/target with timeout replaced by the current UTC
+  session's final 1m close.
+
+All management modes remain causal on 1m OHLC with the existing stop-first
+ambiguity rule and work with both `--entry-model taker` and maker flags.
+`SUMMARY.md` adds a "Market Profile dimension summaries" section
+(trade-count weighted gross/net by event, level, timeframe, regime filter,
+management mode and side) and the frozen realized-volatility percentile
+thresholds when `mp_structure` is selected; reports for other families are
+unchanged.
 
 ## Execution and reports
 

@@ -17,9 +17,10 @@ from .liquidations import (
     context_trend_return, context_vwap_features, exhaustion_entry, fit_cascades, fit_context,
     rolling_notionals, rolling_quote_volumes, FAMILY as LIQUIDATION_FAMILY,
 )
-from .setups import Key, Thresholds, fit_thresholds, keys, signals
+from .setups import Key, Thresholds, fit_thresholds, keys, mp_signals, signals
 from .volume_profile import FAMILY as VP_FAMILY
-from .simulation import MakerConfig, PositionBook, exit_grid
+from .market_profile import FAMILY as MP_FAMILY, fit_mp_thresholds
+from .simulation import MakerConfig, PositionBook, exit_grid, mp_exit_grid
 from .source import LIQUIDATION_SIDES, MarketSource, MINUTES, MINUTE_MS, start_ms
 from .statistics import TradeStats, adjust_pvalues, is_survivor
 
@@ -74,7 +75,10 @@ def _coverage(source, day, data):
 
 
 def _window(source, config, window, variants, thresholds, check, maker: MakerConfig | None = None):
-    books = {key: PositionBook(exit_grid(key.tf), config.cost_bps, maker=maker) for key in variants}
+    mp_on = MP_FAMILY in config.selected
+    books = {key: PositionBook(
+        mp_exit_grid(key.tf) if key.family == MP_FAMILY else exit_grid(key.tf),
+        config.cost_bps, maker=maker) for key in variants}
     stats = {key: [TradeStats() for _ in book.configs] for key, book in books.items()}
     missing = Counter()
     coverage = {}
@@ -87,15 +91,18 @@ def _window(source, config, window, variants, thresholds, check, maker: MakerCon
     previous_atr = dict.fromkeys(TFS, math.nan)
     lookahead = 720 + (maker.timeout_minutes if maker is not None else 0)
 
-    def consume(key, target, minute, atr, bars, offset, reference_close=None):
+    def consume(key, target, minute, atr, bars, offset, reference_close=None,
+                trigger_level=None):
         trades = books[key].consume(bars, minute, key.side, atr, offset=offset, target_cap=target,
-                                    reference_close=reference_close)
+                                    reference_close=reference_close,
+                                    trigger_level=trigger_level)
         for i, trade in enumerate(trades):
             if trade is not None:
                 stats[key][i].record((offset+minute)//MINUTES, trade)
 
     frames = iter_features(source, *window, safety_check=check,
-                           vp_levels=VP_FAMILY in config.selected)
+                           vp_levels=VP_FAMILY in config.selected,
+                           mp_structure=MP_FAMILY in config.selected)
     for day, daily_frames in groupby(frames, key=lambda f: f.day):
         market = source.day(day)
         coverage[day] = _coverage(source, day, market)
@@ -112,6 +119,10 @@ def _window(source, config, window, variants, thresholds, check, maker: MakerCon
                 missing[f'incomplete_{f.tf}m'] += 1
             for key, target in signals(f, thresholds, config.selected, missing):
                 consume(key, target, f.minute, f.atr, bars, offset, reference_close=f.close)
+            if mp_on:
+                for key, target, trigger in mp_signals(f, thresholds, missing):
+                    consume(key, target, f.minute, f.atr, bars, offset,
+                            reference_close=f.close, trigger_level=trigger)
             if cascade_events is not None or context_events is not None:
                 atr_at_close[f.tf, f.minute] = f.atr
         if cascade_events is not None or context_events is not None:
@@ -228,7 +239,8 @@ def _window(source, config, window, variants, thresholds, check, maker: MakerCon
     for key, book in books.items():
         check()
         for i, (cfg, acc) in enumerate(zip(book.configs, stats.pop(key))):
-            summary = acc.summarize(config.min_n, config.resamples, config.seed) | {
+            summary = acc.summarize(config.min_n, config.resamples, config.seed,
+                                    extra_reasons=mp_on) | {
                 'skipped_entry_gap': int(book.missing_entries[i]),
                 'skipped_path_gap': int(book.missing_paths[i]),
                 'skipped_window_end': int(book.window_ends[i]),
@@ -251,14 +263,18 @@ def _window(source, config, window, variants, thresholds, check, maker: MakerCon
 
 
 def _neighbors(grid):
-    dimensions = [sorted({getattr(c, name) for c in grid}) for name in (
-        'stop_atr','target_r','timeout_minutes','partial')]
-    coordinates = {tuple(axis.index(value) for axis, value in zip(dimensions, (
-        c.stop_atr,c.target_r,c.timeout_minutes,c.partial))): c for c in grid}
+    fields = ('management', 'stop_atr', 'target_r', 'timeout_minutes', 'partial')
+    active = [name for name in fields
+              if len({getattr(c, name, 'grid') for c in grid}) > 1]
+    dimensions = [sorted({getattr(c, name, 'grid') for c in grid}) for name in active]
+    coordinates = {tuple(axis.index(getattr(c, name, 'grid')) for axis, name in zip(
+        dimensions, active)): c for c in grid}
     result = {}
     for point, cfg in coordinates.items():
-        result[cfg] = tuple(coordinates[new] for axis in range(4) for step in (-1,1)
-                            if (new := point[:axis]+(point[axis]+step,)+point[axis+1:]) in coordinates)
+        result[cfg] = tuple(coordinates[new]
+                            for axis in range(len(active)) for step in (-1, 1)
+                            if (new := point[:axis]+(point[axis]+step,)+point[axis+1:])
+                            in coordinates)
     return result
 
 
@@ -270,19 +286,26 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
         thresholds = replace(thresholds, cascades=fit_cascades(source, *config.design, safety_check=safety_check))
     if CONTEXT_FAMILY in config.selected:
         thresholds = replace(thresholds, context=fit_context(source, *config.design, safety_check=safety_check))
+    mp_on = MP_FAMILY in config.selected
+    if mp_on:
+        thresholds = replace(thresholds, mp=fit_mp_thresholds(
+            source, *config.design, safety_check=safety_check))
     maker = _maker_config(config)
     design, md, cd, ld = _window(source, config, config.design, variants, thresholds,
                                  safety_check, maker=maker)
     holdout, mh, ch, lh = _window(source, config, config.holdout, variants, thresholds,
                                   safety_check, maker=maker)
     adjusted = adjust_pvalues([row['p'] for row in design.values()], config.bh_q)
-    neighbors = {tf: _neighbors(exit_grid(tf)) for tf in (5,15,60)}
+    neighbors = {('base', tf): _neighbors(exit_grid(tf)) for tf in (5, 15, 60)}
+    if mp_on:
+        neighbors.update({('mp', tf): _neighbors(mp_exit_grid(tf)) for tf in (5, 15, 60)})
     rows = []
     for ((key, cfg), d), q in zip(design.items(), adjusted):
         h = holdout[key,cfg]
         if len(rows) % 256 == 0:
             safety_check()
-        grid_neighbors = neighbors[key.tf][cfg]
+        grid_neighbors = (neighbors[('mp', key.tf)] if key.family == MP_FAMILY
+                          else neighbors[('base', key.tf)])[cfg]
         robust = sum((design[key,n]['mean_net_bps'] or 0.) > 0 and
                      (holdout[key,n]['mean_net_bps'] or 0.) > 0 for n in grid_neighbors)
         survivor = is_survivor(q=q, bh_q=config.bh_q, design_mean=d['mean_net_bps'] or 0.,
@@ -293,9 +316,11 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
                    side='LONG' if key.side == 1 else 'SHORT', stop_atr=cfg.stop_atr,
                    target_r=cfg.target_r, timeout_minutes=cfg.timeout_minutes, partial=cfg.partial,
                    design_q=q, design_bh_significant=q <= config.bh_q, survivor=survivor,
-                   robustness=robust/len(grid_neighbors),
+                   robustness=robust/len(grid_neighbors) if grid_neighbors else 0.,
                    **{f'{label}_{k}':v for label, metrics in [('design',d),('holdout',h)]
                       for k,v in metrics.items()})
+        if mp_on:
+            row['management'] = cfg.management
         if maker is not None:
             row.update({
                 'entry_model': 'maker',
