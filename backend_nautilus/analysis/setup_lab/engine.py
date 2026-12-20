@@ -18,7 +18,7 @@ from .liquidations import (
     rolling_notionals, rolling_quote_volumes, FAMILY as LIQUIDATION_FAMILY,
 )
 from .setups import Key, Thresholds, fit_thresholds, keys, signals
-from .simulation import PositionBook, exit_grid
+from .simulation import MakerConfig, PositionBook, exit_grid
 from .source import LIQUIDATION_SIDES, MarketSource, MINUTES, MINUTE_MS, start_ms
 from .statistics import TradeStats, adjust_pvalues, is_survivor
 
@@ -33,6 +33,28 @@ class Config:
     bh_q: float = .05
     resamples: int = 1000
     seed: int = 12345
+    entry_model: str = 'taker'
+    maker_offset_bps: float = 2.
+    maker_timeout_minutes: int = 5
+    maker_fill_rule: str = 'cross'
+    maker_bps: float = 2.
+    tp_maker: bool = False
+    taker_side_bps: float | None = None
+
+
+def _maker_config(config: Config) -> MakerConfig | None:
+    if config.entry_model not in ('taker', 'maker'):
+        raise ValueError('entry_model must be taker or maker')
+    if config.entry_model == 'taker':
+        return None
+    taker_side = (config.taker_side_bps if config.taker_side_bps is not None
+                  else config.cost_bps / 2)
+    return MakerConfig(offset_bps=config.maker_offset_bps,
+                       timeout_minutes=config.maker_timeout_minutes,
+                       fill_rule=config.maker_fill_rule,
+                       maker_bps=config.maker_bps,
+                       taker_side_bps=taker_side,
+                       tp_maker=config.tp_maker)
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,8 +72,8 @@ def _coverage(source, day, data):
     return (*counts, funding, data.extra_minutes)
 
 
-def _window(source, config, window, variants, thresholds, check):
-    books = {key: PositionBook(exit_grid(key.tf), config.cost_bps) for key in variants}
+def _window(source, config, window, variants, thresholds, check, maker: MakerConfig | None = None):
+    books = {key: PositionBook(exit_grid(key.tf), config.cost_bps, maker=maker) for key in variants}
     stats = {key: [TradeStats() for _ in book.configs] for key, book in books.items()}
     missing = Counter()
     coverage = {}
@@ -62,9 +84,11 @@ def _window(source, config, window, variants, thresholds, check):
     context_pending = []
     liquidation_gaps = []
     previous_atr = dict.fromkeys(TFS, math.nan)
+    lookahead = 720 + (maker.timeout_minutes if maker is not None else 0)
 
-    def consume(key, target, minute, atr, bars, offset):
-        trades = books[key].consume(bars, minute, key.side, atr, offset=offset, target_cap=target)
+    def consume(key, target, minute, atr, bars, offset, reference_close=None):
+        trades = books[key].consume(bars, minute, key.side, atr, offset=offset, target_cap=target,
+                                    reference_close=reference_close)
         for i, trade in enumerate(trades):
             if trade is not None:
                 stats[key][i].record((offset+minute)//MINUTES, trade)
@@ -76,7 +100,7 @@ def _window(source, config, window, variants, thresholds, check):
         bars = market.bars
         if day < window[1]:
             # Trade execution only: signal computation never sees this buffer.
-            bars = np.concatenate((bars, source.day(day+DAY).bars[:720]))
+            bars = np.concatenate((bars, source.day(day+DAY).bars[:lookahead]))
         offset = (day-window[0]).days*MINUTES
         atr_at_close = {(tf, 0): atr for tf, atr in previous_atr.items()}
         for f in daily_frames:
@@ -85,7 +109,7 @@ def _window(source, config, window, variants, thresholds, check):
             if not math.isfinite(f.close):
                 missing[f'incomplete_{f.tf}m'] += 1
             for key, target in signals(f, thresholds, config.selected, missing):
-                consume(key, target, f.minute, f.atr, bars, offset)
+                consume(key, target, f.minute, f.atr, bars, offset, reference_close=f.close)
             if cascade_events is not None or context_events is not None:
                 atr_at_close[f.tf, f.minute] = f.atr
         if cascade_events is not None or context_events is not None:
@@ -105,7 +129,8 @@ def _window(source, config, window, variants, thresholds, check):
                         atr = atr_at_close[event.tf, event.minute // event.tf * event.tf]
                         for mode, side in (('fade', event.fade_side), ('continuation', -event.fade_side)):
                             key = Key(LIQUIDATION_FAMILY, f'{mode}_{event.percentile}', event.tf, side)
-                            consume(key, None, event.minute, atr, bars, offset)
+                            consume(key, None, event.minute, atr, bars, offset,
+                                    reference_close=float(market.bars[event.minute-1, 3]))
             context_entries = []
             if current is not None and context_events is not None:
                 quotes = rolling_quote_volumes(previous_quotes, market.quote_volume)
@@ -178,7 +203,9 @@ def _window(source, config, window, variants, thresholds, check):
                             if entry_minute is None:
                                 missing[f'{CONTEXT_FAMILY}_{variant.entry}_{reason}'] += 1
                                 continue
-                        context_entries.append((offset + entry_minute, key, atr))
+                        entry_close = (close if variant.entry == 'next'
+                                       else float(bars[entry_minute - 1, 3]))
+                        context_entries.append((offset + entry_minute, key, atr, entry_close))
             if context_events is not None:
                 available = list(context_pending)
                 deferred = []
@@ -187,9 +214,10 @@ def _window(source, config, window, variants, thresholds, check):
                         deferred.append(item)
                     else:
                         available.append(item)
-                for abs_entry, key, atr in sorted(
+                for abs_entry, key, atr, entry_close in sorted(
                         available, key=lambda item: (item[0], item[1].variant, item[1].tf, item[1].side)):
-                    consume(key, None, abs_entry - offset, atr, bars, offset)
+                    consume(key, None, abs_entry - offset, atr, bars, offset,
+                            reference_close=entry_close)
                 context_pending = deferred
             previous_liquidations = current
             previous_quotes = market.quote_volume
@@ -198,13 +226,25 @@ def _window(source, config, window, variants, thresholds, check):
     for key, book in books.items():
         check()
         for i, (cfg, acc) in enumerate(zip(book.configs, stats.pop(key))):
-            result[key,cfg] = acc.summarize(config.min_n, config.resamples, config.seed) | {
+            summary = acc.summarize(config.min_n, config.resamples, config.seed) | {
                 'skipped_entry_gap': int(book.missing_entries[i]),
                 'skipped_path_gap': int(book.missing_paths[i]),
                 'skipped_window_end': int(book.window_ends[i]),
                 'skipped_invalid_levels_or_atr': int(book.invalid_levels[i]),
                 'skipped_overlap': int(book.overlapping[i]),
             }
+            if maker is not None:
+                filled = int(book.filled_entries[i])
+                missed = int(book.missed_entries[i])
+                attempts = filled + missed
+                summary |= {
+                    'filled_entries': filled,
+                    'missed_entries': missed,
+                    'fill_rate': filled / attempts if attempts else None,
+                    'mean_entry_improvement_bps': (
+                        float(book.entry_improvement_sum[i]) / filled if filled else None),
+                }
+            result[key,cfg] = summary
     return result, missing, coverage, liquidation_gaps
 
 
@@ -228,8 +268,11 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
         thresholds = replace(thresholds, cascades=fit_cascades(source, *config.design, safety_check=safety_check))
     if CONTEXT_FAMILY in config.selected:
         thresholds = replace(thresholds, context=fit_context(source, *config.design, safety_check=safety_check))
-    design, md, cd, ld = _window(source, config, config.design, variants, thresholds, safety_check)
-    holdout, mh, ch, lh = _window(source, config, config.holdout, variants, thresholds, safety_check)
+    maker = _maker_config(config)
+    design, md, cd, ld = _window(source, config, config.design, variants, thresholds,
+                                 safety_check, maker=maker)
+    holdout, mh, ch, lh = _window(source, config, config.holdout, variants, thresholds,
+                                  safety_check, maker=maker)
     adjusted = adjust_pvalues([row['p'] for row in design.values()], config.bh_q)
     neighbors = {tf: _neighbors(exit_grid(tf)) for tf in (5,15,60)}
     rows = []
@@ -244,13 +287,23 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
                                design_low=d['ci_low'] or 0., holdout_n=h['n'],
                                holdout_mean=h['mean_net_bps'] or 0., holdout_pf=h['pf'] or 0.,
                                min_n=config.min_n)
-        rows.append(dict(family=key.family, setup=key.variant, tf_minutes=key.tf,
-                         side='LONG' if key.side == 1 else 'SHORT', stop_atr=cfg.stop_atr,
-                         target_r=cfg.target_r, timeout_minutes=cfg.timeout_minutes, partial=cfg.partial,
-                         design_q=q, design_bh_significant=q <= config.bh_q, survivor=survivor,
-                         robustness=robust/len(grid_neighbors),
-                         **{f'{label}_{k}':v for label, metrics in [('design',d),('holdout',h)]
-                            for k,v in metrics.items()}))
+        row = dict(family=key.family, setup=key.variant, tf_minutes=key.tf,
+                   side='LONG' if key.side == 1 else 'SHORT', stop_atr=cfg.stop_atr,
+                   target_r=cfg.target_r, timeout_minutes=cfg.timeout_minutes, partial=cfg.partial,
+                   design_q=q, design_bh_significant=q <= config.bh_q, survivor=survivor,
+                   robustness=robust/len(grid_neighbors),
+                   **{f'{label}_{k}':v for label, metrics in [('design',d),('holdout',h)]
+                      for k,v in metrics.items()})
+        if maker is not None:
+            row.update({
+                'entry_model': 'maker',
+                'maker_offset_bps': config.maker_offset_bps,
+                'maker_timeout_minutes': config.maker_timeout_minutes,
+                'maker_fill_rule': config.maker_fill_rule,
+                'maker_bps': config.maker_bps,
+                'tp_maker': config.tp_maker,
+            })
+        rows.append(row)
     gaps = ({'design': ld, 'holdout': lh}
             if LIQUIDATION_FAMILY in config.selected or CONTEXT_FAMILY in config.selected else {})
     return Result(rows, {'design':cd, 'holdout':ch}, {'design':md, 'holdout':mh}, thresholds, gaps)

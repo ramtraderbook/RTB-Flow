@@ -29,6 +29,18 @@ def cli_main(argv=None) -> int:
     parser.add_argument('--setups', default='all', help='All families, or comma-separated names: ' + ', '.join(FAMILIES))
     parser.add_argument('--taker-bps', type=float, default=5.5, help='Taker cost per side in bps.')
     parser.add_argument('--slippage-bps', type=float, default=1., help='Slippage cost per side in bps.')
+    parser.add_argument('--entry-model', choices=('taker', 'maker'), default='taker',
+                        help='Entry execution model: taker at next 1m open, or passive maker LIMIT.')
+    parser.add_argument('--maker-offset-bps', type=float, default=2.,
+                        help='Maker LIMIT passive offset from the signal close, in bps.')
+    parser.add_argument('--maker-timeout-minutes', type=int, default=5,
+                        help='Minutes a maker LIMIT entry may wait for a fill before the trade is missed.')
+    parser.add_argument('--maker-fill-rule', choices=('cross', 'touch'), default='cross',
+                        help='Maker fill rule: cross requires trading strictly beyond the limit; touch accepts equality.')
+    parser.add_argument('--maker-bps', type=float, default=2.,
+                        help='Maker cost per side in bps for filled LIMIT legs.')
+    parser.add_argument('--tp-maker', action='store_true',
+                        help='Post take-profit legs as maker LIMIT orders at the target with the fill rule and maker cost.')
     parser.add_argument('--min-n', type=int, default=60, help='Minimum design N for significance; holdout needs max(30, ceil(min-n/2)).')
     parser.add_argument('--bh-q', type=float, default=.05, help='FDR level across the entire selected design grid.')
     parser.add_argument('--bootstrap-resamples', type=int, default=1000, help='Deterministic day-block bootstrap draws (2–4000).')
@@ -38,10 +50,13 @@ def cli_main(argv=None) -> int:
     parser.add_argument('--max-rss-gb', type=float, default=5., help='Abort above this process RSS ceiling, in GiB.')
     args = parser.parse_args(argv)
     try:
-        for name in ('taker_bps','slippage_bps','min_free_ram_gb','max_rss_gb'):
+        for name in ('taker_bps','slippage_bps','maker_offset_bps','maker_bps',
+                     'min_free_ram_gb','max_rss_gb'):
             value = getattr(args, name)
             if not math.isfinite(value) or value < 0 or (name == 'max_rss_gb' and value == 0):
                 raise ValueError(f'invalid --{name.replace("_", "-")}')
+        if args.maker_timeout_minutes <= 0:
+            raise ValueError('invalid --maker-timeout-minutes')
         if not (0 < args.bh_q < 1 and args.min_n > 0 and args.seed >= 0 and 2 <= args.bootstrap_resamples <= 4000):
             raise ValueError('require 0 < bh-q < 1, min-n > 0, seed >= 0 and 2–4000 bootstrap resamples')
         windows = tuple(date.fromisoformat(x) for x in (args.design_from,args.design_to,args.holdout_from,args.holdout_to))
@@ -71,7 +86,14 @@ def cli_main(argv=None) -> int:
                 raise ValueError(f'output must be a new directory: {output}')
             source = MarketSource(args.data_dir, args.extra_klines_dir)
             config = Config(windows[:2], windows[2:], selected, 2*(args.taker_bps+args.slippage_bps),
-                            args.min_n, args.bh_q, args.bootstrap_resamples, args.seed)
+                            args.min_n, args.bh_q, args.bootstrap_resamples, args.seed,
+                            entry_model=args.entry_model,
+                            maker_offset_bps=args.maker_offset_bps,
+                            maker_timeout_minutes=args.maker_timeout_minutes,
+                            maker_fill_rule=args.maker_fill_rule,
+                            maker_bps=args.maker_bps,
+                            tp_maker=args.tp_maker,
+                            taker_side_bps=args.taker_bps+args.slippage_bps)
             if not math.isfinite(config.cost_bps):
                 raise ValueError('round-trip cost must be finite')
             result = run(source, config, safety_check=guard.check)
