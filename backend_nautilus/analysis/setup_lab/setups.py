@@ -13,6 +13,10 @@ from .liquidations import (
     CascadeThreshold, CONTEXT_FAMILY, CONTEXT_VARIANTS, ContextThresholds,
     FAMILY as LIQUIDATION_FAMILY, HYPOTHESES, PERCENTILES,
 )
+from .volume_profile import (
+    FAMILY as VP_FAMILY, MAGNET_MIN_ATR, REL_VOLUME_MIN, VWAP_CONFLUENCE_ATR,
+    VP_VARIANTS,
+)
 
 _RANGES = tuple(f'{name}_{width}' for name, _ in SESSIONS for width in (30,60))
 _QUADRANTS = tuple(f'{hours}h_price_{price}_oi_{oi}' for hours in (1,4)
@@ -31,6 +35,7 @@ FAMILIES = {
     'ratio_extreme': ('decile',),
     LIQUIDATION_FAMILY: tuple(f'{mode}_{tail}' for mode in HYPOTHESES for tail, _ in PERCENTILES),
     CONTEXT_FAMILY: tuple(variant.name for variant in CONTEXT_VARIANTS),
+    VP_FAMILY: tuple(variant.name for variant in VP_VARIANTS),
 }
 _CLOCKS = {'quarter_hour', 'funding_clock'}
 
@@ -172,3 +177,153 @@ def signals(f: Frame, fit: Thresholds, selected: set[str], missing: Counter | No
                 yield key('ratio_extreme', 'decile', 1)
             if f.ratio >= high:
                 yield key('ratio_extreme', 'decile', -1)
+    if VP_FAMILY in selected:
+        yield from _vp_signals(f, missing)
+
+
+def _vp_confirm(f: Frame, confirm: str, side: int, level: float,
+                missing: Counter | None) -> bool:
+    def unknown(label: str) -> bool:
+        if missing is not None:
+            missing[label] += 1
+        return False
+
+    if confirm == 'none':
+        return True
+    if confirm in ('delta_favor', 'delta_against'):
+        if not math.isfinite(f.bar_delta):
+            return unknown('vp_levels_delta_unknown')
+        if f.bar_delta == 0:
+            return False
+        sign = 1 if f.bar_delta > 0 else -1
+        return sign == side if confirm == 'delta_favor' else sign == -side
+    if confirm == 'cvd_divergence':
+        value = f.cvd_div_long if side > 0 else f.cvd_div_short
+        if not math.isfinite(value):
+            return unknown('vp_levels_cvd_divergence_unknown')
+        return value == 1.
+    if confirm == 'rel_volume':
+        if not math.isfinite(f.bar_rel_volume):
+            return unknown('vp_levels_rel_volume_unknown')
+        return f.bar_rel_volume >= REL_VOLUME_MIN
+    if confirm == 'vwap_side':
+        if not (math.isfinite(f.day_vwap) and math.isfinite(f.close)):
+            return unknown('vp_levels_vwap_unknown')
+        return side * (f.close - f.day_vwap) > 0
+    if confirm == 'vwap_confluence':
+        if not (math.isfinite(f.day_vwap) and math.isfinite(level) and
+                math.isfinite(f.atr) and f.atr > 0):
+            return unknown('vp_levels_vwap_unknown')
+        return abs(level - f.day_vwap) <= VWAP_CONFLUENCE_ATR * f.atr
+    return False
+
+
+def _accepted(f: Frame, level: float, n: int, direction: int) -> bool:
+    recent = f.recent_closes
+    if not math.isfinite(level) or len(recent) < n + 1:
+        return False
+    streak = recent[-n:]
+    before = recent[-n-1]
+    values = (f.close, *streak, before)
+    if not all(math.isfinite(v) for v in values):
+        return False
+    if direction > 0:
+        return f.close > level and all(v > level for v in streak) and before <= level
+    return f.close < level and all(v < level for v in streak) and before >= level
+
+
+def _failed(f: Frame, level: float, n: int, direction: int) -> bool:
+    recent = f.recent_closes
+    if not math.isfinite(level) or not math.isfinite(f.close) or len(recent) < n:
+        return False
+    streak = recent[-n:]
+    if not all(math.isfinite(v) for v in streak):
+        return False
+    if direction > 0:
+        return f.close < level and all(v > level for v in streak)
+    return f.close > level and all(v < level for v in streak)
+
+
+def _vp_signals(f: Frame, missing: Counter | None) -> Iterator[tuple[Key, float | None]]:
+    """Emit predeclared volume-profile variants with causal levels/confirmations."""
+    def ready(*values) -> bool:
+        valid = all(map(math.isfinite, values))
+        if not valid and missing is not None:
+            missing[VP_FAMILY] += 1
+        return valid
+
+    for variant in VP_VARIANTS:
+        base: list[tuple[int, float, float | None]] = []
+        # (side, triggered level, structural cap)
+        if variant.event == 'reject':
+            if variant.level == 'prior_va':
+                if not ready(f.bar_open, f.high, f.low, f.close, f.prior_vah, f.prior_val):
+                    continue
+                if f.bar_open < f.prior_vah <= f.high and f.close < f.prior_vah:
+                    base.append((-1, f.prior_vah, f.prior_val))
+                if f.low <= f.prior_val < f.bar_open and f.close > f.prior_val:
+                    base.append((1, f.prior_val, f.prior_vah))
+            elif variant.level == 'prior_vpoc':
+                if not ready(f.bar_open, f.high, f.low, f.close, f.prior_vpoc,
+                             f.prior_vah, f.prior_val):
+                    continue
+                if (f.bar_open > f.prior_vpoc and f.low <= f.prior_vpoc <= f.high and
+                        f.close > f.prior_vpoc):
+                    base.append((1, f.prior_vpoc, f.prior_vah))
+                if (f.bar_open < f.prior_vpoc and f.low <= f.prior_vpoc <= f.high and
+                        f.close < f.prior_vpoc):
+                    base.append((-1, f.prior_vpoc, f.prior_val))
+            elif variant.level == 'naked_vpoc':
+                if not ready(f.bar_open, f.high, f.low, f.close, f.prior_vah, f.prior_val):
+                    continue
+                choices: dict[int, tuple[float, float]] = {}
+                for level in f.naked_vpocs:
+                    if not math.isfinite(level):
+                        continue
+                    if (f.bar_open > level and f.low <= level <= f.high and f.close > level):
+                        if 1 not in choices or abs(level - f.close) < abs(choices[1][0] - f.close):
+                            choices[1] = (level, f.prior_vah)
+                    if (f.bar_open < level and f.low <= level <= f.high and f.close < level):
+                        if -1 not in choices or abs(level - f.close) < abs(choices[-1][0] - f.close):
+                            choices[-1] = (level, f.prior_val)
+                for side, (level, cap) in choices.items():
+                    base.append((side, level, cap))
+        elif variant.event.startswith('accept_'):
+            n = int(variant.event[-1])
+            if variant.level == 'prior_va':
+                if not ready(f.close, f.prior_vah, f.prior_val):
+                    continue
+                if _accepted(f, f.prior_vah, n, 1):
+                    base.append((1, f.prior_vah, None))
+                if _accepted(f, f.prior_val, n, -1):
+                    base.append((-1, f.prior_val, None))
+            elif variant.level == 'dev_va':
+                if not ready(f.close, f.dev_vah, f.dev_val):
+                    continue
+                if _accepted(f, f.dev_vah, n, 1):
+                    base.append((1, f.dev_vah, None))
+                if _accepted(f, f.dev_val, n, -1):
+                    base.append((-1, f.dev_val, None))
+        elif variant.event.startswith('fail_'):
+            n = int(variant.event[-1])
+            if variant.level == 'prior_va':
+                if not ready(f.close, f.prior_vah, f.prior_val):
+                    continue
+                if _failed(f, f.prior_vah, n, 1):
+                    base.append((-1, f.prior_vah, f.prior_val))
+                if _failed(f, f.prior_val, n, -1):
+                    base.append((1, f.prior_val, f.prior_vah))
+        elif variant.event == 'magnet':
+            if not ready(f.close, f.dev_vah, f.dev_val, f.dev_vpoc, f.atr):
+                continue
+            if f.atr > 0 and f.dev_val <= f.close <= f.dev_vah:
+                distance = abs(f.dev_vpoc - f.close)
+                if distance >= MAGNET_MIN_ATR * f.atr:
+                    if f.close < f.dev_vpoc:
+                        base.append((1, f.dev_vpoc, f.dev_vpoc))
+                    elif f.close > f.dev_vpoc:
+                        base.append((-1, f.dev_vpoc, f.dev_vpoc))
+        for side, level, cap in base:
+            if not _vp_confirm(f, variant.confirm, side, level, missing):
+                continue
+            yield Key(VP_FAMILY, variant.name, f.tf, side), cap

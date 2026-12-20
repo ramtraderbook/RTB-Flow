@@ -42,16 +42,36 @@ def _slots(path: Path, columns: tuple[str, ...], start: int, step: int, n: int, 
 
 
 def _price_rows(path: Path, day: date) -> np.ndarray:
+    """Read OHLCV, quote volume and optional taker buy volume into minute slots."""
     start = start_ms(day)
-
-    def valid(rows, slots):
-        o, h, l, c, volume, close_time, quote_volume = rows.T
-        return ((l > 0) & (l <= np.minimum(o, c)) & (h >= np.maximum(o, c)) &
-                (volume >= 0) & (quote_volume >= 0) & (close_time == start+(slots+1)*MINUTE_MS-1))
-
-    rows = _slots(path, ('open_time', *OHLCV, 'close_time', 'quote_volume'), start, MINUTE_MS,
-                  MINUTES, valid)
-    return rows[:, [0, 1, 2, 3, 4, 6]].copy()
+    result = np.full((MINUTES, 7), np.nan)
+    if not path.is_file():
+        return result
+    base_columns = ('open_time', *OHLCV, 'close_time', 'quote_volume')
+    with pq.ParquetFile(path) as reader:
+        names = set(reader.schema_arrow.names)
+        has_taker = 'taker_buy_volume' in names
+        columns = list(base_columns) + (['taker_buy_volume'] if has_taker else [])
+        table = reader.read(columns=columns, use_threads=False)
+    delta = table['open_time'].to_numpy() - start
+    slots = delta // MINUTE_MS
+    present = np.isfinite(delta) & (delta % MINUTE_MS == 0) & (slots >= 0) & (slots < MINUTES)
+    positions = slots[present].astype(int)
+    duplicates = np.bincount(positions, minlength=MINUTES)[positions] > 1
+    values = np.column_stack([table[c].to_numpy() for c in base_columns[1:]])[present]
+    o, h, l, c, volume, close_time, quote_volume = values.T
+    valid = ((l > 0) & (l <= np.minimum(o, c)) & (h >= np.maximum(o, c)) &
+             (volume >= 0) & (quote_volume >= 0) &
+             (close_time == start + (positions + 1) * MINUTE_MS - 1))
+    use = ~duplicates & np.all(np.isfinite(values), axis=1) & valid
+    result[positions[use], :6] = values[use][:, [0, 1, 2, 3, 4, 6]]
+    if has_taker:
+        taker_values = table['taker_buy_volume'].to_numpy()[present]
+        valid_taker = (np.isfinite(taker_values) & (taker_values >= 0) &
+                       (taker_values <= values[:, 4]))
+        taker_use = use & valid_taker
+        result[positions[taker_use], 6] = taker_values[taker_use]
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +81,7 @@ class MarketDay:
     oi: np.ndarray
     ratio: np.ndarray
     extra_minutes: int
+    taker_buy: np.ndarray | None = None
 
 
 class MarketSource:
@@ -124,12 +145,14 @@ class MarketSource:
         rows = _price_rows(self.root / 'klines_1m' / filename, day)
         bars = rows[:, :5].copy()
         quote_volume = rows[:, 5].copy()
+        taker_buy = rows[:, 6].copy()
         filled = 0
         if self.extra is not None and not np.isfinite(bars[:, 0]).all():
             extra = _price_rows(self.extra / filename, day)
             use = ~np.isfinite(bars[:, 0]) & np.isfinite(extra[:, 0])
             bars[use] = extra[use, :5]
             quote_volume[use] = extra[use, 5]
+            taker_buy[use] = extra[use, 6]
             filled = int(use.sum())
         oi = _slots(self.root/'oi_history'/filename,
                     ('timestamp','sum_open_interest','sum_open_interest_value'),
@@ -138,4 +161,4 @@ class MarketSource:
                        ('timestamp','longAccount','shortAccount','longShortRatio'),
                        start, 5*MINUTE_MS, MINUTES//5,
                        lambda a, _: ((a[:, :2] >= 0) & (a[:, :2] <= 1)).all(axis=1) & (a[:, 2] > 0))[:, 2]
-        return MarketDay(bars, quote_volume, oi, ratio, filled)
+        return MarketDay(bars, quote_volume, oi, ratio, filled, taker_buy)

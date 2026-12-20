@@ -18,6 +18,7 @@ from .liquidations import (
     rolling_notionals, rolling_quote_volumes, FAMILY as LIQUIDATION_FAMILY,
 )
 from .setups import Key, Thresholds, fit_thresholds, keys, signals
+from .volume_profile import FAMILY as VP_FAMILY
 from .simulation import MakerConfig, PositionBook, exit_grid
 from .source import LIQUIDATION_SIDES, MarketSource, MINUTES, MINUTE_MS, start_ms
 from .statistics import TradeStats, adjust_pvalues, is_survivor
@@ -93,7 +94,8 @@ def _window(source, config, window, variants, thresholds, check, maker: MakerCon
             if trade is not None:
                 stats[key][i].record((offset+minute)//MINUTES, trade)
 
-    frames = iter_features(source, *window, safety_check=check)
+    frames = iter_features(source, *window, safety_check=check,
+                           vp_levels=VP_FAMILY in config.selected)
     for day, daily_frames in groupby(frames, key=lambda f: f.day):
         market = source.day(day)
         coverage[day] = _coverage(source, day, market)

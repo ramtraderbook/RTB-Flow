@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 from .engine import Config, Result
 from .liquidations import CONTEXT_FAMILY, CONTEXT_VARIANTS, PERCENTILES
+from .volume_profile import FAMILY as VP_FAMILY, VP_VARIANTS
 
 
 def _maker_on(config: Config) -> bool:
@@ -109,6 +110,9 @@ def _summary(result: Result, config: Config, schema: str) -> str:
     context_rows = [row for row in rows if row['family'] == CONTEXT_FAMILY]
     if context_rows:
         lines.extend(_context_dimension_summary(context_rows))
+    vp_rows = [row for row in rows if row['family'] == VP_FAMILY]
+    if vp_rows:
+        lines.extend(_vp_dimension_summary(vp_rows))
     if maker:
         lines.extend(_maker_summary(rows, config))
     return '\n'.join(lines) + '\n'
@@ -216,6 +220,44 @@ def _context_dimension_summary(rows: list[dict]) -> list[str]:
             dn, dg, dnet = cells[0]
             hn, hg, hnet = cells[1]
             fmt = lambda v: f'{v:.4f}' if v is not None else ''
+            lines.append(f'| {name} | {value} | {len(selected)} | {dn} | {fmt(dg)} | {fmt(dnet)} | '
+                         f'{hn} | {fmt(hg)} | {fmt(hnet)} |')
+    return lines
+
+
+def _vp_dimension_summary(rows: list[dict]) -> list[str]:
+    specs = {variant.name: variant for variant in VP_VARIANTS}
+    dimensions = (
+        ('level', tuple(dict.fromkeys(v.level for v in VP_VARIANTS)),
+         lambda row: specs[row['setup']].level),
+        ('event', tuple(dict.fromkeys(v.event for v in VP_VARIANTS)),
+         lambda row: specs[row['setup']].event),
+        ('tf_minutes', ('5', '15', '60'), lambda row: str(row['tf_minutes'])),
+        ('confirmation', tuple(dict.fromkeys(v.confirm for v in VP_VARIANTS)),
+         lambda row: specs[row['setup']].confirm),
+        ('side', ('LONG', 'SHORT'), lambda row: row['side']),
+    )
+    lines = ['', '## Volume profile dimension summaries', '',
+             'Trade-count weighted across the predeclared family exit grid; descriptive only.', '',
+             '| Dimension | Value | Design rows | Design N | Design gross bps | Design net bps | ' +
+             'Holdout N | Holdout gross bps | Holdout net bps |',
+             '|---|---|---:|---:|---:|---:|---:|---:|---:|']
+    for name, values, extract in dimensions:
+        for value in values:
+            selected = [row for row in rows if extract(row) == value]
+            if not selected:
+                continue
+            cells = []
+            for label in ('design', 'holdout'):
+                n = sum(int(row[f'{label}_n']) for row in selected)
+                gross = sum((row[f'{label}_mean_gross_bps'] or 0.) * int(row[f'{label}_n'])
+                            for row in selected)
+                net = sum((row[f'{label}_mean_net_bps'] or 0.) * int(row[f'{label}_n'])
+                          for row in selected)
+                cells.append((n, gross/n if n else None, net/n if n else None))
+            dn, dg, dnet = cells[0]
+            hn, hg, hnet = cells[1]
+            fmt = lambda value: f'{value:.4f}' if value is not None else ''
             lines.append(f'| {name} | {value} | {len(selected)} | {dn} | {fmt(dg)} | {fmt(dnet)} | '
                          f'{hn} | {fmt(hg)} | {fmt(hnet)} |')
     return lines
