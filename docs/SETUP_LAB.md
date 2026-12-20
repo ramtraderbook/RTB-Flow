@@ -54,7 +54,7 @@ Under `--data-dir` (default `data`), read only:
 
 | Source under `btcusdt/` | Fields / format |
 |---|---|
-| `klines_1m/YYYY-MM-DD.parquet` | `open_time`, `close_time` (ms; close is the final ms of the minute), `open`, `high`, `low`, `close`, `volume`, `quote_volume` |
+| `klines_1m/YYYY-MM-DD.parquet` | `open_time`, `close_time` (ms; close is the final ms of the minute), `open`, `high`, `low`, `close`, `volume`, `quote_volume`; optional `taker_buy_volume` (missing or invalid values are unknown, never zero) |
 | `oi_history/YYYY-MM-DD.parquet` | 5m `timestamp` (ms), `sum_open_interest`, `sum_open_interest_value` |
 | `net_positions/YYYY-MM-DD.parquet` | 5m `timestamp` (ms), `longAccount`, `shortAccount`, `longShortRatio` |
 | `funding_rate/funding_rates.json` | Object with `schema_version`, `symbol`, `source_url`, `retrieved_at_utc`, and `rows`: `[timestamp_ms, rate]` pairs. Rates are fractions; the observed schema version is `1.0`. |
@@ -62,7 +62,10 @@ Under `--data-dir` (default `data`), read only:
 
 `--extra-klines-dir` points directly to optional daily 1m files of the same
 schema; valid primary slots always win. Missing, invalid and duplicate
-slots are unavailable (never filled forward). Absent complete prior days,
+slots are unavailable (never filled forward). When an extra file supplies a
+missing primary slot it also supplies that slot's `taker_buy_volume` when
+valid. A present slot whose primary file lacks `taker_buy_volume` keeps the
+primary price bar and leaves taker buy volume unknown. Absent complete prior days,
 missing signal inputs, missing entries, interrupted trade paths and window
 censoring are counted separately from scored trades. Daily coverage lists
 observed slots against expected 1,440 / 288 / 288 / 3. Price bars are streamed
@@ -101,6 +104,7 @@ Direction is mirrored unless a specific quadrant fixes the side.
 | `ratio_extreme` | Trade against a top design decile of long/short account ratio; trade long on its bottom decile. |
 | `liquidation_cascade` | Sum recorded `price × quantity` over the last 5/15/60 complete minutes, separately for `SELL` and `BUY`. A cascade starts strictly above a frozen design p95/p99/p99.5 (CSV suffix `p95`/`p99`/`p99_5`). Fade goes long after `SELL` and short after `BUY`; continuation does the opposite. |
 | `liquidation_context` | Same causal 5/15/60-minute forceOrder cascades, filtered by design-frozen relative intensity (notional / traded quote volume), forced-flow price displacement in ATR, and event context (24h trend, session VWAP side/distance, OI change). Enters either next bar or after exhaustion (1 or 3 below-median minutes, 30-minute cap). 13 predeclared variant combinations; see below. |
+| `vp_levels` | Causal daily Volume Profile levels (prior UTC day VAH/VAL/VPOC, developing current-day VAH/VAL/VPOC, naked VPOCs of the previous 5 days), events (rejection, accepted breakout, failed breakout, VPOC magnet) and predeclared flow confirmations on 5m/15m/1h bars. 14 variants, 6,048 rows including the exit grid; see below. |
 
 Design thresholds (including spike center/scale) are computed on the whole
 design window and frozen before holdout. Design results are in-sample, not a
@@ -174,6 +178,98 @@ side) with gross/net design and holdout figures, so concentration is
 visible beyond survivors; these tables are descriptive, not a gate. When
 neither liquidation family is selected, existing family reports are
 unchanged.
+
+### Volume profile levels family
+
+`vp_levels` builds causal Volume Profile levels from completed 1m bars. The
+prior UTC day profile exists only when all 1,440 minutes are valid and total
+volume is positive; otherwise its VAH/VAL/VPOC are unknown. Minute volume is
+assigned to its HLC/3 typical price in **$10 buckets** (finer than the $25
+buckets of `value_area`; the width is predeclared). The 70% value area uses
+the same contiguous expansion approach as `value_area`; VAL/VAH are the
+lower/upper bucket edges and VPOC is the center of the highest-volume bucket
+(lowest bucket on a tie). The developing current-day profile recomputes from
+the same bucketing using only the current day's completed 1m bars up to the
+event close; a missing or invalid minute makes the developing profile
+unknown. Naked VPOCs are the VPOC of each complete profile of the previous
+5 UTC days not yet traded through (`low <= VPOC <= high` on any later
+completed 1m bar) before the signal bar starts. The active naked set is unique,
+sorted and causal; a touch during the current signal bar still counts for that
+bar and is removed from later bars.
+
+The "session" for profile-family flow features is the current UTC day from
+00:00. Daily VWAP is cumulative typical-price volume weighting from the day
+start through the event close. Event-bar delta is the sum over its 1m bars of
+`taker_buy_volume - (volume - taker_buy_volume)`. Session CVD is the cumulative
+sum of those 1m deltas from the day start through the event close. Relative
+volume divides the event signal-TF bar volume by the trailing 20 UTC-day mean
+of the same TF bar ending at the same UTC clock slot (same UTC hour and
+intra-hour offset); all 20 prior days must be present, valid and have a
+positive mean. Missing or invalid `taker_buy_volume` leaves delta/CVD unknown
+(never zero). All thresholds below are predeclared/fixed, not fitted on the
+holdout.
+
+Events on 5m/15m/1h signal bars:
+
+- **Rejection at a level.** At prior VAH/VAL, a bar approaching from inside
+  touches the boundary (`open < VAH <= high` closing below VAH, or
+  `low <= VAL < open` closing above VAL) and trades back inside with the
+  rejection. At prior VPOC and naked VPOC, both support/resistance directions
+  are tested (`open > L`, `low <= L <= high`, `close > L` is LONG; the mirror
+  is SHORT); when several naked VPOCs trigger the same side, the nearest to
+  the close is used.
+- **Breakout with acceptance.** `accept_prior_va_n1` requires a fresh close
+  beyond prior VAH/VAL plus one subsequent close beyond (the close before the
+  streak is back on the original side). `accept_dev_va_n2` applies the same
+  fresh-breakout rule to the developing VAH/VAL for two subsequent closes.
+  Trades with the breakout.
+- **Failed breakout.** `fail_prior_va_n1`/`fail_prior_va_n2` require one/two
+  consecutive closes beyond prior VAH/VAL followed by a close back inside;
+  trades back inside.
+- **VPOC magnet.** `magnet_dev_vpoc` trades toward the developing VPOC when
+  the close is inside the developing value area and
+  `abs(VPOC - close) >= 1 ATR`.
+
+Structural target options use the simulator's structural target cap together
+with the full 72-config ATR/R exit grid (target_R remains the minimum accepted
+structural distance): rejections/failed breakouts target the opposite prior
+value-area boundary, and the magnet targets the developing VPOC. Accepted
+breakouts use the ATR/R grid only because the opposite boundary/VPOC lies
+behind the breakout entry direction.
+
+Predeclared variants (14 × 3 TFs × 2 sides × 72 exit configs = **6,048
+hypothesis rows**, pruned to the ~6,000 bound):
+
+| Variant | Level | Event | Confirmation | Structural target |
+|---|---|---|---|---|
+| `reject_prior_va_none` | `prior_va` | reject | `none` | opposite boundary |
+| `reject_prior_va_delta_favor` | `prior_va` | reject | `delta_favor` | opposite boundary |
+| `reject_prior_va_delta_against` | `prior_va` | reject | `delta_against` | opposite boundary |
+| `reject_prior_va_cvd_div` | `prior_va` | reject | `cvd_divergence` | opposite boundary |
+| `reject_prior_va_rel_vol` | `prior_va` | reject | `rel_volume` | opposite boundary |
+| `reject_prior_va_vwap_side` | `prior_va` | reject | `vwap_side` | opposite boundary |
+| `reject_prior_va_vwap_conf` | `prior_va` | reject | `vwap_confluence` | opposite boundary |
+| `reject_prior_vpoc` | `prior_vpoc` | reject | `none` | opposite boundary |
+| `reject_naked_vpoc` | `naked_vpoc` | reject | `none` | prior opposite boundary |
+| `accept_prior_va_n1` | `prior_va` | accept_n1 | `none` | grid only |
+| `accept_dev_va_n2` | `dev_va` | accept_n2 | `none` | grid only |
+| `fail_prior_va_n1` | `prior_va` | fail_n1 | `none` | opposite boundary |
+| `fail_prior_va_n2` | `prior_va` | fail_n2 | `none` | opposite boundary |
+| `magnet_dev_vpoc` | `dev_vpoc` | magnet | `none` | VPOC |
+
+The six flow confirmations are separate predeclared filters compared with
+their `none` control on the `reject_prior_va` anchor: `delta_favor`/`delta_against`
+require event-bar delta sign aligned/opposed to the trade; `cvd_divergence`
+requires the session price extreme in the trade direction (LONG new session
+low, SHORT new session high) while session CVD does not make the matching new
+extreme; `rel_volume` requires event-bar volume ≥1.5× the trailing 20-day
+mean; `vwap_side` requires the close on the trade-favorable side of daily
+VWAP; `vwap_confluence` requires the triggered level within 0.5 ATR of daily
+VWAP. Missing/invalid delta, CVD, relative volume or VWAP increments the
+corresponding `vp_levels_*_unknown` missing counter and produces no signal.
+`SUMMARY.md` includes trade-count weighted per-dimension gross/net summaries
+for level, event, timeframe, confirmation and side when `vp_levels` is
+selected; reports with only other families are unchanged.
 
 ## Execution and reports
 

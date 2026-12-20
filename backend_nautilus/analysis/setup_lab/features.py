@@ -9,6 +9,10 @@ from typing import Iterator
 import numpy as np
 
 from .source import MarketDay, MarketSource, MINUTES, MINUTE_MS, start_ms
+from .volume_profile import (
+    BUCKET_WIDTH, NAKED_DAYS, REL_VOLUME_DAYS, VPState, complete_bars,
+    first_touch_index, levels_from_bucket_volumes, profile_levels, taker_delta,
+)
 
 TFS = (5, 15, 60)
 SESSIONS = (('asia', 0), ('europe', 480), ('us', 810))
@@ -66,6 +70,20 @@ class Frame:
     ratio: float
     funding_window: str | None
     funding_rate: float
+    bar_open: float
+    prior_vah: float
+    prior_val: float
+    prior_vpoc: float
+    dev_vah: float
+    dev_val: float
+    dev_vpoc: float
+    naked_vpocs: tuple[float, ...]
+    day_vwap: float
+    bar_delta: float
+    bar_rel_volume: float
+    cvd_div_long: float
+    cvd_div_short: float
+    recent_closes: tuple[float, ...]
 
 
 def value_area(bars: np.ndarray) -> tuple[float, float]:
@@ -146,22 +164,84 @@ def session_moments(bars):
     return moments, ranges
 
 
-def iter_features(source: MarketSource, first: date, last: date, *, safety_check=lambda: None) -> Iterator[Frame]:
+def _trailing_volume_averages(volume_days: list[np.ndarray], tf: int) -> np.ndarray:
+    """Trailing 20-day mean of the same UTC clock slot TF-bar volume."""
+    full = np.full(MINUTES, math.nan)
+    if len(volume_days) < REL_VOLUME_DAYS:
+        return full
+    total = np.zeros(MINUTES - tf + 1)
+    for arr in volume_days[-REL_VOLUME_DAYS:]:
+        arr = np.asarray(arr, dtype=float)
+        if len(arr) != MINUTES:
+            return full
+        finite = np.isfinite(arr)
+        bad = np.r_[0, np.cumsum(~finite)]
+        csum = np.r_[0, np.cumsum(np.where(finite, arr, 0.))]
+        rolling = csum[tf:] - csum[:-tf]
+        bad_count = bad[tf:] - bad[:-tf]
+        rolling = np.where(bad_count == 0, rolling, np.nan)
+        total = total + rolling
+    avg = total / len(volume_days)
+    avg = np.where(np.isfinite(avg) & (avg > 0), avg, np.nan)
+    full[tf-1:] = avg
+    return full
+
+
+def _init_vp_state(source: MarketSource, first: date, safety_check) -> VPState:
+    """Preload 20 prior days of volume and reconcile naked VPOCs causally."""
+    volume_days = []
+    candidates: list[list] = []
+    for prior_day in days(first-timedelta(days=REL_VOLUME_DAYS), first-DAY):
+        safety_check()
+        market = source.day(prior_day)
+        bars = market.bars
+        volume_days.append(bars[:, 4].copy())
+        day_abs = prior_day.toordinal() * MINUTES
+        candidates = [c for c in candidates
+                      if c[0] >= prior_day - timedelta(days=NAKED_DAYS) and
+                      c[0] < prior_day and c[2] is None]
+        for candidate in candidates:
+            idx = first_touch_index(bars[:, 2], bars[:, 1], candidate[1])
+            if idx is not None:
+                candidate[2] = day_abs + idx
+        if complete_bars(bars, MINUTES):
+            _, _, vpoc = profile_levels(bars)
+            if math.isfinite(vpoc):
+                candidates.append([prior_day, vpoc, None])
+    candidates = [c for c in candidates
+                  if c[0] >= first - timedelta(days=NAKED_DAYS) and
+                  c[0] < first and c[2] is None]
+    return VPState(volume_days[-REL_VOLUME_DAYS:], candidates)
+
+
+def iter_features(source: MarketSource, first: date, last: date, *, safety_check=lambda: None,
+                  vp_levels: bool = False) -> Iterator[Frame]:
     """Yield features in chronological close order; previous UTC day seeds ATR."""
     atr_states = {tf: _ATR() for tf in TFS}
     previous = source.day(first-DAY)
     for tf, state in atr_states.items():
         for high, low, close in zip(*_ohlc(previous.bars, tf)):
             state.update(float(high), float(low), float(close) if math.isfinite(high) else NAN)
+    vp_state = _init_vp_state(source, first, safety_check) if vp_levels else None
     for day in days(first, last):
         safety_check()
         market = source.day(day)
-        yield from _day_frames(source, day, previous, market, atr_states)
+        if vp_state is not None:
+            vp_state.candidates = [c for c in vp_state.candidates
+                                   if c[0] >= day - timedelta(days=NAKED_DAYS) and
+                                   c[0] < day and c[2] is None]
+        yield from _day_frames(source, day, previous, market, atr_states, vp_state)
+        if vp_state is not None:
+            if complete_bars(market.bars, MINUTES):
+                _, _, vpoc = profile_levels(market.bars)
+                if math.isfinite(vpoc):
+                    vp_state.candidates.append([day, vpoc, None])
+            vp_state.volume_days = (vp_state.volume_days + [market.bars[:, 4].copy()])[-REL_VOLUME_DAYS:]
         previous = market
 
 
 def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: MarketDay,
-                atr_states: dict[int, _ATR]) -> Iterator[Frame]:
+                atr_states: dict[int, _ATR], vp_state: VPState | None = None) -> Iterator[Frame]:
     bars = np.concatenate((previous.bars, market.bars))
     oi = np.concatenate((previous.oi, market.oi))
     good_prices = np.r_[0, np.cumsum(np.isfinite(bars[:, 0]))]
@@ -172,7 +252,61 @@ def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: Ma
     day_open = float(market.bars[0, 0])
     seen_reentry = set()
     stamp = start_ms(day)
+    vp = vp_state is not None
+    if vp:
+        bars_day = market.bars
+        if complete_bars(previous.bars, MINUTES):
+            prior_vah, prior_val, prior_vpoc = profile_levels(previous.bars)
+        else:
+            prior_vah = prior_val = prior_vpoc = NAN
+        rel_avgs = {tf: _trailing_volume_averages(vp_state.volume_days, tf) for tf in TFS}
+        volumes = bars_day[:, 4]
+        deltas = taker_delta(volumes, market.taker_buy)
+        finite_delta = np.isfinite(deltas)
+        bad_delta_prefix = np.cumsum(~finite_delta)
+        cvd_cum = np.cumsum(np.where(finite_delta, deltas, 0.))
+        highs, lows = bars_day[:, 1], bars_day[:, 2]
+        price_ok = np.isfinite(bars_day[:, :4]).all(axis=1)
+        bad_price_prefix = np.cumsum(~price_ok)
+        high_cum = np.maximum.accumulate(np.where(np.isfinite(highs), highs, 0.))
+        low_cum = np.minimum.accumulate(np.where(np.isfinite(lows), lows, 0.))
+        cvd_min_cum = np.minimum.accumulate(cvd_cum)
+        cvd_max_cum = np.maximum.accumulate(cvd_cum)
+        bar_ok = np.isfinite(bars_day[:, :5]).all(axis=1)
+        bad_bar_prefix = np.cumsum(~bar_ok)
+        typical = np.where(bar_ok, (highs + lows + bars_day[:, 3]) / 3., 0.)
+        cum_vol = np.cumsum(np.where(bar_ok, volumes, 0.))
+        cum_pv = np.cumsum(np.where(bar_ok, volumes * typical, 0.))
+        dev_buckets: dict[int, float] = {}
+        dev_total = 0.
+        dev_invalid = False
+        close_history = {tf: [] for tf in TFS}
+        day_abs = day.toordinal() * MINUTES
     for minute in range(5, MINUTES+1, 5):
+        if vp:
+            for idx in range(minute-5, minute):
+                row = bars_day[idx]
+                if not np.isfinite(row[:5]).all() or row[4] < 0:
+                    dev_invalid = True
+                else:
+                    volume = float(row[4])
+                    typical_price = float((row[1] + row[2] + row[3]) / 3.)
+                    bucket = int(math.floor(typical_price / BUCKET_WIDTH))
+                    dev_buckets[bucket] = dev_buckets.get(bucket, 0.) + volume
+                    dev_total += volume
+            if dev_invalid or dev_total <= 0:
+                dev_vah = dev_val = dev_vpoc = NAN
+            else:
+                dev_vah, dev_val, dev_vpoc = levels_from_bucket_volumes(dev_buckets, BUCKET_WIDTH)
+            block_lows = bars_day[minute-5:minute, 2]
+            block_highs = bars_day[minute-5:minute, 1]
+            for candidate in vp_state.candidates:
+                if candidate[2] is None:
+                    hits = np.flatnonzero(
+                        np.isfinite(block_lows) & np.isfinite(block_highs) &
+                        (block_lows <= candidate[1]) & (candidate[1] <= block_highs))
+                    if len(hits):
+                        candidate[2] = day_abs + (minute-5 + int(hits[0]))
         t = MINUTES + minute
         # Observe positioning strictly before the next 1m open, never a later sample.
         u = (t-1)//5
@@ -204,7 +338,53 @@ def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: Ma
                                    if minute > a+width and minute <= b)
             prev_move = (float(prev-bars[t-2*tf, 0])
                          if good_prices[t-tf]-good_prices[t-2*tf] == tf else NAN)
+            if vp:
+                p = minute - tf
+                bar_open = float(arr[0, 0])
+                naked_vpocs = tuple(sorted({
+                    float(c[1]) for c in vp_state.candidates
+                    if c[2] is None or c[2] >= day_abs + p}))
+                delta_slice = deltas[p:minute]
+                if len(delta_slice) == tf and np.isfinite(delta_slice).all():
+                    bar_delta = float(delta_slice.sum())
+                else:
+                    bar_delta = NAN
+                volume_slice = volumes[p:minute]
+                rel_avg = rel_avgs[tf][minute-1]
+                if (len(volume_slice) == tf and np.isfinite(volume_slice).all() and
+                        math.isfinite(rel_avg) and rel_avg > 0):
+                    bar_rel_volume = float(volume_slice.sum()) / float(rel_avg)
+                else:
+                    bar_rel_volume = NAN
+                if (bad_bar_prefix[minute-1] == 0 and cum_vol[minute-1] > 0 and
+                        math.isfinite(cum_pv[minute-1])):
+                    day_vwap = float(cum_pv[minute-1] / cum_vol[minute-1])
+                else:
+                    day_vwap = NAN
+                if (p >= 1 and bad_price_prefix[minute-1] == 0 and
+                        bad_delta_prefix[minute-1] == 0):
+                    prior_high_cvd = float(high_cum[p-1])
+                    prior_low_cvd = float(low_cum[p-1])
+                    cvd_end = float(cvd_cum[minute-1])
+                    prior_cvd_min = float(cvd_min_cum[p-1])
+                    prior_cvd_max = float(cvd_max_cum[p-1])
+                    cvd_div_long = 1. if low < prior_low_cvd and cvd_end >= prior_cvd_min else 0.
+                    cvd_div_short = 1. if high > prior_high_cvd and cvd_end <= prior_cvd_max else 0.
+                else:
+                    cvd_div_long = cvd_div_short = NAN
+                recent_closes = tuple(close_history[tf][-3:])
+                close_history[tf].append(close)
+            else:
+                bar_open = prior_vah = prior_val = prior_vpoc = NAN
+                dev_vah = dev_val = dev_vpoc = NAN
+                naked_vpocs = ()
+                day_vwap = bar_delta = bar_rel_volume = NAN
+                cvd_div_long = cvd_div_short = NAN
+                recent_closes = ()
             yield Frame(day, minute, tf, high, low, close, prev, atr, day_open, prior_high,
                         prior_low, vah, val, reentry, session_ranges, *map(float, moments[minute-1]),
                         prev_move, close-float(arr[0, 0]), tf < 60 and (minute-tf)%15 == 0,
-                        tf < 60 and (minute-tf)%480 == 0, positioning, ratio, phase, funding)
+                        tf < 60 and (minute-tf)%480 == 0, positioning, ratio, phase, funding,
+                        bar_open, prior_vah, prior_val, prior_vpoc, dev_vah, dev_val, dev_vpoc,
+                        naked_vpocs, day_vwap, bar_delta, bar_rel_volume, cvd_div_long,
+                        cvd_div_short, recent_closes)
