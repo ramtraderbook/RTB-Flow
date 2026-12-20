@@ -9,9 +9,21 @@ from .engine import Config, Result
 from .liquidations import CONTEXT_FAMILY, CONTEXT_VARIANTS, PERCENTILES
 
 
+def _maker_on(config: Config) -> bool:
+    return config.entry_model == 'maker'
+
+
 def _summary(result: Result, config: Config, schema: str) -> str:
     rows = result.rows
     survivors = [row for row in rows if row['survivor']]
+    maker = _maker_on(config)
+    taker_side = (config.taker_side_bps if config.taker_side_bps is not None
+                  else config.cost_bps / 2)
+    cost_line = (f'- Cost: maker {config.maker_bps:g} bps per side, taker exit floor '
+                 f'{taker_side:g} bps per side (taker round trip {config.cost_bps:g} bps); '
+                 f'min_n={config.min_n}; BH q={config.bh_q:g}'
+                 if maker else
+                 f'- Cost: {config.cost_bps:g} bps round trip; min_n={config.min_n}; BH q={config.bh_q:g}')
     lines = [
         '# Setup Lab Summary', '',
         'Research only — not execution, approval or promotion evidence.', '',
@@ -19,7 +31,7 @@ def _summary(result: Result, config: Config, schema: str) -> str:
         f'- Holdout: {config.holdout[0]}..{config.holdout[1]} inclusive UTC',
         f'- Selected families: {", ".join(sorted(config.selected))}',
         f'- Family size (BH denominator): {len(rows)}', f'- Survivors: {len(survivors)}',
-        f'- Cost: {config.cost_bps:g} bps round trip; min_n={config.min_n}; BH q={config.bh_q:g}',
+        cost_line,
         f'- Day-block bootstrap: resamples={config.resamples}; seed={config.seed}',
         f'- Funding schema: {schema}', '', '## Coverage and skipped inputs', '',
     ]
@@ -97,7 +109,79 @@ def _summary(result: Result, config: Config, schema: str) -> str:
     context_rows = [row for row in rows if row['family'] == CONTEXT_FAMILY]
     if context_rows:
         lines.extend(_context_dimension_summary(context_rows))
+    if maker:
+        lines.extend(_maker_summary(rows, config))
     return '\n'.join(lines) + '\n'
+
+
+def _maker_summary(rows: list[dict], config: Config) -> list[str]:
+    taker_side = (config.taker_side_bps if config.taker_side_bps is not None
+                  else config.cost_bps / 2)
+    lines = [
+        '', '## Maker entry model', '',
+        '- Entry model: maker',
+        f'- maker_offset_bps: {config.maker_offset_bps:g}',
+        f'- maker_timeout_minutes: {config.maker_timeout_minutes}',
+        f'- maker_fill_rule: {config.maker_fill_rule}',
+        f'- maker_bps: {config.maker_bps:g} (per side)',
+        f'- tp_maker: {config.tp_maker}',
+        f'- Taker exit cost: {config.cost_bps:g} bps round trip ({taker_side:g} bps per side)',
+        '- Costs: maker entry and (when tp_maker is True) take-profit legs use maker_bps per side; '
+        'stops, breakeven and timeout exits use taker cost.',
+        '- Fill rate = filled / (filled + missed) summed across selected grid rows. Entry improvement '
+        'is the signed bps difference between the fill price and the next 1m open reference.',
+        '',
+    ]
+
+    def stats(selected: list[dict]):
+        result = {}
+        for label in ('design', 'holdout'):
+            filled = sum(int(row[f'{label}_filled_entries']) for row in selected)
+            missed = sum(int(row[f'{label}_missed_entries']) for row in selected)
+            attempts = filled + missed
+            improvement_sum = sum(
+                (row[f'{label}_mean_entry_improvement_bps'] or 0.) *
+                int(row[f'{label}_filled_entries']) for row in selected)
+            result[label] = (filled, missed,
+                             filled / attempts if attempts else None,
+                             improvement_sum / filled if filled else None)
+        return result
+
+    def cell_block(values):
+        filled, missed, rate, improvement = values
+        rate_text = f'{rate:.2%}' if rate is not None else ''
+        improvement_text = f'{improvement:.4f}' if improvement is not None else ''
+        return f'{filled} | {missed} | {rate_text} | {improvement_text}'
+
+    groups = sorted({(row['family'], row['setup'], row['tf_minutes'], row['side']) for row in rows})
+    lines.extend([
+        '| Hypothesis | Side | TF | Design filled entries | Design missed entries | Design fill rate | '
+        'Design entry improvement bps | Holdout filled entries | Holdout missed entries | '
+        'Holdout fill rate | Holdout entry improvement bps |',
+        '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ])
+    overall = stats(rows)
+    lines.append('| OVERALL | ALL | ALL | ' +
+                 ' | '.join(cell_block(overall[label]) for label in ('design', 'holdout')) + ' |')
+    for family, setup, tf, side in groups:
+        selected = [row for row in rows
+                    if (row['family'], row['setup'], row['tf_minutes'], row['side']) ==
+                    (family, setup, tf, side)]
+        values = stats(selected)
+        lines.append(f'| {family} / {setup} | {side} | {tf} | ' +
+                     ' | '.join(cell_block(values[label]) for label in ('design', 'holdout')) + ' |')
+    rate = {label: (f'{overall[label][2]:.2%}' if overall[label][2] is not None else '')
+            for label in ('design', 'holdout')}
+    improvement = {label: (f'{overall[label][3]:.4f}' if overall[label][3] is not None else '')
+                   for label in ('design', 'holdout')}
+    lines.extend([
+        '',
+        f'- Overall missed entries: design={overall["design"][1]}, holdout={overall["holdout"][1]}',
+        f'- Overall fill rate: design={rate["design"]}, holdout={rate["holdout"]}',
+        f'- Overall mean entry improvement bps: design={improvement["design"]}, '
+        f'holdout={improvement["holdout"]}',
+    ])
+    return lines
 
 
 def _context_dimension_summary(rows: list[dict]) -> list[str]:

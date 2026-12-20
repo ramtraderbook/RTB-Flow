@@ -34,6 +34,10 @@ D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/setup_lab.py \
   --out D:/RTB-Flow/results/setup_lab/liquidation_context_2025_2026 --low-priority
 ```
 
+Add `--entry-model maker` (see "Maker LIMIT execution model" below) to simulate
+passive maker entry fills instead of taking the next 1m open; the default
+`--entry-model taker` leaves every existing report byte-identical.
+
 `--help` lists the switches. Dates are inclusive UTC calendar dates; design
 must end before holdout starts. `--setups` accepts `all` or comma-separated
 family names from the table below. `--out` is a **new** directory; default
@@ -185,11 +189,12 @@ unchanged.
   improvement. Timeout exits at the last allowed 1m close. No overlap for
   the same setup/side/TF/exit config. Trades without a known exit before a
   missing bar or the end of the window are censored, not force-closed.
-- Mean gross/net returns use entry notional; costs fixed at
-  `2 × (taker-bps + slippage-bps)`, default 13 bps regardless of exit path.
-  MFE/MAE in initial R omit unknowable excursions on the terminal touch
-  bar (timeout includes its full bar). Net-R drawdown tracks the running
-  peak-to-trough drop. Profit factor is net gains divided by net losses.
+- Mean gross/net returns use entry notional; in the default taker model costs
+  are fixed at `2 × (taker-bps + slippage-bps)`, default 13 bps regardless of
+  exit path. In the opt-in maker model each leg is charged separately as
+  described below. MFE/MAE in initial R omit unknowable excursions on the
+  terminal touch bar (timeout includes its full bar). Net-R drawdown tracks the
+  running peak-to-trough drop. Profit factor is net gains divided by net losses.
 - `trades_summary.csv` includes **all** selected grid rows, even with no
   trades. It reports Wilson win-rate CIs and fixed-seed percentile CIs from
   95% day-block bootstrap (whole active UTC entry days, trade-count-weighted).
@@ -203,6 +208,54 @@ unchanged.
   positive). `SUMMARY.md` contains coverage, frozen thresholds, family size,
   survivors and the descriptive holdout top 20; that list does not promote
   a setup. Report bytes are deterministic for the same inputs/settings.
+
+## Maker LIMIT execution model (opt-in, research only)
+
+`--entry-model taker` is the default and preserves prior outputs byte-for-byte.
+`--entry-model maker` applies to all families and adds these parameters:
+`--maker-offset-bps` (default 2), `--maker-timeout-minutes` (default 5),
+`--maker-fill-rule cross|touch` (default `cross`), `--maker-bps` per side
+(default 2), and `--tp-maker` (flag).
+
+At the signal bar close a passive LIMIT is placed at the reference close ×
+`(1 − offset_bps/10000)` for LONG or × `(1 + offset_bps/10000)` for SHORT,
+rounded passively to the 0.1 price increment (floor for LONG, ceiling for
+SHORT). It fills only in a later 1m bar within the timeout whose low (LONG) or
+high (SHORT) trades strictly beyond the limit under `cross`, or reaches it
+under `touch`; the fill price is always the limit price. If no bar fills it by
+the timeout, the trade is missed and counted. A resting order occupies its
+timeout window for non-overlap, and exits/timeouts are measured from the fill
+bar. Pessimism: if the stop level is also reached in the fill bar, the stop is
+assumed to hit after the fill in that same bar and takes precedence (marked
+ambiguous when the target is also touched in that bar); a target touched in
+the fill bar is never allowed to fill before the entry.
+
+With `--tp-maker`, take-profit legs (TP1 partial and final target) are also
+LIMIT orders at the target price using the same fill rule and maker cost.
+Entry legs always use `--maker-bps`; take-profit legs use `--maker-bps` when
+`--tp-maker` is set, otherwise they use taker cost and touch behavior. Stops,
+breakevens and timeouts always use taker cost. Taker exit cost per side is
+`--taker-bps + --slippage-bps` (the default round trip is 13 bps). For a
+partial trade the exit cost is weighted 50/50 between the TP1 and remainder
+legs. Net bps uses these maker-model costs; gross bps remains price-only.
+
+When maker mode is on, `trades_summary.csv` adds `entry_model` and the maker
+parameter columns (`maker_offset_bps`, `maker_timeout_minutes`,
+`maker_fill_rule`, `maker_bps`, `tp_maker`) to every row, plus per-window
+`filled_entries`, `missed_entries`, `fill_rate = filled / (filled + missed)`
+and `mean_entry_improvement_bps` for design and holdout. Entry improvement is
+the signed bps difference of the fill price against the next 1m open
+reference (`side × (next_open − fill) / next_open × 10000`). `SUMMARY.md` adds a
+"Maker entry model" section with the parameters, overall missed entries, fill
+rate and mean entry improvement, and the same figures per
+family/setup/TF/side hypothesis summed across the selected exit grid. The
+parameters are omitted from taker-mode reports so default output is unchanged.
+
+Maker LIMIT fills are still an OHLC approximation: a 1m bar cannot resolve
+queue position, partial fills, order priority, adverse selection or the true
+intrabar path. `cross` vs `touch` only bounds the optimism of the fill
+condition. These results are research evidence, not an executable edge or a
+promotion path.
 
 Minute OHLC cannot resolve the true tick sequence, queue position or adverse
 selection. The profile is not a tick-volume profile, position data are
