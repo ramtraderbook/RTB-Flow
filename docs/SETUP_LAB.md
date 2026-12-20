@@ -15,7 +15,7 @@ D:/RTB-Flow/.venv-nautilus/Scripts/python.exe scripts/research/setup_lab.py \
   --low-priority --min-free-ram-gb 15 --max-rss-gb 4
 ```
 
-To run only the liquidation family on the full research split (use a new
+To run only a liquidation family on the full research split (use a new
 output directory each time):
 
 ```bash
@@ -25,6 +25,13 @@ D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/setup_lab.py \
   --design-from 2025-06-28 --design-to 2026-06-30 \
   --holdout-from 2026-07-01 --holdout-to 2026-12-13 \
   --out D:/RTB-Flow/results/setup_lab/liquidation_cascade_2025_2026 --low-priority
+
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/setup_lab.py \
+  --setups liquidation_context --data-dir D:/RTB-Flow/data \
+  --extra-klines-dir D:/RTB-Flow/results/research_data/btcusdt/klines_1m \
+  --design-from 2025-06-28 --design-to 2026-06-30 \
+  --holdout-from 2026-07-01 --holdout-to 2026-12-13 \
+  --out D:/RTB-Flow/results/setup_lab/liquidation_context_2025_2026 --low-priority
 ```
 
 `--help` lists the switches. Dates are inclusive UTC calendar dates; design
@@ -47,7 +54,7 @@ Under `--data-dir` (default `data`), read only:
 | `oi_history/YYYY-MM-DD.parquet` | 5m `timestamp` (ms), `sum_open_interest`, `sum_open_interest_value` |
 | `net_positions/YYYY-MM-DD.parquet` | 5m `timestamp` (ms), `longAccount`, `shortAccount`, `longShortRatio` |
 | `funding_rate/funding_rates.json` | Object with `schema_version`, `symbol`, `source_url`, `retrieved_at_utc`, and `rows`: `[timestamp_ms, rate]` pairs. Rates are fractions; the observed schema version is `1.0`. |
-| `liquidations/YYYY-MM-DD.parquet` | Read only for `liquidation_cascade`: `timestamp` (ms), `price`, `quantity`, `side` (forceOrder `SELL` = long liquidated; `BUY` = short liquidated). |
+| `liquidations/YYYY-MM-DD.parquet` | Read only for `liquidation_cascade` and `liquidation_context`: `timestamp` (ms), `price`, `quantity`, `side` (forceOrder `SELL` = long liquidated; `BUY` = short liquidated). |
 
 `--extra-klines-dir` points directly to optional daily 1m files of the same
 schema; valid primary slots always win. Missing, invalid and duplicate
@@ -89,6 +96,7 @@ Direction is mirrored unless a specific quadrant fixes the side.
 | `funding_extreme` | Within the 1h before/after a settlement, trade against the latest known extreme funding (design top/bottom decile; before settlement, use the previous published rate). Funding is a signal input, not a modeled cash transfer. |
 | `ratio_extreme` | Trade against a top design decile of long/short account ratio; trade long on its bottom decile. |
 | `liquidation_cascade` | Sum recorded `price × quantity` over the last 5/15/60 complete minutes, separately for `SELL` and `BUY`. A cascade starts strictly above a frozen design p95/p99/p99.5 (CSV suffix `p95`/`p99`/`p99_5`). Fade goes long after `SELL` and short after `BUY`; continuation does the opposite. |
+| `liquidation_context` | Same causal 5/15/60-minute forceOrder cascades, filtered by design-frozen relative intensity (notional / traded quote volume), forced-flow price displacement in ATR, and event context (24h trend, session VWAP side/distance, OI change). Enters either next bar or after exhaustion (1 or 3 below-median minutes, 30-minute cap). 13 predeclared variant combinations; see below. |
 
 Design thresholds (including spike center/scale) are computed on the whole
 design window and frozen before holdout. Design results are in-sample, not a
@@ -107,6 +115,61 @@ completed UTC-aligned ATR bar for their horizon, and enter at the next 1m
 open. No price-displacement filter is applied. The two hypotheses at three
 percentile levels share the exit simulator and contribute 2,592 rows to the
 selected BH grid.
+
+### Liquidation context family
+
+`liquidation_context` reuses the same causal rolling forceOrder windows and
+burst cooldown, with independent cooldown state per trigger (raw p99,
+relative-intensity p95/p99). Its frozen grid has 13 predeclared variants
+(`fade`/`continuation` × `next`/`exh1`/`exh3` × trigger × displacement ×
+filter), so 13 × 3 TFs × 2 sides × 72 exit configs = 5,616 hypothesis rows.
+The 13 variants are `fade_next_ratio99_d1_none`,
+`fade_exh1_ratio99_d1_none`, `fade_exh3_ratio99_d1_none`,
+`fade_exh1_raw99_d1_none`, `fade_exh1_ratio95_d1_none`,
+`fade_exh1_ratio99_d2_none`, `fade_exh1_ratio99_d1_trend`,
+`fade_exh1_ratio99_d1_vwap`, `fade_exh1_ratio99_d1_vwapdist`,
+`fade_exh1_ratio99_d1_oi`, `fade_exh1_ratio99_d2_oi`,
+`continuation_exh1_ratio99_d1_none` and
+`continuation_exh1_ratio99_d1_trend`.
+All thresholds are fitted or predeclared on the design window only:
+
+- **Trigger.** `raw99` uses the design p99 of raw rolling notional.
+  `ratio95`/`ratio99` use the design p95/p99 of rolling notional divided by
+the rolling quote volume of the same complete 1m bars window. Any missing
+1m bar or missing design liquidation day invalidates that window (unknown,
+never zero). Known zero-liquidation windows count in calibration.
+- **Forced-flow displacement.** Open of the first window minute to close of
+the last window minute, divided by the most recent aligned ATR at or before
+the event close, signed in the forced-flow direction (`SELL` = long
+liquidations expect a fall; `BUY` = short liquidations expect a rise).
+Thresholds are design-fixed at ≥1 or ≥2 ATR.
+- **Context filters.** `trend` requires the trailing 24h close-to-close
+return to oppose the forced-flow direction; `vwap` requires price on the
+forced-flow side of the current UTC session VWAP; `vwapdist` requires
+absolute distance from session VWAP ≥1 ATR; `oi` requires fractional OI
+change over the cascade window <0 (deleveraging) using only OI samples
+known by the event close. If any required OI sample is missing, the OI
+filter yields no event and increments `liquidation_context_oi_unknown`.
+- **Entry.** `next` is the control entering at the next 1m open. `exh1` and
+`exh3` enter on the first 1m close strictly after the cascade where
+per-minute liquidation notional on that side falls below its design median
+for 1 or 3 consecutive minutes, respectively. Because recorded minutes are
+mostly zero, the design
+median is calibrated on positive per-minute notionals (known active design
+minutes); observed zero minutes count as exhausted below that median. The
+wait is capped at 30 minutes after the cascade close; unresolved events are
+dropped and counted (`..._max_wait`). Crossing
+UTC midnight uses the next day's liquidation file when available and the
+next day is inside the same research window; missing data is unknown and
+dropped, never treated as zero. Entry ATR remains the most recent aligned
+ATR at the cascade close.
+
+`SUMMARY.md` also includes trade-count weighted per-dimension summaries
+across the family grid (mode, entry, trigger, displacement filter, TF and
+side) with gross/net design and holdout figures, so concentration is
+visible beyond survivors; these tables are descriptive, not a gate. When
+neither liquidation family is selected, existing family reports are
+unchanged.
 
 ## Execution and reports
 

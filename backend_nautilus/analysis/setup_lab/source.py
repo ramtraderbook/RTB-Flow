@@ -49,13 +49,15 @@ def _price_rows(path: Path, day: date) -> np.ndarray:
         return ((l > 0) & (l <= np.minimum(o, c)) & (h >= np.maximum(o, c)) &
                 (volume >= 0) & (quote_volume >= 0) & (close_time == start+(slots+1)*MINUTE_MS-1))
 
-    return _slots(path, ('open_time', *OHLCV, 'close_time', 'quote_volume'), start, MINUTE_MS,
-                  MINUTES, valid)[:, :5].copy()
+    rows = _slots(path, ('open_time', *OHLCV, 'close_time', 'quote_volume'), start, MINUTE_MS,
+                  MINUTES, valid)
+    return rows[:, [0, 1, 2, 3, 4, 6]].copy()
 
 
 @dataclass(frozen=True, slots=True)
 class MarketDay:
     bars: np.ndarray
+    quote_volume: np.ndarray
     oi: np.ndarray
     ratio: np.ndarray
     extra_minutes: int
@@ -119,12 +121,15 @@ class MarketSource:
     def _load_day(self, day: date) -> MarketDay:
         filename = f'{day}.parquet'
         start = start_ms(day)
-        bars = _price_rows(self.root / 'klines_1m' / filename, day)
+        rows = _price_rows(self.root / 'klines_1m' / filename, day)
+        bars = rows[:, :5].copy()
+        quote_volume = rows[:, 5].copy()
         filled = 0
         if self.extra is not None and not np.isfinite(bars[:, 0]).all():
             extra = _price_rows(self.extra / filename, day)
             use = ~np.isfinite(bars[:, 0]) & np.isfinite(extra[:, 0])
-            bars[use] = extra[use]
+            bars[use] = extra[use, :5]
+            quote_volume[use] = extra[use, 5]
             filled = int(use.sum())
         oi = _slots(self.root/'oi_history'/filename,
                     ('timestamp','sum_open_interest','sum_open_interest_value'),
@@ -133,4 +138,4 @@ class MarketSource:
                        ('timestamp','longAccount','shortAccount','longShortRatio'),
                        start, 5*MINUTE_MS, MINUTES//5,
                        lambda a, _: ((a[:, :2] >= 0) & (a[:, :2] <= 1)).all(axis=1) & (a[:, 2] > 0))[:, 2]
-        return MarketDay(bars, oi, ratio, filled)
+        return MarketDay(bars, quote_volume, oi, ratio, filled)

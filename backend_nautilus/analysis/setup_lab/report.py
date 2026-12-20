@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .engine import Config, Result
-from .liquidations import PERCENTILES
+from .liquidations import CONTEXT_FAMILY, CONTEXT_VARIANTS, PERCENTILES
 
 
 def _summary(result: Result, config: Config, schema: str) -> str:
@@ -67,6 +67,25 @@ def _summary(result: Result, config: Config, schema: str) -> str:
             levels = ' | '.join(f'{v:.12g}' for v in threshold.levels)
             lines.append(f'| {tf} | {side} | {threshold.n} | {levels} |')
         lines.append('')
+    if fit.context is not None:
+        context = fit.context
+        lines.extend(['Liquidation context raw notional p99 thresholds (USDT):', '',
+                      '| Minutes | Force order side | Known design windows | Raw p99 |',
+                      '|---:|---|---:|---:|',
+                      *[f'| {tf} | {side} | {context.raw_p99[tf, side][0]} | '
+                        f'{context.raw_p99[tf, side][1]:.12g} |'
+                        for tf, side in sorted(context.raw_p99)], ''
+                      ])
+        lines.extend(['Liquidation context relative-intensity thresholds:', '',
+                      '| Minutes | Force order side | Valid design windows | Ratio p95 | Ratio p99 |',
+                      '|---:|---|---:|---:|---:|',
+                      *[f'| {tf} | {side} | {n} | {p95:.12g} | {p99:.12g} |'
+                        for (tf, side), (n, p95, p99) in sorted(context.ratio.items())], ''])
+        lines.extend(['Liquidation notional per-minute medians (USDT):', '',
+                      '| Force order side | Active design minutes | Median |',
+                      '|---|---:|---:|',
+                      *[f'| {side} | {n} | {median:.12g} |'
+                        for side, (n, median) in sorted(context.median.items())], ''])
     lines.extend(['## Survivors', ''])
     if not survivors:
         lines.append('No survivors.')
@@ -75,7 +94,47 @@ def _summary(result: Result, config: Config, schema: str) -> str:
     lines.extend(['', '## Top 20 by holdout mean net bps (descriptive, not a selection gate)', ''])
     ranked = sorted((row for row in rows if row['holdout_n']), key=lambda row: -row['holdout_mean_net_bps'])
     lines.extend(_table(ranked[:20]) if ranked else ['No scored holdout trades.'])
+    context_rows = [row for row in rows if row['family'] == CONTEXT_FAMILY]
+    if context_rows:
+        lines.extend(_context_dimension_summary(context_rows))
     return '\n'.join(lines) + '\n'
+
+
+def _context_dimension_summary(rows: list[dict]) -> list[str]:
+    specs = {variant.name: variant for variant in CONTEXT_VARIANTS}
+    dimensions = (
+        ('mode', ('fade', 'continuation'), lambda row: specs[row['setup']].mode),
+        ('entry', ('next', 'exh1', 'exh3'), lambda row: specs[row['setup']].entry),
+        ('trigger', ('ratio99', 'ratio95', 'raw99'), lambda row: specs[row['setup']].trigger),
+        ('displacement', ('d1', 'd2'), lambda row: f'd{specs[row["setup"]].displacement:g}'),
+        ('filter', ('none', 'trend', 'vwap', 'vwapdist', 'oi'), lambda row: specs[row['setup']].context),
+        ('tf_minutes', ('5', '15', '60'), lambda row: str(row['tf_minutes'])),
+        ('side', ('LONG', 'SHORT'), lambda row: row['side']),
+    )
+    lines = ['', '## Liquidation context dimension summaries', '',
+             'Trade-count weighted across the family exit grid; descriptive only.', '',
+             '| Dimension | Value | Design rows | Design N | Design gross bps | Design net bps | ' +
+             'Holdout N | Holdout gross bps | Holdout net bps |',
+             '|---|---|---:|---:|---:|---:|---:|---:|---:|']
+    for name, values, extract in dimensions:
+        for value in values:
+            selected = [row for row in rows if extract(row) == value]
+            if not selected:
+                continue
+            cells = []
+            for label in ('design', 'holdout'):
+                n = sum(int(row[f'{label}_n']) for row in selected)
+                gross = sum((row[f'{label}_mean_gross_bps'] or 0.) * int(row[f'{label}_n'])
+                            for row in selected)
+                net = sum((row[f'{label}_mean_net_bps'] or 0.) * int(row[f'{label}_n'])
+                          for row in selected)
+                cells.append((n, gross/n if n else None, net/n if n else None))
+            dn, dg, dnet = cells[0]
+            hn, hg, hnet = cells[1]
+            fmt = lambda v: f'{v:.4f}' if v is not None else ''
+            lines.append(f'| {name} | {value} | {len(selected)} | {dn} | {fmt(dg)} | {fmt(dnet)} | '
+                         f'{hn} | {fmt(hg)} | {fmt(hnet)} |')
+    return lines
 
 
 def _table(rows):
