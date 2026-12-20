@@ -14,13 +14,14 @@ Research-only extension of Setup Lab to test causal daily Volume Profile levels 
 
 ## Tasks
 
-- T1. S2, S4: implement causal level/feature inputs in Setup Lab (profiles, developing profile, naked VPOC bookkeeping, taker_buy_volume/delta/CVD, relative volume, daily VWAP) with optional unknown-preserving source column loading.
-- T2. S3, S5: add predeclared `vp_levels` family events/variants/grid and structural targets using the existing exit simulator; keep family size bounded ~6,000 rows and existing families unchanged.
-- T3. S4, S5: add predeclared confirmation filter variants and none control, unknown counters, design-only thresholds/costs/maker compatibility.
-- T4. S6: add per-dimension gross/net summaries to SUMMARY.md for vp_levels only.
-- T5. S7: parent runs full design/holdout commands (taker + maker) on real data; worker provides exact commands and smoke runtime/RAM estimate.
-- T6. S7: parent validation of differential existing-family outputs (prior_breakout, value_area), reports, docs and tests.
+- T1. DONE (d3240a0a). S2, S4: implement causal level/feature inputs in Setup Lab (profiles, developing profile, naked VPOC bookkeeping, taker_buy_volume/delta/CVD, relative volume, daily VWAP) with optional unknown-preserving source column loading.
+- T2. DONE (d3240a0a). S3, S5: add predeclared `vp_levels` family events/variants/grid and structural targets using the existing exit simulator; keep family size bounded ~6,000 rows and existing families unchanged.
+- T3. DONE (d3240a0a). S4, S5: add predeclared confirmation filter variants and none control, unknown counters, design-only thresholds/costs/maker compatibility.
+- T4. DONE (d3240a0a). S6: add per-dimension gross/net summaries to SUMMARY.md for vp_levels only.
+- T5. DONE. S7: parent runs full design/holdout commands (taker + maker) on real data; worker provides exact commands and smoke runtime/RAM estimate.
+- T6. DROPPED (nothing survived). S7: parent validation of differential existing-family outputs (prior_breakout, value_area), reports, docs and tests.
 
 ## Log
 
 - L1. Owner: request quoted in S1; approval quoted in S1; timeframes 5m/15m/1h approved.
+- L2. Resultados (design 2020-01-01..2023-12-31, holdout 2024-01-01..2026-12-13, 6,048 hipótesis, 5m/15m/1h, LONG/SHORT): taker 13 bps RT → 0 sobrevivientes; maker cross (fills realistas) → 0 sobrevivientes. Gross trade-weighted por setup dentro de −2..+2 bps en holdout para todos los setups (mejor reject_prior_va_vwap_conf +2.0 taker / +1.4 maker; accept_prior_va_n1 +2.4 design / +1.0 holdout); net holdout −11..−15 bps taker y −7..−11 bps maker. Por timeframe y lado, gross holdout entre −2.4..+0.5 bps. Filas significativas BH en design: 4,374 taker y 3,557 maker, todas significativamente negativas tras costos (ninguna positiva). Filas con net positivo en ambas ventanas: 2/5,404 taker, 36/5,358 maker (nivel de azar). Conclusión: los niveles de volumen profile diario (VAH/VAL/VPOC previo y en desarrollo, naked VPOC), con VWAP, delta, divergencia CVD y volumen relativo como confirmaciones, no muestran edge operable en BTCUSDT 2020–2026 en 5m–1h. Outputs: D:/RTB-Flow/results/setup_lab/vp_levels_2020_2026_taker y _maker_cross.
