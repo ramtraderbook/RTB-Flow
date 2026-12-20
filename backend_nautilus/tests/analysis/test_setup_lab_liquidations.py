@@ -75,6 +75,8 @@ def test_cli_liquidations_freeze_design_and_trade_both_hypotheses(tmp_path):
     for name in ('SUMMARY.md', 'trades_summary.csv'):
         assert (tmp_path/'first'/name).read_bytes() == (tmp_path/'repeat'/name).read_bytes()
     summary = (tmp_path/'first'/'SUMMARY.md').read_text(encoding='utf-8')
+    assert 'Liquidation context' not in summary
+    assert 'liquidation_context' not in summary
     assert summary.count('liquidation files: 1/2 UTC days (1 missing)') == 2
     assert f'liquidation missing UTC days: {DAY-timedelta(days=1)}' in summary
     assert f'liquidation missing UTC days: {holdout+timedelta(days=1)}' in summary

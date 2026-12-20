@@ -9,7 +9,10 @@ from typing import Iterable, Iterator
 import numpy as np
 
 from .features import Frame, SESSIONS, TFS, NAN
-from .liquidations import CascadeThreshold, FAMILY as LIQUIDATION_FAMILY, HYPOTHESES, PERCENTILES
+from .liquidations import (
+    CascadeThreshold, CONTEXT_FAMILY, CONTEXT_VARIANTS, ContextThresholds,
+    FAMILY as LIQUIDATION_FAMILY, HYPOTHESES, PERCENTILES,
+)
 
 _RANGES = tuple(f'{name}_{width}' for name, _ in SESSIONS for width in (30,60))
 _QUADRANTS = tuple(f'{hours}h_price_{price}_oi_{oi}' for hours in (1,4)
@@ -27,6 +30,7 @@ FAMILIES = {
     'funding_extreme': ('pre','post'),
     'ratio_extreme': ('decile',),
     LIQUIDATION_FAMILY: tuple(f'{mode}_{tail}' for mode in HYPOTHESES for tail, _ in PERCENTILES),
+    CONTEXT_FAMILY: tuple(variant.name for variant in CONTEXT_VARIANTS),
 }
 _CLOCKS = {'quarter_hour', 'funding_clock'}
 
@@ -57,6 +61,7 @@ class Thresholds:
     ratio: dict[int, tuple[float,float]]
     funding: tuple[float,float]
     cascades: dict[tuple[int, str], CascadeThreshold] = field(default_factory=dict)
+    context: ContextThresholds | None = None
 
 
 def _tails(values, probability):

@@ -10,11 +10,16 @@ from typing import Callable
 
 import numpy as np
 
-from .features import DAY, TFS, iter_features
-from .liquidations import CascadeEvents, FAMILY as LIQUIDATION_FAMILY, fit_cascades, rolling_notionals
+from .features import DAY, TFS, iter_features, session_moments
+from .liquidations import (
+    CascadeEvents, CONTEXT_FAMILY, CONTEXT_VARIANTS, ContextEvents,
+    EXHAUSTION_MAX_WAIT, VWAP_DISTANCE_ATR, context_displacement, context_oi_change,
+    context_trend_return, context_vwap_features, exhaustion_entry, fit_cascades, fit_context,
+    rolling_notionals, rolling_quote_volumes, FAMILY as LIQUIDATION_FAMILY,
+)
 from .setups import Key, Thresholds, fit_thresholds, keys, signals
 from .simulation import PositionBook, exit_grid
-from .source import MarketSource, MINUTES, MINUTE_MS, start_ms
+from .source import LIQUIDATION_SIDES, MarketSource, MINUTES, MINUTE_MS, start_ms
 from .statistics import TradeStats, adjust_pvalues, is_survivor
 
 
@@ -51,7 +56,10 @@ def _window(source, config, window, variants, thresholds, check):
     missing = Counter()
     coverage = {}
     cascade_events = CascadeEvents(thresholds.cascades) if LIQUIDATION_FAMILY in config.selected else None
+    context_events = ContextEvents(thresholds.context) if CONTEXT_FAMILY in config.selected else None
     previous_liquidations = None
+    previous_quotes = None
+    context_pending = []
     liquidation_gaps = []
     previous_atr = dict.fromkeys(TFS, math.nan)
 
@@ -78,25 +86,113 @@ def _window(source, config, window, variants, thresholds, check):
                 missing[f'incomplete_{f.tf}m'] += 1
             for key, target in signals(f, thresholds, config.selected, missing):
                 consume(key, target, f.minute, f.atr, bars, offset)
-            if cascade_events is not None:
+            if cascade_events is not None or context_events is not None:
                 atr_at_close[f.tf, f.minute] = f.atr
-        if cascade_events is not None:
+        if cascade_events is not None or context_events is not None:
             current = source.liquidations(day)
+            rolling = None
             if current is None:
                 liquidation_gaps.append(day)
             else:
                 rolling = rolling_notionals(previous_liquidations, current)
-                for event in cascade_events.day(rolling, offset):
+                if cascade_events is not None:
+                    for event in cascade_events.day(rolling, offset):
+                        check()
+                        if not math.isfinite(market.bars[event.minute-1, 3]):
+                            missing[f'{LIQUIDATION_FAMILY}_close'] += 1
+                            continue
+                        # Use only the most recent aligned ATR at or before this 1m close.
+                        atr = atr_at_close[event.tf, event.minute // event.tf * event.tf]
+                        for mode, side in (('fade', event.fade_side), ('continuation', -event.fade_side)):
+                            key = Key(LIQUIDATION_FAMILY, f'{mode}_{event.percentile}', event.tf, side)
+                            consume(key, None, event.minute, atr, bars, offset)
+            context_entries = []
+            if current is not None and context_events is not None:
+                quotes = rolling_quote_volumes(previous_quotes, market.quote_volume)
+                previous_market = source.day(day - DAY)
+                moments, _ = session_moments(market.bars)
+                next_day_liq = source.liquidations(day + DAY) if day < window[1] else None
+                for event in context_events.day(rolling, quotes, offset):
                     check()
                     if not math.isfinite(market.bars[event.minute-1, 3]):
-                        missing[f'{LIQUIDATION_FAMILY}_close'] += 1
+                        missing[f'{CONTEXT_FAMILY}_close'] += 1
                         continue
-                    # Use only the most recent aligned ATR at or before this 1m close.
                     atr = atr_at_close[event.tf, event.minute // event.tf * event.tf]
-                    for mode, side in (('fade', event.fade_side), ('continuation', -event.fade_side)):
-                        key = Key(LIQUIDATION_FAMILY, f'{mode}_{event.percentile}', event.tf, side)
-                        consume(key, None, event.minute, atr, bars, offset)
+                    forced = event.forced_dir
+                    displacement = context_displacement(previous_market.bars, market.bars, event.minute,
+                                                        event.tf, atr, forced)
+                    trend_return = context_trend_return(previous_market.bars, market.bars, event.minute)
+                    vwap, _, vwap_distance = context_vwap_features(moments, market.bars, event.minute, atr)
+                    oi_change = context_oi_change(previous_market.oi, market.oi, event.minute, event.tf)
+                    close = float(market.bars[event.minute-1, 3])
+                    side_name = 'SELL' if forced == -1 else 'BUY'
+                    side_col = LIQUIDATION_SIDES.index(side_name)
+                    next_series = (next_day_liq[:, side_col] if next_day_liq is not None else None)
+                    median = thresholds.context.median[side_name][1]
+                    entry_cache = {}
+                    for variant in CONTEXT_VARIANTS:
+                        if variant.trigger != event.trigger:
+                            continue
+                        if not math.isfinite(displacement):
+                            missing[f'{CONTEXT_FAMILY}_displacement_missing'] += 1
+                            continue
+                        if displacement < variant.displacement:
+                            continue
+                        ok = True
+                        if variant.context == 'trend':
+                            if not math.isfinite(trend_return) or trend_return == 0:
+                                missing[f'{CONTEXT_FAMILY}_trend_missing'] += 1
+                                continue
+                            ok = (1 if trend_return > 0 else -1) == -forced
+                        elif variant.context == 'vwap':
+                            if not (math.isfinite(vwap) and math.isfinite(close)):
+                                missing[f'{CONTEXT_FAMILY}_vwap_missing'] += 1
+                                continue
+                            ok = (close - vwap) * forced > 0
+                        elif variant.context == 'vwapdist':
+                            if not math.isfinite(vwap_distance):
+                                missing[f'{CONTEXT_FAMILY}_vwap_missing'] += 1
+                                continue
+                            ok = vwap_distance >= VWAP_DISTANCE_ATR
+                        elif variant.context == 'oi':
+                            if not math.isfinite(oi_change):
+                                missing[f'{CONTEXT_FAMILY}_oi_unknown'] += 1
+                                continue
+                            ok = oi_change < 0
+                        if not ok:
+                            continue
+                        trade_side = -forced if variant.mode == 'fade' else forced
+                        key = Key(CONTEXT_FAMILY, variant.name, event.tf, trade_side)
+                        if variant.entry == 'next':
+                            entry_minute = event.minute
+                        else:
+                            k = int(variant.entry[3:])
+                            if k not in entry_cache:
+                                entry_cache[k] = exhaustion_entry(
+                                    current[:, side_col], next_series, event.minute, k, median,
+                                    max_wait=EXHAUSTION_MAX_WAIT,
+                                    close_known=lambda candidate: (
+                                        candidate - 1 < len(bars) and
+                                        math.isfinite(bars[candidate - 1, 3])))
+                            entry_minute, reason = entry_cache[k]
+                            if entry_minute is None:
+                                missing[f'{CONTEXT_FAMILY}_{variant.entry}_{reason}'] += 1
+                                continue
+                        context_entries.append((offset + entry_minute, key, atr))
+            if context_events is not None:
+                available = list(context_pending)
+                deferred = []
+                for item in context_entries:
+                    if item[0] >= offset + MINUTES and day < window[1]:
+                        deferred.append(item)
+                    else:
+                        available.append(item)
+                for abs_entry, key, atr in sorted(
+                        available, key=lambda item: (item[0], item[1].variant, item[1].tf, item[1].side)):
+                    consume(key, None, abs_entry - offset, atr, bars, offset)
+                context_pending = deferred
             previous_liquidations = current
+            previous_quotes = market.quote_volume
             previous_atr = {tf: atr_at_close[tf, MINUTES] for tf in TFS}
     result = {}
     for key, book in books.items():
@@ -130,6 +226,8 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
     thresholds = fit_thresholds(iter_features(source, *config.design, safety_check=safety_check) if needs_fit else ())
     if LIQUIDATION_FAMILY in config.selected:
         thresholds = replace(thresholds, cascades=fit_cascades(source, *config.design, safety_check=safety_check))
+    if CONTEXT_FAMILY in config.selected:
+        thresholds = replace(thresholds, context=fit_context(source, *config.design, safety_check=safety_check))
     design, md, cd, ld = _window(source, config, config.design, variants, thresholds, safety_check)
     holdout, mh, ch, lh = _window(source, config, config.holdout, variants, thresholds, safety_check)
     adjusted = adjust_pvalues([row['p'] for row in design.values()], config.bh_q)
@@ -153,5 +251,6 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
                          robustness=robust/len(grid_neighbors),
                          **{f'{label}_{k}':v for label, metrics in [('design',d),('holdout',h)]
                             for k,v in metrics.items()}))
-    gaps = {'design': ld, 'holdout': lh} if LIQUIDATION_FAMILY in config.selected else {}
+    gaps = ({'design': ld, 'holdout': lh}
+            if LIQUIDATION_FAMILY in config.selected or CONTEXT_FAMILY in config.selected else {})
     return Result(rows, {'design':cd, 'holdout':ch}, {'design':md, 'holdout':mh}, thresholds, gaps)

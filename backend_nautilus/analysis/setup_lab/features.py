@@ -124,8 +124,8 @@ def _ohlc(bars: np.ndarray, tf: int) -> tuple[np.ndarray, ...]:
             bars[tf-1::tf, 3])
 
 
-def _session_features(bars):
-    """VWAP moments and opening ranges for the active UTC session."""
+def session_moments(bars):
+    """VWAP moments and opening ranges for the active UTC sessions."""
     moments = np.full((MINUTES, 2), np.nan)
     ranges = {}
     for idx, (name, start) in enumerate(SESSIONS):
@@ -168,7 +168,7 @@ def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: Ma
     good_oi = np.r_[0, np.cumsum(np.isfinite(oi))]
     prior_high, prior_low = float(previous.bars[:, 1].max()), float(previous.bars[:, 2].min())
     vah, val = value_area(previous.bars)
-    moments, ranges = _session_features(market.bars)
+    moments, ranges = session_moments(market.bars)
     day_open = float(market.bars[0, 0])
     seen_reentry = set()
     stamp = start_ms(day)
