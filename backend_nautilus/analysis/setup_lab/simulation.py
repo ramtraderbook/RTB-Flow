@@ -17,6 +17,7 @@ class ExitConfig:
     target_r: float
     timeout_minutes: int
     partial: bool
+    management: str = 'grid'
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +49,26 @@ def exit_grid(tf: int) -> tuple[ExitConfig, ...]:
     hours = (1, 2, 6) if tf == 5 else (2, 6, 12)
     return tuple(ExitConfig(s, t, 60*h, p) for s, t, h, p in product(
         (1., 1.5, 2.), (1., 1.5, 2., 3.), hours, (False, True)))
+
+
+def mp_exit_grid(tf: int) -> tuple[ExitConfig, ...]:
+    """Predeclared 12-config management/ATR subset for the Market Profile family."""
+    hours = (1, 2, 6) if tf == 5 else (2, 6, 12)
+    mid_h, long_h = hours[1], hours[2]
+    return (
+        ExitConfig(1., 1.5, 60*mid_h, False, 'atr'),
+        ExitConfig(1., 2.5, 60*mid_h, False, 'atr'),
+        ExitConfig(1.5, 2., 60*long_h, False, 'atr'),
+        ExitConfig(1., 2., 60*mid_h, True, 'atr'),
+        ExitConfig(1., 1., 60*mid_h, False, 'structural'),
+        ExitConfig(1.5, 1., 60*mid_h, False, 'structural'),
+        ExitConfig(1., 2., 60*mid_h, False, 'invalidation'),
+        ExitConfig(1.5, 2., 60*mid_h, False, 'invalidation'),
+        ExitConfig(1., 2.5, 60*mid_h, False, 'trail_1r'),
+        ExitConfig(1., 3., 60*long_h, False, 'trail_1r'),
+        ExitConfig(1., 2., 480, False, 'session_close'),
+        ExitConfig(1.5, 1.5, 480, False, 'session_close'),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +103,10 @@ class _Path:
         self._remainders: dict[int, tuple[int, np.ndarray]] = {}
 
     def run(self, atr: float, cfg: ExitConfig, cost: float, cap: float | None,
-            maker: MakerConfig | None = None) -> tuple[Trade | None, str]:
+            maker: MakerConfig | None = None,
+            trigger_level: float | None = None) -> tuple[Trade | None, str]:
+        if cfg.management in ('invalidation', 'trail_1r', 'session_close'):
+            return self._run_managed(atr, cfg, cost, maker, trigger_level)
         if maker is not None:
             return self._run_maker(atr, cfg, cap, maker)
         n = len(self.bars)
@@ -90,8 +114,12 @@ class _Path:
         risk = atr * cfg.stop_atr
         stop_level = origin - risk
         target_level = origin + risk * cfg.target_r
-        if cap is not None:
-            structural_target = self.side * cap
+        effective_cap = None if cfg.management == 'atr' else cap
+        if cfg.management == 'structural' and (
+                cap is None or not math.isfinite(cap)):
+            return None, 'invalid_levels'
+        if effective_cap is not None:
+            structural_target = self.side * effective_cap
             if structural_target < target_level:
                 return None, 'invalid_levels'
             target_level = structural_target
@@ -152,6 +180,109 @@ class _Path:
                       net*self.entry / (10_000*risk), mfe/risk, mae/risk)
         return trade, ''
 
+    def _run_managed(self, atr: float, cfg: ExitConfig, cost_bps: float,
+                     maker: MakerConfig | None,
+                     trigger_level: float | None) -> tuple[Trade | None, str]:
+        """Causal 1m OHLC scan for invalidation, trailing and session-close exits."""
+        n = len(self.bars)
+        origin = self.side * self.entry
+        risk = atr * cfg.stop_atr
+        stop_level = origin - risk
+        target_level = origin + risk * cfg.target_r
+        if target_level <= origin or stop_level * self.side <= 0 or target_level * self.side <= 0:
+            return None, 'invalid_levels'
+        if cfg.management == 'invalidation':
+            if trigger_level is None or not math.isfinite(trigger_level):
+                return None, 'invalid_levels'
+        elif trigger_level is None:
+            trigger_level = math.nan
+        if cfg.management == 'session_close':
+            if self.start < 480:
+                session_end = 480
+            elif self.start < 780:
+                session_end = 780
+            elif self.start < 1260:
+                session_end = 1260
+            else:
+                session_end = 1440
+            limit = session_end - 1 - self.start
+        else:
+            limit = cfg.timeout_minutes - 1
+        if limit < 0:
+            return None, 'window_end'
+        target_start = 1 if maker is not None else 0
+        trail_active = False
+        trail_level = stop_level
+        best_fav = -math.inf
+        trigger_side = self.side * trigger_level if math.isfinite(trigger_level) else math.nan
+        end = min(limit, n - 1)
+        for i in range(end + 1):
+            effective_stop = trail_level if trail_active else stop_level
+            stop_hit = bool(self.adv[i] <= effective_stop)
+            if i >= target_start:
+                if maker is not None and maker.tp_maker and maker.fill_rule == 'cross':
+                    target_hit = bool(self.fav[i] > target_level)
+                else:
+                    target_hit = bool(self.fav[i] >= target_level)
+            else:
+                target_hit = False
+            invalidation_hit = bool(
+                cfg.management == 'invalidation' and math.isfinite(trigger_side) and
+                self.side * float(self.bars[i, 3]) < trigger_side)
+            if stop_hit:
+                i_exit = i
+                reason = 'trailing_stop' if trail_active and trail_level > stop_level else 'stop'
+                ambiguous = target_hit
+                if (maker is not None and i == 0 and len(self.fav) and
+                        float(self.fav[0]) >= target_level):
+                    ambiguous = True
+                fill = min(effective_stop, self.side * float(self.bars[i, 0]))
+                break
+            if invalidation_hit:
+                i_exit = i
+                reason = 'invalidation'
+                ambiguous = target_hit
+                fill = self.side * float(self.bars[i, 3])
+                break
+            if target_hit:
+                i_exit = i
+                reason = 'target'
+                ambiguous = False
+                fill = target_level
+                break
+            if cfg.management == 'trail_1r' and i >= target_start:
+                best_fav = max(best_fav, float(self.fav[i]))
+                if best_fav - origin >= risk:
+                    trail_active = True
+                    trail_level = max(stop_level, best_fav - atr)
+        else:
+            if limit < n:
+                i_exit = limit
+                reason = 'session_close' if cfg.management == 'session_close' else 'timeout'
+                ambiguous = False
+                fill = self.side * float(self.bars[limit, 3])
+            else:
+                return None, 'missing_path' if self.gap else 'window_end'
+        move = fill - origin
+        bps = move / self.entry * 10_000
+        if maker is None:
+            cost = cost_bps
+        else:
+            entry_cost = maker.maker_bps
+            exit_cost = (maker.maker_bps if reason == 'target' and maker.tp_maker
+                         else maker.taker_side_bps)
+            cost = entry_cost + exit_cost
+        extreme_end = i_exit if reason in ('timeout', 'session_close') else i_exit - 1
+        mfe = max(0., move)
+        mae = max(0., -move)
+        if extreme_end >= 0:
+            mfe = max(mfe, float(self.best[extreme_end] - origin))
+            mae = max(mae, float(self.worst[extreme_end] + origin))
+        net = bps - cost
+        trade = Trade(self.entry, self.start + i_exit, reason, ambiguous, False, bps, net,
+                      net * self.entry / (10_000 * risk), mfe / risk, mae / risk)
+        return trade, ''
+
     def _run_maker(self, atr: float, cfg: ExitConfig, cap: float | None,
                    maker: MakerConfig) -> tuple[Trade | None, str]:
         n = len(self.bars)
@@ -159,8 +290,12 @@ class _Path:
         risk = atr * cfg.stop_atr
         stop_level = origin - risk
         target_level = origin + risk * cfg.target_r
-        if cap is not None:
-            structural_target = self.side * cap
+        effective_cap = None if cfg.management == 'atr' else cap
+        if cfg.management == 'structural' and (
+                cap is None or not math.isfinite(cap)):
+            return None, 'invalid_levels'
+        if effective_cap is not None:
+            structural_target = self.side * effective_cap
             if structural_target < target_level:
                 return None, 'invalid_levels'
             target_level = structural_target
@@ -251,10 +386,12 @@ class _Path:
 def simulate_trade(bars: np.ndarray, entry_index: int, side: int, atr: float, cfg: ExitConfig,
                    cost_bps: float = 13., target_cap: float | None = None, *,
                    maker: MakerConfig | None = None,
-                   reference_close: float | None = None) -> Trade | None:
+                   reference_close: float | None = None,
+                   trigger_level: float | None = None) -> Trade | None:
     """Use OHLC arrays and the minute slot immediately after signal close."""
     return PositionBook((cfg,), cost_bps, maker=maker).consume(
-        bars, entry_index, side, atr, target_cap=target_cap, reference_close=reference_close)[0]
+        bars, entry_index, side, atr, target_cap=target_cap, reference_close=reference_close,
+        trigger_level=trigger_level)[0]
 
 
 class PositionBook:
@@ -308,11 +445,13 @@ class PositionBook:
 
     def consume(self, bars: np.ndarray, entry: int, side: int, atr: float, *, offset: int = 0,
                 target_cap: float | None = None,
-                reference_close: float | None = None) -> list[Trade | None]:
+                reference_close: float | None = None,
+                trigger_level: float | None = None) -> list[Trade | None]:
         """Consume a signal against a bounded contiguous slice of minute slots."""
         if self.maker is not None:
             return self._consume_maker(bars, entry, side, atr, offset=offset,
-                                       target_cap=target_cap, reference_close=reference_close)
+                                       target_cap=target_cap, reference_close=reference_close,
+                                       trigger_level=trigger_level)
         timestamp = entry + offset
         trades: list[Trade | None] = [None] * len(self.configs)
         path = None
@@ -328,7 +467,8 @@ class PositionBook:
             else:
                 if path is None:
                     path = _Path(bars, entry, side, self._max_minutes)
-                trade, skip = path.run(atr, cfg, self.cost_bps, target_cap)
+                trade, skip = path.run(atr, cfg, self.cost_bps, target_cap,
+                                       trigger_level=trigger_level)
                 trades[i] = trade
                 if trade is not None:
                     self._next_entry[i] = offset + trade.exit_index + 1
@@ -344,7 +484,8 @@ class PositionBook:
 
     def _consume_maker(self, bars: np.ndarray, entry: int, side: int, atr: float, *,
                        offset: int, target_cap: float | None,
-                       reference_close: float | None) -> list[Trade | None]:
+                       reference_close: float | None,
+                       trigger_level: float | None = None) -> list[Trade | None]:
         maker = self.maker
         assert maker is not None
         timestamp = entry + offset
@@ -388,7 +529,8 @@ class PositionBook:
             if path is None:
                 path = _Path(bars, int(fill_index), side, self._max_minutes,
                              entry_price=limit_price, maker_entry=True)
-            trade, skip = path.run(atr, cfg, self.cost_bps, target_cap, maker=maker)
+            trade, skip = path.run(atr, cfg, self.cost_bps, target_cap, maker=maker,
+                                   trigger_level=trigger_level)
             trades[i] = trade
             if trade is not None:
                 self._next_entry[i] = offset + trade.exit_index + 1

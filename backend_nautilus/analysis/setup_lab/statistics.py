@@ -54,7 +54,8 @@ class TradeStats:
         count, total = self.days.get(day, (0,0.))
         self.days[day] = count+1, total+trade.net_bps
 
-    def summarize(self, min_n: int, resamples: int, seed: int) -> dict:
+    def summarize(self, min_n: int, resamples: int, seed: int,
+                  extra_reasons: bool = False) -> dict:
         n = self.n
         lo, hi = wilson_interval(self.wins, n) if n else (None,None)
         p, ci_lo, ci_hi = 1., None, None
@@ -78,5 +79,7 @@ class TradeStats:
             'ci_low': ci_lo, 'ci_high': ci_hi, 'p': p, 'max_drawdown_r': self.drawdown if n else None,
             'ambiguous': self.ambiguous, 'ambiguous_share': self.ambiguous/n if n else None,
             'partial_count': self.partials, 'mfe_r': self.mfe/n if n else None, 'mae_r': self.mae/n if n else None,
-            **{f'exit_{r}': self.reasons[r] for r in ('stop','target','breakeven','timeout')},
+            **{f'exit_{r}': self.reasons[r] for r in (
+                ('stop', 'target', 'breakeven', 'timeout') +
+                (('invalidation', 'trailing_stop', 'session_close') if extra_reasons else ()))},
         }

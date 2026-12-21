@@ -17,6 +17,12 @@ from .volume_profile import (
     FAMILY as VP_FAMILY, MAGNET_MIN_ATR, REL_VOLUME_MIN, VWAP_CONFLUENCE_ATR,
     VP_VARIANTS,
 )
+from .market_profile import (
+    FAMILY as MP_FAMILY, MPThresholds, MP_VARIANTS, mp_raw_signals,
+)
+from .footprint import (
+    FAMILY as FOOTPRINT_FAMILY, FootprintThresholds, FP_VARIANTS, fp_raw_signals,
+)
 
 _RANGES = tuple(f'{name}_{width}' for name, _ in SESSIONS for width in (30,60))
 _QUADRANTS = tuple(f'{hours}h_price_{price}_oi_{oi}' for hours in (1,4)
@@ -36,6 +42,8 @@ FAMILIES = {
     LIQUIDATION_FAMILY: tuple(f'{mode}_{tail}' for mode in HYPOTHESES for tail, _ in PERCENTILES),
     CONTEXT_FAMILY: tuple(variant.name for variant in CONTEXT_VARIANTS),
     VP_FAMILY: tuple(variant.name for variant in VP_VARIANTS),
+    MP_FAMILY: tuple(variant.name for variant in MP_VARIANTS),
+    FOOTPRINT_FAMILY: tuple(variant.name for variant in FP_VARIANTS),
 }
 _CLOCKS = {'quarter_hour', 'funding_clock'}
 
@@ -67,6 +75,8 @@ class Thresholds:
     funding: tuple[float,float]
     cascades: dict[tuple[int, str], CascadeThreshold] = field(default_factory=dict)
     context: ContextThresholds | None = None
+    mp: MPThresholds | None = None
+    footprint: FootprintThresholds | None = None
 
 
 def _tails(values, probability):
@@ -179,6 +189,20 @@ def signals(f: Frame, fit: Thresholds, selected: set[str], missing: Counter | No
                 yield key('ratio_extreme', 'decile', -1)
     if VP_FAMILY in selected:
         yield from _vp_signals(f, missing)
+
+
+def mp_signals(f: Frame, fit: Thresholds, missing: Counter | None = None
+               ) -> Iterator[tuple[Key, float | None, float | None]]:
+    """Emit Market Profile variants with structural cap and triggering level."""
+    for name, side, cap, trigger in mp_raw_signals(f, fit.mp, missing):
+        yield Key(MP_FAMILY, name, f.tf, side), cap, trigger
+
+
+def fp_signals(f: Frame, fit: Thresholds, missing: Counter | None = None
+               ) -> Iterator[tuple[Key, float | None, float | None]]:
+    """Emit footprint variants with structural cap and triggering level."""
+    for name, side, cap, trigger in fp_raw_signals(f, fit.footprint, missing):
+        yield Key(FOOTPRINT_FAMILY, name, f.tf, side), cap, trigger
 
 
 def _vp_confirm(f: Frame, confirm: str, side: int, level: float,
