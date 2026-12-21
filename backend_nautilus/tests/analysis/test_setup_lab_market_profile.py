@@ -403,6 +403,22 @@ def test_management_exits_structural_invalidation_trailing_session_close():
         'session_close', 479, pytest.approx(400.))
 
 
+def test_mp_non_ib_event_inside_session_still_emits(tmp_path):
+    frame = baseline_frame(tmp_path)
+    inside = isolated(frame, minute=479, mp_prior_hvns=(105.,), mp_prior_day_vah=115.,
+                      mp_prior_day_val=95., bar_open=106., low=104., high=107., close=106.)
+    assert by_variant(inside)['hvn_reject_none'] == [(1, 115., 105.)]
+
+
+def test_session_close_before_midnight_still_uses_current_session_end():
+    from backend_nautilus.analysis.setup_lab.simulation import ExitConfig, PositionBook
+
+    bars = np.tile([60000., 60001., 59999., 60000.], (2160, 1))
+    cfg = ExitConfig(1., 2., 480, False, 'session_close')
+    trade = PositionBook((cfg,)).consume(bars, 350, 1, 100.)[0]
+    assert (trade.exit_index, trade.reason, trade.net_bps) == (479, 'session_close', -13.)
+
+
 def test_mp_cli_deterministic_grid_and_dimension_summary(tmp_path):
     data = tmp_path / 'input'
     for offset in (1, 0, -1):

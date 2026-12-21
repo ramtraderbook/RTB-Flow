@@ -83,6 +83,7 @@ class Trade:
     net_r: float
     mfe_r: float
     mae_r: float
+    entry_index: int = 0
 
 
 class _Path:
@@ -177,7 +178,8 @@ class _Path:
             mae = max(mae, float(self.worst[extreme_end] + origin))
         net = bps - cost
         trade = Trade(self.entry, self.start+i, reason, ambiguous, took_partial, bps, net,
-                      net*self.entry / (10_000*risk), mfe/risk, mae/risk)
+                      net*self.entry / (10_000*risk), mfe/risk, mae/risk,
+                      self.start)
         return trade, ''
 
     def _run_managed(self, atr: float, cfg: ExitConfig, cost_bps: float,
@@ -197,14 +199,16 @@ class _Path:
         elif trigger_level is None:
             trigger_level = math.nan
         if cfg.management == 'session_close':
-            if self.start < 480:
-                session_end = 480
-            elif self.start < 780:
-                session_end = 780
-            elif self.start < 1260:
-                session_end = 1260
+            day_start = (self.start // 1440) * 1440
+            minute_of_day = self.start - day_start
+            if minute_of_day < 480:
+                session_end = day_start + 480
+            elif minute_of_day < 780:
+                session_end = day_start + 780
+            elif minute_of_day < 1260:
+                session_end = day_start + 1260
             else:
-                session_end = 1440
+                session_end = day_start + 1440
             limit = session_end - 1 - self.start
         else:
             limit = cfg.timeout_minutes - 1
@@ -280,7 +284,8 @@ class _Path:
             mae = max(mae, float(self.worst[extreme_end] + origin))
         net = bps - cost
         trade = Trade(self.entry, self.start + i_exit, reason, ambiguous, False, bps, net,
-                      net * self.entry / (10_000 * risk), mfe / risk, mae / risk)
+                      net * self.entry / (10_000 * risk), mfe / risk, mae / risk,
+                      self.start)
         return trade, ''
 
     def _run_maker(self, atr: float, cfg: ExitConfig, cap: float | None,
@@ -379,7 +384,8 @@ class _Path:
             mae = max(mae, float(self.worst[extreme_end] + origin))
         net = bps - cost
         trade = Trade(self.entry, self.start+i, reason, ambiguous, took_partial, bps, net,
-                      net*self.entry / (10_000*risk), mfe/risk, mae/risk)
+                      net*self.entry / (10_000*risk), mfe/risk, mae/risk,
+                      self.start)
         return trade, ''
 
 

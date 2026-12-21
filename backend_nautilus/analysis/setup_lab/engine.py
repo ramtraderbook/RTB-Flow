@@ -103,7 +103,8 @@ def _window(source, config, window, variants, thresholds, check, maker: MakerCon
                                     trigger_level=trigger_level)
         for i, trade in enumerate(trades):
             if trade is not None:
-                stats[key][i].record((offset+minute)//MINUTES, trade)
+                # Maker trades can fill on a later UTC day than the scheduled signal.
+                stats[key][i].record((offset+trade.entry_index)//MINUTES, trade)
 
     frames = iter_features(source, *window, safety_check=check,
                            vp_levels=VP_FAMILY in config.selected or fp_on,
