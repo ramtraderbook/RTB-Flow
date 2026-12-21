@@ -350,9 +350,10 @@ def mp_raw_signals(f, thresholds: MPThresholds | None, missing=None):
 
     base: list[tuple[str, int, float | None, float | None]] = []
     session = f.mp_session
-    if session:
+    in_session = bool(session) and f.minute < f.mp_session_end
+    if in_session:
         start = SESSION_START[session]
-        if f.minute > start + IB_MINUTES and f.minute < f.mp_session_end:
+        if f.minute > start + IB_MINUTES:
             if ready(f'{FAMILY}_ib_unknown', f.mp_ib_high, f.mp_ib_low,
                      f.mp_ib_ext1_high, f.mp_ib_ext15_high,
                      f.mp_ib_ext1_low, f.mp_ib_ext15_low):
@@ -366,6 +367,9 @@ def mp_raw_signals(f, thresholds: MPThresholds | None, missing=None):
                     base.append(('ib_fail', -1, f.mp_ib_low, f.mp_ib_high))
                 if _failed(f, f.mp_ib_low, 1, -1):
                     base.append(('ib_fail', 1, f.mp_ib_high, f.mp_ib_low))
+
+    if not in_session:
+        return
 
     if (f.mp_prior_lvns or f.mp_prior_hvns) and ready(
             f'{FAMILY}_lvn_unknown', f.close, f.prev_close):

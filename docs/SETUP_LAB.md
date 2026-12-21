@@ -339,8 +339,10 @@ days. No feature uses a later minute or an unfinished day/session:
   trailing 5-day return (`close(previous day) / close(5 days earlier) − 1`,
   i.e. six completed daily closes).
 
-Events on 5m/15m/1h bars (only inside a session, with the bar ending before
-the session end; IB events require the IB hour completed):
+Events on 5m/15m/1h bars (all events — IB and non-IB — only inside a session,
+with the signal bar ending strictly before the session end; bars ending at the
+session close and bars in the 21:00–24:00 UTC gap emit no Market Profile event;
+IB events additionally require the IB hour completed):
 
 - **IB acceptance and failure.** `ib_accept_ext1`/`ib_accept_ext15` require a
   fresh close beyond the session IB high (LONG) or low (SHORT) plus one
@@ -385,7 +387,10 @@ hold exits. Management semantics:
   excursion reaches +1R, a 1×ATR trailing stop (`best − ATR`, never looser
   than the initial stop) is active from the next bar, evaluated stop-first.
 - `session_close`: ATR stop/target with timeout replaced by the current UTC
-  session's final 1m close.
+  session's final 1m close. The session is resolved from the entry bar's UTC
+  minute-of-day, so an entry at or after 24:00 UTC belongs to the next UTC
+  day's Asia session (00:00–08:00) and exits at that session's final 1m close
+  (07:59) instead of being censored at the day boundary.
 
 All management modes remain causal on 1m OHLC with the existing stop-first
 ambiguity rule and work with both `--entry-model taker` and maker flags.
@@ -510,6 +515,9 @@ families are unchanged.
 - `trades_summary.csv` includes **all** selected grid rows, even with no
   trades. It reports Wilson win-rate CIs and fixed-seed percentile CIs from
   95% day-block bootstrap (whole active UTC entry days, trade-count-weighted).
+  Date blocks use the UTC day of the actual entry fill: for maker trades, a
+  resting LIMIT placed before midnight that fills on the next UTC day belongs
+  to the next day's block.
   Design p-values use a two-sided normal approximation with bootstrap SE;
   low-N or degenerate designs have p=1. BH across the entire selected grid
   includes these rows. There is no separate holdout significance gate.

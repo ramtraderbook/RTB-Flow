@@ -172,6 +172,50 @@ def test_cli_ram_abort_leaves_no_outputs(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_day_block_same_day_fill_stays_on_entry_day(monkeypatch):
+    from dataclasses import replace
+    from backend_nautilus.analysis.setup_lab import engine
+    from backend_nautilus.analysis.setup_lab.liquidations import CascadeThreshold
+    from backend_nautilus.analysis.setup_lab.source import MarketDay
+
+    first = date(2026, 3, 2)
+
+    class Tape:
+        funding = {}
+
+        def day(self, day):
+            candles = np.tile([60000., 60001., 59999., 60000., 2.], (1440, 1))
+            candles[601, 2] = 59980.
+            unknown = np.full(288, np.nan)
+            return MarketDay(candles, np.full(1440, 120000.), unknown, unknown, 0)
+
+        def liquidations(self, day):
+            flows = np.zeros((1440, 2))
+            if day == first:
+                flows[600, engine.LIQUIDATION_SIDES.index('SELL')] = 100000.
+            return flows
+
+    stamped = []
+    original_record = engine.TradeStats.record
+
+    def record(self, day, trade):
+        stamped.append(day)
+        return original_record(self, day, trade)
+
+    monkeypatch.setattr(engine.TradeStats, 'record', record)
+    selected = {'liquidation_cascade'}
+    thresholds = replace(engine.fit_thresholds(()),
+                         cascades={(5, 'SELL'): CascadeThreshold(100, (5000.,)*3)})
+    for entry_model in ('taker', 'maker'):
+        stamped.clear()
+        stamp = first + timedelta(days=1 if entry_model == 'maker' else 2)
+        config = engine.Config((first, stamp), (stamp + timedelta(days=1),)*2,
+                               selected, entry_model=entry_model, resamples=16)
+        engine._window(Tape(), config, config.design, tuple(engine.keys(selected)),
+                       thresholds, lambda: None, engine._maker_config(config))
+        assert stamped and set(stamped) == {0}, (entry_model, len(stamped), set(stamped))
+
+
 def test_cli_scores_prior_breakout_from_next_minute_and_freezes_output(tmp_path):
     data = tmp_path/'input'
     save_day(data, DAY-timedelta(days=1), day_bars())
