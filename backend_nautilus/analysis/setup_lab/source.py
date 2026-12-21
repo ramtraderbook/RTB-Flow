@@ -5,9 +5,11 @@ from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
 import json
+import math
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 from pyarrow import types as arrow_types
 
@@ -17,6 +19,11 @@ MINUTE_MS = 60_000
 LIQUIDATION_SIDES = ('SELL', 'BUY')
 EPOCH = date(1970, 1, 1)
 OHLCV = ('open', 'high', 'low', 'close', 'volume')
+FOOTPRINT_TFS = (5, 15, 60)
+FOOTPRINT_BUCKET_WIDTH = 10.0
+FOOTPRINT_BUCKET_STRIDE = 1_000_000  # bucket index < 1e6 for price < $10M
+FOOTPRINT_BATCH_SIZE = 262_144
+AGG_COLUMNS = ('price', 'quantity', 'timestamp', 'is_buyer_maker')
 
 
 def start_ms(day: date) -> int:
@@ -84,6 +91,17 @@ class MarketDay:
     taker_buy: np.ndarray | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class FootprintDay:
+    counts: dict[int, np.ndarray]
+    max_notional: dict[int, np.ndarray]
+    large_buy_count: dict[int, np.ndarray]
+    large_sell_count: dict[int, np.ndarray]
+    large_buy_notional: dict[int, np.ndarray]
+    large_sell_notional: dict[int, np.ndarray]
+    buckets: dict[int, list[dict[int, tuple[float, float]]]]
+
+
 class MarketSource:
     """The primary root contains btcusdt/; the optional root is a kline directory."""
     def __init__(self, data_dir: Path, extra_klines_dir: Path | None = None):
@@ -107,6 +125,130 @@ class MarketSource:
                 self.funding[t] = float(rate)
         self.day = lru_cache(maxsize=4)(self._load_day)
         self.liquidations = lru_cache(maxsize=2)(self._load_liquidations)
+        self._footprint_status: dict[date, str] = {}
+        self.footprint = lru_cache(maxsize=2)(self._load_footprint)
+
+    def footprint_path(self, day: date) -> Path:
+        return self.root / 'aggTrades' / f'{day}.parquet'
+
+    def footprint_status(self, day: date) -> str | None:
+        return self._footprint_status.get(day)
+
+    def record_footprint_status(self, day: date, status: str) -> None:
+        self._footprint_status[day] = status
+
+    def iter_agg_trade_batches(self, day: date, batch_size: int = FOOTPRINT_BATCH_SIZE):
+        """Stream one UTC day of aggTrades in bounded row-group batches."""
+        path = self.footprint_path(day)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        start = start_ms(day)
+        with pq.ParquetFile(path) as reader:
+            schema = reader.schema_arrow
+            if not set(AGG_COLUMNS).issubset(schema.names):
+                raise ValueError(f'{path}: expected aggTrades columns {", ".join(AGG_COLUMNS)}')
+            for name in ('price', 'quantity'):
+                kind = schema.field(name).type
+                if not (arrow_types.is_integer(kind) or arrow_types.is_floating(kind)):
+                    raise ValueError(f'{path}: expected numeric aggTrades {name}')
+            if not arrow_types.is_integer(schema.field('timestamp').type):
+                raise ValueError(f'{path}: expected integer millisecond aggTrades timestamp')
+            if not arrow_types.is_boolean(schema.field('is_buyer_maker').type):
+                raise ValueError(f'{path}: expected boolean is_buyer_maker')
+            for batch in reader.iter_batches(batch_size=batch_size,
+                                             columns=list(AGG_COLUMNS), use_threads=False):
+                if batch.num_rows == 0:
+                    continue
+                arrays = []
+                for name in AGG_COLUMNS:
+                    column = batch.column(batch.schema.get_field_index(name))
+                    if column.null_count:
+                        raise ValueError(f'{path}: null aggTrades {name}')
+                    arrays.append(column.to_numpy(zero_copy_only=False))
+                price = np.asarray(arrays[0], dtype=np.float64)
+                quantity = np.asarray(arrays[1], dtype=np.float64)
+                timestamp = np.asarray(arrays[2], dtype=np.int64)
+                buyer_maker = np.asarray(arrays[3], dtype=bool)
+                valid = (np.isfinite(price) & (price > 0) & (price < 10_000_000) &
+                         np.isfinite(quantity) & (quantity > 0) &
+                         (timestamp >= start) & (timestamp < start + MINUTES * MINUTE_MS))
+                if not bool(valid.all()):
+                    raise ValueError(f'{path}: invalid aggTrades row '
+                                     '(positive finite price/quantity, UTC millisecond timestamp)')
+                yield price, quantity, timestamp, buyer_maker
+
+    def _load_footprint(self, day: date, large_threshold: float | None) -> FootprintDay | None:
+        """Aggregate one day of aggTrades per minute into TF bars; never all days."""
+        path = self.footprint_path(day)
+        if not path.is_file():
+            self._footprint_status[day] = 'missing'
+            return None
+        try:
+            batches = list(self.iter_agg_trade_batches(day))
+        except (OSError, ValueError, pa.ArrowException):
+            self._footprint_status[day] = 'invalid'
+            return None
+        if batches:
+            price = np.concatenate([item[0] for item in batches])
+            quantity = np.concatenate([item[1] for item in batches])
+            timestamp = np.concatenate([item[2] for item in batches])
+            buyer_maker = np.concatenate([item[3] for item in batches])
+        else:
+            price = quantity = np.empty(0, dtype=np.float64)
+            timestamp = np.empty(0, dtype=np.int64)
+            buyer_maker = np.empty(0, dtype=bool)
+        start = start_ms(day)
+        notional = price * quantity
+        minute = ((timestamp - start) // MINUTE_MS).astype(np.int64)
+        use_large = (large_threshold is not None and math.isfinite(large_threshold))
+        is_buy = ~buyer_maker
+        bucket = np.floor(price / FOOTPRINT_BUCKET_WIDTH).astype(np.int64)
+        counts_out: dict[int, np.ndarray] = {}
+        max_out: dict[int, np.ndarray] = {}
+        lb_count: dict[int, np.ndarray] = {}
+        ls_count: dict[int, np.ndarray] = {}
+        lb_notional: dict[int, np.ndarray] = {}
+        ls_notional: dict[int, np.ndarray] = {}
+        buckets_out: dict[int, list[dict[int, tuple[float, float]]]] = {}
+        for tf in FOOTPRINT_TFS:
+            nbars = MINUTES // tf
+            bar = minute // tf if len(minute) else np.empty(0, dtype=np.int64)
+            counts_out[tf] = np.bincount(bar, minlength=nbars).astype(np.int64)
+            maxima = np.zeros(nbars, dtype=np.float64)
+            if len(notional):
+                np.maximum.at(maxima, bar, notional)
+            max_out[tf] = maxima
+            if use_large and len(notional):
+                large = notional >= float(large_threshold)
+                buy_large = large & is_buy
+                sell_large = large & buyer_maker
+                lb_count[tf] = np.bincount(bar[buy_large], minlength=nbars).astype(np.int64)
+                ls_count[tf] = np.bincount(bar[sell_large], minlength=nbars).astype(np.int64)
+                lb_notional[tf] = np.bincount(bar[buy_large], weights=notional[buy_large],
+                                              minlength=nbars)
+                ls_notional[tf] = np.bincount(bar[sell_large], weights=notional[sell_large],
+                                              minlength=nbars)
+            else:
+                lb_count[tf] = np.zeros(nbars, dtype=np.int64)
+                ls_count[tf] = np.zeros(nbars, dtype=np.int64)
+                lb_notional[tf] = np.zeros(nbars, dtype=np.float64)
+                ls_notional[tf] = np.zeros(nbars, dtype=np.float64)
+            bar_buckets: list[dict[int, tuple[float, float]]] = [{} for _ in range(nbars)]
+            if len(price):
+                keys = bar * FOOTPRINT_BUCKET_STRIDE + bucket
+                unique, inverse = np.unique(keys, return_inverse=True)
+                buy_vol = np.bincount(inverse, weights=np.where(is_buy, quantity, 0.),
+                                      minlength=len(unique))
+                sell_vol = np.bincount(inverse, weights=np.where(buyer_maker, quantity, 0.),
+                                       minlength=len(unique))
+                for key, buy_value, sell_value in zip(unique.tolist(), buy_vol.tolist(),
+                                                      sell_vol.tolist()):
+                    bar_idx, bucket_idx = divmod(int(key), FOOTPRINT_BUCKET_STRIDE)
+                    bar_buckets[bar_idx][bucket_idx] = (buy_value, sell_value)
+            buckets_out[tf] = bar_buckets
+        self._footprint_status[day] = 'ok'
+        return FootprintDay(counts_out, max_out, lb_count, ls_count,
+                            lb_notional, ls_notional, buckets_out)
 
     def _load_liquidations(self, day: date) -> np.ndarray | None:
         """Return minute notional by forceOrder side; no file means unknown."""

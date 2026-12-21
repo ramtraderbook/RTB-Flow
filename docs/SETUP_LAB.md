@@ -38,6 +38,17 @@ Add `--entry-model maker` (see "Maker LIMIT execution model" below) to simulate
 passive maker entry fills instead of taking the next 1m open; the default
 `--entry-model taker` leaves every existing report byte-identical.
 
+For the aggTrades footprint family:
+
+```bash
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/setup_lab.py \
+  --setups footprint --data-dir D:/RTB-Flow/data \
+  --design-from 2025-11-01 --design-to 2026-06-30 \
+  --holdout-from 2026-07-01 --holdout-to 2026-12-13 \
+  --out D:/RTB-Flow/results/setup_lab/footprint_2025_2026_taker --low-priority
+```
+
+
 `--help` lists the switches. Dates are inclusive UTC calendar dates; design
 must end before holdout starts. `--setups` accepts `all` or comma-separated
 family names from the table below. `--out` is a **new** directory; default
@@ -59,6 +70,7 @@ Under `--data-dir` (default `data`), read only:
 | `net_positions/YYYY-MM-DD.parquet` | 5m `timestamp` (ms), `longAccount`, `shortAccount`, `longShortRatio` |
 | `funding_rate/funding_rates.json` | Object with `schema_version`, `symbol`, `source_url`, `retrieved_at_utc`, and `rows`: `[timestamp_ms, rate]` pairs. Rates are fractions; the observed schema version is `1.0`. |
 | `liquidations/YYYY-MM-DD.parquet` | Read only for `liquidation_cascade` and `liquidation_context`: `timestamp` (ms), `price`, `quantity`, `side` (forceOrder `SELL` = long liquidated; `BUY` = short liquidated). |
+| `aggTrades/YYYY-MM-DD.parquet` | Read only for `footprint`: `timestamp` (UTC ms), `price`, `quantity`, `is_buyer_maker` (True = SELL aggressor, False = BUY aggressor). Each valid day is streamed in 262,144-row batches and reduced per minute into 5m/15m/1h bars with a bounded two-day cache; missing or invalid days are unknown, never filled. |
 
 `--extra-klines-dir` points directly to optional daily 1m files of the same
 schema; valid primary slots always win. Missing, invalid and duplicate
@@ -81,6 +93,17 @@ An observed minute with no recorded orders contributes zero. File presence
 does not certify uninterrupted capture, and Binance forceOrder is a sampled
 stream (at most one reported liquidation per symbol per second), not total
 market liquidation flow.
+
+For `footprint`, a missing or invalid aggTrades day is likewise **unknown**:
+it produces no events, is excluded from design threshold calibration and is
+reported per window as `aggTrades footprint files: ... UTC days` with the
+unavailable UTC dates and reasons (`missing` or `invalid`). An invalid day is
+any file whose required columns or dtypes are wrong, or that has a null,
+non-positive/non-finite price or quantity, a price at or above $10M, or a
+timestamp outside that UTC day. A valid day with no trades contributes zero
+trades. Trades are assigned to the UTC minute containing their timestamp and
+aggregated causally into the signal bar ending at the bar close; no later
+trade or later day is read for a completed bar.
 
 ## Signal definitions
 
@@ -106,6 +129,7 @@ Direction is mirrored unless a specific quadrant fixes the side.
 | `liquidation_context` | Same causal 5/15/60-minute forceOrder cascades, filtered by design-frozen relative intensity (notional / traded quote volume), forced-flow price displacement in ATR, and event context (24h trend, session VWAP side/distance, OI change). Enters either next bar or after exhaustion (1 or 3 below-median minutes, 30-minute cap). 13 predeclared variant combinations; see below. |
 | `vp_levels` | Causal daily Volume Profile levels (prior UTC day VAH/VAL/VPOC, developing current-day VAH/VAL/VPOC, naked VPOCs of the previous 5 days), events (rejection, accepted breakout, failed breakout, VPOC magnet) and predeclared flow confirmations on 5m/15m/1h bars. 14 variants, 6,048 rows including the exit grid; see below. |
 | `mp_structure` | Causal Market Profile structure (session Initial Balance and extensions, completed-day type and P/b/D shape, developing value-area migration, prior-day LVN/HVN and poor highs/lows, prior-session and prior-5-day composite VAH/VAL), events (IB acceptance/failure, LVN traverse, HVN rejection, poor-extreme retest, weekly/session VA rejection), regime filters and management exits on 5m/15m/1h bars. 72 variants × 12 exit/management configs = 5,184 rows; see below. |
+| `footprint` | Causal aggTrades footprint per 1m minute aggregated into 5m/15m/1h signal bars: $10 price buckets with buy/sell aggressor volume, bar delta, delta at bar high/low, max trade notional, large-trade counts/notional, trade speed. Events: absorption, thin/heavy exhaustion and consecutive-push delta decline, unfinished-auction retest, stacked diagonal imbalances (continuation and retest), large-order print clusters (continuation and fade), tape acceleration. 10 bases × 5 context filters × 3 TFs × 2 sides × 12 exit/management configs = 3,600 rows; see below. |
 
 Design thresholds (including spike center/scale) are computed on the whole
 design window and frozen before holdout. Design results are in-sample, not a
@@ -370,6 +394,98 @@ ambiguity rule and work with both `--entry-model taker` and maker flags.
 management mode and side) and the frozen realized-volatility percentile
 thresholds when `mp_structure` is selected; reports for other families are
 unchanged.
+
+### Footprint absorption, exhaustion and order-flow family
+
+`footprint` reads `aggTrades` day by day with the 5 GiB RSS guard and a
+two-day loader cache (never all days at once). Each valid day is validated in
+262,144-row Parquet batches, assigned to UTC minutes and reduced into 5m/15m/1h
+signal bars. Price buckets are **$10** wide (same width as the Volume Profile
+family). For each signal bar the footprint records buy and sell aggressor
+volume per bucket (`is_buyer_maker=True` is a SELL aggressor; `False` is a BUY
+aggressor), total volume, bar delta (buy − sell), volume/delta in the bucket
+containing the bar high and low, total buy/sell volume in a two-bucket zone at
+each extreme, max per-trade notional, counts and notional of large trades,
+trade count and trades per second (`trades / (TF minutes × 60)`), and the
+longest stacked-imbalance run centers. All bar decisions use only trades in
+that bar's completed minutes and completed prior bars; a missing or invalid day
+yields unknown footprint fields, no events, resets cross-bar footprint state
+and is excluded from calibration.
+
+Design-only thresholds are fitted over the valid design aggTrades days and
+frozen before holdout:
+
+- **Large-order threshold.** The design p99.9 of per-trade notional
+  (`price × quantity`). The distribution is kept as a bounded log-bin histogram
+  (base `1.0001`, 0.01% relative bins) and the threshold is the upper edge of
+  the bin containing the 99.9th percentile rank. A trade is large when
+  `notional >= threshold`; without design trades the threshold is unknown and
+  no large-order events are produced.
+- **Tape speed p95 by TF.** The design 95th percentile of per-bar trades per
+  second, computed per TF from all complete bars of valid design days.
+- **Volatility regime thresholds.** Reused from the trailing 20-day realized
+  volatility percentile rank of daily range/close (`low` ≤ 1/3 quantile,
+  `high` ≥ 2/3 quantile of the design values), identical to the Market Profile
+  family.
+
+Events on 5m/15m/1h bars (trade direction documented; side-specific events
+emit only the observed side; all require a valid footprint bar with positive
+volume and finite OHLC):
+
+- **Absorption (`absorb`).** Bar closes down with negative delta at least 20%
+  of volume, sell volume in the two buckets at the low at least 40% of volume,
+  and close off the low by at least 25% of the bar range → LONG reversal
+  (mirror: up bar, positive delta, high-zone buy share, close off high → SHORT).
+- **Exhaustion, thin vs heavy extreme (`exhaust_thin`, `exhaust_heavy`).**
+  Volume in the bucket containing the bar high (low) is ≤10% (thin) or ≥30%
+  (heavy) of bar volume and the close reclaims at least 25% of the bar range
+  from that extreme → reversal away from the high (low).
+- **Exhaustion, delta decline across pushes (`exhaust_delta_dec`).** Two
+  consecutive prior bars and the current bar push to successive new highs with
+  strictly decreasing bar delta (`delta_cur < delta_prev1 < delta_prev2`) →
+  SHORT reversal; mirror successive new lows with increasing delta → LONG.
+- **Unfinished-auction retest (`unfinished_retest`).** The previous completed
+  bar had a thin high (low); the current bar retests it (`high >= prior_high`
+  and `close < prior_high`, mirror for low) → reversal away from the unfinished
+  extreme.
+- **Stacked imbalances (`stacked_cont`, `stacked_retest`).** Diagonal
+  convention: buy imbalance at bucket `i` when `buy_i >= 3 × sell_{i-1}` and
+  `sell_{i-1} > 0`; sell imbalance at bucket `i` when
+  `sell_i >= 3 × buy_{i+1}` and `buy_{i+1} > 0`. A stack is a run of at least
+  three consecutive buckets with the same-side diagonal imbalance; the longest
+  run wins (ties: center nearest the close, then lower center). `stacked_cont`
+  trades with the stack direction on the current bar; `stacked_retest` trades
+  with the prior bar's stack direction when the current bar trades into the
+  prior stack center (`low <= center`/`close > center` for buy support; mirror
+  for sell resistance).
+- **Large-order print clusters (`large_order_cont`, `large_order_fade`).** At
+  least three large trades on one side in the bar with that side's large
+  notional greater than the opposite side's. Continuation trades with the
+  cluster; fade trades against it.
+- **Tape acceleration (`tape_accel_cont`).** Bar trades per second is strictly
+  above the design p95 threshold for its TF and bar delta is non-zero; trade
+  with the delta sign.
+
+Optional context filters are each predeclared and compared with `none`:
+`prior_va` requires the close within 0.5 ATR of any prior UTC-day VAH/VAL/VPOC
+from the causal `vp_levels` state, `vwap_side` requires the close on the
+trade-favorable side of the current UTC-day session VWAP, and `vol_low`/
+`vol_high` require the trailing 20-day realized-vol percentile at or below the
+design lower/upper third. Unknown filter inputs emit no event and increment
+`footprint_prior_va_unknown`, `footprint_vwap_unknown` or `footprint_rv_unknown`.
+
+Ten event bases × five filters × three TFs × two sides × **12 exit/management
+configs = 3,600 rows**. The 12 configs reuse `mp_exit_grid` per TF: four ATR/R
+grid points (including one partial TP1/breakeven), two structural-target
+exits, two invalidation exits, two `trail_1r` trailing exits and two
+`session_close` exits. Structural targets use the predeclared projection
+`close + side × (bar high − bar low)`; invalidation exits use the signal bar low
+for LONG and high for SHORT. Management modes, stop-first ambiguity and both
+`--entry-model taker` and maker flags are identical to the existing
+simulation. `SUMMARY.md` adds a "Footprint dimension summaries" section
+(trade-count weighted gross/net by event, timeframe, filter and side) and the
+frozen footprint thresholds when `footprint` is selected; reports for other
+families are unchanged.
 
 ## Execution and reports
 

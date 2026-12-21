@@ -11,6 +11,9 @@ from .volume_profile import FAMILY as VP_FAMILY, VP_VARIANTS
 from .market_profile import (
     FAMILY as MP_FAMILY, MANAGEMENT_MODES, MP_BY_NAME, MP_FILTERS, MP_VARIANTS,
 )
+from .footprint import (
+    FAMILY as FOOTPRINT_FAMILY, FP_BY_NAME, FP_FILTERS, FP_VARIANTS,
+)
 
 
 def _maker_on(config: Config) -> bool:
@@ -56,6 +59,13 @@ def _summary(result: Result, config: Config, schema: str) -> str:
             lines.append(f'- liquidation files: {expected-len(gaps)}/{expected} UTC days ({len(gaps)} missing)')
             if gaps:
                 lines.append(f'- liquidation missing UTC days: {", ".join(map(str, gaps))}')
+        if label in result.footprint_gaps:
+            gaps = result.footprint_gaps[label]
+            lines.append(f'- aggTrades footprint files: {expected-len(gaps)}/{expected} UTC days '
+                         f'({len(gaps)} unavailable)')
+            if gaps:
+                lines.append('- aggTrades unavailable UTC days: ' +
+                             ', '.join(f'{day} ({status})' for day, status in gaps))
         lines.extend([
             f'- Same-bar ambiguous: {ambiguous}/{n}' + (f' ({ambiguous/n:.2%})' if n else ' (no scored trades)'),
             '- Missing signal inputs (one count per unavailable family/variant opportunity):',
@@ -77,6 +87,16 @@ def _summary(result: Result, config: Config, schema: str) -> str:
     if fit.mp is not None:
         lines.extend([f'- Market Profile realized-volatility percentile thresholds: '
                       f'low<={fit.mp.rv_low:.6g}, high>={fit.mp.rv_high:.6g}', ''])
+    if fit.footprint is not None:
+        fp_fit = fit.footprint
+        tape = ', '.join(f'{tf}m={value:.12g}'
+                         for tf, value in sorted(fp_fit.tps_p95.items()))
+        lines.extend([
+            f'- Footprint large-trade notional threshold (p99.9 design, log-bin upper edge): '
+            f'{fp_fit.large_notional:.12g}',
+            f'- Footprint tape trades/sec p95 by TF (design): {tape}',
+            f'- Footprint realized-volatility percentile thresholds: '
+            f'low<={fp_fit.rv_low:.6g}, high>={fp_fit.rv_high:.6g}', ''])
     if fit.cascades:
         lines.extend(['Liquidation notional thresholds (USDT):', '',
                       '| Minutes | Force order side | Known design windows | '
@@ -122,6 +142,9 @@ def _summary(result: Result, config: Config, schema: str) -> str:
     mp_rows = [row for row in rows if row['family'] == MP_FAMILY]
     if mp_rows:
         lines.extend(_mp_dimension_summary(mp_rows))
+    fp_rows = [row for row in rows if row['family'] == FOOTPRINT_FAMILY]
+    if fp_rows:
+        lines.extend(_footprint_dimension_summary(fp_rows))
     if maker:
         lines.extend(_maker_summary(rows, config))
     return '\n'.join(lines) + '\n'
@@ -285,6 +308,40 @@ def _mp_dimension_summary(rows: list[dict]) -> list[str]:
         ('side', ('LONG', 'SHORT'), lambda row: row['side']),
     )
     lines = ['', '## Market Profile dimension summaries', '',
+             'Trade-count weighted across the predeclared family exit grid; descriptive only.', '',
+             '| Dimension | Value | Design rows | Design N | Design gross bps | Design net bps | ' +
+             'Holdout N | Holdout gross bps | Holdout net bps |',
+             '|---|---|---:|---:|---:|---:|---:|---:|---:|']
+    for name, values, extract in dimensions:
+        for value in values:
+            selected = [row for row in rows if extract(row) == value]
+            if not selected:
+                continue
+            cells = []
+            for label in ('design', 'holdout'):
+                n = sum(int(row[f'{label}_n']) for row in selected)
+                gross = sum((row[f'{label}_mean_gross_bps'] or 0.) * int(row[f'{label}_n'])
+                            for row in selected)
+                net = sum((row[f'{label}_mean_net_bps'] or 0.) * int(row[f'{label}_n'])
+                          for row in selected)
+                cells.append((n, gross/n if n else None, net/n if n else None))
+            dn, dg, dnet = cells[0]
+            hn, hg, hnet = cells[1]
+            fmt = lambda value: f'{value:.4f}' if value is not None else ''
+            lines.append(f'| {name} | {value} | {len(selected)} | {dn} | {fmt(dg)} | {fmt(dnet)} | '
+                         f'{hn} | {fmt(hg)} | {fmt(hnet)} |')
+    return lines
+
+
+def _footprint_dimension_summary(rows: list[dict]) -> list[str]:
+    dimensions = (
+        ('event', tuple(dict.fromkeys(v.base for v in FP_VARIANTS)),
+         lambda row: FP_BY_NAME[row['setup']].base),
+        ('tf_minutes', ('5', '15', '60'), lambda row: str(row['tf_minutes'])),
+        ('filter', FP_FILTERS, lambda row: FP_BY_NAME[row['setup']].filter),
+        ('side', ('LONG', 'SHORT'), lambda row: row['side']),
+    )
+    lines = ['', '## Footprint dimension summaries', '',
              'Trade-count weighted across the predeclared family exit grid; descriptive only.', '',
              '| Dimension | Value | Design rows | Design N | Design gross bps | Design net bps | ' +
              'Holdout N | Holdout gross bps | Holdout net bps |',

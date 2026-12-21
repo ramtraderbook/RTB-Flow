@@ -18,6 +18,19 @@ from .market_profile import (
     bucket_volumes, day_type as mp_day_type, init_mp_state, poor_extremes,
     profile_shape, session_at, smoothed_extrema, value_area_migration,
 )
+from .footprint import (
+    FootprintState, footprint_bar_fields, init_fp_state, unknown_bar_fields,
+)
+
+FP_FIELD_NAMES = (
+    'fp_valid', 'fp_trades', 'fp_volume', 'fp_delta', 'fp_tps', 'fp_max_notional',
+    'fp_large_buy_count', 'fp_large_sell_count', 'fp_large_buy_notional',
+    'fp_large_sell_notional', 'fp_high_bucket_vol', 'fp_low_bucket_vol',
+    'fp_delta_high', 'fp_delta_low', 'fp_buy_high_zone', 'fp_sell_low_zone',
+    'fp_stack_buy_center', 'fp_stack_sell_center', 'fp_prior_stack_buy_center',
+    'fp_prior_stack_sell_center', 'fp_exhaust_high_push', 'fp_exhaust_low_push',
+    'fp_prior_thin_high', 'fp_prior_thin_low', 'fp_rv_percentile',
+)
 
 TFS = (5, 15, 60)
 SESSIONS = (('asia', 0), ('europe', 480), ('us', 810))
@@ -119,6 +132,31 @@ class Frame:
     mp_prior_session_vpoc: float = NAN
     mp_rv_percentile: float = NAN
     mp_daily_trend: float = NAN
+    fp_valid: bool = False
+    fp_trades: int = 0
+    fp_volume: float = NAN
+    fp_delta: float = NAN
+    fp_tps: float = NAN
+    fp_max_notional: float = NAN
+    fp_large_buy_count: int = 0
+    fp_large_sell_count: int = 0
+    fp_large_buy_notional: float = NAN
+    fp_large_sell_notional: float = NAN
+    fp_high_bucket_vol: float = NAN
+    fp_low_bucket_vol: float = NAN
+    fp_delta_high: float = NAN
+    fp_delta_low: float = NAN
+    fp_buy_high_zone: float = NAN
+    fp_sell_low_zone: float = NAN
+    fp_stack_buy_center: float = NAN
+    fp_stack_sell_center: float = NAN
+    fp_prior_stack_buy_center: float = NAN
+    fp_prior_stack_sell_center: float = NAN
+    fp_exhaust_high_push: bool = False
+    fp_exhaust_low_push: bool = False
+    fp_prior_thin_high: float = NAN
+    fp_prior_thin_low: float = NAN
+    fp_rv_percentile: float = NAN
 
 
 def value_area(bars: np.ndarray) -> tuple[float, float]:
@@ -250,15 +288,22 @@ def _init_vp_state(source: MarketSource, first: date, safety_check) -> VPState:
 
 
 def iter_features(source: MarketSource, first: date, last: date, *, safety_check=lambda: None,
-                  vp_levels: bool = False, mp_structure: bool = False) -> Iterator[Frame]:
+                  vp_levels: bool = False, mp_structure: bool = False,
+                  footprint: bool = False, footprint_thresholds=None) -> Iterator[Frame]:
     """Yield features in chronological close order; previous UTC day seeds ATR."""
     atr_states = {tf: _ATR() for tf in TFS}
     previous = source.day(first-DAY)
     for tf, state in atr_states.items():
         for high, low, close in zip(*_ohlc(previous.bars, tf)):
             state.update(float(high), float(low), float(close) if math.isfinite(high) else NAN)
-    vp_state = _init_vp_state(source, first, safety_check) if vp_levels else None
+    use_vp = vp_levels or footprint
+    vp_state = _init_vp_state(source, first, safety_check) if use_vp else None
     mp_state = init_mp_state(source, first, safety_check) if mp_structure else None
+    fp_state = init_fp_state(source, first, safety_check) if footprint else None
+    fp_large = None
+    if (footprint and footprint_thresholds is not None and
+            math.isfinite(getattr(footprint_thresholds, 'large_notional', NAN))):
+        fp_large = float(footprint_thresholds.large_notional)
     for day in days(first, last):
         safety_check()
         market = source.day(day)
@@ -266,7 +311,8 @@ def iter_features(source: MarketSource, first: date, last: date, *, safety_check
             vp_state.candidates = [c for c in vp_state.candidates
                                    if c[0] >= day - timedelta(days=NAKED_DAYS) and
                                    c[0] < day and c[2] is None]
-        yield from _day_frames(source, day, previous, market, atr_states, vp_state, mp_state)
+        yield from _day_frames(source, day, previous, market, atr_states, vp_state,
+                               mp_state, fp_state, footprint, fp_large)
         if vp_state is not None:
             if complete_bars(market.bars, MINUTES):
                 _, _, vpoc = profile_levels(market.bars)
@@ -275,12 +321,16 @@ def iter_features(source: MarketSource, first: date, last: date, *, safety_check
             vp_state.volume_days = (vp_state.volume_days + [market.bars[:, 4].copy()])[-REL_VOLUME_DAYS:]
         if mp_state is not None:
             mp_state.append_day(market.bars)
+        if fp_state is not None:
+            fp_state.append_day(market.bars)
         previous = market
 
 
 def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: MarketDay,
                 atr_states: dict[int, _ATR], vp_state: VPState | None = None,
-                mp_state: MPState | None = None) -> Iterator[Frame]:
+                mp_state: MPState | None = None, fp_state: FootprintState | None = None,
+                footprint: bool = False,
+                fp_large: float | None = None) -> Iterator[Frame]:
     bars = np.concatenate((previous.bars, market.bars))
     oi = np.concatenate((previous.oi, market.oi))
     good_prices = np.r_[0, np.cumsum(np.isfinite(bars[:, 0]))]
@@ -293,6 +343,12 @@ def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: Ma
     stamp = start_ms(day)
     vp = vp_state is not None
     mp = mp_state is not None
+    fp = footprint
+    if fp:
+        fp_day = source.footprint(day, fp_large)
+        fp_rv = fp_state.rv_percentile()
+        if fp_day is None:
+            fp_state.reset_bars()
     if mp:
         bars_day = market.bars
         if complete_bars(previous.bars, MINUTES):
@@ -512,10 +568,19 @@ def _day_frames(source: MarketSource, day: date, previous: MarketDay, market: Ma
                              mp_prior_session_vpoc, mp_rv, mp_trend)
             else:
                 mp_fields = ()
+            if fp:
+                if fp_day is None:
+                    fp_fields = unknown_bar_fields()
+                else:
+                    fp_fields = footprint_bar_fields(
+                        fp_day, tf, minute // tf - 1, high, low, close, fp_state, fp_rv)
+                fp_kwargs = dict(zip(FP_FIELD_NAMES, fp_fields))
+            else:
+                fp_kwargs = {}
             yield Frame(day, minute, tf, high, low, close, prev, atr, day_open, prior_high,
                         prior_low, vah, val, reentry, session_ranges, *map(float, moments[minute-1]),
                         prev_move, close-float(arr[0, 0]), tf < 60 and (minute-tf)%15 == 0,
                         tf < 60 and (minute-tf)%480 == 0, positioning, ratio, phase, funding,
                         bar_open, prior_vah, prior_val, prior_vpoc, dev_vah, dev_val, dev_vpoc,
                         naked_vpocs, day_vwap, bar_delta, bar_rel_volume, cvd_div_long,
-                        cvd_div_short, recent_closes, *mp_fields)
+                        cvd_div_short, recent_closes, *mp_fields, **fp_kwargs)
