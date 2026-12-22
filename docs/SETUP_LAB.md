@@ -581,3 +581,35 @@ Minute OHLC cannot resolve the true tick sequence, queue position or adverse
 selection. The profile is not a tick-volume profile, position data are
 sampled at 5m, and the p-values are approximations under dependence. These
 outputs are research evidence, not a claim of executable edge.
+
+## Causal L2 window features (research only)
+
+`backend_nautilus/analysis/setup_lab/l2_windows.py` reads raw `@depth@100ms`
+L2 windows from an absolute `--l2-root` (the parent of `btcusdt/depth_l2_raw`
+or the raw directory itself) and returns one causal row per UTC second:
+`ts_ms`, `mid`, `spread_bps`, bid/ask depth and imbalance inside 5/10/25 bps of
+mid, the largest resting level per side within 25 bps (price, quantity, age in
+seconds), the trailing 10 s and 60 s change in 10 bps depth per side, and
+`usable`. `usable` is false when the second carries a declared gap, cold start,
+continuity/seam flag, or an empty/crossed book; unusable rows never produce a
+trigger. Features at second `t` use only book data with timestamp `<= t`.
+Windows warm-start from checkpoints and are read in chunks of at most 20
+minutes (`MAX_CHUNK_MS`); the book and continuity helpers are imported read-only
+from the recorder and book-shock modules, and no input is modified.
+
+The S4 one-day benchmark counts 3-minute windows ending at each 1m close whose
+bar range contains the prior UTC day's VAH, VAL or VPOC, then writes one-row-per-
+second Parquet output under `results/setup_lab/l2_zone_trigger_bench/`:
+
+```bash
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/l2_zone_bench.py \
+  --l2-root D:/RTB-Flow/results/data-recovery/historical/cryptohftdata/btcusdt/depth_l2_raw \
+  --data-dir D:/RTB-Flow/data \
+  --day 2026-10-05 \
+  --out D:/RTB-Flow/results/setup_lab/l2_zone_trigger_bench/2026-10-05 \
+  --low-priority
+```
+
+The benchmark applies the shared memory guard (default 5 GiB RSS ceiling),
+prints window count, rows, usable fraction, wall time, rows/s and peak RSS, and
+stores `rows.parquet` plus `summary.json` in the output directory.
