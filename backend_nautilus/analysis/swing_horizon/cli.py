@@ -28,6 +28,9 @@ def cli_main(argv=None) -> int:
     parser.add_argument('--window', action='append', metavar='LABEL:FROM:TO',
                         help='Inclusive UTC window; repeat in ordered non-overlapping '
                              'order (e.g. design:2020-01-02:2022-12-31).')
+    parser.add_argument('--rule-set', choices=('default', 'plateau'), default='default',
+                        help='Frozen rule set: default (T1 families) or plateau '
+                             '(1D/intraday Donchian grid; seven year windows by default).')
     parser.add_argument('--data-dir', default='data', type=Path,
                         help='Read-only data root containing btcusdt/.')
     parser.add_argument('--extra-klines-dir', type=Path,
@@ -55,7 +58,13 @@ def cli_main(argv=None) -> int:
                 raise ValueError(f'invalid --{name.replace("_", "-")}')
         if args.seed < 0 or not (2 <= args.bootstrap_resamples <= 4000):
             raise ValueError('require seed >= 0 and 2-4000 bootstrap resamples')
-        windows = _parse_windows(args.window)
+        if args.window:
+            windows = _parse_windows(args.window)
+        elif args.rule_set == 'plateau':
+            from .plateau import plateau_windows
+            windows = plateau_windows()
+        else:
+            windows = _parse_windows(args.window)
         if args.low_priority:
             lower_priority()
         with MemoryGuard(args.min_free_ram_gb, args.max_rss_gb) as guard:
@@ -86,6 +95,7 @@ def cli_main(argv=None) -> int:
                 min_free_ram_gb=args.min_free_ram_gb,
                 max_rss_gb=args.max_rss_gb,
                 low_priority=args.low_priority,
+                rule_set=args.rule_set,
             )
             result = run_study(source, config, funding_rates=funding_rates,
                                safety_check=guard.check)
@@ -93,6 +103,9 @@ def cli_main(argv=None) -> int:
         print(f'rows: {len(result.rows)}')
         print(f'csv: {output/"results.csv"}')
         print(f'summary: {output/"SUMMARY.md"}')
+        if args.rule_set == 'plateau':
+            print(f'pooled: {output/"pooled.csv"}')
+            print(f'plateau: {output/"plateau_cells.csv"}')
         return 0
     except InsufficientMemory as exc:
         print(f'swing_horizon_study: {exc}', file=sys.stderr)

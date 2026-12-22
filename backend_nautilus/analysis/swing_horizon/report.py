@@ -210,6 +210,10 @@ def _summary(result: StudyResult) -> str:
 
 def write_outputs(result: StudyResult, config: Config, output: Path, *,
                   safety_check) -> None:
+    if config.rule_set == 'plateau':
+        from .plateau_report import write_plateau_outputs
+        return write_plateau_outputs(result, config, output,
+                                     safety_check=safety_check)
     if output.exists():
         raise ValueError(f'output must be a new directory: {output}')
     output.parent.mkdir(parents=True, exist_ok=True)
