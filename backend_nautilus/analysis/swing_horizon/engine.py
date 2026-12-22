@@ -63,6 +63,7 @@ class Config:
     min_free_ram_gb: float = 15.0
     max_rss_gb: float = 5.0
     low_priority: bool = False
+    rule_set: str = 'default'
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +74,9 @@ class StudyResult:
     first_eligible: dict[str, dict[int, str | None]]
     config: Config
     funding_enabled: bool = False
+    pooled_rows: list[dict] | None = None
+    plateau_cells: list[dict] | None = None
+    plateau_criteria: list[dict] | None = None
 
 
 def window_floors(name: str) -> int:
@@ -596,6 +600,12 @@ def run_study(source: CompressionMarketSource, config: Config, *,
               funding_rates: dict[int, float] | None = None,
               safety_check: Callable[[], None] = lambda: None) -> StudyResult:
     """Evaluate each labelled UTC window independently with fresh frozen state."""
+    if config.rule_set not in ('default', 'plateau'):
+        raise ValueError(f'unsupported rule set: {config.rule_set!r}')
+    if config.rule_set == 'plateau':
+        from .plateau import run_plateau_study
+        return run_plateau_study(source, config, funding_rates=funding_rates,
+                                 safety_check=safety_check)
     windows = validate_windows(config.windows)
     if not math.isfinite(config.cost_bps) or config.cost_bps < 0:
         raise ValueError('diagnostic cost must be finite and non-negative')

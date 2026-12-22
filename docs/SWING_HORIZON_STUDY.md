@@ -170,9 +170,105 @@ D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/swing_horizon_
   --low-priority
 ```
 
+## Opt-in plateau + intraday mode (S13/T3)
+
+The additive opt-in flag `--rule-set plateau` selects the preregistered
+plateau grid study; omitting it (or `--rule-set default`) preserves the
+default study behavior and artifacts byte-for-byte. All plateau rules are
+research-only: no Signal Engine, bots, Cribado cache hash surface, tuning,
+fill simulation or promotion evidence.
+
+- **Grid.** Prior-N lookbacks `N = {10, 15, 20, 30, 55}` completed 1D bars ×
+  holds `H = {240, 480, 720, 960, 1440}` minutes, mirrored LONG/SHORT.
+- **Daily rules `donchian_1d_lbN`.** Identical to T1 `donchian_1d`: decision
+  at the completed 1D close; LONG when close is strictly above the max high
+  of the previous N completed 1D bars, SHORT when strictly below their min
+  low (equality does not trigger); entry is the exact next 1m open; exit is
+  the exact open at entry+H. The current day is never in prior-N.
+- **Intraday rules `donchian_intraday_lbN`.** During UTC day D, at each
+  completed 5m bar close T, LONG when the 5m close is strictly above the
+  max high of the N completed 1D bars before day D, SHORT when strictly
+  below their min low (equality does not trigger); entry is the exact next
+  1m open after T; same N/H grid. At most one admitted trade per
+  rule/side/H per UTC day, plus the usual greedy non-overlap
+  (`next entry >= previous entry + H`). The current day D is not yet a
+  completed 1D bar and is excluded from prior-N.
+- **Shared layer.** Same drift baseline for the rule's decision TF (1D for
+  daily rules, 5m for intraday rules): every completed decision bar in that
+  side with the same side/H/admission and outcome function (intraday
+  baseline includes the one-per-UTC-day admission). Same nested flow layer
+  on the decision bar (`side*(2*taker_buy - volume)/volume > 0`, strict with
+  exact Decimal boundary near zero; base = aligned + reject + unknown), same
+  funding diagnostic, same reporting floors (`design >= 60`, `eval >= 30`,
+  other labels `>= 15` scored trades), same 13 bps diagnostic cost.
+- **Warmup.** Fresh state per window; at most 55 preceding UTC days capped
+  at data start 2020-01-01. All plateau rules of a decision TF wait until 55
+  completed 1D bars of history are ready (longest lookback gate); first
+  eligible timestamps are reported for 5m and 1D. An incomplete/missing 1D
+  bar resets the daily history and re-arms the gate.
+- **Windows.** Seven calendar years in one run: `y2020`
+  2020-01-02..2020-12-31, `y2021`..`y2025` full calendar years,
+  `y2026` 2026-01-01..2026-12-12. When `--rule-set plateau` is supplied
+  without `--window`, these seven windows are the default; explicit
+  `--window LABEL:FROM:TO` options still select custom ordered windows
+  (for example in tests).
+- **Pooled reporting.** `pooled.csv` aggregates the yearly scored trades by
+  trade count for rule gross and baseline gross (and funding means over
+  funding-known trades), without re-running one pooled 2020-01-02..
+  2026-12-12 window: a pooled re-run would change greedy admission at year
+  boundaries. `timing_value_bps` is the trade-count-weighted sum of yearly
+  timing values: `Σ_y n_y × timing_y / Σ_y n_y`, where
+  `n_y = rule scored trades in year y` and
+  `timing_y = yearly rule gross - yearly baseline gross` (years with
+  `n_y = 0` contribute nothing); this controls for regime drift across
+  years. The raw independently pooled difference
+  `pooled rule gross - pooled baseline gross` is kept only as the separate
+  diagnostic column `pooled_gross_minus_pooled_baseline_bps`, never used by
+  the criterion. `margin_after_cost_bps = pooled rule gross - 13`.
+- **Preregistered plateau criterion.** The criterion is only evaluated when
+  the run's windows are exactly the frozen S13 set
+  `y2020:2020-01-02:2020-12-31` … `y2026:2026-01-01:2026-12-12`; for any
+  custom/non-preregistered windows SUMMARY reports `not evaluated
+  (non-preregistered windows)` and `plateau_cells.csv` writes
+  `grid_criterion_met=not_evaluated`, while per-cell stats are still
+  reported. When evaluated on the `base` group, no tuning: a cell (N,H)
+  qualifies when its pooled `timing_value_bps > 0` AND its yearly
+  `timing_value_bps > 0` in at least 5 of 7 years. A grid/side (LONG daily,
+  SHORT daily, LONG intraday, SHORT intraday) passes when at least 15 of
+  its 25 (N,H) cells qualify. Per-cell rows report pooled trades, pooled
+  gross, pooled timing value, years positive gross, years positive timing,
+  margin after 13 bps and grid criterion fields.
+- **Artifacts.** In plateau mode the output directory contains
+  `results.csv` (same schema as default yearly rows, 10 rules × 2 sides ×
+  5 horizons × 4 groups = 400 rows per window; 2,800 for seven years),
+  `pooled.csv` (400 pooled rows), `plateau_cells.csv` (100 base cells),
+  and `SUMMARY.md` with the four criterion verdicts and per-cell tables.
+  Default mode still writes only `results.csv` and `SUMMARY.md` with the
+  frozen default 54 rule rows/window and 648 total rows for three windows.
+
+### T4 command (parent-run seven-year plateau study)
+
+```bash
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/swing_horizon_study.py \
+  --rule-set plateau \
+  --data-dir D:/RTB-Flow/data \
+  --extra-klines-dir D:/RTB-Flow/results/research_data/btcusdt/klines_1m \
+  --funding-file D:/RTB-Flow/data/btcusdt/funding_rate/funding_rates.json \
+  --window y2020:2020-01-02:2020-12-31 \
+  --window y2021:2021-01-01:2021-12-31 \
+  --window y2022:2022-01-01:2022-12-31 \
+  --window y2023:2023-01-01:2023-12-31 \
+  --window y2024:2024-01-01:2024-12-31 \
+  --window y2025:2025-01-01:2025-12-31 \
+  --window y2026:2026-01-01:2026-12-12 \
+  --out D:/RTB-Flow/results/swing_horizon/btc_swing_plateau_by_year_v1 \
+  --low-priority
+```
+
 ## CLI and artifacts
 
-`--help` lists all switches. `--out` must be a new directory (default
+`--help` lists all switches (`--rule-set {default,plateau}` defaults to
+`default`). `--out` must be a new directory (default
 `results/swing_horizon/<UTC timestamp>/`) and cannot be inside a data input
 or the Cribado cache. Optional `--bootstrap-resamples` (2–4000, default
 1000), `--seed` (default 12345), `--low-priority`, `--min-free-ram-gb`
@@ -196,4 +292,8 @@ horizon → group), staged and published atomically:
   sections, funding status and full rule table.
 
 Focused tests: `backend_nautilus/tests/analysis/test_swing_horizon_study.py`
-(synthetic 1m fixtures; no historical outcomes).
+(synthetic 1m fixtures; no historical outcomes) and the opt-in plateau tests
+`backend_nautilus/tests/analysis/test_swing_horizon_plateau.py` (prior-N
+exclusion, intraday strict equality, per-day + non-overlap admission,
+intraday 5m baseline, criterion arithmetic, trade-weighted pooled
+aggregation, plateau CLI artifacts and default byte-identity).
