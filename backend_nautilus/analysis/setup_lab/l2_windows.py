@@ -13,6 +13,7 @@ from backend_nautilus.analysis.book_shock.runner import _iter_l2_frames
 MAX_CHUNK_MS = 20 * 60 * 1000
 BAND_BPS = (5, 10, 25)
 LARGEST_BAND_BPS = 25
+LARGEST_AGE_CAP_S = 120.0
 TRAILING_SECONDS = (10, 60)
 BACKOFFSET_BPS = 10_000.0
 NAN = float("nan")
@@ -160,7 +161,8 @@ def _feature_row(ts_ms: int, snapshot: dict, first_seen: dict[str, dict[float, i
             price, qty = largest
             row[f"{side}_largest_price"] = price
             row[f"{side}_largest_qty"] = qty
-            row[f"{side}_largest_age_s"] = (ts_ms - updated_seen[side][price]) / 1000.0
+            row[f"{side}_largest_age_s"] = min(
+                (ts_ms - updated_seen[side][price]) / 1000.0, LARGEST_AGE_CAP_S)
     return row, True, updated_seen
 
 
@@ -215,6 +217,7 @@ def l2_window_rows(l2_root: Path, windows: Iterable[tuple[int, int]], *,
 
 
 __all__ = [
-    "BAND_BPS", "COLUMNS", "LARGEST_BAND_BPS", "MAX_CHUNK_MS", "TRAILING_SECONDS",
+    "BAND_BPS", "COLUMNS", "LARGEST_AGE_CAP_S", "LARGEST_BAND_BPS", "MAX_CHUNK_MS",
+    "TRAILING_SECONDS",
     "iter_l2_window_rows", "l2_window_rows",
 ]

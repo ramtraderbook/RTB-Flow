@@ -23,6 +23,9 @@ from .market_profile import (
 from .footprint import (
     FAMILY as FOOTPRINT_FAMILY, FootprintThresholds, FP_VARIANTS, fp_raw_signals,
 )
+from .l2_zone import (
+    FAMILY as L2_FAMILY, L2ZoneThresholds, VARIANTS as L2_VARIANTS,
+)
 
 _RANGES = tuple(f'{name}_{width}' for name, _ in SESSIONS for width in (30,60))
 _QUADRANTS = tuple(f'{hours}h_price_{price}_oi_{oi}' for hours in (1,4)
@@ -44,6 +47,7 @@ FAMILIES = {
     VP_FAMILY: tuple(variant.name for variant in VP_VARIANTS),
     MP_FAMILY: tuple(variant.name for variant in MP_VARIANTS),
     FOOTPRINT_FAMILY: tuple(variant.name for variant in FP_VARIANTS),
+    L2_FAMILY: L2_VARIANTS,
 }
 _CLOCKS = {'quarter_hour', 'funding_clock'}
 
@@ -59,6 +63,14 @@ class Key:
 def keys(selected: set[str]) -> Iterator[Key]:
     for family, variants in FAMILIES.items():
         if family not in selected:
+            continue
+        if family == L2_FAMILY:
+            for variant in variants:
+                zone = variant.split('_', 1)[0]
+                sides = ((1,) if zone == 'val' else (-1,) if zone == 'vah'
+                         else (1, -1))
+                for side in sides:
+                    yield Key(family, variant, 1, side)
             continue
         for variant in variants:
             sides = (1,) if '_price_up_' in variant else (-1,) if '_price_down_' in variant else (1,-1)
@@ -77,6 +89,7 @@ class Thresholds:
     context: ContextThresholds | None = None
     mp: MPThresholds | None = None
     footprint: FootprintThresholds | None = None
+    l2_zone: L2ZoneThresholds | None = None
 
 
 def _tails(values, probability):

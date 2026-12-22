@@ -97,6 +97,10 @@ def _summary(result: Result, config: Config, schema: str) -> str:
             f'- Footprint tape trades/sec p95 by TF (design): {tape}',
             f'- Footprint realized-volatility percentile thresholds: '
             f'low<={fp_fit.rv_low:.6g}, high>={fp_fit.rv_high:.6g}', ''])
+    if fit.l2_zone is not None:
+        lines.extend([
+            '- L2 zone trigger absorb volume quintile threshold (design, BTC per 60s): '
+            f'{fit.l2_zone.absorb_volume:.12g}', ''])
     if fit.cascades:
         lines.extend(['Liquidation notional thresholds (USDT):', '',
                       '| Minutes | Force order side | Known design windows | '
@@ -125,6 +129,8 @@ def _summary(result: Result, config: Config, schema: str) -> str:
                       '|---|---:|---:|',
                       *[f'| {side} | {n} | {median:.12g} |'
                         for side, (n, median) in sorted(context.median.items())], ''])
+    if result.l2_zone is not None:
+        lines.extend(_l2_zone_summary(result))
     lines.extend(['## Survivors', ''])
     if not survivors:
         lines.append('No survivors.')
@@ -148,6 +154,57 @@ def _summary(result: Result, config: Config, schema: str) -> str:
     if maker:
         lines.extend(_maker_summary(rows, config))
     return '\n'.join(lines) + '\n'
+
+
+def _l2_zone_summary(result: Result) -> list[str]:
+    info = result.l2_zone
+    lines = ['## L2 zone trigger events', '',
+             f'- Feature directory: {info["l2_zone_dir"]}',
+             '- One-minute decision clock; decision cutoff T is the bar exclusive end; '
+             'L2 features use the last whole-second sample at or before T - 1 s with '
+             'its trailing 60 s; entry at the next 1m open.',
+             '- Aggressive volume counts trades with timestamp in [T - 60 s, T) and is '
+             'validated causally; an event whose slice reaches or follows the day\'s first '
+             'invalid aggTrades row is excluded from all variants.',
+             '- Absorb volume threshold is fitted on design admitted events and frozen.']
+    for label in ('design', 'holdout'):
+        stats = info[label]
+        lines.append(
+            f'- {label.capitalize()}: {stats.get("admitted", 0)} admitted events, '
+            f'{stats.get("excluded", 0)} excluded (l2_rows='
+            f'{stats.get("excluded_l2_rows", 0)}, agg_invalid='
+            f'{stats.get("excluded_agg_invalid", 0)})')
+    lines.extend([
+        '',
+        '### Event-level uplift (independent simulation, no overlap skipping)',
+        '',
+        'Every admitted event is simulated independently for each exit config. Means are '
+        'gross bps over scored events; the difference is triggered mean minus all-admitted '
+        'mean, with a deterministic day-block bootstrap 95% interval. The bootstrap '
+        'interval is conditional on resampled draws containing a triggered event. The '
+        '30-trade floor of the S6 verdict uses the de-overlapped holdout trade count, not '
+        'the event-level table count.',
+        '',
+        '| Window | Zone | Side | Variant | Stop bps | Target bps | Timeout min | '
+        'Triggered N | Triggered gross bps | Admitted N | Admitted gross bps | '
+        'Difference bps | CI low bps | CI high bps |',
+        '|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ])
+
+    def fmt(value) -> str:
+        return '' if value is None else f'{value:.6f}'
+
+    for label in ('design', 'holdout'):
+        for row in info[label].get('event_rows', []):
+            lines.append(
+                f"| {row['window']} | {row['zone']} | {row['side']} | {row['variant']} | "
+                f"{row['stop_bps']:g} | {row['target_bps']:g} | {row['timeout_minutes']} | "
+                f"{row['triggered_n']} | {fmt(row['triggered_mean_gross_bps'])} | "
+                f"{row['admitted_n']} | {fmt(row['admitted_mean_gross_bps'])} | "
+                f"{fmt(row['difference_bps'])} | {fmt(row['ci_low_bps'])} | "
+                f"{fmt(row['ci_high_bps'])} |")
+    lines.append('')
+    return lines
 
 
 def _maker_summary(rows: list[dict], config: Config) -> list[str]:

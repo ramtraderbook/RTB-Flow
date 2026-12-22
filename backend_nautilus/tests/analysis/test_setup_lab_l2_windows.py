@@ -195,3 +195,17 @@ def test_determinism_two_runs_identical(tmp_path):
     first = l2_windows.l2_window_rows(root, windows)
     second = l2_windows.l2_window_rows(root, windows)
     assert_rows_equal(first, second)
+
+def test_largest_age_capped_at_120s_and_merged_matches_unmerged(tmp_path):
+    root = base_root(tmp_path / "l2")
+    decision = START + 200_000
+    merged = l2_windows.l2_window_rows(root, [(START, decision)])[-1]
+    separate = l2_windows.l2_window_rows(root, [(decision - 120_000, decision)])[-1]
+    for side in ("bid", "ask"):
+        key = f"{side}_largest_age_s"
+        assert merged[key] == pytest.approx(120.0)
+        assert separate[key] == pytest.approx(120.0)
+    assert_rows_equal([merged], [separate])
+    later = l2_windows.l2_window_rows(root, [(START, START + 130_000)])[-1]
+    assert later["bid_largest_age_s"] == pytest.approx(120.0)
+    assert later["ask_largest_age_s"] == pytest.approx(120.0)
