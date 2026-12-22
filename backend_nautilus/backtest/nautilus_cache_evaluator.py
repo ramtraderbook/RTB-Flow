@@ -491,6 +491,47 @@ def _build_strategy_context(
     return ctx
 
 
+def _clear_missing_comparison_operands(
+    registry: Any,
+    strategies: dict[str, Any] | None,
+    written_keys: set[str],
+) -> None:
+    """Fail-closed for indicator-vs-indicator operands missing from this snapshot.
+
+    The per-context registry is reused across snapshots; legacy keys keep their
+    historical behavior. For conditions using the new `value_indicator`
+    comparison feature only, a referenced LHS/RHS registry key not written or
+    derived by this feed must read as missing (None) for this evaluation rather
+    than inheriting a stale value from an earlier snapshot. Keys written by
+    `_feed_snapshot` itself (raw snapshot keys plus derived price fallbacks)
+    are preserved.
+    """
+    if not strategies:
+        return
+    keys: set[str] = set()
+    for strategy in strategies.values():
+        conditions = list(getattr(strategy, "required_conditions", ()) or ())
+        optional = getattr(strategy, "optional_conditions", None)
+        if optional is not None:
+            conditions.extend(getattr(optional, "conditions", ()) or ())
+        for cond in conditions:
+            value_indicator = getattr(cond, "value_indicator", None)
+            if value_indicator is None:
+                continue
+            for raw, timeframe in (
+                (getattr(cond, "indicator", None), getattr(cond, "timeframe", None)),
+                (value_indicator, getattr(cond, "value_timeframe", None)),
+            ):
+                if not isinstance(raw, str):
+                    continue
+                base = raw.split(".", 1)[0]
+                key = f"{base}_{timeframe}" if timeframe else base
+                keys.add(key)
+    for key in keys:
+        if key not in written_keys:
+            registry.set(key, None)
+
+
 def _feed_snapshot(
     ctx: StrategyContext,
     values: dict[str, Any],
@@ -537,6 +578,11 @@ def _feed_snapshot(
     """
     strategy = ctx.strategy
     registry = ctx.registry
+    # Keys actually written/derived by this feed for the PRE-overlay registry
+    # state (raw snapshot keys + derived price fallback). Keys that arrive only
+    # via values_post_htf are absent for this evaluation (fail closed) and are
+    # applied later, exactly when the existing overlay applies them.
+    written_keys: set[str] = set()
 
     # Inject non-None values into the per-strategy registry.
     # One-level (shallow) copy: el snapshot dict es compartido por los N
@@ -562,6 +608,7 @@ def _feed_snapshot(
             # timestamp (cache-only false-positive signal). The registry
             # must mirror the decoded snapshot exactly on every pass.
             registry.set(key, None)
+            written_keys.add(key)
             continue
         try:
             safe_value = (
@@ -570,6 +617,7 @@ def _feed_snapshot(
                 else value
             )
             registry.set(key, safe_value)
+            written_keys.add(key)
         except Exception:
             ctx.dropped_values += 1
 
@@ -618,8 +666,18 @@ def _feed_snapshot(
     # below both use the live price, not the frozen snapshot value.
     if isinstance(live_close, (int, float)) and live_close > 0:
         registry.set("ohlcv_close", live_close)
+        written_keys.add("ohlcv_close")
     elif not registry.get("ohlcv_close"):
         registry.set("ohlcv_close", seg_close)
+        written_keys.add("ohlcv_close")
+
+    # New indicator-vs-indicator conditions only: referenced operands not
+    # written/derived by THIS feed must read as missing instead of inheriting a
+    # stale registry key. Legacy conditions (no value_indicator) are untouched
+    # (byte-identical).
+    _clear_missing_comparison_operands(
+        registry, getattr(strategy, "_strategies", None), written_keys
+    )
 
     ts_ms = float(ts_event_ms)
 

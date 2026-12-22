@@ -465,6 +465,95 @@ value: "BULLISH"
 value: BULLISH       # Depende del parser YAML — mejor siempre con comillas
 ```
 
+### Comparación indicador vs indicador (campos opcionales)
+
+Además de comparar un indicador contra un valor constante (`value`), una condición de
+entrada puede comparar **dos indicadores entre sí** con estos campos opcionales
+(todos ausentes por defecto ⇒ comportamiento existente idéntico):
+
+```yaml
+required_conditions:
+  - module: "general"
+    indicator: "ohlcv_close"       # operando izquierdo (se resuelve + timeframe como siempre)
+    operator: ">"                  # operadores: >, <, >=, <=, ==, !=
+    value_indicator: "donchian_1D_upper"  # operando derecho: nombre EXACTO del registry
+    # value_timeframe: "1D"        # opcional: se concatena como indicator+timeframe (base_{tf})
+    value_lag_evaluations: 1        # opcional: entero >= 1; valor capturado N evaluaciones 5m atrás
+    only_at_close: "1D"             # opcional: "1D" o "4h" — solo en cierre UTC exacto de ese TF
+    description: "cierre diario > canal Donchian 1D previo"
+```
+
+Reglas semánticas (motor canónico `backend_nautilus/signals/trigger_evaluator.py`):
+
+- **`value_indicator`** reemplaza a `value` como operando derecho. Se resuelve exactamente
+  como `indicator` + `timeframe`: nombre base del registry, punto para subfield
+  (`nombre.subfield`), y `value_timeframe` opcional que agrega `_{tf}` al final. Para keys
+  con el TF embebido (p. ej. `donchian_{tf}_upper` = `donchian_1D_upper`) usá el nombre
+  completo en `value_indicator` y omití `value_timeframe`.
+- **`value` y `value_indicator` son mutuamente excluyentes**: una condición de entrada
+  declara exactamente uno de los dos. `value_timeframe` y `value_lag_evaluations`
+  requieren `value_indicator`. Los campos nuevos son opcionales solo si están
+  ausentes; un `null` explícito (`value_indicator: null`, `value_timeframe: null`,
+  `value_lag_evaluations: null`, `only_at_close: null`) se rechaza con un mensaje
+  que nombra el campo. El validador de carga (`strategy_validator.py`) rechaza
+  combinaciones/tipos inválidos con mensaje explícito; el loader lee estos campos (no
+  se descartan en silencio). El diagnóstico de campos faltantes de una condición con
+  `value_indicator` lista los requeridos sin `value`
+  (`module`, `indicator`, `operator`, `description`); las condiciones constantes
+  conservan el mensaje histórico con `value` incluido.
+- **`value_lag_evaluations`**: entero >= 1. Usa el valor del operando derecho **capturado
+  en la N-ésima evaluación 5m previa de la estrategia** (causal: la evaluación actual
+  siempre usa capturas de evaluaciones anteriores; la captura se registra exactamente
+  una vez por llamada a `evaluate_strategy`, después de evaluar y también si hay un
+  early return como veto macro o freshness stale; los skips de posición/cooldown que
+  no llaman al evaluador siguen cortando la contigüidad). Es independiente del orden
+  de despacho de actores 1D.
+- **`only_at_close`**: `"1D"` o `"4h"`. La condición solo puede ser verdadera en la
+  evaluación 5m cuyo cierre de barra coincide exactamente con un cierre UTC de ese TF
+  (`00:00` para 1D; `00/04/08/12/16/20:00` para 4h); fuera de ese cierre es `False`.
+- **Fail-closed:** operando faltante/`None`, operador de orden con operando no numérico,
+  historia insuficiente (arranque en frío, reinicio o hueco), o una captura no contigua
+  (el timestamp capturado no está exactamente `5m × N` antes en sim-time) ⇒ condición
+  `False`. El estado de lag vive en la instancia del evaluador/estrategia y usa solo
+  sim-time; su historial está acotado (`deque(maxlen = max lag)`).
+- **Cribado (cache Nautilus):** estas condiciones se evalúan desde los snapshots 5m en
+  orden por el mismo `YAMLSignalStrategy._evaluate`/`TriggerEvaluator`; si el snapshot no
+  provee el operando necesario (clave referenciada ausente del snapshot actual y no
+  escrita/derivada por el mismo feed para el estado PRE-overlay — p. ej. el fallback
+  `ohlcv_close` derivado de `ohlcv_5m_close` se preserva — incluso si un snapshot previo
+  la tenía) se limpia a `None` para esa evaluación y la condición es `False` (fail-closed;
+  solo claves de condiciones con `value_indicator`, sin alterar el comportamiento de otras
+  claves). Las claves que solo llegan vía `values_post_htf` no cuentan como escritas para
+  la evaluación pre-overlay y se aplican recién cuando el overlay existente las aplica
+  (context refresh). Igual que siempre, el Cribado solo responde "¿genera señales?": nunca
+  se rankea por su PnL/WR aproximado.
+- **Paridad backtest/live:** el mismo camino de código corre en backtest, replay de
+  snapshots Cribado y live (solo cambia la fuente de datos y el `FreshnessTracker`).
+
+Ejemplo objetivo (breakout diario, cierre 00:00 UTC contra el canal Donchian 1D previo):
+```yaml
+name: "daily_donchian_breakout_long"
+version: "2.0"
+description: "Cierre diario por encima del canal Donchian 1D de los 20 días previos"
+direction: "LONG"
+required_conditions:
+  - module: "general"
+    indicator: "ohlcv_close"
+    operator: ">"
+    value_indicator: "donchian_1D_upper"
+    value_lag_evaluations: 1
+    only_at_close: "1D"
+    description: "cierre diario > canal donchian 1D capturado a las 23:55"
+stop_loss:
+  type: "none"                    # o un stop amplio (ver §9); type none es opt-in explícito
+exit_config:
+  max_hold_seconds: 43200         # 12 horas
+```
+En la evaluación de las 00:00 UTC, `ohlcv_close` es el cierre de la barra 5m recién cerrada
+(23:55–00:00 = cierre diario completado) y el valor de `donchian_1D_upper` con lag 1 es el
+capturado en la evaluación 5m previa (23:55), que contiene el canal de los 20 días
+completados anteriores — inmune al orden de despacho del actor 1D en el mismo instante.
+
 ### Required vs Optional
 
 **Required conditions:** TODAS deben cumplirse para generar señal.

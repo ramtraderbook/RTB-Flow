@@ -86,10 +86,19 @@ VALID_MARKET_MODES = {m.value for m in MarketMode}
 KNOWN_MODULES: frozenset[str] = frozenset().union(*ACTIVE_MODULES.values())
 
 # Keys the loader dereferences on every condition dict (`c["module"]`, etc.).
-# A condition missing any of these raises an opaque KeyError during construction
-# (silently dropped by the loader's generic except) — precheck turns it into a
-# clear, strategy-named StrategyValidationError instead.
-_REQUIRED_CONDITION_KEYS = ("module", "indicator", "operator", "value", "description")
+# Constant conditions keep the legacy diagnostic keys (including `value`);
+# `value_indicator` conditions replace `value` so their required list omits it.
+_REQUIRED_CONDITION_KEYS = ("module", "indicator", "operator", "description")
+_LEGACY_REQUIRED_CONDITION_KEYS = (
+    "module", "indicator", "operator", "value", "description"
+)
+_NEW_CONDITION_FIELD_KEYS = (
+    "value_indicator",
+    "value_timeframe",
+    "value_lag_evaluations",
+    "only_at_close",
+)
+_VALID_ONLY_AT_CLOSE = frozenset({"1D", "4h"})
 
 
 def _is_number(v) -> bool:
@@ -174,12 +183,99 @@ def precheck_raw_strategy_shapes(raw_data: dict, name: str = "?") -> None:
             if not isinstance(cond, dict):
                 _fail(f"{ctx}[{i}] debe ser un mapping (dict); recibido "
                       f"{type(cond).__name__}")
-            missing = [k for k in _REQUIRED_CONDITION_KEYS if k not in cond]
+            if ctx == "exit_conditions":
+                required_keys = _LEGACY_REQUIRED_CONDITION_KEYS
+            elif "value_indicator" in cond:
+                required_keys = _REQUIRED_CONDITION_KEYS
+            else:
+                required_keys = _LEGACY_REQUIRED_CONDITION_KEYS
+            missing = [k for k in required_keys if k not in cond]
             if missing:
                 _fail(
                     f"{ctx}[{i}] le falta(n) el/los campo(s) {missing} "
-                    f"(requeridos: {list(_REQUIRED_CONDITION_KEYS)})"
+                    f"(requeridos: {list(required_keys)})"
                 )
+            if ctx == "exit_conditions":
+                forbidden = [k for k in _NEW_CONDITION_FIELD_KEYS if k in cond]
+                if forbidden:
+                    _fail(
+                        f"{ctx}[{i}] usa campo(s) {forbidden} — solo soportados "
+                        f"en required_conditions/optional_conditions (entrada), "
+                        f"no en exit_conditions"
+                    )
+                continue
+            has_value = "value" in cond
+            has_value_indicator = "value_indicator" in cond
+            if has_value_indicator and cond.get("value_indicator") is None:
+                _fail(
+                    f"{ctx}[{i}] value_indicator no puede ser null "
+                    f"(omitilo si no aplica; ausente = default)"
+                )
+            if has_value and has_value_indicator:
+                _fail(
+                    f"{ctx}[{i}] tiene 'value' y 'value_indicator' a la vez "
+                    f"(mutuamente excluyentes; usá uno solo)"
+                )
+            if not has_value and not has_value_indicator:
+                _fail(
+                    f"{ctx}[{i}] le falta 'value' o 'value_indicator' "
+                    f"(uno de los dos es requerido)"
+                )
+            if has_value_indicator:
+                vi = cond.get("value_indicator")
+                if not isinstance(vi, str) or not vi.strip():
+                    _fail(
+                        f"{ctx}[{i}] value_indicator debe ser un nombre de "
+                        f"indicador no vacío; recibido {vi!r}"
+                    )
+            if "value_timeframe" in cond:
+                vt = cond.get("value_timeframe")
+                if vt is None:
+                    _fail(
+                        f"{ctx}[{i}] value_timeframe no puede ser null "
+                        f"(omitilo si no aplica; ausente = default)"
+                    )
+                if not has_value_indicator:
+                    _fail(
+                        f"{ctx}[{i}] value_timeframe requiere value_indicator"
+                    )
+                if not isinstance(vt, str) or not vt.strip():
+                    _fail(
+                        f"{ctx}[{i}] value_timeframe debe ser un timeframe "
+                        f"no vacío; recibido {vt!r}"
+                    )
+            if "value_lag_evaluations" in cond:
+                lag = cond.get("value_lag_evaluations")
+                if lag is None:
+                    _fail(
+                        f"{ctx}[{i}] value_lag_evaluations no puede ser null "
+                        f"(omitilo si no aplica; ausente = default)"
+                    )
+                if not has_value_indicator:
+                    _fail(
+                        f"{ctx}[{i}] value_lag_evaluations requiere "
+                        f"value_indicator"
+                    )
+                if isinstance(lag, bool) or not isinstance(lag, int) or lag < 1:
+                    _fail(
+                        f"{ctx}[{i}] value_lag_evaluations={lag!r} inválido; "
+                        f"esperado entero >= 1"
+                    )
+            if "only_at_close" in cond:
+                only_at_close = cond.get("only_at_close")
+                if only_at_close is None:
+                    _fail(
+                        f"{ctx}[{i}] only_at_close no puede ser null "
+                        f"(omitilo si no aplica; ausente = default)"
+                    )
+                if (
+                    not isinstance(only_at_close, str)
+                    or only_at_close not in _VALID_ONLY_AT_CLOSE
+                ):
+                    _fail(
+                        f"{ctx}[{i}] only_at_close={only_at_close!r} inválido; "
+                        f"esperado uno de {sorted(_VALID_ONLY_AT_CLOSE)}"
+                    )
 
     # required_conditions OR the legacy entry_conditions alias (loader accepts both)
     raw_required = raw_data.get("required_conditions")
@@ -249,6 +345,59 @@ def validate_and_normalize_strategy(
                 f"{ctx}: operador '{cond.operator}' inválido "
                 f"(condición '{cond.description}'); "
                 f"esperado uno de {sorted(VALID_OPERATORS)}"
+            )
+
+    # ── new optional indicator-vs-indicator condition fields ─────────────────
+    # Validates parsed SignalCondition objects too (programmatic construction),
+    # not only raw YAML (precheck handles missing/mutually-exclusive raw keys).
+    entry_conditions = list(strategy.required_conditions)
+    if strategy.optional_conditions is not None:
+        entry_conditions.extend(strategy.optional_conditions.conditions)
+    for cond in entry_conditions:
+        vi = getattr(cond, "value_indicator", None)
+        vt = getattr(cond, "value_timeframe", None)
+        lag = getattr(cond, "value_lag_evaluations", None)
+        only_at_close = getattr(cond, "only_at_close", None)
+        if vi is not None and cond.value is not None:
+            _fail(
+                "condición '" + str(cond.description) + "' tiene 'value' y "
+                "'value_indicator' a la vez (mutuamente excluyentes; usá uno solo)"
+            )
+        if vi is not None:
+            if not isinstance(vi, str) or not vi.strip():
+                _fail(
+                    f"condición '{cond.description}': value_indicator debe ser "
+                    f"un nombre de indicador no vacío; recibido {vi!r}"
+                )
+        if vt is not None:
+            if vi is None:
+                _fail(
+                    f"condición '{cond.description}': value_timeframe requiere "
+                    f"value_indicator"
+                )
+            if not isinstance(vt, str) or not vt.strip():
+                _fail(
+                    f"condición '{cond.description}': value_timeframe debe ser "
+                    f"un timeframe no vacío; recibido {vt!r}"
+                )
+        if lag is not None:
+            if vi is None:
+                _fail(
+                    f"condición '{cond.description}': value_lag_evaluations "
+                    f"requiere value_indicator"
+                )
+            if isinstance(lag, bool) or not isinstance(lag, int) or lag < 1:
+                _fail(
+                    f"condición '{cond.description}': "
+                    f"value_lag_evaluations={lag!r} inválido; esperado entero >= 1"
+                )
+        if only_at_close is not None and (
+            not isinstance(only_at_close, str)
+            or only_at_close not in _VALID_ONLY_AT_CLOSE
+        ):
+            _fail(
+                f"condición '{cond.description}': only_at_close={only_at_close!r} "
+                f"inválido; esperado uno de {sorted(_VALID_ONLY_AT_CLOSE)}"
             )
 
     # ── FIX 5: module NAME validity (typo guard) on every condition ───────────

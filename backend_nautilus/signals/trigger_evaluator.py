@@ -13,9 +13,11 @@ which is the ONLY mode used in Nautilus backtest.
 """
 from __future__ import annotations
 
+from collections import deque
 import logging
+import math
 
-from typing import Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from backend_nautilus.signals.context_state import ContextState
 from backend_nautilus.signals.freshness import get_source_for_indicator
@@ -58,6 +60,18 @@ _SWEEP_ALIAS_WARNED: set[tuple[str, str]] = set()
 # Canonical alias mapping: legacy → canonical
 _SWEEP_ALIAS_MAP: dict[str, str] = {"BUY": "UP", "SELL": "DOWN"}
 
+# Evaluation cadence is 5m bars; lag history contiguity is checked against it.
+_5M_EVAL_MS = 300_000.0
+_ONLY_AT_CLOSE_PERIOD_MS = {"1D": 86_400_000, "4h": 14_400_000}
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
 
 class TriggerEvaluator:
     """Evalúa la capa de triggers de baja latencia.
@@ -84,6 +98,9 @@ class TriggerEvaluator:
         self._backtest_mode: bool = True
         # Mode string for error messages.
         self._backtest_mode_str: str | None = "precise"
+        # Per-condition lag history: id(condition) -> deque[(ts_ms, value)].
+        # Updated once per 5m evaluation after evaluating (sim-time only).
+        self._condition_history: dict[int, deque[tuple[float, Any]]] = {}
 
     # ── Evaluación principal ───────────────────────────────────────────
 
@@ -97,7 +114,45 @@ class TriggerEvaluator:
 
         Retorna siempre un EvaluationResult completo — signal="HOLD" si no hay
         condiciones suficientes o el contexto está inválido.
+
+        RHS lag history is captured exactly once per evaluate call in the
+        wrapper's finally — including early returns such as a macro veto or
+        live freshness HOLD — so a contiguous call sequence keeps its history.
+        Position/cooldown skips (no evaluate call) still produce a gap.
         """
+        eval_error: BaseException | None = None
+        try:
+            return self._evaluate_strategy_inner(strategy, context, now_ms)
+        except BaseException as exc:
+            eval_error = exc
+            raise
+        finally:
+            try:
+                self._record_condition_history(strategy, now_ms)
+            except BaseException as capture_exc:
+                if eval_error is not None:
+                    # Capture failure must never mask the original evaluation
+                    # exception that is already propagating.
+                    logger.warning(
+                        "[%s] RHS lag history capture failed while propagating %s: %s",
+                        getattr(strategy, "name", "?"),
+                        type(eval_error).__name__,
+                        capture_exc,
+                        exc_info=(
+                            type(capture_exc),
+                            capture_exc,
+                            capture_exc.__traceback__,
+                        ),
+                    )
+                else:
+                    raise
+
+    def _evaluate_strategy_inner(
+        self,
+        strategy: Strategy,
+        context: Optional[ContextState],
+        now_ms: float,
+    ) -> EvaluationResult:
         # ?? 1. Macro entry authority ??????????????????????????????????????????
         macro_enabled = getattr(strategy, "macro_entry_gate_enabled", True)
         decision = MacroEntryDecision.ENFORCED_ALLOWED if macro_enabled else MacroEntryDecision.BYPASSED
@@ -185,6 +240,9 @@ class TriggerEvaluator:
                 "[%s] optional '%s' → %s",
                 strategy.name, cond.description, result,
             )
+
+        # Capture lag basis AFTER evaluating this cycle happens in the public
+        # evaluate_strategy wrapper's finally (exactly once per call).
 
         optional_check_passed = optional_passed >= min_required
 
@@ -297,6 +355,26 @@ class TriggerEvaluator:
             # OPTIONAL en backtest, o cualquier condición en live → False (parity).
             return False
 
+        # ── Optional TF-close gate (only_at_close) ────────────────────────────
+        only_at_close = getattr(condition, "only_at_close", None)
+        if only_at_close is not None:
+            period_ms = (
+                _ONLY_AT_CLOSE_PERIOD_MS.get(only_at_close)
+                if isinstance(only_at_close, str) else None
+            )
+            if period_ms is None or now_ms is None:
+                return False
+            try:
+                now_float = float(now_ms)
+            except (TypeError, ValueError):
+                return False
+            if (
+                not math.isfinite(now_float)
+                or not now_float.is_integer()
+                or int(now_float) % period_ms != 0
+            ):
+                return False
+
         # ── B2 (M4): per-condition REST staleness — FAIL-SAFE, live-only ──────
         # Ported from backend/signals/trigger_evaluator.py:267-279. Backtest sets
         # freshness_tracker=None → skipped entirely (backtest behavior UNCHANGED).
@@ -319,6 +397,12 @@ class TriggerEvaluator:
                 logger.debug(
                     "Condición '%s' omitida — source '%s' stale (live).",
                     condition.description, source,
+                )
+                return False
+            if not self._is_value_source_fresh(condition, now_ms):
+                logger.debug(
+                    "Condición '%s' omitida — value_indicator source stale (live).",
+                    condition.description,
                 )
                 return False
 
@@ -348,7 +432,28 @@ class TriggerEvaluator:
             if value is None:
                 return False
 
-        cond_value = condition.value
+        value_indicator = getattr(condition, "value_indicator", None)
+        if value_indicator is None:
+            cond_value = condition.value
+        else:
+            lag = getattr(condition, "value_lag_evaluations", None)
+            if lag is not None:
+                if now_ms is None:
+                    return False
+                history = self._condition_history.get(id(condition))
+                if history is None or len(history) < lag:
+                    return False
+                captured_ts, captured_value = history[-lag]
+                if float(now_ms) - captured_ts != _5M_EVAL_MS * lag:
+                    return False
+                if captured_value is None:
+                    return False
+                cond_value = captured_value
+            else:
+                found, current_value = self._resolve_value_indicator(condition)
+                if not found or current_value is None:
+                    return False
+                cond_value = current_value
 
         # ── sweep_direction alias normalization (BUY→UP, SELL→DOWN) ─────
         if base_name == "sweep_direction":
@@ -377,10 +482,82 @@ class TriggerEvaluator:
                 )
             return False
 
+        # Indicator-vs-indicator ordering must compare finite real numbers
+        # (reject bool/containers/etc. fail-closed).
+        if value_indicator is not None and condition.operator in _ORDERING_OPS:
+            if not _is_finite_number(value) or not _is_finite_number(cond_value):
+                return False
+
         try:
             return bool(op_func(value, cond_value))
         except (TypeError, ValueError):
             return False
+
+    # ── Indicator-vs-indicator helpers ────────────────────────────────
+
+    def _resolve_value_indicator(self, condition: SignalCondition) -> tuple[bool, Any]:
+        """Resolve condition.value_indicator (+ value_timeframe) exactly like
+        indicator + timeframe, including dot-notation subfield extraction."""
+        raw = getattr(condition, "value_indicator", None)
+        if raw is None:
+            return False, None
+        base_name = raw
+        subfield = None
+        if "." in base_name:
+            base_name, subfield = base_name.split(".", 1)
+        indicator_name = base_name
+        value_timeframe = getattr(condition, "value_timeframe", None)
+        if value_timeframe:
+            indicator_name = f"{indicator_name}_{value_timeframe}"
+        resolved = self.registry.get(condition.module, indicator_name)
+        if resolved is None:
+            return False, None
+        if subfield:
+            if not isinstance(resolved, dict):
+                return False, None
+            resolved = resolved.get(subfield)
+            if resolved is None:
+                return False, None
+        return True, resolved
+
+    def _is_value_source_fresh(self, condition: SignalCondition, now_ms: float) -> bool:
+        if self._freshness_tracker is None or now_ms is None:
+            return True
+        value_indicator = getattr(condition, "value_indicator", None)
+        if value_indicator is None:
+            return True
+        value_timeframe = getattr(condition, "value_timeframe", None)
+        name = f"{value_indicator}_{value_timeframe}" if value_timeframe else value_indicator
+        source = get_source_for_indicator(name)
+        return not (
+            self._freshness_tracker.has_threshold(source)
+            and self._freshness_tracker.was_touched(source)
+            and not self._freshness_tracker.is_fresh(source, now_ms)
+        )
+
+    def _record_condition_history(self, strategy: Strategy, now_ms: float) -> None:
+        """Capture current right-operand values once per 5m entry evaluation."""
+        if now_ms is None:
+            return
+        conditions = list(strategy.required_conditions)
+        if strategy.optional_conditions is not None:
+            conditions.extend(strategy.optional_conditions.conditions)
+        for condition in conditions:
+            lag = getattr(condition, "value_lag_evaluations", None)
+            if lag is None:
+                continue
+            if getattr(condition, "value_indicator", None) is None:
+                continue
+            history = self._condition_history.get(id(condition))
+            if history is None or history.maxlen != lag:
+                history = deque(history or (), maxlen=lag)
+                self._condition_history[id(condition)] = history
+            if not self._is_value_source_fresh(condition, now_ms):
+                captured = None
+            else:
+                found, value = self._resolve_value_indicator(condition)
+                captured = value if found else None
+            history.append((float(now_ms), captured))
 
     # ── Lógica de decisión ─────────────────────────────────────────
 
