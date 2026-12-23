@@ -25,6 +25,7 @@ from backend_nautilus.signals.strategy_validator import (
     StrategyValidationError,
     precheck_raw_strategy_shapes,
     validate_and_normalize_strategy,
+    validate_intrabar_comparison_support,
 )
 from backend_nautilus.utils.logger import get_logger
 
@@ -208,6 +209,7 @@ def uniform_evaluation_config(strategies) -> EvaluationConfig:
         return EvaluationConfig()
     entries = []
     for strategy in values:
+        validate_intrabar_comparison_support(strategy)
         ev = getattr(strategy, "evaluation", None) or EvaluationConfig()
         mode = getattr(ev, "mode", "bar_close")
         interval = getattr(ev, "interval_seconds", None) if mode == "interval" else None
@@ -408,9 +410,13 @@ def _load_condition(c: dict) -> SignalCondition:
         module=c["module"],
         indicator=c["indicator"],
         operator=c["operator"],
-        value=c["value"],
+        value=c.get("value"),
         description=c["description"],
         timeframe=c.get("timeframe"),
+        value_indicator=c.get("value_indicator"),
+        value_timeframe=c.get("value_timeframe"),
+        value_lag_evaluations=c.get("value_lag_evaluations"),
+        only_at_close=c.get("only_at_close"),
     )
 
 
@@ -616,6 +622,7 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
         **execution_kwargs,
     )
     strategy.evaluation = evaluation_config
+    validate_intrabar_comparison_support(strategy)
 
     # Unvalidated — caller runs validate_and_normalize_strategy().
     return strategy

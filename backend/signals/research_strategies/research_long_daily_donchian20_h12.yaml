@@ -1,0 +1,42 @@
+# Research-validation YAML — NOT for paper/live.
+# Exits intentionally mirror the research rule (fixed 12h hold): no stop loss,
+# no take profits/trailing, no exit_conditions and context_invalidation: false.
+# This intentionally deviates from the hand-written-YAML context_invalidation
+# safety-net convention; do not promote or run live.
+name: "research_long_daily_donchian20_h12"
+version: "2.0"
+description: "Research-validation YAML only — NOT for paper/live. Reproduces the plateau-validated LONG daily Donchian(20) rule: at the UTC 00:00 1D close, long when ohlcv_close (the completed daily close) is above donchian_1D_upper captured at the previous 5m evaluation (prior 20 completed days). Exits intentionally mirror the research rule with a fixed 12h (43200s) max hold: no stop loss, no take profits/trailing, no exit_on_exhaustion, and context_invalidation: false. This deviates from the hand-written-YAML context_invalidation safety-net convention and is NOT for paper/live."
+direction: "LONG"
+enabled: true
+macro_entry_gate_enabled: false
+primary_timeframe: "5m"
+cooldown_seconds: 0
+max_daily_trades: 1
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - TRENDING_BEARISH
+  - RANGE
+  - TRANSITION
+required_conditions:
+  - module: "general"
+    indicator: "ohlcv_close"
+    operator: ">"
+    value_indicator: "donchian_1D_upper"
+    value_lag_evaluations: 1
+    only_at_close: "1D"
+    description: "Cierre diario (00:00 UTC) > canal superior Donchian 20 días 1D capturado en la evaluación 5m previa"
+stop_loss:
+  type: "none"
+position_size:
+  base_pct: 100.0
+  per_extra_optional: 0.0
+  max_pct: 100.0
+exit_config:
+  trailing:
+    enabled: false
+  context_invalidation: false
+  max_hold_seconds: 43200
+tags:
+  - research-validation
+  - daily-donchian
+  - not-for-paper-live

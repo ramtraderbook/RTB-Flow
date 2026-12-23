@@ -87,9 +87,13 @@ from backend_nautilus.signals.models import (
     SignalType,
     Strategy as SignalStrategy,
 )
+from backend_nautilus.signals.planning import condition_operand_refs
 from backend_nautilus.signals.strategy_loader import (
     load_strategies,
     uniform_evaluation_config,
+)
+from backend_nautilus.signals.strategy_validator import (
+    validate_intrabar_comparison_support,
 )
 from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
 from backend_nautilus.utils.logger import get_logger
@@ -120,14 +124,14 @@ def _order_cid_text(value):
     return text or None
 
 
-def _entry_condition_registry_key(condition) -> str:
-    """Resolve a condition's flat registry key exactly like entry evaluation."""
-    base_name = condition.indicator
-    if "." in base_name:
-        base_name = base_name.split(".", 1)[0]
-    if getattr(condition, "timeframe", None):
-        base_name = f"{base_name}_{condition.timeframe}"
-    return base_name
+def _entry_condition_registry_keys(condition) -> tuple[str, ...]:
+    """Resolve every registry key a condition reads, exactly like evaluation.
+
+    Includes the left operand (indicator + timeframe) and, when present, the
+    right comparison operand (value_indicator + value_timeframe), sharing the
+    planner/evaluator dot-notation and suffix resolution via operand refs.
+    """
+    return tuple(ref.key for ref in condition_operand_refs(condition))
 
 
 _ON_CHANGE_UNREMEMBERED = object()
@@ -869,6 +873,27 @@ class YAMLSignalStrategy(Strategy):
             trade['_replay_eod_close_requested'] = True
             self._stamp_eod_exit_decision(trade)
 
+    def _warn_unavailable_value_indicators(self) -> None:
+        """Log one WARNING at strategy stop for never-available RHS operands."""
+        if getattr(self, "_value_indicator_absence_warned", False):
+            return
+        evaluator = getattr(self, "_trigger_evaluator", None)
+        getter = getattr(evaluator, "unavailable_value_indicators", None)
+        if not callable(getter):
+            return
+        missing = getter()
+        if not missing:
+            return
+        self._value_indicator_absence_warned = True
+        details = "; ".join(
+            f"strategy '{name}' condition '{description}' registry key '{key}'"
+            for name, description, key in missing
+        )
+        logger.warning(
+            "value_indicator operand never available in any evaluation this run: %s",
+            details,
+        )
+
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
         for data_type_cls in getattr(self, "_on_change_depth_subscribed", ()):
@@ -1009,10 +1034,22 @@ class YAMLSignalStrategy(Strategy):
         # so the post-stop CLI report (run_backtest_nautilus.py::_annotate_native_
         # execution_metrics) can still read this run's values after `on_stop` runs
         # during `engine.end()`. See the on_start docstring comment for details.
+        try:
+            self._warn_unavailable_value_indicators()
+        except Exception as exc:
+            try:
+                logger.warning(
+                    "value_indicator absence diagnostic failed at strategy stop: %s",
+                    exc,
+                    exc_info=True,
+                )
+            except Exception:
+                pass
         logger.info(
             "YAMLSignalStrategy stopped — %d signals emitted, %d trades",
-            len(self.signals),
-            len(self._sim.trade_history) if self._sim is not None else len(self.native_trade_history),
+            len(getattr(self, "signals", ())),
+            len(self._sim.trade_history) if self._sim is not None
+            else len(getattr(self, "native_trade_history", ())),
         )
 
     def reconcile_flat_restart(self, persisted_capital: Optional[float] = None) -> None:
@@ -2009,6 +2046,7 @@ class YAMLSignalStrategy(Strategy):
         label = "Interval" if mode == "interval" else "On-change" if mode == "on_change" else mode
         for strategy in (getattr(self, "_strategies", {}) or {}).values():
             name = getattr(strategy, "name", "?")
+            validate_intrabar_comparison_support(strategy)
             execution = getattr(strategy, "execution", None)
             if getattr(execution, "uses_maker_execution", False):
                 features = []
@@ -2099,11 +2137,11 @@ class YAMLSignalStrategy(Strategy):
         keys: set[str] = set()
         for strategy in (getattr(self, "_strategies", {}) or {}).values():
             for cond in getattr(strategy, "required_conditions", []) or []:
-                keys.add(_entry_condition_registry_key(cond))
+                keys.update(_entry_condition_registry_keys(cond))
             optional = getattr(strategy, "optional_conditions", None)
             if optional is not None:
                 for cond in getattr(optional, "conditions", []) or []:
-                    keys.add(_entry_condition_registry_key(cond))
+                    keys.update(_entry_condition_registry_keys(cond))
         watched = tuple(sorted(keys))
         self._on_change_watched_keys_cache = watched
         return watched
@@ -2115,7 +2153,6 @@ class YAMLSignalStrategy(Strategy):
             return cached
         from backend_nautilus.backtest.actor_planner import (
             DEPTH_ACTORS,
-            IndicatorRef,
             _actors_for_ref,
         )
 
@@ -2127,17 +2164,13 @@ class YAMLSignalStrategy(Strategy):
             if optional is not None:
                 conditions.extend(getattr(optional, "conditions", []) or [])
             for cond in conditions:
-                key = _entry_condition_registry_key(cond)
-                if key not in watched:
-                    continue
-                ref = IndicatorRef(
-                    getattr(cond, "module", ""),
-                    getattr(cond, "indicator", ""),
-                    getattr(cond, "timeframe", None),
-                )
-                depth_actors = _actors_for_ref(ref) & DEPTH_ACTORS
-                if depth_actors:
-                    mapping.setdefault(key, set()).update(depth_actors)
+                for ref in condition_operand_refs(cond):
+                    key = ref.key
+                    if key not in watched:
+                        continue
+                    depth_actors = _actors_for_ref(ref) & DEPTH_ACTORS
+                    if depth_actors:
+                        mapping.setdefault(key, set()).update(depth_actors)
         result = {key: frozenset(actors) for key, actors in mapping.items()}
         self._on_change_depth_key_actors_cache = result
         return result
@@ -2181,11 +2214,11 @@ class YAMLSignalStrategy(Strategy):
         for name, strategy in (getattr(self, "_strategies", {}) or {}).items():
             keys: set[str] = set()
             for cond in getattr(strategy, "required_conditions", []) or []:
-                keys.add(_entry_condition_registry_key(cond))
+                keys.update(_entry_condition_registry_keys(cond))
             optional = getattr(strategy, "optional_conditions", None)
             if optional is not None:
                 for cond in getattr(optional, "conditions", []) or []:
-                    keys.add(_entry_condition_registry_key(cond))
+                    keys.update(_entry_condition_registry_keys(cond))
             mapping[name] = frozenset(keys)
         self._on_change_strategy_watched_keys_cache = mapping
         return mapping
@@ -8872,9 +8905,9 @@ class YAMLSignalStrategy(Strategy):
         # ── 5-condition gate (NED-2) ────────────────────────────────────────
         if not (
             self._sim is None
-            and self._config.execution_mode == "nautilus_trade_fill"
-            and not self._config.live_mode
-            and self._native_open_trade is not None
+            and getattr(self._config, "execution_mode", None) == "nautilus_trade_fill"
+            and not getattr(self._config, "live_mode", False)
+            and getattr(self, "_native_open_trade", None) is not None
             and self._native_open_trade.get("status") == "OPEN"
         ):
             # R5-12: the EOD sweep only finalizes `_native_open_trade`. A row

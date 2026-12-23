@@ -204,10 +204,12 @@ evaluation:
 - **Change-driven semantics (`mode: on_change`):** takes no other key (no
   `interval_seconds`). The watched set is every registry key the strategy's
   entry conditions read — required and optional conditions, every loaded
-  strategy/side — resolved exactly as entry evaluation resolves them (base
-  before dot-notation plus the `_{tf}` suffix when `timeframe` is declared),
-  computed once deterministically with no YAML list; `exit_conditions` are not
-  watched. On every trade tick, after the actors have processed that trade, the
+  strategy/side, **both operands**: the left operand (`indicator` + `timeframe`)
+  and, for an indicator-vs-indicator condition, the right operand
+  (`value_indicator` + `value_timeframe`) — resolved exactly as entry
+  evaluation resolves them (base before dot-notation plus the `_{tf}` suffix
+  when the operand declares a timeframe), computed once deterministically with
+  no YAML list; `exit_conditions` are not watched. On every trade tick, after the actors have processed that trade, the
   strategy compares the current registry value of each watched key against the
   value remembered from the previous trade tick. If any differs, it runs one
   entry evaluation with `now_ms` equal to that trade's timestamp and the trade's
@@ -294,7 +296,9 @@ evaluation:
   Refreshing) or `BucketedDepthSnapshot` for bucketed depth actors (DOM, WALLS,
   STACKING, EXHAUSTION). The subscribed data class(es) are derived once from the
   watched keys through the actor planner's key-to-actor resolution (no
-  hand-written key list); a strategy with no watched depth key subscribes to
+  hand-written key list); the subscription and gap holds include right-hand
+  depth keys (`value_indicator` + `value_timeframe`) resolved through the same
+  mapping; a strategy with no watched depth key subscribes to
   nothing. The comparison runs only after every depth actor has processed the
   same snapshot (Nautilus starts actors before strategies, so their subscription
   handlers run first; pinned by a real `BacktestEngine` test). `now_ms` is the
@@ -367,6 +371,16 @@ evaluation:
     check as the file loader (S29).
   - **Mode errors list all values (S31):** a missing `evaluation.mode` or an
     invalid value reports `bar_close`, `interval` and `on_change`.
+  - **Lagged / TF-close comparisons rejected inside the bar:** an entry
+    condition using `value_lag_evaluations` or `only_at_close` keeps its
+    documented meaning only in default/bar-close evaluation (it depends on the
+    sequence of 5m evaluations and on a completed 5m bar closing exactly at a
+    UTC timeframe close). In `interval` and `on_change` such a strategy is
+    rejected with a clear error naming the strategy, mode and field at
+    load/validation (loader, validator, API YAML validation, Generator manual
+    validation, Campaign preflight) and at runtime before any evaluation.
+    Plain `value_indicator` + `value_timeframe` comparisons (without
+    lag/`only_at_close`) are supported and evaluated inside the bar.
   - **Execution mode:** only `--execution-mode nautilus_trade_fill` supports
     intrabar evaluation. `compat_fixed_slippage` and `nautilus_l2_fill` are
     rejected (CLI exit 2; the L2 coordinator raises a named scope error) before

@@ -1079,12 +1079,16 @@ def _warn_data_dependent_unprovisioned(yaml_content: str) -> list[str]:
 
 
 def _reject_duplicate_evaluation_or_400(yaml_content: str, yaml_dict: Any, *, source: str = "manual") -> None:
-    """S29: reject raw YAML duplicates/merges around `evaluation` like the loader."""
+    """S29/S38: reject evaluation duplicates/merges and unsupported intrabar comparisons."""
     from backend_nautilus.signals.strategy_loader import reject_duplicate_evaluation_keys
-    from backend_nautilus.signals.strategy_validator import StrategyValidationError
+    from backend_nautilus.signals.strategy_validator import (
+        StrategyValidationError,
+        validate_raw_intrabar_comparison_support,
+    )
 
     try:
         reject_duplicate_evaluation_keys(yaml_content, yaml_dict, source=source)
+        validate_raw_intrabar_comparison_support(yaml_dict)
     except StrategyValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2755,7 +2759,8 @@ def _replay_unvalidatable_indicators(yaml_content: str) -> list[str]:
     se puede planear acá, no bloquea: el Replay sigue siendo la autoridad.
     """
     try:
-        from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
+        from backend_nautilus.backtest.actor_planner import PlannerMode
+        from backend_nautilus.signals.planning import plan_with_indicator_operands
         from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
         from backend_nautilus.signals.strategy_loader import reject_duplicate_evaluation_keys
@@ -2765,7 +2770,9 @@ def _replay_unvalidatable_indicators(yaml_content: str) -> list[str]:
         strategy = parse_strategy_dict(document, source="replay-preflight")
         if strategy is None:
             return []
-        plan = plan_for_strategies([strategy], mode="precise", planner_mode=PlannerMode.WARN)
+        plan = plan_with_indicator_operands(
+            [strategy], mode="precise", planner_mode=PlannerMode.WARN,
+        )
         return sorted({ref.key for ref in plan.unsupported})
     except Exception:
         logger.warning("Replay preflight: no se pudo planear la estrategia", exc_info=True)
