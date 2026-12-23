@@ -247,10 +247,19 @@ evaluation:
   an entry fills the venue must accept its native stop, or the position is
   closed at market on the next possible trade and booked as a `stop_loss` exit.
   A stop is not rejected merely because the venue still holds the quote from
-  before the trade that filled the entry: intrabar protection is submitted after
-  the fill trade's paired quote, and if the market has already passed the stop at
-  fill the position closes at market on the next possible trade instead of being
-  left open without a stop. This path is scoped to `interval`/`on_change`;
+  before the trade that filled the entry: whether the stop was passed is decided
+  by processed trade prices from the fill onward, never by a lagging quote.
+  While the current venue quote would reject a stop that no processed trade has
+  passed, submission waits and retries on each quote and trade (with no cached
+  quote at all it submits directly); take-profits are armed only after the stop
+  is accepted. A stop rejected as in the market returns to that same decision
+  instead of closing blindly. If the market already passed the stop the position
+  closes at market on the next possible trade, never left open without a stop;
+  a scheduled stop close blocks exits evaluated at a 5m bar close (except a real
+  liquidation) and is booked once as `stop_loss` on the next trade. If the data
+  ends before another trade, the position closes as `END_OF_DATA`. A trade that
+  reaches the target while the stop is still waiting is settled consistently by
+  the accepted-stop take-profit leg. This path is scoped to `interval`/`on_change`;
   default/bar-close, maker and live paths are unchanged.
 - **Depth snapshot events (S18–S22):** when the watched set contains keys
   published by a Module 3.2 depth actor, `on_change` also runs the same

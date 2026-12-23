@@ -1811,3 +1811,67 @@ def test_s26_deferred_snapshot_entry_past_stop_closes_at_market_next_trade(tmp_p
         assert rejected == []
     finally:
         engine.dispose()
+
+
+def test_s26_cli_batch_snapshot_decision_protects_or_closes(tmp_path):
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+
+    name = "s26_snapshot_cli_batch_probe"
+    engine, strategy, _registry, instrument = _make_engine(
+        tmp_path,
+        name,
+        actor_factories=(
+            lambda registry, iid: _SnapshotPublisher(
+                registry, iid, key="layering_signal", value="BULLISH",
+            ),
+        ),
+        ohlcv_close=50_500.0,
+    )
+    try:
+        from nautilus_trader.model.enums import AggressorSide
+        from nautilus_trader.model.events import OrderFilled
+
+        ticks = [
+            _trade_with_side(instrument, 0, 50_500.0, AggressorSide.BUYER),
+            _trade_with_side(instrument, 1_000, 50_200.0, AggressorSide.SELLER),
+            _trade_with_side(instrument, 1_000, 50_100.0, AggressorSide.SELLER),
+        ]
+        _add_replay_trade_batch(
+            engine, instrument, ticks, feed_bracket_quotes=True,
+        )
+        engine.add_data(
+            [CustomData(DataType(RawL2Snapshot), _raw_book(instrument, 500))],
+            client_id=ClientId("BINANCE"),
+            sort=False,
+        )
+        engine.sort_data()
+        engine.run(streaming=True)
+
+        assert len(strategy.signals) == 1
+        assert strategy.signals[0].timestamp == BASE_MS + 500
+        closed = [
+            trade for trade in strategy.native_trade_history
+            if trade.get("status") == "CLOSED"
+        ]
+        assert len(closed) == 1, strategy.native_trade_history
+        assert closed[0]["exit_reason"] == "stop_loss"
+        assert float(closed[0]["exit_price"]) == pytest.approx(50_100.0, abs=2.0)
+        assert all(t.get("status") != "OPEN" for t in strategy.native_trade_history)
+        rejected = [
+            order for order in engine.cache.orders()
+            if order.tags and any(str(tag) == "RTB-LEG:stop_loss" for tag in order.tags)
+            and order.status.name == "REJECTED"
+        ]
+        assert rejected == []
+        entry_ids = {
+            order.client_order_id for order in engine.cache.orders()
+            if order.tags and any(str(tag) == "RTB-LEG:entry" for tag in order.tags)
+        }
+        entry_fills = [
+            ev for order in engine.cache.orders()
+            if order.client_order_id in entry_ids
+            for ev in order.events if isinstance(ev, OrderFilled)
+        ]
+        assert len(entry_fills) >= 1
+    finally:
+        engine.dispose()

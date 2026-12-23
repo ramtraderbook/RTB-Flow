@@ -340,12 +340,22 @@ evaluation:
   fill de una entrada el venue debe aceptar su stop nativo, o la posición se
   cierra a mercado en el siguiente trade posible y se registra como salida
   `stop_loss`. El stop no se rechaza solo porque el venue todavía tenga la
-  cotización anterior al trade que llenó la entrada: la protección intrabar se
-  envía después de la cotización emparejada del trade de fill, y si el mercado
-  ya pasó el stop al momento del fill la posición se cierra a mercado en el
-  siguiente trade posible en vez de quedar abierta sin stop. Este camino aplica
-  solo a `interval`/`on_change`; el modo default/bar-close, maker y live no
-  cambian.
+  cotización anterior al trade que llenó la entrada: si el stop fue pasado se
+  decide por precios de trades procesados desde el fill en adelante, nunca por
+  una cotización atrasada. Mientras la cotización actual del venue rechace un
+  stop que ningún trade procesado pasó, el envío espera y reintenta en cada
+  cotización y cada trade (sin cotización cacheada se envía directo); los
+  take-profit se arman solo después de aceptado el stop. Un stop rechazado por
+  estar en el mercado vuelve a esa misma decisión en vez de cerrar a ciegas. Si
+  el mercado ya pasó el stop, la posición se cierra a mercado en el siguiente
+  trade posible, nunca queda abierta sin stop; un cierre por stop programado
+  bloquea las salidas evaluadas en el cierre de vela 5m (salvo una liquidación
+  real) y se registra una sola vez como `stop_loss` en el siguiente trade. Si
+  los datos terminan antes de otro trade, la posición se cierra como
+  `END_OF_DATA`. Un trade que alcanza el target mientras el stop aún espera se
+  resuelve de forma consistente con la pata take-profit del stop aceptado. Este
+  camino aplica solo a `interval`/`on_change`; el modo default/bar-close, maker
+  y live no cambian.
 - Límites fail-closed de `mode: interval` y `mode: on_change` (mismos límites):
   solo Replay Nautilus (`--execution-mode nautilus_trade_fill`;
   `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache

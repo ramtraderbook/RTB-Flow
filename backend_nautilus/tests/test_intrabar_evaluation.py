@@ -1688,3 +1688,998 @@ def test_s27_strategy_rejects_interval_without_nautilus_trade_fill(tmp_path):
         assert strat.signals == []
     finally:
         engine.dispose()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Judgment Day round 2 — S26 full class (CLI trade/quote batch order)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _cli_batch_tick(instrument, ts_ms: int, price: float, side, seq: int = 0,
+                    size: str = "0.001"):
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.identifiers import TradeId
+    from nautilus_trader.model.objects import Quantity
+
+    ts_ns = (_BASE_MS + ts_ms) * 1_000_000
+    return TradeTick(
+        instrument_id=instrument.id,
+        price=instrument.make_price(price),
+        size=Quantity.from_str(size),
+        aggressor_side=side,
+        trade_id=TradeId(f"{ts_ms}-{price}-{seq}"),
+        ts_event=ts_ns,
+        ts_init=ts_ns,
+    )
+
+
+def _run_cli_batch_engine(
+    tmp_path: Path,
+    name: str,
+    *,
+    mode: str,
+    direction: str,
+    specs,
+    stop_pct: float = 0.5,
+    decision_ms: int = 1_000,
+    trigger_trade_index: int | None = None,
+    extras: dict | None = None,
+    bar_close_ms: int | None = None,
+    bar_ohlc: tuple[float, float, float, float] | None = None,
+    end_engine: bool = False,
+    latency_ms: float = 0.0,
+    strategy_cls=None,
+    tick_size: str = "0.001",
+    leverage: float = 5.0,
+    liquidation_halt_enabled: bool = False,
+    initial_capital: float = 100_000.0,
+):
+    from decimal import Decimal
+
+    from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+    from nautilus_trader.common.actor import Actor
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
+    from nautilus_trader.model.identifiers import TraderId, Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.backtest.latency import latency_nanos_from_ms
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.signals.yaml_signal_strategy import (
+        YAMLSignalStrategy,
+        YAMLSignalStrategyConfig,
+    )
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+
+    case_dir = tmp_path / name
+    case_dir.mkdir(parents=True, exist_ok=True)
+    evaluation = (
+        {"mode": "interval", "interval_seconds": 1}
+        if mode == "interval"
+        else {"mode": "on_change"}
+    )
+    extra = {
+        "direction": direction,
+        "cooldown_seconds": 3600,
+        "required_conditions": [{
+            "module": "general", "indicator": "entry_ready",
+            "operator": "==", "value": True, "description": "entry gate",
+        }],
+        "stop_loss": {"type": "fixed_pct", "value": stop_pct},
+        "take_profit": {"type": "rr_ratio", "value": 2.0},
+        "position_size": {"sizing_mode": "fixed_usd", "fixed_usd_amount": 1000.0},
+        "exit_config": {
+            "trailing": {"enabled": False},
+            "tp1_close_pct": 100,
+            "context_invalidation": False,
+            "max_hold_seconds": 0,
+        },
+    }
+    if extras:
+        extra.update(extras)
+    _write_yaml(case_dir, name, evaluation=evaluation, extra=extra)
+
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+    registry = RegistryAdapter()
+    config = BacktestConfig(
+        strategy_file=str(case_dir),
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+        initial_capital=initial_capital,
+        leverage=leverage,
+        native_bracket_exits=True,
+        liquidation_halt_enabled=liquidation_halt_enabled,
+        funding_settlement_enabled=False,
+    )
+    strat = (strategy_cls or YAMLSignalStrategy)(YAMLSignalStrategyConfig(
+        strategies_dir=str(case_dir),
+        registry=registry,
+        backtest_mode="precise",
+        backtest_config=config,
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+    ))
+
+    class _Publisher(Actor):
+        def __init__(self):
+            super().__init__()
+            self._trade_idx = 0
+
+        def on_start(self):
+            self.subscribe_trade_ticks(instrument.id)
+
+        def on_trade_tick(self, tick):
+            registry.set("ohlcv_close", float(tick.price))
+            if trigger_trade_index is not None:
+                ready = self._trade_idx == trigger_trade_index
+                self._trade_idx += 1
+            else:
+                ts_ms = int(tick.ts_event // 1_000_000) - _BASE_MS
+                ready = ts_ms >= decision_ms
+            registry.set("entry_ready", ready)
+
+    engine = BacktestEngine(BacktestEngineConfig(
+        trader_id=TraderId(f"JD2-{abs(hash(name)) % 100000:05d}"),
+        logging=LoggingConfig(bypass_logging=True),
+    ))
+    venue_kwargs = {}
+    if latency_ms > 0.0:
+        from nautilus_trader.backtest.models import LatencyModel
+
+        latency = latency_nanos_from_ms(base_ms=latency_ms)
+        assert latency is not None
+        venue_kwargs["latency_model"] = LatencyModel(**latency)
+    add_fidelity_venue(
+        engine,
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(initial_capital, USDT)],
+        default_leverage=Decimal(str(leverage)),
+        **venue_kwargs,
+    )
+    engine.add_instrument(instrument)
+    engine.add_actor(_Publisher())
+    engine.add_strategy(strat)
+
+    sides = {"BUYER": AggressorSide.BUYER, "SELLER": AggressorSide.SELLER}
+    ticks = [
+        _cli_batch_tick(instrument, ts_ms, price, sides[side], idx, tick_size)
+        for idx, (ts_ms, price, side) in enumerate(specs)
+    ]
+    _add_replay_trade_batch(engine, instrument, ticks, feed_bracket_quotes=True)
+    if bar_close_ms is not None:
+        o, h, l, c = bar_ohlc
+        bar = _make_5m_bar_ohlc(
+            (_BASE_MS + bar_close_ms) * 1_000_000,
+            open_=o, high=h, low=l, close=c, instrument=instrument,
+        )
+        engine.add_data([bar], sort=False)
+    engine.sort_data()
+    engine.run(streaming=True)
+    if end_engine:
+        engine.end()
+    return engine, strat, instrument
+
+
+def _cli_stop_orders(engine):
+    return [
+        order for order in engine.cache.orders()
+        if order.tags and any(str(tag) == "RTB-LEG:stop_loss" for tag in order.tags)
+    ]
+
+
+def _cli_closed_trades(strat):
+    return [
+        trade for trade in strat.native_trade_history
+        if trade.get("status") == "CLOSED"
+    ]
+
+
+def _assert_s26_invariant(strat, engine):
+    """Every position is closed, or has an accepted stop / scheduled close."""
+    if strat._current_position is None:
+        assert strat._native_open_trade is None
+        return
+    assert strat._native_open_trade is not None
+    scheduled = getattr(strat, "_pending_intrabar_stop_exit", None) is not None
+    accepted = [
+        order for order in _cli_stop_orders(engine)
+        if order.status.name in ("ACCEPTED", "FILLED")
+    ]
+    assert scheduled or accepted, (
+        "open position lacks accepted stop or scheduled close: "
+        f"stops={[(o.status.name, str(o.trigger_price)) for o in _cli_stop_orders(engine)]}"
+    )
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize("n_trades", [2, 3, 5])
+@pytest.mark.parametrize("burst", ["rising", "falling"])
+def test_s26_cli_batch_quote_lag_no_false_stop(
+    tmp_path, mode, direction, n_trades, burst,
+):
+    if direction == "LONG":
+        initial = (0, 50_000.0, "BUYER")
+        decision = 50_500.0
+        side = "BUYER"
+        rising = [50_510.0, 50_520.0, 50_530.0, 50_540.0]
+        falling = [50_490.0, 50_480.0, 50_470.0, 50_460.0]
+        later = [50_520.0, 50_530.0, 50_540.0] if burst == "rising" else [50_480.0, 50_470.0, 50_475.0]
+    else:
+        initial = (0, 51_000.0, "SELLER")
+        decision = 50_500.0
+        side = "SELLER"
+        rising = [50_510.0, 50_520.0, 50_530.0, 50_540.0]
+        falling = [50_490.0, 50_480.0, 50_470.0, 50_460.0]
+        later = [50_520.0, 50_530.0, 50_540.0] if burst == "rising" else [50_480.0, 50_470.0, 50_475.0]
+    burst_prices = (rising if burst == "rising" else falling)[: n_trades - 1]
+    specs = [initial, (1_000, decision, side)]
+    specs.extend((1_000, price, side) for price in burst_prices)
+    specs.extend((ms, price, side) for ms, price in zip((2_000, 3_000, 4_000), later))
+    name = f"s26_lag_{mode}_{direction}_{n_trades}_{burst}"
+    engine, strat, _instrument = _run_cli_batch_engine(
+        tmp_path, name, mode=mode, direction=direction, specs=specs,
+    )
+    try:
+        assert len(strat.signals) == 1
+        assert _cli_closed_trades(strat) == []
+        stops = _cli_stop_orders(engine)
+        assert stops, "expected an accepted protective stop"
+        assert all(order.status.name == "ACCEPTED" for order in stops), [
+            (order.status.name, str(getattr(order, "reason", ""))) for order in stops
+        ]
+        assert strat._pending_intrabar_protection is None
+        assert strat._pending_intrabar_stop_exit is None
+        _assert_s26_invariant(strat, engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_s26_cli_batch_stop_passed_inside_burst_closes_on_next_trade(
+    tmp_path, mode, direction,
+):
+    if direction == "LONG":
+        specs = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_500.0, "BUYER"),
+            (1_000, 50_490.0, "SELLER"),
+            (1_000, 50_495.0, "BUYER"),
+            (1_000, 50_200.0, "SELLER"),
+            (1_000, 50_300.0, "BUYER"),
+        ]
+        expected_exit_price = 50_300.0
+    else:
+        specs = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 50_500.0, "SELLER"),
+            (1_000, 50_510.0, "BUYER"),
+            (1_000, 50_505.0, "SELLER"),
+            (1_000, 50_900.0, "BUYER"),
+            (1_000, 50_800.0, "SELLER"),
+        ]
+        expected_exit_price = 50_800.0
+    name = f"s26_passed_{mode}_{direction}"
+    engine, strat, _instrument = _run_cli_batch_engine(
+        tmp_path, name, mode=mode, direction=direction, specs=specs,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert len(closed) == 1, strat.native_trade_history
+        assert closed[0]["exit_reason"] == "stop_loss"
+        assert float(closed[0]["exit_price"]) == pytest.approx(
+            expected_exit_price, abs=2.0,
+        )
+        assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+        _assert_s26_invariant(strat, engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize("passes", [False, True])
+def test_s26_cli_batch_tight_stop(tmp_path, mode, direction, passes):
+    if direction == "LONG":
+        last_burst = 50_460.0 if passes else 50_485.0
+        later = 50_450.0 if passes else 50_480.0
+        specs = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_500.0, "BUYER"),
+            (1_000, 50_490.0, "BUYER"),
+            (1_000, 50_495.0, "BUYER"),
+            (1_000, 50_490.0, "BUYER"),
+            (1_000, last_burst, "BUYER"),
+            (2_000, later, "BUYER"),
+        ]
+    else:
+        last_burst = 50_800.0 if passes else 50_520.0
+        later = 50_850.0 if passes else 50_520.0
+        specs = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 50_500.0, "SELLER"),
+            (1_000, 50_510.0, "SELLER"),
+            (1_000, 50_505.0, "SELLER"),
+            (1_000, 50_510.0, "SELLER"),
+            (1_000, last_burst, "SELLER"),
+            (2_000, later, "SELLER"),
+        ]
+    name = f"s26_tight_{mode}_{direction}_{int(passes)}"
+    engine, strat, _instrument = _run_cli_batch_engine(
+        tmp_path, name, mode=mode, direction=direction, specs=specs, stop_pct=0.05,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        if passes:
+            assert len(closed) == 1, strat.native_trade_history
+            assert closed[0]["exit_reason"] == "stop_loss"
+            assert float(closed[0]["exit_price"]) == pytest.approx(later, abs=2.0)
+            assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+        else:
+            assert closed == []
+            assert len(strat.signals) == 1
+            stops = _cli_stop_orders(engine)
+            assert stops and all(o.status.name == "ACCEPTED" for o in stops)
+            assert strat._pending_intrabar_protection is None
+            assert strat._pending_intrabar_stop_exit is None
+        _assert_s26_invariant(strat, engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_s26_cli_batch_scheduled_stop_blocks_bar_close_exit(
+    tmp_path, mode, direction,
+):
+    if direction == "LONG":
+        specs = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_500.0, "BUYER"),
+            (2_000, 50_200.0, "SELLER"),
+            (301_000, 50_100.0, "SELLER"),
+        ]
+        bar_ohlc = (50_200.0, 50_200.0, 50_100.0, 50_100.0)
+        expected_price = 50_100.0
+    else:
+        specs = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 50_500.0, "SELLER"),
+            (2_000, 50_900.0, "BUYER"),
+            (301_000, 50_800.0, "SELLER"),
+        ]
+        bar_ohlc = (50_900.0, 50_900.0, 50_800.0, 50_800.0)
+        expected_price = 50_800.0
+    extras = {
+        "exit_conditions": [{
+            "module": "general", "indicator": "entry_ready",
+            "operator": "==", "value": True,
+            "description": "would close on bar close if not blocked",
+        }],
+    }
+    name = f"s26_bar_{mode}_{direction}"
+    engine, strat, _instrument = _run_cli_batch_engine(
+        tmp_path, name, mode=mode, direction=direction, specs=specs,
+        extras=extras, bar_close_ms=300_000, bar_ohlc=bar_ohlc,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert len(closed) == 1, strat.native_trade_history
+        assert closed[0]["exit_reason"] == "stop_loss"
+        assert float(closed[0]["exit_price"]) == pytest.approx(
+            expected_price, abs=2.0,
+        )
+        assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+        _assert_s26_invariant(strat, engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_s26_cli_batch_no_next_trade_closes_end_of_data(
+    tmp_path, mode, direction,
+):
+    if direction == "LONG":
+        specs = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_500.0, "BUYER"),
+            (2_000, 50_200.0, "SELLER"),
+        ]
+    else:
+        specs = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 50_500.0, "SELLER"),
+            (2_000, 50_900.0, "BUYER"),
+        ]
+    name = f"s26_eod_{mode}_{direction}"
+    engine, strat, _instrument = _run_cli_batch_engine(
+        tmp_path, name, mode=mode, direction=direction, specs=specs,
+        end_engine=True,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert len(closed) == 1, strat.native_trade_history
+        assert closed[0]["exit_reason"] == "END_OF_DATA"
+        assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+        assert strat._current_position is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_s26_cli_batch_target_reached_while_waiting_is_consistent(
+    tmp_path, mode, direction,
+):
+    # Target is reached before the stop in the same burst while protection is
+    # still waiting for an acceptable quote; the target must win. Later trades
+    # and outside quotes settle the TP limit once the stop is accepted.
+    if direction == "LONG":
+        specs = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_500.0, "BUYER"),
+            (1_000, 50_490.0, "SELLER"),
+            (1_000, 51_100.0, "BUYER"),
+            (1_000, 50_200.0, "SELLER"),
+            (2_000, 51_150.0, "BUYER"),
+        ]
+        expected_reason = "take_profit_1"
+        expected_price = 51_005.0
+    else:
+        specs = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 50_500.0, "SELLER"),
+            (1_000, 50_510.0, "BUYER"),
+            (1_000, 49_900.0, "SELLER"),
+            (1_000, 50_900.0, "BUYER"),
+            (2_000, 49_850.0, "SELLER"),
+        ]
+        expected_reason = "take_profit_1"
+        expected_price = 49_995.0
+    name = f"s26_target_{mode}_{direction}"
+    engine, strat, _instrument = _run_cli_batch_engine(
+        tmp_path, name, mode=mode, direction=direction, specs=specs,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert len(closed) == 1, strat.native_trade_history
+        assert closed[0]["exit_reason"] == expected_reason
+        assert float(closed[0]["exit_price"]) == pytest.approx(
+            expected_price, abs=2.0,
+        )
+        assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+        _assert_s26_invariant(strat, engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_s26_cli_batch_lagging_first_quote_never_forces_close(tmp_path, direction):
+    # The first quote of the millisecond belongs to a pre-decision trade and
+    # rejects the stop, while every processed trade from the fill onward stays
+    # away from it. It must not schedule a close.
+    if direction == "LONG":
+        specs = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_000.0, "SELLER"),
+            (1_000, 50_500.0, "BUYER"),
+            (1_000, 50_490.0, "SELLER"),
+            (1_000, 50_495.0, "BUYER"),
+            (2_000, 50_480.0, "SELLER"),
+        ]
+    else:
+        specs = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 51_000.0, "BUYER"),
+            (1_000, 50_500.0, "SELLER"),
+            (1_000, 50_510.0, "BUYER"),
+            (1_000, 50_505.0, "SELLER"),
+            (2_000, 50_520.0, "BUYER"),
+        ]
+    name = f"s26_lag_quote_{direction}"
+    engine, strat, _instrument = _run_cli_batch_engine(
+        tmp_path, name, mode="on_change", direction=direction, specs=specs,
+        trigger_trade_index=2,
+    )
+    try:
+        assert len(strat.signals) == 1
+        assert _cli_closed_trades(strat) == []
+        stops = _cli_stop_orders(engine)
+        assert stops and all(order.status.name == "ACCEPTED" for order in stops)
+        assert strat._pending_intrabar_protection is None
+        assert strat._pending_intrabar_stop_exit is None
+        _assert_s26_invariant(strat, engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_s26_cli_batch_two_part_fill_remains_protected(
+    tmp_path, mode, direction,
+):
+    if direction == "LONG":
+        specs = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_500.0, "BUYER"),
+            (1_000, 50_490.0, "SELLER"),
+            (1_000, 50_495.0, "BUYER"),
+            (2_000, 50_480.0, "SELLER"),
+        ]
+    else:
+        specs = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 50_500.0, "SELLER"),
+            (1_000, 50_510.0, "BUYER"),
+            (1_000, 50_505.0, "SELLER"),
+            (2_000, 50_520.0, "BUYER"),
+        ]
+    name = f"s26_partial_{mode}_{direction}"
+    engine, strat, _instrument = _run_cli_batch_engine(
+        tmp_path, name, mode=mode, direction=direction, specs=specs,
+    )
+    try:
+        from nautilus_trader.model.events import OrderFilled
+
+        entry_ids = {
+            o.client_order_id for o in engine.cache.orders()
+            if o.tags and any(str(tag) == "RTB-LEG:entry" for tag in o.tags)
+        }
+        entry_fills = [
+            ev for order in engine.cache.orders()
+            if order.client_order_id in entry_ids
+            for ev in order.events if isinstance(ev, OrderFilled)
+        ]
+        assert len(entry_fills) >= 2, entry_fills
+        assert _cli_closed_trades(strat) == []
+        stops = _cli_stop_orders(engine)
+        assert stops and all(o.status.name == "ACCEPTED" for o in stops)
+        _assert_s26_invariant(strat, engine)
+    finally:
+        engine.dispose()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Judgment Day round 2 follow-up — no-stop opt-out, zero-qty stop, live-stop
+# routine cancellations / modifications with 0 and 250 ms latency.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _DropIntendedQuantityStrategy(YAMLSignalStrategy):
+    def _submit_native_market_entry(self, sig, side, qty):
+        ok = super()._submit_native_market_entry(sig, side, qty)
+        if self._pending_native_entry is not None:
+            self._pending_native_entry["intended_quantity"] = 0.0004
+        return ok
+
+
+class _ContextFlipStrategy(YAMLSignalStrategy):
+    def on_trade_tick(self, tick):
+        super().on_trade_tick(tick)
+        if self._current_position is not None and self._context is not None:
+            now_ms = tick.ts_event // 1_000_000
+            self._context.market_mode = "TRENDING_BULLISH"
+            self._context.evaluated_at = now_ms
+            self._context.valid_until = now_ms + 4 * 3600 * 1000
+
+
+def _cli_tagged_orders(engine, tag: str):
+    return [
+        o for o in engine.cache.orders()
+        if o.tags and any(str(t) == tag for t in o.tags)
+    ]
+
+
+def _cli_net_position(strat, instrument) -> float:
+    return float(strat.portfolio.net_position(instrument.id))
+
+
+def _assert_closed_no_reverse_single_exit(
+    engine, strat, instrument, *, expected_reasons, expected_stop_orders=1,
+):
+    closed = _cli_closed_trades(strat)
+    assert sorted(t.get("exit_reason") for t in closed) == sorted(expected_reasons), (
+        strat.native_trade_history
+    )
+    assert strat._current_position is None
+    assert _cli_net_position(strat, instrument) == pytest.approx(0.0, abs=1e-9)
+    assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+    stops = _cli_stop_orders(engine)
+    assert len(stops) == expected_stop_orders, [
+        (o.status.name, str(o.trigger_price), float(o.filled_qty)) for o in stops
+    ]
+    assert strat._pending_intrabar_protection is None
+    assert strat._pending_intrabar_stop_exit is None
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_s26_no_stop_strategy_still_arms_take_profit(tmp_path, mode, direction):
+    extras = {
+        "stop_loss": {"type": "none"},
+        "take_profit": {"type": "fixed_pct", "value": 1.0},
+    }
+    if direction == "LONG":
+        specs = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_500.0, "BUYER"),
+            (1_000, 50_490.0, "SELLER"),
+            (2_000, 51_010.0, "BUYER"),
+        ]
+        expected_price = 51_005.0
+    else:
+        specs = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 50_500.0, "SELLER"),
+            (1_000, 50_510.0, "BUYER"),
+            (2_000, 49_990.0, "SELLER"),
+        ]
+        expected_price = 49_995.0
+    name = f"s26_nostop_{mode}_{direction}"
+    engine, strat, instrument = _run_cli_batch_engine(
+        tmp_path, name, mode=mode, direction=direction, specs=specs,
+        extras=extras,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert len(closed) == 1, strat.native_trade_history
+        assert closed[0]["exit_reason"] == "take_profit_1"
+        assert float(closed[0]["exit_price"]) == pytest.approx(expected_price, abs=1.0)
+        assert _cli_net_position(strat, instrument) == pytest.approx(0.0, abs=1e-9)
+        assert _cli_stop_orders(engine) == []
+        tp_orders = _cli_tagged_orders(engine, "RTB-LEG:take_profit_1")
+        assert tp_orders and all(o.status.name in ("ACCEPTED", "FILLED") for o in tp_orders)
+        assert strat._pending_intrabar_protection is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+def test_s26_zero_rounded_stop_qty_closes_instead_of_waiting(tmp_path, mode):
+    specs = [
+        (0, 50_000.0, "BUYER"),
+        (1_000, 50_500.0, "BUYER"),
+        (1_000, 50_490.0, "SELLER"),
+        (2_000, 50_480.0, "SELLER"),
+    ]
+    name = f"s26_zeroqty_{mode}"
+    engine, strat, instrument = _run_cli_batch_engine(
+        tmp_path, name, mode=mode, direction="LONG", specs=specs,
+        strategy_cls=_DropIntendedQuantityStrategy,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert len(closed) == 1, strat.native_trade_history
+        assert closed[0]["exit_reason"] == "stop_loss"
+        assert float(closed[0]["exit_price"]) == pytest.approx(50_480.0, abs=2.0)
+        assert _cli_net_position(strat, instrument) == pytest.approx(0.0, abs=1e-9)
+        assert strat._pending_intrabar_protection is None
+        assert strat._pending_intrabar_stop_exit is None
+        assert _cli_stop_orders(engine) == []
+    finally:
+        engine.dispose()
+
+
+def _live_stop_exit_specs(direction):
+    if direction == "LONG":
+        before = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_500.0, "BUYER"),
+            (1_000, 50_490.0, "SELLER"),
+            (2_000, 50_490.0, "BUYER"),
+        ]
+        after = [
+            (301_000, 50_490.0, "BUYER"),
+            (302_000, 50_490.0, "BUYER"),
+            (303_000, 50_490.0, "BUYER"),
+        ]
+        bar_ohlc = (50_490.0, 50_500.0, 50_480.0, 50_490.0)
+    else:
+        before = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 50_500.0, "SELLER"),
+            (1_000, 50_510.0, "BUYER"),
+            (2_000, 50_510.0, "SELLER"),
+        ]
+        after = [
+            (301_000, 50_510.0, "SELLER"),
+            (302_000, 50_510.0, "SELLER"),
+            (303_000, 50_510.0, "SELLER"),
+        ]
+        bar_ohlc = (50_510.0, 50_520.0, 50_500.0, 50_510.0)
+    return before + after, bar_ohlc
+
+
+@pytest.mark.parametrize("latency_ms", [0.0, 250.0])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize(
+    "exit_kind,expected_reason",
+    [("condition", "exit_condition"), ("max_hold", "max_hold_time")],
+)
+def test_s26_live_stop_condition_exit_cancels_without_new_stop(
+    tmp_path, latency_ms, direction, exit_kind, expected_reason,
+):
+    specs, bar_ohlc = _live_stop_exit_specs(direction)
+    extras = {
+        "exit_conditions": [{
+            "module": "general", "indicator": "entry_ready",
+            "operator": "==", "value": True,
+            "description": "scheduled condition exit at bar close",
+        }] if exit_kind == "condition" else [],
+        "exit_config": {
+            "trailing": {"enabled": False},
+            "tp1_close_pct": 100,
+            "context_invalidation": False,
+            "max_hold_seconds": 1 if exit_kind == "max_hold" else 0,
+        },
+    }
+    name = f"s26_livestop_{exit_kind}_{direction}_{int(latency_ms)}"
+    engine, strat, instrument = _run_cli_batch_engine(
+        tmp_path, name, mode="interval", direction=direction, specs=specs,
+        extras=extras, bar_close_ms=300_000, bar_ohlc=bar_ohlc,
+        latency_ms=latency_ms,
+    )
+    try:
+        _assert_closed_no_reverse_single_exit(
+            engine, strat, instrument, expected_reasons=[expected_reason],
+        )
+        # The live stop existed and was canceled; no replacement was submitted.
+        stops = _cli_stop_orders(engine)
+        assert stops[0].status.name == "CANCELED"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("latency_ms", [0.0, 250.0])
+def test_s26_live_stop_context_invalidation_cancels_without_new_stop(
+    tmp_path, latency_ms,
+):
+    specs, bar_ohlc = _live_stop_exit_specs("LONG")
+    extras = {
+        "allowed_market_modes": ["RANGE"],
+        "exit_config": {
+            "trailing": {"enabled": False},
+            "tp1_close_pct": 100,
+            "context_invalidation": True,
+            "max_hold_seconds": 0,
+        },
+    }
+    name = f"s26_context_exit_{int(latency_ms)}"
+    engine, strat, instrument = _run_cli_batch_engine(
+        tmp_path, name, mode="interval", direction="LONG", specs=specs,
+        extras=extras, bar_close_ms=300_000, bar_ohlc=bar_ohlc,
+        latency_ms=latency_ms, strategy_cls=_ContextFlipStrategy,
+    )
+    try:
+        _assert_closed_no_reverse_single_exit(
+            engine, strat, instrument, expected_reasons=["context_invalidation"],
+        )
+        assert _cli_stop_orders(engine)[0].status.name == "CANCELED"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("latency_ms", [0.0, 250.0])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_s26_live_stop_tp1_partial_resize_keeps_stop_for_remainder(
+    tmp_path, latency_ms, direction,
+):
+    extras = {
+        "take_profit": {"type": "rr_ratio", "value": 1.0},
+        "take_profit_2": {"type": "rr_ratio", "value": 2.0},
+        "exit_config": {
+            "trailing": {"enabled": False},
+            "tp1_close_pct": 50,
+            "context_invalidation": False,
+            "max_hold_seconds": 0,
+        },
+    }
+    if direction == "LONG":
+        specs = [
+            (0, 50_000.0, "BUYER"),
+            (1_000, 50_500.0, "BUYER"),
+            (1_000, 50_490.0, "BUYER"),
+            (2_000, 50_490.0, "BUYER"),
+            (3_000, 50_490.0, "BUYER"),
+            (4_000, 50_800.0, "BUYER"),
+            (5_000, 50_800.0, "BUYER"),
+            (6_000, 50_200.0, "SELLER"),
+            (7_000, 50_200.0, "SELLER"),
+        ]
+    else:
+        specs = [
+            (0, 51_000.0, "SELLER"),
+            (1_000, 50_500.0, "SELLER"),
+            (1_000, 50_510.0, "SELLER"),
+            (2_000, 50_510.0, "SELLER"),
+            (3_000, 50_510.0, "SELLER"),
+            (4_000, 50_200.0, "SELLER"),
+            (5_000, 50_200.0, "SELLER"),
+            (6_000, 50_800.0, "BUYER"),
+            (7_000, 50_800.0, "BUYER"),
+        ]
+    name = f"s26_tp1resize_{direction}_{int(latency_ms)}"
+    engine, strat, instrument = _run_cli_batch_engine(
+        tmp_path, name, mode="interval", direction=direction, specs=specs,
+        extras=extras, latency_ms=latency_ms, tick_size="0.100",
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert sorted(t.get("exit_reason") for t in closed) == [
+            "stop_loss", "take_profit_1",
+        ], strat.native_trade_history
+        assert _cli_net_position(strat, instrument) == pytest.approx(0.0, abs=1e-9)
+        assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+        stops = _cli_stop_orders(engine)
+        assert len(stops) == 1, [
+            (o.status.name, str(o.trigger_price), float(o.filled_qty)) for o in stops
+        ]
+        assert stops[0].status.name == "FILLED"
+        # The remainder (not the full pre-TP1 size) filled at the stop.
+        entry_order = _cli_tagged_orders(engine, "RTB-LEG:entry")[0]
+        tp1_order = _cli_tagged_orders(engine, "RTB-LEG:take_profit_1")[0]
+        assert float(stops[0].filled_qty) == pytest.approx(
+            float(entry_order.filled_qty) - float(tp1_order.filled_qty), abs=1e-9,
+        )
+        assert strat._pending_intrabar_protection is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("latency_ms", [0.0, 250.0])
+def test_s26_live_stop_trailing_modify_and_cancel_clean(tmp_path, latency_ms):
+    extras = {
+        "exit_config": {
+            "trailing": {
+                "enabled": True,
+                "type": "percentage",
+                "activation_rr": 0.25,
+                "pct": 0.1,
+            },
+            "tp1_close_pct": 100,
+            "context_invalidation": False,
+            "max_hold_seconds": 0,
+        },
+    }
+    specs = [
+        (0, 50_000.0, "BUYER"),
+        (1_000, 50_500.0, "BUYER"),
+        (1_000, 50_490.0, "BUYER"),
+        (2_000, 50_490.0, "BUYER"),
+        (3_000, 50_800.0, "BUYER"),
+        (4_000, 50_980.0, "BUYER"),
+        (301_000, 50_900.0, "BUYER"),
+        (302_000, 50_900.0, "BUYER"),
+        (303_000, 50_900.0, "BUYER"),
+    ]
+    name = f"s26_trailing_modify_{int(latency_ms)}"
+    engine, strat, instrument = _run_cli_batch_engine(
+        tmp_path, name, mode="interval", direction="LONG", specs=specs,
+        extras=extras, bar_close_ms=300_000,
+        bar_ohlc=(50_800.0, 51_000.0, 50_480.0, 50_980.0),
+        latency_ms=latency_ms,
+    )
+    try:
+        _assert_closed_no_reverse_single_exit(
+            engine, strat, instrument, expected_reasons=["trailing_stop"],
+        )
+        stops = _cli_stop_orders(engine)
+        assert stops[0].status.name == "FILLED"
+        assert float(stops[0].trigger_price) > 50_248.0
+    finally:
+        engine.dispose()
+
+
+def test_s26_live_stop_refused_trailing_modify_no_new_stop(tmp_path):
+    extras = {
+        "exit_config": {
+            "trailing": {
+                "enabled": True,
+                "type": "percentage",
+                "activation_rr": 0.25,
+                "pct": 0.1,
+            },
+            "tp1_close_pct": 100,
+            "context_invalidation": False,
+            "max_hold_seconds": 0,
+        },
+    }
+    # At bar close the trailing modify is delayed 250 ms; before it lands, a
+    # trade at 300.1 s hits the old stop and closes the position. The delayed
+    # modify is then refused against the closed order.
+    specs = [
+        (0, 50_000.0, "BUYER"),
+        (1_000, 50_500.0, "BUYER"),
+        (1_000, 50_490.0, "BUYER"),
+        (2_000, 50_490.0, "BUYER"),
+        (3_000, 50_800.0, "BUYER"),
+        (4_000, 50_980.0, "BUYER"),
+        (300_100, 50_200.0, "SELLER"),
+        (301_000, 50_200.0, "SELLER"),
+        (302_000, 50_200.0, "SELLER"),
+    ]
+    engine, strat, instrument = _run_cli_batch_engine(
+        tmp_path, "s26_trailing_refused_modify", mode="interval",
+        direction="LONG", specs=specs, extras=extras,
+        bar_close_ms=300_000,
+        bar_ohlc=(50_800.0, 51_000.0, 50_480.0, 50_980.0),
+        latency_ms=250.0,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert len(closed) == 1, strat.native_trade_history
+        assert closed[0]["exit_reason"] in ("stop_loss", "trailing_stop")
+        assert _cli_net_position(strat, instrument) == pytest.approx(0.0, abs=1e-9)
+        assert len(_cli_stop_orders(engine)) == 1
+        assert strat._pending_intrabar_protection is None
+        assert strat._pending_intrabar_stop_exit is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("latency_ms", [0.0, 250.0])
+def test_s26_live_stop_end_of_data_cancels_without_new_stop(tmp_path, latency_ms):
+    specs = [
+        (0, 50_000.0, "BUYER"),
+        (1_000, 50_500.0, "BUYER"),
+        (1_000, 50_490.0, "BUYER"),
+        (2_000, 50_490.0, "BUYER"),
+    ]
+    name = f"s26_eod_livestop_{int(latency_ms)}"
+    engine, strat, instrument = _run_cli_batch_engine(
+        tmp_path, name, mode="interval", direction="LONG", specs=specs,
+        latency_ms=latency_ms, end_engine=True,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert len(closed) == 1, strat.native_trade_history
+        assert closed[0]["exit_reason"] in ("END_OF_DATA", "end_of_data_force_close")
+        assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+        assert strat._current_position is None
+        assert len(_cli_stop_orders(engine)) == 1
+        assert strat._pending_intrabar_protection is None
+        assert strat._pending_intrabar_stop_exit is None
+        net = _cli_net_position(strat, instrument)
+        assert net >= -1e-9  # never reversed
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("latency_ms", [0.0, 250.0])
+def test_s26_live_stop_liquidation_cancels_without_new_stop(tmp_path, latency_ms):
+    specs = [
+        (0, 50_000.0, "BUYER"),
+        (1_000, 50_500.0, "BUYER"),
+        (1_000, 50_490.0, "BUYER"),
+        (2_000, 50_490.0, "BUYER"),
+        (500_000, 45_000.0, "SELLER"),
+        (601_000, 47_000.0, "SELLER"),
+        (602_000, 47_000.0, "SELLER"),
+        (603_000, 47_000.0, "SELLER"),
+    ]
+    name = f"s26_liquidation_{int(latency_ms)}"
+    engine, strat, instrument = _run_cli_batch_engine(
+        tmp_path, name, mode="interval", direction="LONG", specs=specs,
+        stop_pct=20.0, bar_close_ms=600_000,
+        bar_ohlc=(50_490.0, 50_490.0, 45_000.0, 45_000.0),
+        latency_ms=latency_ms, leverage=20.0,
+        liquidation_halt_enabled=True, initial_capital=1_000.0,
+    )
+    try:
+        closed = _cli_closed_trades(strat)
+        assert len(closed) == 1, strat.native_trade_history
+        assert closed[0]["exit_reason"] == "liquidation"
+        assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+        assert len(_cli_stop_orders(engine)) == 1
+        assert strat._pending_intrabar_protection is None
+        assert strat._pending_intrabar_stop_exit is None
+        assert _cli_net_position(strat, instrument) == pytest.approx(0.0, abs=1e-9)
+    finally:
+        engine.dispose()
