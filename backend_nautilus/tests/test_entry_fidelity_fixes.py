@@ -79,14 +79,10 @@ def test_a1_backtest_venue_matches_paper_sandbox_fill_config() -> None:
     Sandbox venue (bar_execution=False, trade_execution=True) so a MARKET entry
     fills against a real TRADE tick, not the just-closed bar.
 
-    De-tautologized (JD-A1): asserts on CODE lines only, not comments — the
-    fix's own comment mentions ``bar_execution=False``, so a raw substring grep
-    would still pass if the kwarg were deleted but the comment kept. Stripping
-    comment lines makes the test fail iff the actual kwarg is removed.
+    The backtest venue kwargs now live in ``_build_replay_venue_kwargs`` (the
+    source-text grep is gone). This asserts the real market-only venue dict so
+    removing either flag fails the test regardless of comments.
     """
-    backtest_src = _code_only(
-        (_REPO_ROOT / "scripts" / "run_backtest_nautilus.py").read_text(encoding="utf-8")
-    )
     paper_src = _code_only(
         (_REPO_ROOT / "scripts" / "run_live_nautilus.py").read_text(encoding="utf-8")
     )
@@ -95,15 +91,16 @@ def test_a1_backtest_venue_matches_paper_sandbox_fill_config() -> None:
     assert "bar_execution=False" in paper_src
     assert "trade_execution=True" in paper_src
 
-    # Backtest replay venue (venue_kwargs) now carries the identical flags, as
-    # real keyword arguments (not merely referenced in a comment).
-    assert "bar_execution=False" in backtest_src, (
-        "backtest venue_kwargs must set bar_execution=False (as a kwarg, not a "
-        "comment) to match paper"
+    # Backtest replay venue (market-only default: limit_fill_rule=None) must
+    # carry the identical fill flags as real keyword arguments.
+    from scripts import run_backtest_nautilus as cli
+
+    venue_kwargs = cli._build_replay_venue_kwargs(cli._parse_args([]), None)
+    assert venue_kwargs["bar_execution"] is False, (
+        "backtest venue must set bar_execution=False to match paper"
     )
-    assert "trade_execution=True" in backtest_src, (
-        "backtest venue_kwargs must set trade_execution=True (as a kwarg, not a "
-        "comment) to match paper"
+    assert venue_kwargs["trade_execution"] is True, (
+        "market-only backtest venue must set trade_execution=True to match paper"
     )
 
 

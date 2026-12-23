@@ -412,6 +412,9 @@ def test_funding_windows_survive_public_trade_export_and_writer(monkeypatch):
     monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
     monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
     strat = _bare_funding_strategy()
+    # __new__ harness has no ledger-bound history list; the export now indexes
+    # real fills by order identity, so supply the empty event list.
+    strat.native_order_events = []
     strat._native_open_trade = _open_trade(entry_time_ms=0)
     strat._accrue_funding(_bar(_GRID_MS - 1, 60000))
     strat._accrue_funding(_bar(_GRID_MS, 60000))

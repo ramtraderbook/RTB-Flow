@@ -473,12 +473,13 @@ class TestF8FundingReconciliationBehavioral:
         assert reconciled is False
 
     def test_main_call_site_uses_the_extracted_helper(self) -> None:
-        """Wiring guard: `main()` must call the extracted helper (not
-        reintroduce the inline formula) and assign its outputs to the same
-        metrics keys — byte-identical output, relocation only."""
+        """Wiring guard: the backtest entrypoint (`_run`, which `main()`
+        delegates to) must call the extracted helper (not reintroduce the inline
+        formula) and assign its outputs to the same metrics keys — byte-identical
+        output, relocation only."""
         import scripts.run_backtest_nautilus as run_mod
 
-        source = inspect.getsource(run_mod.main)
+        source = inspect.getsource(run_mod._run)
 
         assert "_reconcile_funding_tallies(_funding_counter, all_trades)" in source
         assert 'metrics["funding_recon_delta"] = _funding_recon_delta' in source

@@ -411,6 +411,7 @@ def test_cancel_bracket_orders_tracks_cancelled_leg_ids() -> None:
             raise TypeError(
                 f"Cache.order() requires a ClientOrderId, got {type(cid).__name__} ({cid!r})"
             )
+        open_order.client_order_id = cid.value
         return open_order
 
     with patch.object(YAMLSignalStrategy, "cache", new_callable=PropertyMock) as c:
