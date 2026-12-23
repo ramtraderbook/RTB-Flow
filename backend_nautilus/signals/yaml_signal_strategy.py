@@ -6850,10 +6850,7 @@ class YAMLSignalStrategy(Strategy):
                 stop = self._current_position.current_sl
                 self._submit_native_exit(ExitSignal("stop_loss", stop), stop, event.ts_event // 1_000_000)
                 return
-            if (
-                self._is_intrabar_mode()
-                and self._sim is None and not trade.get("limit_entry")
-            ):
+            if self._is_intrabar_mode() and not trade.get("limit_entry"):
                 # S26: return to the same stop decision (close only when a
                 # processed trade really passed the stop; otherwise wait).
                 self._handle_intrabar_stop_rejected(event, client_order_id)

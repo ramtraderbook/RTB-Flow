@@ -83,7 +83,7 @@ Backtest (Replay Nautilus) only in this change. No Cribado-hashed file is edited
 - [x] T9 — S28-S32 — writer `gentle-ai-worker` — commit: `fix(signals): check intrabar stops on every trade until accepted` on this branch
 - [x] T10 — S33-S37 — Judgment Day 2 (round 1 fix d1b057ea), second reviewer chosen by the owner, then merge — parent
 - [x] T11 — S38 — merge origin/master 8ab263b5 — writer `gentle-ai-worker` — commit: the merge commit of 8ab263b5 on this branch
-- [ ] T12 — S26 — remove the `_sim` branch from `on_order_rejected` (intrabar modes only run in the native lane, S6), after merging the minor notices of `fix/stale-bracket-tests` — writer `gentle-ai-worker` — commit: `fix(signals): keep the rejection handler free of engine branches`
+- [x] T12 — S26 — remove the `_sim` branch from `on_order_rejected` (intrabar modes only run in the native lane, S6), after merging the minor notices of `fix/stale-bracket-tests` — writer `gentle-ai-worker` — commit: `fix(signals): keep the rejection handler free of engine branches`
 
 ## Log
 
