@@ -17,6 +17,8 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - S8 — Owner: "recuerda que tenemos dia del juicio": Judgment Day over the complete change before the final merge.
 - S9 — Real paper sessions are compared with a fresh Replay of the same period, trade by trade.
 - S11 — A strategy can always be evaluated when its own conditions can: the actor that publishes `ohlcv_close` is planned for every strategy, in every lane and mode, also with `macro_entry_gate_enabled: false`. A run in which a guard blocked every entry evaluation says so loudly in the log and in the metrics, naming the guard; it never looks like a run without signals.
+- S12 — Resizing the stop after a partial exit never leaves the open quantity without an accepted stop on a real venue: the oversized reduce-only stop stays until the new one is accepted, or the order is modified in place where the venue allows it.
+- S13 — A run reports the entries refused before submission, by reason (minimum notional, zero quantity, daily limit and the others that exist), in metrics.json and in the session snapshot, so that 0 trades can be told apart from 0 signals.
 - S10 — One L2 idea at second-level cadence is tested in fresh Replay. Its result does not condition S2-S9.
 
 ## Tasks
@@ -29,6 +31,7 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - [x] T5b — S6, S9 — writer — commit: `fix(live): act on what the first real paper session showed`
 - [x] T5c — S11 — writer — commit: `fix(signals): never skip a strategy silently for a missing price`
 - [x] T5 — S7 — writer — commit: `feat(live): deliver L2 snapshots to intrabar strategies in paper`
+- [ ] T5d — S12, S13 — writer — commit: `fix(signals): keep the stop while resizing and report refused entries`
 - [ ] T6 — S8 — Judgment Day
 - [ ] T7 — S9 — paper run and comparison — parent
 
