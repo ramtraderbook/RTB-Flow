@@ -757,6 +757,27 @@ class YAMLSignalStrategy(Strategy):
             trade['_replay_eod_close_requested'] = True
             self._stamp_eod_exit_decision(trade)
 
+    def _warn_unavailable_value_indicators(self) -> None:
+        """Log one WARNING at strategy stop for never-available RHS operands."""
+        if getattr(self, "_value_indicator_absence_warned", False):
+            return
+        evaluator = getattr(self, "_trigger_evaluator", None)
+        getter = getattr(evaluator, "unavailable_value_indicators", None)
+        if not callable(getter):
+            return
+        missing = getter()
+        if not missing:
+            return
+        self._value_indicator_absence_warned = True
+        details = "; ".join(
+            f"strategy '{name}' condition '{description}' registry key '{key}'"
+            for name, description, key in missing
+        )
+        logger.warning(
+            "value_indicator operand never available in any evaluation this run: %s",
+            details,
+        )
+
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
         self._maker_replay_quotes_loaded = False
@@ -888,10 +909,22 @@ class YAMLSignalStrategy(Strategy):
         # so the post-stop CLI report (run_backtest_nautilus.py::_annotate_native_
         # execution_metrics) can still read this run's values after `on_stop` runs
         # during `engine.end()`. See the on_start docstring comment for details.
+        try:
+            self._warn_unavailable_value_indicators()
+        except Exception as exc:
+            try:
+                logger.warning(
+                    "value_indicator absence diagnostic failed at strategy stop: %s",
+                    exc,
+                    exc_info=True,
+                )
+            except Exception:
+                pass
         logger.info(
             "YAMLSignalStrategy stopped — %d signals emitted, %d trades",
-            len(self.signals),
-            len(self._sim.trade_history) if self._sim is not None else len(self.native_trade_history),
+            len(getattr(self, "signals", ())),
+            len(self._sim.trade_history) if self._sim is not None
+            else len(getattr(self, "native_trade_history", ())),
         )
 
     def reconcile_flat_restart(self, persisted_capital: Optional[float] = None) -> None:
@@ -7295,9 +7328,9 @@ class YAMLSignalStrategy(Strategy):
         # ── 5-condition gate (NED-2) ────────────────────────────────────────
         if not (
             self._sim is None
-            and self._config.execution_mode == "nautilus_trade_fill"
-            and not self._config.live_mode
-            and self._native_open_trade is not None
+            and getattr(self._config, "execution_mode", None) == "nautilus_trade_fill"
+            and not getattr(self._config, "live_mode", False)
+            and getattr(self, "_native_open_trade", None) is not None
             and self._native_open_trade.get("status") == "OPEN"
         ):
             # R5-12: the EOD sweep only finalizes `_native_open_trade`. A row

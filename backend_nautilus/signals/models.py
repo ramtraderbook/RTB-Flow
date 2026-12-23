@@ -65,6 +65,16 @@ class SignalCondition:
     value: Any
     description: str
     timeframe: Optional[str] = None
+    # Optional indicator-vs-indicator comparison fields (defaults absent =>
+    # existing behavior byte-identical). `value_indicator` (+ optional
+    # `value_timeframe`) replaces the constant `value` as the right operand;
+    # `value_lag_evaluations` uses its value captured at the N-th previous 5m
+    # entry evaluation; `only_at_close` gates the condition to exact UTC closes
+    # of the given timeframe ("1D" or "4h").
+    value_indicator: Optional[str] = None
+    value_timeframe: Optional[str] = None
+    value_lag_evaluations: Optional[int] = None
+    only_at_close: Optional[str] = None
 
 
 @dataclass

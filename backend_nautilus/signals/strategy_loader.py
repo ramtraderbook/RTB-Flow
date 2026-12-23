@@ -200,9 +200,13 @@ def _load_condition(c: dict) -> SignalCondition:
         module=c["module"],
         indicator=c["indicator"],
         operator=c["operator"],
-        value=c["value"],
+        value=c.get("value"),
         description=c["description"],
         timeframe=c.get("timeframe"),
+        value_indicator=c.get("value_indicator"),
+        value_timeframe=c.get("value_timeframe"),
+        value_lag_evaluations=c.get("value_lag_evaluations"),
+        only_at_close=c.get("only_at_close"),
     )
 
 

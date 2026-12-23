@@ -208,6 +208,137 @@ Si una condición del YAML referencia el módulo `depth` y ese módulo no existe
 
 ---
 
+## Comparación indicador vs indicador (motor canónico Nautilus)
+
+> Nota: el resto de este documento describe el carril Legacy en retiro. La
+> comparación entre indicadores está implementada en el motor canónico
+> (`backend_nautilus/signals/models.py`, `strategy_loader.py`,
+> `strategy_validator.py`, `trigger_evaluator.py`) y corre igual en Replay
+> Nautilus, replay de snapshots Cribado y live.
+
+Una condición de entrada (`required_conditions` / `optional_conditions`) puede
+comparar dos indicadores en lugar de un indicador contra una constante usando
+campos opcionales (ausentes por defecto ⇒ comportamiento existente byte-idéntico):
+
+```yaml
+- module: "general"
+  indicator: "ohlcv_close"
+  operator: ">"
+  value_indicator: "donchian_1D_upper"  # reemplaza a `value` (mutuamente excluyentes)
+  # value_timeframe: "1D"               # opcional: resuelve base_{tf} como indicator+timeframe
+  value_lag_evaluations: 1              # opcional: entero >= 1; valor capturado N evaluaciones 5m atrás
+  only_at_close: "1D"                   # opcional: "1D" o "4h"; solo en cierre UTC exacto de ese TF
+  description: "cierre diario > canal Donchian 1D previo"
+```
+
+### Semántica
+
+- `value_indicator` (+ `value_timeframe` opcional) resuelve el operando derecho
+  exactamente como `indicator` + `timeframe` (incluye dot-notation para subfields).
+  Para keys con el TF embebido (`donchian_{tf}_upper` = `donchian_1D_upper`), usar el
+  nombre completo en `value_indicator` sin `value_timeframe`.
+- `value_lag_evaluations` (int >= 1) usa el valor del operando derecho capturado en la
+  N-ésima evaluación 5m previa de la estrategia. La captura ocurre exactamente una vez
+  por llamada a `evaluate_strategy`, después de evaluar y también ante early returns
+  (veto macro/freshness); es causal y no depende del orden de despacho del actor 1D.
+- `only_at_close` (`"1D"` o `"4h"`) hace que la condición sea verdadera solo en la
+  evaluación 5m cuyo cierre de barra coincide exactamente con un cierre UTC de ese TF
+  (00:00 para 1D); fuera de ese cierre devuelve `False`.
+- Historial de lag: estado en la instancia del evaluador/estrategia, keyed por
+  condición, actualizado una vez por evaluación 5m después de evaluar, usando solo
+  sim-time (`bar.ts_event`/`now_ms`), acotado (`deque(maxlen = lag)`).
+
+### Fail-closed y validación
+
+- `value` y `value_indicator` son mutuamente excluyentes; una condición de entrada
+  declara exactamente uno. `value_timeframe` y `value_lag_evaluations` requieren
+  `value_indicator`. Los campos nuevos se rechazan si son `null` explícito (ausentes =
+  default); los campos nuevos en `exit_conditions` se rechazan explícitamente.
+- El loader lee los campos nuevos (sin descarte silencioso) y el validador rechaza
+  tipos/combos inválidos (p. ej. lag no entero o < 1, `only_at_close` fuera de
+  `{"1D","4h"}`, `value_indicator` vacío). Para condiciones con `value_indicator` el
+  diagnóstico de campos faltantes omite `value` de la lista de requeridos; las
+  condiciones constantes mantienen la lista histórica con `value`.
+- Operando faltante/`None`, operador de orden con operando no numérico, historia
+  insuficiente (arranque frío, reinicio o hueco) o captura no contigua (timestamp
+  capturado distinto de `now_ms - 5m×N`) ⇒ condición `False`.
+
+### Ejemplo objetivo (breakout diario)
+
+```yaml
+required_conditions:
+  - module: "general"
+    indicator: "ohlcv_close"
+    operator: ">"
+    value_indicator: "donchian_1D_upper"
+    value_lag_evaluations: 1
+    only_at_close: "1D"
+    description: "cierre diario 00:00 > donchian 1D capturado a las 23:55"
+stop_loss:
+  type: "none"
+exit_config:
+  max_hold_seconds: 43200
+```
+
+En la evaluación de las 00:00 UTC, `ohlcv_close` es el cierre de la barra 5m
+recién cerrada (cierre diario completado) y el canal `donchian_1D_upper` con lag 1
+es el capturado en la evaluación previa de las 23:55 (20 días completados previos),
+independiente de si el actor 1D publicó antes o después del dispatch 5m.
+
+### Cribado y paridad
+
+- El replay de snapshots 5m del Cribado llama al mismo `YAMLSignalStrategy._evaluate`
+  y `TriggerEvaluator` que backtest/live; el historial de lag avanza en orden con los
+  snapshots. Si el snapshot actual no provee el operando necesario (clave referenciada
+  ausente y no escrita/derivada por el feed para el estado PRE-overlay; el fallback de
+  precio `ohlcv_close` derivado se preserva) se limpia a `None` para esa evaluación y la
+  condición es `False` (fail-closed; solo claves de condiciones con `value_indicator`).
+  Las claves que llegan solo vía `values_post_htf` quedan ausentes para la evaluación
+  pre-overlay y se aplican recién en el overlay existente (context refresh).
+- El Cribado solo responde "¿genera señales?": nunca rankear ni aprobar por su PnL/WR.
+  Ver `manual/MANUAL_YAML.md` §5 "Comparación indicador vs indicador" para el detalle
+  de escritura del YAML y `backend_nautilus/tests/test_yaml_indicator_compare.py` para
+  la matriz de tests y paridad backtest/live/Cribado.
+
+### Planificador de actores y visibilidad de ausencia
+
+- El planificador de dependencias (`actor_planner.collect_indicator_refs`) es superficie
+  hasheada del cache Cribado y solo lee `indicator`/`timeframe` del lado izquierdo. Los
+  callers de producción no hasheados (`scripts/run_backtest_nautilus.py`,
+  `scripts/run_live_nautilus.py`, `nautilus_cache_evaluator.py`, `campaign/preflight.py`,
+  `generator_routes.py`) pasan por el adaptador de solo-planificación
+  `backend_nautilus/signals/planning.py::plan_with_indicator_operands`: por cada condición
+  con `value_indicator` (required u optional) la vista de planificación agrega una
+  referencia sintética con el mismo `module`, `value_indicator` y `value_timeframe`.
+  Las estrategias ejecutadas/evaluadas nunca se mutan y las que no usan
+  `value_indicator` llegan al planificador sin cambios (mismo plan). Así un operando
+  derecho desconocido aparece como `unsupported` igual que uno izquierdo, y una clave
+  depth dispara los mismos guards de Cribado y de rechazo live.
+- **Límite bound-L2:** el carril authority-bound `nautilus_l2_fill` planifica dentro de
+  `engine_runner.py` (superficie hasheada, sin adaptador). El seam no hasheado
+  (`scripts/run_backtest_nautilus.py::_run_l2_cli` / `run_l2_manifest_backtest`) rechaza
+  fail-loud una estrategia con `value_indicator` antes de llegar al planificador. Una
+  invocación programática directa a `run_validated_l2_replay` o
+  `scripts/verify_l2_replay.py` no pasa por ese seam y no debe usarse con
+  `value_indicator`.
+- Si un operando `value_indicator` se buscó en evaluaciones del run y nunca estuvo
+  disponible (siempre `None`/ausente), al `on_stop` de la estrategia se emite **un solo
+  WARNING** nombrando estrategia, condición y key del registry (resuelta con
+  `value_timeframe`). Es solo diagnóstico: no cambia decisiones, no usa wall-clock y no
+  loguea por barra. Corre después del trabajo crítico de shutdown (cancelación de
+  entradas resting/posiciones) y nunca puede lanzar hacia `on_stop`: si el diagnóstico
+  falla, se loguea el fallo; la ausencia del método de diagnóstico no es un error.
+  El tracking por evaluación en `TriggerEvaluator` está aislado para no afectar
+  decisiones. Aplica a Replay/live y al finalize del Cribado, que también invoca
+  `on_stop`.
+- El gate de cobertura de feeds live (`_check_live_feed_coverage`) considera ambos
+  operandos de cada condición (`indicator`+`timeframe` y `value_indicator`+
+  `value_timeframe`): una condición es insatisfacible si cualquiera de los dos no tiene
+  feed live, y cada condición cuenta una sola vez para la satisfacibilidad del bloque
+  opcional.
+
+---
+
 ## Indicadores
 
 - Todos heredan de `BaseIndicatorModule` (`backend/indicators/base.py`) — interfaz estándar.
