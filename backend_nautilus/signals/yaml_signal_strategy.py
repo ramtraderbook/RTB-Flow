@@ -43,6 +43,7 @@ Execution modes:
 """
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import re
@@ -107,6 +108,37 @@ _EVAL_THROTTLE_MS: float = 5_000.0
 # those consumers when the tuple was hand-maintained per site; keeping it here
 # means a FUTURE SL-terminal reason (e.g. "breakeven_stop") is added in ONE place.
 _SL_TERMINAL_REASONS = ("stop_loss", "trailing_stop")
+
+
+def _entry_condition_registry_key(condition) -> str:
+    """Resolve a condition's flat registry key exactly like entry evaluation."""
+    base_name = condition.indicator
+    if "." in base_name:
+        base_name = base_name.split(".", 1)[0]
+    if getattr(condition, "timeframe", None):
+        base_name = f"{base_name}_{condition.timeframe}"
+    return base_name
+
+
+def _registry_values_equal(previous, current) -> bool:
+    """on_change comparison: None==None, NaN==NaN, any value/type diff is a change."""
+    if previous is None or current is None:
+        return previous is None and current is None
+    if type(previous) is not type(current):
+        return False
+    if isinstance(previous, float):
+        if math.isnan(previous) and math.isnan(current):
+            return True
+        return previous == current
+    if isinstance(previous, list):
+        return len(previous) == len(current) and all(
+            _registry_values_equal(p, c) for p, c in zip(previous, current)
+        )
+    if isinstance(previous, dict):
+        return previous.keys() == current.keys() and all(
+            _registry_values_equal(previous[key], current[key]) for key in previous
+        )
+    return previous == current
 
 # One-time warning guard for the A3 naked-SL downgrade (keyed by strategy name),
 # mirroring trigger_evaluator._ORDERING_TYPE_WARNED. Without it, a strategy that
@@ -283,6 +315,12 @@ class YAMLSignalStrategy(Strategy):
         self._evaluation_config_cache: Optional[object] = None
         self._last_intrabar_step_index: Optional[int] = None
         self._evaluation_scope_validated: bool = False
+        self._on_change_watched_keys_cache: Optional[tuple[str, ...]] = None
+        self._on_change_snapshot: Optional[tuple[object, ...]] = None
+        self._on_change_pending: set[str] = set()
+        self._on_change_eval_target: Optional[frozenset[str]] = None
+        self._on_change_refusal_emitted: dict[str, set[str]] = {}
+        self._native_entry_submit_outcome: Optional[str] = None
 
         # Context state
         self._context: ContextState = ContextState()
@@ -670,6 +708,12 @@ class YAMLSignalStrategy(Strategy):
         self._evaluation_config_cache = None
         self._last_intrabar_step_index = None
         self._evaluation_scope_validated = False
+        self._on_change_watched_keys_cache = None
+        self._on_change_snapshot = None
+        self._on_change_pending = set()
+        self._on_change_eval_target = None
+        self._on_change_refusal_emitted = {}
+        self._native_entry_submit_outcome = None
         self._validate_evaluation_scope(self._evaluation_config())
         self._require_maker_replay_feed(self._strategies.values())
         logger.info(
@@ -1307,8 +1351,9 @@ class YAMLSignalStrategy(Strategy):
 
         now_ms = tick.ts_event // 1_000_000 (nanoseconds → milliseconds).
         Evaluation happens in on_bar(5min) by default; opt-in
-        `evaluation.mode=interval` additionally drives tick-grid evaluation after
-        the existing work. Wall-clock absolutely prohibited (FR-SS-1, NFR rule).
+        `evaluation.mode=interval` drives tick-grid evaluation and
+        `evaluation.mode=on_change` drives change-triggered evaluation after the
+        existing work. Wall-clock absolutely prohibited (FR-SS-1, NFR rule).
 
         In live mode, touches FreshnessTracker("aggTrade") so TriggerEvaluator
         knows the stream is alive. If no tick arrives for >30s, next _evaluate()
@@ -1327,8 +1372,11 @@ class YAMLSignalStrategy(Strategy):
             # (freshness_tracker is None there) — see freshness.py docstring.
             self._freshness_tracker.touch_agg_trade_with_gap_detection(now_ms)
         self._maybe_daily_reset(now_ms)
-        if self._evaluation_config().is_interval:
+        cfg = self._evaluation_config()
+        if cfg.is_interval:
             self._maybe_evaluate_interval(now_ms, tick)
+        elif cfg.is_on_change:
+            self._maybe_evaluate_on_change(now_ms, tick)
 
     def _evaluation_config(self):
         cfg = getattr(self, "_evaluation_config_cache", None)
@@ -1338,8 +1386,10 @@ class YAMLSignalStrategy(Strategy):
         return cfg
 
     def _validate_evaluation_scope(self, evaluation_cfg) -> None:
-        if not getattr(evaluation_cfg, "is_interval", False):
+        if not getattr(evaluation_cfg, "is_intrabar", False):
             return
+        mode = getattr(evaluation_cfg, "mode", "interval")
+        label = "Interval" if mode == "interval" else "On-change" if mode == "on_change" else mode
         for strategy in (getattr(self, "_strategies", {}) or {}).values():
             name = getattr(strategy, "name", "?")
             execution = getattr(strategy, "execution", None)
@@ -1350,13 +1400,13 @@ class YAMLSignalStrategy(Strategy):
                 if getattr(execution, "tp_order", None) == "limit_post_only":
                     features.append("execution.tp_order=limit_post_only")
                 raise ValueError(
-                    "Interval evaluation (evaluation.mode=interval) no soporta "
+                    f"{label} evaluation (evaluation.mode={mode}) no soporta "
                     f"ejecución maker para la estrategia '{name}' "
                     f"({', '.join(features)}). Usá entrada MARKET."
                 )
             if getattr(self._config, "live_mode", False):
                 raise ValueError(
-                    "Interval evaluation (evaluation.mode=interval) no está "
+                    f"{label} evaluation (evaluation.mode={mode}) no está "
                     f"soportada en live para la estrategia '{name}': es "
                     "backtest/Replay Nautilus únicamente."
                 )
@@ -1366,11 +1416,31 @@ class YAMLSignalStrategy(Strategy):
                 and not getattr(self, "_native_bracket_exits", True)
             ):
                 raise ValueError(
-                    "Interval evaluation (evaluation.mode=interval) requiere "
+                    f"{label} evaluation (evaluation.mode={mode}) requiere "
                     "native bracket exits (no compatible con --legacy-bar-exits) "
                     f"para la estrategia '{name}'."
                 )
         self._evaluation_scope_validated = True
+
+    def _intrabar_entry_guards_allow(self, tick: TradeTick) -> bool:
+        # Same warm-up guard as on_bar's 5m entry path: ohlcv_close must be
+        # published/valid before any entry evaluation.
+        ohlcv_close = self._config.registry.get("ohlcv_close")
+        if (
+            ohlcv_close is None
+            or not isinstance(ohlcv_close, (int, float))
+            or ohlcv_close <= 0
+        ):
+            return False
+        if getattr(self, "_liq_halt_fired_this_bar", False):
+            return False
+        signal_start = getattr(self, "_signal_start_ms", None)
+        signal_end = getattr(self, "_signal_end_ms", None)
+        if signal_start is not None and tick.ts_event <= signal_start * 1_000_000:
+            return False
+        if signal_end is not None and tick.ts_event >= signal_end * 1_000_000:
+            return False
+        return True
 
     def _maybe_evaluate_interval(self, now_ms: float, tick: TradeTick) -> None:
         cfg = self._evaluation_config()
@@ -1382,34 +1452,131 @@ class YAMLSignalStrategy(Strategy):
         if last_step is not None and step_index <= last_step:
             return
         self._last_intrabar_step_index = step_index
-
-        # Same warm-up guard as on_bar's 5m entry path: ohlcv_close must be
-        # published/valid before any entry evaluation.
-        ohlcv_close = self._config.registry.get("ohlcv_close")
-        if (
-            ohlcv_close is None
-            or not isinstance(ohlcv_close, (int, float))
-            or ohlcv_close <= 0
-        ):
-            return
-        if getattr(self, "_liq_halt_fired_this_bar", False):
-            return
-        signal_start = getattr(self, "_signal_start_ms", None)
-        signal_end = getattr(self, "_signal_end_ms", None)
-        if signal_start is not None and tick.ts_event <= signal_start * 1_000_000:
-            return
-        if signal_end is not None and tick.ts_event >= signal_end * 1_000_000:
+        if not self._intrabar_entry_guards_allow(tick):
             return
         self._evaluate(now_ms, price_override=float(tick.price))
 
+    def _on_change_watched_keys(self) -> tuple[str, ...]:
+        cached = getattr(self, "_on_change_watched_keys_cache", None)
+        if cached is not None:
+            return cached
+        keys: set[str] = set()
+        for strategy in (getattr(self, "_strategies", {}) or {}).values():
+            for cond in getattr(strategy, "required_conditions", []) or []:
+                keys.add(_entry_condition_registry_key(cond))
+            optional = getattr(strategy, "optional_conditions", None)
+            if optional is not None:
+                for cond in getattr(optional, "conditions", []) or []:
+                    keys.add(_entry_condition_registry_key(cond))
+        watched = tuple(sorted(keys))
+        self._on_change_watched_keys_cache = watched
+        return watched
+
+    def _maybe_evaluate_on_change(self, now_ms: float, tick: TradeTick) -> None:
+        cfg = self._evaluation_config()
+        if not getattr(self, "_evaluation_scope_validated", False):
+            self._validate_evaluation_scope(cfg)
+        watched = self._on_change_watched_keys()
+        current = tuple(self._config.registry.get(key) for key in watched)
+        previous = getattr(self, "_on_change_snapshot", None)
+        changed = (
+            previous is None
+            or len(previous) != len(current)
+            or any(
+                not _registry_values_equal(prev, cur)
+                for prev, cur in zip(previous, current)
+            )
+        )
+        pending = getattr(self, "_on_change_pending", None)
+        if pending is None:
+            pending = set()
+            self._on_change_pending = pending
+        strategies = getattr(self, "_strategies", {}) or {}
+        if changed:
+            # Remember deep copies of the observed values even if a guard blocks
+            # this evaluation: copying keeps in-place actor mutations visible.
+            self._on_change_snapshot = tuple(copy.deepcopy(value) for value in current)
+            target = frozenset(
+                name for name, strategy in strategies.items()
+                if getattr(strategy, "enabled", True)
+            )
+            for name in target:
+                self._clear_on_change_refusal_state(name)
+            if not self._intrabar_entry_guards_allow(tick):
+                # S14: a change blocked by any guard stays pending per strategy
+                # and is retried on later trades until it is no longer blocked.
+                pending.update(target)
+                return
+            self._evaluate_on_change_target(target, now_ms, tick)
+            return
+        if not pending:
+            return
+        if not self._intrabar_entry_guards_allow(tick):
+            return
+        target = frozenset(
+            name for name in pending
+            if name in strategies and getattr(strategies[name], "enabled", True)
+        )
+        if not target:
+            pending.clear()
+            emitted = getattr(self, "_on_change_refusal_emitted", None)
+            if emitted is not None:
+                emitted.clear()
+            return
+        self._evaluate_on_change_target(target, now_ms, tick)
+
+    def _evaluate_on_change_target(
+        self,
+        target: frozenset[str],
+        now_ms: float,
+        tick: TradeTick,
+    ) -> None:
+        previous_target = getattr(self, "_on_change_eval_target", None)
+        self._on_change_eval_target = target
+        try:
+            self._evaluate(now_ms, price_override=float(tick.price))
+        finally:
+            self._on_change_eval_target = previous_target
+
+    def _clear_on_change_refusal_state(self, name: str) -> None:
+        emitted = getattr(self, "_on_change_refusal_emitted", None)
+        if emitted is not None:
+            emitted.pop(name, None)
+
+    def _on_change_refusal_should_emit(self, name: str, kind: str) -> bool:
+        """Whether a pre-submission refusal log/counter may be emitted.
+
+        Default/interval paths keep historical behavior (always True). In
+        on_change, refusal side effects are emitted once per pending change,
+        not on every retry of the same pending change.
+        """
+        evaluation_config = getattr(self, "_evaluation_config", None)
+        if evaluation_config is None:
+            return True
+        if not getattr(evaluation_config(), "is_on_change", False):
+            return True
+        if getattr(self, "_on_change_eval_target", None) is None:
+            return True
+        emitted = getattr(self, "_on_change_refusal_emitted", None)
+        if emitted is None:
+            emitted = {}
+            self._on_change_refusal_emitted = emitted
+        seen = emitted.setdefault(name, set())
+        if kind in seen:
+            return False
+        seen.add(kind)
+        return True
+
     def evaluation_result_metadata(self) -> dict[str, object]:
         cfg = self._evaluation_config()
-        if not cfg.is_interval:
-            return {}
-        return {
-            "evaluation_mode": "interval",
-            "evaluation_interval_seconds": int(cfg.interval_seconds),
-        }
+        if cfg.is_interval:
+            return {
+                "evaluation_mode": "interval",
+                "evaluation_interval_seconds": int(cfg.interval_seconds),
+            }
+        if cfg.is_on_change:
+            return {"evaluation_mode": "on_change"}
+        return {}
 
     def set_signal_start_ms(self, ts_ms: int | None) -> None:
         """Set the holdout boundary; the bar closing at it is pre-roll."""
@@ -1634,8 +1801,9 @@ class YAMLSignalStrategy(Strategy):
                 and (signal_end is None or bar.ts_event < signal_end * 1_000_000)
             ):
                 self._evaluate(now_ms)
-            # else: interval mode evaluates from on_trade_tick; or Post-Halt
-            # Order Suppression / signal window blocks new-entry evaluation.
+            # else: interval/on_change modes evaluate from on_trade_tick; or
+            # Post-Halt Order Suppression / signal window blocks new-entry
+            # evaluation.
 
         elif bar.bar_type == self._bar_type_4h:
             self._update_context(now_ms)
@@ -1673,6 +1841,19 @@ class YAMLSignalStrategy(Strategy):
         the caller supplies the triggering trade price via `price_override` (S4);
         the default bar-close call site leaves it None and keeps the registry source.
         """
+        on_change_target = None
+        if getattr(self._evaluation_config(), "is_on_change", False):
+            on_change_target = getattr(self, "_on_change_eval_target", None)
+        pending = (
+            getattr(self, "_on_change_pending", None)
+            if on_change_target is not None else None
+        )
+        remaining_target = set(on_change_target) if on_change_target is not None else set()
+
+        def _mark_blocked(names) -> None:
+            if pending is not None:
+                pending.update(names)
+
         # FR-POS-1: position gate — no new signals while position is open OR a
         # native exit is in-flight.  Mode-agnostic: the same two conditions
         # gate backtest and paper/live identically.  In backtest, the
@@ -1685,12 +1866,14 @@ class YAMLSignalStrategy(Strategy):
         )
         if not position_gate_blocked and getattr(self, "_limit_entry", None) is None:
             if self._maker_drain_issue(log_block=True) is not None:
+                _mark_blocked(remaining_target)
                 return
         if position_gate_blocked and getattr(self, "_limit_entry", None) is None:
             if self._current_position is None and self._pending_native_exit is not None:
                 logger.debug(
                     "_evaluate blocked: native exit in-flight (_pending_native_exit set)"
                 )
+            _mark_blocked(remaining_target)
             return
 
         # Price from registry (FR — PRICE SOURCE rule), or the triggering trade
@@ -1700,6 +1883,7 @@ class YAMLSignalStrategy(Strategy):
         else:
             price = float(price_override)
         if not price or price <= 0:
+            _mark_blocked(remaining_target)
             return
 
         # Context validity check (replica engine.py:362-367)
@@ -1711,6 +1895,10 @@ class YAMLSignalStrategy(Strategy):
 
         # CAPA 2: per-strategy triggers
         for name, strategy in self._strategies.items():
+            if on_change_target is not None and name not in on_change_target:
+                continue
+            if on_change_target is not None:
+                remaining_target.discard(name)
             # FR-POS-2: in-loop break if position opened by a previous strategy
             # OR a native exit submitted by a previous strategy is in-flight.
             # Mode-agnostic: same predicate as the top gate.
@@ -1720,13 +1908,19 @@ class YAMLSignalStrategy(Strategy):
             )
             resting = getattr(self, "_limit_entry", None) is not None
             if not resting and (in_loop_blocked or self._maker_drain_issue(log_block=True) is not None):
+                _mark_blocked([name, *remaining_target])
                 break
             if not strategy.enabled:
+                if pending is not None:
+                    pending.discard(name)
+                    self._clear_on_change_refusal_state(name)
                 continue
             if not resting:
                 if not self._check_cooldown(name, strategy.cooldown_seconds, now_ms):
+                    _mark_blocked([name])
                     continue
                 if not self._check_daily_limit(name, strategy.max_daily_trades):
+                    _mark_blocked([name])
                     continue
 
             try:
@@ -1745,7 +1939,14 @@ class YAMLSignalStrategy(Strategy):
             if not macro_entry_decision_allows_entry(getattr(
                 evaluation, "macro_entry_decision", MacroEntryDecision.ENFORCED_ALLOWED
             )):
+                _mark_blocked([name])
                 continue
+
+            if evaluation.signal == "HOLD":
+                # Evaluated with entry conditions false: clears any pending change.
+                if pending is not None:
+                    pending.discard(name)
+                    self._clear_on_change_refusal_state(name)
 
             if evaluation.signal != "HOLD":
                 # A3: naked-SL fail-closed (defense in depth over the load-time SL
@@ -1761,21 +1962,34 @@ class YAMLSignalStrategy(Strategy):
                     and not evaluation.stop_loss_price
                     and not _opted_no_stop
                 ):
-                    # Rate-limit: warn once per strategy, not every 5m bar in live.
-                    if name not in _A3_NAKED_SL_WARNED:
-                        _A3_NAKED_SL_WARNED.add(name)
+                    # Rate-limit: default/interval warn once per strategy; on_change
+                    # emits once per pending change (suppressed on retries).
+                    if getattr(self._evaluation_config(), "is_on_change", False):
+                        emit_a3_warning = self._on_change_refusal_should_emit(
+                            name, "a3_naked_sl"
+                        )
+                    else:
+                        emit_a3_warning = name not in _A3_NAKED_SL_WARNED
+                        if emit_a3_warning:
+                            _A3_NAKED_SL_WARNED.add(name)
+                    if emit_a3_warning:
                         logger.warning(
                             "[%s] entry signal=%s DOWNGRADED to HOLD — stop_loss_price is "
                             "None/0 (uncomputable stop; refusing naked entry). price=%s ts=%d "
                             "(further occurrences for this strategy are suppressed)",
                             name, evaluation.signal, price, now_ms,
                         )
+                    _mark_blocked([name])
                     continue
                 if resting:
                     if evaluation.signal in ("LONG", "SHORT"):
-                        self._limit_entry_stats.ignored_signals_while_resting += 1
+                        if self._on_change_refusal_should_emit(
+                            name, "ignored_while_resting"
+                        ):
+                            self._limit_entry_stats.ignored_signals_while_resting += 1
                         if self._config.live_mode:
                             self._maker_drain_issue(log_block=True)
+                        _mark_blocked([name])
                     continue
                 sig = self._create_signal(strategy, evaluation, price, now_ms)
                 logger.debug(
@@ -1810,9 +2024,17 @@ class YAMLSignalStrategy(Strategy):
                     if getattr(execution, "uses_maker_execution", False):
                         self._require_maker_replay_feed((strategy,))
                     if getattr(execution, "entry_order", None) == "limit":
-                        self._submit_native_entry(sig, price, now_ms, limit_plan=(
+                        self._native_entry_submit_outcome = None
+                        limit_ok = self._submit_native_entry(sig, price, now_ms, limit_plan=(
                             execution, exit_config, strategy.allowed_market_modes,
                         ))
+                        if pending is not None:
+                            outcome = getattr(self, "_native_entry_submit_outcome", None)
+                            if limit_ok or outcome == "submitted":
+                                pending.discard(name)
+                                self._clear_on_change_refusal_state(name)
+                            else:
+                                pending.add(name)
                         continue
                     self._current_position = OpenPosition.from_signal(
                         sig, exit_config,
@@ -1829,6 +2051,11 @@ class YAMLSignalStrategy(Strategy):
                             # _current_position on a non-positive qty.
                             self._current_position = None
                             entry_accepted = False
+                            if pending is not None:
+                                pending.add(name)  # pre-submission refusal
+                        elif pending is not None:
+                            pending.discard(name)
+                            self._clear_on_change_refusal_state(name)
                     else:
                         # nautilus_trade_fill: native Nautilus order submission.
                         # FIX A1: mark the position-id guard TENTATIVE so that any
@@ -1837,16 +2064,39 @@ class YAMLSignalStrategy(Strategy):
                         # sentinel can never equal a real (or None) closing position_id;
                         # on_position_opened sets the real id once confirmed.
                         self._open_native_position_id = self._TENTATIVE_POSITION_ID
+                        self._native_entry_submit_outcome = None
                         if self._submit_native_entry(sig, price, now_ms):
                             logger.info(
                                 "[%s] native entry submitted signal=%s price=%.2f ts=%d",
                                 name, evaluation.signal, price, now_ms,
                             )
+                            if pending is not None:
+                                pending.discard(name)
+                                self._clear_on_change_refusal_state(name)
                         else:
                             # Refused (gate block, qty<=0, min_notional, submit
                             # failure); _submit_native_entry already released the
-                            # locks. Do not consume counters (D1).
+                            # locks. Do not consume counters (D1). On_change: a
+                            # pre-submission refusal keeps the change pending for
+                            # retry; a submitted order (even sync-denied/rejected/
+                            # canceled/expired) consumes the change.
                             entry_accepted = False
+                            if pending is not None:
+                                outcome = getattr(
+                                    self, "_native_entry_submit_outcome", None
+                                )
+                                if outcome == "submitted":
+                                    pending.discard(name)
+                                    self._clear_on_change_refusal_state(name)
+                                else:
+                                    pending.add(name)
+                if (
+                    entry_accepted
+                    and pending is not None
+                    and sig.type not in (SignalType.LONG, SignalType.SHORT)
+                ):
+                    pending.discard(name)
+                    self._clear_on_change_refusal_state(name)
                 if entry_accepted:
                     # FIX D1/JD-005: for a native ENTRY (a pending native order that
                     # may still be rejected async), stash a refund snapshot BEFORE
@@ -2253,16 +2503,25 @@ class YAMLSignalStrategy(Strategy):
         from nautilus_trader.model.enums import OrderSide, OrderStatus
         from nautilus_trader.model.objects import Quantity
 
+        # S14 on_change pending-change outcome. Every return before submit_order
+        # is a pre-submission refusal: the pending change is kept and retried.
+        # Once submit_order is called the change is consumed, even if the venue
+        # rejects, denies, cancels or expires the order synchronously/later.
+        self._native_entry_submit_outcome = "refused"
+
         # FIX E: fail-CLOSED — refuse any new entry while a naked reverse position
         # from an unrecovered overfill-flatten failure is still open (see
         # `_guard_bracket_overfill_flip`). Opening a fresh position on top of it
         # would compound a fabricated PnL and break backtest↔real fidelity.
         if getattr(self, "_native_overfill_unrecovered", False):
-            logger.critical(
-                "[native][%s] Entry REFUSED: unrecovered naked-reverse overfill — "
-                "strategy halted (fail-closed). Manual intervention required.",
-                sig.strategy_name,
-            )
+            if self._on_change_refusal_should_emit(
+                sig.strategy_name, "native_overfill_unrecovered"
+            ):
+                logger.critical(
+                    "[native][%s] Entry REFUSED: unrecovered naked-reverse overfill — "
+                    "strategy halted (fail-closed). Manual intervention required.",
+                    sig.strategy_name,
+                )
             self._current_position = None       # release FR-POS-1 lock
             self._pending_native_entry = None
             self._open_native_position_id = None
@@ -2285,15 +2544,18 @@ class YAMLSignalStrategy(Strategy):
             # Submitting a 0-qty order produces undefined ledger behaviour in
             # Nautilus. Release the position lock so future entries can proceed
             # once equity is replenished (e.g. by a subsequent profitable trade).
-            logger.warning(
-                "[native][%s] Skipping entry: non-positive qty "
-                "(equity=%.2f price=%.2f leverage=%s position_size_pct=%s)",
-                sig.strategy_name,
-                self._native_current_equity,
-                price,
-                getattr(self._config.backtest_config, "leverage", None),
-                getattr(sig, "position_size_pct", None),
-            )
+            if self._on_change_refusal_should_emit(
+                sig.strategy_name, "native_qty_non_positive"
+            ):
+                logger.warning(
+                    "[native][%s] Skipping entry: non-positive qty "
+                    "(equity=%.2f price=%.2f leverage=%s position_size_pct=%s)",
+                    sig.strategy_name,
+                    self._native_current_equity,
+                    price,
+                    getattr(self._config.backtest_config, "leverage", None),
+                    getattr(sig, "position_size_pct", None),
+                )
             self._current_position = None  # release FR-POS-1 lock
             self._pending_native_entry = None  # discard stale pending metadata (FIX C)
             self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
@@ -2308,12 +2570,15 @@ class YAMLSignalStrategy(Strategy):
         # venue rejects. Reject the order cleanly instead of submitting a zero.
         qty = self._safe_native_quantity(qty_value)
         if qty is None:
-            logger.warning(
-                "[native][%s] Entry rejected: rounded qty zero (raw=%.6f). "
-                "Releasing position lock.",
-                sig.strategy_name,
-                qty_value,
-            )
+            if self._on_change_refusal_should_emit(
+                sig.strategy_name, "native_qty_rounded_zero"
+            ):
+                logger.warning(
+                    "[native][%s] Entry rejected: rounded qty zero (raw=%.6f). "
+                    "Releasing position lock.",
+                    sig.strategy_name,
+                    qty_value,
+                )
             self._current_position = None
             self._pending_native_entry = None
             self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
@@ -2346,11 +2611,14 @@ class YAMLSignalStrategy(Strategy):
                 or (instrument.min_price is not None and rounded < instrument.min_price.as_decimal())
                 or (instrument.max_price is not None and rounded > instrument.max_price.as_decimal())
             ):
-                self._limit_entry_stats.invalid_price_rejected += 1
-                logger.warning(
-                    "[maker][%s] LIMIT entry rejected: tick-rounded price %s is outside the instrument price range",
-                    sig.strategy_name, rounded,
-                )
+                if self._on_change_refusal_should_emit(
+                    sig.strategy_name, "limit_invalid_price"
+                ):
+                    self._limit_entry_stats.invalid_price_rejected += 1
+                    logger.warning(
+                        "[maker][%s] LIMIT entry rejected: tick-rounded price %s is outside the instrument price range",
+                        sig.strategy_name, rounded,
+                    )
                 self._rollback_tentative_native_entry()
                 return False
             if sig.stop_loss is not None:
@@ -2366,12 +2634,15 @@ class YAMLSignalStrategy(Strategy):
                     stop_valid = rounded > trigger if buy else rounded < trigger
                     stop_description = f"native stop trigger {trigger_price} (stop-loss {stop})"
                 if not stop_valid:
-                    self._limit_entry_stats.invalid_stop_rejected += 1
-                    logger.warning(
-                        "[maker][%s] LIMIT entry rejected: tick-rounded price %s "
-                        "must be strictly %s %s",
-                        sig.strategy_name, rounded, "above" if buy else "below", stop_description,
-                    )
+                    if self._on_change_refusal_should_emit(
+                        sig.strategy_name, "limit_invalid_stop"
+                    ):
+                        self._limit_entry_stats.invalid_stop_rejected += 1
+                        logger.warning(
+                            "[maker][%s] LIMIT entry rejected: tick-rounded price %s "
+                            "must be strictly %s %s",
+                            sig.strategy_name, rounded, "above" if buy else "below", stop_description,
+                        )
                     self._rollback_tentative_native_entry()
                     return False
             limit_px = instrument.make_price(rounded)
@@ -2381,13 +2652,16 @@ class YAMLSignalStrategy(Strategy):
         # off the SIGNAL price, not the actual next-tick fill price.
         required_notional = min_notional * (1.0 + _MIN_NOTIONAL_BUFFER)
         if min_notional > 0.0 and entry_notional < required_notional:
-            logger.warning(
-                "[native][%s] Entry rejected: notional %.2f USDT < required "
-                "%.2f USDT (min_notional=%.2f + %.2f%% buffer; qty=%.6f price=%.2f). "
-                "Releasing position lock.",
-                sig.strategy_name, entry_notional, required_notional, min_notional,
-                _MIN_NOTIONAL_BUFFER * 100.0, qty_float, price,
-            )
+            if self._on_change_refusal_should_emit(
+                sig.strategy_name, "native_min_notional"
+            ):
+                logger.warning(
+                    "[native][%s] Entry rejected: notional %.2f USDT < required "
+                    "%.2f USDT (min_notional=%.2f + %.2f%% buffer; qty=%.6f price=%.2f). "
+                    "Releasing position lock.",
+                    sig.strategy_name, entry_notional, required_notional, min_notional,
+                    _MIN_NOTIONAL_BUFFER * 100.0, qty_float, price,
+                )
             self._current_position = None
             self._pending_native_entry = None
             self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
@@ -2395,6 +2669,12 @@ class YAMLSignalStrategy(Strategy):
         # Live native brackets S4: a session that started on top of venue open
         # orders/positions never submits entries (exits stay allowed).
         if self._native_entry_blocked_at_start(sig):
+            # The helper releases locks; reassert them defensively so an
+            # overridden latch/hook cannot leave a phantom position lock, and
+            # keep the on_change change pending as a pre-submission refusal.
+            self._current_position = None
+            self._pending_native_entry = None
+            self._open_native_position_id = None
             return False
         # ExecutionGate check (WU 4.5): before order creation and submit, on the
         # quantized notional. None default → backtest/paper paths unchanged.
@@ -2444,13 +2724,17 @@ class YAMLSignalStrategy(Strategy):
             self._record_submitted_client_order_id(order)
             self._record_fresh_order_role(order, "entry")
             self.submit_order(order)
+            self._native_entry_submit_outcome = "submitted"
         except Exception as exc:
-            logger.warning(
-                "[native][%s] Entry submit failed (%s: %s); rolling back tentative state",
-                sig.strategy_name,
-                type(exc).__name__,
-                exc,
-            )
+            if self._on_change_refusal_should_emit(
+                sig.strategy_name, "native_submit_failed"
+            ):
+                logger.warning(
+                    "[native][%s] Entry submit failed (%s: %s); rolling back tentative state",
+                    sig.strategy_name,
+                    type(exc).__name__,
+                    exc,
+                )
             self._rollback_tentative_native_entry()
             return False
 
@@ -2614,12 +2898,15 @@ class YAMLSignalStrategy(Strategy):
         clock_ns = self.clock.timestamp_ns()
         deadline_ns = clock_ns + timeout * NANOSECONDS_PER_SECOND
         if deadline_ns > MAX_CLOCK_NS:
-            self._limit_entry_stats.timeout_overflow_rejected += 1
-            logger.warning(
-                "[maker][%s] LIMIT entry rejected: sim-time %d ns + timeout %d s "
-                "exceeds the uint64 nanosecond clock range",
-                sig.strategy_name, clock_ns, timeout,
-            )
+            if self._on_change_refusal_should_emit(
+                sig.strategy_name, "limit_timeout_overflow"
+            ):
+                self._limit_entry_stats.timeout_overflow_rejected += 1
+                logger.warning(
+                    "[maker][%s] LIMIT entry rejected: sim-time %d ns + timeout %d s "
+                    "exceeds the uint64 nanosecond clock range",
+                    sig.strategy_name, clock_ns, timeout,
+                )
             return False
         order = self.order_factory.limit(
             instrument_id=self._instrument_id, order_side=side, quantity=qty, price=price,
@@ -2633,6 +2920,7 @@ class YAMLSignalStrategy(Strategy):
         self._record_fresh_order_role(order, "entry")
         self._limit_entry_stats.submitted += 1
         self.submit_order(order)
+        self._native_entry_submit_outcome = "submitted"
         return True
 
     def limit_entry_metrics(self) -> dict[str, int] | None:
@@ -3036,22 +3324,31 @@ class YAMLSignalStrategy(Strategy):
             # Live T6: never open a position while a previous protective order is
             # still open on the venue (its cancel is not confirmed yet).
             if self._live_native_brackets_active() and self.has_open_protective_orders():
-                logger.warning("[native][%s] Entry deferred: a protective order is still open on the venue.",
-                               sig.strategy_name)
+                if self._on_change_refusal_should_emit(
+                    sig.strategy_name, "entry_deferred_protective"
+                ):
+                    logger.warning("[native][%s] Entry deferred: a protective order is still open on the venue.",
+                                   sig.strategy_name)
                 self._current_position = None
                 self._pending_native_entry = None
                 self._open_native_position_id = None
                 return True
             return False
         if getattr(self, "_native_bracket_exits", False):
-            logger.critical(
-                "[native][%s] Entry blocked: native brackets latched fail-closed at "
-                "start (venue had open orders/positions). Flatten, cancel all orders, restart.",
-                sig.strategy_name,
-            )
+            if self._on_change_refusal_should_emit(
+                sig.strategy_name, "entry_blocked_start_latch"
+            ):
+                logger.critical(
+                    "[native][%s] Entry blocked: native brackets latched fail-closed at "
+                    "start (venue had open orders/positions). Flatten, cancel all orders, restart.",
+                    sig.strategy_name,
+                )
         else:
-            logger.critical("[live][%s] Entry blocked: venue was dirty or unknown at start. "
-                            "Flatten, cancel all orders, restart.", sig.strategy_name)
+            if self._on_change_refusal_should_emit(
+                sig.strategy_name, "entry_blocked_start_latch"
+            ):
+                logger.critical("[live][%s] Entry blocked: venue was dirty or unknown at start. "
+                                "Flatten, cancel all orders, restart.", sig.strategy_name)
         self._current_position = None
         self._pending_native_entry = None
         self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
@@ -4158,10 +4455,11 @@ class YAMLSignalStrategy(Strategy):
                 self._legacy_limit_bar = LegacyEntryBar(
                     fill["ts_event"], self._native_float(fill["price"]),
                 )
-            elif self._evaluation_config().is_interval:
-                # S10: interval market entries also fill mid-bar; clip the entry
-                # bar's exit computations (trailing/conditions/MTM/liquidation)
-                # to prices observed from the fill onward, same as LIMIT entries.
+            elif self._evaluation_config().is_intrabar:
+                # S10 (interval and on_change): tick-driven market entries fill
+                # mid-bar; clip the entry bar's exit computations
+                # (trailing/conditions/MTM/liquidation) to prices observed from
+                # the fill onward, same as LIMIT entries.
                 self._legacy_limit_bar = LegacyEntryBar(
                     fill["ts_event"], self._native_float(fill["price"]),
                 )

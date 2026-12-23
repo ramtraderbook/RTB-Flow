@@ -1101,23 +1101,58 @@ def _reject_replay_only_depth_live(loaded_strategy: Any) -> None:
 
 
 def _reject_intrabar_evaluation_live(loaded_strategy: Any) -> None:
-    """Rechaza evaluation.mode=interval en cualquier carril live (exit 2)."""
+    """Rechaza evaluation.mode=interval/on_change en cualquier carril live (exit 2)."""
     offenders = [
         strategy for strategy in loaded_strategy.strategies.values()
-        if getattr(getattr(strategy, "evaluation", None), "mode", "bar_close") == "interval"
+        if getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+        in ("interval", "on_change")
     ]
     if not offenders:
         return
-    details = ", ".join(
-        f"'{strategy.name}' (interval_seconds={getattr(strategy.evaluation, 'interval_seconds', None)})"
+    modes = {
+        getattr(getattr(strategy, "evaluation", None), "mode", None)
         for strategy in offenders
-    )
-    print(
-        "ERROR: interval evaluation mode cannot run live: "
-        f"{details}. Intrabar interval evaluation is fresh Replay Nautilus "
-        "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
-        file=sys.stderr,
-    )
+    }
+    if modes == {"interval"}:
+        details = ", ".join(
+            f"'{strategy.name}' (interval_seconds={getattr(strategy.evaluation, 'interval_seconds', None)})"
+            for strategy in offenders
+        )
+        print(
+            "ERROR: interval evaluation mode cannot run live: "
+            f"{details}. Intrabar interval evaluation is fresh Replay Nautilus "
+            "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
+            file=sys.stderr,
+        )
+    elif modes == {"on_change"}:
+        details = ", ".join(
+            f"'{strategy.name}' (evaluation.mode=on_change)"
+            for strategy in offenders
+        )
+        print(
+            "ERROR: on_change evaluation mode cannot run live: "
+            f"{details}. Intrabar on_change evaluation is fresh Replay Nautilus "
+            "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
+            file=sys.stderr,
+        )
+    else:
+        details = ", ".join(
+            f"'{strategy.name}' "
+            f"(evaluation.mode={getattr(getattr(strategy, 'evaluation', None), 'mode', '?')}"
+            + (
+                f", interval_seconds={getattr(strategy.evaluation, 'interval_seconds', None)}"
+                if getattr(getattr(strategy, "evaluation", None), "mode", None) == "interval"
+                else ""
+            )
+            + ")"
+            for strategy in offenders
+        )
+        print(
+            "ERROR: intrabar evaluation mode cannot run live: "
+            f"{details}. Intrabar evaluation is fresh Replay Nautilus "
+            "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
+            file=sys.stderr,
+        )
     sys.exit(2)
 
 

@@ -2907,39 +2907,68 @@ def _abort_if_intrabar_evaluation_unsupported(
     use_nautilus_cache: bool = False,
     execution_mode: str = "nautilus_trade_fill",
 ) -> None:
-    """Fail-closed S6 scope limits for interval evaluation before the run starts."""
+    """Fail-closed S6 scope limits for intrabar (interval/on_change) evaluation before the run starts."""
     for strategy in strategies:
         ev = getattr(strategy, "evaluation", None)
-        if getattr(ev, "mode", "bar_close") != "interval":
+        mode = getattr(ev, "mode", "bar_close")
+        if mode not in ("interval", "on_change"):
             continue
         name = getattr(strategy, "name", "?")
         if use_nautilus_cache:
-            print(
-                "\nError: --use-nautilus-cache does not support interval evaluation "
-                f"(strategy '{name}', evaluation.mode=interval).\n"
-                "  Cribado evaluates 5m snapshots only at bar close; run a fresh "
-                "Replay Nautilus (without --use-nautilus-cache) or use "
-                "evaluation.mode=bar_close.",
-                file=sys.stderr,
-            )
+            if mode == "interval":
+                print(
+                    "\nError: --use-nautilus-cache does not support interval evaluation "
+                    f"(strategy '{name}', evaluation.mode=interval).\n"
+                    "  Cribado evaluates 5m snapshots only at bar close; run a fresh "
+                    "Replay Nautilus (without --use-nautilus-cache) or use "
+                    "evaluation.mode=bar_close.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "\nError: --use-nautilus-cache does not support on_change evaluation "
+                    f"(strategy '{name}', evaluation.mode=on_change).\n"
+                    "  Cribado evaluates 5m snapshots only at bar close; run a fresh "
+                    "Replay Nautilus (without --use-nautilus-cache) or use "
+                    "evaluation.mode=bar_close.",
+                    file=sys.stderr,
+                )
             sys.exit(2)
         if execution_mode != "nautilus_trade_fill":
-            print(
-                "\nError: interval evaluation does not support execution mode "
-                f"'{execution_mode}' for strategy '{name}' "
-                "(evaluation.mode=interval).\n"
-                "  Only --execution-mode nautilus_trade_fill supports interval "
-                "evaluation; compat_fixed_slippage and nautilus_l2_fill are rejected.",
-                file=sys.stderr,
-            )
+            if mode == "interval":
+                print(
+                    "\nError: interval evaluation does not support execution mode "
+                    f"'{execution_mode}' for strategy '{name}' "
+                    "(evaluation.mode=interval).\n"
+                    "  Only --execution-mode nautilus_trade_fill supports interval "
+                    "evaluation; compat_fixed_slippage and nautilus_l2_fill are rejected.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "\nError: on_change evaluation does not support execution mode "
+                    f"'{execution_mode}' for strategy '{name}' "
+                    "(evaluation.mode=on_change).\n"
+                    "  Only --execution-mode nautilus_trade_fill supports on_change "
+                    "evaluation; compat_fixed_slippage and nautilus_l2_fill are rejected.",
+                    file=sys.stderr,
+                )
             sys.exit(2)
         if legacy_bar_exits:
-            print(
-                "\nError: interval evaluation requires native bracket exits; "
-                f"--legacy-bar-exits is not supported for strategy '{name}'.\n"
-                "  Remove --legacy-bar-exits (or use evaluation.mode=bar_close).",
-                file=sys.stderr,
-            )
+            if mode == "interval":
+                print(
+                    "\nError: interval evaluation requires native bracket exits; "
+                    f"--legacy-bar-exits is not supported for strategy '{name}'.\n"
+                    "  Remove --legacy-bar-exits (or use evaluation.mode=bar_close).",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "\nError: on_change evaluation requires native bracket exits; "
+                    f"--legacy-bar-exits is not supported for strategy '{name}'.\n"
+                    "  Remove --legacy-bar-exits (or use evaluation.mode=bar_close).",
+                    file=sys.stderr,
+                )
             sys.exit(2)
         execution = getattr(strategy, "execution", None)
         if getattr(execution, "uses_maker_execution", False):
@@ -2948,13 +2977,22 @@ def _abort_if_intrabar_evaluation_unsupported(
                 features.append("execution.entry_order=limit")
             if getattr(execution, "tp_order", None) == "limit_post_only":
                 features.append("execution.tp_order=limit_post_only")
-            print(
-                "\nError: interval evaluation does not support maker execution "
-                f"for strategy '{name}' ({', '.join(features)}).\n"
-                "  Use MARKET entry execution (execution.entry_order=market) with "
-                "evaluation.mode=interval.",
-                file=sys.stderr,
-            )
+            if mode == "interval":
+                print(
+                    "\nError: interval evaluation does not support maker execution "
+                    f"for strategy '{name}' ({', '.join(features)}).\n"
+                    "  Use MARKET entry execution (execution.entry_order=market) with "
+                    "evaluation.mode=interval.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "\nError: on_change evaluation does not support maker execution "
+                    f"for strategy '{name}' ({', '.join(features)}).\n"
+                    "  Use MARKET entry execution (execution.entry_order=market) with "
+                    "evaluation.mode=on_change.",
+                    file=sys.stderr,
+                )
             sys.exit(2)
 
 

@@ -20,7 +20,7 @@ class BacktestInvalidStrategyError(Exception):
 
 
 class IntrabarEvaluationUnsupportedError(ValueError):
-    """Interval evaluation requested in an unsupported lane/execution mode."""
+    """Intrabar (interval/on_change) evaluation requested in an unsupported lane/execution mode."""
 
 
 class SignalType(Enum):
@@ -158,12 +158,21 @@ _ADMITTED_MACRO_STRATEGIES: WeakValueDictionary[int, "Strategy"] = WeakValueDict
 class EvaluationConfig:
     """Configuración de cadencia de evaluación de entradas de una estrategia."""
 
-    mode: str = "bar_close"            # "bar_close" | "interval"
+    mode: str = "bar_close"            # "bar_close" | "interval" | "on_change"
     interval_seconds: Optional[int] = None  # solo mode == "interval"
 
     @property
     def is_interval(self) -> bool:
         return self.mode == "interval"
+
+    @property
+    def is_on_change(self) -> bool:
+        return self.mode == "on_change"
+
+    @property
+    def is_intrabar(self) -> bool:
+        """True for the tick-driven modes (interval and on_change)."""
+        return self.mode in ("interval", "on_change")
 
 
 @dataclass

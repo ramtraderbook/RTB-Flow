@@ -194,8 +194,9 @@ def load_strategies(
         )
 
     # Un mismo YAMLSignalStrategy tiene un solo callback on_trade_tick; no puede
-    # mezclar estrategias bar_close e interval (ni intervalos distintos). Rechazar
-    # fail-closed con un error claro en vez de elegir una cadencia en silencio.
+    # mezclar estrategias bar_close, interval ni on_change (ni intervalos
+    # distintos). Rechazar fail-closed con un error claro en vez de elegir una
+    # cadencia en silencio.
     uniform_evaluation_config(strategies)
 
     return strategies
@@ -256,7 +257,6 @@ def _reject_duplicate_evaluation_keys(raw_yaml, data, *, source: str = "?") -> N
     def _is_merge_key(node) -> bool:
         return isinstance(node, yaml.ScalarNode) and (
             getattr(node, "tag", None) == "tag:yaml.org,2002:merge"
-            or node.value == "<<"
         )
 
     def _fail_duplicate(detail: str) -> None:
@@ -270,23 +270,37 @@ def _reject_duplicate_evaluation_keys(raw_yaml, data, *, source: str = "?") -> N
             "soportada; tampoco se permiten claves duplicadas (merge/duplicate key)"
         )
 
+    safe_constructor = yaml.constructor.SafeConstructor()
+
+    def _constructed_key(node):
+        # SafeConstructor.flatten_mapping normalizes `!!value` keys to str before
+        # constructing mapping keys; mirror that value semantics here.
+        if (
+            isinstance(node, yaml.ScalarNode)
+            and getattr(node, "tag", None) == "tag:yaml.org,2002:value"
+        ):
+            return node.value
+        try:
+            return safe_constructor.construct_object(node, deep=True)
+        except Exception:
+            if isinstance(node, yaml.ScalarNode):
+                return (getattr(node, "tag", None), node.value)
+            return ("node", yaml.serialize(node))
+
     def _check_evaluation_mapping(value_node) -> None:
         if not isinstance(value_node, yaml.MappingNode):
             return
         duplicates: list[str] = []
-        seen = set()
+        seen = []
         for inner_key, inner_val in value_node.value:
             if _is_merge_key(inner_key):
                 _fail_merge()
-            if isinstance(inner_key, yaml.ScalarNode):
-                token = (inner_key.tag, inner_key.value)
-                label = inner_key.value
-            else:
-                token = ("node", yaml.serialize(inner_key))
-                label = "?"
-            if token in seen and label not in duplicates:
-                duplicates.append(label)
-            seen.add(token)
+            key_value = _constructed_key(inner_key)
+            label = inner_key.value if isinstance(inner_key, yaml.ScalarNode) else "?"
+            if any(key_value == prior for prior in seen):
+                if label not in duplicates:
+                    duplicates.append(label)
+            seen.append(key_value)
         if duplicates:
             detail = ", ".join(repr(item) for item in duplicates)
             _fail_duplicate(detail)
@@ -294,18 +308,32 @@ def _reject_duplicate_evaluation_keys(raw_yaml, data, *, source: str = "?") -> N
     direct_eval_values = []
     merged_eval_values = []
 
-    def _collect_from_merge_value(node) -> None:
-        if isinstance(node, yaml.MappingNode):
-            for k, v in node.value:
-                if _is_eval_key(k):
-                    merged_eval_values.append(v)
-        elif isinstance(node, yaml.SequenceNode):
+    def _collect_from_merge_value(node, stack: set[int]) -> list:
+        """Collect `evaluation` value nodes through merges at any depth."""
+        found = []
+        if isinstance(node, yaml.SequenceNode):
             for item in node.value:
-                _collect_from_merge_value(item)
+                found.extend(_collect_from_merge_value(item, stack))
+            return found
+        if not isinstance(node, yaml.MappingNode):
+            return found
+        node_id = id(node)
+        if node_id in stack:
+            return found
+        stack.add(node_id)
+        try:
+            for k, v in node.value:
+                if _is_merge_key(k):
+                    found.extend(_collect_from_merge_value(v, stack))
+                elif _is_eval_key(k):
+                    found.append(v)
+        finally:
+            stack.remove(node_id)
+        return found
 
     for key_node, value_node in root.value:
         if _is_merge_key(key_node):
-            _collect_from_merge_value(value_node)
+            merged_eval_values.extend(_collect_from_merge_value(value_node, set()))
         elif _is_eval_key(key_node):
             direct_eval_values.append(value_node)
 
@@ -319,7 +347,7 @@ def _reject_duplicate_evaluation_keys(raw_yaml, data, *, source: str = "?") -> N
 
 
 def _parse_evaluation_config(raw: object, strategy_name: str) -> EvaluationConfig:
-    """Parse/validate the optional top-level `evaluation` YAML mapping (S2)."""
+    """Parse/validate the optional top-level `evaluation` YAML mapping (S2/S12)."""
     def _fail(msg: str):
         raise StrategyValidationError(f"Strategy '{strategy_name}': evaluation {msg}")
 
@@ -336,7 +364,7 @@ def _parse_evaluation_config(raw: object, strategy_name: str) -> EvaluationConfi
     if "mode" not in raw:
         _fail("requiere el campo mode ('bar_close' | 'interval')")
     mode = raw["mode"]
-    if mode not in ("bar_close", "interval"):
+    if mode not in ("bar_close", "interval", "on_change"):
         _fail(f"mode={mode!r} inválido; esperado 'bar_close' o 'interval'")
     if mode == "bar_close":
         if "interval_seconds" in raw:
@@ -345,6 +373,14 @@ def _parse_evaluation_config(raw: object, strategy_name: str) -> EvaluationConfi
                 "mode='bar_close' no se debe declarar"
             )
         return EvaluationConfig(mode="bar_close")
+
+    if mode == "on_change":
+        if "interval_seconds" in raw:
+            _fail(
+                "mode='on_change' no acepta interval_seconds ni otras claves; "
+                "usá evaluation: {mode: on_change}"
+            )
+        return EvaluationConfig(mode="on_change")
 
     if "interval_seconds" not in raw:
         _fail("con mode='interval' requiere interval_seconds (entero, divisor de 300)")

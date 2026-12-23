@@ -37,14 +37,32 @@ def _reject_intrabar_evaluation(context: Any) -> None:
     strategies = getattr(loaded, "strategies", None) or {}
     offenders = [
         strategy for strategy in strategies.values()
-        if getattr(getattr(strategy, "evaluation", None), "mode", "bar_close") == "interval"
+        if getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+        in ("interval", "on_change")
     ]
     if not offenders:
         return
     names = ", ".join(f"'{getattr(item, 'name', '?')}'" for item in offenders)
+    modes = {getattr(getattr(item, "evaluation", None), "mode", None) for item in offenders}
+    if modes == {"interval"}:
+        raise IntrabarEvaluationUnsupportedError(
+            f"Strategy/ies {names} use evaluation.mode=interval, which is not supported "
+            "in nautilus_l2_fill (interval evaluation supports only nautilus_trade_fill)."
+        )
+    if modes == {"on_change"}:
+        raise IntrabarEvaluationUnsupportedError(
+            f"Strategy/ies {names} use evaluation.mode=on_change, which is not supported "
+            "in nautilus_l2_fill (on_change evaluation supports only nautilus_trade_fill)."
+        )
+    details = ", ".join(
+        f"'{getattr(item, 'name', '?')}' "
+        f"(evaluation.mode={getattr(getattr(item, 'evaluation', None), 'mode', '?')})"
+        for item in offenders
+    )
     raise IntrabarEvaluationUnsupportedError(
-        f"Strategy/ies {names} use evaluation.mode=interval, which is not supported "
-        "in nautilus_l2_fill (interval evaluation supports only nautilus_trade_fill)."
+        f"Strategy/ies {details} use intrabar evaluation "
+        "(evaluation.mode=interval or on_change), which is not supported in "
+        "nautilus_l2_fill (intrabar evaluation supports only nautilus_trade_fill)."
     )
 
 

@@ -184,8 +184,8 @@ errors):
 
 ```yaml
 evaluation:
-  mode: interval
-  interval_seconds: 5   # integer >= 1, divisor of 300 (UTC epoch grid)
+  mode: interval              # or mode: on_change
+  interval_seconds: 5   # integer >= 1, divisor of 300 (UTC epoch grid); interval only
 ```
 
 - **Default unchanged:** absent `evaluation` or `mode: bar_close` keeps today's
@@ -198,14 +198,50 @@ evaluation:
   that trade's price (not `ohlcv_close`). The 5m `on_bar` keeps all its other
   work (exits, trailing, funding, liquidation halt, bar diagnostics) but does not
   call entry evaluation.
+- **Change-driven semantics (`mode: on_change`):** takes no other key (no
+  `interval_seconds`). The watched set is every registry key the strategy's
+  entry conditions read — required and optional conditions, every loaded
+  strategy/side — resolved exactly as entry evaluation resolves them (base
+  before dot-notation plus the `_{tf}` suffix when `timeframe` is declared),
+  computed once deterministically with no YAML list; `exit_conditions` are not
+  watched. On every trade tick, after the actors have processed that trade, the
+  strategy compares the current registry value of each watched key against the
+  value remembered from the previous trade tick. If any differs, it runs one
+  entry evaluation with `now_ms` equal to that trade's timestamp and the trade's
+  price (S4), then remembers the current values. Nothing is remembered before
+  the first trade, so the first trade evaluates. `None` equals `None`; `NaN`
+  equals `NaN`; any other difference in value or type is a change. At most one
+  evaluation per trade tick. The 5m bar close keeps all its other work but does
+  not call entry evaluation; a key that only changes at bar close is detected on
+  the first trade after it changed. Entry evaluation applies the same guards as
+  `mode: interval` (and the same entry-bar clipping below, with the same
+  documented `exit_conditions` exception). A change blocked by any guard other
+  than the strategy's entry conditions being false (warm-up, liquidation halt,
+  signal window, open position or in-flight exit, cooldown, daily limits, macro /
+  market-mode gate) stays pending per strategy and is retried on the following
+  trades with each trade's own timestamp and price until it is no longer blocked;
+  it is then evaluated once and cleared. False entry conditions clear the pending
+  evaluation (it was evaluated), and a pending retry plus a new change on the same
+  trade still produce one evaluation. A pre-submission entry refusal (sizing /
+  non-positive or zero-rounded qty, minimum notional, execution gate, native start
+  latch or protective-order block, unrecovered-overfill halt, limit-plan refusal,
+  or submit failure) also keeps the change pending and retries it on the next
+  trade; its refusal log line and any refusal counter are emitted once per pending
+  change, not on every retry. Once an order is submitted the change is consumed,
+  even if the venue later rejects or cancels it. A condition on a key that changes
+  continuously (for example a VWAP refreshed every 250 ms) makes `on_change`
+  evaluate at that key's refresh rate.
 - **Same guards as bar close:** valid `ohlcv_close` warm-up, no liquidation halt
   suppression, signal window checked against the trade timestamp, position and
   in-flight-exit gates, cooldown and daily limits. Opt-in interval runs label
   `metrics.json` with `evaluation_mode: interval` and
-  `evaluation_interval_seconds`; default runs gain no keys.
-- **Limits (fail-closed, clear message naming the strategy and reason):**
+  `evaluation_interval_seconds`; opt-in `on_change` runs label
+  `evaluation_mode: on_change` and no `evaluation_interval_seconds`; default
+  runs gain no keys.
+- **Limits (fail-closed, clear message naming the strategy and reason; same for
+  `interval` and `on_change`):**
   - **Replay Nautilus only.** Cribado (single and batch cache evaluators)
-    rejects interval strategies before loading any cache; the live launcher
+    rejects intrabar strategies before loading any cache; the live launcher
     rejects them with exit code 2. Generator/Campaign cache callers inherit the
     Cribado rejection.
   - **No maker execution:** `execution.entry_order: limit` (and post-only
@@ -215,13 +251,14 @@ evaluation:
   - **No mixed settings in one engine:** strategies in the same run must declare
     the same `evaluation`; mixed settings fail at load time.
   - **Duplicate / merge keys fail closed:** duplicate keys inside `evaluation`,
-    a duplicate top-level `evaluation` key, a duplicate supplied through a YAML
-    merge, and YAML merge keys (`<<`) inside the `evaluation` mapping are
-    rejected with `StrategyValidationError`. Plain aliases that do not create
-    duplicates remain allowed; parsing of every other strategy section is
-    unchanged.
+    a duplicate top-level `evaluation` key, a duplicate of `evaluation` or of its
+    keys supplied through a YAML merge at any depth (including nested `<<` merges
+    and merge lists), and YAML merge keys (`<<`) inside the `evaluation` mapping
+    are rejected for every mode with `StrategyValidationError`. Plain aliases
+    that do not create duplicates remain allowed; parsing of every other
+    strategy section is unchanged.
   - **Execution mode:** only `--execution-mode nautilus_trade_fill` supports
-    interval evaluation. `compat_fixed_slippage` and `nautilus_l2_fill` are
+    intrabar evaluation. `compat_fixed_slippage` and `nautilus_l2_fill` are
     rejected (CLI exit 2; the L2 coordinator raises a named scope error) before
     any engine is created. Parallel Cribado rejects the whole batch before
     starting workers or opening any cache.
@@ -237,13 +274,14 @@ evaluation:
   LIMIT mid-bar entries already had). Choose indicators whose definition fits
   the intended exit timing.
 - **Still bar-anchored:** the default `cooldown_seconds: 300` still applies in
-  interval mode; funding settlement and the liquidation halt remain 5m bar-close
-  anchored (only entry evaluation moves inside the bar); 4h context refresh,
-  `_last_bar_close_*` EOD/funding metadata, `exit_decision_ms` (a bar marker,
-  not the fill timestamp; `exit_fill_time_ms` is the fill time), and same-bar
-  diagnostics remain anchored to the bar grid. Maker/limit paths are excluded.
+  interval and on_change modes; funding settlement and the liquidation halt
+  remain 5m bar-close anchored (only entry evaluation moves inside the bar); 4h
+  context refresh, `_last_bar_close_*` EOD/funding metadata, `exit_decision_ms`
+  (a bar marker, not the fill timestamp; `exit_fill_time_ms` is the fill time),
+  and same-bar diagnostics remain anchored to the bar grid. Maker/limit paths
+  are excluded.
 
-Indicator update timing relevant to interval evaluation (from Log L3):
+Indicator update timing relevant to interval and on_change evaluation (from Log L3):
 
 | Update timing | Indicator families / keys |
 |---|---|

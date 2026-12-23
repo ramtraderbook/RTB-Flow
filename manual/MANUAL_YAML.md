@@ -47,8 +47,8 @@ execution:                     # Opcional; omitilo para conservar la ejecución 
   entry_order: market
   tp_order: limit
 evaluation:                    # Opcional; omitilo para evaluar al cierre de vela 5m
-  mode: interval
-  interval_seconds: 5
+  mode: interval               # "interval" (con interval_seconds) o "on_change"
+  interval_seconds: 5          # solo con mode: interval
 
 # ── CONTEXTO DE MERCADO ──
 allowed_market_modes:
@@ -210,7 +210,7 @@ la rechazan fail-closed.
 
 ```yaml
 evaluation:
-  mode: interval              # "bar_close" (default) | "interval"
+  mode: interval              # "bar_close" (default) | "interval" | "on_change"
   interval_seconds: 5         # obligatorio con mode: interval; entero >= 1 divisor de 300
 ```
 
@@ -234,28 +234,74 @@ evaluation:
   Mantiene los mismos guards que el cierre de vela: warm-up válido de
   `ohlcv_close`, sin liquidation halt, ventana `--signal-start` (el fin se
   deriva de `--to`), posición/exit in-flight, cooldown y límite diario.
-- Límites fail-closed de `mode: interval`: solo Replay Nautilus
-  (`--execution-mode nautilus_trade_fill`; `compat_fixed_slippage` y
-  `nautilus_l2_fill` rechazados), no Cribado/cache (tampoco en batch paralelo,
-  que rechaza todo el lote antes de abrir cache o workers), no live; requiere
-  `execution.entry_order: market` (rechaza ejecución maker, incluido
-  `tp_order: limit_post_only`) y brackets nativos (`--legacy-bar-exits`
-  rechazado). No se pueden mezclar estrategias con distinto `evaluation` en la
-  misma corrida.
+- `mode: on_change`: evalúa en el trade donde cambia alguna clave usada por las
+  condiciones de entrada. No acepta otras claves (ni `interval_seconds`).
+  - **Conjunto observado (watched set):** toda clave de registry que leen las
+    condiciones de entrada de la estrategia (required y optional, todos los
+    lados/estrategias cargadas), resuelta exactamente igual que en la evaluación
+    de entrada: base antes de la notación con punto y sufijo `_{tf}` si la
+    condición declara `timeframe`. Se calcula una sola vez, de forma
+    determinística, sin lista YAML que mantener. Las `exit_conditions` **no** se
+    observan.
+  - **Disparo:** en cada tick de trade, después de que los actores procesaron
+    ese trade, la estrategia compara el valor actual en el registry de cada
+    clave observada contra el valor recordado del tick anterior. Si al menos una
+    difiere, corre **una** evaluación de entrada con `now_ms` = timestamp de ese
+    trade y precio = precio de ese trade (mismo S4 que interval), y luego
+    recuerda los valores actuales. Antes del primer trade no hay nada recordado,
+    así que el primer trade evalúa. `None` es igual a `None`; `NaN` es igual a
+    `NaN`; cualquier otra diferencia de valor o de tipo es un cambio. Como
+    máximo una evaluación por tick. El cierre de vela 5m hace todo lo de hoy
+    salvo llamar a la evaluación de entrada; una clave que solo cambia al
+    cierre de vela se detecta en el primer trade posterior al cambio. Aplica los
+    mismos guards que `mode: interval` (warm-up, sin liquidation halt, ventana
+    `--signal-start`, posición/exit in-flight, cooldown y límite diario) y el
+    mismo recorte de la vela de entrada desde el fill (con la excepción
+    documentada de `exit_conditions`). Un cambio bloqueado por cualquier guard
+    distinto de que las condiciones de entrada de la estrategia sean falsas
+    (warm-up, liquidation halt, ventana de señales, posición abierta o exit
+    in-flight, cooldown, límite diario, gate macro / market-mode) queda pendiente
+    por estrategia y se reintenta en los trades siguientes con el timestamp y el
+    precio de cada trade hasta que deja de estar bloqueado; entonces se evalúa
+    una vez y se limpia. Condiciones de entrada falsas limpian la evaluación
+    pendiente (ya se evaluó), y un reintento pendiente junto con un cambio nuevo
+    en el mismo trade producen una sola evaluación. Un rechazo de la entrada antes
+    de enviar la orden (sizing / qty no positiva o redondeada a cero, mínimo
+    notional, gate de ejecución, latch de inicio nativo o bloqueo por orden
+    protectora abierta, halt por overfill no recuperado, rechazo del plan limit o
+    fallo de envío) también mantiene el cambio pendiente y se reintenta en el
+    siguiente trade; su línea de log y cualquier contador de rechazo se emiten una
+    vez por cambio pendiente, no en cada reintento. Una vez enviada la orden, el
+    cambio se consume aunque el venue después la rechace o cancele. Una condición
+    sobre una clave que cambia continuamente (por ejemplo un VWAP refrescado cada
+    250 ms) hace que este modo evalúe a la cadencia de refresco de esa clave.
+- Límites fail-closed de `mode: interval` y `mode: on_change` (mismos límites):
+  solo Replay Nautilus (`--execution-mode nautilus_trade_fill`;
+  `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache
+  (tampoco en batch paralelo, que rechaza todo el lote antes de abrir cache o
+  workers), no live; requiere `execution.entry_order: market` (rechaza ejecución
+  maker, incluido `tp_order: limit_post_only`) y brackets nativos
+  (`--legacy-bar-exits` rechazado). No se pueden mezclar estrategias con
+  distinto `evaluation` en la misma corrida.
 - Cualquier otra forma o valor (bloque no mapping, clave desconocida, modo
   desconocido, `interval_seconds` ausente/0/negativo/no divisor de 300/no entero,
-  claves duplicadas dentro de `evaluation`, `evaluation` duplicado en el nivel
-  superior o provisto dos veces vía merge, o claves de merge `<<` dentro de
-  `evaluation`) falla al cargar la estrategia con un error claro; nunca se
-  ignora en silencio. Los aliases YAML simples que no crean duplicados siguen
+  `interval_seconds` u otra clave con `mode: on_change`, claves duplicadas dentro
+  de `evaluation`, `evaluation` duplicado en el nivel superior o duplicado de
+  `evaluation` o de sus claves provisto vía merge a cualquier profundidad
+  (incluidos merges `<<` anidados y listas de merge), o claves de merge `<<`
+  dentro de `evaluation`) falla al cargar la estrategia con un error claro; nunca
+  se ignora en silencio. Los aliases YAML simples que no crean duplicados siguen
   funcionando.
 - Un run interval registra `evaluation_mode: interval` y
-  `evaluation_interval_seconds` en `metrics.json`; el path default no agrega claves.
+  `evaluation_interval_seconds` en `metrics.json`; un run `on_change` registra
+  `evaluation_mode: on_change` (sin `evaluation_interval_seconds`); el path
+  default no agrega claves.
 
 ### execution (opcional)
 
-> Ver también los límites de `evaluation.mode: interval` arriba: exige entrada
-> MARKET y brackets nativos, y rechaza maker/`--legacy-bar-exits`.
+> Ver también los límites de `evaluation.mode: interval` y
+> `evaluation.mode: on_change` arriba: exigen entrada MARKET y brackets
+> nativos, y rechazan maker/`--legacy-bar-exits`.
 
 Configuración de órdenes del Motor Nautilus. Omitir el bloque, o usar
 `entry_order: market` y `tp_order: limit`, conserva el comportamiento estándar.

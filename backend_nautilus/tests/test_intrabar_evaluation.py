@@ -1202,3 +1202,252 @@ def test_yaml_exit_condition_reads_whole_bar_indicator_unclipped_by_design(tmp_p
     control = _run_s10_condition_exit_engine(tmp_path, pre_wick=False)
     assert with_wick["exit_reason"] == "exit_condition"
     assert control["exit_reason"] == "end_of_data_force_close"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S12 — nested YAML merges cannot hide evaluation duplicates
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("suffix", [
+    "x: &x {evaluation: {mode: bar_close}}\n"
+    "y: &y {<<: *x}\n<<: *y\nevaluation: {mode: on_change}\n",
+    "x: &x {evaluation: {mode: bar_close, mode: on_change}}\n"
+    "y: &y {<<: *x}\n<<: *y\n",
+])
+def test_nested_merges_cannot_hide_evaluation_duplicates(tmp_path, suffix):
+    path = _write_yaml(tmp_path, "nested")
+    path.write_text(path.read_text(encoding="utf-8") + suffix, encoding="utf-8")
+    with pytest.raises(StrategyValidationError, match="duplicada"):
+        _load_one(tmp_path, "nested")
+
+
+@pytest.mark.parametrize("suffix", [
+    # nested interval evaluation duplicate at top level
+    "x: &x {evaluation: {mode: interval, interval_seconds: 5}}\n"
+    "y: &y {<<: *x}\n<<: *y\n"
+    "evaluation: {mode: interval, interval_seconds: 5}\n",
+    # three merge levels hide a duplicate key inside evaluation
+    "a: &a {evaluation: {mode: interval, interval_seconds: 5, interval_seconds: 5}}\n"
+    "b: &b {<<: *a}\nc: &c {<<: *b}\n<<: *c\n",
+    # merge list supplies evaluation twice
+    "a: &a {evaluation: {mode: bar_close}}\n"
+    "b: &b {evaluation: {mode: on_change}}\n"
+    "<<: [*a, *b]\n",
+])
+def test_nested_merges_cannot_hide_evaluation_duplicates_deeper(tmp_path, suffix):
+    path = _write_yaml(tmp_path, "nested_deep")
+    path.write_text(path.read_text(encoding="utf-8") + suffix, encoding="utf-8")
+    with pytest.raises(StrategyValidationError, match="duplicada"):
+        _load_one(tmp_path, "nested_deep")
+
+
+def test_plain_on_change_alias_without_duplicates_still_loads(tmp_path):
+    from backend_nautilus.signals.strategy_loader import load_loaded_strategy
+
+    base = yaml.safe_dump(_base_yaml_dict("on_change_alias_probe"), sort_keys=False)
+    raw = base + (
+        "settings: &eval_settings {mode: on_change}\n"
+        "evaluation: *eval_settings\n"
+    )
+    path = tmp_path / "on_change_alias_probe.yaml"
+    path.write_text(raw, encoding="utf-8")
+    loaded = load_loaded_strategy(str(path))
+    strategy = next(iter(loaded.strategies.values()))
+    assert strategy.evaluation.mode == "on_change"
+    assert strategy.evaluation.interval_seconds is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S16 — interval messages stay byte-for-byte identical to 07fa798c
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_interval_cache_cli_preserves_existing_error(tmp_path, monkeypatch, capsys):
+    from scripts import run_backtest_nautilus as runner
+
+    _write_yaml(tmp_path, "interval_probe",
+                evaluation={"mode": "interval", "interval_seconds": 5})
+    monkeypatch.setattr(sys, "argv", [
+        "run_backtest_nautilus.py", "--strategy", "interval_probe",
+        "--strategies-dir", str(tmp_path), "--from", "2026-03-10",
+        "--to", "2026-03-10", "--use-nautilus-cache",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        runner.main()
+    assert exc.value.code == 2
+    assert (
+        "Error: --use-nautilus-cache does not support interval evaluation "
+        "(strategy 'interval_probe', evaluation.mode=interval)."
+    ) in capsys.readouterr().err.splitlines()
+
+
+def test_interval_rejection_messages_preserve_07fa798c_text(tmp_path, monkeypatch, capsys):
+    from scripts import run_backtest_nautilus as runner
+    from scripts import run_live_nautilus as live_runner
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        NautilusCacheIntrabarEvaluationUnsupportedError,
+        batch_evaluate_from_nautilus_cache,
+        evaluate_from_nautilus_cache,
+    )
+
+    name = "interval_msg_probe"
+    _write_yaml(tmp_path, name,
+                evaluation={"mode": "interval", "interval_seconds": 5})
+
+    def run_cli(extra_args):
+        monkeypatch.setattr(sys, "argv", [
+            "run_backtest_nautilus.py", "--strategy", name,
+            "--strategies-dir", str(tmp_path), "--from", "2026-03-10",
+            "--to", "2026-03-10", *extra_args,
+        ])
+        with pytest.raises(SystemExit) as exc:
+            runner.main()
+        assert exc.value.code == 2
+        return capsys.readouterr().err.splitlines()
+
+    compat_lines = run_cli(["--execution-mode", "compat_fixed_slippage"])
+    assert (
+        "Error: interval evaluation does not support execution mode "
+        "'compat_fixed_slippage' for strategy 'interval_msg_probe' "
+        "(evaluation.mode=interval)."
+    ) in compat_lines
+    assert (
+        "  Only --execution-mode nautilus_trade_fill supports interval "
+        "evaluation; compat_fixed_slippage and nautilus_l2_fill are rejected."
+    ) in compat_lines
+
+    legacy_lines = run_cli(["--legacy-bar-exits"])
+    assert (
+        "Error: interval evaluation requires native bracket exits; "
+        "--legacy-bar-exits is not supported for strategy 'interval_msg_probe'."
+    ) in legacy_lines
+    assert "  Remove --legacy-bar-exits (or use evaluation.mode=bar_close)." in legacy_lines
+
+    _write_yaml(
+        tmp_path, "interval_maker_msg_probe",
+        evaluation={"mode": "interval", "interval_seconds": 5},
+        extra={"execution": {"entry_order": "limit", "entry_timeout_seconds": 30}},
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "run_backtest_nautilus.py", "--strategy", "interval_maker_msg_probe",
+        "--strategies-dir", str(tmp_path), "--from", "2026-03-10",
+        "--to", "2026-03-10",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        runner.main()
+    assert exc.value.code == 2
+    maker_out = capsys.readouterr().err.splitlines()
+    assert (
+        "Error: interval evaluation does not support maker execution "
+        "for strategy 'interval_maker_msg_probe' (execution.entry_order=limit)."
+    ) in maker_out
+    assert (
+        "  Use MARKET entry execution (execution.entry_order=market) with "
+        "evaluation.mode=interval."
+    ) in maker_out
+
+    # Live launcher exact message.
+    monkeypatch.setattr(live_runner, "_load_dotenv", lambda root: None)
+    monkeypatch.setattr(
+        live_runner, "_check_live_feed_coverage",
+        lambda *args, **kwargs: pytest.fail("crossed live boundary"),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "run_live_nautilus.py", "--strategy", name,
+        "--strategies-dir", str(tmp_path),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        live_runner.main()
+    assert exc.value.code == 2
+    live_err = capsys.readouterr().err.strip()
+    assert live_err == (
+        "ERROR: interval evaluation mode cannot run live: "
+        "'interval_msg_probe' (interval_seconds=5). Intrabar interval evaluation "
+        "is fresh Replay Nautilus (backtest) only; use evaluation.mode=bar_close "
+        "or omit evaluation."
+    )
+
+    # Cribado single and batch exact messages.
+    expected_cache_msg = (
+        "The Nautilus-native cache (Cribado) evaluator does not support "
+        "intrabar interval evaluation (evaluation.mode=interval).\n"
+        "  Interval strategy/ies requested: 'interval_msg_probe' "
+        "(file 'interval_msg_probe', interval_seconds=5)\n"
+        "  Cribado evaluates 5m snapshots only at bar close and cannot run "
+        "tick-driven evaluations. Run a fresh Replay Nautilus instead, or "
+        "use evaluation.mode=bar_close."
+    )
+    with pytest.raises(NautilusCacheIntrabarEvaluationUnsupportedError) as excinfo:
+        evaluate_from_nautilus_cache(
+            strategy_name=name, date_from="2026-03-10", date_to="2026-03-10",
+            strategies_dir=str(tmp_path), cache_dir=str(tmp_path / "missing-cache"),
+        )
+    assert str(excinfo.value) == expected_cache_msg
+    with pytest.raises(NautilusCacheIntrabarEvaluationUnsupportedError) as excinfo:
+        batch_evaluate_from_nautilus_cache(
+            strategy_names=[name], date_from="2026-03-10", date_to="2026-03-10",
+            strategies_dir=str(tmp_path), cache_dir=str(tmp_path / "missing-cache"),
+        )
+    assert str(excinfo.value) == expected_cache_msg
+
+
+def test_interval_loader_error_messages_preserve_07fa798c_text(tmp_path):
+    cases = [
+        ({}, "evaluation requiere el campo mode ('bar_close' | 'interval')"),
+        ({"mode": "tick"}, "evaluation mode='tick' inválido; esperado 'bar_close' o 'interval'"),
+        ({"mode": "interval"}, "evaluation con mode='interval' requiere interval_seconds (entero, divisor de 300)"),
+        ({"mode": "interval", "interval_seconds": 0}, "evaluation interval_seconds=0 debe ser >= 1"),
+        ({"mode": "interval", "interval_seconds": 7}, "evaluation interval_seconds=7 debe ser divisor de 300"),
+        ({"mode": "interval", "interval_seconds": 5, "unknown": 1}, "evaluation tiene clave(s) desconocida(s): 'unknown'; permitidas: ['mode', 'interval_seconds']"),
+        ({"mode": "bar_close", "interval_seconds": 5}, "evaluation interval_seconds solo es válido con mode='interval'; con mode='bar_close' no se debe declarar"),
+    ]
+    for idx, (raw_eval, expected) in enumerate(cases):
+        name = f"interval_err_probe_{idx}"
+        _write_yaml(tmp_path, name, evaluation=raw_eval)
+        with pytest.raises(StrategyValidationError) as excinfo:
+            _load_one(tmp_path, name)
+        assert str(excinfo.value) == f"Strategy '{name}': {expected}"
+
+
+def test_interval_strategy_scope_error_messages_preserve_07fa798c_text(tmp_path):
+    strat = _make_wired_strategy(
+        tmp_path, "interval_maker_scope",
+        evaluation={"mode": "interval", "interval_seconds": 5},
+        extra={"execution": {"entry_order": "limit", "entry_timeout_seconds": 30}},
+    )
+    strat._bridge._adapter.set("ohlcv_close", 50000.0)
+    with pytest.raises(ValueError) as excinfo:
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+    assert str(excinfo.value) == (
+        "Interval evaluation (evaluation.mode=interval) no soporta ejecución "
+        "maker para la estrategia 'interval_maker_scope' "
+        "(execution.entry_order=limit). Usá entrada MARKET."
+    )
+
+    live = _make_wired_strategy(
+        tmp_path, "interval_live_scope",
+        evaluation={"mode": "interval", "interval_seconds": 5},
+    )
+    live._config.live_mode = True
+    live._bridge._adapter.set("ohlcv_close", 50000.0)
+    with pytest.raises(ValueError) as excinfo:
+        live.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+    assert str(excinfo.value) == (
+        "Interval evaluation (evaluation.mode=interval) no está soportada en "
+        "live para la estrategia 'interval_live_scope': es backtest/Replay "
+        "Nautilus únicamente."
+    )
+
+    legacy = _make_wired_strategy(
+        tmp_path, "interval_legacy_scope",
+        evaluation={"mode": "interval", "interval_seconds": 5},
+    )
+    legacy._native_bracket_exits = False
+    legacy._config.backtest_config = object()
+    legacy._bridge._adapter.set("ohlcv_close", 50000.0)
+    with pytest.raises(ValueError) as excinfo:
+        legacy.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+    assert str(excinfo.value) == (
+        "Interval evaluation (evaluation.mode=interval) requiere native "
+        "bracket exits (no compatible con --legacy-bar-exits) para la "
+        "estrategia 'interval_legacy_scope'."
+    )

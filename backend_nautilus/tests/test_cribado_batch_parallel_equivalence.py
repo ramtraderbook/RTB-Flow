@@ -607,3 +607,60 @@ stop_loss:
             workers=2,
             serial_fallback_threshold=0,
         )
+
+
+def test_parallel_batch_rejects_on_change_before_workers_or_cache(tmp_path, monkeypatch):
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        NautilusCacheIntrabarEvaluationUnsupportedError,
+    )
+    from backend_nautilus.backtest import nautilus_cache_parallel
+    from backend_nautilus.backtest.cache import CacheStorage
+
+    base = """\
+name: {name}
+version: "2.0"
+description: "parallel on_change guard probe"
+direction: LONG
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 10
+required_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: ">"
+    value: 0
+    description: "probe"
+optional_conditions:
+  min_required: 0
+  conditions: []
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+    (tmp_path / "default.yaml").write_text(base.format(name="default"), encoding="utf-8")
+    (tmp_path / "on_change.yaml").write_text(
+        base.format(name="on_change")
+        + "evaluation:\n  mode: on_change\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "multiprocessing.Pool",
+        lambda *args, **kwargs: pytest.fail("pool started before on_change rejection"),
+    )
+    monkeypatch.setattr(
+        CacheStorage,
+        "load_range_strict",
+        lambda *args, **kwargs: pytest.fail("cache opened before on_change rejection"),
+    )
+    with pytest.raises(NautilusCacheIntrabarEvaluationUnsupportedError, match="on_change"):
+        nautilus_cache_parallel.batch_evaluate_parallel(
+            ["default", "on_change"],
+            "2026-03-10",
+            "2026-03-10",
+            strategies_dir=str(tmp_path),
+            cache_dir=str(tmp_path / "cache"),
+            workers=2,
+            serial_fallback_threshold=0,
+        )
+    assert not (tmp_path / "cache").exists()

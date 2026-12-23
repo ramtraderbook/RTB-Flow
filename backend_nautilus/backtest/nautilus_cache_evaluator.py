@@ -56,10 +56,10 @@ def _safe_float(value: Any) -> float:
 
 
 class NautilusCacheIntrabarEvaluationUnsupportedError(RuntimeError):
-    """Raised when a strategy opts into intrabar (interval) evaluation in Cribado.
+    """Raised when a strategy opts into intrabar (interval/on_change) evaluation in Cribado.
 
     The Nautilus-native cache has only 5m snapshot data and evaluates at bar
-    close; tick-driven interval evaluation requires a fresh Replay Nautilus.
+    close; tick-driven evaluation requires a fresh Replay Nautilus.
     Rejected at the shared evaluator boundary before any cache load.
     """
 
@@ -82,31 +82,49 @@ class NautilusCacheDepthUnsupportedError(RuntimeError):
 
 
 def _raise_if_intrabar_evaluation_required(strategy_names: list[str], strategies_dir: str) -> None:
-    """Fail-closed: reject interval evaluation before loading any Cribado cache.
+    """Fail-closed: reject intrabar evaluation before loading any Cribado cache.
 
     Runs at the SAME shared boundary as `_raise_if_depth_actors_required` for
     both single and batch entry points so Generator/Campaign cache callers all
-    inherit the rejection. A strategy with `evaluation.mode=interval` cannot be
-    screened from 5m snapshots; it needs fresh Replay Nautilus.
+    inherit the rejection. A strategy with `evaluation.mode=interval` or
+    `evaluation.mode=on_change` cannot be screened from 5m snapshots; it needs
+    fresh Replay Nautilus.
     """
     from backend_nautilus.signals.strategy_loader import load_strategies
 
-    offenders: list[str] = []
+    offenders: list[tuple[str, str]] = []
     for name in strategy_names:
         loaded = load_strategies(strategies_dir, strategy_name=name)
         for strategy in loaded.values():
             ev = getattr(strategy, "evaluation", None)
-            if getattr(ev, "mode", "bar_close") == "interval":
-                offenders.append(
+            mode = getattr(ev, "mode", "bar_close")
+            if mode == "interval":
+                offenders.append((
+                    "interval",
                     f"'{strategy.name}' (file '{name}', "
-                    f"interval_seconds={getattr(ev, 'interval_seconds', None)})"
-                )
+                    f"interval_seconds={getattr(ev, 'interval_seconds', None)})",
+                ))
+            elif mode == "on_change":
+                offenders.append((
+                    "on_change",
+                    f"'{strategy.name}' (file '{name}', evaluation.mode=on_change)",
+                ))
     if not offenders:
         return
+    if all(mode == "interval" for mode, _ in offenders):
+        raise NautilusCacheIntrabarEvaluationUnsupportedError(
+            "The Nautilus-native cache (Cribado) evaluator does not support "
+            "intrabar interval evaluation (evaluation.mode=interval).\n"
+            f"  Interval strategy/ies requested: {', '.join(sorted(text for _, text in offenders))}\n"
+            "  Cribado evaluates 5m snapshots only at bar close and cannot run "
+            "tick-driven evaluations. Run a fresh Replay Nautilus instead, or "
+            "use evaluation.mode=bar_close."
+        )
+    details = ", ".join(sorted(text for _, text in offenders))
     raise NautilusCacheIntrabarEvaluationUnsupportedError(
         "The Nautilus-native cache (Cribado) evaluator does not support "
-        "intrabar interval evaluation (evaluation.mode=interval).\n"
-        f"  Interval strategy/ies requested: {', '.join(sorted(offenders))}\n"
+        "intrabar evaluation (evaluation.mode=interval or on_change).\n"
+        f"  Intrabar strategy/ies requested: {details}\n"
         "  Cribado evaluates 5m snapshots only at bar close and cannot run "
         "tick-driven evaluations. Run a fresh Replay Nautilus instead, or "
         "use evaluation.mode=bar_close."
