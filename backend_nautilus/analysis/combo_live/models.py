@@ -71,6 +71,10 @@ class LiveConfig:
     max_events_age_days: int = 450
     evaluate_draws: int = 10_000
     evaluate_seed: int = 12_345
+    max_requests: int = 60
+    outage_max_requests: int = 600
+    pending_ratio_max_runs: int = 5
+    pending_recompute_max_runs: int = 8
 
 
 class LiveError(Exception):
@@ -90,6 +94,10 @@ class TornRecordError(ChainError):
 
 
 class HistoryError(LiveError):
+    pass
+
+
+class TailIntegrityError(HistoryError):
     pass
 
 

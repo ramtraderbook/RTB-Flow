@@ -1,6 +1,7 @@
 """Read-only stored input adapters, public REST client and top-up parsers."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -115,14 +116,33 @@ class RetryingFetcher:
 
     def __init__(self, transport, clock, deadline_ms: int, *,
                  max_attempts: int = 3, backoff_s: float = 0.5,
-                 request_timeout_s: float = 10.0):
+                 request_timeout_s: float = 10.0,
+                 max_requests: int = 60,
+                 blocked_hosts: dict | None = None):
         self.transport = transport
         self.clock = clock
         self.deadline_ms = int(deadline_ms)
         self.max_attempts = max(1, int(max_attempts))
         self.backoff_s = max(0.0, float(backoff_s))
         self.request_timeout_s = max(0.05, float(request_timeout_s))
+        self.max_requests = max(1, int(max_requests))
+        self.requests = 0
         self.blocked_hosts: dict[str, dict] = {}
+        self.persisted_blocks: dict[str, dict] = {
+            str(host): dict(info)
+            for host, info in (blocked_hosts or {}).items()
+            if isinstance(info, dict)
+        }
+        self.rate_limit_until: dict[str, dict] = {}
+
+    @contextmanager
+    def scoped_deadline(self, deadline_ms: int):
+        saved = self.deadline_ms
+        self.deadline_ms = min(int(saved), int(deadline_ms))
+        try:
+            yield self
+        finally:
+            self.deadline_ms = saved
 
     @staticmethod
     def _rate_limit_info(exc: Exception):
@@ -146,6 +166,24 @@ class RetryingFetcher:
 
     def get_json(self, url: str, params: dict | None = None):
         host = urlparse(url).netloc
+        now = int(self.clock.now_ms())
+        persisted = self.persisted_blocks.get(host)
+        if persisted is not None:
+            until = int(persisted.get('until_ms', 0))
+            if now < until:
+                try:
+                    retry_left = (until - now) / 1000.0
+                except Exception:
+                    retry_left = None
+                raise RateLimitError(
+                    f'host {host} persisted rate-limit until '
+                    f'{ms_to_iso(until)} '
+                    f'(HTTP {persisted.get("status_code", 429)}, '
+                    f'retry={retry_left}s)',
+                    host=host,
+                    status_code=int(persisted.get('status_code') or 429),
+                    retry_after_s=retry_left)
+            del self.persisted_blocks[host]
         if host in self.blocked_hosts:
             info = self.blocked_hosts[host]
             raise RateLimitError(
@@ -160,9 +198,13 @@ class RetryingFetcher:
             now = int(self.clock.now_ms())
             if now >= self.deadline_ms:
                 break
+            if self.requests >= self.max_requests:
+                raise FetchError(
+                    f'request cap reached ({self.max_requests}) for this run')
             remaining_s = max(0.001, (self.deadline_ms - now) / 1000.0)
             timeout_s = min(self.request_timeout_s, remaining_s)
             attempts += 1
+            self.requests += 1
             try:
                 return self.transport.get_json(url, params or {},
                                                timeout_s=timeout_s)
@@ -173,6 +215,13 @@ class RetryingFetcher:
                     self.blocked_hosts[host] = {
                         'status_code': code, 'retry_after_s': retry_after,
                         'url': url, 'attempts': attempts,
+                    }
+                    wait_s = retry_after if retry_after is not None else 60.0
+                    until_ms = int(self.clock.now_ms()) + int(
+                        max(0.0, float(wait_s)) * 1000)
+                    self.rate_limit_until[host] = {
+                        'until_ms': until_ms, 'status_code': code,
+                        'retry_after_s': retry_after, 'url': url,
                     }
                     raise RateLimitError(
                         f'HTTP {code} rate limited; Retry-After='
@@ -544,8 +593,25 @@ def _merge_ratio_maps(history: HistoryState, top: dict[int, float],
             history.metrics_raw[int(ts)] = (new_top, new_glob)
         if new_top is not None and new_glob is not None:
             history.metrics_pending_ts.discard(int(ts))
+            history.metrics_pending_attempts.pop(int(ts), None)
         elif mark_pending:
             history.metrics_pending_ts.add(int(ts))
+
+
+def _note_pending_attempts(history: HistoryState, now_ms: int) -> None:
+    cap = max(1, int(history.config.pending_ratio_max_runs))
+    for ts in sorted(history.metrics_pending_ts):
+        if int(ts) > int(now_ms):
+            continue
+        if int(ts) in history._pending_attempted_this_run:
+            continue
+        history._pending_attempted_this_run.add(int(ts))
+        count = int(history.metrics_pending_attempts.get(int(ts), 0)) + 1
+        if count >= cap:
+            history.metrics_pending_ts.discard(int(ts))
+            history.metrics_pending_attempts.pop(int(ts), None)
+        else:
+            history.metrics_pending_attempts[int(ts)] = count
 
 
 def topup_metrics(history: HistoryState, fetcher: RetryingFetcher,
@@ -559,7 +625,9 @@ def topup_metrics(history: HistoryState, fetcher: RetryingFetcher,
         history.add_gap('ratios', desired_start, earliest_served)
     # Refetch any timestamp where one endpoint previously lacked its bar.
     pending = sorted(int(ts) for ts in history.metrics_pending_ts
-                     if int(ts) <= int(now_ms))
+                     if int(ts) <= int(now_ms)
+                     and int(history.metrics_pending_attempts.get(int(ts), 0))
+                     < max(1, int(history.config.pending_ratio_max_runs)))
     pending_old = [ts for ts in pending if ts < earliest_served]
     for ts in pending_old:
         history.add_gap('ratios', ts, ts + METRIC_GRID_MS)
@@ -587,6 +655,7 @@ def topup_metrics(history: HistoryState, fetcher: RetryingFetcher,
             if all_ts and all_ts[0] > int(request_start) + METRIC_GRID_MS:
                 history.add_gap('ratios', int(request_start), all_ts[0])
             _merge_ratio_maps(history, top, glob)
+    _note_pending_attempts(history, now_ms)
     if history.metrics_raw:
         history.metrics_through_ms = max(
             old or 0, max(history.metrics_raw))
@@ -639,20 +708,15 @@ def topup_spot(history: HistoryState, fetcher: RetryingFetcher,
                now_ms: int) -> None:
     old = history.spot_through_ms
     advance_old = old
-    earliest_window = ((int(now_ms) - max(
-        int(history.config.raw_days), 8) * MS_DAY + MS_HOUR - 1) // MS_HOUR
-        ) * MS_HOUR
     if old is not None:
         cursor = int(old) + MS_HOUR
-        if cursor < earliest_window:
-            history.add_gap('spot', cursor, earliest_window)
-            cursor = earliest_window
-            advance_old = earliest_window - MS_HOUR
     else:
-        cursor = earliest_window
+        cursor = ((int(now_ms) - max(
+            int(history.config.raw_days), 8) * MS_DAY + MS_HOUR - 1)
+            // MS_HOUR) * MS_HOUR
     collected: dict[int, float | None] = {}
     guard = 0
-    while cursor <= int(now_ms) and guard < 1000:
+    while cursor <= int(now_ms) and guard < 5000:
         guard += 1
         payload = fetcher.get_json(SPOT_KLINES_URL, {
             'symbol': 'BTCUSDT', 'interval': '1h',
@@ -717,20 +781,15 @@ def topup_coinbase(history: HistoryState, fetcher: RetryingFetcher,
                    now_ms: int) -> None:
     old = history.coinbase_through_ms
     advance_old = old
-    earliest_window = ((int(now_ms) - max(
-        int(history.config.raw_days), 8) * MS_DAY + MS_HOUR - 1) // MS_HOUR
-        ) * MS_HOUR
     if old is not None:
         cursor = int(old) + MS_HOUR
-        if cursor < earliest_window:
-            history.add_gap('coinbase', cursor, earliest_window)
-            cursor = earliest_window
-            advance_old = earliest_window - MS_HOUR
     else:
-        cursor = earliest_window
+        cursor = ((int(now_ms) - max(
+            int(history.config.raw_days), 8) * MS_DAY + MS_HOUR - 1)
+            // MS_HOUR) * MS_HOUR
     collected: dict[int, float] = {}
     guard = 0
-    while cursor <= int(now_ms) and guard < 1000:
+    while cursor <= int(now_ms) and guard < 5000:
         guard += 1
         end = min(int(now_ms), cursor + 299 * MS_HOUR)
         payload = fetcher.get_json(COINBASE_URL, {
@@ -850,9 +909,13 @@ def topup_klines(history: HistoryState, fetcher: RetryingFetcher,
     if old is not None:
         base_start = int(old) + MS_MINUTE
     else:
-        base_start = int(now_ms) - int(config.recent_kline_days) * MS_DAY
+        candidates = [int(now_ms) - int(config.recent_kline_days) * MS_DAY]
         for ts in needed:
-            base_start = min(base_start, ts)
+            candidates.append(ts)
+        if history.daily_bars:
+            last_bar = max(history.daily_bars)
+            candidates.append(abs_minutes_to_ms((int(last_bar) + 1) * MINUTES))
+        base_start = min(candidates)
     rows: dict[int, tuple[float, float, float, float, float, float]] = {}
     if base_start <= int(now_ms):
         rows.update(_fetch_klines_range(fetcher, base_start, int(now_ms),
@@ -864,27 +927,31 @@ def topup_klines(history: HistoryState, fetcher: RetryingFetcher,
     })
     for ts in missing:
         rows.update(_fetch_klines_range(fetcher, int(ts), int(ts), now_ms))
-    # Complete UTC days: if incremental pages do not contain the entire day,
-    # fetch the completed day explicitly (1440 minutes fits one page).
+    # Complete UTC days and 00:00 marks inside the needed window: refetch any
+    # incomplete/missing day, including a day skipped by an earlier failure.
     now_abs = ms_to_abs_minutes(now_ms)
-    yesterday_ord = now_abs // MINUTES - 1
+    now_day = now_abs // MINUTES
+    yesterday_ord = now_day - 1
     base_day = ms_to_abs_minutes(base_start) // MINUTES \
-        if base_start <= int(now_ms) else yesterday_ord
-    last_bar = max(history.daily_bars) if history.daily_bars else None
-    start_day = base_day
-    if last_bar is not None:
-        start_day = max(start_day, int(last_bar) + 1)
+        if base_start <= int(now_ms) else now_day
+    window_start_day = now_day - 21
+    start_day = max(0, min(base_day, window_start_day))
     if start_day <= yesterday_ord:
         for day_ord in range(int(start_day), int(yesterday_ord) + 1):
-            if day_ord in history.daily_bars:
-                continue
-            if all(abs_minutes_to_ms(day_ord * MINUTES + m) in rows
-                   for m in range(MINUTES)):
+            if (day_ord in history.daily_bars
+                    and day_ord in history.daily_marks):
                 continue
             day_start_ms = abs_minutes_to_ms(day_ord * MINUTES)
             day_end_ms = day_start_ms + (MINUTES - 1) * MS_MINUTE
-            rows.update(_fetch_klines_range(
-                fetcher, day_start_ms, day_end_ms, now_ms))
+            complete_rows = all(
+                day_start_ms + m * MS_MINUTE in rows
+                for m in range(MINUTES))
+            if not complete_rows:
+                rows.update(_fetch_klines_range(
+                    fetcher, day_start_ms, day_end_ms, now_ms))
+            if not any(day_start_ms <= ts <= day_end_ms for ts in rows):
+                history.add_gap('klines', day_start_ms,
+                                day_start_ms + MS_DAY)
     _merge_klines(history, rows)
 
 
@@ -907,22 +974,30 @@ def topup_all(history: HistoryState, fetcher: RetryingFetcher, clock,
               needed_funding_ms: list[int] | None = None
               ) -> dict[str, dict]:
     statuses: dict[str, dict] = {}
+    history._pending_attempted_this_run.clear()
+    overall_deadline = int(fetcher.deadline_ms)
     tasks = (
+        ('klines', lambda: topup_klines(history, fetcher, now_ms,
+                                        needed_ms=needed_ms)),
         ('funding', lambda: topup_funding(
             history, fetcher, now_ms, needed_funding_ms=needed_funding_ms)),
         ('metrics', lambda: topup_metrics(history, fetcher, now_ms)),
         ('spot', lambda: topup_spot(history, fetcher, now_ms)),
         ('coinbase', lambda: topup_coinbase(history, fetcher, now_ms)),
-        ('klines', lambda: topup_klines(history, fetcher, now_ms,
-                                        needed_ms=needed_ms)),
     )
-    for name, action in tasks:
-        try:
-            action()
-        except (FetchError, RateLimitError, SchemaError, ValueError) as exc:
-            statuses[name] = _classify_source_error(name, exc)
-        else:
-            statuses[name] = {'ok': True}
+    for index, (name, action) in enumerate(tasks):
+        now = int(clock.now_ms())
+        remaining = max(0, overall_deadline - now)
+        sources_left = len(tasks) - index
+        source_deadline = min(
+            overall_deadline, now + max(1, remaining // sources_left))
+        with fetcher.scoped_deadline(source_deadline):
+            try:
+                action()
+            except (FetchError, RateLimitError, SchemaError, ValueError) as exc:
+                statuses[name] = _classify_source_error(name, exc)
+            else:
+                statuses[name] = {'ok': True}
     return statuses
 
 

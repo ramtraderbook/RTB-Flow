@@ -17,8 +17,8 @@ from .evaluation import build_portfolio_ledger, evaluate_s8, \
 from .history import HistoryState
 from .models import (
     COMPONENT_IDS, DEFAULT_STATE_DIR, LiveConfig, LockError, ChainError,
-    TornRecordError, HistoryError, S8_MIN_DAYS, S8_MIN_TRADES,
-    HEALTH_MAX_AGE_MS,
+    TornRecordError, HistoryError, TailIntegrityError, S8_MIN_DAYS,
+    S8_MIN_TRADES, HEALTH_MAX_AGE_MS,
 )
 from .sources import SystemClock, UrllibTransport
 from .timeutil import (
@@ -79,7 +79,15 @@ def run_command(state_dir: Path = DEFAULT_STATE_DIR, *,
         with StateLock(state_dir):
             return run_locked(state_dir, config, clock, transport)
     except Exception as exc:
-        if not isinstance(exc, LockError):
+        if isinstance(exc, TailIntegrityError):
+            try:
+                with StateLock(state_dir):
+                    chain = load_chain(state_dir / 'records.jsonl')
+                    _write_heartbeat(state_dir, clock, chain.records, 2,
+                                     str(exc))
+            except Exception:
+                pass
+        elif not isinstance(exc, LockError):
             try:
                 with StateLock(state_dir):
                     _record_error(state_dir, 'run', exc, clock)
@@ -132,6 +140,16 @@ def verify_command(state_dir: Path = DEFAULT_STATE_DIR) -> int:
     return 2
 
 
+def _source_invalid(record: dict) -> bool:
+    if record.get('valid') is not False:
+        return False
+    reason = str(record.get('validity_reason')
+                 or record.get('reason') or '')
+    return (reason.startswith(('input_unavailable:', 'input_invalid:',
+                               'rate_limited:'))
+            or reason == 'latest_hour_unpublished')
+
+
 def health_command(state_dir: Path = DEFAULT_STATE_DIR, *, clock=None) -> int:
     state_dir = Path(state_dir)
     clock = clock or SystemClock()
@@ -177,6 +195,24 @@ def health_command(state_dir: Path = DEFAULT_STATE_DIR, *, clock=None) -> int:
         return fail(
             f'last on-time decision too old: age={age_ms / 3_600_000:.2f}h '
             f'(limit {HEALTH_MAX_AGE_MS / 3_600_000:.0f}h)')
+    now_abs = ms_to_abs_minutes(now_ms)
+    for comp in COMPONENT_IDS:
+        recs = sorted(
+            [r for r in on_time if str(r.get('component')) == comp
+             and r.get('validity_reason') != 'not_decision_slot'
+             and r.get('reason') != 'not_decision_slot'],
+            key=lambda r: int(r.get('T_abs', 0)))
+        if not recs:
+            continue
+        if comp == 'C1':
+            recent = recs[-2:]
+        else:
+            recent = [r for r in recs
+                      if int(r.get('T_abs', 0)) >= now_abs - MINUTES]
+        if recent and all(_source_invalid(r) for r in recent):
+            return fail(
+                f'component {comp} invalid for a source reason in all of '
+                'its on-time decisions of the last 24h')
     print(f'health: OK last_on_time_T={abs_to_iso(last_T)} '
           f'age_s={age_ms / 1000:.1f}')
     return 0
@@ -228,6 +264,19 @@ def status_command(state_dir: Path = DEFAULT_STATE_DIR, *, clock=None) -> int:
           + ' '.join(f'{k}={by_comp[k]}' for k in COMPONENT_IDS))
     print(f'records_counts: entries={len(entries)} exits={len(exits)} '
           f'errors={len(errors)}')
+    last_valid_parts = []
+    for comp in COMPONENT_IDS:
+        valid_recs = [r for r in on_time
+                      if str(r.get('component')) == comp
+                      and r.get('valid') is True]
+        if valid_recs:
+            latest_valid = max(valid_recs,
+                               key=lambda r: int(r.get('T_abs', 0)))
+            label = abs_to_iso(int(latest_valid['T_abs']))
+        else:
+            label = 'none'
+        last_valid_parts.append(f'{comp}={label}')
+    print('last_valid_decisions: ' + ' '.join(last_valid_parts))
     exit_keys = {(str(r.get('component')), int(r.get('T_abs')))
                  for r in exits}
     open_positions = [

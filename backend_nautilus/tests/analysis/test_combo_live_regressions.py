@@ -233,15 +233,11 @@ def test_1_c1_valid_and_daily_bar_after_seven_4h_runs(base_paths, tmp_path):
     transport = RegressionTransport(clock)
     assert init_command(base_paths, state, config=cfg, clock=clock,
                         transport=transport) == 0
-    times = [(0, 1), (4, 1), (8, 1), (12, 1), (16, 1), (20, 1)]
-    for day_offset, (hour, minute) in enumerate(times):
-        clock.now = utc_ms(END_DAY + timedelta(days=day_offset),
-                           hour, minute)
+    start_ms = utc_ms(END_DAY, 0, 1)
+    for step in range(7):
+        clock.now = start_ms + step * 4 * MS_HOUR
         assert run_command(state, config=cfg, clock=clock,
                            transport=transport) == 0
-    clock.now = utc_ms(END_DAY + timedelta(days=1), 0, 1)
-    assert run_command(state, config=cfg, clock=clock,
-                       transport=transport) == 0
     history = HistoryState.load(state, cfg)
     assert END_DAY.toordinal() in history.daily_bars
     records = _read_records(state)
@@ -249,6 +245,7 @@ def test_1_c1_valid_and_daily_bar_after_seven_4h_runs(base_paths, tmp_path):
     c1 = [r for r in records if r.get('record_type') == 'decision'
           and r.get('component') == 'C1' and r.get('T_abs') == T_next][0]
     assert c1['valid'] is True
+    assert c1['late'] is False
     assert c1['validity_reason'] != 'invalid_bar'
 
 
@@ -292,7 +289,8 @@ def test_3_deadline_t_plus_four_minutes_all_sources(base_paths, tmp_path):
     for url in (FUNDING_URL, TOP_URL, GLOBAL_URL, SPOT_URL, COINBASE_URL):
         transport.fail_always.add(url)
     transport.calls.clear()
-    run_command(state, config=cfg, clock=clock, transport=transport)
+    assert run_command(state, config=cfg, clock=clock,
+                       transport=transport) == 0
     assert clock.now <= t4_ms + 1000, (
         clock.now - t4_ms, T_abs, transport.calls)
 
@@ -621,9 +619,14 @@ def test_n7_rate_limit_429_stops_host_for_run(base_paths, tmp_path,
     run_command(state, config=cfg, clock=clock, transport=transport)
     fapi_calls = [url for url, _ in transport.calls
                   if urlparse(url).netloc == 'fapi.binance.com']
-    # Only the server-time check and the first rate-limited attempt.
-    assert fapi_calls == [TIME_URL, FUNDING_URL]
-    assert not any(url in (TOP_URL, GLOBAL_URL, KLINES_URL)
+    # Klines are fetched first (R8); the first rate-limited attempt on the
+    # shared fapi host stops all later fapi requests for this run.
+    assert fapi_calls and fapi_calls[0] == TIME_URL
+    assert fapi_calls.count(FUNDING_URL) == 1
+    idx = fapi_calls.index(FUNDING_URL)
+    assert all(u == KLINES_URL for u in fapi_calls[1:idx])
+    assert fapi_calls[idx + 1:] == []
+    assert not any(url in (TOP_URL, GLOBAL_URL)
                    for url, _ in transport.calls)
     # Same host is never retried within seconds during the run.
     assert sum(1 for url, _ in transport.calls
@@ -650,11 +653,20 @@ def test_n8_spot_coinbase_gaps_older_than_40_days_reported(
     history.coinbase_through_ms = old
     history.save(state)
     clock.now = utc_ms(END_DAY, 16, 1)
+    transport.calls.clear()
     assert run_command(state, config=cfg, clock=clock,
                        transport=transport) == 0
     history2 = HistoryState.load(state, cfg)
-    assert history2.gaps.get('spot')
-    assert history2.gaps.get('coinbase')
+    assert not history2.gaps.get('spot')
+    assert not history2.gaps.get('coinbase')
+    spot_calls = [p for u, p in transport.calls if u == SPOT_URL]
+    coin_calls = [p for u, p in transport.calls if u == COINBASE_URL]
+    assert spot_calls and coin_calls
+    assert min(int(p.get('startTime', 10**18)) for p in spot_calls) \
+        <= old + MS_HOUR
+    assert any(datetime.fromisoformat(
+        str(p.get('start', '')).replace('Z', '+00:00')).timestamp() * 1000
+        <= old + MS_HOUR for p in coin_calls)
 
 
 def test_n10_init_fails_if_needed_source_unavailable(base_paths, tmp_path):

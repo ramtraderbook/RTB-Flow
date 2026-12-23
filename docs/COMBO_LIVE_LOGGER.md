@@ -26,8 +26,14 @@ python -B scripts/research/combo_live_logger.py parity --from YYYY-MM-DD --to YY
   parquet/JSON files, then tops it up from public REST. The two Binance ratio
   endpoints only serve roughly 30 days; any unrecoverable ratio gap is
   reported in `init` output, saved in `history.json`, and shown by `status`
-  (never filled by guessing). `init` refuses an existing state that already
-  contains records.
+  (never filled by guessing). `init` refuses only a state that was
+  successfully initialized (readable `history.json` with `initialized_at_ms`);
+  error records from a failed `init` or a `run` before initialization do not
+  block a later `init` retry. If existing 1m files are older than 5 days,
+  `init` pages/fills the missing completed days from REST or reports the hole
+  in `history.json` (`gaps.klines`)/`status`. Corrupt-history recovery preserves
+  records, and the next `run` backfills missed decision slots since the last
+  recorded decision.
 - `run` is a short one-shot command (no daemon): it performs the Binance
   server-time check (refuses if local clock differs by > 30 s), tops up
   public data, evaluates the current 4h slot `T` plus any missed slots as late
@@ -37,13 +43,19 @@ python -B scripts/research/combo_live_logger.py parity --from YYYY-MM-DD --to YY
   missed decisions, per-source data freshness, ratio/spot/coinbase/klines
   gaps, skipped off-grid funding rows, hash-chain state, unreadable-history
   errors, and days/trades left for S8.
-- `health` is read-only: exit `0` only when the last on-time decision is
-  younger than 9 hours, `history.json` is readable, and the hash chain (plus
-  stored tail sequence/hash) is valid; otherwise exit `3` with one line
-  starting `health: FAIL <reason>`. Each `run` writes `heartbeat.json`
-  atomically inside the state dir with `last_run_ms`, `last_run`,
-  `last_on_time_T_abs`, `last_on_time_T`, `exit_code`, and `reason` (also on
-  failure when the state is reachable).
+- `status` is read-only and prints last run, open virtual positions, counts,
+  missed decisions, per-component last valid decision, per-source data
+  freshness, reported gaps, skipped off-grid funding rows, hash-chain state,
+  unreadable-history errors, and days/trades left for S8.
+- `health` is read-only and is **not scheduled** (the parent decides on
+  alerting); exit `0` only when the last on-time decision is younger than
+  9 hours, `history.json` is readable, the hash chain/tail is valid, and no
+  component is invalid for a source reason in all of its on-time decisions of
+  the last 24 h (C1: its last 2). Otherwise exit `3` with one line
+  `health: FAIL <reason>` naming the component. Each `run` writes
+  `heartbeat.json` atomically inside the state dir with `last_run_ms`,
+  `last_run`, `last_on_time_T_abs`, `last_on_time_T`, `exit_code`, and
+  `reason` (also on failure when the state is reachable).
 - `verify` checks the append-only SHA-256 chain and reports tampering or a
   torn last line (never silently repairs).
 - `evaluate` refuses before S8's thresholds (>= 180 calendar days and >= 120
@@ -82,23 +94,37 @@ reimplemented. Implementation safeguards verified by tests:
   1-minute data (completed UTC days only, with explicit day fill), including
   after multi-day outages via paging.
 - Ratio endpoints are paged in windows of at most 500 five-minute bars; a
-  missing bar from one ratio endpoint is recorded pending and refetched later.
-  Only data the exchange no longer serves is reported as a ratios gap.
-- Spot/Coinbase hourly gaps older than 40 days are reported in `history.json`
-  and `status`; newer data is paged. Kline gaps of any length are paged to
-  fill completed days and 00:00 marks; `evaluate` reports an unfillable
-  missing 00:00 mark clearly instead of crashing.
+  - A ratio bar that never arrives is refetched in merged pending ranges and
+  stopped after a bounded number of runs (`pending_ratio_max_runs`, default
+  5); only data the exchange no longer serves is reported as a ratios gap.
+- Spot/Coinbase hourly outages longer than 40 days are paged back as far as
+  needed (300-hour/1000-hour windows) instead of being capped at 40 days;
+  kline gaps of any length are paged to fill completed days and 00:00 marks.
+  Incomplete daily bars or missing marks inside the needed window are
+  refetched on later runs; `evaluate` reports an unfillable missing 00:00 mark
+  clearly instead of crashing.
+- Each run has a request cap: **60 requests** for a normal run and a documented
+  larger **600** for outage/initialization recovery. Sources get individual
+  time shares of the run deadline and klines are fetched first, so one hanging
+  provider cannot consume the whole deadline and fail the run.
 - If the T-1h Coinbase or spot candle is not published yet, C4 retries until
   the deadline and then records invalid with `latest_hour_unpublished`. The
-  last 5m ratio row is retried within the study staleness rule. Provisional
-  trailing-history points recompute when the late input arrives; the already
-  recorded decision never changes.
+  last 5m ratio row is retried within the study staleness rule. Missing
+  trailing-history points caused by source failure/late input are queued and
+  the queue is rebuilt from scheduled slots missing in the trailing 180-day
+  history on every run; points recompute when inputs arrive without changing
+  recorded decisions. A point the study itself would mark missing is marked
+  permanently missing and not retried forever (`permanent_missing`).
 - Exits stay pending until funding settlements are known (`funding_known=true`
   only); the final exit record is appended when the rate arrives.
 - Deadlines are `T+4 minutes` (shared by all sources and retries); retries
   and timeouts finish in time to append records before `T+5`. HTTP 418/429
-  honors `Retry-After` by blocking that host for the rest of the run and
-  never retrying it within seconds.
+  honors `Retry-After` by blocking that host for the rest of the run, never
+  retrying within seconds; a `Retry-After` longer than the run is persisted in
+  `history.json` so the next run also skips that host until it expires.
+- `run` refuses (nonzero, heartbeat error, no log append) when `records.jsonl`
+  is shorter than `history.json`'s stored `last_record_seq` or the hash at that
+  sequence differs; a log longer than the stored sequence is healthy.
 
 Failures are fail-closed: a partial data failure invalidates only the
 affected component with an explicit reason (`input_unavailable:<source>`,
@@ -128,9 +154,11 @@ if any source needed by a component is unavailable.
 - `history.json`: compact local history (feature histories, recent raw
   inputs, daily bars/00:00 marks, funding, recent 1m opens, freshness
   watermarks, reported gaps, `last_record_seq`, `last_record_hash`, pending
-  ratio rows, pending trailing-history recomputes, skipped funding rows).
-  `verify`/`health` use the stored tail sequence/hash to detect removed tail
-  records even when the remaining chain is internally valid.
+  ratio rows + attempt counts, pending trailing-history recomputes,
+  permanently-missing study points, persisted rate-limit host blocks,
+  skipped funding rows). `verify`/`health` use the stored tail sequence/hash
+  to detect removed tail records even when the remaining chain is internally
+  valid.
 - `heartbeat.json`: atomic last-run heartbeat (exit code and reason).
 - `.combo_live.lock`: OS single-instance lock.
 
@@ -234,10 +262,13 @@ Copy-Item $state "$state.backup-$(Get-Date -Format yyyyMMddHHmmss)" -Recurse
   outside the live state).
 - **Corrupt/unreadable `history.json`:** records are still intact. Move the
   bad history aside (only a successfully initialized state blocks `init`),
-  rebuild compact history from stored files/REST, then verify and resume:
+  rebuild compact history from stored files/REST, then verify and resume. The
+  rebuild preserves records and the next `run` backfills missed decision slots
+  since the last recorded decision (late, information-only):
   ```powershell
   Move-Item "$state\history.json" "$state\history.json.corrupt-$(Get-Date -Format yyyyMMddHHmmss)"
   & 'D:\RTB-Flow\.venv-nautilus\Scripts\python.exe' -B 'D:\RTB-Flow\.worktrees\combo-live\scripts\research\combo_live_logger.py' init
+  & 'D:\RTB-Flow\.venv-nautilus\Scripts\python.exe' -B 'D:\RTB-Flow\.worktrees\combo-live\scripts\research\combo_live_logger.py' run
   & 'D:\RTB-Flow\.venv-nautilus\Scripts\python.exe' -B 'D:\RTB-Flow\.worktrees\combo-live\scripts\research\combo_live_logger.py' verify
   Enable-ScheduledTask -TaskName 'RTB-Flow-ComboLiveLogger' | Out-Null
   ```
@@ -260,11 +291,18 @@ across 4h fetches, ratio latest-500 paging, T+4m deadline, late Coinbase
 retry/history recompute, funding-pending exits, failed-init retry, six-day
 outage fill, removed-tail verify, corrupt-history status, CREATE_NO_WINDOW,
 chain-load count, N5/N6/N7/N8/N10 fixes, health/heartbeat, top-up parity, and
-a dense 14-day end-to-end comparison vs `combo_study`).
+a dense 14-day end-to-end comparison vs `combo_study`). The follow-up reverify
+suite `backend_nautilus/tests/analysis/test_combo_live_reverify.py` covers
+13-run midnights, 4-source outages/recovery, tail refusal, withheld 23:59
+minute, Coinbase-down health, corrupt-history rebuild missed slots, init with
+old 1m files, request caps/bounded ratio refetch, per-source time shares with
+klines first, >40d spot/Coinbase paging, persisted Retry-After, and a
+randomized 21-day multi-failure simulation compared against the batch study.
 
 Run with:
 
 ```bash
 D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B -m pytest backend_nautilus/tests/analysis/test_combo_live.py -q
 D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B -m pytest backend_nautilus/tests/analysis/test_combo_live_regressions.py -q
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B -m pytest backend_nautilus/tests/analysis/test_combo_live_reverify.py -q
 ```

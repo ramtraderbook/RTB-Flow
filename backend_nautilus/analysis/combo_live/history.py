@@ -77,6 +77,10 @@ class HistoryState:
         self.metrics_pending_ts: set[int] = set()
         self.pending_recompute: list[dict] = []
         self.funding_skipped: list[dict] = []
+        self.metrics_pending_attempts: dict[int, int] = {}
+        self.permanent_missing: set[tuple[str, int]] = set()
+        self.blocked_hosts: dict[str, dict] = {}
+        self._pending_attempted_this_run: set[int] = set()
 
     def add_gap(self, source: str, start_ms: int, end_ms: int) -> None:
         if int(end_ms) <= int(start_ms):
@@ -171,10 +175,32 @@ class HistoryState:
                 item for item in self.pending_recompute
                 if int(item.get('T_abs', -10**18)) >= keep_from
             ]
+            self.permanent_missing = {
+                (str(comp), int(T_abs))
+                for comp, T_abs in self.permanent_missing
+                if int(T_abs) >= keep_from
+            }
         pending_cutoff = int(now_ms) - 31 * MS_DAY
+        expired_pending = {
+            int(ts) for ts in self.metrics_pending_ts
+            if int(ts) < pending_cutoff
+        }
         self.metrics_pending_ts = {
             int(ts) for ts in self.metrics_pending_ts
             if int(ts) >= pending_cutoff
+        }
+        for ts in expired_pending:
+            self.metrics_pending_attempts.pop(ts, None)
+        self.metrics_pending_attempts = {
+            int(ts): int(count)
+            for ts, count in self.metrics_pending_attempts.items()
+            if int(ts) in self.metrics_pending_ts
+        }
+        self.blocked_hosts = {
+            str(host): dict(info)
+            for host, info in self.blocked_hosts.items()
+            if isinstance(info, dict)
+            and int(info.get('until_ms', 0)) > int(now_ms)
         }
         self.funding_skipped = self.funding_skipped[-100:]
 
@@ -231,6 +257,18 @@ class HistoryState:
                 int(ts) for ts in self.metrics_pending_ts),
             'pending_recompute': list(self.pending_recompute),
             'funding_skipped': list(self.funding_skipped),
+            'metrics_pending_attempts': [
+                [int(ts), int(count)]
+                for ts, count in sorted(self.metrics_pending_attempts.items())
+            ],
+            'permanent_missing': [
+                [str(comp), int(T_abs)]
+                for comp, T_abs in sorted(self.permanent_missing)
+            ],
+            'blocked_hosts': {
+                str(host): dict(info)
+                for host, info in sorted(self.blocked_hosts.items())
+            },
         }
 
     def save(self, state_dir: Path) -> None:
@@ -319,6 +357,21 @@ class HistoryState:
             ]
             state.funding_skipped = list(
                 payload.get('funding_skipped') or [])
+            state.metrics_pending_attempts = {
+                int(row[0]): int(row[1])
+                for row in (payload.get('metrics_pending_attempts') or [])
+                if isinstance(row, (list, tuple)) and len(row) >= 2
+            }
+            state.permanent_missing = {
+                (str(row[0]), int(row[1]))
+                for row in (payload.get('permanent_missing') or [])
+                if isinstance(row, (list, tuple)) and len(row) >= 2
+            }
+            state.blocked_hosts = {
+                str(host): dict(info)
+                for host, info in (payload.get('blocked_hosts') or {}).items()
+                if isinstance(info, dict)
+            }
             state.normalize()
             return state
         except (TypeError, ValueError, IndexError) as exc:

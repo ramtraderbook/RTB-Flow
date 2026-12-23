@@ -27,9 +27,9 @@ from .chain import ChainWriter, append_record, load_chain
 from .evaluation import compute_funding_settlements
 from .history import HistoryState, dedupe_history
 from .models import (
-    COMPONENT_IDS, FUNDING_GRID_MS, LiveConfig, MS_HOUR, MS_MINUTE,
+    COMPONENT_IDS, FUNDING_GRID_MS, LiveConfig, MS_DAY, MS_HOUR, MS_MINUTE,
     WINDOW_DAYS, ClockSkewError, FatalRunError, FetchError, HistoryError,
-    LiveError, RateLimitError, SchemaError,
+    LiveError, RateLimitError, SchemaError, TailIntegrityError,
 )
 from .sources import (
     COINBASE_FILE, LiveData, RetryingFetcher, SystemClock,
@@ -314,45 +314,167 @@ def _append_pending_recompute(history: HistoryState, component: str,
     for item in history.pending_recompute:
         if (item.get('component') == component
                 and int(item.get('T_abs', -10**18)) == int(T_abs)):
-            item['missing_ts_ms'] = int(missing_ts_ms)
+            if not item.get('missing_ts_ms'):
+                item['missing_ts_ms'] = int(missing_ts_ms)
             return
+    if (component, int(T_abs)) in history.permanent_missing:
+        return
     history.pending_recompute.append({
         'component': component, 'T_abs': int(T_abs),
         'missing_ts_ms': int(missing_ts_ms), 'added_at_ms': int(now_ms),
+        'attempts': 0,
     })
 
 
+def _deps_failed(component: str, statuses: dict | None) -> bool:
+    if not statuses:
+        return False
+    for source in COMPONENT_SOURCES.get(component, ()):
+        status = statuses.get(source)
+        if status and not status.get('ok', True):
+            return True
+    return False
+
+
+def _missing_hint(history: HistoryState, component: str,
+                  T_abs: int) -> int:
+    T_ms = abs_minutes_to_ms(T_abs)
+    if component == 'C4':
+        return T_ms - MS_HOUR
+    if component == 'C3':
+        return T_ms - 10 * MS_MINUTE
+    return 0
+
+
+def _ratio_pair_complete(history: HistoryState, ts_ms: int) -> bool:
+    pair = history.metrics_raw.get(int(ts_ms))
+    return (pair is not None and pair[0] is not None
+            and pair[1] is not None)
+
+
 def _process_pending_recompute(history: HistoryState, data: LiveData,
-                               now_ms: int) -> None:
+                               now_ms: int,
+                               statuses: dict | None = None) -> None:
     if not history.pending_recompute:
         return
+    cap = max(1, int(history.config.pending_recompute_max_runs))
     remaining: list[dict] = []
     for item in history.pending_recompute:
         component = str(item.get('component'))
         try:
             T_abs = int(item.get('T_abs'))
-            missing_ts = int(item.get('missing_ts_ms'))
         except (TypeError, ValueError):
             continue
-        if component == 'C4':
-            available = _valid_hour_pair(
-                history.coinbase_rows, history.spot_rows, missing_ts)
-        elif component == 'C3':
-            pair = history.metrics_raw.get(missing_ts)
-            available = (pair is not None and pair[0] is not None
-                         and pair[1] is not None)
-        else:
-            available = False
-        if not available:
+        missing_ts = int(item.get('missing_ts_ms') or
+                         _missing_hint(history, component, T_abs))
+        if _deps_failed(component, statuses):
             remaining.append(item)
             continue
-        decision, _ = evaluate_component_live(
-            component, T_abs, history.feature_histories, data, None)
-        if decision.feature is not None and math.isfinite(
-                float(decision.feature)):
-            _append_history(history.feature_histories[component], T_abs,
-                            float(decision.feature))
+        retriable = False
+        available = True
+        if component == 'C4':
+            latest_hour = missing_ts or (abs_minutes_to_ms(T_abs) - MS_HOUR)
+            available = _valid_hour_pair(
+                history.coinbase_rows, history.spot_rows, latest_hour)
+            retriable = not available
+        elif component == 'C3':
+            expected_ratio = missing_ts or (
+                abs_minutes_to_ms(T_abs) - 10 * MS_MINUTE)
+            available = _ratio_pair_complete(history, expected_ratio)
+            retriable = not available
+        if not available:
+            decision, _ = evaluate_component_live(
+                component, T_abs, history.feature_histories, data, None)
+            if decision.feature is not None and math.isfinite(
+                    float(decision.feature)):
+                _append_history(history.feature_histories[component], T_abs,
+                                float(decision.feature))
+        else:
+            decision, _ = evaluate_component_live(
+                component, T_abs, history.feature_histories, data, None)
+            if decision.feature is not None and math.isfinite(
+                    float(decision.feature)):
+                _append_history(history.feature_histories[component], T_abs,
+                                float(decision.feature))
+                history.permanent_missing.discard((component, T_abs))
+                continue
+            retriable = decision.reason == 'latest_hour_unpublished'
+            if component == 'C3':
+                expected_ratio = missing_ts or (
+                    abs_minutes_to_ms(T_abs) - 10 * MS_MINUTE)
+                retriable = retriable or not _ratio_pair_complete(
+                    history, expected_ratio)
+        if retriable:
+            attempts = int(item.get('attempts', 0)) + 1
+            if attempts < cap:
+                item['attempts'] = attempts
+                remaining.append(item)
+            else:
+                history.permanent_missing.add((component, T_abs))
+        else:
+            # The study itself marks this point missing (not a late input).
+            history.permanent_missing.add((component, T_abs))
     history.pending_recompute = remaining
+
+
+def _expected_slots(component: str, lower_abs: int, upper_abs: int):
+    hours = COMPONENT_SPECS[component].hours
+    first_day = int(lower_abs) // MINUTES
+    last_day = int(upper_abs) // MINUTES
+    for day in range(first_day, last_day + 1):
+        base = day * MINUTES
+        for hour in hours:
+            stamp = base + hour * 60
+            if int(lower_abs) <= stamp <= int(upper_abs):
+                yield stamp
+
+
+def _rebuild_missing_history(history: HistoryState, data: LiveData,
+                             now_ms: int,
+                             statuses: dict | None = None) -> None:
+    cutoff = history.history_cutoff_T_abs
+    if cutoff is None:
+        return
+    lower = int(cutoff) - WINDOW_DAYS * MINUTES
+    pending_keys = {
+        (str(item.get('component')), int(item.get('T_abs', -10**18)))
+        for item in history.pending_recompute
+    }
+    for component in ('C2', 'C3', 'C4'):
+        stamps = {int(stamp) for stamp, _ in
+                  history.feature_histories[component]}
+        for T_abs in _expected_slots(component, lower, int(cutoff)):
+            if T_abs in stamps:
+                continue
+            key = (component, int(T_abs))
+            if key in history.permanent_missing or key in pending_keys:
+                continue
+            hint = _missing_hint(history, component, T_abs)
+            if _deps_failed(component, statuses):
+                _append_pending_recompute(history, component, T_abs, hint,
+                                          now_ms)
+                pending_keys.add(key)
+                continue
+            decision, _ = evaluate_component_live(
+                component, T_abs, history.feature_histories, data, None)
+            if decision.feature is not None and math.isfinite(
+                    float(decision.feature)):
+                _append_history(history.feature_histories[component], T_abs,
+                                float(decision.feature))
+                continue
+            if decision.reason == 'latest_hour_unpublished':
+                _append_pending_recompute(history, component, T_abs, hint,
+                                          now_ms)
+                pending_keys.add(key)
+                continue
+            if (component == 'C3'
+                    and not _ratio_pair_complete(history, hint)):
+                history.metrics_pending_ts.add(int(hint))
+                _append_pending_recompute(history, component, T_abs, hint,
+                                          now_ms)
+                pending_keys.add(key)
+                continue
+            history.permanent_missing.add(key)
 
 
 def _retry_latest_for_T(history: HistoryState, fetcher: RetryingFetcher,
@@ -665,6 +787,31 @@ def _write_heartbeat(state_dir: Path, clock, records: list[dict],
     os.replace(temp, state_dir / 'heartbeat.json')
 
 
+def _merge_blocked_hosts(history: HistoryState,
+                         fetcher: RetryingFetcher, now_ms: int) -> None:
+    merged: dict[str, dict] = {}
+    for host, info in history.blocked_hosts.items():
+        if isinstance(info, dict) and int(info.get('until_ms', 0)) > now_ms:
+            merged[str(host)] = dict(info)
+    for host, info in fetcher.rate_limit_until.items():
+        if int(info.get('until_ms', 0)) > now_ms:
+            existing = merged.get(str(host))
+            if existing is None or int(info.get('until_ms', 0)) >= int(
+                    existing.get('until_ms', 0)):
+                merged[str(host)] = dict(info)
+    history.blocked_hosts = merged
+
+
+def _outage_detected(history: HistoryState, now_ms: int) -> bool:
+    for attr in ('kline_through_ms', 'metrics_through_ms',
+                 'spot_through_ms', 'coinbase_through_ms',
+                 'funding_through_ms'):
+        value = getattr(history, attr, None)
+        if value is not None and int(now_ms) - int(value) > 2 * MS_DAY:
+            return True
+    return False
+
+
 def _successfully_initialized(state_dir: Path) -> bool:
     if not (Path(state_dir) / 'history.json').is_file():
         return False
@@ -688,7 +835,8 @@ def init_locked(paths, state_dir: Path, config: LiveConfig, clock,
     fetcher = RetryingFetcher(
         transport, clock, now_ms + 120_000,
         max_attempts=config.max_attempts, backoff_s=config.backoff_s,
-        request_timeout_s=config.request_timeout_s)
+        request_timeout_s=config.request_timeout_s,
+        max_requests=config.outage_max_requests)
     server_ms = fetch_server_time(fetcher)
     local_ms = int(clock.now_ms())
     if abs(local_ms - server_ms) > int(config.clock_skew_ms):
@@ -751,6 +899,19 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
     history = HistoryState.load(state_dir, config)
     if history.history_cutoff_T_abs is None:
         raise HistoryError('history missing cutoff; run init first')
+    stored_seq = int(history.last_record_seq or 0)
+    actual_seq = len(chain.records)
+    if stored_seq > 0:
+        if actual_seq < stored_seq:
+            raise TailIntegrityError(
+                f'records log shorter than stored tail: log seq={actual_seq} '
+                f'< history last_record_seq={stored_seq}')
+        expected_hash = str(history.last_record_hash or '')
+        if expected_hash and chain.records[stored_seq - 1].get(
+                'hash') != expected_hash:
+            raise TailIntegrityError(
+                f'records hash at stored sequence {stored_seq} differs from '
+                'history last_record_hash')
     writer = ChainWriter.from_chain(records_path, chain)
     now_ms = int(clock.now_ms())
     T_current = current_4h_slot(now_ms)
@@ -760,11 +921,21 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
     else:
         # Late run: preserve time for every source/outcome, still short-lived.
         deadline = now_ms + 120_000
+    max_requests = (config.outage_max_requests
+                    if _outage_detected(history, now_ms)
+                    else config.max_requests)
     fetcher = RetryingFetcher(
         transport, clock, deadline,
         max_attempts=config.max_attempts, backoff_s=config.backoff_s,
-        request_timeout_s=config.request_timeout_s)
-    server_ms = fetch_server_time(fetcher)
+        request_timeout_s=config.request_timeout_s,
+        max_requests=max_requests,
+        blocked_hosts=history.blocked_hosts)
+    try:
+        server_ms = fetch_server_time(fetcher)
+    except RateLimitError:
+        _merge_blocked_hosts(history, fetcher, int(clock.now_ms()))
+        history.save(state_dir)
+        raise
     local_ms = int(clock.now_ms())
     if abs(local_ms - server_ms) > int(config.clock_skew_ms):
         raise ClockSkewError(
@@ -776,9 +947,11 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
     statuses = topup_all(history, fetcher, clock, now_ms,
                          needed_ms=needed_ms,
                          needed_funding_ms=needed_funding_ms)
+    _merge_blocked_hosts(history, fetcher, int(clock.now_ms()))
     failed = {name: status for name, status in statuses.items()
               if not status.get('ok')}
     if len(failed) == len(statuses):
+        history.save(state_dir)
         raise FatalRunError('all data sources failed in this run')
     for name, status in failed.items():
         history.source_errors.append({
@@ -795,15 +968,27 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
         for r in records if r.get('record_type') == 'decision'
     }
     last_cutoff = int(history.history_cutoff_T_abs)
-    slots = (list(range(last_cutoff + 240, T_current + 1, 240))
-             if T_current > last_cutoff else [])
+    decision_Ts = [
+        int(r['T_abs']) for r in records
+        if r.get('record_type') == 'decision'
+        and r.get('T_abs') is not None
+    ]
+    normal_start = last_cutoff + 240
+    if decision_Ts and max(decision_Ts) + 240 < normal_start:
+        slots_start = max(decision_Ts) + 240
+    else:
+        slots_start = normal_start
+    slots = (list(range(slots_start, T_current + 1, 240))
+             if slots_start <= T_current else [])
     if (slots and slots[-1] == T_current
             and any((comp, T_current) not in existing_keys
                     for comp in ('C3', 'C4'))):
         _retry_latest_for_T(history, fetcher, clock, statuses, T_current,
                             deadline)
+    _merge_blocked_hosts(history, fetcher, int(clock.now_ms()))
     data = LiveData.from_history(history)
-    _process_pending_recompute(history, data, int(clock.now_ms()))
+    _process_pending_recompute(history, data, int(clock.now_ms()), statuses)
+    _rebuild_missing_history(history, data, int(clock.now_ms()), statuses)
     existing_decisions = {
         (str(r.get('component')), int(r.get('T_abs'))): r
         for r in records if r.get('record_type') == 'decision'
@@ -825,6 +1010,14 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
                         if not (hist and _valid_stamp(hist[-1])
                                 and int(hist[-1][0]) == slot_T):
                             _append_history(hist, slot_T, float(feat))
+                    elif _is_scheduled(comp, slot_T):
+                        reason = str(record.get('validity_reason') or '')
+                        if reason.startswith(('input_', 'rate_limited:')) \
+                                or reason == 'latest_hour_unpublished':
+                            _append_pending_recompute(
+                                history, comp, slot_T,
+                                _missing_hint(history, comp, slot_T),
+                                int(clock.now_ms()))
                 continue
             decision, input_ts = evaluate_component_live(
                 comp, slot_T, history.feature_histories, data, statuses)
@@ -832,21 +1025,25 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
                     and math.isfinite(float(decision.feature)):
                 _append_history(history.feature_histories[comp], slot_T,
                                 float(decision.feature))
-            if comp == 'C4' and _is_scheduled(comp, slot_T) \
-                    and decision.reason == 'latest_hour_unpublished':
-                _append_pending_recompute(
-                    history, 'C4', slot_T,
-                    abs_minutes_to_ms(slot_T) - MS_HOUR,
-                    int(clock.now_ms()))
-            if comp == 'C3' and _is_scheduled(comp, slot_T):
-                expected_ratio = abs_minutes_to_ms(slot_T) - 10 * MS_MINUTE
-                pair = history.metrics_raw.get(expected_ratio)
-                if not (pair is not None and pair[0] is not None
-                        and pair[1] is not None):
-                    history.metrics_pending_ts.add(expected_ratio)
+            if comp in ('C2', 'C3', 'C4') and _is_scheduled(comp, slot_T):
+                if _deps_failed(comp, statuses) and decision.feature is None:
                     _append_pending_recompute(
-                        history, 'C3', slot_T, expected_ratio,
+                        history, comp, slot_T,
+                        _missing_hint(history, comp, slot_T),
                         int(clock.now_ms()))
+                elif comp == 'C4' and \
+                        decision.reason == 'latest_hour_unpublished':
+                    _append_pending_recompute(
+                        history, 'C4', slot_T,
+                        abs_minutes_to_ms(slot_T) - MS_HOUR,
+                        int(clock.now_ms()))
+                elif comp == 'C3':
+                    expected_ratio = abs_minutes_to_ms(slot_T) - 10 * MS_MINUTE
+                    if not _ratio_pair_complete(history, expected_ratio):
+                        history.metrics_pending_ts.add(expected_ratio)
+                        _append_pending_recompute(
+                            history, 'C3', slot_T, expected_ratio,
+                            int(clock.now_ms()))
             now_rec = int(clock.now_ms())
             if slot_T < T_current:
                 late = True
@@ -902,7 +1099,10 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
             existing_decisions[key] = appended_record
         history.history_cutoff_T_abs = int(slot_T)
         history.updated_at_ms = int(clock.now_ms())
+    _process_pending_recompute(history, data, int(clock.now_ms()), statuses)
+    _rebuild_missing_history(history, data, int(clock.now_ms()), statuses)
     _process_outcomes(history, writer, records, clock, code_hash, sha)
+    _merge_blocked_hosts(history, fetcher, int(clock.now_ms()))
     history.history_cutoff_T_abs = int(history.history_cutoff_T_abs)
     history.last_record_seq = writer.last_seq
     history.last_record_hash = writer.last_hash
