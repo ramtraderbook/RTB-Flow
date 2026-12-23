@@ -54,7 +54,9 @@ ExhaustionActor precedent — additive `DEPTH_ACTORS` extension,
 from __future__ import annotations
 
 import logging
+import math
 import statistics
+import sys
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
@@ -112,12 +114,50 @@ def _build_book(prices: list[float], qtys: list[float]) -> dict[float, float]:
     `RawL2Snapshot`, saltando padding price<=0/qty<=0 (mismo criterio que
     `exhaustion_actor._build_levels`). Suma qtys si el mismo precio aparece
     más de una vez (defensivo — no debería pasar en un book real)."""
+    # Real books are plain lists of unique positive finite floats with both
+    # arrays the same length.  Validate that exact shape with C-level passes
+    # and build the dict in one shot; any duplicate, invalid entry, non-float
+    # type or mismatched length falls back to the exact scalar loop below.
+    try:
+        if (
+            type(prices) is list
+            and type(qtys) is list
+            and len(prices) == len(qtys)
+        ):
+            n = len(prices)
+            if n == 0:
+                return {}
+            if (
+                set(map(type, prices)) == {float}
+                and set(map(type, qtys)) == {float}
+                and min(prices) > 0.0
+                and min(qtys) > 0.0
+                and math.isfinite(sum(prices))
+                and math.isfinite(sum(qtys))
+            ):
+                book = dict(zip(prices, qtys))
+                if len(book) == n:
+                    return book
+    except (TypeError, ValueError, OverflowError):
+        pass
+
     book: dict[float, float] = {}
+    get = book.get
     for price, qty in zip(prices, qtys):
-        if price is None or qty is None or price <= 0 or qty <= 0:
+        if price is None or qty is None:
             continue
-        book[price] = book.get(price, 0.0) + qty
+        if price <= 0 or qty <= 0:
+            continue
+        book[price] = get(price, 0.0) + qty
     return book
+
+
+# Relative decision band for the fast mean estimate.  `math.fsum` followed by
+# `/ n` and `* 2.0` differs from the correctly rounded exact rational mean
+# (`statistics.mean`) by at most a few ulps (~1e-15 relative when all operands
+# and the estimate are normal); 1e-12 is a conservative bound well above that.
+# Any level within this band falls back to the exact `statistics.mean`.
+_FAST_MEAN_RELATIVE_ERROR_BOUND: float = 1e-12
 
 
 def _detect_static_layering(book: dict[float, float], side: str) -> tuple[bool, list[float], float]:
@@ -130,14 +170,58 @@ def _detect_static_layering(book: dict[float, float], side: str) -> tuple[bool, 
     if len(book) < LAYERING_MIN_LEVELS:
         return False, [], 0.0
 
+    # `avg_qty` is only used to decide the `>= threshold` comparisons; it is
+    # never published or stored (published `total_qty` sums the selected
+    # book values in run order, unchanged).  Estimate it first; if every level
+    # is provably clear of the threshold by more than the error band, the
+    # decisions are identical.  Otherwise fall back to exact statistics.mean.
+    sorted_prices: list[float] | None = None
+    try:
+        total = math.fsum(book.values())
+    except (TypeError, ValueError, OverflowError):
+        total = None
+    if total is not None and math.isfinite(total):
+        avg_est = total / len(book)
+        threshold_est = avg_est * LAYERING_QTY_MULTIPLIER
+        if (
+            math.isfinite(threshold_est)
+            and abs(threshold_est) >= sys.float_info.min
+        ):
+            margin = abs(threshold_est) * _FAST_MEAN_RELATIVE_ERROR_BOUND
+            sorted_prices = sorted(book.keys(), reverse=(side == "bid"))
+            best_run: list[float] = []
+            current_run: list[float] = []
+            undecided = False
+            for price in sorted_prices:
+                qty = book[price]
+                # Non-float values (ints, subclasses, ...) can round
+                # differently in `statistics._sum`; use the exact path.
+                if type(qty) is not float:
+                    undecided = True
+                    break
+                if abs(qty - threshold_est) <= margin:
+                    undecided = True
+                    break
+                if qty >= threshold_est:
+                    current_run.append(price)
+                    if len(current_run) > len(best_run):
+                        best_run = list(current_run)
+                else:
+                    current_run = []
+            if not undecided:
+                if len(best_run) >= LAYERING_MIN_LEVELS:
+                    total_qty = sum(book.get(p, 0.0) for p in best_run)
+                    return True, best_run, total_qty
+                return False, [], 0.0
+
     qtys = list(book.values())
     avg_qty = statistics.mean(qtys) if qtys else 0.0
     threshold = avg_qty * LAYERING_QTY_MULTIPLIER
+    if sorted_prices is None:
+        sorted_prices = sorted(book.keys(), reverse=(side == "bid"))
 
-    sorted_prices = sorted(book.keys(), reverse=(side == "bid"))
-
-    best_run: list[float] = []
-    current_run: list[float] = []
+    best_run = []
+    current_run = []
     for price in sorted_prices:
         if book[price] >= threshold:
             current_run.append(price)
@@ -255,8 +339,8 @@ class LayeringActor(Actor):
             bids: dict[float, float] = {}
             asks: dict[float, float] = {}
         else:
-            bids = _build_book(list(data.bid_prices), list(data.bid_qtys))
-            asks = _build_book(list(data.ask_prices), list(data.ask_qtys))
+            bids = _build_book(data.bid_prices, data.bid_qtys)
+            asks = _build_book(data.ask_prices, data.ask_qtys)
 
         self._calculate_and_publish(now_s, bids, asks)
         if not flagged:
