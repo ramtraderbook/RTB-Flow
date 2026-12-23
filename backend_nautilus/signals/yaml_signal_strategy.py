@@ -6833,7 +6833,7 @@ class YAMLSignalStrategy(Strategy):
         trade = getattr(self, "_native_open_trade", None)
         if (
             trade and getattr(event, "client_order_id", None) is not None
-            and event.client_order_id == self._bracket_sl_id
+            and event.client_order_id == getattr(self, "_bracket_sl_id", None)
             and self._current_position is not None
             and (
                 "was in the market" in str(reason)
