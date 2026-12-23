@@ -233,7 +233,10 @@ evaluation:
   El `cooldown_seconds` default de 300 s sigue aplicando en modo interval.
   Mantiene los mismos guards que el cierre de vela: warm-up válido de
   `ohlcv_close`, sin liquidation halt, ventana `--signal-start` (el fin se
-  deriva de `--to`), posición/exit in-flight, cooldown y límite diario.
+  deriva de `--to`), posición/exit in-flight, cooldown y límite diario. Una
+  entrada MARKET decidida en un trade se envía en un trade posterior y nunca se
+  llena contra el trade que produjo la decisión; el precio de evaluación sigue
+  siendo el del trade disparador (S24).
 - `mode: on_change`: evalúa en el trade donde cambia alguna clave usada por las
   condiciones de entrada. No acepta otras claves (ni `interval_seconds`).
   - **Conjunto observado (watched set):** toda clave de registry que leen las
@@ -313,7 +316,10 @@ evaluation:
     sigue arrancando en ese fill. El stop, el target, la cantidad y el mínimo
     notional se toman de la decisión del snapshot y no se recalculan en el
     siguiente trade, así un salto de precio puede abrir más allá de un stop o
-    target ajustados. La ventana de señales se chequea primero con el timestamp
+    target ajustados; si el siguiente trade ya está más allá del stop de
+    decisión, la posición se cierra a mercado en el siguiente trade posible y se
+    registra como `stop_loss` (S26), nunca queda abierta sin stop. La ventana de
+    señales se chequea primero con el timestamp
     propio del snapshot y otra vez en el trade que envía la orden. Con latencia
     de venue mayor que cero, la latencia cuenta desde el tick de trade que envía
     la orden diferida, no desde el snapshot. El L2 crudo se muestrea cada
@@ -321,14 +327,36 @@ evaluation:
     0,5 s de tiempo simulado, así que la comparación ve sus valores
     post-throttle. Depth sigue siendo SCREENING-only: sin fidelidad de
     cola/fill, no Cribado, no live, no promoción.
+- **Sin fill en el trade de decisión (S24) y re-chequeo diferido (S25):** en
+  `interval` y `on_change`, una entrada MARKET decidida en un trade (o en un
+  snapshot) se envía en un trade posterior y nunca se llena contra el
+  trade/snapshot que produjo la decisión; el precio y timestamp de la
+  evaluación siguen siendo los del evento de decisión. Antes de enviar una
+  entrada diferida se re-chequean los guards de entrada y se rechaza si alguna
+  clave depth observada por la estrategia está retenida por un gap S21; el
+  rechazo no deja posición, señal, cooldown ni cuenta diaria, y en `on_change`
+  el cambio queda pendiente y se reintenta cuando la clave retenida se libera.
+- **Sin posición sin protección (S26):** en `interval` y `on_change`, tras el
+  fill de una entrada el venue debe aceptar su stop nativo, o la posición se
+  cierra a mercado en el siguiente trade posible y se registra como salida
+  `stop_loss`. El stop no se rechaza solo porque el venue todavía tenga la
+  cotización anterior al trade que llenó la entrada: la protección intrabar se
+  envía después de la cotización emparejada del trade de fill, y si el mercado
+  ya pasó el stop al momento del fill la posición se cierra a mercado en el
+  siguiente trade posible en vez de quedar abierta sin stop. Este camino aplica
+  solo a `interval`/`on_change`; el modo default/bar-close, maker y live no
+  cambian.
 - Límites fail-closed de `mode: interval` y `mode: on_change` (mismos límites):
   solo Replay Nautilus (`--execution-mode nautilus_trade_fill`;
   `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache
   (tampoco en batch paralelo, que rechaza todo el lote antes de abrir cache o
   workers), no live; requiere `execution.entry_order: market` (rechaza ejecución
   maker, incluido `tp_order: limit_post_only`) y brackets nativos
-  (`--legacy-bar-exits` rechazado). No se pueden mezclar estrategias con
-  distinto `evaluation` en la misma corrida.
+  (`--legacy-bar-exits` rechazado). La propia estrategia rechaza el modo
+  intrabar antes de cualquier evaluación si `execution_mode` no es
+  `nautilus_trade_fill` o falta `backtest_config` (S27), así un caller que no
+  pasa por el CLI no puede correrlo sobre otro modelo de fill. No se pueden
+  mezclar estrategias con distinto `evaluation` en la misma corrida.
 - Cualquier otra forma o valor (bloque no mapping, clave desconocida, modo
   desconocido, `interval_seconds` ausente/0/negativo/no divisor de 300/no entero,
   `interval_seconds` u otra clave con `mode: on_change`, claves duplicadas dentro

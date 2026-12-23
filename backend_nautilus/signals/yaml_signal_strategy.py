@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from nautilus_trader.common.actor import Actor
-from nautilus_trader.model.data import Bar, BarSpecification, BarType, DataType, TradeTick
+from nautilus_trader.model.data import Bar, BarSpecification, BarType, DataType, QuoteTick, TradeTick
 from nautilus_trader.model.enums import BarAggregation, PriceType
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
@@ -333,7 +333,10 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_strategy_watched_keys_cache: Optional[dict[str, frozenset[str]]] = None
         self._on_change_depth_subscribed: tuple[type, ...] = ()
         self._in_snapshot_evaluation: bool = False
+        self._in_intrabar_trade_evaluation: bool = False
         self._deferred_native_entry: Optional[dict[str, Any]] = None
+        self._pending_intrabar_protection: Optional[dict[str, Any]] = None
+        self._pending_intrabar_stop_exit: Optional[dict[str, Any]] = None
         self._on_change_snapshot: Optional[tuple[object, ...]] = None
         self._on_change_pending: set[str] = set()
         self._on_change_eval_target: Optional[frozenset[str]] = None
@@ -734,7 +737,10 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_strategy_watched_keys_cache = None
         self._on_change_depth_subscribed = ()
         self._in_snapshot_evaluation = False
+        self._in_intrabar_trade_evaluation = False
         self._deferred_native_entry = None
+        self._pending_intrabar_protection = None
+        self._pending_intrabar_stop_exit = None
         self._on_change_snapshot = None
         self._on_change_pending = set()
         self._on_change_eval_target = None
@@ -777,6 +783,11 @@ class YAMLSignalStrategy(Strategy):
 
         # Subscribe to trade ticks (daily reset only)
         self.subscribe_trade_ticks(self._instrument_id)
+
+        # S26: paired QuoteTicks let an intrabar entry defer its protective
+        # stop submission until after the fill trade's quote reached the venue.
+        if self._evaluation_config().is_intrabar:
+            self.subscribe_quote_ticks(self._instrument_id)
 
         # S18-S21: on_change strategies watching depth keys also react to the
         # book-snapshot stream that feeds those depth actors. Strategies with
@@ -853,6 +864,8 @@ class YAMLSignalStrategy(Strategy):
             )
         self._on_change_depth_subscribed = ()
         self._deferred_native_entry = None
+        self._pending_intrabar_protection = None
+        self._pending_intrabar_stop_exit = None
         self._maker_replay_quotes_loaded = False
         if getattr(self, "_maker_drain", None) is not None:
             if self._config.live_mode:
@@ -1412,17 +1425,141 @@ class YAMLSignalStrategy(Strategy):
             # (freshness_tracker is None there) — see freshness.py docstring.
             self._freshness_tracker.touch_agg_trade_with_gap_detection(now_ms)
         self._maybe_daily_reset(now_ms)
+        self._flush_pending_intrabar_stop_exit(now_ms, tick.ts_event, float(tick.price))
+        self._flush_pending_intrabar_protection(now_ms, float(tick.price))
         self._flush_deferred_native_entry(
             now_ms, tick.ts_event, float(tick.price),
         )
         cfg = self._evaluation_config()
         if cfg.is_interval:
-            self._maybe_evaluate_interval(now_ms, tick)
+            self._in_intrabar_trade_evaluation = True
+            try:
+                self._maybe_evaluate_interval(now_ms, tick)
+            finally:
+                self._in_intrabar_trade_evaluation = False
         elif cfg.is_on_change:
             self._last_trade_price = float(tick.price)
-            self._maybe_evaluate_on_change(
-                now_ms, tick.ts_event, float(tick.price),
-            )
+            self._in_intrabar_trade_evaluation = True
+            try:
+                self._maybe_evaluate_on_change(
+                    now_ms, tick.ts_event, float(tick.price),
+                )
+            finally:
+                self._in_intrabar_trade_evaluation = False
+
+    def on_quote_tick(self, tick: QuoteTick) -> None:
+        """S26: submit intrabar protection after the fill trade's paired quote."""
+        pending = getattr(self, "_pending_intrabar_protection", None)
+        if pending is None:
+            return
+        if not getattr(self._evaluation_config(), "is_intrabar", False):
+            self._pending_intrabar_protection = None
+            return
+        self._pending_intrabar_protection = None
+        pos = getattr(self, "_current_position", None)
+        if pos is None or getattr(self, "_native_open_trade", None) is None:
+            return
+        sl = getattr(pos, "current_sl", None)
+        if sl and self._quote_rejects_stop(
+            getattr(pos, "direction", None), float(sl), tick,
+        ):
+            self._pending_intrabar_stop_exit = {
+                "stop": float(sl),
+                "ts_event": int(tick.ts_event),
+            }
+            return
+        self._submit_protective_orders(
+            pending["fill"], intended_qty=pending["intended_qty"],
+        )
+
+    def _quote_rejects_stop(self, direction, stop: float, quote) -> bool:
+        if quote is None or direction not in ("LONG", "SHORT"):
+            return False
+        try:
+            bid = float(quote.bid_price)
+            ask = float(quote.ask_price)
+        except Exception:
+            return False
+        if direction == "LONG":
+            return bid <= stop
+        return ask >= stop
+
+    @staticmethod
+    def _stop_passed(direction, stop, price: float) -> bool:
+        if stop is None or direction not in ("LONG", "SHORT"):
+            return False
+        stop_f = float(stop)
+        if direction == "LONG":
+            return price <= stop_f
+        return price >= stop_f
+
+    def _submit_intrabar_protective_orders(self, fill: dict, intended_qty) -> None:
+        pos = self._current_position
+        if pos is None:
+            return
+        sl = getattr(pos, "current_sl", None)
+        direction = getattr(pos, "direction", None)
+        fill_price = self._native_float(fill.get("price"))
+        if sl and self._stop_passed(direction, sl, fill_price):
+            self._pending_intrabar_protection = None
+            self._pending_intrabar_stop_exit = {
+                "stop": float(sl),
+                "ts_event": int(fill.get("ts_event", 0) or 0),
+            }
+            return
+        quote = None
+        cache = getattr(self, "cache", None)
+        if cache is not None and self._instrument_id is not None:
+            try:
+                quote = cache.quote_tick(self._instrument_id)
+            except Exception:
+                quote = None
+        if sl and self._quote_rejects_stop(direction, float(sl), quote):
+            self._pending_intrabar_protection = {
+                "fill": dict(fill),
+                "intended_qty": intended_qty,
+            }
+            return
+        self._submit_protective_orders(fill, intended_qty=intended_qty)
+
+    def _flush_pending_intrabar_protection(self, now_ms: float, price: float) -> None:
+        pending = getattr(self, "_pending_intrabar_protection", None)
+        if pending is None:
+            return
+        self._pending_intrabar_protection = None
+        pos = self._current_position
+        if pos is None or getattr(self, "_native_open_trade", None) is None:
+            return
+        sl = getattr(pos, "current_sl", None)
+        if sl and self._stop_passed(pos.direction, sl, price):
+            self._pending_intrabar_stop_exit = {
+                "stop": float(sl),
+                "ts_event": int(now_ms * 1_000_000),
+            }
+            return
+        self._submit_protective_orders(
+            pending["fill"], intended_qty=pending["intended_qty"],
+        )
+
+    def _flush_pending_intrabar_stop_exit(
+        self, now_ms: float, ts_event: int, price: float,
+    ) -> None:
+        pending = getattr(self, "_pending_intrabar_stop_exit", None)
+        if pending is None:
+            return
+        self._pending_intrabar_stop_exit = None
+        if not getattr(self._evaluation_config(), "is_intrabar", False):
+            return
+        if self._current_position is None or getattr(self, "_native_open_trade", None) is None:
+            return
+        if self._pending_native_exit is not None:
+            return
+        stop = pending.get("stop")
+        if self._has_venue_protection():
+            self._cancel_bracket_orders()
+        self._submit_native_exit(
+            ExitSignal("stop_loss", stop), price, now_ms,
+        )
 
     def on_data(self, data: Any) -> None:
         """S18-S21 snapshot-driven comparison for on_change depth strategies.
@@ -1500,6 +1637,21 @@ class YAMLSignalStrategy(Strategy):
                     f"{label} evaluation (evaluation.mode={mode}) requiere "
                     "native bracket exits (no compatible con --legacy-bar-exits) "
                     f"para la estrategia '{name}'."
+                )
+            exec_mode = getattr(self._config, "execution_mode", None)
+            bt_exec_mode = (
+                getattr(bt_cfg, "execution_mode", None) if bt_cfg is not None else None
+            )
+            if (
+                bt_cfg is None
+                or exec_mode != "nautilus_trade_fill"
+                or bt_exec_mode != "nautilus_trade_fill"
+            ):
+                raise ValueError(
+                    f"{label} evaluation (evaluation.mode={mode}) no soporta "
+                    f"execution_mode={exec_mode!r} para la estrategia '{name}': "
+                    "es Replay Nautilus únicamente con "
+                    "--execution-mode nautilus_trade_fill."
                 )
         self._evaluation_scope_validated = True
 
@@ -2975,13 +3127,15 @@ class YAMLSignalStrategy(Strategy):
             return self._submit_limit_entry(sig, side, qty, limit_px, execution.entry_timeout_seconds,
                                             exit_config, market_modes)
 
-        if getattr(self, "_in_snapshot_evaluation", False):
-            # S20: a MARKET entry evaluated on a snapshot must fill on a later
-            # trade, never against a book/tape the snapshot callback already
-            # observed. Defer the venue submission to the next trade tick;
-            # validations above ran at snapshot time. The evaluation consumes
-            # its signal/change as accepted and the flush refunds them if the
-            # deferred submission is refused (S14 submit consumes the change).
+        if getattr(self, "_in_snapshot_evaluation", False) or getattr(
+            self, "_in_intrabar_trade_evaluation", False
+        ):
+            # S20/S24: a MARKET entry evaluated on a snapshot or on an intrabar
+            # trade must fill on a later trade, never against the trade/tape
+            # that produced the decision. Defer the venue submission to the
+            # next trade tick; validations above ran at decision time. The
+            # evaluation consumes its signal/change as accepted and the flush
+            # refunds them if the deferred submission is refused.
             self._deferred_native_entry = {"sig": sig, "side": side, "qty": qty}
             self._native_entry_submit_outcome = "deferred"
             return True
@@ -3013,6 +3167,15 @@ class YAMLSignalStrategy(Strategy):
         ):
             _refuse()
             return
+        if getattr(self._evaluation_config(), "is_on_change", False):
+            holds = getattr(self, "_on_change_depth_holds", None) or {}
+            if holds:
+                watched = self._on_change_strategy_watched_keys_map().get(
+                    sig.strategy_name, frozenset(),
+                )
+                if watched & set(holds):
+                    _refuse()
+                    return
         if self._submit_native_market_entry(
             sig, deferred["side"], deferred["qty"],
         ):
@@ -3902,6 +4065,8 @@ class YAMLSignalStrategy(Strategy):
             sl_qty = self._safe_native_quantity(full_qty)
             if sl_qty is not None and not (grow and self._grow_protective_leg(self._bracket_sl_id, sl_qty)):
                 self._submit_bracket_sl(exit_side, sl_qty, inst.make_price(float(sl_level)))
+            if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
+                return
 
         if (self._native_open_trade or {}).get("limit_entry") and (
             (self._pending_native_exit or {}).get("source") == "limit_full_exit"
@@ -4835,7 +5000,10 @@ class YAMLSignalStrategy(Strategy):
                     fill["ts_event"] // 1_000_000,
                 )
             elif getattr(self, "_native_bracket_exits", False) and self._sim is None:
-                self._submit_protective_orders(fill, intended_qty=_intended_qty)
+                if getattr(self._evaluation_config(), "is_intrabar", False):
+                    self._submit_intrabar_protective_orders(fill, _intended_qty)
+                else:
+                    self._submit_protective_orders(fill, intended_qty=_intended_qty)
             elif self._legacy_post_only_tp(self._current_position):
                 self._submit_protective_orders(fill)
         elif limit_entry is not None or self._is_native_entry_partial_fill(fill):
@@ -5988,8 +6156,8 @@ class YAMLSignalStrategy(Strategy):
             return
         trade = getattr(self, "_native_open_trade", None)
         if (
-            trade and trade.get("limit_entry") and client_order_id is not None
-            and client_order_id == self._bracket_sl_id
+            trade and getattr(event, "client_order_id", None) is not None
+            and event.client_order_id == self._bracket_sl_id
             and self._current_position is not None
             and (
                 "was in the market" in str(reason)
@@ -5998,13 +6166,31 @@ class YAMLSignalStrategy(Strategy):
                 or re.search(r"\bcode['\"]?\s*[:=]\s*(['\"]?)-2021\1(?=\s*[,}\])]|$)", str(reason))
             )
         ):
-            # The stop has already been breached: exit reduce-only at the
-            # market instead of leaving the confirmed fill unprotected.
-            self._limit_pending_bracket_totals.pop(client_order_id, None)
-            self._bracket_sl_id = None
-            stop = self._current_position.current_sl
-            self._submit_native_exit(ExitSignal("stop_loss", stop), stop, event.ts_event // 1_000_000)
-            return
+            if trade.get("limit_entry"):
+                # The stop has already been breached: exit reduce-only at the
+                # market instead of leaving the confirmed fill unprotected.
+                self._limit_pending_bracket_totals.pop(client_order_id, None)
+                self._bracket_sl_id = None
+                stop = self._current_position.current_sl
+                self._submit_native_exit(ExitSignal("stop_loss", stop), stop, event.ts_event // 1_000_000)
+                return
+            if (
+                getattr(self._evaluation_config(), "is_intrabar", False)
+                and self._sim is None and not trade.get("limit_entry")
+            ):
+                # S26: market already passed the stop. Close at market on the
+                # next trade, booked as stop_loss, never leave it unprotected.
+                self._limit_pending_bracket_totals.pop(client_order_id, None)
+                self._bracket_sl_id = None
+                stop = self._current_position.current_sl
+                self._pending_intrabar_protection = None
+                self._pending_intrabar_stop_exit = {
+                    "stop": float(stop) if stop is not None else None,
+                    "ts_event": getattr(event, "ts_event", 0),
+                }
+                if self._has_venue_protection():
+                    self._cancel_bracket_orders()
+                return
         self._handle_exit_rejection("rejected", reason, client_order_id=client_order_id)
 
     def on_order_denied(self, event: Any) -> None:

@@ -197,7 +197,10 @@ evaluation:
   skipped. `now_ms` is that trade's timestamp and the evaluation/entry price is
   that trade's price (not `ohlcv_close`). The 5m `on_bar` keeps all its other
   work (exits, trailing, funding, liquidation halt, bar diagnostics) but does not
-  call entry evaluation.
+  call entry evaluation. In `interval` (and `on_change`), a MARKET entry decided
+  on a trade is sent on a later trade — never filled against the trade that
+  produced the decision — while the evaluation price stays the triggering
+  trade's price (S24).
 - **Change-driven semantics (`mode: on_change`):** takes no other key (no
   `interval_seconds`). The watched set is every registry key the strategy's
   entry conditions read — required and optional conditions, every loaded
@@ -231,6 +234,24 @@ evaluation:
   even if the venue later rejects or cancels it. A condition on a key that changes
   continuously (for example a VWAP refreshed every 250 ms) makes `on_change`
   evaluate at that key's refresh rate.
+- **No fill on the deciding trade (S24); deferred re-check (S25):** in
+  `interval` and `on_change`, a MARKET entry decided on a trade or on a snapshot
+  is sent on a later trade and never fills against the trade/snapshot that
+  produced the decision; the decision's price and timestamp remain those of the
+  deciding event. Before a deferred entry is sent it is re-checked: besides the
+  existing entry guards, it is refused while any depth key watched by that
+  strategy is held by an S21 gap. The refusal leaves no position, signal,
+  cooldown or daily count, and in `on_change` the change stays pending and is
+  retried once the held key is released.
+- **No position without protection (S26):** in `interval` and `on_change`, after
+  an entry fills the venue must accept its native stop, or the position is
+  closed at market on the next possible trade and booked as a `stop_loss` exit.
+  A stop is not rejected merely because the venue still holds the quote from
+  before the trade that filled the entry: intrabar protection is submitted after
+  the fill trade's paired quote, and if the market has already passed the stop at
+  fill the position closes at market on the next possible trade instead of being
+  left open without a stop. This path is scoped to `interval`/`on_change`;
+  default/bar-close, maker and live paths are unchanged.
 - **Depth snapshot events (S18–S22):** when the watched set contains keys
   published by a Module 3.2 depth actor, `on_change` also runs the same
   comparison when a book snapshot arrives: `RawL2Snapshot` for raw-L2 actors
@@ -266,7 +287,10 @@ evaluation:
   evaluated from a snapshot is submitted on the next trade tick and fills there;
   entry-bar clipping still starts at that fill. Stop, target, quantity and
   minimum notional are taken from the snapshot decision and are not recomputed
-  on the next trade, so a price jump can open beyond a tight stop or target.
+  on the next trade, so a price jump can open beyond a tight stop or target; if
+  the next trade is already past the decision-time stop, the position is closed
+  at market on the following possible trade and booked as `stop_loss` (S26),
+  never left open without a stop.
   The signal window is checked with the snapshot's own timestamp first and
   again on the submitting trade. With a nonzero venue latency setting, latency
   counts from the trade tick that submits the deferred order, not from the
@@ -304,7 +328,10 @@ evaluation:
     intrabar evaluation. `compat_fixed_slippage` and `nautilus_l2_fill` are
     rejected (CLI exit 2; the L2 coordinator raises a named scope error) before
     any engine is created. Parallel Cribado rejects the whole batch before
-    starting workers or opening any cache.
+    starting workers or opening any cache. The strategy itself raises the same
+    scope error before any evaluation when its `execution_mode` is not
+    `nautilus_trade_fill` or its `backtest_config` is missing, so non-CLI callers
+    cannot run intrabar strategies on another fill model (S27).
 - **Entry-bar clipping (S10):** on the 5m close of the entry bar, bar-level
   exit computations — trailing, the ExitManager's price-level checks (SL/TP and
   related price levels), MTM extremes, and the liquidation check — use only

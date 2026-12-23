@@ -151,11 +151,18 @@ def _make_wired_strategy(tmp_path: Path, name: str = "interval_probe", *, evalua
     from nautilus_trader.model.identifiers import InstrumentId
 
     _write_yaml(tmp_path, name, evaluation=evaluation, extra=extra)
+    from backend_nautilus.backtest.config import BacktestConfig
     adapter = RegistryAdapter()
     config = YAMLSignalStrategyConfig(
         strategies_dir=str(tmp_path),
         registry=adapter,
         backtest_mode="precise",
+        backtest_config=BacktestConfig(
+            strategy_file=str(tmp_path),
+            strategy_name=name,
+            native_bracket_exits=True,
+        ),
+        execution_mode="nautilus_trade_fill",
     )
     strat = YAMLSignalStrategy(config)
     strat._bridge = RegistryBridge(adapter, mode="precise")
@@ -935,6 +942,7 @@ def _run_s10_wick_engine(tmp_path: Path, *, pre_wick: bool = False, post_wick: b
     if pre_wick:
         tick_specs.append((bar_start_ms + 1_000, 68200.0))
     tick_specs.append((entry_ms, 68000.0))
+    tick_specs.append((entry_ms + 500, 68000.0))
     if post_wick:
         tick_specs.append((bar_start_ms + 3_000, 68200.0))
     tick_specs.extend([
@@ -1451,3 +1459,232 @@ def test_interval_strategy_scope_error_messages_preserve_07fa798c_text(tmp_path)
         "bracket exits (no compatible con --legacy-bar-exits) para la "
         "estrategia 'interval_legacy_scope'."
     )
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Judgment Day round 1 — S24, S26, S27 (interval, real BacktestEngine, quotes)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _paired_interval_tick(ts_ms: int, price: float, side, instrument):
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.identifiers import InstrumentId, TradeId
+    from nautilus_trader.model.objects import Price, Quantity
+
+    ts_ns = ts_ms * 1_000_000
+    return TradeTick(
+        instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+        price=instrument.make_price(price),
+        size=Quantity.from_str("0.001"),
+        aggressor_side=side,
+        trade_id=TradeId(str(ts_ms)),
+        ts_event=ts_ns,
+        ts_init=ts_ns,
+    )
+
+
+def _run_paired_interval_engine(tmp_path: Path, name: str, tick_specs):
+    from decimal import Decimal
+    from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+    from nautilus_trader.common.actor import Actor
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
+    from nautilus_trader.model.identifiers import TraderId, Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.data.catalog_helpers import make_instrument, quotes_from_trade_ticks
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
+
+    _write_yaml(
+        tmp_path,
+        name,
+        evaluation={"mode": "interval", "interval_seconds": 1},
+        extra={
+            "cooldown_seconds": 300,
+            "required_conditions": [{
+                "module": "general", "indicator": "entry_ready",
+                "operator": "==", "value": True, "description": "entry gate",
+            }],
+            "stop_loss": {"type": "fixed_pct", "value": 0.5},
+            "take_profit": {"type": "rr_ratio", "value": 2.0},
+            "position_size": {"sizing_mode": "fixed_usd", "fixed_usd_amount": 1000.0},
+            "exit_config": {
+                "trailing": {"enabled": False},
+                "tp1_close_pct": 100,
+                "context_invalidation": False,
+                "max_hold_seconds": 0,
+            },
+        },
+    )
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+    registry = RegistryAdapter()
+    config = BacktestConfig(
+        strategy_file=str(tmp_path),
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+        initial_capital=100_000.0,
+        leverage=5,
+        native_bracket_exits=True,
+        liquidation_halt_enabled=False,
+        funding_settlement_enabled=False,
+    )
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(tmp_path),
+        registry=registry,
+        backtest_mode="precise",
+        backtest_config=config,
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+    ))
+
+    class _Publisher(Actor):
+        def on_start(self):
+            self.subscribe_trade_ticks(instrument.id)
+
+        def on_trade_tick(self, tick):
+            registry.set("ohlcv_close", float(tick.price))
+            offset_ms = int(tick.ts_event // 1_000_000) - _BASE_MS
+            registry.set("entry_ready", offset_ms >= 1_000)
+
+    engine = BacktestEngine(BacktestEngineConfig(
+        trader_id=TraderId(f"S26-{name[:12]}"),
+        logging=LoggingConfig(bypass_logging=True),
+    ))
+    add_fidelity_venue(
+        engine,
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(100_000.0, USDT)],
+        default_leverage=Decimal("5"),
+    )
+    engine.add_instrument(instrument)
+    engine.add_actor(_Publisher())
+    engine.add_strategy(strat)
+
+    sides = {"BUYER": AggressorSide.BUYER, "SELLER": AggressorSide.SELLER}
+    ticks = [
+        _paired_interval_tick(_BASE_MS + offset, price, sides[side], instrument)
+        for offset, price, side in tick_specs
+    ]
+    quotes = quotes_from_trade_ticks(ticks, instrument)
+    engine.add_data([ev for pair in zip(ticks, quotes) for ev in pair], sort=False)
+    engine.sort_data()
+    engine.run(streaming=True)
+    return engine, strat
+
+
+def test_s24_trade_triggered_interval_entry_fills_on_later_trade(tmp_path):
+    engine, strat = _run_paired_interval_engine(
+        tmp_path,
+        "s24_interval_fill_probe",
+        [
+            (0, 50000.0, "BUYER"),
+            (1_000, 50500.0, "BUYER"),
+            (2_000, 50600.0, "BUYER"),
+            (3_000, 50200.0, "SELLER"),
+        ],
+    )
+    try:
+        assert len(strat.signals) == 1
+        assert strat.signals[0].timestamp == _BASE_MS + 1_000
+        assert strat.signals[0].price == pytest.approx(50500.0)
+        from nautilus_trader.model.events import OrderFilled
+        entry_ids = {
+            o.client_order_id for o in engine.cache.orders()
+            if any(str(tag) == "RTB-LEG:entry" for tag in o.tags)
+        }
+        fills = [
+            e for o in engine.cache.orders() if o.client_order_id in entry_ids
+            for e in o.events if isinstance(e, OrderFilled)
+        ]
+        assert fills
+        assert {int(f.ts_event // 1_000_000) for f in fills} == {_BASE_MS + 2_000}
+        assert min(float(f.last_px) for f in fills) == pytest.approx(50600.0)
+    finally:
+        engine.dispose()
+
+
+def test_s26_trade_triggered_interval_stop_accepted_after_later_trade_fill(tmp_path):
+    engine, strat = _run_paired_interval_engine(
+        tmp_path,
+        "s26_interval_protected_probe",
+        [
+            (0, 50000.0, "BUYER"),
+            (1_000, 50500.0, "BUYER"),
+            (2_000, 50600.0, "BUYER"),
+            (3_000, 50200.0, "SELLER"),
+            (4_000, 50100.0, "SELLER"),
+        ],
+    )
+    try:
+        closed = [
+            trade for trade in strat.native_trade_history
+            if trade.get("status") == "CLOSED"
+        ]
+        assert closed, strat.native_trade_history
+        assert closed[-1]["exit_reason"] == "stop_loss"
+        assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
+    finally:
+        engine.dispose()
+
+
+def test_s27_strategy_rejects_interval_without_nautilus_trade_fill(tmp_path):
+    from decimal import Decimal
+    from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
+    from nautilus_trader.model.identifiers import TraderId, Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
+
+    _write_yaml(tmp_path, "s27_interval_compat_probe",
+                evaluation={"mode": "interval", "interval_seconds": 1})
+    compat = BacktestConfig(
+        strategy_file=str(tmp_path),
+        strategy_name="s27_interval_compat_probe",
+        execution_mode="compat_fixed_slippage",
+        native_bracket_exits=True,
+    )
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(tmp_path),
+        registry=RegistryAdapter(),
+        backtest_config=compat,
+        strategy_name="s27_interval_compat_probe",
+        execution_mode="compat_fixed_slippage",
+    ))
+    instrument = make_instrument()
+    engine = BacktestEngine(BacktestEngineConfig(
+        trader_id=TraderId("S27-INT-001"),
+        logging=LoggingConfig(bypass_logging=True),
+    ))
+    add_fidelity_venue(
+        engine,
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(100_000.0, USDT)],
+        default_leverage=Decimal("5"),
+    )
+    engine.add_instrument(instrument)
+    engine.add_strategy(strat)
+    engine.add_data(
+        [_paired_interval_tick(_BASE_MS + 1_000, 50500.0, AggressorSide.BUYER, instrument)],
+        sort=False,
+    )
+    engine.sort_data()
+    try:
+        with pytest.raises(ValueError, match="nautilus_trade_fill"):
+            engine.run(streaming=True)
+        assert strat._sim is None
+        assert strat.signals == []
+    finally:
+        engine.dispose()

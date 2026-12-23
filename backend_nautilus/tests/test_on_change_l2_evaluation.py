@@ -1092,6 +1092,11 @@ def test_s20_deferred_entry_guard_active_before_flush_stays_pending(tmp_path):
         ])
         assert len(strategy.signals) == 1
         assert strategy.signals[0].timestamp == BASE_MS + 4_000
+        assert strategy._deferred_native_entry is not None  # S24: later trade
+        engine.clear_data()
+        _feed_events(engine, [
+            ("trade", _trade(instrument, 5_000, 50000.0)),
+        ])
         assert len(_entry_orders(engine)) == 1
     finally:
         engine.dispose()
@@ -1676,5 +1681,133 @@ def test_s21_gap_holds_only_depth_watching_strategy_while_other_evaluates(tmp_pa
         assert "s21_gate_only_probe" in evaluated
         assert "s21_depth_gate_probe" in strategy._on_change_pending
         assert [sig.strategy_name for sig in strategy.signals] == ["s21_gate_only_probe"]
+    finally:
+        engine.dispose()
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Judgment Day round 1 — S25 depth hold on deferred entry; S26 deferred
+# snapshot stop when the next trade jumps below the decision-time stop.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _trade_with_side(instrument, ts_ms: int, price: float, side) -> TradeTick:
+    ts_ns = (BASE_MS + ts_ms) * 1_000_000
+    return TradeTick(
+        instrument_id=instrument.id,
+        price=instrument.make_price(price),
+        size=Quantity.from_str("0.001"),
+        aggressor_side=side,
+        trade_id=TradeId(f"{ts_ms}-{price}"),
+        ts_event=ts_ns,
+        ts_init=ts_ns,
+    )
+
+
+def test_s25_deferred_entry_refused_while_depth_key_held_and_change_stays_pending(tmp_path):
+    clean = [(50100.0 + i, 1.0) for i in range(10)]
+    bids = [(float(p), 1.0) for p in range(50090, 50100)]
+    name = "s25_deferred_depth_hold_probe"
+    engine, strategy, _registry, instrument = _make_engine(
+        tmp_path,
+        name,
+        conditions=[_condition("layering_static_ask", "==", False)],
+        actor_factories=(
+            lambda registry, iid: LayeringActor(registry=registry, instrument_id=iid),
+        ),
+        ohlcv_close=50000.0,
+    )
+    try:
+        _feed_events(engine, [
+            ("trade", _trade(instrument, 500, 50000.0)),
+            ("raw", _raw_book(instrument, 1_000, bids=bids, asks=clean)),
+            ("raw", _raw_book(instrument, 1_500, bids=bids, asks=clean, gap=True)),
+        ])
+        assert len(strategy.signals) == 1
+        assert strategy._deferred_native_entry is not None
+        assert strategy._on_change_depth_holds
+        engine.clear_data()
+        _feed_events(engine, [
+            ("trade", _trade(instrument, 2_000, 50000.0)),
+        ])
+        assert strategy.signals == []
+        assert strategy._deferred_native_entry is None
+        assert strategy._native_open_trade is None
+        assert _entry_orders(engine) == []
+        assert strategy._daily_count.get(name, 0) == 0
+        assert name in strategy._on_change_pending
+
+        engine.clear_data()
+        _feed_events(engine, [
+            ("raw", _raw_book(instrument, 3_000, bids=bids, asks=clean)),
+            ("trade", _trade(instrument, 4_000, 50000.0)),
+        ])
+        assert len(strategy.signals) == 1
+        assert len(_entry_orders(engine)) == 1
+        assert name not in strategy._on_change_pending
+    finally:
+        engine.dispose()
+
+
+def test_s26_deferred_snapshot_entry_past_stop_closes_at_market_next_trade(tmp_path):
+    from nautilus_trader.model.data import CustomData, DataType
+    from nautilus_trader.model.enums import AggressorSide
+    from nautilus_trader.model.identifiers import ClientId
+
+    from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
+    from backend_nautilus.data.depth_data import RawL2Snapshot
+
+    name = "s26_snapshot_stop_probe"
+    engine, strategy, _registry, instrument = _make_engine(
+        tmp_path,
+        name,
+        actor_factories=(
+            lambda registry, iid: _SnapshotPublisher(
+                registry, iid, key="layering_signal", value="BULLISH",
+            ),
+        ),
+        ohlcv_close=50000.0,
+    )
+    try:
+        ticks = [
+            _trade_with_side(instrument, 500, 50000.0, AggressorSide.BUYER),
+            _trade_with_side(instrument, 1_000, 50500.0, AggressorSide.BUYER),
+            _trade_with_side(instrument, 2_000, 50200.0, AggressorSide.SELLER),
+            _trade_with_side(instrument, 3_000, 50100.0, AggressorSide.SELLER),
+        ]
+        quotes = quotes_from_trade_ticks(ticks, instrument)
+        events = [
+            ticks[0], quotes[0],
+            ticks[1], quotes[1],
+            CustomData(DataType(RawL2Snapshot), _raw_book(instrument, 1_000)),
+            ticks[2], quotes[2],
+            ticks[3], quotes[3],
+        ]
+        for event in events:
+            if isinstance(event, CustomData):
+                engine.add_data(
+                    [event], client_id=ClientId("BINANCE"), sort=False,
+                )
+            else:
+                engine.add_data([event], sort=False)
+        engine.sort_data()
+        engine.run(streaming=True)
+        assert len(strategy.signals) == 1
+        assert strategy.signals[0].timestamp == BASE_MS + 1_000
+        closed = [
+            trade for trade in strategy.native_trade_history
+            if trade.get("status") == "CLOSED"
+        ]
+        assert closed, strategy.native_trade_history
+        assert len(closed) == 1
+        assert closed[0]["exit_reason"] == "stop_loss"
+        assert int(closed[0]["exit_time"] // 1_000_000) == BASE_MS + 3_000
+        assert all(t.get("status") != "OPEN" for t in strategy.native_trade_history)
+        rejected = [
+            o for o in engine.cache.orders()
+            if o.tags and any(str(tag) == "RTB-LEG:stop_loss" for tag in o.tags)
+            and o.status.name == "REJECTED"
+        ]
+        assert rejected == []
     finally:
         engine.dispose()
