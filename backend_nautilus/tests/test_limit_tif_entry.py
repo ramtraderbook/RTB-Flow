@@ -786,7 +786,7 @@ class TestLimitTifScope:
         )
         monkeypatch.setattr(sys, "argv", [
             "run_live_nautilus.py", "--strategy", name,
-            "--strategies-dir", str(tmp_path),
+            "--strategies-dir", str(tmp_path), "--real", "--session-id", "mainnet-tif-msg",
         ])
         with pytest.raises(SystemExit) as exc:
             live_runner.main()
@@ -795,7 +795,7 @@ class TestLimitTifScope:
         combined = captured.out + captured.err
         assert name in combined
         assert entry_order in combined
-        assert "live" in combined.lower()
+        assert "mainnet" in combined.lower()
 
     @pytest.mark.parametrize("execution_mode", ["compat_fixed_slippage", "nautilus_l2_fill"])
     @pytest.mark.parametrize("entry_order", ["limit_fok", "limit_ioc"])

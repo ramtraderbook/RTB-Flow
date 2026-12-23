@@ -259,6 +259,40 @@ class NodeSupervisor:
 
     # ── Command construction ──────────────────────────────────────────────────
 
+    def _mainnet_requested(self) -> bool:
+        return any(
+            arg in ("--real", "--mainnet-exec") or arg.startswith("--mainnet-exec=")
+            for arg in self.spec.extra_args
+        )
+
+    def _strategies_dir_for_validation(self) -> str:
+        args = self.spec.extra_args
+        for idx, arg in enumerate(args):
+            if arg == "--strategies-dir" and idx + 1 < len(args):
+                value = args[idx + 1]
+            elif arg.startswith("--strategies-dir="):
+                value = arg.split("=", 1)[1]
+            else:
+                continue
+            return value if os.path.isabs(value) else os.path.join(self._project_root, value)
+        return os.path.join(self._project_root, "backend", "signals", "strategies")
+
+    def _validate_mainnet_strategy_scope(self) -> None:
+        if not self._mainnet_requested():
+            return
+        from backend_nautilus.live.live_scope import mainnet_unsupported_reason
+        from backend_nautilus.signals.strategy_loader import load_strategies
+
+        strategies = load_strategies(
+            self._strategies_dir_for_validation(),
+            strategy_name=self.spec.strategy, strict=True,
+        )
+        reason = mainnet_unsupported_reason(strategies)
+        if reason:
+            raise ValueError(
+                f"[{self.spec.name}] mainnet launch refused before spawn: {reason}"
+            )
+
     def _build_cmd(self) -> list[str]:
         """Build the command to spawn the node.
 
@@ -267,6 +301,7 @@ class NodeSupervisor:
         ``extra_args``.  The child process always uses the default
         ``nautilus_trade_fill`` path.
         """
+        self._validate_mainnet_strategy_scope()
         cmd: list[str] = [
             self.spec.venv_python,
             os.path.join(self._project_root, "scripts", "run_live_nautilus.py"),

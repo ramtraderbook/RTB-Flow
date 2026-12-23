@@ -561,7 +561,7 @@ class TestS6ScopeLimits:
         assert "interval_batch_probe" in msg
         assert "interval" in msg.lower()
 
-    def test_live_launcher_rejects_interval_with_exit_2(self, tmp_path, monkeypatch):
+    def test_live_launcher_rejects_interval_with_exit_2(self, tmp_path, monkeypatch, capsys):
         _write_yaml(tmp_path, "live_interval_probe",
                     evaluation={"mode": "interval", "interval_seconds": 5})
         import scripts.run_live_nautilus as live_runner
@@ -574,11 +574,14 @@ class TestS6ScopeLimits:
         monkeypatch.setattr(
             sys, "argv",
             ["run_live_nautilus.py", "--strategy", "live_interval_probe",
-             "--strategies-dir", str(tmp_path)],
+             "--strategies-dir", str(tmp_path), "--real", "--session-id", "mainnet-int-1"],
         )
         with pytest.raises(SystemExit) as excinfo:
             live_runner.main()
         assert excinfo.value.code == 2
+        err = capsys.readouterr().err
+        assert "live_interval_probe" in err
+        assert "MAINNET" in err
 
     def test_replay_runner_rejects_interval_with_legacy_bar_exits(self, tmp_path, monkeypatch, capsys):
         _write_yaml(tmp_path, "legacy_interval_probe",
@@ -1408,7 +1411,7 @@ def test_interval_rejection_messages_preserve_07fa798c_text(tmp_path, monkeypatc
         "evaluation.mode=interval."
     ) in maker_out
 
-    # Live launcher exact message.
+    # Live launcher: mainnet refuses interval before any network/node work.
     monkeypatch.setattr(live_runner, "_load_dotenv", lambda root: None)
     monkeypatch.setattr(
         live_runner, "_check_live_feed_coverage",
@@ -1417,16 +1420,17 @@ def test_interval_rejection_messages_preserve_07fa798c_text(tmp_path, monkeypatc
     monkeypatch.setattr(sys, "argv", [
         "run_live_nautilus.py", "--strategy", name,
         "--strategies-dir", str(tmp_path),
+        "--real", "--session-id", "mainnet-msg-1",
     ])
     with pytest.raises(SystemExit) as exc:
         live_runner.main()
     assert exc.value.code == 2
     live_err = capsys.readouterr().err.strip()
     assert live_err == (
-        "ERROR: interval evaluation mode cannot run live: "
-        "'interval_msg_probe' (interval_seconds=5). Intrabar interval evaluation "
-        "is fresh Replay Nautilus (backtest) only; use evaluation.mode=bar_close "
-        "or omit evaluation."
+        "ERROR: intrabar evaluation (evaluation.mode=interval/on_change) is not "
+        "supported on MAINNET (--real/--mainnet-exec): 'interval_msg_probe' "
+        "(evaluation.mode=interval, interval_seconds=5). interval/on_change run "
+        "in paper and testnet only; use evaluation.mode=bar_close or omit evaluation."
     )
 
     # Cribado single and batch exact messages.
@@ -1491,14 +1495,18 @@ def test_interval_strategy_scope_error_messages_preserve_07fa798c_text(tmp_path)
         evaluation={"mode": "interval", "interval_seconds": 5},
     )
     live._config.live_mode = True
+    live._native_bracket_exits = False
     live._bridge._adapter.set("ohlcv_close", 50000.0)
     with pytest.raises(ValueError) as excinfo:
         live.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
     assert str(excinfo.value) == (
-        "Interval evaluation (evaluation.mode=interval) no está soportada en "
-        "live para la estrategia 'interval_live_scope': es backtest/Replay "
-        "Nautilus únicamente."
+        "Interval evaluation (evaluation.mode=interval) requiere native bracket "
+        "exits en live para la estrategia 'interval_live_scope': las salidas por "
+        "vela no existen dentro de la barra (paper/testnet usan native brackets)."
     )
+    live._native_bracket_exits = True
+    live._validate_evaluation_scope(live._evaluation_config())
+    assert live._evaluation_scope_validated is True
 
     legacy = _make_wired_strategy(
         tmp_path, "interval_legacy_scope",

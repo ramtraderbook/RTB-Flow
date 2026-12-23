@@ -1,0 +1,85 @@
+"""Shared live-lane scope policy for intrabar evaluation and taker limit entries.
+
+Kept free of nautilus_trader imports so CLI, API and the system-Python trading
+supervisor can all apply the same fail-closed mainnet refusal before any node
+or network work.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+INTRABAR_MODES = ("interval", "on_change")
+LIMIT_TIF_ORDERS = ("limit_fok", "limit_ioc")
+
+
+def _strategies(values: Any) -> list[Any]:
+    if values is None:
+        return []
+    strategies = getattr(values, "strategies", None)
+    if strategies is not None:
+        return list(strategies.values()) if hasattr(strategies, "values") else list(strategies)
+    if isinstance(values, dict):
+        return list(values.values())
+    return list(values)
+
+
+def uses_intrabar_evaluation(strategy: Any) -> bool:
+    return getattr(getattr(strategy, "evaluation", None), "mode", "bar_close") in INTRABAR_MODES
+
+
+def uses_limit_tif_entry(strategy: Any) -> bool:
+    execution = getattr(strategy, "execution", None)
+    entry_order = getattr(execution, "entry_order", None)
+    if entry_order in LIMIT_TIF_ORDERS:
+        return True
+    return bool(getattr(execution, "uses_limit_tif_entry", False))
+
+
+def requires_intrabar_native_brackets(loaded_or_strategies: Any) -> bool:
+    """True when any strategy in the run uses interval/on_change evaluation."""
+    return any(uses_intrabar_evaluation(s) for s in _strategies(loaded_or_strategies))
+
+
+def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
+    """Return a clear mainnet refusal for intrabar modes / FOK-IOC entries."""
+    strategies = _strategies(loaded_or_strategies)
+    intrabar = []
+    for strategy in strategies:
+        evaluation = getattr(strategy, "evaluation", None)
+        mode = getattr(evaluation, "mode", "bar_close")
+        if mode in INTRABAR_MODES:
+            name = getattr(strategy, "name", "?")
+            detail = f"'{name}' (evaluation.mode={mode}"
+            if mode == "interval":
+                detail += f", interval_seconds={getattr(evaluation, 'interval_seconds', None)}"
+            detail += ")"
+            intrabar.append(detail)
+    tif = []
+    for strategy in strategies:
+        execution = getattr(strategy, "execution", None)
+        order = getattr(execution, "entry_order", None)
+        if uses_limit_tif_entry(strategy):
+            name = getattr(strategy, "name", "?")
+            detail = f"'{name}' (execution.entry_order={order or 'limit_tif'}"
+            detail += ")"
+            tif.append(detail)
+    problems = []
+    if intrabar:
+        problems.append(
+            "intrabar evaluation (evaluation.mode=interval/on_change) is not "
+            "supported on MAINNET (--real/--mainnet-exec): "
+            + ", ".join(intrabar)
+            + ". interval/on_change run in paper and testnet only; use "
+            "evaluation.mode=bar_close or omit evaluation."
+        )
+    if tif:
+        problems.append(
+            "taker LIMIT FOK/IOC entries (execution.entry_order=limit_fok/limit_ioc) "
+            "are not supported on MAINNET (--real/--mainnet-exec): "
+            + ", ".join(tif)
+            + ". limit_fok/limit_ioc run in paper and testnet only; use "
+            "execution.entry_order=market."
+        )
+    if not problems:
+        return None
+    return " | ".join(problems)

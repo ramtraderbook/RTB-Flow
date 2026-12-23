@@ -690,6 +690,25 @@ class YAMLSignalStrategy(Strategy):
         self.liquidation_flatten_failed = 0
         self._native_liquidated_position_id = None
 
+    def _needs_quote_subscription(self) -> bool:
+        """Whether the strategy needs quote ticks subscribed.
+
+        Taker LIMIT FOK/IOC entries need quotes in replay (paired feed) and
+        live.  Live intrabar runs also subscribe to the real quote stream so
+        the Sandbox/venue has a real best bid/ask for stops/targets.  Bar-close
+        live strategies and backtest intrabar market runs keep no quote
+        subscription (byte-identical legacy feed).
+        """
+        strategies = (getattr(self, "_strategies", {}) or {}).values()
+        if any(
+            getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+            for strategy in strategies
+        ):
+            return True
+        if not getattr(getattr(self, "_config", None), "live_mode", False):
+            return False
+        return bool(getattr(self._evaluation_config(), "is_intrabar", False))
+
     def on_start(self) -> None:
         """Initialize all sub-components and subscribe to data."""
         cfg = self._config
@@ -820,11 +839,10 @@ class YAMLSignalStrategy(Strategy):
         self.subscribe_trade_ticks(self._instrument_id)
         # Taker LIMIT FOK/IOC entries are submitted on the paired quote tick so
         # Nautilus matches them against quote liquidity (not the previous trade's
-        # size). Other runs subscribe to nothing extra and keep byte-identical feeds.
-        if any(
-            getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
-            for strategy in (self._strategies or {}).values()
-        ):
+        # size). Live intrabar runs also subscribe to the real venue quote stream
+        # so the venue has a real best bid/ask. Other runs subscribe to nothing
+        # extra and keep byte-identical feeds.
+        if self._needs_quote_subscription():
             self.subscribe_quote_ticks(self._instrument_id)
 
         # S18-S21: on_change strategies watching depth keys also react to the
@@ -1373,6 +1391,14 @@ class YAMLSignalStrategy(Strategy):
                         "funding_quantity_after_exit": trade["funding_quantity_after_exit"]}
                        if "funding_quantity_before_exit" in trade else {}),
                     "entry_intended_price": trade.get("entry_intended_price"),
+                    **(
+                        {
+                            "entry_intended_time": trade.get("entry_intended_time"),
+                            "entry_submit_time": trade.get("entry_submit_time"),
+                            "entry_submit_price": trade.get("entry_submit_price"),
+                        }
+                        if self._is_intrabar_mode() else {}
+                    ),
                     "entry_fill_delta": self._native_price_delta(
                         trade.get("entry_price"), trade.get("entry_intended_price")
                     ),
@@ -1528,9 +1554,8 @@ class YAMLSignalStrategy(Strategy):
             return False
 
     def _s37_active(self) -> bool:
-        cfg = getattr(self, "_config", None)
-        if getattr(cfg, "live_mode", False):
-            return False
+        # S37 lifecycle guards apply to intrabar runs in backtest AND live;
+        # bar_close live keeps its historical byte-identical path (inactive).
         cached = getattr(self, "_evaluation_config_cache", None)
         if cached is not None:
             return bool(getattr(cached, "is_intrabar", False))
@@ -1876,12 +1901,14 @@ class YAMLSignalStrategy(Strategy):
         fill_price = self._native_float(fill.get("price"))
         if sl and self._intrabar_stop_passed(direction, sl, fill_price):
             self._schedule_intrabar_stop_exit(sl, int(fill.get("ts_event", 0) or 0))
+            self._flush_live_intrabar_stop_exit_now(int(fill.get("ts_event", 0) or 0), fill_price)
             return
         if sl:
             fill_qty = self._native_float(fill.get("quantity"))
             full_qty = intended_qty if (intended_qty is not None and intended_qty > 0) else fill_qty
             if full_qty <= 0 or self._safe_native_quantity(full_qty) is None:
                 self._schedule_intrabar_stop_exit(sl, int(fill.get("ts_event", 0) or 0))
+                self._flush_live_intrabar_stop_exit_now(int(fill.get("ts_event", 0) or 0), fill_price)
                 return
         self._submit_intrabar_protection_now({
             "fill": dict(fill),
@@ -1908,6 +1935,7 @@ class YAMLSignalStrategy(Strategy):
         # targets were touched (a price touch is not a fill).
         if sl and self._intrabar_stop_passed(direction, sl, price):
             self._schedule_intrabar_stop_exit(sl, int(now_ms * 1_000_000))
+            self._flush_live_intrabar_stop_exit_now(int(now_ms * 1_000_000), price)
             return
         if stage != "waiting":
             return
@@ -1990,6 +2018,10 @@ class YAMLSignalStrategy(Strategy):
                 "stop": float(self._stop_trigger_price(sl)) if sl is not None else None,
                 "ts_event": int(getattr(event, "ts_event", 0) or 0),
             }
+            self._flush_live_intrabar_stop_exit_now(
+                int(getattr(event, "ts_event", 0) or 0),
+                float(getattr(self, "_last_trade_price", None) or 0.0),
+            )
             return True
         self._pending_intrabar_protection = pending
         return True
@@ -2017,6 +2049,20 @@ class YAMLSignalStrategy(Strategy):
             # Refused/failed submission: keep scheduled for the next trade.
             return
         self._pending_intrabar_stop_exit = None
+
+    def _flush_live_intrabar_stop_exit_now(self, ts_event: int = 0, price: float = 0.0) -> None:
+        """Live: try the scheduled stop close immediately (never wait unprotected)."""
+        if not getattr(self._config, "live_mode", False):
+            return
+        pending = getattr(self, "_pending_intrabar_stop_exit", None)
+        if pending is None:
+            return
+        raw_ts = int(ts_event or 0) or int(getattr(self, "_last_trade_ts_ns", 0) or 0)
+        now_ms = raw_ts // 1_000_000 if raw_ts else float(getattr(self, "_last_eval_ms", 0.0) or 0.0)
+        fallback = price if price and price > 0 else getattr(self, "_last_trade_price", None)
+        if fallback is None or fallback <= 0:
+            fallback = self._native_float((self._native_open_trade or {}).get("entry_price")) or 0.0
+        self._flush_pending_intrabar_stop_exit(now_ms, raw_ts, float(fallback))
 
     def on_data(self, data: Any) -> None:
         """S18-S21 snapshot-driven comparison for on_change depth strategies.
@@ -2086,13 +2132,6 @@ class YAMLSignalStrategy(Strategy):
             )
             if getattr(execution, "uses_limit_tif_entry", False):
                 entry_order = getattr(execution, "entry_order", "?")
-                if getattr(self._config, "live_mode", False):
-                    raise ValueError(
-                        f"{label} evaluation (evaluation.mode={mode}) no soporta "
-                        f"execution.entry_order={entry_order} en live para la "
-                        f"estrategia '{name}': el soporte live llega en una tarea "
-                        "posterior; usá Replay Nautilus."
-                    )
                 if (
                     bt_cfg is None
                     or exec_mode != "nautilus_trade_fill"
@@ -2116,12 +2155,14 @@ class YAMLSignalStrategy(Strategy):
                     f"({', '.join(features)}). Usá entrada MARKET."
                 )
             if getattr(self._config, "live_mode", False):
-                raise ValueError(
-                    f"{label} evaluation (evaluation.mode={mode}) no está "
-                    f"soportada en live para la estrategia '{name}': es "
-                    "backtest/Replay Nautilus únicamente."
-                )
-            if (
+                if not getattr(self, "_native_bracket_exits", False):
+                    raise ValueError(
+                        f"{label} evaluation (evaluation.mode={mode}) requiere "
+                        "native bracket exits en live para la estrategia "
+                        f"'{name}': las salidas por vela no existen dentro de la "
+                        "barra (paper/testnet usan native brackets)."
+                    )
+            elif (
                 bt_cfg is not None
                 and not getattr(self, "_native_bracket_exits", True)
             ):
@@ -2157,6 +2198,13 @@ class YAMLSignalStrategy(Strategy):
             return False
         if getattr(self, "_liq_halt_fired_this_bar", False):
             return False
+        tracker = getattr(self, "_freshness_tracker", None)
+        if tracker is not None:
+            if tracker.is_in_warmup_cooldown(now_ms):
+                return False
+            has_stale, _ = tracker.has_critical_stale(now_ms)
+            if has_stale:
+                return False
         signal_start = getattr(self, "_signal_start_ms", None)
         signal_end = getattr(self, "_signal_end_ms", None)
         if signal_start is not None and ts_event <= signal_start * 1_000_000:
@@ -3506,6 +3554,8 @@ class YAMLSignalStrategy(Strategy):
             "signal_type": sig.type.value if hasattr(sig.type, "value") else str(sig.type),
             "intended_price": price,
             "intended_time": now_ms,
+            "submit_time": now_ms,
+            "submit_price": float(price),
             "convergence_score": sig.convergence_score,
             "market_mode": sig.market_mode,
             "macro_entry_decision": sig.macro_entry_decision,
@@ -3752,11 +3802,15 @@ class YAMLSignalStrategy(Strategy):
         if deferred is None:
             return
         is_limit_tif = deferred.get("entry_order") in ("limit_fok", "limit_ioc")
-        # Limit FOK/IOC entries are submitted on the quote tick (the paired quote
-        # before the later trade); market entries keep their existing trade-tick
-        # flush. Never consume the pending record on the wrong event type.
+        # Replay: LIMIT FOK/IOC entries are submitted on the quote tick (the
+        # paired quote before the later trade); market entries keep their
+        # trade-tick flush. Live has no paired quote: a FOK/IOC entry may also
+        # flush on the next trade so it never waits forever for a quote that
+        # does not arrive. Never consume the pending record on a wrong event.
+        live_mode = bool(getattr(self._config, "live_mode", False))
         if quotes_event != is_limit_tif:
-            return
+            if not (live_mode and is_limit_tif and not quotes_event):
+                return
         self._deferred_native_entry = None
         sig = deferred["sig"]
 
@@ -3786,9 +3840,45 @@ class YAMLSignalStrategy(Strategy):
                 if watched & set(holds):
                     _refuse()
                     return
+        # Live gate re-check at send time: the execution gate (kill switch /
+        # daily loss / caps) may have changed between the decision event and
+        # this deferred send. Gate is None in backtest, so replay is unchanged.
+        gate = getattr(self._config, "execution_gate", None)
+        pending_meta = getattr(self, "_pending_native_entry", None)
+        if gate is not None:
+            qty_meta = None
+            if isinstance(pending_meta, dict):
+                qty_meta = pending_meta.get("intended_quantity")
+            if qty_meta is None:
+                qty_meta = 0.0
+            try:
+                qty_meta = float(qty_meta)
+            except (TypeError, ValueError):
+                qty_meta = 0.0
+            gate_price = float(
+                (pending_meta or {}).get("limit_price", price)
+                if isinstance(pending_meta, dict) else price
+            )
+            notional = qty_meta * gate_price
+            leverage = int(getattr(
+                self._config.backtest_config
+                or type("_", (), {"leverage": 5})(),
+                "leverage", 5,
+            ))
+            if not gate.allow_entry(
+                symbol=INSTRUMENT_ID_STR,
+                notional_usdt=notional,
+                leverage=leverage,
+                current_equity=self._native_current_equity,
+            ):
+                _refuse()
+                return
         if not self._claim_deferred_entry_daily_slot(sig, now_ms):
             _refuse()
             return
+        if isinstance(pending_meta, dict):
+            pending_meta["submit_time"] = now_ms
+            pending_meta["submit_price"] = float(price)
         if is_limit_tif:
             submitted = self._submit_native_limit_tif_entry(
                 sig, deferred["side"], deferred["qty"],
@@ -3807,17 +3897,66 @@ class YAMLSignalStrategy(Strategy):
         _refuse()
 
     def on_quote_tick(self, tick: Any) -> None:
-        """Flush a deferred taker LIMIT FOK/IOC entry on the paired quote tick."""
+        """Live intrabar quote actions + deferred taker LIMIT FOK/IOC flush."""
+        ts_event = int(tick.ts_event)
+        now_ms = ts_event // 1_000_000
+        live_mode = bool(getattr(self._config, "live_mode", False))
+        intrabar_live = live_mode and self._is_intrabar_mode()
+        # A quote that preceded the last processed trade is stale for live
+        # decisions: never use it to submit an entry or retry protection.
+        stale_quote = (
+            intrabar_live
+            and getattr(self, "_last_trade_ts_ns", 0)
+            and ts_event < int(self._last_trade_ts_ns)
+        )
+        if intrabar_live and not stale_quote:
+            last_price = getattr(self, "_last_trade_price", None)
+            flush_price = float(last_price) if last_price is not None else (
+                float(tick.bid_price) if getattr(tick, "bid_price", None) is not None else 0.0
+            )
+            # A scheduled stop close was decided from processed trades; send it
+            # on this next possible event rather than waiting for another trade.
+            self._flush_pending_intrabar_stop_exit(now_ms, ts_event, flush_price)
+            self._retry_pending_intrabar_protection_live(now_ms)
         deferred = getattr(self, "_deferred_native_entry", None)
         if deferred is None:
             return
         if deferred.get("entry_order") not in ("limit_fok", "limit_ioc"):
             return
-        ts_event = int(tick.ts_event)
+        if stale_quote:
+            return
         price = float(tick.bid_price) if getattr(tick, "bid_price", None) is not None else 0.0
         self._flush_deferred_native_entry(
-            ts_event // 1_000_000, ts_event, price, quotes_event=True,
+            now_ms, ts_event, price, quotes_event=True,
         )
+
+    def _retry_pending_intrabar_protection_live(self, now_ms: float) -> None:
+        """Retry a waiting intrabar stop on a fresh quote (live only).
+
+        The stop-passed decision uses only processed trade prices, never the
+        quote; a fresh quote merely lets the venue accept the pending stop so
+        the position does not stay unprotected waiting for another trade.
+        """
+        pending = getattr(self, "_pending_intrabar_protection", None)
+        if not isinstance(pending, dict):
+            return
+        if pending.get("stage", "waiting") != "waiting":
+            return
+        if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
+            return
+        pos = self._current_position
+        if pos is None or getattr(self, "_native_open_trade", None) is None:
+            self._pending_intrabar_protection = None
+            return
+        sl = getattr(pos, "current_sl", None)
+        direction = getattr(pos, "direction", None)
+        price = getattr(self, "_last_trade_price", None)
+        if price is None:
+            price = self._native_float((pending.get("fill") or {}).get("price"))
+        if sl and price is not None and self._intrabar_stop_passed(direction, sl, float(price)):
+            self._schedule_intrabar_stop_exit(sl, int(now_ms * 1_000_000))
+            return
+        self._submit_intrabar_protection_now(pending)
 
     def _claim_deferred_entry_daily_slot(self, sig: Signal, now_ms: float) -> bool:
         """Count a deferred intrabar entry in the UTC day in which it is sent.
@@ -5775,6 +5914,8 @@ class YAMLSignalStrategy(Strategy):
                 "entry_price": fill.get("price"),
                 "entry_intended_price": metadata.get("intended_price"),
                 "entry_intended_time": metadata.get("intended_time"),
+                "entry_submit_time": metadata.get("submit_time"),
+                "entry_submit_price": metadata.get("submit_price"),
                 "entry_quantity": fill.get("quantity"),
                 "opening_quantity": fill.get("quantity"),
                 "entry_fee": fill.get("commission"),
@@ -5828,6 +5969,20 @@ class YAMLSignalStrategy(Strategy):
                 * self._native_float(fill.get("quantity"))
             )
             self._native_ledger.record_trade(self._native_open_trade)
+            if self._is_intrabar_mode():
+                logger.info(
+                    "[native][%s] entry fill cid=%s decision_time=%s decision_price=%s "
+                    "submit_time=%s submit_price=%s fill_time=%s fill_price=%s",
+                    self._native_open_trade.get("strategy_name"),
+                    self._native_open_trade.get("entry_client_order_id"),
+                    self._native_open_trade.get("entry_intended_time"),
+                    self._native_open_trade.get("entry_intended_price"),
+                    self._native_open_trade.get("entry_submit_time"),
+                    self._native_open_trade.get("entry_submit_price"),
+                    (int(fill.get("ts_event") or 0) // 1_000_000)
+                    if fill.get("ts_event") is not None else None,
+                    fill.get("price"),
+                )
             # FIX R2: read intended_quantity BEFORE nulling _pending_native_entry so
             # _submit_protective_orders can size brackets to the full intended position
             # rather than the (potentially partial) first fill slice.
@@ -6592,6 +6747,8 @@ class YAMLSignalStrategy(Strategy):
             "entry_price": open_trade.get("entry_price"),
             "entry_intended_price": open_trade.get("entry_intended_price"),
             "entry_intended_time": open_trade.get("entry_intended_time"),
+            "entry_submit_time": open_trade.get("entry_submit_time"),
+            "entry_submit_price": open_trade.get("entry_submit_price"),
             "entry_quantity": remaining_qty,
             "opening_quantity": open_trade.get("opening_quantity"),
             "entry_fee": remaining_entry_fee,
@@ -6808,6 +6965,8 @@ class YAMLSignalStrategy(Strategy):
             "entry_price": open_trade.get("entry_price"),
             "entry_intended_price": open_trade.get("entry_intended_price"),
             "entry_intended_time": open_trade.get("entry_intended_time"),
+            "entry_submit_time": open_trade.get("entry_submit_time"),
+            "entry_submit_price": open_trade.get("entry_submit_price"),
             "entry_quantity": remaining_qty,
             "opening_quantity": open_trade.get("opening_quantity"),
             "entry_fee": remaining_entry_fee,

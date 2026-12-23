@@ -1375,7 +1375,6 @@ def test_jd2_s37_ignored_stale_fill_reconciles_venue_exposure(
     [
         ({"mode": "bar_close"}, False),
         ({"mode": "bar_close"}, True),
-        ({"mode": "interval", "interval_seconds": 1}, True),
     ],
 )
 def test_jd2_s37_outside_intrabar_late_rejection_rolls_back_like_baseline(
@@ -1421,7 +1420,6 @@ def test_jd2_s37_outside_intrabar_late_rejection_rolls_back_like_baseline(
     [
         ({"mode": "bar_close"}, False),
         ({"mode": "bar_close"}, True),
-        ({"mode": "interval", "interval_seconds": 1}, True),
     ],
 )
 def test_jd2_s37_outside_intrabar_late_fill_applies_like_baseline(
@@ -1453,3 +1451,33 @@ def test_jd2_s37_outside_intrabar_late_fill_applies_like_baseline(
     assert strat._native_trade_counter == 1
     assert strat._native_open_trade["entry_client_order_id"] == "OLD-FILL-CID"
     assert not hasattr(strat, "_retired_order_ids")
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_jd2_s37_intrabar_late_rejection_never_touches_pending_entry(tmp_path, live):
+    """S37 holds for intrabar runs in backtest AND live."""
+    name = f"jd2_s37_intrabar_live_{int(live)}"
+    strat = _make_wired_strategy(tmp_path, name, evaluation={"mode": "interval", "interval_seconds": 1})
+    strat._config.live_mode = live
+    sentinel = object()
+    strat.signals = [sentinel]
+    strat._daily_count = {name: 1}
+    strat._last_signal_time = {name: 123.0}
+    strat._pending_entry_refund = {
+        "name": name, "prev_last_signal_time": None, "signal": sentinel,
+    }
+    strat._pending_native_entry = {
+        "strategy_name": name, "client_order_id": "NEW-CID",
+        "native_entry_flow": True,
+    }
+    strat._pending_native_exit = None
+    strat._current_position = SimpleNamespace(direction="LONG", current_sl=100.0)
+    event = SimpleNamespace(
+        reason="old take-profit rejected", client_order_id="OLD-REJECTED-CID",
+        due_post_only=False, ts_event=_BASE_MS * 1_000_000,
+    )
+    strat.on_order_rejected(event)
+    assert strat._pending_native_entry is not None
+    assert strat._pending_entry_refund is not None
+    assert strat.signals == [sentinel]
+    assert strat._current_position is not None

@@ -176,7 +176,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills. It is a **fixed-slippage baseline, NOT a pessimistic floor**: `TradeSimulator` fills synchronously at the signal price with no next-tick drift, so it does not bound real execution from below — a live/real fill can still be worse than compat's number.
 
-### Intrabar entry evaluation (opt-in, Replay Nautilus only)
+### Intrabar entry evaluation (opt-in, Replay Nautilus and live paper/testnet)
 
 A YAML strategy may opt into tick-driven entry evaluation with the optional
 top-level `evaluation` mapping (see `manual/MANUAL_YAML.md` for field syntax and
@@ -192,6 +192,28 @@ evaluation:
 - **Default unchanged:** absent `evaluation` or `mode: bar_close` keeps today's
   5m bar-close evaluation, price source (`ohlcv_close`) and byte-identical
   `metrics.json`, `trades.json` and `equity.json` (no new result keys).
+- **Live (`paper` / `--testnet-exec`):** `interval` and `on_change` run the same
+  strategy code in paper (Sandbox) and testnet, using command/event timestamps
+  from the exchange (never wall clock). Paper/testnet always enable native
+  bracket exits for these modes (there is no bar-close alternative inside the
+  bar); the runner logs that it did so. Live intrabar strategies subscribe to
+  the real quote stream so the venue has a real best bid/ask, and quotes older
+  than the last processed trade are ignored by the strategy. A trade and its
+  quote may arrive in either order; a MARKET entry is submitted on a later
+  trade, and a `limit_fok`/`limit_ioc` entry is submitted on the next quote or
+  next trade (whichever arrives first) so it never waits forever for a paired
+  quote. The execution gate is re-checked at deferred send time, freshness/warm-up
+  gates apply to tick-driven evaluations, and S24-S37 hold adapted to the real
+  venue (stops are reduce-only native orders; a stop rejected as immediately
+  triggerable closes at market if a processed trade passed it). **Mainnet
+  (`--real`/`--mainnet-exec`) rejects `interval`/`on_change` and
+  `limit_fok`/`limit_ioc` with exit 2 before any network or node work**, in the
+  CLI, API and supervisor. Session snapshots/API status expose
+  `evaluation_mode`, `evaluation_interval_seconds`, `entry_order` and
+  `entries_killed`; per-entry records/logs carry decision event time, submit
+  time/price, and fill time/price. Testnet restarts with a persisted open
+  position refuse to arm (existing fail-closed reconciliation); paper Sandbox
+  boots flat.
 - **Grid semantics:** in `mode: interval`, each evaluation runs on the first
   trade whose timestamp is at or after the next UTC grid multiple of
   `interval_seconds`, at most once per grid step; steps with no trade are
@@ -288,10 +310,13 @@ evaluation:
   order that is rejected or partially filled keeps its pending exit state for
   retry (the position is not treated as flat early), and a rejected stop-resize
   after a TP1 partial still leaves the remainder on its stop with one full exit
-  and no reversal. This path is scoped to `interval`/`on_change`;
-  default/bar-close, maker and live paths are unchanged.
-  **Previous-position events (S37):** only in `interval`/`on_change` Replay
-  (never in `bar_close`, live or maker), rejected, denied, canceled, expired and
+  and no reversal. This path is scoped to `interval`/`on_change` in Replay and
+  live; default/bar-close and maker paths are unchanged. In live, a stop
+  rejected as immediately triggerable (e.g. Binance -2021) closes at market when
+  a processed trade passed it; when only a lagging quote would reject it, the
+  submission waits for a fresh quote without closing.
+  **Previous-position events (S37):** in `interval`/`on_change` Replay and live
+  (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or
   close) are routed by their `client_order_id` and never roll back, refund or
   lose tracking of a new entry; signals, filled entries and tracked positions
@@ -367,17 +392,19 @@ evaluation:
   `evaluation_interval_seconds`; default runs gain no keys.
 - **Limits (fail-closed, clear message naming the strategy and reason; same for
   `interval` and `on_change`):**
-  - **Replay Nautilus only.** Cribado (single and batch cache evaluators)
-    rejects intrabar strategies before loading any cache; the live launcher
-    rejects them with exit code 2. Generator/Campaign cache callers inherit the
-    Cribado rejection.
+  - **Cribado and mainnet only are rejected.** Cribado (single and batch cache
+    evaluators) rejects intrabar strategies before loading any cache; the
+    mainnet CLI lane rejects `interval`/`on_change` before any network or node
+    work (exit 2), as do the API and supervisor entry points. Paper and testnet
+    run these modes with automatic native brackets. Generator/Campaign cache
+    callers inherit the Cribado rejection.
   - **No maker execution:** `execution.entry_order: limit` (and post-only
     maker `tp_order: limit_post_only`) is rejected. Taker LIMIT
     `execution.entry_order: limit_fok` / `limit_ioc` with mandatory
-    `max_slippage_bps` (0..1000) is supported only here, with
-    `nautilus_trade_fill`; it is rejected clearly in `bar_close`, Cribado,
-    compat, `nautilus_l2_fill`, live and mainnet (see "Taker LIMIT FOK/IOC
-    entries" below).
+    `max_slippage_bps` (0..1000) is supported here with
+    `nautilus_trade_fill` in Replay and live paper/testnet; it is rejected
+    clearly in `bar_close`, Cribado, compat, `nautilus_l2_fill` and mainnet
+    (see "Taker LIMIT FOK/IOC entries" below).
   - **Native bracket exits required:** `--legacy-bar-exits` (or
     `native_bracket_exits=False`) is rejected.
   - **No mixed settings in one engine:** loading a whole directory is tolerant
@@ -706,7 +733,9 @@ execution:
   moved beyond that worst price when the order arrives, FOK/IOC is canceled
   with no fill.
 - **Submission and kills.** The order is a `post_only=False` LIMIT with TIF
-  FOK/IOC submitted on the next paired quote tick, never on the deciding event.
+  FOK/IOC submitted on the next paired quote tick in Replay, or on the next
+  quote or trade in live (whichever arrives first, never on the deciding
+  event).
   A killed order leaves no position, signal, cooldown, daily slot or tracked
   entry state; a later event can enter again. FOK never fills partially. IOC may
   fill partially: the accepted position, native stop/targets, fees and ledger
@@ -729,10 +758,11 @@ execution:
   notionals; it never changes fills, fees or the ledger, so it is not added on
   top of the fill as a second charge. `max_slippage_bps` bounds the order price
   only.
-- **Scope.** `limit_fok`/`limit_ioc` require `interval` or `on_change` plus a
-  fresh `nautilus_trade_fill` Replay. `bar_close`, Cribado/cache, compat,
-  `nautilus_l2_fill`, live and mainnet reject them clearly. `entry_offset_bps`
-  and `entry_timeout_seconds` are rejected together with these order types, and
+- **Scope.** `limit_fok`/`limit_ioc` require `interval` or `on_change` plus
+  `nautilus_trade_fill`. Replay and live paper/testnet support them; `bar_close`,
+  Cribado/cache, compat, `nautilus_l2_fill` and mainnet reject them clearly
+  (mainnet before any network or node work). `entry_offset_bps` and
+  `entry_timeout_seconds` are rejected together with these order types, and
   `max_slippage_bps` is rejected on `market`/`limit`.
 
 ### Funding Settlement (bar-close v1, native lane only)
@@ -2045,7 +2075,10 @@ python scripts/run_live_nautilus.py --strategy <name> --testnet-exec --session-i
 exchange orders: SL as `STOP_MARKET` on the last price (Binance
 `workingType=CONTRACT_PRICE`), TP1/TP2 as LIMIT. This is the same model as the
 backtest default (ADR-0009). Without the flag, live keeps the bar-close exit
-heuristic. The runner refuses the flag with `--real`/`--mainnet-exec` (exit 2).
+heuristic. Intrabar `evaluation.mode: interval`/`on_change` strategies always
+use native brackets in paper/testnet and the runner logs the automatic enable;
+the runner refuses `--native-brackets` and intrabar modes with
+`--real`/`--mainnet-exec` (exit 2 before network/node work).
 If the reconciled venue state has an open order or position when the strategy
 starts, the session latches fail-closed: entries are blocked (CRITICAL log),
 exits still work. Flatten, cancel all orders and restart.

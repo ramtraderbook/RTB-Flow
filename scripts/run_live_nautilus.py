@@ -1117,88 +1117,29 @@ def _reject_replay_only_depth_live(loaded_strategy: Any) -> None:
         sys.exit(2)
 
 
-def _reject_intrabar_evaluation_live(loaded_strategy: Any) -> None:
-    """Rechaza evaluation.mode=interval/on_change en cualquier carril live (exit 2)."""
-    from backend_nautilus.signals.strategy_validator import (
-        validate_intrabar_comparison_support,
-    )
+def _intrabar_run_requires_native_brackets(loaded_strategy: Any) -> bool:
+    """True when the loaded strategy uses interval/on_change evaluation."""
+    from backend_nautilus.live.live_scope import requires_intrabar_native_brackets
 
-    for strategy in loaded_strategy.strategies.values():
-        try:
-            validate_intrabar_comparison_support(strategy)
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            sys.exit(2)
-    tif_offenders = [
-        strategy for strategy in loaded_strategy.strategies.values()
-        if getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
-    ]
-    if tif_offenders:
-        details = ", ".join(
-            f"'{strategy.name}' (execution.entry_order={strategy.execution.entry_order}, "
-            f"max_slippage_bps={strategy.execution.max_slippage_bps})"
-            for strategy in tif_offenders
-        )
-        print(
-            "ERROR: limit_fok/limit_ioc entry orders cannot run live yet: "
-            f"{details}. Live support for taker LIMIT FOK/IOC entries is pending; "
-            "use a fresh Replay Nautilus.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    offenders = [
-        strategy for strategy in loaded_strategy.strategies.values()
-        if getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
-        in ("interval", "on_change")
-    ]
-    if not offenders:
+    return requires_intrabar_native_brackets(loaded_strategy)
+
+
+def _reject_intrabar_evaluation_live(
+    loaded_strategy: Any, *, mainnet: bool = False,
+) -> None:
+    """Rechaza intrabar/FOK-IOC en MAINNET antes de red o nodo (exit 2).
+
+    Paper y testnet corren estos modos con native brackets; API nunca arma
+    mainnet y el supervisor valida el mismo criterio antes de hacer spawn.
+    """
+    if not mainnet:
         return
-    modes = {
-        getattr(getattr(strategy, "evaluation", None), "mode", None)
-        for strategy in offenders
-    }
-    if modes == {"interval"}:
-        details = ", ".join(
-            f"'{strategy.name}' (interval_seconds={getattr(strategy.evaluation, 'interval_seconds', None)})"
-            for strategy in offenders
-        )
-        print(
-            "ERROR: interval evaluation mode cannot run live: "
-            f"{details}. Intrabar interval evaluation is fresh Replay Nautilus "
-            "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
-            file=sys.stderr,
-        )
-    elif modes == {"on_change"}:
-        details = ", ".join(
-            f"'{strategy.name}' (evaluation.mode=on_change)"
-            for strategy in offenders
-        )
-        print(
-            "ERROR: on_change evaluation mode cannot run live: "
-            f"{details}. Intrabar on_change evaluation is fresh Replay Nautilus "
-            "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
-            file=sys.stderr,
-        )
-    else:
-        details = ", ".join(
-            f"'{strategy.name}' "
-            f"(evaluation.mode={getattr(getattr(strategy, 'evaluation', None), 'mode', '?')}"
-            + (
-                f", interval_seconds={getattr(strategy.evaluation, 'interval_seconds', None)}"
-                if getattr(getattr(strategy, "evaluation", None), "mode", None) == "interval"
-                else ""
-            )
-            + ")"
-            for strategy in offenders
-        )
-        print(
-            "ERROR: intrabar evaluation mode cannot run live: "
-            f"{details}. Intrabar evaluation is fresh Replay Nautilus "
-            "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
-            file=sys.stderr,
-        )
-    sys.exit(2)
+    from backend_nautilus.live.live_scope import mainnet_unsupported_reason
 
+    reason = mainnet_unsupported_reason(loaded_strategy)
+    if reason:
+        print(f"ERROR: {reason}", file=sys.stderr)
+        sys.exit(2)
 
 def _layering_actor_needed(strategy_name: str, strategies_dir: str, *, loaded_strategy: Any = None) -> bool:
     """Phase 6 (raw-L2 depth feed pilot): does `strategy_name` reference any
@@ -3340,6 +3281,16 @@ class _PublisherThread(threading.Thread):
                 "direction": str(t.get("direction") or ""),
                 "status": str(t.get("status") or ""),
                 "entry_time": float(t.get("entry_time") or 0.0),
+                **(
+                    {
+                        "entry_intended_time": t.get("entry_intended_time"),
+                        "entry_submit_time": t.get("entry_submit_time"),
+                        "entry_submit_price": t.get("entry_submit_price"),
+                    }
+                    if any(k in t for k in (
+                        "entry_intended_time", "entry_submit_time", "entry_submit_price",
+                    )) else {}
+                ),
                 "exit_time": float(t.get("exit_time") or 0.0),
                 "entry_price": float(t.get("entry_price") or 0.0),
                 "entry_price_raw": float(t.get("entry_intended_price") or t.get("entry_price") or 0.0),
@@ -3373,6 +3324,16 @@ class _PublisherThread(threading.Thread):
             "direction": str(getattr(t, "direction", getattr(t, "side", ""))),
             "status": str(getattr(t, "status", "CLOSED") or "CLOSED"),
             "entry_time": float(getattr(t, "entry_time", getattr(t, "entry_time_ms", 0.0))),
+            **(
+                {
+                    "entry_intended_time": getattr(t, "entry_intended_time", None),
+                    "entry_submit_time": getattr(t, "entry_submit_time", None),
+                    "entry_submit_price": getattr(t, "entry_submit_price", None),
+                }
+                if any(hasattr(t, k) for k in (
+                    "entry_intended_time", "entry_submit_time", "entry_submit_price",
+                )) else {}
+            ),
             "exit_time": float(getattr(t, "exit_time", getattr(t, "exit_time_ms", 0.0)) or 0.0),
             "entry_price": float(getattr(t, "entry_price", 0.0)),
             "entry_price_raw": float(getattr(t, "entry_price_raw", getattr(t, "entry_price", 0.0))),
@@ -3837,6 +3798,24 @@ class _PublisherThread(threading.Thread):
         else:
             _mode = "paper"
 
+        evaluation_metadata: dict = {}
+        entry_metadata: dict = {}
+        try:
+            ev_fn = getattr(self._strategy, "evaluation_result_metadata", None)
+            if callable(ev_fn):
+                evaluation_metadata.update(ev_fn() or {})
+        except Exception:
+            evaluation_metadata = {}
+        try:
+            entry_fn = getattr(self._strategy, "entry_execution_result_metadata", None)
+            if callable(entry_fn):
+                entry_metadata.update(entry_fn() or {})
+        except Exception:
+            entry_metadata = {}
+        if evaluation_metadata.get("evaluation_mode") in ("interval", "on_change"):
+            entry_metadata.setdefault("entry_order", "market")
+            entry_metadata.setdefault("entries_killed", 0)
+
         snapshot = {
             **({"market_data": self._market_data_getter()} if self._market_data_getter else {}),
             "indicator_engine": self._indicator_engine,
@@ -3888,6 +3867,8 @@ class _PublisherThread(threading.Thread):
             "flatten_retry_count": flatten_retry_count,
             "flatten_last_attempt_ts": flatten_last_attempt_ts,
             "flatten_execution_failure_count": flatten_execution_failure_count,
+            **evaluation_metadata,
+            **entry_metadata,
         }
         # Phase 6: sanitize non-finite values before JSON serialization.
         # _atomic_write_json uses allow_nan=False as final defense; this
@@ -5444,8 +5425,22 @@ def main() -> None:
               file=sys.stderr)
         sys.exit(2)
     args.strategy_yaml_sha256 = loaded_strategy.sha256
+    _intrabar_run_requires_brackets = _intrabar_run_requires_native_brackets(loaded_strategy)
     _reject_replay_only_depth_live(loaded_strategy)
-    _reject_intrabar_evaluation_live(loaded_strategy)
+    _reject_intrabar_evaluation_live(
+        loaded_strategy, mainnet=getattr(args, "mainnet_exec", False),
+    )
+    if (
+        _intrabar_run_requires_brackets
+        and getattr(args, "testnet_exec", False)
+        and os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() == "false"
+    ):
+        print(
+            "ERROR: intrabar evaluation requires reduce-only protective orders, "
+            "but TESTNET_USE_REDUCE_ONLY=false disables them. Unset it.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     _check_live_feed_coverage(
         args.strategy, args.strategies_dir, loaded_strategy=loaded_strategy
     )
@@ -5490,6 +5485,13 @@ def main() -> None:
             logging.getLogger(noisy).setLevel(logging.WARNING)
 
     log = logging.getLogger("live.main")
+
+    if _intrabar_run_requires_brackets and not getattr(args, "native_brackets", False):
+        log.warning(
+            "Intrabar evaluation (interval/on_change) requires native bracket exits; "
+            "ENABLING native brackets automatically for paper/testnet (there is no "
+            "bar-close exit alternative inside the bar)."
+        )
 
     from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment
     binance_env = BinanceEnvironment.TESTNET if args.testnet else BinanceEnvironment.LIVE
@@ -5676,7 +5678,7 @@ def main() -> None:
         # silently overcharge vs backtest's distinct maker fee.
         paper_maker_fee_rate=args.maker_fees_pct / 100.0,
         paper_slippage_bps=0.0,  # native paper: adverse slippage=0; fills at market via Sandbox (per LiveConfig doc)
-        native_bracket_exits=bool(getattr(args, "native_brackets", False)),
+        native_bracket_exits=bool(getattr(args, "native_brackets", False)) or _intrabar_run_requires_brackets,
     )
     if getattr(args, "testnet_exec", False):
         from backend_nautilus.live.execution_gate import ExecutionGate, assert_testnet_safe

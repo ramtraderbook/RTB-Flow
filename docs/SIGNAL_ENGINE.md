@@ -17,11 +17,13 @@
 > interval` u `on_change`, además de MARKET se admite `execution.entry_order:
 > limit_fok` o `limit_ioc` con `max_slippage_bps` obligatorio (0..1000): LIMIT
 > taker (`post_only=False`) con peor precio redondeado a favor, enviado en la
-> cotización emparejada siguiente. Una orden muerta no deja posición, señal,
+> cotización emparejada siguiente (en live paper/testnet, la próxima cotización
+> o trade). Una orden muerta no deja posición, señal,
 > cooldown ni cupo diario; FOK no llena parcial, IOC puede hacerlo usando la
-> cantidad llenada para posición, stop, targets, fees y ledger. Solo Replay
-> Nautilus fresco `nautilus_trade_fill`; se rechaza en `bar_close`, Cribado,
-> compat, L2, live y mainnet. Detalle y métricas (`entry_order`,
+> cantidad llenada para posición, stop, targets, fees y ledger. Replay Nautilus
+> fresco y live paper/testnet con `nautilus_trade_fill` (native brackets
+> automáticos y stream de cotizaciones real); se rechaza en `bar_close`, Cribado,
+> compat, L2 y mainnet (mainnet antes de red/nodo). Detalle y métricas (`entry_order`,
 > `max_slippage_bps`, `liquidity_assumption`, `entries_killed`) en
 > `manual/MANUAL_YAML.md` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
 

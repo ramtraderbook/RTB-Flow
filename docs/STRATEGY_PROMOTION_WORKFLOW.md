@@ -848,6 +848,20 @@ local con env vars del operador (ningún endpoint HTTP arma mainnet), y armar el
 además de todos los defaults invertidos, evidencia sostenida de testnet más un enable manual
 multi-paso. Ver el runbook secuencial abajo.
 
+**Intrabar event strategies in paper/testnet:** `evaluation.mode: interval`
+and `on_change` (including `limit_fok`/`limit_ioc`) run in paper and testnet with
+the same strategy code; paper/testnet always enable native bracket exits for
+those modes and the runner logs it. They subscribe to the real quote stream;
+stops/targets never fill from a price preceding entry and FOK/IOC never wait for
+a paired quote. Mainnet (`--real`/`--mainnet-exec`) rejects `interval`/
+`on_change` and `limit_fok`/`limit_ioc` with exit 2 before any network or node
+work (CLI, API and supervisor). Testnet restart with a persisted open position
+still refuses to arm (fail-closed reconciliation); paper Sandbox boots flat.
+Session snapshots/API listings include `evaluation_mode`,
+`evaluation_interval_seconds`, `entry_order`, `entries_killed`, and per-entry
+records/logs include decision/submit/fill times and prices for Replay
+comparison. `bar_close` live behavior/subscriptions are unchanged.
+
 **Maker on mainnet:** `execution.entry_order: limit` uses Binance `GTX`
 through the same five gates. Nothing in the YAML enables real orders;
 `MAINNET_EXEC_DRY_RUN` still defaults to true. Default B remains in force:
@@ -940,13 +954,16 @@ before being made the backtest default:
 | 4 | **Fill-price fidelity vs TESTNET** | On testnet (real matching engine, not the paper Sandbox), replay intrabar SL/TP fill prices are within tolerance of the real testnet fills over a meaningful sample. Paper (Sandbox) proves structure; **testnet proves price** |
 | 5 | Sample size | ≥ N intrabar SL/TP exits across ≥ M sessions |
 
-**IMPORTANT — LIVE is NOT flipped:** the flip above covers **BACKTEST only**.
-`YAMLSignalStrategy` initializes `_native_bracket_exits=False` in live mode,
-regardless of `BacktestConfig.native_bracket_exits`. `--native-brackets` is
-an opt-in only for paper/testnet. Default B remains the bar-close model for SL
-and other exits; maker paper/testnet may opt into a resting post-only TP
-without changing the SL model. See `docs/NAUTILUS_STATUS.md` for the default-flip
-criteria.
+**IMPORTANT — LIVE default is NOT flipped:** the flip above covers **BACKTEST
+default only**. `YAMLSignalStrategy` initializes `_native_bracket_exits=False`
+in live mode, regardless of `BacktestConfig.native_bracket_exits`; `--native-brackets`
+is the paper/testnet opt-in for bar-close strategies. Exception: intrabar
+`evaluation.mode: interval`/`on_change` strategies always use native brackets in
+paper/testnet (automatic, logged) because there is no bar-close exit alternative
+inside the bar; mainnet rejects those modes. Default B remains the bar-close
+model for SL and other exits; maker paper/testnet may opt into a resting
+post-only TP without changing the SL model. See `docs/NAUTILUS_STATUS.md` for
+the default-flip criteria.
 Historical backtest baselines shifted when the backtest flip landed; any
 finalist promoted BEFORE the flip must be re-baselined under the new exit model
 before its PnL is trusted again. Any strategy validated under bracket mode

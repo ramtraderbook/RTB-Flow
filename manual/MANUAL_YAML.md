@@ -212,8 +212,11 @@ estrategias que generan demasiadas señales en condiciones de alta volatilidad.
 
 Controla **cuándo se evalúan las entradas** de la estrategia. Omitir el bloque (o
 usar `mode: bar_close`) conserva el comportamiento histórico: evaluación al cierre
-de cada vela de 5 minutos. Es solo para backtest/Replay Nautilus; Cribado y live
-la rechazan fail-closed.
+de cada vela de 5 minutos. `interval` y `on_change` funcionan en backtest/Replay
+Nautilus y en live paper/testnet (con native brackets automáticos y el stream de
+cotizaciones real; el runner avisa que los activó). Cribado y mainnet los rechazan
+fail-closed: mainnet rechaza `interval`/`on_change` y `limit_fok`/`limit_ioc` con
+exit 2 antes de cualquier red o nodo, en CLI, API y supervisor.
 
 ```yaml
 evaluation:
@@ -252,7 +255,13 @@ evaluation:
   deriva de `--to`), posición/exit in-flight, cooldown y límite diario. Una
   entrada MARKET decidida en un trade se envía en un trade posterior y nunca se
   llena contra el trade que produjo la decisión; el precio de evaluación sigue
-  siendo el del trade disparador (S24).
+  siendo el del trade disparador (S24). En live paper/testnet, la estrategia se
+  suscribe al stream de cotizaciones real (el venue tiene best bid/ask real), usa
+  solo tiempo de evento del exchange, ignora cotizaciones anteriores al último
+  trade procesado, reintenta el stop pendiente en la siguiente cotización fresca
+  y activa native brackets automáticamente (el run lo informa); una entrada MARKET
+  diferida se envía en el siguiente trade y una `limit_fok`/`limit_ioc` en la
+  siguiente cotización o trade.
 - `mode: on_change`: evalúa en el trade donde cambia alguna clave usada por las
   condiciones de entrada. No acepta `interval_seconds`; acepta únicamente
   `l2_update_ms` opcional (mismos valores y default 500 que `interval`).
@@ -407,10 +416,13 @@ evaluation:
   ejecutada conserva su estado pendiente para reintento (la posición no se trata
   como plana antes de tiempo), y un resize de stop rechazado tras un TP1 parcial
   deja el remanente en su stop con una sola salida completa y sin reversión.
-  Este camino aplica solo a `interval`/`on_change`; el modo default/bar-close,
-  maker y live no cambian.
-  **Eventos de una posición anterior (S37):** solo en `interval`/`on_change`
-  Replay (nunca en `bar_close`, live ni maker), un rechazo, denegación,
+  Este camino aplica a `interval`/`on_change` en Replay y live; el modo
+  default/bar-close y maker no cambian. En live, un stop rechazado como
+  inmediatamente disparable (p. ej. Binance -2021) cierra a mercado si un trade
+  procesado pasó el stop; si solo lo rechazaría una cotización atrasada, espera
+  una cotización fresca sin cerrar.
+  **Eventos de una posición anterior (S37):** en `interval`/`on_change` Replay y
+  live (nunca en `bar_close` ni maker), un rechazo, denegación,
   cancelación, expiración o fill de una orden de una posición anterior (entrada,
   stop, TP1, TP2 o cierre) se decide por su `client_order_id` y nunca hace
   rollback, refund, ni pierde el tracking de una entrada nueva; señales,
@@ -418,15 +430,16 @@ evaluation:
   posición del venue distinta de la seguida, no se descarta en silencio: se
   reconcilia cerrando el exceso con una orden a mercado.
 - Límites fail-closed de `mode: interval` y `mode: on_change` (mismos límites):
-  solo Replay Nautilus (`--execution-mode nautilus_trade_fill`;
+  Replay Nautilus y live paper/testnet (`--execution-mode nautilus_trade_fill`;
   `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache
   (tampoco en batch paralelo, que rechaza todo el lote antes de abrir cache o
-  workers), no live; admite `execution.entry_order: market`, `limit_fok` o
+  workers) y no mainnet; admite `execution.entry_order: market`, `limit_fok` o
   `limit_ioc` (rechaza ejecución maker `entry_order: limit` y
-  `tp_order: limit_post_only`) y exige brackets nativos
-  (`--legacy-bar-exits` rechazado). `limit_fok`/`limit_ioc` además se rechazan
-  en `bar_close`, Cribado, compat, `nautilus_l2_fill`, live y mainnet, con un
-  mensaje que nombra la estrategia y la orden. La propia estrategia rechaza el modo
+  `tp_order: limit_post_only`) y exige brackets nativos en Replay; en live
+  paper/testnet los native brackets se activan automáticamente y se avisa en el
+  run (`--legacy-bar-exits` rechazado). `limit_fok`/`limit_ioc` se rechazan en
+  `bar_close`, Cribado, compat, `nautilus_l2_fill` y mainnet (no en paper/testnet
+  live) con un mensaje que nombra la estrategia y la orden. La propia estrategia rechaza el modo
   intrabar antes de cualquier evaluación si `execution_mode` no es
   `nautilus_trade_fill` o falta `backtest_config` (S27), así un caller que no
   pasa por el CLI no puede correrlo sobre otro modelo de fill. La estrategia
@@ -552,7 +565,8 @@ execution:
 Semántica y garantías:
 
 - La orden se envía recién en la **cotización emparejada** del evento siguiente
-  (nunca contra el trade que decidió la entrada; el precio de decisión sigue
+  en Replay, o en la siguiente cotización o trade en live (lo primero que llegue,
+  nunca contra el trade que decidió la entrada; el precio de decisión sigue
   siendo el del evento que disparó la señal). Si al llegar la orden el precio
   quedó más allá del peor precio, FOK o IOC se cancelan sin fill.
 - **Una entrada muerta no deja estado:** no abre posición ni deja señal,
@@ -577,9 +591,9 @@ Semántica y garantías:
   `entries_killed` y el desglose `limit_tif_entry` (`submitted`, `filled`,
   `killed`).
 - Alcance fail-closed: solo `interval`/`on_change` con
-  `--execution-mode nautilus_trade_fill` y Replay fresco. Se rechazan en
-  `bar_close`, Cribado/caché, `compat_fixed_slippage`, `nautilus_l2_fill`, live y
-  mainnet (el soporte live de la entrada intrabar es una tarea posterior). No es
+  `--execution-mode nautilus_trade_fill`. Replay y live paper/testnet los admiten;
+  se rechazan en `bar_close`, Cribado/caché, `compat_fixed_slippage`,
+  `nautilus_l2_fill` y mainnet (mainnet antes de cualquier red o nodo). No es
   ejecución maker: `post_only=False` y no requieren `entry_timeout_seconds`.
 
 
@@ -623,7 +637,7 @@ campos desconocidos, enums inválidos y valores inválidos. Mensajes del parser:
 - `execution.max_slippage_bps is required when execution.entry_order is 'limit_fok' or 'limit_ioc'`
 - `execution.max_slippage_bps is only valid when execution.entry_order is 'limit_fok' or 'limit_ioc'`
 - `Strategy '<name>': execution.entry_order=limit_fok requires evaluation.mode=interval or on_change (got bar_close)` (mismo mensaje para `limit_ioc`)
-- `ERROR: limit_fok/limit_ioc entry orders cannot run live yet: '<name>' (execution.entry_order=..., max_slippage_bps=...)...` (exit 2)
+- `ERROR: taker LIMIT FOK/IOC entries (execution.entry_order=limit_fok/limit_ioc) are not supported on MAINNET (--real/--mainnet-exec): '<name>' (execution.entry_order=...). limit_fok/limit_ioc run in paper and testnet only; use execution.entry_order=market.` (exit 2, antes de red/nodo)
 
 ---
 
