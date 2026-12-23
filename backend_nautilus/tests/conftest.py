@@ -4,6 +4,17 @@ from __future__ import annotations
 
 import os
 
+# Child processes spawned by the suite (multiprocessing 'spawn', subprocesses)
+# inherit the Windows locale stdio encoding (cp1252) unless told otherwise.
+# A child logging non-ASCII text (e.g. YAMLSignalStrategy's em-dash) then
+# writes non-UTF-8 bytes into pytest's fd-capture tmpfile; if the capture
+# stream was reconfigured to strict (in-process CLI helpers call
+# reconfigure(encoding="utf-8") without preserving errors), every later test
+# fails with UnicodeDecodeError. Force UTF-8 for child processes while never
+# clobbering an explicit caller value.
+os.environ.setdefault("PYTHONUTF8", "1")
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+
 # Finding #9 (env-less legacy import): several cross-engine parity tests import
 # legacy `backend.config`, which instantiates a pydantic `Settings()` requiring
 # BINANCE_API_KEY / BINANCE_API_SECRET. In an env-less worktree/CI these tests
