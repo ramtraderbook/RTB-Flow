@@ -1143,6 +1143,7 @@ def _run_day_chunked_by_subwindow(
     replay_end_ns: int = 0,
     raw_l2_data_dir: str | None = None,
     maker_strategy=None,
+    intrabar_strategy=None,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1261,7 +1262,9 @@ def _run_day_chunked_by_subwindow(
                 last_tick_ts_ns = int(ticks_window[-1].ts_event)
                 _add_replay_trade_batch(
                     engine, instrument, ticks_window,
-                    feed_bracket_quotes=feed_bracket_quotes, maker_strategy=maker_strategy,
+                    feed_bracket_quotes=feed_bracket_quotes,
+                    maker_strategy=maker_strategy,
+                    intrabar_strategy=intrabar_strategy,
                 )
                 added_anything = True
 
@@ -2996,29 +2999,46 @@ def _abort_if_intrabar_evaluation_unsupported(
             sys.exit(2)
 
 
-def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes, maker_strategy=None):
+def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes,
+                            maker_strategy=None, intrabar_strategy=None):
     """Add the trades (and optional quotes) to an empty replay batch."""
     from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
     from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
+    from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
 
-    if maker_strategy is None:
+    if maker_strategy is None and intrabar_strategy is None:
         engine.add_data(ticks, sort=False)
         if feed_bracket_quotes:
             engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
         return
 
-    if not feed_bracket_quotes:
+    if maker_strategy is not None and not feed_bracket_quotes:
         raise MakerExecutionUnsupportedError("Maker execution requires the synthetic Replay quote feed.")
-    # Quote-only matching: otherwise a trade can match on the prior quote before
-    # its own quote arrives. Alternate pairs so equal-ms trades cannot reorder
+    if maker_strategy is None and intrabar_strategy is not None and not feed_bracket_quotes:
+        raise IntrabarEvaluationUnsupportedError(
+            "Intrabar evaluation requires the paired Replay quote feed."
+        )
+    # Quote-only matching for maker: otherwise a trade can match on the prior
+    # quote before its own quote arrives. Intrabar evaluation uses the same
+    # [quote, trade] order so the venue never holds a quote older than the last
+    # processed trade (S33). Alternate pairs so equal-ms trades cannot reorder
     # book updates. Trades still drive signals and the LAST price.
     quotes = quotes_from_trade_ticks(ticks, instrument)
     batch = [event for pair in zip(quotes, ticks, strict=True) for event in pair]
     engine.add_data(batch, sort=False)
     # Confirm the engine accepted the paired feed, not just a config flag.
-    if engine.data != batch:
-        raise MakerExecutionUnsupportedError("Maker execution requires the synthetic Replay quote feed.")
-    maker_strategy._maker_replay_quotes_loaded = True
+    if maker_strategy is not None:
+        if engine.data != batch:
+            raise MakerExecutionUnsupportedError(
+                "Maker execution requires the synthetic Replay quote feed."
+            )
+        maker_strategy._maker_replay_quotes_loaded = True
+    else:
+        if len(engine.data) < len(batch) or engine.data[-len(batch):] != batch:
+            raise IntrabarEvaluationUnsupportedError(
+                "Intrabar evaluation requires the paired Replay quote feed."
+            )
+        intrabar_strategy._intrabar_replay_quotes_loaded = True
 
 
 def _resolve_limit_fill_rule(args, strategies) -> str | None:
@@ -3834,6 +3854,13 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
         )
     )
     maker_strategy = strat if limit_fill_rule is not None else None
+    intrabar_strategy = (
+        strat if any(
+            getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+            in ("interval", "on_change")
+            for strategy in strategies_for_plan.values()
+        ) else None
+    )
     engine.add_venue(**_build_replay_venue_kwargs(args, limit_fill_rule))
     engine.add_instrument(instrument)
 
@@ -3931,7 +3958,9 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
                 if ticks:
                     _add_replay_trade_batch(
                         engine, instrument, ticks,
-                        feed_bracket_quotes=_feed_bracket_quotes, maker_strategy=maker_strategy,
+                        feed_bracket_quotes=_feed_bracket_quotes,
+                        maker_strategy=maker_strategy,
+                        intrabar_strategy=intrabar_strategy,
                     )
                 if bars:
                     engine.add_data(bars, sort=False)
@@ -4017,7 +4046,9 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
                     if ticks:
                         _add_replay_trade_batch(
                             engine, instrument, ticks,
-                            feed_bracket_quotes=_feed_bracket_quotes, maker_strategy=maker_strategy,
+                            feed_bracket_quotes=_feed_bracket_quotes,
+                            maker_strategy=maker_strategy,
+                            intrabar_strategy=intrabar_strategy,
                         )
                     if bars:
                         engine.add_data(bars, sort=False)
@@ -4061,6 +4092,7 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
                         replay_start_ns=replay_start_ns,
                         replay_end_ns=replay_end_ns,
                         maker_strategy=maker_strategy,
+                        intrabar_strategy=intrabar_strategy,
                     )
                 if truncated:
                     # The unobserved remainder cannot seed a later day's empty bars.

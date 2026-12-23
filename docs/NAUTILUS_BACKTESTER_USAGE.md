@@ -243,21 +243,27 @@ evaluation:
   strategy is held by an S21 gap. The refusal leaves no position, signal,
   cooldown or daily count, and in `on_change` the change stays pending and is
   retried once the held key is released.
-- **No position without protection (S26):** in `interval` and `on_change`, after
-  an entry fills the venue must accept its native stop, or the position is
+- **No position without protection (S26) and feed order (S33):** in
+  `interval` and `on_change`, the replay delivers each trade's synthetic quote
+  immediately before the trade (the same order maker execution already uses),
+  and the strategy refuses these modes on a feed without that order. The venue
+  therefore never holds a quote older than the last processed trade and never
+  receives, after an entry, the quote of a trade that preceded it: no stop,
+  target or entry fills at a price that no trade from the fill onward printed.
+  After an entry fills the venue must accept its native stop, or the position is
   closed at market on the next possible trade and booked as a `stop_loss` exit.
-  A stop is not rejected merely because the venue still holds the quote from
-  before the trade that filled the entry: whether the stop was passed is decided
-  by processed trade prices from the fill onward, never by a lagging quote.
-  While the current venue quote would reject a stop that no processed trade has
-  passed, submission waits and retries on each quote and trade (with no cached
-  quote at all it submits directly); take-profits are armed only after the stop
-  is accepted. A stop rejected as in the market returns to that same decision
-  instead of closing blindly. If the market already passed the stop the position
-  closes at market on the next possible trade, never left open without a stop;
-  a scheduled stop close blocks exits evaluated at a 5m bar close (except a real
-  liquidation) and is booked once as `stop_loss` on the next trade. If the data
-  ends before another trade, the position closes as `END_OF_DATA`.
+  The stop used for every decision and for the order is the same tick-rounded
+  trigger the venue receives (S34); a rounded stop at or beyond the market
+  counts as passed and closes on the next trade as `stop_loss`. Take-profits
+  are armed only after the stop is accepted. A stop rejected as in the market
+  returns to that same decision instead of closing blindly. If the market
+  already passed the stop the position closes at market on the next possible
+  trade, never left open without a stop; a scheduled stop close blocks exits
+  evaluated at a 5m bar close (except a real liquidation) and is booked once as
+  `stop_loss` on the next trade. A failed scheduled close dispatch (refusal or
+  exception) never leaves the strategy believing an exit is in flight; it is
+  retried on the next trade (S36). If the data ends before another trade, the
+  position closes as `END_OF_DATA`.
   **A price that touches a target is not a fill (S28):** while the stop of an
   intrabar entry is not accepted by the venue, every processed trade from the
   fill onward is checked against the stop, whatever targets were touched before
@@ -273,6 +279,14 @@ evaluation:
   after a TP1 partial still leaves the remainder on its stop with one full exit
   and no reversal. This path is scoped to `interval`/`on_change`;
   default/bar-close, maker and live paths are unchanged.
+  **Previous-position events (S37):** only in `interval`/`on_change` Replay
+  (never in `bar_close`, live or maker), rejected, denied, canceled, expired and
+  fill events for an order of a previous position (entry, stop, TP1, TP2 or
+  close) are routed by their `client_order_id` and never roll back, refund or
+  lose tracking of a new entry; signals, filled entries and tracked positions
+  always match. If an ignored fill leaves the venue position different from the
+  tracked one, it is not discarded silently: the excess is reconciled with a
+  market order.
 - **Depth snapshot events (S18–S22):** when the watched set contains keys
   published by a Module 3.2 depth actor, `on_change` also runs the same
   comparison when a book snapshot arrives: `RawL2Snapshot` for raw-L2 actors
@@ -360,15 +374,19 @@ evaluation:
     starting workers or opening any cache. The strategy itself raises the same
     scope error before any evaluation when its `execution_mode` is not
     `nautilus_trade_fill` or its `backtest_config` is missing, so non-CLI callers
-    cannot run intrabar strategies on another fill model (S27).
+    cannot run intrabar strategies on another fill model (S27). The strategy
+    also refuses intrabar modes when the Replay feed does not carry the paired
+    quote-before-trade order (S33).
 - **Entry-bar clipping (S10):** on the 5m close of the entry bar, bar-level
   exit computations — trailing, the ExitManager's price-level checks (SL/TP and
   related price levels), MTM extremes, and the liquidation check — use only
   prices from the entry fill onward. A pre-entry wick in that bar cannot move
   the trailing stop or trigger a price-level exit. In `interval` and
   `on_change`, a fill whose timestamp equals the bar close timestamp is clipped
-  like any other entry bar (S30); other modes keep the strict comparison and
-  are unchanged.
+  like any other entry bar (S30), and that timestamp is also the first
+  millisecond of the following bar, so the tracker stays active for that next
+  bar too and no pre-fill trade from the boundary enters its extremes (S35);
+  other modes keep the strict comparison and are unchanged.
 - **YAML `exit_conditions` exception (by design):** `exit_conditions` compare
   shared registry indicators, and indicators are never clipped per position.
   `ohlcv_5m_high` / `ohlcv_5m_low` describe the whole 5m bar and therefore

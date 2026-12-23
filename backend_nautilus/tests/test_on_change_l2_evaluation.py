@@ -37,6 +37,7 @@ from backend_nautilus.signals.yaml_signal_strategy import (
 from backend_nautilus.tests._venue_helpers import add_fidelity_venue
 
 BASE_MS = 1_785_542_400_000
+_ENGINE_STRATEGIES: dict[int, object] = {}
 
 
 def _condition(indicator: str, operator: str = "==", value=True, module: str = "depth") -> dict:
@@ -150,6 +151,7 @@ def _make_engine(
         for actor in actors:
             engine.add_actor(actor)
         engine.add_strategy(strategy)
+    _ENGINE_STRATEGIES[id(engine)] = strategy
     return engine, strategy, registry, instrument
 
 
@@ -225,10 +227,17 @@ def _bucketed_depth_snapshot(
 
 
 def _feed_events(engine, events) -> None:
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+
     client_id = ClientId("BINANCE")
+    strategy = _ENGINE_STRATEGIES.get(id(engine))
     for kind, item in events:
         if kind == "trade":
-            engine.add_data([item], sort=False)
+            instrument = engine.cache.instrument(item.instrument_id)
+            _add_replay_trade_batch(
+                engine, instrument, [item],
+                feed_bracket_quotes=True, intrabar_strategy=strategy,
+            )
         elif kind == "raw":
             engine.add_data(
                 [CustomData(DataType(RawL2Snapshot), item)],
@@ -1754,7 +1763,6 @@ def test_s26_deferred_snapshot_entry_past_stop_closes_at_market_next_trade(tmp_p
     from nautilus_trader.model.enums import AggressorSide
     from nautilus_trader.model.identifiers import ClientId
 
-    from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
     from backend_nautilus.data.depth_data import RawL2Snapshot
 
     name = "s26_snapshot_stop_probe"
@@ -1775,23 +1783,13 @@ def test_s26_deferred_snapshot_entry_past_stop_closes_at_market_next_trade(tmp_p
             _trade_with_side(instrument, 2_000, 50200.0, AggressorSide.SELLER),
             _trade_with_side(instrument, 3_000, 50100.0, AggressorSide.SELLER),
         ]
-        quotes = quotes_from_trade_ticks(ticks, instrument)
-        events = [
-            ticks[0], quotes[0],
-            ticks[1], quotes[1],
-            CustomData(DataType(RawL2Snapshot), _raw_book(instrument, 1_000)),
-            ticks[2], quotes[2],
-            ticks[3], quotes[3],
-        ]
-        for event in events:
-            if isinstance(event, CustomData):
-                engine.add_data(
-                    [event], client_id=ClientId("BINANCE"), sort=False,
-                )
-            else:
-                engine.add_data([event], sort=False)
-        engine.sort_data()
-        engine.run(streaming=True)
+        _feed_events(engine, [
+            ("trade", ticks[0]),
+            ("trade", ticks[1]),
+            ("raw", _raw_book(instrument, 1_000)),
+            ("trade", ticks[2]),
+            ("trade", ticks[3]),
+        ])
         assert len(strategy.signals) == 1
         assert strategy.signals[0].timestamp == BASE_MS + 1_000
         closed = [
@@ -1837,7 +1835,8 @@ def test_s26_cli_batch_snapshot_decision_protects_or_closes(tmp_path):
             _trade_with_side(instrument, 1_000, 50_100.0, AggressorSide.SELLER),
         ]
         _add_replay_trade_batch(
-            engine, instrument, ticks, feed_bracket_quotes=True,
+            engine, instrument, ticks,
+            feed_bracket_quotes=True, intrabar_strategy=strategy,
         )
         engine.add_data(
             [CustomData(DataType(RawL2Snapshot), _raw_book(instrument, 500))],
@@ -1873,5 +1872,78 @@ def test_s26_cli_batch_snapshot_decision_protects_or_closes(tmp_path):
             for ev in order.events if isinstance(ev, OrderFilled)
         ]
         assert len(entry_fills) >= 1
+    finally:
+        engine.dispose()
+
+
+def test_jd2_s33_intrabar_rejects_unpaired_replay_feed(tmp_path):
+    from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
+
+    engine, strategy, _registry, instrument = _make_engine(
+        tmp_path, "jd2_s33_unpaired_feed_probe",
+        actor_factories=(),
+        ohlcv_close=50_000.0,
+    )
+    try:
+        engine.add_data([_trade(instrument, 1_000, 50_000.0)], sort=False)
+        engine.sort_data()
+        with pytest.raises(
+            IntrabarEvaluationUnsupportedError,
+            match="paired Replay quote feed",
+        ):
+            engine.run(streaming=True)
+    finally:
+        engine.dispose()
+
+
+def test_jd2_s33_paired_feed_order_survives_bars_l2_and_batch_boundaries(tmp_path):
+    from nautilus_trader.model.data import QuoteTick, TradeTick
+
+    from backend_nautilus.tests.test_intrabar_evaluation import _make_5m_bar_ohlc
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+
+    engine, strategy, _registry, instrument = _make_engine(
+        tmp_path, "jd2_s33_order_probe", actor_factories=(), ohlcv_close=50_000.0,
+    )
+    try:
+        t1 = _trade(instrument, 1_000, 50_000.0)
+        t2 = _trade(instrument, 1_000, 50_001.0)
+        bar = _make_5m_bar_ohlc(
+            (BASE_MS + 1_000) * 1_000_000,
+            open_=50_000.0, high=50_001.0, low=50_000.0, close=50_001.0,
+            instrument=instrument,
+        )
+        _add_replay_trade_batch(
+            engine, instrument, [t1],
+            feed_bracket_quotes=True, intrabar_strategy=strategy,
+        )
+        engine.add_data([bar], sort=False)
+        engine.add_data(
+            [CustomData(DataType(RawL2Snapshot), _raw_book(instrument, 1_000))],
+            client_id=ClientId("BINANCE"), sort=False,
+        )
+        _add_replay_trade_batch(
+            engine, instrument, [t2],
+            feed_bracket_quotes=True, intrabar_strategy=strategy,
+        )
+        engine.sort_data()
+        data = list(engine.data)
+        bar_idx = next(i for i, item in enumerate(data) if type(item).__name__ == "Bar")
+        raw_idx = next(
+            i for i, item in enumerate(data)
+            if type(item).__name__ == "CustomData"
+        )
+        quote_idxs = [i for i, item in enumerate(data) if type(item).__name__ == "QuoteTick"]
+        trade_idxs = [i for i, item in enumerate(data) if type(item).__name__ == "TradeTick"]
+        assert len(quote_idxs) == len(trade_idxs) == 2
+        assert quote_idxs[0] + 1 == trade_idxs[0], (quote_idxs, trade_idxs)
+        assert quote_idxs[1] + 1 == trade_idxs[1], (quote_idxs, trade_idxs)
+        assert data[trade_idxs[0]] is t1 and data[trade_idxs[1]] is t2
+        assert bar_idx < raw_idx
+        assert len({
+            data[quote_idxs[0]].ts_init, data[trade_idxs[0]].ts_init,
+            data[quote_idxs[1]].ts_init, data[trade_idxs[1]].ts_init,
+            data[bar_idx].ts_init, data[raw_idx].ts_init,
+        }) == 1
     finally:
         engine.dispose()

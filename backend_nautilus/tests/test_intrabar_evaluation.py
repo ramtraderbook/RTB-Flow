@@ -978,7 +978,11 @@ def _run_s10_wick_engine(tmp_path: Path, *, pre_wick: bool = False, post_wick: b
         bar_close_ns, open_=68000.0, high=high, low=68000.0, close=68000.0,
         ts_init_ns=bar_close_ns, instrument=instrument,
     )
-    engine.add_data([*ticks, bar], sort=False)
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+    _add_replay_trade_batch(
+        engine, instrument, ticks, feed_bracket_quotes=True, intrabar_strategy=strat,
+    )
+    engine.add_data([bar], sort=False)
     engine.sort_data()
     engine.run(streaming=True)
     _finish_replay(
@@ -1234,7 +1238,11 @@ def _run_s10_condition_exit_engine(tmp_path: Path, *, pre_wick: bool):
         ts_init_ns=bar_close_ns,
         instrument=instrument,
     )
-    engine.add_data([*ticks, bar], sort=False)
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+    _add_replay_trade_batch(
+        engine, instrument, ticks, feed_bracket_quotes=True, intrabar_strategy=strat,
+    )
+    engine.add_data([bar], sort=False)
     engine.sort_data()
     engine.run(streaming=True)
     _finish_replay(
@@ -1617,8 +1625,10 @@ def _run_paired_interval_engine(tmp_path: Path, name: str, tick_specs):
         _paired_interval_tick(_BASE_MS + offset, price, sides[side], instrument)
         for offset, price, side in tick_specs
     ]
-    quotes = quotes_from_trade_ticks(ticks, instrument)
-    engine.add_data([ev for pair in zip(ticks, quotes) for ev in pair], sort=False)
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+    _add_replay_trade_batch(
+        engine, instrument, ticks, feed_bracket_quotes=True, intrabar_strategy=strat,
+    )
     engine.sort_data()
     engine.run(streaming=True)
     return engine, strat
@@ -1772,6 +1782,8 @@ def _run_cli_batch_engine(
     extras: dict | None = None,
     bar_close_ms: int | None = None,
     bar_ohlc: tuple[float, float, float, float] | None = None,
+    extra_bars: list[tuple[int, tuple[float, float, float, float]]] | None = None,
+    signal_end_ms: int | None = None,
     end_engine: bool = False,
     latency_ms: float = 0.0,
     strategy_cls=None,
@@ -1849,6 +1861,8 @@ def _run_cli_batch_engine(
         strategy_name=name,
         execution_mode="nautilus_trade_fill",
     ))
+    if signal_end_ms is not None:
+        strat.set_signal_end_ms(int(signal_end_ms))
 
     class _Publisher(Actor):
         def __init__(self):
@@ -1898,11 +1912,19 @@ def _run_cli_batch_engine(
         _cli_batch_tick(instrument, ts_ms, price, sides[side], idx, tick_size)
         for idx, (ts_ms, price, side) in enumerate(specs)
     ]
-    _add_replay_trade_batch(engine, instrument, ticks, feed_bracket_quotes=True)
+    _add_replay_trade_batch(
+        engine, instrument, ticks, feed_bracket_quotes=True, intrabar_strategy=strat,
+    )
     if bar_close_ms is not None:
         o, h, l, c = bar_ohlc
         bar = _make_5m_bar_ohlc(
             (_BASE_MS + bar_close_ms) * 1_000_000,
+            open_=o, high=h, low=l, close=c, instrument=instrument,
+        )
+        engine.add_data([bar], sort=False)
+    for offset_ms, (o, h, l, c) in (extra_bars or []):
+        bar = _make_5m_bar_ohlc(
+            (_BASE_MS + offset_ms) * 1_000_000,
             open_=o, high=h, low=l, close=c, instrument=instrument,
         )
         engine.add_data([bar], sort=False)
@@ -2002,7 +2024,7 @@ def test_s26_cli_batch_stop_passed_inside_burst_closes_on_next_trade(
             (1_000, 50_200.0, "SELLER"),
             (1_000, 50_300.0, "BUYER"),
         ]
-        expected_exit_price = 50_300.0
+        expected_exit_price = 50_200.0
     else:
         specs = [
             (0, 51_000.0, "SELLER"),
@@ -2012,7 +2034,7 @@ def test_s26_cli_batch_stop_passed_inside_burst_closes_on_next_trade(
             (1_000, 50_900.0, "BUYER"),
             (1_000, 50_800.0, "SELLER"),
         ]
-        expected_exit_price = 50_800.0
+        expected_exit_price = 50_900.0
     name = f"s26_passed_{mode}_{direction}"
     engine, strat, _instrument = _run_cli_batch_engine(
         tmp_path, name, mode=mode, direction=direction, specs=specs,
@@ -2067,7 +2089,7 @@ def test_s26_cli_batch_tight_stop(tmp_path, mode, direction, passes):
         if passes:
             assert len(closed) == 1, strat.native_trade_history
             assert closed[0]["exit_reason"] == "stop_loss"
-            assert float(closed[0]["exit_price"]) == pytest.approx(later, abs=2.0)
+            assert float(closed[0]["exit_price"]) == pytest.approx(last_burst, abs=2.0)
             assert all(t.get("status") != "OPEN" for t in strat.native_trade_history)
         else:
             assert closed == []
@@ -2174,26 +2196,29 @@ def test_s26_cli_batch_target_reached_while_waiting_is_consistent(
             (0, 50_000.0, "BUYER"),
             (1_000, 50_500.0, "BUYER"),
             (1_000, 50_490.0, "SELLER"),
-            (1_000, 51_100.0, "BUYER"),
-            (1_000, 50_200.0, "SELLER"),
-            (2_000, 51_150.0, "BUYER"),
+            (1_030, 50_490.0, "SELLER"),
+            (1_080, 51_100.0, "BUYER"),
+            (1_130, 50_200.0, "SELLER"),
+            (2_030, 51_150.0, "BUYER"),
         ]
         expected_reason = "stop_loss"
-        expected_price = 51_150.0
+        expected_price = 50_200.0
     else:
         specs = [
             (0, 51_000.0, "SELLER"),
             (1_000, 50_500.0, "SELLER"),
             (1_000, 50_510.0, "BUYER"),
-            (1_000, 49_900.0, "SELLER"),
-            (1_000, 50_900.0, "BUYER"),
-            (2_000, 49_850.0, "SELLER"),
+            (1_030, 50_510.0, "BUYER"),
+            (1_080, 49_900.0, "SELLER"),
+            (1_130, 50_900.0, "BUYER"),
+            (2_030, 49_850.0, "SELLER"),
         ]
         expected_reason = "stop_loss"
-        expected_price = 49_850.0
+        expected_price = 50_900.0
     name = f"s26_target_{mode}_{direction}"
     engine, strat, _instrument = _run_cli_batch_engine(
         tmp_path, name, mode=mode, direction=direction, specs=specs,
+        latency_ms=30.0,
     )
     try:
         closed = _cli_closed_trades(strat)
@@ -2602,6 +2627,7 @@ def test_s26_live_stop_trailing_modify_and_cancel_clean(tmp_path, latency_ms):
         (2_000, 50_490.0, "BUYER"),
         (3_000, 50_800.0, "BUYER"),
         (4_000, 50_980.0, "BUYER"),
+        (300_300, 50_980.0, "BUYER"),
         (301_000, 50_900.0, "BUYER"),
         (302_000, 50_900.0, "BUYER"),
         (303_000, 50_900.0, "BUYER"),

@@ -58,6 +58,14 @@ Backtest (Replay Nautilus) only in this change. No Cribado-hashed file is edited
 - S31 — The errors for a missing or invalid `evaluation.mode` list `bar_close`, `interval` and `on_change`.
 - S32 — Loading a whole directory stays tolerant: it does not fail because its strategies use different `evaluation` settings. Running strategies with different settings in one engine still fails with a clear error.
 
+### Judgment Day 2 corrections (PR #414, round 1)
+
+- S33 — Feed order. In `interval` and `on_change`, the replay delivers each trade's quote immediately before that trade, as maker execution already does, so the venue never holds a quote older than the last processed trade and never receives, after an entry, a quote of a trade that preceded it. No stop, target or entry fills at a price that no trade from the fill onward printed. The default mode keeps its feed and its byte-identical results. The strategy refuses to run these modes on a feed that does not have this order.
+- S34 — The stop used for every decision is the tick-rounded trigger the venue receives. A rounded stop at or beyond the market counts as passed: the position closes on the next trade as `stop_loss`.
+- S35 — If an entry fills in the first millisecond of a bar, the clipping of S10 covers that bar too, so no trade before the fill enters its extremes.
+- S36 — An exit that could not be sent is tried again on the next trade; a failed attempt never leaves the strategy believing that an exit is in flight.
+- S37 — An event of an order that belongs to a previous position never changes a new entry: no rollback, no refund, no lost tracking. Signals, filled entries and tracked positions always match.
+
 ## Tasks
 
 - [x] T1 — S2–S10 — writer `gentle-ai-worker` — commit: `feat(signals): add opt-in intrabar entry evaluation` on this branch
@@ -69,7 +77,7 @@ Backtest (Replay Nautilus) only in this change. No Cribado-hashed file is edited
 - [x] T7 — S23 — writer `gentle-ai-worker` — commit: `perf(depth): speed up layering on full books` on this branch
 - [x] T8 — S24-S27 — Judgment Day 1, two fix rounds (`jd-fix-agent`), escalated on S26 with latency above 0 (L23) — commits b2dd6293, 374c20a9
 - [x] T9 — S28-S32 — writer `gentle-ai-worker` — commit: `fix(signals): check intrabar stops on every trade until accepted` on this branch
-- [ ] T10 — Judgment Day 2 on the whole PR, then merge — parent
+- [ ] T10 — S33-S37 — Judgment Day 2 on the whole PR (round 1 fix: `jd-fix-agent`), then merge — parent
 
 ## Log
 
@@ -102,3 +110,4 @@ Backtest (Replay Nautilus) only in this change. No Cribado-hashed file is edited
 - L23 (Judgment Day, round 2, commit 374c20a9): JUDGMENT: ESCALATED. JD-A-003 corroborated as CRITICAL by both judges, only with venue latency above 0: a price touch of the target sets `target_reached`, which then suppresses the stop-passed check after the venue rejects the late stop, and the position stays open without a stop or a scheduled close (LONG and SHORT, interval and on_change, 50 and 250 ms). At latency 0 the defect was not reproduced; a 740-run randomized sweep at latency 0, 50 and 250 ms showed no false stop, duplicate or reversed exit. JD-A-001, JD-A-002 and JD-A-004 stay verified. PR #414 is not merged; the next step is the owner's decision.
 - L24 (owner, 2026-12-23, selected option): «Corregirlo y hacer otro juicio (recomendado)». S29-S32 come from the informational rows of Judgment Day 1 (JD-A-005, JD-A-006, JD-B-003, JD-B-004). The text pinned for an invalid mode in `test_intrabar_evaluation.py` may change: S16 protects messages of valid `interval` strategies.
 - L25 (T9): `target_reached` removed; each protection state has a way out and a seeded randomized real-engine sweep covers latency 0, 50 and 250 ms. Parent check on 50,000 real trades of 2026-03-10: 118 stop exits (LONG at 0 ms, SHORT at 250 ms, partial TP1 plus TP2 at 250 ms), 117 in the millisecond of the touching trade and one within 600 ms, none without a touching trade, no position left open. Default mode byte-identical and hash `58fcc43c78e8010e` (writer).
+- L26 (Judgment Day 2, tree 04aa0285, two new blind judges). Severe: JD-A2-001, JD-B2-001 and JD-B2-002 (stop or target filled by a quote of a trade that preceded the entry), JD-A2-002 (stop rounded to the tick), JD-A2-003 (entry on a bar boundary), JD-A2-004 (failed close never retried), JD-B2-003 (late rejection of an old target rolls back a new entry, latency above 0). Informational: JD-A2-005 (daily limit across UTC midnight), JD-A2-006 (Generator validator accepts an invalid `evaluation.mode`), JD-B2-004 (tests and docs claim more than proven). Parent decision: remove the root cause by interleaving quote and trade, a feed that the maker path of `_add_replay_trade_batch` already uses for the same reason, instead of adding more waiting states.

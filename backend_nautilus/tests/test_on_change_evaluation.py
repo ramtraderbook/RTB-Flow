@@ -1532,7 +1532,11 @@ def _run_on_change_wick_engine(tmp_path: Path, *, pre_wick: bool = False, post_w
         bar_close_ns, open_=68000.0, high=high, low=68000.0, close=68000.0,
         ts_init_ns=bar_close_ns, instrument=instrument,
     )
-    engine.add_data([*ticks, bar], sort=False)
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+    _add_replay_trade_batch(
+        engine, instrument, ticks, feed_bracket_quotes=True, intrabar_strategy=strat,
+    )
+    engine.add_data([bar], sort=False)
     engine.sort_data()
     engine.run(streaming=True)
     _finish_replay(
@@ -1646,7 +1650,11 @@ def _run_on_change_file_engine(case_dir: Path) -> dict[str, bytes]:
         bar_close_ns, open_=68000.0, high=68000.0, low=68000.0, close=68000.0,
         ts_init_ns=bar_close_ns, instrument=instrument,
     )
-    engine.add_data([*ticks, bar], sort=False)
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+    _add_replay_trade_batch(
+        engine, instrument, ticks, feed_bracket_quotes=True, intrabar_strategy=strat,
+    )
+    engine.add_data([bar], sort=False)
     engine.sort_data()
     engine.run(streaming=True)
     _finish_replay(
@@ -1900,7 +1908,11 @@ def test_s14_real_engine_min_notional_retry_submits_one_long_at_51000(tmp_path):
         )
     ]
     try:
-        engine.add_data(ticks, sort=False)
+        from scripts.run_backtest_nautilus import _add_replay_trade_batch
+        _add_replay_trade_batch(
+            engine, instrument, ticks,
+            feed_bracket_quotes=True, intrabar_strategy=strat,
+        )
         engine.sort_data()
         engine.run(streaming=True)
         assert len(strat.signals) == 1
@@ -2027,8 +2039,10 @@ def _run_paired_on_change_engine(tmp_path: Path, name: str, tick_specs):
         _paired_engine_tick(_BASE_MS + offset, price, sides[side], instrument)
         for offset, price, side in tick_specs
     ]
-    quotes = quotes_from_trade_ticks(ticks, instrument)
-    engine.add_data([ev for pair in zip(ticks, quotes) for ev in pair], sort=False)
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+    _add_replay_trade_batch(
+        engine, instrument, ticks, feed_bracket_quotes=True, intrabar_strategy=strat,
+    )
     engine.sort_data()
     engine.run(streaming=True)
     return engine, strat
