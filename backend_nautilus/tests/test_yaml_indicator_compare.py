@@ -878,3 +878,102 @@ def test_post_only_htf_operand_open_position_exit_and_context_refresh():
     assert registry.get(rhs) is None
 
 
+# ── T2 research-validation YAML ─────────────────────────────────────────────
+
+
+def test_research_long_daily_donchian20_h12_yaml_loads_strict_with_exact_rule():
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "backend/signals/research_strategies/research_long_daily_donchian20_h12.yaml"
+    )
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert "execution" not in raw
+
+    loaded = load_strategies(path.parent, strategy_name=path.stem, strict=True)
+    assert list(loaded) == ["research_long_daily_donchian20_h12"]
+    strategy = loaded["research_long_daily_donchian20_h12"]
+    assert strategy.direction == "LONG"
+    assert strategy.enabled is True
+    assert strategy.macro_entry_gate_enabled is False
+    assert "research" in strategy.description.lower()
+    assert "not for paper/live" in strategy.description.lower()
+    assert len(strategy.required_conditions) == 1
+    cond = strategy.required_conditions[0]
+    assert cond.module == "general"
+    assert cond.indicator == "ohlcv_close"
+    assert cond.timeframe is None
+    assert cond.operator == ">"
+    assert cond.value is None
+    assert cond.value_indicator == "donchian_1D_upper"
+    assert cond.value_timeframe is None
+    assert cond.value_lag_evaluations == 1
+    assert cond.only_at_close == "1D"
+    assert cond.description
+    assert strategy.optional_conditions is None
+    assert strategy.allowed_market_modes == [
+        "TRENDING_BULLISH",
+        "TRENDING_BEARISH",
+        "RANGE",
+        "TRANSITION",
+    ]
+    assert strategy.stop_loss is not None
+    assert strategy.stop_loss.type == "none"
+    assert strategy.take_profit is None
+    assert strategy.take_profit_2 is None
+    assert strategy.exit_config is not None
+    assert strategy.exit_config.trailing_enabled is False
+    assert strategy.exit_config.exit_on_context_invalidation is False
+    assert strategy.exit_config.exit_on_exhaustion is False
+    assert strategy.exit_config.max_hold_seconds == 43200
+    assert strategy.position_size.sizing_mode == "convergence"
+    assert strategy.position_size.base_pct == 100.0
+    assert strategy.position_size.per_extra_optional == 0.0
+    assert strategy.position_size.max_pct == 100.0
+    assert strategy.execution.entry_order == "market"
+
+
+@pytest.mark.parametrize("pre, exit_value, restored", [
+    ({}, 100, None),
+    ({"donchian_4h_upper": 110}, 110, 110),
+    ({"donchian_4h_upper": None}, None, None),
+])
+def test_unrelated_legacy_key_retains_overlay_contract(pre, exit_value, restored):
+    from backend_nautilus.backtest.nautilus_cache_evaluator import _feed_snapshot
+
+    rhs = "donchian_4h_upper"
+    registry = RegistryAdapter()
+    strategy = _make_strategy(_cond(indicator=rhs, value=125, operator="<"))
+    strategy.required_conditions.append(_cond(
+        description="independent comparison",
+        indicator="ohlcv_close", value=None, value_indicator="independent_4h_rhs",
+    ))
+    exits, refreshes = [], []
+
+    def check_exit(price, timestamp, *, skip_condition_exits):
+        if not skip_condition_exits:
+            exits.append(registry.get(rhs))
+        return False
+
+    host = SimpleNamespace(
+        _strategies={strategy.name: strategy},
+        _current_position=None, _pending_native_exit=None, _sim=None,
+        _maybe_daily_reset=lambda timestamp: None,
+        _check_exit_at_price=check_exit,
+        _update_context=lambda timestamp: refreshes.append(registry.get(rhs)),
+        _evaluate=lambda timestamp: None,
+    )
+    ctx = SimpleNamespace(
+        registry=registry, strategy=host, last_4h_boundary_ms=None,
+        context_refresh_pending=False, dropped_values=0, eval_errors=0,
+    )
+    t = 10 * ONE_DAY_MS
+    _feed_snapshot(ctx, {"ohlcv_close": 125, rhs: 100}, t - FIVE_MIN_MS)
+    host._current_position = object()
+    _feed_snapshot(ctx, {"ohlcv_close": 125, **pre}, t, values_post_htf={rhs: 150})
+
+    assert ctx.eval_errors == 0
+    assert exits == [exit_value]
+    assert refreshes == [150]
+    assert registry.get(rhs) == restored
+
+

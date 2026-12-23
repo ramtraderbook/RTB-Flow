@@ -117,6 +117,37 @@ def test_loader_returns_typed_config(tmp_path, block, expected):
 
 
 def test_loader_preserves_every_repo_yaml(tmp_path):
+    # T1 added four optional comparison fields to SignalCondition. They are all
+    # None for every repo YAML; strip them (after asserting None on every
+    # condition occurrence) so the legacy baseline fingerprint still guards
+    # every other Strategy field unchanged.
+    new_condition_fields = (
+        "value_indicator",
+        "value_timeframe",
+        "value_lag_evaluations",
+        "only_at_close",
+    )
+
+    def assert_and_strip_condition(condition: dict, where: str) -> None:
+        missing = [field for field in new_condition_fields if field not in condition]
+        assert not missing, f"{where}: missing {missing}"
+        assert all(condition[field] is None for field in new_condition_fields), (
+            f"{where}: expected {new_condition_fields} all None, got "
+            f"{ {field: condition[field] for field in new_condition_fields} }"
+        )
+        for field in new_condition_fields:
+            del condition[field]
+
+    def strip_other_condition_fields(node, where: str) -> None:
+        if isinstance(node, dict):
+            if any(field in node for field in new_condition_fields):
+                assert_and_strip_condition(node, where)
+            for key, value in node.items():
+                strip_other_condition_fields(value, f"{where}.{key}")
+        elif isinstance(node, list):
+            for index, item in enumerate(node):
+                strip_other_condition_fields(item, f"{where}[{index}]")
+
     baseline_fields = {}
     for path in sorted(STRATEGIES.iterdir()):
         if path.suffix not in {".yaml", ".yml"}:
@@ -130,6 +161,17 @@ def test_loader_preserves_every_repo_yaml(tmp_path):
         assert implicit == explicit, path.name
         old_fields = asdict(implicit)
         old_fields.pop("execution", None)
+        for index, condition in enumerate(old_fields.get("required_conditions", [])):
+            assert_and_strip_condition(
+                condition, f"{path.name}.required_conditions[{index}]"
+            )
+        optional = old_fields.get("optional_conditions")
+        if optional is not None:
+            for index, condition in enumerate(optional.get("conditions", [])):
+                assert_and_strip_condition(
+                    condition, f"{path.name}.optional_conditions.conditions[{index}]"
+                )
+        strip_other_condition_fields(old_fields, path.name)
         baseline_fields[path.name] = old_fields
     assert baseline_fields
     serialized = json.dumps(baseline_fields, sort_keys=True, ensure_ascii=False).encode("utf-8")
