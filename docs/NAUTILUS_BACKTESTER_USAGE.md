@@ -315,6 +315,21 @@ evaluation:
   rejected as immediately triggerable (e.g. Binance -2021) closes at market when
   a processed trade passed it; when only a lagging quote would reject it, the
   submission waits for a fresh quote without closing.
+  **Entry slices (T5a/S6):** a real venue fills MARKET, FOK and IOC entries in
+  several slices. Every later fill resizes the native stop and re-splits
+  TP1/TP2 over the final filled quantity through the same growth machinery
+  maker entries use (`_grow_protective_leg`, the `grow=True` protective-order
+  path): before stop submission the waiting stop uses the accumulated filled
+  qty, between submission and acceptance the pending-size resize is carried to
+  acceptance, and after acceptance the stop is amended (or cancelled/replaced
+  for a live `STOP_MARKET`, since Binance rejects STOP_MARKET modifies). A
+  rejected modify recovers the stop or closes the remainder; a late slice after
+  the stop was triggered/in a full close is closed too (no reversal, no
+  leftover). Entry qty/fee/VWAP, stop trigger reference, daily slot and signal
+  are counted once per entry; tiny TP allocations below the instrument quantity
+  step are cancelled/omitted rather than sent as zero-size legs. Non-intrabar
+  bar-close `--native-brackets` market entries size the first stop to the full
+  intended quantity, so they already cover later slices without this path.
   **Previous-position events (S37):** in `interval`/`on_change` Replay and live
   (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or

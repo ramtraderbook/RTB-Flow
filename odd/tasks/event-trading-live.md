@@ -24,7 +24,8 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - [ ] T2 — S10 — study — parent and writer
 - [x] T3 — S5 — writer — commit: `feat(signals): FOK and IOC limit entries for intrabar strategies`
 - [x] T4 — S6 — writer — commit: `feat(live): run intrabar strategies in paper and testnet`
-- [ ] T5a — S6, S26 — writer — commit: `fix(live): protect every filled slice of an intrabar entry`
+- [x] T5a — S6, S26 — writer — commit: `fix(live): protect every filled slice of an intrabar entry`
+- [ ] T5b — S6, S9 — writer — commit: `fix(live): act on what the first real paper session showed`
 - [ ] T5 — S7 — writer — commit: `feat(live): deliver L2 snapshots to intrabar strategies in paper`
 - [ ] T6 — S8 — Judgment Day
 - [ ] T7 — S9 — paper run and comparison — parent
@@ -37,3 +38,9 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - L4 (T1): reviewed by the parent, 93 new tests rerun. `max_daily_trades` keeps its default of 10, which also limits second-level strategies unless the YAML declares it; kept as a safety limit and documented.
 - L5 (T3): reviewed by the parent, 53 tests rerun. `_strategy_uses_limit_tif` hides a load error behind `strategies = {}`; the CLI sets the flag before, so it is left to Judgment Day (T6). T2 lives in `l2-second-level.md` on branch research/l2-second-level.
 - L6 (T4): 55 new tests rerun by the parent; live files 584 passed (writer). Gap reported by the writer and not accepted by the parent: a slice that fills after the stop was accepted does not resize it (T5a).
+- L7 (first real paper session, commit 70d353f0, 20 min, interval 0.5 s, FOK 2 bps, a diagnostic strategy without edge; log and harness in `D:/RTB-Flow/results/event_paper`): 48 entries sent, 37 filled, 11 killed; no unprotected position seen. Findings for T5b:
+  1. Five stops that had been resized after TP1 were filled twice by the sandbox; the engine rejected the second fill ("Order overfill rejected"), 9 messages. Find out whether the sandbox account or position was altered and whether our resize causes it.
+  2. "Cannot cancel an order with INITIALIZED" 48 messages, several per killed FOK entry (11 killed).
+  3. Decision to submit takes 88 ms (median) and up to 217 ms, because the entry waits for a later market event. That wait exists so that Replay cannot fill on the decision trade; live has a real book and does not need it unless the book is older than the decision.
+  4. Trades reach us about 120 ms older than the best bid and ask, so the sandbox logs "Skipping stale trade" 18,716 times; and it skips 311,285 quotes as stale, often by 1 ms (60 of the 62 MB of log). Find out whether these are duplicates or real quotes that the simulated venue is losing, because that would make paper fills wrong.
+- L8 (T5a): RED 33 failed, GREEN 80 passed; reruns by the parent passed. The non-intrabar live market entry does not have the gap: its stop covers the intended quantity.

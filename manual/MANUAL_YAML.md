@@ -576,7 +576,20 @@ Semántica y garantías:
   efectivamente llenada, una sola vez, y el remanente no se llena después. FOK
   nunca llena parcialmente (todo o nada).
 - La protección (stop nativo y targets) se arma inmediatamente después del fill,
-  igual que en una entrada MARKET intrabar. Comisiones: la orden es taker y paga
+  igual que en una entrada MARKET intrabar. En un venue real MARKET, FOK e IOC
+  pueden llenarse en varias slices: cada fill posterior mantiene el stop nativo
+  cubriendo la cantidad abierta y reparte TP1/TP2 sobre la cantidad final
+  llenada, reutilizando el growth de las entradas maker (`_grow_protective_leg`,
+  `_resize_bracket_sl_to_remaining`); antes de enviar el stop se usa la cantidad
+  acumulada, entre envío y aceptación se traslada el resize pendiente, y tras
+  aceptar se modifica o reemplaza el stop (en live un `STOP_MARKET` se
+  cancela/reemplaza, porque Binance rechaza su modify). Un modify rechazado
+  recupera el stop o cierra el remanente; una slice tardía que llega cuando el
+  stop ya se disparó o hay un cierre en vuelo también se cierra, sin reversión
+  ni remanente. El ledger, la fee, el VWAP de entrada, el precio de stop de
+  referencia, el cupo diario y la señal se cuentan una sola vez por entrada; las
+  asignaciones de TP por debajo del mínimo del instrumento se cancelan/omiten en
+  vez de enviarse en cero. Comisiones: la orden es taker y paga
   `taker_fee` según la liquidez real del fill. El `execution_haircut` existente
   sigue siendo un recorte post-hoc de fitness/ranking (`--slippage-pct`) que no
   modifica fills ni ledger y no se suma como costo al fill: `max_slippage_bps`
