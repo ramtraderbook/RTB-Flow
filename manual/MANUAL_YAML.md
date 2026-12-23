@@ -485,6 +485,18 @@ evaluation:
   `on_change` registra `evaluation_mode: on_change`,
   `evaluation_l2_update_ms` (sin `evaluation_interval_seconds`); el path
   default/bar_close no agrega claves y sigue byte-idéntico.
+- **Precio siempre disponible y guards ruidosos (S11):** el planeamiento compartido
+  incluye `OHLCVActor` en toda estrategia y modo, incluso con
+  `macro_entry_gate_enabled: false` y condiciones solo depth/orderflow, sin cambiar
+  los números de cobertura ni los planes existentes que ya lo tenían. Si las
+  evaluaciones de entrada se intentaron y un guard bloqueó todas (precio faltante,
+  warm-up/freshness, ventana de señal, liquidation halt, posición, cooldown, cupo
+  daily, etc.), se emite un único WARNING al detener (en vivo, una vez por
+  sesión tras 60 s de tiempo de exchange) nombrando el guard dominante y
+  `metrics.json` agrega `entry_evaluations_attempted`,
+  `entry_evaluations_allowed`, `entry_evaluations_blocked_by_guard` y
+  `entry_evaluation_dominant_guard` solo en ese caso anormal; los runs normales no
+  cambian.
 
 ### execution (opcional)
 

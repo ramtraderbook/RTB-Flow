@@ -88,6 +88,22 @@ def plan_with_indicator_operands(strategies: Iterable[Any], **kwargs: Any) -> An
     """Plan actors for strategies including ``value_indicator`` operands."""
     from backend_nautilus.backtest import actor_planner
 
-    return actor_planner.plan_for_strategies(
+    plan = actor_planner.plan_for_strategies(
         prepare_strategies_for_planning(strategies), **kwargs
     )
+    return _ensure_ohlcv_actor(plan)
+
+
+def _ensure_ohlcv_actor(plan: Any) -> Any:
+    """Guarantee OHLCVActor without touching refs, coverage or existing plans."""
+    if "OHLCVActor" in plan.actors:
+        return plan
+    from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
+
+    canonical = set(FULL_ACTOR_ORDER)
+    ordered = [actor for actor in plan.actors if actor in canonical]
+    ordered.append("OHLCVActor")
+    ordered.sort(key=FULL_ACTOR_ORDER.index)
+    appended = [actor for actor in plan.actors if actor not in canonical]
+    plan.actors = ordered + appended
+    return plan

@@ -416,6 +416,24 @@ evaluation:
   `evaluation_l2_update_ms`; opt-in `on_change` runs label
   `evaluation_mode: on_change` and `evaluation_l2_update_ms` without
   `evaluation_interval_seconds`; default runs gain no keys.
+- **Always-planned price actor (S11):** the shared planning entry
+  (`backend_nautilus/signals/planning.py`) keeps `OHLCVActor` in every
+  strategy plan in every lane and mode, including `macro_entry_gate_enabled:
+  false` strategies whose conditions use only depth/orderflow keys. It is
+  ordered canonically before the strategy without changing coverage counts
+  (`total_required`/`mapped`/`unsupported`) or plans that already had it.
+- **All entry evaluations blocked is loud (S11):** per-guard counters cover
+  `missing_price`, `freshness_warmup`, `freshness_stale`, `signal_window`,
+  `liquidation_halt`, `position_gate`, `maker_drain`, `cooldown`,
+  `daily_limit`, `disabled` and `depth_hold` across `bar_close`,
+  `interval` and `on_change`. When at least one entry evaluation was attempted
+  and none was allowed, one WARNING at stop names the dominant guard, and
+  `metrics.json` gains `entry_evaluations_attempted`,
+  `entry_evaluations_allowed`, `entry_evaluations_blocked_by_guard` and
+  `entry_evaluation_dominant_guard` (only in that abnormal case; normal runs
+  keep byte-identical metrics). Live emits the same warning once per session
+  after 60 s of exchange time (or at stop if the session ends sooner) and never
+  repeats it.
 - **Limits (fail-closed, clear message naming the strategy and reason; same for
   `interval` and `on_change`):**
   - **Cribado and mainnet only are rejected.** Cribado (single and batch cache

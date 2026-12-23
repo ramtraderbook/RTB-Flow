@@ -185,6 +185,10 @@ def _refusal_should_emit(strategy: Any, name: str, kind: str) -> bool:
 # keeps the hot eval path quiet if one slips through). Reset in tests as needed.
 _A3_NAKED_SL_WARNED: set[str] = set()
 
+# Live loud-warning delay (exchange event time, ms) before reporting an
+# all-blocked entry-evaluation session. Backtest waits for on_stop.
+_LIVE_ALL_BLOCKED_WARN_MS = 60_000.0
+
 # 4H bar step
 _4H_STEP = 4
 _4H_AGG = BarAggregation.HOUR
@@ -358,6 +362,11 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_depth_key_actors_cache: Optional[dict[str, frozenset[str]]] = None
         self._on_change_depth_holds: dict[str, tuple[frozenset[str], int]] = {}
         self._on_change_strategy_watched_keys_cache: Optional[dict[str, frozenset[str]]] = None
+        self._entry_eval_attempted: int = 0
+        self._entry_eval_allowed: int = 0
+        self._entry_eval_blocked_by_guard: dict[str, int] = {}
+        self._entry_eval_first_blocked_ms: Optional[float] = None
+        self._entry_eval_blocked_all_warned: bool = False
         self._on_change_depth_subscribed: tuple[type, ...] = ()
         self._in_snapshot_evaluation: bool = False
         self._in_intrabar_trade_evaluation: bool = False
@@ -740,6 +749,7 @@ class YAMLSignalStrategy(Strategy):
         # funding-settlement-scoped per-run state HERE (on_start), never in
         # on_stop (which runs before the runner reads these counters).
         self._reset_funding_run_state()
+        self._reset_entry_eval_guard_run_state()
 
         # In live_mode, sub-components emit INFO logs (not suppressed to DEBUG).
         # In backtest, they are silenced to DEBUG to reduce noise.
@@ -924,6 +934,109 @@ class YAMLSignalStrategy(Strategy):
             trade['_replay_eod_close_requested'] = True
             self._stamp_eod_exit_decision(trade)
 
+    # ── Entry-evaluation guard diagnostics (S11) ─────────────────────────────
+
+    def _reset_entry_eval_guard_run_state(self) -> None:
+        """Reset per-run guard counters in on_start (never on_stop)."""
+        self._entry_eval_attempted = 0
+        self._entry_eval_allowed = 0
+        self._entry_eval_blocked_by_guard = {}
+        self._entry_eval_first_blocked_ms = None
+        self._entry_eval_blocked_all_warned = False
+
+    def _entry_eval_dominant_guard(self) -> Optional[str]:
+        counts = getattr(self, "_entry_eval_blocked_by_guard", None) or {}
+        if not counts:
+            return None
+        return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+    def _entry_eval_guard_summary(self) -> dict[str, object]:
+        counts = getattr(self, "_entry_eval_blocked_by_guard", None) or {}
+        total = sum(int(value) for value in counts.values())
+        attempted = int(getattr(self, "_entry_eval_attempted", 0) or 0)
+        if attempted < total:
+            attempted = total
+        return {
+            "attempted": attempted,
+            "allowed": int(getattr(self, "_entry_eval_allowed", 0) or 0),
+            "blocked_by_guard": {
+                guard: int(counts[guard]) for guard in sorted(counts)
+            },
+            "dominant_guard": self._entry_eval_dominant_guard(),
+        }
+
+    def _record_entry_eval_allowed(self) -> None:
+        self._entry_eval_attempted = int(getattr(self, "_entry_eval_attempted", 0) or 0) + 1
+        self._entry_eval_allowed = int(getattr(self, "_entry_eval_allowed", 0) or 0) + 1
+
+    def _record_entry_eval_blocked(self, guard: str, now_ms: Optional[float] = None) -> None:
+        guard = str(guard or "unknown")
+        self._entry_eval_attempted = int(getattr(self, "_entry_eval_attempted", 0) or 0) + 1
+        counts = getattr(self, "_entry_eval_blocked_by_guard", None)
+        if not isinstance(counts, dict):
+            counts = {}
+            self._entry_eval_blocked_by_guard = counts
+        counts[guard] = int(counts.get(guard, 0)) + 1
+        if now_ms is not None and not isinstance(now_ms, bool):
+            try:
+                stamp = float(now_ms)
+            except (TypeError, ValueError):
+                stamp = None
+            if (stamp is not None and math.isfinite(stamp)
+                    and getattr(self, "_entry_eval_first_blocked_ms", None) is None):
+                self._entry_eval_first_blocked_ms = stamp
+        self._maybe_warn_entry_eval_all_blocked(now_ms, at_stop=False)
+
+    def _maybe_warn_entry_eval_all_blocked(
+        self, now_ms: Optional[float] = None, *, at_stop: bool = False,
+    ) -> bool:
+        if int(getattr(self, "_entry_eval_attempted", 0) or 0) <= 0:
+            return False
+        if int(getattr(self, "_entry_eval_allowed", 0) or 0) > 0:
+            return False
+        if getattr(self, "_entry_eval_blocked_all_warned", False):
+            return False
+        if not at_stop:
+            live_mode = bool(getattr(getattr(self, "_config", None), "live_mode", False))
+            if not live_mode:
+                return False
+            first = getattr(self, "_entry_eval_first_blocked_ms", None)
+            if first is None or now_ms is None:
+                return False
+            try:
+                elapsed = float(now_ms) - float(first)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(elapsed) or elapsed < _LIVE_ALL_BLOCKED_WARN_MS:
+                return False
+        summary = self._entry_eval_guard_summary()
+        counts = summary["blocked_by_guard"]
+        counts_text = ", ".join(
+            f"{guard}={counts[guard]}" for guard in sorted(counts)
+        ) or "none"
+        self._entry_eval_blocked_all_warned = True
+        logger.warning(
+            "Entry evaluations were attempted %d time(s) but ALL were blocked "
+            "by guards (allowed=0, dominant guard: %s; per guard: %s). "
+            "No entry evaluation was ever allowed — this is NOT a run without "
+            "signals.",
+            summary["attempted"], summary["dominant_guard"], counts_text,
+        )
+        return True
+
+    def _entry_eval_guard_metadata(self) -> dict[str, object]:
+        attempted = int(getattr(self, "_entry_eval_attempted", 0) or 0)
+        allowed = int(getattr(self, "_entry_eval_allowed", 0) or 0)
+        if attempted <= 0 or allowed > 0:
+            return {}
+        summary = self._entry_eval_guard_summary()
+        return {
+            "entry_evaluations_attempted": attempted,
+            "entry_evaluations_allowed": allowed,
+            "entry_evaluations_blocked_by_guard": summary["blocked_by_guard"],
+            "entry_evaluation_dominant_guard": summary["dominant_guard"],
+        }
+
     def _warn_unavailable_value_indicators(self) -> None:
         """Log one WARNING at strategy stop for never-available RHS operands."""
         if getattr(self, "_value_indicator_absence_warned", False):
@@ -1091,6 +1204,17 @@ class YAMLSignalStrategy(Strategy):
             try:
                 logger.warning(
                     "value_indicator absence diagnostic failed at strategy stop: %s",
+                    exc,
+                    exc_info=True,
+                )
+            except Exception:
+                pass
+        try:
+            self._maybe_warn_entry_eval_all_blocked(at_stop=True)
+        except Exception as exc:
+            try:
+                logger.warning(
+                    "entry-evaluation guard diagnostic failed at strategy stop: %s",
                     exc,
                     exc_info=True,
                 )
@@ -2293,9 +2417,9 @@ class YAMLSignalStrategy(Strategy):
                 )
         self._evaluation_scope_validated = True
 
-    def _intrabar_entry_guards_allow(
-        self, now_ms: float, ts_event: int, price: float,
-    ) -> bool:
+    def _intrabar_entry_guards_reason(
+        self, now_ms: float, ts_event: int, price: float | None = None,
+    ) -> Optional[str]:
         # Same warm-up guard as on_bar's 5m entry path: ohlcv_close must be
         # published/valid before any entry evaluation.
         ohlcv_close = self._config.registry.get("ohlcv_close")
@@ -2304,23 +2428,28 @@ class YAMLSignalStrategy(Strategy):
             or not isinstance(ohlcv_close, (int, float))
             or ohlcv_close <= 0
         ):
-            return False
+            return "missing_price"
         if getattr(self, "_liq_halt_fired_this_bar", False):
-            return False
+            return "liquidation_halt"
         tracker = getattr(self, "_freshness_tracker", None)
         if tracker is not None:
             if tracker.is_in_warmup_cooldown(now_ms):
-                return False
+                return "freshness_warmup"
             has_stale, _ = tracker.has_critical_stale(now_ms)
             if has_stale:
-                return False
+                return "freshness_stale"
         signal_start = getattr(self, "_signal_start_ms", None)
         signal_end = getattr(self, "_signal_end_ms", None)
         if signal_start is not None and ts_event <= signal_start * 1_000_000:
-            return False
+            return "signal_window"
         if signal_end is not None and ts_event >= signal_end * 1_000_000:
-            return False
-        return True
+            return "signal_window"
+        return None
+
+    def _intrabar_entry_guards_allow(
+        self, now_ms: float, ts_event: int, price: float,
+    ) -> bool:
+        return self._intrabar_entry_guards_reason(now_ms, ts_event, price) is None
 
     def _maybe_evaluate_interval(self, now_ms: float, tick: TradeTick) -> None:
         cfg = self._evaluation_config()
@@ -2334,9 +2463,11 @@ class YAMLSignalStrategy(Strategy):
         if last_step is not None and step_index <= last_step:
             return
         self._last_intrabar_step_index = step_index
-        if not self._intrabar_entry_guards_allow(
+        guard = self._intrabar_entry_guards_reason(
             now_ms, tick.ts_event, float(tick.price),
-        ):
+        )
+        if guard is not None:
+            self._record_entry_eval_blocked(guard, now_ms)
             return
         self._evaluate(now_ms, price_override=float(tick.price))
 
@@ -2547,19 +2678,27 @@ class YAMLSignalStrategy(Strategy):
                 pending.update(held_blocked)
             if price is None:
                 pending.update(target)
+                self._record_entry_eval_blocked("missing_price", now_ms)
                 return
-            if not self._intrabar_entry_guards_allow(now_ms, ts_event, price):
+            guard = self._intrabar_entry_guards_reason(now_ms, ts_event, price)
+            if guard is not None:
                 pending.update(target)
+                self._record_entry_eval_blocked(guard, now_ms)
                 return
             if not target:
+                if held_blocked:
+                    self._record_entry_eval_blocked("depth_hold", now_ms)
                 return
             self._evaluate_on_change_target(target, now_ms, price)
             return
         if not pending:
             return
         if price is None:
+            self._record_entry_eval_blocked("missing_price", now_ms)
             return
-        if not self._intrabar_entry_guards_allow(now_ms, ts_event, price):
+        guard = self._intrabar_entry_guards_reason(now_ms, ts_event, price)
+        if guard is not None:
+            self._record_entry_eval_blocked(guard, now_ms)
             return
         strategy_keys = self._on_change_strategy_watched_keys_map()
         held_keys = set(holds.keys())
@@ -2572,12 +2711,14 @@ class YAMLSignalStrategy(Strategy):
             emitted = getattr(self, "_on_change_refusal_emitted", None)
             if emitted is not None:
                 emitted.clear()
+            self._record_entry_eval_blocked("disabled", now_ms)
             return
         target = frozenset(
             name for name in pending_enabled
             if not (held_keys & strategy_keys.get(name, frozenset()))
         )
         if not target:
+            self._record_entry_eval_blocked("depth_hold", now_ms)
             return
         self._evaluate_on_change_target(target, now_ms, price)
 
@@ -2626,17 +2767,20 @@ class YAMLSignalStrategy(Strategy):
     def evaluation_result_metadata(self) -> dict[str, object]:
         cfg = self._evaluation_config()
         if cfg.is_interval:
-            return {
+            metadata = {
                 "evaluation_mode": "interval",
                 "evaluation_interval_seconds": cfg.interval_seconds,
                 "evaluation_l2_update_ms": cfg.effective_l2_update_ms,
             }
-        if cfg.is_on_change:
-            return {
+        elif cfg.is_on_change:
+            metadata = {
                 "evaluation_mode": "on_change",
                 "evaluation_l2_update_ms": cfg.effective_l2_update_ms,
             }
-        return {}
+        else:
+            metadata = {}
+        metadata.update(self._entry_eval_guard_metadata())
+        return metadata
 
     def entry_execution_result_metadata(self) -> dict[str, object]:
         """Metrics for taker LIMIT FOK/IOC entries; empty for every other run."""
@@ -2693,6 +2837,15 @@ class YAMLSignalStrategy(Strategy):
             if price is None or not isinstance(price, (int, float)) or price <= 0:
                 # ohlcv_close not yet available (should not happen after first bar,
                 # but guard defensively — mirrors master's startup behavior).
+                try:
+                    _bar_close_mode = (
+                        getattr(self._evaluation_config(), "mode", "bar_close")
+                        == "bar_close"
+                    )
+                except Exception:
+                    _bar_close_mode = True
+                if _bar_close_mode:
+                    self._record_entry_eval_blocked("missing_price", now_ms)
                 return
             self._last_eval_ms = now_ms
             # Track last bar close for deterministic END_OF_DATA synthetic close.
@@ -2896,16 +3049,17 @@ class YAMLSignalStrategy(Strategy):
 
             signal_start = getattr(self, "_signal_start_ms", None)
             signal_end = getattr(self, "_signal_end_ms", None)
-            if (
-                self._evaluation_config().mode == "bar_close"
-                and not self._liq_halt_fired_this_bar
-                and (signal_start is None or bar.ts_event > signal_start * 1_000_000)
-                and (signal_end is None or bar.ts_event < signal_end * 1_000_000)
-            ):
-                self._evaluate(now_ms)
-            # else: interval/on_change modes evaluate from on_trade_tick; or
-            # Post-Halt Order Suppression / signal window blocks new-entry
-            # evaluation.
+            if self._evaluation_config().mode == "bar_close":
+                if self._liq_halt_fired_this_bar:
+                    self._record_entry_eval_blocked("liquidation_halt", now_ms)
+                elif (
+                    (signal_start is None or bar.ts_event > signal_start * 1_000_000)
+                    and (signal_end is None or bar.ts_event < signal_end * 1_000_000)
+                ):
+                    self._evaluate(now_ms)
+                else:
+                    self._record_entry_eval_blocked("signal_window", now_ms)
+            # else: interval/on_change modes evaluate from on_trade_tick.
 
         elif bar.bar_type == self._bar_type_4h:
             self._update_context(now_ms)
@@ -2969,6 +3123,7 @@ class YAMLSignalStrategy(Strategy):
         if not position_gate_blocked and getattr(self, "_limit_entry", None) is None:
             if self._maker_drain_issue(log_block=True) is not None:
                 _mark_blocked(remaining_target)
+                self._record_entry_eval_blocked("maker_drain", now_ms)
                 return
         if position_gate_blocked and getattr(self, "_limit_entry", None) is None:
             if self._current_position is None and self._pending_native_exit is not None:
@@ -2976,6 +3131,7 @@ class YAMLSignalStrategy(Strategy):
                     "_evaluate blocked: native exit in-flight (_pending_native_exit set)"
                 )
             _mark_blocked(remaining_target)
+            self._record_entry_eval_blocked("position_gate", now_ms)
             return
 
         # Price from registry (FR — PRICE SOURCE rule), or the triggering trade
@@ -2986,6 +3142,7 @@ class YAMLSignalStrategy(Strategy):
             price = float(price_override)
         if not price or price <= 0:
             _mark_blocked(remaining_target)
+            self._record_entry_eval_blocked("missing_price", now_ms)
             return
 
         # Context validity check (replica engine.py:362-367)
@@ -2996,6 +3153,8 @@ class YAMLSignalStrategy(Strategy):
             self._update_context(now_ms)
 
         # CAPA 2: per-strategy triggers
+        evaluated_any = False
+        blocked_guard: Optional[str] = None
         for name, strategy in self._strategies.items():
             if on_change_target is not None and name not in on_change_target:
                 continue
@@ -3010,18 +3169,26 @@ class YAMLSignalStrategy(Strategy):
             )
             resting = getattr(self, "_limit_entry", None) is not None
             if not resting and (in_loop_blocked or self._maker_drain_issue(log_block=True) is not None):
+                if blocked_guard is None:
+                    blocked_guard = "position_gate" if in_loop_blocked else "maker_drain"
                 _mark_blocked([name, *remaining_target])
                 break
             if not strategy.enabled:
                 if pending is not None:
                     pending.discard(name)
                     self._clear_on_change_refusal_state(name)
+                if blocked_guard is None:
+                    blocked_guard = "disabled"
                 continue
             if not resting:
                 if not self._check_cooldown(name, strategy.cooldown_seconds, now_ms):
+                    if blocked_guard is None:
+                        blocked_guard = "cooldown"
                     _mark_blocked([name])
                     continue
                 if not self._check_daily_limit(name, strategy.max_daily_trades):
+                    if blocked_guard is None:
+                        blocked_guard = "daily_limit"
                     _mark_blocked([name])
                     continue
 
@@ -3032,6 +3199,7 @@ class YAMLSignalStrategy(Strategy):
             except BacktestInvalidStrategyError:
                 # Propagate — caller (BacktestEngine) should abort this strategy.
                 raise
+            evaluated_any = True
 
             if price_override is not None:
                 self._apply_interval_evaluation_price(strategy, evaluation, price)
@@ -3228,6 +3396,12 @@ class YAMLSignalStrategy(Strategy):
                     else:
                         self._pending_entry_refund = None
                     self._record_consumed_signal(name, sig, now_ms)
+        if evaluated_any:
+            self._record_entry_eval_allowed()
+        else:
+            self._record_entry_eval_blocked(
+                blocked_guard or "no_evaluable_strategy", now_ms,
+            )
 
     def _apply_interval_evaluation_price(
         self, strategy: SignalStrategy, evaluation: EvaluationResult, price: float

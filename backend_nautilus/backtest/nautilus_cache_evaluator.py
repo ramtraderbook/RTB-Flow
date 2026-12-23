@@ -1012,6 +1012,9 @@ def _feed_snapshot(
     # ORIGINAL `return` used to sit, before the context-refresh block existed
     # further up in the function.
     if not price_valid:
+        recorder = getattr(strategy, "_record_entry_eval_blocked", None)
+        if callable(recorder):
+            recorder("missing_price", ts_ms)
         return
 
     strategy._last_eval_ms = ts_ms
@@ -1147,6 +1150,14 @@ def _finalize_strategy(
     metrics["eval_errors"] = ctx.eval_errors
     metrics["dropped_values"] = ctx.dropped_values
     metrics["eval_clean"] = (ctx.eval_errors == 0 and ctx.dropped_values == 0)
+    eval_meta_fn = getattr(ctx.strategy, "evaluation_result_metadata", None)
+    if callable(eval_meta_fn):
+        try:
+            eval_meta = eval_meta_fn() or {}
+        except Exception:
+            eval_meta = {}
+        if isinstance(eval_meta, dict):
+            metrics.update(eval_meta)
     # JD-A-R5 FIX M3(b): an unclean eval (some snapshot dropped a registry
     # write or made _evaluate() raise) must carry an UNMISSABLE status a
     # ranking consumer can hard-exclude on, not just the eval_clean metric

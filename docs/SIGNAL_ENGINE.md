@@ -289,6 +289,22 @@ campos opcionales (ausentes por defecto ⇒ comportamiento existente byte-idént
   `value_indicator`+`value_timeframe`, resueltos exactamente como en la evaluación), y
   las suscripciones y retenciones por gap de depth incluyen las claves depth del
   operando derecho.
+- **Actor de precio siempre planificado (S11):** la entrada compartida de planeamiento
+  (`backend_nautilus/signals/planning.py`, usada por Replay CLI single/batch, live,
+  preflight de API, Campaign, evaluador Cribado y Generator) incluye `OHLCVActor` en
+  todo plan, en todos los modos y también con `macro_entry_gate_enabled: false` y
+  condiciones solo depth/orderflow. Se ordena antes de la estrategia sin alterar los
+  conteos de cobertura (`total_required`/`mapped`/`unsupported`) ni los planes que ya
+  lo tenían.
+- **Evaluaciones de entrada bloqueadas en su totalidad (S11):** se cuentan, por guard
+  y cadencia (`bar_close`, `interval`, `on_change`), las evaluaciones bloqueadas y las
+  permitidas. Si hubo intentos y ninguna evaluación fue permitida, se emite un único
+  WARNING al detener la estrategia nombrando el guard dominante y `metrics.json`
+  registra `entry_evaluations_attempted`, `entry_evaluations_allowed`,
+  `entry_evaluations_blocked_by_guard` y `entry_evaluation_dominant_guard` solo en
+  ese caso anormal (los runs normales quedan byte-idénticos). En vivo se emite una vez
+  por sesión tras 60 s de tiempo de exchange (o al detener si termina antes), sin
+  repetirse.
 
 ### Fail-closed y validación
 
