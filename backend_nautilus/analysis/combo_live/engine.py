@@ -1,0 +1,663 @@
+"""Live signal evaluation, init history construction and one-shot run engine."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import asdict
+from datetime import date, timedelta
+import hashlib
+import math
+from pathlib import Path
+import subprocess
+
+import numpy as np
+
+from backend_nautilus.analysis.combo_study.portfolio import COMPONENT_SPECS
+from backend_nautilus.analysis.combo_study.signals import (
+    C2_EXPECTED, C3_EXPECTED, C4_EXPECTED, ComponentDecision, SignalInputs,
+    evaluate_component_signal,
+)
+from backend_nautilus.analysis.external_study.inputs import HourlyCloseRows
+from backend_nautilus.analysis.positioning_study.engine import (
+    lookup_snapshot,
+)
+from backend_nautilus.analysis.positioning_study.inputs import MetricSeries
+
+from .chain import append_record, load_chain
+from .evaluation import compute_funding_settlements
+from .history import HistoryState, dedupe_history
+from .models import (
+    COMPONENT_IDS, FUNDING_GRID_MS, LiveConfig, MS_HOUR, MS_MINUTE,
+    WINDOW_DAYS, ClockSkewError, FatalRunError, FetchError, HistoryError,
+    LiveError, SchemaError,
+)
+from .sources import (
+    COINBASE_FILE, LiveData, RetryingFetcher, SystemClock,
+    UrllibTransport, fetch_server_time, load_stored_init_raw, topup_all,
+)
+from .timeutil import (
+    MINUTES, abs_min, abs_minutes_to_ms, abs_to_date, abs_to_iso,
+    current_4h_slot, ms_to_abs_minutes, ms_to_iso,
+)
+
+COMPONENT_SOURCES = {
+    'C1': ('klines',),
+    'C2': ('funding',),
+    'C3': ('metrics',),
+    'C4': ('spot', 'coinbase'),
+}
+_FEATURE_EXPECTED = {'C2': C2_EXPECTED, 'C3': C3_EXPECTED, 'C4': C4_EXPECTED}
+
+
+def signal_code_hash() -> str:
+    path = Path(__file__).resolve().parents[1] / 'combo_study' / 'signals.py'
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return '0' * 64
+    return hashlib.sha256(data).hexdigest()
+
+
+def git_sha() -> str | None:
+    repo = Path(__file__).resolve().parents[3]
+    try:
+        result = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=str(repo),
+            capture_output=True, text=True, timeout=2.0, check=False)
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value if value else None
+
+
+def _is_scheduled(component: str, T_abs: int) -> bool:
+    minute_of_day = int(T_abs) % MINUTES
+    if minute_of_day % 60 != 0:
+        return False
+    hour = minute_of_day // 60
+    return hour in COMPONENT_SPECS[component].hours
+
+
+def _unique_history_list(entries) -> list[tuple[int, float]]:
+    out: list[tuple[int, float]] = []
+    previous: int | None = None
+    needs_fallback = False
+    for item in entries:
+        try:
+            stamp = int(item[0])
+            raw_value = item[1]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if raw_value is None:
+            continue
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value):
+            continue
+        if previous is not None and stamp <= previous:
+            needs_fallback = True
+            break
+        out.append((stamp, value))
+        previous = stamp
+    if needs_fallback:
+        return dedupe_history(entries)
+    return out
+
+
+def _trim_history(hist: deque, T_abs: int) -> None:
+    lower = int(T_abs) - WINDOW_DAYS * MINUTES
+    while hist and _valid_stamp(hist[0]) and int(hist[0][0]) < lower:
+        hist.popleft()
+    # Drop malformed leading entries defensively.
+    while hist and not _valid_stamp(hist[0]):
+        hist.popleft()
+
+
+def _valid_stamp(item) -> bool:
+    try:
+        int(item[0])
+        float(item[1])
+    except (TypeError, ValueError, IndexError):
+        return False
+    return True
+
+
+def _append_history(hist: deque, T_abs: int, feature: float) -> None:
+    stamp = int(T_abs)
+    value = float(feature)
+    if not math.isfinite(value):
+        return
+    if hist and _valid_stamp(hist[-1]):
+        last_stamp = int(hist[-1][0])
+        if last_stamp == stamp:
+            hist[-1] = (stamp, value)
+            return
+        if last_stamp < stamp:
+            hist.append((stamp, value))
+            return
+    merged = dedupe_history(list(hist) + [(stamp, value)])
+    hist.clear()
+    hist.extend(merged)
+
+
+def _c1_daily_inputs(data: LiveData, T_abs: int):
+    decision_ord = int(T_abs) // MINUTES - 1
+    decision_bar = data.daily_bars.get(decision_ord)
+    if decision_bar is None:
+        return SignalInputs(), {}, False
+    prior: list[tuple[float, float, float, float]] = []
+    prior_starts: list[int] = []
+    ordinal = decision_ord - 1
+    contiguous = True
+    while len(prior) < 20:
+        bar = data.daily_bars.get(ordinal)
+        if bar is None:
+            contiguous = False
+            break
+        prior.append(bar)
+        prior_starts.append(
+            abs_minutes_to_ms(ordinal * MINUTES))
+        ordinal -= 1
+    prior.reverse()
+    prior_starts.reverse()
+    stamps = {
+        'decision_bar_start_ms': int(abs_minutes_to_ms(decision_ord * MINUTES)),
+        'prior_bar_starts_ms': prior_starts,
+    }
+    # Only 20 consecutive days ending at T-1 form valid C1 context.
+    if len(prior) < 20:
+        contiguous = False
+    inputs = SignalInputs(
+        prior_daily_bars=tuple(prior),
+        decision_daily_bar=decision_bar,
+    )
+    # Keep explicit contiguous flag for validation logging; evaluate itself
+    # returns state_not_ready when fewer than 20 consecutive prior bars exist.
+    return inputs, stamps, contiguous
+
+
+def evaluate_component_live(component: str, T_abs: int,
+                            histories: dict, data: LiveData,
+                            source_statuses: dict | None = None
+                            ) -> tuple[ComponentDecision, dict]:
+    """Evaluate one component at T with data truncated to what was known."""
+    if not _is_scheduled(component, T_abs):
+        return ComponentDecision(
+            component=component, decision_abs=int(T_abs), feature=None,
+            thresholds=None, side=0, valid=False,
+            reason='not_decision_slot'), {}
+    if source_statuses:
+        for source in COMPONENT_SOURCES[component]:
+            status = source_statuses.get(source)
+            if status and not status.get('ok', True):
+                error_type = status.get('error_type', 'input_unavailable')
+                return ComponentDecision(
+                    component=component, decision_abs=int(T_abs),
+                    feature=None, thresholds=None, side=0, valid=False,
+                    reason=f'{error_type}:{source}'), {}
+    T_ms = abs_minutes_to_ms(T_abs)
+    if component == 'C1':
+        inputs, stamps, _contiguous = _c1_daily_inputs(data, T_abs)
+        decision = evaluate_component_signal('C1', T_abs, inputs)
+        return decision, stamps
+    history = _unique_history_list(histories.get(component, ()))
+    if component == 'C2':
+        cutoff = T_ms - MS_MINUTE
+        last_index = (cutoff - 1) // FUNDING_GRID_MS
+        candidates = [(last_index - i) * FUNDING_GRID_MS for i in range(3)]
+        view = {stamp: float(data.funding_rates[stamp])
+                for stamp in candidates
+                if stamp in data.funding_rates and stamp <= T_ms}
+        stamps = {'funding_stamps_ms': sorted(view)}
+        inputs = SignalInputs(history=history, funding_rates=view)
+        decision = evaluate_component_signal('C2', T_abs, inputs)
+        return decision, stamps
+    if component == 'C3':
+        lo_ms = T_ms - 61 * MS_MINUTE
+        lo = int(np.searchsorted(data.metrics_ts, lo_ms, side='left'))
+        hi = int(np.searchsorted(data.metrics_ts, T_ms, side='right'))
+        ts_slice = data.metrics_ts[lo:hi]
+        cols = {name: values[lo:hi]
+                for name, values in data.metrics_cols.items()}
+        metrics = MetricSeries(ts_slice, cols)
+        stamps = {}
+        if ts_slice.size:
+            idx = lookup_snapshot(ts_slice, T_abs)
+            if idx is not None:
+                snapshot_ts = int(ts_slice[idx])
+                if snapshot_ts <= T_ms:
+                    stamps = {'metric_snapshot_ts_ms': snapshot_ts}
+        inputs = SignalInputs(history=history, metrics=metrics)
+        decision = evaluate_component_signal('C3', T_abs, inputs)
+        return decision, stamps
+    # C4: only the 168 hourly stamps strictly before T are visible.
+    coin: dict[int, float] = {}
+    spot: dict[int, float] = {}
+    paired: list[int] = []
+    for back in range(1, 169):
+        stamp = T_ms - back * MS_HOUR
+        if stamp >= T_ms:
+            continue
+        c_val = data.coinbase_rows.get(stamp)
+        s_val = data.spot_rows.get(stamp)
+        c_ok = (c_val is not None and math.isfinite(float(c_val))
+                and float(c_val) > 0.0)
+        s_ok = (s_val is not None and math.isfinite(float(s_val))
+                and float(s_val) > 0.0)
+        if c_ok:
+            coin[stamp] = float(c_val)
+        if s_ok:
+            spot[stamp] = float(s_val)
+        if c_ok and s_ok:
+            paired.append(stamp)
+    paired.sort()
+    stamps = {'paired_hour_ts_ms': paired}
+    inputs = SignalInputs(
+        history=history,
+        coinbase=HourlyCloseRows(coin),
+        spot=HourlyCloseRows(spot),
+    )
+    decision = evaluate_component_signal('C4', T_abs, inputs)
+    return decision, stamps
+
+
+def build_feature_histories(history: HistoryState, data: LiveData,
+                            start_T_abs: int, end_T_abs: int) -> None:
+    for comp in ('C2', 'C3', 'C4'):
+        history.feature_histories[comp] = deque()
+    if end_T_abs < start_T_abs:
+        return
+    for T_abs in range(int(start_T_abs), int(end_T_abs) + 1, 240):
+        for comp in ('C2', 'C3', 'C4'):
+            if not _is_scheduled(comp, T_abs):
+                continue
+            hist = history.feature_histories[comp]
+            _trim_history(hist, T_abs)
+            decision, _ = evaluate_component_live(
+                comp, T_abs, history.feature_histories, data, None)
+            if decision.feature is not None and math.isfinite(
+                    float(decision.feature)):
+                _append_history(hist, T_abs, float(decision.feature))
+
+
+def _pending_needed_ms(records: list[dict]) -> list[int]:
+    decisions = {}
+    entries = set()
+    exits = set()
+    for record in records:
+        kind = record.get('record_type')
+        comp = record.get('component')
+        try:
+            T_abs = int(record.get('T_abs'))
+        except (TypeError, ValueError):
+            continue
+        key = (str(comp), T_abs)
+        if kind == 'decision':
+            decisions[key] = record
+        elif kind == 'entry':
+            entries.add(key)
+        elif kind == 'exit':
+            exits.add(key)
+    needed: list[int] = []
+    for key, dec in decisions.items():
+        if dec.get('late') is not False or dec.get('admitted') is not True:
+            continue
+        comp, T_abs = key
+        if comp not in COMPONENT_SPECS:
+            continue
+        entry_abs = T_abs + 5
+        exit_abs = entry_abs + COMPONENT_SPECS[comp].hold_minutes
+        if key not in entries:
+            needed.append(abs_minutes_to_ms(entry_abs))
+        if key not in exits:
+            needed.append(abs_minutes_to_ms(exit_abs))
+    return needed
+
+
+def _record_base_times(record: dict, T_abs: int, clock,
+                       code_hash: str, sha: str | None) -> dict:
+    now_ms = int(clock.now_ms())
+    record.update({
+        'T_abs': int(T_abs),
+        'decision_time': abs_to_iso(int(T_abs)),
+        'recorded_at_ms': now_ms,
+        'recorded_at': ms_to_iso(now_ms),
+        'git_sha': sha,
+        'signal_code_hash': code_hash,
+    })
+    return record
+
+
+def _reconstruct_admission(records: list[dict]) -> dict[str, int]:
+    on_time = [
+        r for r in records
+        if r.get('record_type') == 'decision'
+        and r.get('late') is False and r.get('admitted') is True
+    ]
+    on_time.sort(key=lambda r: (int(r.get('T_abs', 0)),
+                                int(r.get('seq', 0))))
+    next_allowed: dict[str, int] = {}
+    for record in on_time:
+        comp = str(record.get('component'))
+        if comp not in COMPONENT_SPECS:
+            continue
+        entry_abs = int(record['T_abs']) + 5
+        next_allowed[comp] = entry_abs + COMPONENT_SPECS[comp].hold_minutes
+    return next_allowed
+
+
+def _process_outcomes(history: HistoryState, records_path: Path,
+                      records: list[dict], clock, code_hash: str,
+                      sha: str | None) -> int:
+    decisions = {}
+    entries: dict[tuple[str, int], dict] = {}
+    exits: set[tuple[str, int]] = set()
+    for record in records:
+        kind = record.get('record_type')
+        comp = str(record.get('component'))
+        try:
+            T_abs = int(record.get('T_abs'))
+        except (TypeError, ValueError):
+            continue
+        key = (comp, T_abs)
+        if kind == 'decision':
+            decisions[key] = record
+        elif kind == 'entry':
+            entries[key] = record
+        elif kind == 'exit':
+            exits.add(key)
+    appended = 0
+    ordered = sorted(
+        decisions.items(),
+        key=lambda item: (int(item[1]['T_abs']) + 5, item[0][0],
+                          int(item[1].get('seq', 0))))
+    for (comp, T_abs), decision in ordered:
+        if (decision.get('late') is not False
+                or decision.get('admitted') is not True):
+            continue
+        side = int(decision.get('side') or 0)
+        if side not in (-1, 1) or comp not in COMPONENT_SPECS:
+            continue
+        entry_abs = T_abs + 5
+        exit_abs = entry_abs + COMPONENT_SPECS[comp].hold_minutes
+        key = (comp, T_abs)
+        entry_price = history.recent_opens.get(abs_minutes_to_ms(entry_abs))
+        if key not in entries:
+            if entry_price is not None and math.isfinite(float(entry_price)) \
+                    and float(entry_price) > 0.0:
+                now_ms = int(clock.now_ms())
+                record = {
+                    'record_type': 'entry',
+                    'component': comp,
+                    'T_abs': int(T_abs),
+                    'decision_time': abs_to_iso(T_abs),
+                    'entry_abs': int(entry_abs),
+                    'entry_time': abs_to_iso(entry_abs),
+                    'side': int(side),
+                    'entry_price': float(entry_price),
+                    'recorded_at_ms': now_ms,
+                    'recorded_at': ms_to_iso(now_ms),
+                    'git_sha': sha,
+                    'signal_code_hash': code_hash,
+                }
+                appended_record = append_record(records_path, record)
+                records.append(appended_record)
+                entries[key] = appended_record
+                appended += 1
+        entry_record = entries.get(key)
+        if entry_record is None or key in exits:
+            continue
+        exit_price = history.recent_opens.get(abs_minutes_to_ms(exit_abs))
+        if exit_price is None or not math.isfinite(float(exit_price)) \
+                or float(exit_price) <= 0.0:
+            continue
+        entry_val = float(entry_record['entry_price'])
+        exit_val = float(exit_price)
+        gross = float(side) * (exit_val / entry_val - 1.0) * 10_000.0
+        if not math.isfinite(gross):
+            continue
+        funding = compute_funding_settlements(
+            side, entry_abs, exit_abs, history.funding_rates)
+        now_ms = int(clock.now_ms())
+        record = {
+            'record_type': 'exit',
+            'component': comp,
+            'T_abs': int(T_abs),
+            'decision_time': abs_to_iso(T_abs),
+            'entry_abs': int(entry_abs),
+            'entry_time': abs_to_iso(entry_abs),
+            'exit_abs': int(exit_abs),
+            'exit_time': abs_to_iso(exit_abs),
+            'side': int(side),
+            'entry_price': entry_val,
+            'exit_price': exit_val,
+            'status': 'scored',
+            'gross_bps': float(gross),
+            'gross_bps_quarter': float(gross / 4.0),
+            'funding_known': bool(funding['funding_known']),
+            'funding_rate_sum': funding['funding_rate_sum'],
+            'funding_bps': funding['funding_bps'],
+            'funding_bps_quarter': funding['funding_bps_quarter'],
+            'funding_settlements': funding['funding_settlements'],
+            'missing_funding_ts_ms': funding['missing_ts_ms'],
+            'recorded_at_ms': now_ms,
+            'recorded_at': ms_to_iso(now_ms),
+            'git_sha': sha,
+            'signal_code_hash': code_hash,
+        }
+        appended_record = append_record(records_path, record)
+        records.append(appended_record)
+        exits.add(key)
+        appended += 1
+    return appended
+
+
+def init_locked(paths, state_dir: Path, config: LiveConfig, clock,
+                transport) -> int:
+    state_dir = Path(state_dir)
+    records_path = state_dir / 'records.jsonl'
+    chain = load_chain(records_path)
+    if not chain.valid:
+        raise HistoryError('; '.join(chain.issues))
+    if chain.records:
+        raise ValueError('state already contains records; init refused')
+    now_ms = int(clock.now_ms())
+    fetcher = RetryingFetcher(
+        transport, clock, now_ms + 120_000,
+        max_attempts=config.max_attempts, backoff_s=config.backoff_s,
+        request_timeout_s=config.request_timeout_s)
+    server_ms = fetch_server_time(fetcher)
+    local_ms = int(clock.now_ms())
+    if abs(local_ms - server_ms) > int(config.clock_skew_ms):
+        raise ClockSkewError(
+            f'local clock skew {local_ms - server_ms} ms exceeds '
+            f'{config.clock_skew_ms} ms vs Binance server time')
+    T_init = current_4h_slot(now_ms)
+    cutoff_target = T_init - 240
+    cutoff_day = abs_to_date(cutoff_target)
+    history_start_day = cutoff_day - timedelta(days=int(config.history_days))
+    history = load_stored_init_raw(paths, history_start_day, now_ms, config)
+    history.initialized_at_ms = now_ms
+    history.updated_at_ms = now_ms
+    statuses = topup_all(history, fetcher, clock, now_ms)
+    failures = {name: status for name, status in statuses.items()
+                if not status.get('ok')}
+    for name, status in failures.items():
+        history.source_errors.append({
+            'recorded_at_ms': int(clock.now_ms()),
+            'command': 'init', 'source': name,
+            'error_type': status.get('error_type'),
+            'message': status.get('message'),
+        })
+    data = LiveData.from_history(history)
+    start_T = history_start_day.toordinal() * MINUTES
+    build_feature_histories(history, data, start_T, cutoff_target)
+    history.history_cutoff_T_abs = int(cutoff_target)
+    history.updated_at_ms = int(clock.now_ms())
+    history.prune(now_ms)
+    history.save(state_dir)
+    gap_text = ''
+    if history.gaps.get('ratios'):
+        gap_text = ' ratios_gap=' + ','.join(
+            f'{abs_to_iso((ms_to_abs_minutes(a)) // 1)}..'
+            f'{abs_to_iso((ms_to_abs_minutes(b)) // 1)}'
+            for a, b in history.gaps['ratios'])
+    print(f'init: history_cutoff={abs_to_iso(cutoff_target)} '
+          f'features=C2:{len(history.feature_histories["C2"])},'
+          f'C3:{len(history.feature_histories["C3"])},'
+          f'C4:{len(history.feature_histories["C4"])} '
+          f'daily_bars={len(history.daily_bars)}'
+          f'{gap_text}')
+    if failures:
+        print('init: source_warnings=' + ','.join(
+            f'{name}:{status.get("error_type")}'
+            for name, status in sorted(failures.items())))
+    return 0
+
+
+def run_locked(state_dir: Path, config: LiveConfig, clock,
+               transport) -> int:
+    state_dir = Path(state_dir)
+    records_path = state_dir / 'records.jsonl'
+    chain = load_chain(records_path)
+    if not chain.valid:
+        raise HistoryError('; '.join(chain.issues))
+    history = HistoryState.load(state_dir, config)
+    if history.history_cutoff_T_abs is None:
+        raise HistoryError('history missing cutoff; run init first')
+    now_ms = int(clock.now_ms())
+    T_current = current_4h_slot(now_ms)
+    deadline_t4 = abs_minutes_to_ms(T_current + 4 * 60)
+    if now_ms < deadline_t4:
+        deadline = deadline_t4
+    else:
+        deadline = now_ms + 20_000
+    fetcher = RetryingFetcher(
+        transport, clock, deadline,
+        max_attempts=config.max_attempts, backoff_s=config.backoff_s,
+        request_timeout_s=config.request_timeout_s)
+    server_ms = fetch_server_time(fetcher)
+    local_ms = int(clock.now_ms())
+    if abs(local_ms - server_ms) > int(config.clock_skew_ms):
+        raise ClockSkewError(
+            f'local clock skew {local_ms - server_ms} ms exceeds '
+            f'{config.clock_skew_ms} ms vs Binance server time')
+    records = list(chain.records)
+    needed_ms = _pending_needed_ms(records)
+    statuses = topup_all(history, fetcher, clock, now_ms,
+                         needed_ms=needed_ms)
+    failed = {name: status for name, status in statuses.items()
+              if not status.get('ok')}
+    if len(failed) == len(statuses):
+        raise FatalRunError('all data sources failed in this run')
+    for name, status in failed.items():
+        history.source_errors.append({
+            'recorded_at_ms': int(clock.now_ms()),
+            'command': 'run', 'source': name,
+            'error_type': status.get('error_type'),
+            'message': status.get('message'),
+        })
+    history.source_errors = history.source_errors[-50:]
+    data = LiveData.from_history(history)
+    existing_decisions = {
+        (str(r.get('component')), int(r.get('T_abs'))): r
+        for r in records
+        if r.get('record_type') == 'decision'
+    }
+    next_allowed = _reconstruct_admission(records)
+    code_hash = signal_code_hash()
+    sha = git_sha()
+    last_cutoff = int(history.history_cutoff_T_abs)
+    slots = (list(range(last_cutoff + 240, T_current + 1, 240))
+             if T_current > last_cutoff else [])
+    for slot_T in slots:
+        for comp in COMPONENT_IDS:
+            key = (comp, slot_T)
+            if comp in ('C2', 'C3', 'C4'):
+                _trim_history(history.feature_histories[comp], slot_T)
+            if key in existing_decisions:
+                record = existing_decisions[key]
+                if comp in ('C2', 'C3', 'C4'):
+                    feat = record.get('feature')
+                    if feat is not None and math.isfinite(float(feat)):
+                        hist = history.feature_histories[comp]
+                        if not (hist and _valid_stamp(hist[-1])
+                                and int(hist[-1][0]) == slot_T):
+                            _append_history(hist, slot_T, float(feat))
+                continue
+            decision, input_ts = evaluate_component_live(
+                comp, slot_T, history.feature_histories, data, statuses)
+            if comp in ('C2', 'C3', 'C4') and decision.feature is not None \
+                    and math.isfinite(float(decision.feature)):
+                _append_history(history.feature_histories[comp], slot_T,
+                                float(decision.feature))
+            now_rec = int(clock.now_ms())
+            if slot_T < T_current:
+                late = True
+            else:
+                late = now_rec >= abs_minutes_to_ms(slot_T + 5)
+            scheduled = _is_scheduled(comp, slot_T)
+            side = int(decision.side)
+            valid = bool(decision.valid)
+            admitted = False
+            blocked_reason: str | None = None
+            if not scheduled:
+                admission_status = 'blocked'
+                blocked_reason = 'not_slot'
+            elif late:
+                admission_status = 'blocked'
+                blocked_reason = 'late_missed'
+            elif not valid:
+                admission_status = 'blocked'
+                blocked_reason = decision.reason or 'invalid'
+            elif side == 0:
+                admission_status = 'blocked'
+                blocked_reason = decision.reason or 'no_signal'
+            else:
+                entry_abs = slot_T + 5
+                hold = COMPONENT_SPECS[comp].hold_minutes
+                previous = next_allowed.get(comp)
+                if previous is None or entry_abs >= previous:
+                    admitted = True
+                    admission_status = 'admitted'
+                    blocked_reason = None
+                    next_allowed[comp] = entry_abs + hold
+                else:
+                    admission_status = 'blocked'
+                    blocked_reason = 'overlap'
+            record = {
+                'record_type': 'decision',
+                'component': comp,
+                'feature': decision.feature,
+                'thresholds': decision.thresholds,
+                'side': side,
+                'valid': valid,
+                'validity_reason': decision.reason,
+                'reason': decision.reason,
+                'admitted': bool(admitted),
+                'admission_status': admission_status,
+                'blocked_reason': blocked_reason,
+                'late': bool(late),
+                'input_timestamps_used': input_ts,
+            }
+            _record_base_times(record, slot_T, clock, code_hash, sha)
+            appended_record = append_record(records_path, record)
+            records.append(appended_record)
+            existing_decisions[key] = appended_record
+        history.history_cutoff_T_abs = int(slot_T)
+        history.updated_at_ms = int(clock.now_ms())
+    _process_outcomes(history, records_path, records, clock, code_hash, sha)
+    history.updated_at_ms = int(clock.now_ms())
+    history.prune(int(clock.now_ms()))
+    history.save(state_dir)
+    return 0
+
+
+__all__ = [
+    'COMPONENT_SOURCES', 'build_feature_histories',
+    'evaluate_component_live', 'git_sha', 'init_locked', 'run_locked',
+    'signal_code_hash',
+]
