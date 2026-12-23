@@ -112,6 +112,16 @@ def select_contributing_trades(records: Sequence[dict]) -> list[dict]:
                 continue
             if math.isfinite(rate):
                 settlements.append({'ts_abs': ts_abs, 'rate': rate})
+        try:
+            gross_bps = float(exit_.get('gross_bps'))
+        except (TypeError, ValueError):
+            gross_bps = (float(side) * (exit_price / entry_price - 1.0)
+                         * 10_000.0)
+        try:
+            funding_bps = float(exit_.get('funding_bps'))
+        except (TypeError, ValueError):
+            funding_bps = float(side) * sum(
+                s['rate'] for s in settlements) * 10_000.0
         trades.append({
             'component': key[0],
             'T_abs': key[1],
@@ -121,6 +131,8 @@ def select_contributing_trades(records: Sequence[dict]) -> list[dict]:
             'exit_abs': exit_abs,
             'entry_price': entry_price,
             'exit_price': exit_price,
+            'gross_bps': float(gross_bps),
+            'funding_bps': float(funding_bps),
             'settlements': settlements,
         })
     trades.sort(key=lambda item: (item['entry_abs'], item['component'],
@@ -160,9 +172,14 @@ def build_portfolio_ledger(records: Sequence[dict],
         price = float(prices[0])
         delta = float(sum(value for _, value in bucket['deltas']))
         raw_abs = float(sum(abs(value) for _, value in bucket['deltas']))
+        by_comp: dict[str, float] = {}
+        for comp, value in bucket['deltas']:
+            by_comp[comp] = by_comp.get(comp, 0.0) + value
+        standalone_abs = float(sum(abs(value) for value in by_comp.values()))
         before = exposure
         after = exposure + delta
         cost = float(cost_bps) * abs(delta)
+        standalone_cost = float(cost_bps) * standalone_abs
         raw_cost = float(cost_bps) * raw_abs
         day_ord = int(stamp) // MINUTES
         events.append({
@@ -174,9 +191,11 @@ def build_portfolio_ledger(records: Sequence[dict],
             'exposure_after': after,
             'raw_abs_delta': raw_abs,
             'cost_bps': cost,
+            'standalone_cost_bps': standalone_cost,
             'raw_cost_bps': raw_cost,
             'cost_with_full_round_trips': raw_cost,
-            'netting_saved_bps': raw_cost - cost,
+            'netting_saved_bps': standalone_cost - cost,
+            'rollover_saved_bps': raw_cost - standalone_cost,
             'price': price,
             'components': ';'.join(
                 f'{comp}:{value:+.2f}'
@@ -219,8 +238,11 @@ def build_portfolio_ledger(records: Sequence[dict],
             cost = float(sum(e['cost_bps'] for e in day_events))
             full_cost = float(sum(e['cost_with_full_round_trips']
                                   for e in day_events))
+            standalone_cost = float(sum(e['standalone_cost_bps']
+                                        for e in day_events))
+            rollover_saved = full_cost - standalone_cost
             turnover = float(sum(abs(e['delta']) for e in day_events))
-            saved = float(sum(e['netting_saved_bps'] for e in day_events))
+            saved = standalone_cost - cost
             funding = 0.0
             for hour in SETTLEMENT_HOURS:
                 stamp = day_start + hour * 60
@@ -234,7 +256,8 @@ def build_portfolio_ledger(records: Sequence[dict],
                             f'missing funding rate at {abs_to_iso(stamp)} '
                             'for exposed settlement')
                     funding += active * rate_by_ts[stamp] * 10_000.0
-            # Gross piecewise return on exact 1m opens from 00:00 to 00:00.
+            # Gross piecewise return and time-weighted exposure on exact 1m
+            # opens from 00:00 to 00:00 (split only where exposure changes).
             active = 0.0
             for trade in trades:
                 if trade['entry_abs'] <= day_start < trade['exit_abs']:
@@ -243,10 +266,18 @@ def build_portfolio_ledger(records: Sequence[dict],
             cur_time = day_start
             cur_price = daily_marks.get(day_ord)
             cur_expo = active
+            expo_sum = 0.0
+            abs_sum = 0.0
+            exposed_minutes = 0
             for event in day_events:
                 stamp = int(event['timestamp_abs'])
                 if stamp <= day_start:
                     continue
+                length = stamp - cur_time
+                expo_sum += cur_expo * length
+                abs_sum += abs(cur_expo) * length
+                if cur_expo != 0.0:
+                    exposed_minutes += length
                 next_price = float(event['price'])
                 if cur_expo != 0.0:
                     if cur_price is None:
@@ -254,14 +285,21 @@ def build_portfolio_ledger(records: Sequence[dict],
                     if cur_price is None or not (math.isfinite(cur_price)
                                                  and cur_price > 0.0):
                         raise ValueError(
-                            f'missing 00:00 mark for day {day.isoformat()}')
+                            'unfillable missing 00:00 mark for day '
+                            f'{day.isoformat()}')
                     if not (math.isfinite(next_price) and next_price > 0.0):
                         raise ValueError(
                             f'invalid event price at {event["time"]}')
-                    gross += cur_expo * (next_price / cur_price - 1.0) * 10_000.0
+                    gross += cur_expo * (next_price / cur_price - 1.0) \
+                        * 10_000.0
                 cur_time = stamp
                 cur_price = next_price
                 cur_expo = float(event['exposure_after'])
+            length = day_end - cur_time
+            expo_sum += cur_expo * length
+            abs_sum += abs(cur_expo) * length
+            if cur_expo != 0.0:
+                exposed_minutes += length
             if cur_expo != 0.0:
                 next_mark = daily_marks.get(day_ord + 1)
                 if cur_price is None:
@@ -269,11 +307,12 @@ def build_portfolio_ledger(records: Sequence[dict],
                 if cur_price is None or not (math.isfinite(cur_price)
                                              and cur_price > 0.0):
                     raise ValueError(
-                        f'missing 00:00 mark for day {day.isoformat()}')
+                        'unfillable missing 00:00 mark for day '
+                        f'{day.isoformat()}')
                 if next_mark is None or not (math.isfinite(float(next_mark))
                                              and float(next_mark) > 0.0):
                     raise ValueError(
-                        f'missing 00:00 mark for day '
+                        'unfillable missing 00:00 mark for day '
                         f'{(day + timedelta(days=1)).isoformat()}')
                 gross += cur_expo * (float(next_mark) / cur_price - 1.0) \
                     * 10_000.0
@@ -283,11 +322,17 @@ def build_portfolio_ledger(records: Sequence[dict],
                 'gross_bps': float(gross),
                 'funding_bps': float(funding),
                 'cost_bps': cost,
+                'standalone_cost_bps': standalone_cost,
+                'raw_cost_bps': full_cost,
                 'cost_with_full_round_trips': full_cost,
                 'net_bps': float(net),
+                'net_no_netting_bps': float(gross - full_cost - funding),
                 'turnover': turnover,
                 'netting_saved_bps': saved,
-                'exposure': 0.0,
+                'rollover_saved_bps': rollover_saved,
+                'exposure': float(expo_sum / MINUTES),
+                'abs_exposure': float(abs_sum / MINUTES),
+                'minutes_exposed': int(exposed_minutes),
             })
             day += timedelta(days=1)
     return {
@@ -298,6 +343,8 @@ def build_portfolio_ledger(records: Sequence[dict],
             e['cost_with_full_round_trips'] for e in events)),
         'netting_saved_bps': float(sum(e['netting_saved_bps']
                                        for e in events)),
+        'rollover_saved_bps': float(sum(e['rollover_saved_bps']
+                                        for e in events)),
     }
 
 

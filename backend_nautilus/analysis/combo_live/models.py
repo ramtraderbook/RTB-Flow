@@ -28,6 +28,7 @@ S8_MIN_DAYS = 180
 S8_MIN_TRADES = 120
 S8_MAX_P = 0.10
 S8_BLOCK_DAYS = 7
+HEALTH_MAX_AGE_MS = 9 * 3_600_000
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,16 @@ class TransportError(LiveError):
 
 class FetchError(LiveError):
     pass
+
+
+class RateLimitError(FetchError):
+    def __init__(self, message: str = '', *, host: str = '',
+                 status_code: int = 429,
+                 retry_after_s: float | None = None):
+        super().__init__(message)
+        self.host = host
+        self.status_code = int(status_code)
+        self.retry_after_s = retry_after_s
 
 
 class SchemaError(LiveError):

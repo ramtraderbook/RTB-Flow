@@ -7,8 +7,8 @@ from pathlib import Path
 import sys
 
 from .commands import (
-    evaluate_command, init_command, run_command, status_command,
-    verify_command,
+    evaluate_command, health_command, init_command, run_command,
+    status_command, verify_command,
 )
 from .models import (
     DEFAULT_DATA_DIR, DEFAULT_RESEARCH_ROOT, DEFAULT_STATE_DIR, LiveConfig,
@@ -121,6 +121,9 @@ def cli_main(argv=None) -> int:
     sub.add_parser('verify', help='Verify append-only hash chain.',
                    parents=[_common_parent(paths=False)])
 
+    sub.add_parser('health', help='Read-only health check (exit 3 on fail).',
+                   parents=[_common_parent(paths=False)])
+
     p_eval = sub.add_parser('evaluate',
                             help='S8 live evidence evaluation.',
                             parents=[_common_parent(paths=False)])
@@ -157,6 +160,8 @@ def cli_main(argv=None) -> int:
         return status_command(args.state_dir)
     if args.command == 'verify':
         return verify_command(args.state_dir)
+    if args.command == 'health':
+        return health_command(args.state_dir)
     if args.command == 'evaluate':
         if args.draws < 1 or args.seed < 0:
             print('combo_live evaluate: error: invalid draws/seed',

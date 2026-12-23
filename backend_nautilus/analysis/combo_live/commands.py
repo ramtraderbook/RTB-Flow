@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import math
+import json
 from pathlib import Path
 import sys
 
 from .chain import StateLock, append_record, load_chain, verify_chain
 from .engine import (
-    _reconstruct_admission, git_sha, init_locked, run_locked,
-    signal_code_hash,
+    _reconstruct_admission, _write_heartbeat, git_sha, init_locked,
+    run_locked, signal_code_hash,
 )
 from .evaluation import build_portfolio_ledger, evaluate_s8, \
     select_contributing_trades
@@ -17,10 +18,11 @@ from .history import HistoryState
 from .models import (
     COMPONENT_IDS, DEFAULT_STATE_DIR, LiveConfig, LockError, ChainError,
     TornRecordError, HistoryError, S8_MIN_DAYS, S8_MIN_TRADES,
+    HEALTH_MAX_AGE_MS,
 )
 from .sources import SystemClock, UrllibTransport
 from .timeutil import (
-    MINUTES, abs_to_iso, ms_to_abs_minutes, ms_to_iso,
+    MINUTES, abs_minutes_to_ms, abs_to_iso, ms_to_abs_minutes, ms_to_iso,
 )
 
 
@@ -81,15 +83,46 @@ def run_command(state_dir: Path = DEFAULT_STATE_DIR, *,
             try:
                 with StateLock(state_dir):
                     _record_error(state_dir, 'run', exc, clock)
+                    chain = load_chain(state_dir / 'records.jsonl')
+                    _write_heartbeat(state_dir, clock, chain.records, 2,
+                                     str(exc))
             except Exception:
                 pass
         print(f'combo_live run: error: {exc}', file=sys.stderr)
         return 2
 
 
+def _verify_state_issues(state_dir: Path) -> list[str]:
+    chain = load_chain(state_dir / 'records.jsonl')
+    issues = list(chain.issues)
+    history_path = state_dir / 'history.json'
+    if history_path.is_file():
+        try:
+            payload = json.loads(history_path.read_text(encoding='utf-8'))
+            if not isinstance(payload, dict):
+                raise ValueError('history is not an object')
+        except Exception as exc:
+            issues.append(f'history unreadable: {exc}')
+            return issues
+        stored_seq = payload.get('last_record_seq')
+        stored_hash = payload.get('last_record_hash')
+        if stored_seq is not None:
+            actual_seq = len(chain.records)
+            actual_hash = (chain.records[-1]['hash']
+                           if chain.records else '0' * 64)
+            if actual_seq < int(stored_seq) or (
+                    actual_seq == int(stored_seq)
+                    and stored_hash is not None
+                    and actual_hash != stored_hash):
+                issues.append(
+                    f'records tail removed/mismatch: history seq='
+                    f'{stored_seq} chain seq={actual_seq}')
+    return issues
+
+
 def verify_command(state_dir: Path = DEFAULT_STATE_DIR) -> int:
     state_dir = Path(state_dir)
-    issues = verify_chain(state_dir / 'records.jsonl')
+    issues = _verify_state_issues(state_dir)
     if not issues:
         chain = load_chain(state_dir / 'records.jsonl')
         print(f'verify: OK records={len(chain.records)}')
@@ -97,6 +130,56 @@ def verify_command(state_dir: Path = DEFAULT_STATE_DIR) -> int:
     for issue in issues:
         print(f'verify: FAIL {issue}')
     return 2
+
+
+def health_command(state_dir: Path = DEFAULT_STATE_DIR, *, clock=None) -> int:
+    state_dir = Path(state_dir)
+    clock = clock or SystemClock()
+    now_ms = int(clock.now_ms())
+
+    def fail(reason: str) -> int:
+        print(f'health: FAIL {reason}')
+        return 3
+
+    chain = load_chain(state_dir / 'records.jsonl')
+    if not chain.valid:
+        issue = chain.issues[0] if chain.issues else 'invalid chain'
+        return fail(f'chain invalid: {issue}')
+    try:
+        history = HistoryState.load(state_dir)
+    except Exception as exc:
+        return fail(f'history unreadable: {exc}')
+    history_path = state_dir / 'history.json'
+    try:
+        payload = json.loads(history_path.read_text(encoding='utf-8'))
+        stored_seq = payload.get('last_record_seq')
+        stored_hash = payload.get('last_record_hash')
+        if stored_seq is not None:
+            actual_seq = len(chain.records)
+            actual_hash = (chain.records[-1]['hash']
+                           if chain.records else '0' * 64)
+            if actual_seq < int(stored_seq) or (
+                    actual_seq == int(stored_seq)
+                    and stored_hash is not None
+                    and actual_hash != stored_hash):
+                return fail('records tail removed/mismatch')
+    except Exception as exc:
+        return fail(f'history unreadable: {exc}')
+    on_time = [
+        r for r in chain.records
+        if r.get('record_type') == 'decision' and r.get('late') is False
+    ]
+    if not on_time:
+        return fail('no on-time decision recorded')
+    last_T = max(int(r['T_abs']) for r in on_time)
+    age_ms = now_ms - abs_minutes_to_ms(last_T)
+    if age_ms < 0 or age_ms >= HEALTH_MAX_AGE_MS:
+        return fail(
+            f'last on-time decision too old: age={age_ms / 3_600_000:.2f}h '
+            f'(limit {HEALTH_MAX_AGE_MS / 3_600_000:.0f}h)')
+    print(f'health: OK last_on_time_T={abs_to_iso(last_T)} '
+          f'age_s={age_ms / 1000:.1f}')
+    return 0
 
 
 def _freshness_text(stamp_ms: int | None, now_ms: int) -> str:
@@ -165,10 +248,13 @@ def status_command(state_dir: Path = DEFAULT_STATE_DIR, *, clock=None) -> int:
               f'scheduled_exit={abs_to_iso(entry_abs + hold)} '
               f'entry_price={r.get("entry_price")}')
     history = None
+    history_error = None
     try:
         history = HistoryState.load(state_dir)
-    except Exception:
-        pass
+    except Exception as exc:
+        history_error = str(exc)
+    if history_error is not None:
+        print(f'history: unreadable ({history_error})')
     if history is not None:
         def latest(mapping):
             return max(mapping) if mapping else None
@@ -178,6 +264,11 @@ def status_command(state_dir: Path = DEFAULT_STATE_DIR, *, clock=None) -> int:
               f'spot={_freshness_text(history.spot_through_ms, now_ms)} '
               f'coinbase={_freshness_text(history.coinbase_through_ms, now_ms)} '
               f'klines={_freshness_text(history.kline_through_ms, now_ms)}')
+        if history.funding_skipped:
+            last = history.funding_skipped[-1]
+            print(f'funding_skipped_rows: {len(history.funding_skipped)} '
+                  f'last={last.get("reason")} raw_stamp_ms='
+                  f'{last.get("raw_stamp_ms")}')
         if history.gaps:
             for source, gaps in sorted(history.gaps.items()):
                 spans = ','.join(
@@ -268,6 +359,6 @@ def evaluate_command(state_dir: Path = DEFAULT_STATE_DIR, *, clock=None,
 
 
 __all__ = [
-    'evaluate_command', 'init_command', 'run_command', 'status_command',
-    'verify_command',
+    'evaluate_command', 'health_command', 'init_command', 'run_command',
+    'status_command', 'verify_command',
 ]

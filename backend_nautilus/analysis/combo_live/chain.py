@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sys
 
 from .models import ChainError, LockError, TornRecordError
 
@@ -44,7 +43,8 @@ def load_chain(path: Path) -> ChainRead:
     torn = False
     if raw and not raw.endswith(b'\n'):
         torn = True
-        issues.append(f'torn last line: records file does not end with newline: {path}')
+        issues.append(
+            f'torn last line: records file does not end with newline: {path}')
     lines = raw.split(b'\n')
     if raw.endswith(b'\n'):
         lines = lines[:-1]
@@ -81,39 +81,62 @@ def load_chain(path: Path) -> ChainRead:
     return ChainRead(records, issues, torn, not issues)
 
 
+class ChainWriter:
+    """Tail-cached append writer built from one verified chain read."""
+
+    def __init__(self, path: Path, *, last_seq: int = 0,
+                 last_hash: str = GENESIS_HASH):
+        self.path = Path(path)
+        self.last_seq = int(last_seq)
+        self.last_hash = str(last_hash)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def from_chain(cls, path: Path, chain: ChainRead) -> 'ChainWriter':
+        if not chain.valid:
+            if chain.torn:
+                raise TornRecordError('; '.join(chain.issues))
+            raise ChainError('; '.join(chain.issues))
+        if chain.records:
+            last = chain.records[-1]
+            return cls(path, last_seq=len(chain.records),
+                       last_hash=str(last['hash']))
+        return cls(path, last_seq=0, last_hash=GENESIS_HASH)
+
+    def append(self, record: dict) -> dict:
+        body = dict(record)
+        body.pop('hash', None)
+        body.pop('prev_hash', None)
+        body.pop('seq', None)
+        body['seq'] = self.last_seq + 1
+        body['prev_hash'] = self.last_hash
+        body['hash'] = _record_hash(body)
+        line = (canonical_json(body) + '\n').encode('utf-8')
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        if hasattr(os, 'O_BINARY'):
+            flags |= os.O_BINARY
+        fd = os.open(self.path, flags, 0o644)
+        try:
+            view = memoryview(line)
+            total = 0
+            while total < len(view):
+                written = os.write(fd, view[total:])
+                if written <= 0:
+                    raise OSError('short write appending record')
+                total += written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.last_seq += 1
+        self.last_hash = str(body['hash'])
+        return body
+
+
 def append_record(path: Path, record: dict) -> dict:
     path = Path(path)
     chain = load_chain(path)
-    if not chain.valid:
-        if chain.torn:
-            raise TornRecordError('; '.join(chain.issues))
-        raise ChainError('; '.join(chain.issues))
-    body = dict(record)
-    body.pop('hash', None)
-    body.pop('prev_hash', None)
-    body.pop('seq', None)
-    body['seq'] = len(chain.records) + 1
-    body['prev_hash'] = (chain.records[-1]['hash']
-                         if chain.records else GENESIS_HASH)
-    body['hash'] = _record_hash(body)
-    line = (canonical_json(body) + '\n').encode('utf-8')
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-    if hasattr(os, 'O_BINARY'):
-        flags |= os.O_BINARY
-    fd = os.open(path, flags, 0o644)
-    try:
-        view = memoryview(line)
-        total = 0
-        while total < len(view):
-            written = os.write(fd, view[total:])
-            if written <= 0:
-                raise OSError('short write appending record')
-            total += written
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    return body
+    writer = ChainWriter.from_chain(path, chain)
+    return writer.append(record)
 
 
 def verify_chain(path: Path) -> list[str]:
@@ -131,14 +154,15 @@ class StateLock:
 
     def __enter__(self):
         if self._key in _IN_PROCESS_LOCKS:
-            raise LockError(f'state directory is already locked: {self.state_dir}')
+            raise LockError(
+                f'state directory is already locked: {self.state_dir}')
         self.state_dir.mkdir(parents=True, exist_ok=True)
         handle = open(self.lock_path, 'a+b')
         try:
             if os.name == 'nt':
                 import msvcrt
-                handle.seek(0)
-                if handle.tell() == 0 and handle.seek(0, os.SEEK_END) == 0:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
                     handle.write(b'\0')
                     handle.flush()
                 handle.seek(0)
@@ -190,6 +214,6 @@ class StateLock:
 
 
 __all__ = [
-    'ChainRead', 'GENESIS_HASH', 'StateLock', 'append_record',
+    'ChainRead', 'ChainWriter', 'GENESIS_HASH', 'StateLock', 'append_record',
     'canonical_json', 'load_chain', 'verify_chain',
 ]

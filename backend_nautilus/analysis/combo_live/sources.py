@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import math
 from pathlib import Path
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from urllib.parse import urlparse
 
 import numpy as np
 import pyarrow as pa
@@ -28,8 +31,8 @@ from backend_nautilus.analysis.positioning_study.inputs import (
 from .history import HistoryState
 from .models import (
     FUNDING_GRID_MS, FUNDING_GRID_TOLERANCE_MS, FUNDING_RATE_CAP, MS_DAY,
-    MS_HOUR, MS_MINUTE, METRIC_GRID_MS, FetchError, SchemaError,
-    TransportError,
+    MS_HOUR, MS_MINUTE, METRIC_GRID_MS, FetchError, RateLimitError,
+    SchemaError, TransportError,
 )
 from .timeutil import (
     EPOCH_ORD, MINUTES, abs_minutes_to_ms, abs_to_date, abs_to_iso,
@@ -56,6 +59,26 @@ class SystemClock:
         time.sleep(float(seconds))
 
 
+def parse_retry_after(value) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 class UrllibTransport:
     def get_json(self, url: str, params: dict | None, timeout_s: float = 10.0):
         query = urllib.parse.urlencode(
@@ -70,13 +93,25 @@ class UrllibTransport:
                                         timeout=float(timeout_s)) as response:
                 raw = response.read()
             return json.loads(raw.decode('utf-8'))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (418, 429):
+                retry_after = parse_retry_after(
+                    exc.headers.get('Retry-After') if exc.headers else None)
+                raise RateLimitError(
+                    f'HTTP {exc.code} rate limited; Retry-After='
+                    f'{retry_after if retry_after is not None else "unknown"}s; '
+                    f'host={urlparse(url).netloc} blocked for run',
+                    host=urlparse(url).netloc, status_code=exc.code,
+                    retry_after_s=retry_after) from None
+            raise TransportError(
+                f'HTTP {exc.code} for {url}: {exc}') from None
         except Exception as exc:
             raise TransportError(f'HTTP request failed for {url}: {exc}') \
                 from None
 
 
 class RetryingFetcher:
-    """Bounded retries that finish before the supplied deadline."""
+    """Bounded retries before the deadline; rate-limited hosts stop for run."""
 
     def __init__(self, transport, clock, deadline_ms: int, *,
                  max_attempts: int = 3, backoff_s: float = 0.5,
@@ -87,8 +122,38 @@ class RetryingFetcher:
         self.max_attempts = max(1, int(max_attempts))
         self.backoff_s = max(0.0, float(backoff_s))
         self.request_timeout_s = max(0.05, float(request_timeout_s))
+        self.blocked_hosts: dict[str, dict] = {}
+
+    @staticmethod
+    def _rate_limit_info(exc: Exception):
+        code = getattr(exc, 'status_code', None)
+        if code is None:
+            code = getattr(exc, 'code', None)
+        if isinstance(exc, RateLimitError):
+            code = exc.status_code or code
+        if code not in (418, 429):
+            return None
+        retry_after = getattr(exc, 'retry_after_s', None)
+        if retry_after is None:
+            headers = getattr(exc, 'headers', None)
+            if headers is not None:
+                try:
+                    retry_after = parse_retry_after(
+                        headers.get('Retry-After'))
+                except Exception:
+                    retry_after = parse_retry_after(headers.get('retry-after'))
+        return int(code), retry_after
 
     def get_json(self, url: str, params: dict | None = None):
+        host = urlparse(url).netloc
+        if host in self.blocked_hosts:
+            info = self.blocked_hosts[host]
+            raise RateLimitError(
+                f'host {host} already rate-limited earlier in this run '
+                f'(HTTP {info.get("status_code")}, '
+                f'Retry-After={info.get("retry_after_s")}s)',
+                host=host, status_code=int(info.get('status_code') or 429),
+                retry_after_s=info.get('retry_after_s'))
         attempts = 0
         last_error: Exception | None = None
         while attempts < self.max_attempts:
@@ -102,6 +167,19 @@ class RetryingFetcher:
                 return self.transport.get_json(url, params or {},
                                                timeout_s=timeout_s)
             except Exception as exc:
+                info = self._rate_limit_info(exc)
+                if info is not None:
+                    code, retry_after = info
+                    self.blocked_hosts[host] = {
+                        'status_code': code, 'retry_after_s': retry_after,
+                        'url': url, 'attempts': attempts,
+                    }
+                    raise RateLimitError(
+                        f'HTTP {code} rate limited; Retry-After='
+                        f'{retry_after if retry_after is not None else "unknown"}s; '
+                        f'host={host} blocked for run',
+                        host=host, status_code=code,
+                        retry_after_s=retry_after) from None
                 last_error = exc
             if attempts >= self.max_attempts:
                 break
@@ -322,10 +400,13 @@ def load_stored_init_raw(paths, history_start_day: date, now_ms: int,
 # ------------------------------------------------------------------ REST top-up
 
 
-def _validate_funding_payload(payload) -> dict[int, float]:
+def _validate_funding_payload(payload) -> tuple[dict[int, float],
+                                                list[dict], list[int]]:
     if not isinstance(payload, list):
         raise SchemaError('fundingRate payload is not a list')
     out: dict[int, float] = {}
+    skipped: list[dict] = []
+    raw_stamps: list[int] = []
     for item in payload:
         if not isinstance(item, dict):
             raise SchemaError('fundingRate row is not an object')
@@ -335,33 +416,49 @@ def _validate_funding_payload(payload) -> dict[int, float]:
         rate = _number(item['fundingRate'], 'fundingRate')
         if raw_stamp < 0:
             raise SchemaError('fundingTime must be non-negative')
+        raw_stamps.append(raw_stamp)
         if abs(rate) > FUNDING_RATE_CAP:
             raise SchemaError('fundingRate exceeds sanity cap')
         grid = int(round(raw_stamp / FUNDING_GRID_MS)) * FUNDING_GRID_MS
         if abs(raw_stamp - grid) > FUNDING_GRID_TOLERANCE_MS:
-            raise SchemaError('fundingTime is off the 00/08/16 UTC grid')
+            skipped.append({
+                'raw_stamp_ms': int(raw_stamp),
+                'nearest_grid_ms': int(grid),
+                'offset_ms': int(raw_stamp - grid),
+                'reason': 'off-grid funding stamp skipped',
+            })
+            continue
         if grid in out and out[grid] != rate:
             raise SchemaError('conflicting duplicate funding settlement')
         out[grid] = rate
-    return out
+    return out, skipped, raw_stamps
 
 
 def topup_funding(history: HistoryState, fetcher: RetryingFetcher,
-                  now_ms: int) -> None:
+                  now_ms: int, *, needed_funding_ms: list[int] | None = None
+                  ) -> None:
     old = history.funding_through_ms
     start = (int(old) + 1) if old is not None else (
         int(now_ms) - 30 * MS_DAY)
+    if needed_funding_ms:
+        start = min(start, min(int(ts) for ts in needed_funding_ms))
     collected: dict[int, float] = {}
+    skipped_rows: list[dict] = []
     cursor = start
     guard = 0
-    while cursor <= int(now_ms) and guard < 100:
+    while cursor <= int(now_ms) and guard < 1000:
         guard += 1
         payload = fetcher.get_json(FUNDING_URL, {
             'symbol': 'BTCUSDT', 'startTime': int(cursor),
             'endTime': int(now_ms), 'limit': 1000,
         })
-        parsed = _validate_funding_payload(payload)
-        if not parsed:
+        parsed, skipped, raw_stamps = _validate_funding_payload(payload)
+        for row in skipped:
+            skipped_rows.append({
+                **row,
+                'recorded_at_ms': int(now_ms),
+            })
+        if not parsed and not skipped:
             break
         useful = {grid: rate for grid, rate in parsed.items()
                   if grid <= int(now_ms)}
@@ -371,19 +468,18 @@ def topup_funding(history: HistoryState, fetcher: RetryingFetcher,
             collected[grid] = rate
         if len(payload) < 1000:
             break
-        raw_stamps = [
-            _integer(item['fundingTime'], 'fundingTime')
-            for item in payload if isinstance(item, dict)
-            and 'fundingTime' in item]
         last_stamp = max(raw_stamps) if raw_stamps else cursor
         next_cursor = max(cursor + 1, int(last_stamp) + 1)
         if next_cursor <= cursor:
             break
         cursor = next_cursor
+    if skipped_rows:
+        history.funding_skipped.extend(skipped_rows)
+        history.funding_skipped = history.funding_skipped[-100:]
     if collected:
         history.funding_rates.update(collected)
         history.funding_through_ms = max(
-            history.funding_rates) if history.funding_rates else None
+            history.funding_through_ms or 0, max(collected))
 
 
 def _validate_ratio_payload(payload, *, url: str, now_ms: int) -> dict[int, float]:
@@ -410,62 +506,90 @@ def _validate_ratio_payload(payload, *, url: str, now_ms: int) -> dict[int, floa
 
 
 def _fetch_ratio_endpoint(fetcher: RetryingFetcher, url: str,
-                          start_ms: int, now_ms: int) -> dict[int, float]:
-    cursor = int(start_ms)
+                          start_ms: int, end_ms: int,
+                          now_ms: int | None = None) -> dict[int, float]:
+    """Page in windows of at most 500 five-minute bars."""
+    limit_now = int(end_ms if now_ms is None else now_ms)
+    cursor = ((int(start_ms) + METRIC_GRID_MS - 1) // METRIC_GRID_MS) \
+        * METRIC_GRID_MS
     out: dict[int, float] = {}
     guard = 0
-    while cursor <= int(now_ms) and guard < 250:
+    while cursor <= int(end_ms) and guard < 2000:
         guard += 1
+        window_end = min(int(end_ms),
+                         cursor + 499 * METRIC_GRID_MS)
         payload = fetcher.get_json(url, {
             'symbol': 'BTCUSDT', 'period': '5m', 'limit': 500,
-            'startTime': int(cursor), 'endTime': int(now_ms),
+            'startTime': int(cursor), 'endTime': int(window_end),
         })
-        parsed = _validate_ratio_payload(payload, url=url, now_ms=now_ms)
-        if not parsed:
-            break
+        parsed = _validate_ratio_payload(payload, url=url, now_ms=limit_now)
         out.update(parsed)
-        last_ts = max(parsed)
-        if len(payload) < 500 or last_ts >= int(now_ms):
-            break
-        next_cursor = last_ts + METRIC_GRID_MS
+        next_cursor = window_end + METRIC_GRID_MS
         if next_cursor <= cursor:
             break
         cursor = next_cursor
     return out
 
 
+def _merge_ratio_maps(history: HistoryState, top: dict[int, float],
+                      glob: dict[int, float], *,
+                      mark_pending: bool = True) -> None:
+    all_ts = sorted(set(top) | set(glob))
+    for ts in all_ts:
+        old_top, old_glob = history.metrics_raw.get(ts, (None, None))
+        new_top = top.get(ts, old_top)
+        new_glob = glob.get(ts, old_glob)
+        if (new_top != old_top or new_glob != old_glob
+                or ts not in history.metrics_raw):
+            history.metrics_raw[int(ts)] = (new_top, new_glob)
+        if new_top is not None and new_glob is not None:
+            history.metrics_pending_ts.discard(int(ts))
+        elif mark_pending:
+            history.metrics_pending_ts.add(int(ts))
+
+
 def topup_metrics(history: HistoryState, fetcher: RetryingFetcher,
                   now_ms: int) -> None:
     old = history.metrics_through_ms
-    if old is not None:
-        desired_start = int(old) + METRIC_GRID_MS
-    else:
-        desired_start = int(now_ms) - 29 * MS_DAY
     earliest_served = int(now_ms) - 29 * MS_DAY
+    desired_start = (int(old) + METRIC_GRID_MS) if old is not None \
+        else earliest_served
     request_start = max(desired_start, earliest_served)
-    if old is not None and request_start > int(old) + METRIC_GRID_MS:
-        history.add_gap('ratios', int(old) + METRIC_GRID_MS, request_start)
-    if request_start > int(now_ms):
-        return
-    # Align to the first 5m boundary at or after request_start.
-    start = ((int(request_start) + METRIC_GRID_MS - 1)
-             // METRIC_GRID_MS) * METRIC_GRID_MS
-    if start > int(now_ms):
-        return
-    top = _fetch_ratio_endpoint(fetcher, TOP_POSITION_URL, start, now_ms)
-    glob = _fetch_ratio_endpoint(fetcher, GLOBAL_ACCOUNT_URL, start, now_ms)
-    all_ts = sorted(set(top) | set(glob))
-    if all_ts:
-        earliest_rest = all_ts[0]
-        if earliest_rest > int(start) + METRIC_GRID_MS:
-            history.add_gap('ratios', int(start), int(earliest_rest))
-    rows = {
-        ts: (top.get(ts), glob.get(ts))
-        for ts in all_ts
-    }
-    if rows:
-        history.metrics_raw.update(rows)
-        history.metrics_through_ms = max(history.metrics_raw)
+    if old is not None and desired_start < earliest_served:
+        history.add_gap('ratios', desired_start, earliest_served)
+    # Refetch any timestamp where one endpoint previously lacked its bar.
+    pending = sorted(int(ts) for ts in history.metrics_pending_ts
+                     if int(ts) <= int(now_ms))
+    pending_old = [ts for ts in pending if ts < earliest_served]
+    for ts in pending_old:
+        history.add_gap('ratios', ts, ts + METRIC_GRID_MS)
+        history.metrics_pending_ts.discard(ts)
+    pending = [ts for ts in pending if ts >= earliest_served]
+    if pending:
+        p_start = min(pending)
+        p_end = max(pending)
+        top_pending = _fetch_ratio_endpoint(
+            fetcher, TOP_POSITION_URL, p_start, p_end, now_ms)
+        glob_pending = _fetch_ratio_endpoint(
+            fetcher, GLOBAL_ACCOUNT_URL, p_start, p_end, now_ms)
+        _merge_ratio_maps(history, top_pending, glob_pending)
+    if request_start <= int(now_ms):
+        aligned_start = ((int(request_start) + METRIC_GRID_MS - 1)
+                         // METRIC_GRID_MS) * METRIC_GRID_MS
+        if aligned_start <= int(now_ms):
+            top = _fetch_ratio_endpoint(
+                fetcher, TOP_POSITION_URL, aligned_start, int(now_ms),
+                now_ms)
+            glob = _fetch_ratio_endpoint(
+                fetcher, GLOBAL_ACCOUNT_URL, aligned_start, int(now_ms),
+                now_ms)
+            all_ts = sorted(set(top) | set(glob))
+            if all_ts and all_ts[0] > int(request_start) + METRIC_GRID_MS:
+                history.add_gap('ratios', int(request_start), all_ts[0])
+            _merge_ratio_maps(history, top, glob)
+    if history.metrics_raw:
+        history.metrics_through_ms = max(
+            old or 0, max(history.metrics_raw))
 
 
 def _validate_spot_klines(payload, *, now_ms: int) -> dict[int, float]:
@@ -499,20 +623,36 @@ def _validate_spot_klines(payload, *, now_ms: int) -> dict[int, float]:
     return out
 
 
+def _advance_hour_through(old: int | None, collected: dict,
+                          now_ms: int, step_ms: int) -> int | None:
+    if old is None:
+        return max(collected) if collected else None
+    cursor = int(old) + int(step_ms)
+    last = int(old)
+    while cursor <= int(now_ms) and cursor in collected:
+        last = cursor
+        cursor += int(step_ms)
+    return last
+
+
 def topup_spot(history: HistoryState, fetcher: RetryingFetcher,
                now_ms: int) -> None:
     old = history.spot_through_ms
+    advance_old = old
+    earliest_window = ((int(now_ms) - max(
+        int(history.config.raw_days), 8) * MS_DAY + MS_HOUR - 1) // MS_HOUR
+        ) * MS_HOUR
     if old is not None:
         cursor = int(old) + MS_HOUR
+        if cursor < earliest_window:
+            history.add_gap('spot', cursor, earliest_window)
+            cursor = earliest_window
+            advance_old = earliest_window - MS_HOUR
     else:
-        cursor = ((int(now_ms) // MS_HOUR) * MS_HOUR) - 8 * MS_DAY
-    earliest_window = int(now_ms) - max(
-        int(history.config.raw_days), 8) * MS_DAY
-    if cursor < earliest_window:
-        cursor = ((earliest_window + MS_HOUR - 1) // MS_HOUR) * MS_HOUR
+        cursor = earliest_window
     collected: dict[int, float | None] = {}
     guard = 0
-    while cursor <= int(now_ms) and guard < 100:
+    while cursor <= int(now_ms) and guard < 1000:
         guard += 1
         payload = fetcher.get_json(SPOT_KLINES_URL, {
             'symbol': 'BTCUSDT', 'interval': '1h',
@@ -534,8 +674,11 @@ def topup_spot(history: HistoryState, fetcher: RetryingFetcher,
         cursor = next_cursor
     if collected:
         history.spot_rows.update(collected)
-        history.spot_through_ms = max(history.spot_rows) \
-            if history.spot_rows else None
+        history.spot_through_ms = _advance_hour_through(
+            advance_old, collected, now_ms, MS_HOUR)
+        if advance_old is None:
+            history.spot_through_ms = max(history.spot_rows) \
+                if history.spot_rows else None
 
 
 def _iso(ms: int) -> str:
@@ -573,31 +716,39 @@ def _validate_coinbase(payload, *, now_ms: int) -> dict[int, float]:
 def topup_coinbase(history: HistoryState, fetcher: RetryingFetcher,
                    now_ms: int) -> None:
     old = history.coinbase_through_ms
+    advance_old = old
+    earliest_window = ((int(now_ms) - max(
+        int(history.config.raw_days), 8) * MS_DAY + MS_HOUR - 1) // MS_HOUR
+        ) * MS_HOUR
     if old is not None:
         cursor = int(old) + MS_HOUR
+        if cursor < earliest_window:
+            history.add_gap('coinbase', cursor, earliest_window)
+            cursor = earliest_window
+            advance_old = earliest_window - MS_HOUR
     else:
-        cursor = ((int(now_ms) // MS_HOUR) * MS_HOUR) - 8 * MS_DAY
-    earliest_window = int(now_ms) - max(
-        int(history.config.raw_days), 8) * MS_DAY
-    if cursor < earliest_window:
-        cursor = ((earliest_window + MS_HOUR - 1) // MS_HOUR) * MS_HOUR
+        cursor = earliest_window
     collected: dict[int, float] = {}
     guard = 0
-    while cursor <= int(now_ms) and guard < 100:
+    while cursor <= int(now_ms) and guard < 1000:
         guard += 1
         end = min(int(now_ms), cursor + 299 * MS_HOUR)
         payload = fetcher.get_json(COINBASE_URL, {
             'granularity': 3600, 'start': _iso(cursor), 'end': _iso(end),
         })
         parsed = _validate_coinbase(payload, now_ms=now_ms)
-        collected.update({ts: val for ts, val in parsed.items() if ts >= cursor})
+        collected.update({ts: val for ts, val in parsed.items()
+                          if ts >= cursor})
         if end >= int(now_ms):
             break
         cursor = end + MS_HOUR
     if collected:
         history.coinbase_rows.update(collected)
-        history.coinbase_through_ms = max(history.coinbase_rows) \
-            if history.coinbase_rows else None
+        history.coinbase_through_ms = _advance_hour_through(
+            advance_old, collected, now_ms, MS_HOUR)
+        if advance_old is None:
+            history.coinbase_through_ms = max(history.coinbase_rows) \
+                if history.coinbase_rows else None
 
 
 def _validate_kline_payload(payload, *, now_ms: int
@@ -641,7 +792,7 @@ def _fetch_klines_range(fetcher: RetryingFetcher, start_ms: int, end_ms: int,
     rows: dict[int, tuple[float, float, float, float, float, float]] = {}
     cursor = int(start_ms)
     guard = 0
-    while cursor <= int(end_ms) and guard < 300:
+    while cursor <= int(end_ms) and guard < 10000:
         guard += 1
         payload = fetcher.get_json(KLINES_URL, {
             'symbol': 'BTCUSDT', 'interval': '1m',
@@ -694,35 +845,71 @@ def topup_klines(history: HistoryState, fetcher: RetryingFetcher,
                  config=None) -> None:
     config = config or history.config
     old = history.kline_through_ms
-    window_start = int(now_ms) - int(config.recent_kline_days) * MS_DAY
-    if old is not None and int(old) + MS_MINUTE >= window_start:
+    needed = sorted(int(ts) for ts in (needed_ms or [])
+                    if int(ts) + MS_MINUTE <= int(now_ms))
+    if old is not None:
         base_start = int(old) + MS_MINUTE
     else:
-        if old is not None and int(old) + MS_MINUTE < window_start:
-            history.add_gap('klines', int(old) + MS_MINUTE, window_start)
-        base_start = window_start
+        base_start = int(now_ms) - int(config.recent_kline_days) * MS_DAY
+        for ts in needed:
+            base_start = min(base_start, ts)
     rows: dict[int, tuple[float, float, float, float, float, float]] = {}
     if base_start <= int(now_ms):
         rows.update(_fetch_klines_range(fetcher, base_start, int(now_ms),
                                         now_ms))
-    # Ensure exact entry/exit minutes are available if outside the main window.
+    # Ensure exact entry/exit minutes are available even after long outages.
     missing = sorted({
-        int(ts) for ts in (needed_ms or [])
-        if int(ts) + MS_MINUTE <= int(now_ms)
-        and int(ts) not in history.recent_opens
-        and int(ts) not in rows
+        int(ts) for ts in needed
+        if int(ts) not in history.recent_opens and int(ts) not in rows
     })
     for ts in missing:
-        rows.update(_fetch_klines_range(fetcher, ts, ts, now_ms))
+        rows.update(_fetch_klines_range(fetcher, int(ts), int(ts), now_ms))
+    # Complete UTC days: if incremental pages do not contain the entire day,
+    # fetch the completed day explicitly (1440 minutes fits one page).
+    now_abs = ms_to_abs_minutes(now_ms)
+    yesterday_ord = now_abs // MINUTES - 1
+    base_day = ms_to_abs_minutes(base_start) // MINUTES \
+        if base_start <= int(now_ms) else yesterday_ord
+    last_bar = max(history.daily_bars) if history.daily_bars else None
+    start_day = base_day
+    if last_bar is not None:
+        start_day = max(start_day, int(last_bar) + 1)
+    if start_day <= yesterday_ord:
+        for day_ord in range(int(start_day), int(yesterday_ord) + 1):
+            if day_ord in history.daily_bars:
+                continue
+            if all(abs_minutes_to_ms(day_ord * MINUTES + m) in rows
+                   for m in range(MINUTES)):
+                continue
+            day_start_ms = abs_minutes_to_ms(day_ord * MINUTES)
+            day_end_ms = day_start_ms + (MINUTES - 1) * MS_MINUTE
+            rows.update(_fetch_klines_range(
+                fetcher, day_start_ms, day_end_ms, now_ms))
     _merge_klines(history, rows)
 
 
+def _classify_source_error(name: str, exc: Exception) -> dict:
+    if isinstance(exc, RateLimitError):
+        return {
+            'ok': False, 'error_type': 'rate_limited',
+            'message': str(exc), 'status_code': exc.status_code,
+            'retry_after_s': exc.retry_after_s, 'host': exc.host,
+        }
+    if isinstance(exc, FetchError):
+        return {'ok': False, 'error_type': 'input_unavailable',
+                'message': str(exc)}
+    return {'ok': False, 'error_type': 'input_invalid',
+            'message': str(exc)}
+
+
 def topup_all(history: HistoryState, fetcher: RetryingFetcher, clock,
-              now_ms: int, *, needed_ms: list[int] | None = None
+              now_ms: int, *, needed_ms: list[int] | None = None,
+              needed_funding_ms: list[int] | None = None
               ) -> dict[str, dict]:
     statuses: dict[str, dict] = {}
     tasks = (
-        ('funding', lambda: topup_funding(history, fetcher, now_ms)),
+        ('funding', lambda: topup_funding(
+            history, fetcher, now_ms, needed_funding_ms=needed_funding_ms)),
         ('metrics', lambda: topup_metrics(history, fetcher, now_ms)),
         ('spot', lambda: topup_spot(history, fetcher, now_ms)),
         ('coinbase', lambda: topup_coinbase(history, fetcher, now_ms)),
@@ -732,16 +919,8 @@ def topup_all(history: HistoryState, fetcher: RetryingFetcher, clock,
     for name, action in tasks:
         try:
             action()
-        except FetchError as exc:
-            statuses[name] = {
-                'ok': False, 'error_type': 'input_unavailable',
-                'message': str(exc),
-            }
-        except (SchemaError, ValueError) as exc:
-            statuses[name] = {
-                'ok': False, 'error_type': 'input_invalid',
-                'message': str(exc),
-            }
+        except (FetchError, RateLimitError, SchemaError, ValueError) as exc:
+            statuses[name] = _classify_source_error(name, exc)
         else:
             statuses[name] = {'ok': True}
     return statuses

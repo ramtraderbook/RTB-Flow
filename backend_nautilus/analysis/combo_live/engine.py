@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict
 from datetime import date, timedelta
 import hashlib
+import json
 import math
+import os
 from pathlib import Path
 import subprocess
 
@@ -22,17 +23,19 @@ from backend_nautilus.analysis.positioning_study.engine import (
 )
 from backend_nautilus.analysis.positioning_study.inputs import MetricSeries
 
-from .chain import append_record, load_chain
+from .chain import ChainWriter, append_record, load_chain
 from .evaluation import compute_funding_settlements
 from .history import HistoryState, dedupe_history
 from .models import (
     COMPONENT_IDS, FUNDING_GRID_MS, LiveConfig, MS_HOUR, MS_MINUTE,
     WINDOW_DAYS, ClockSkewError, FatalRunError, FetchError, HistoryError,
-    LiveError, SchemaError,
+    LiveError, RateLimitError, SchemaError,
 )
 from .sources import (
     COINBASE_FILE, LiveData, RetryingFetcher, SystemClock,
-    UrllibTransport, fetch_server_time, load_stored_init_raw, topup_all,
+    UrllibTransport, _classify_source_error, fetch_server_time,
+    load_stored_init_raw, topup_all, topup_coinbase, topup_metrics,
+    topup_spot,
 )
 from .timeutil import (
     MINUTES, abs_min, abs_minutes_to_ms, abs_to_date, abs_to_iso,
@@ -46,6 +49,7 @@ COMPONENT_SOURCES = {
     'C4': ('spot', 'coinbase'),
 }
 _FEATURE_EXPECTED = {'C2': C2_EXPECTED, 'C3': C3_EXPECTED, 'C4': C4_EXPECTED}
+GENESIS_HASH = '0' * 64
 
 
 def signal_code_hash() -> str:
@@ -59,10 +63,13 @@ def signal_code_hash() -> str:
 
 def git_sha() -> str | None:
     repo = Path(__file__).resolve().parents[3]
+    creationflags = (getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                     if os.name == 'nt' else 0)
     try:
         result = subprocess.run(
             ['git', 'rev-parse', 'HEAD'], cwd=str(repo),
-            capture_output=True, text=True, timeout=2.0, check=False)
+            capture_output=True, text=True, timeout=2.0, check=False,
+            creationflags=creationflags)
     except Exception:
         return None
     if result.returncode != 0:
@@ -111,7 +118,6 @@ def _trim_history(hist: deque, T_abs: int) -> None:
     lower = int(T_abs) - WINDOW_DAYS * MINUTES
     while hist and _valid_stamp(hist[0]) and int(hist[0][0]) < lower:
         hist.popleft()
-    # Drop malformed leading entries defensively.
     while hist and not _valid_stamp(hist[0]):
         hist.popleft()
 
@@ -158,25 +164,38 @@ def _c1_daily_inputs(data: LiveData, T_abs: int):
             contiguous = False
             break
         prior.append(bar)
-        prior_starts.append(
-            abs_minutes_to_ms(ordinal * MINUTES))
+        prior_starts.append(abs_minutes_to_ms(ordinal * MINUTES))
         ordinal -= 1
     prior.reverse()
     prior_starts.reverse()
     stamps = {
-        'decision_bar_start_ms': int(abs_minutes_to_ms(decision_ord * MINUTES)),
+        'decision_bar_start_ms': int(
+            abs_minutes_to_ms(decision_ord * MINUTES)),
         'prior_bar_starts_ms': prior_starts,
     }
-    # Only 20 consecutive days ending at T-1 form valid C1 context.
     if len(prior) < 20:
         contiguous = False
     inputs = SignalInputs(
         prior_daily_bars=tuple(prior),
         decision_daily_bar=decision_bar,
     )
-    # Keep explicit contiguous flag for validation logging; evaluate itself
-    # returns state_not_ready when fewer than 20 consecutive prior bars exist.
     return inputs, stamps, contiguous
+
+
+def _valid_positive(value) -> bool:
+    if value is None:
+        return False
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(number) and number > 0.0
+
+
+def _valid_hour_pair(mapping_a: dict, mapping_b: dict,
+                     ts_ms: int) -> bool:
+    return (_valid_positive(mapping_a.get(ts_ms))
+            and _valid_positive(mapping_b.get(ts_ms)))
 
 
 def evaluate_component_live(component: str, T_abs: int,
@@ -233,7 +252,15 @@ def evaluate_component_live(component: str, T_abs: int,
         inputs = SignalInputs(history=history, metrics=metrics)
         decision = evaluate_component_signal('C3', T_abs, inputs)
         return decision, stamps
-    # C4: only the 168 hourly stamps strictly before T are visible.
+    # C4: the latest T-1h spot and Coinbase candle must be published.
+    latest_hour = T_ms - MS_HOUR
+    if not _valid_hour_pair(data.coinbase_rows, data.spot_rows, latest_hour):
+        return ComponentDecision(
+            component='C4', decision_abs=int(T_abs), feature=None,
+            thresholds=None, side=0, valid=False,
+            reason='latest_hour_unpublished'), {
+                'missing_latest_hour_ts_ms': int(latest_hour),
+            }
     coin: dict[int, float] = {}
     spot: dict[int, float] = {}
     paired: list[int] = []
@@ -243,10 +270,8 @@ def evaluate_component_live(component: str, T_abs: int,
             continue
         c_val = data.coinbase_rows.get(stamp)
         s_val = data.spot_rows.get(stamp)
-        c_ok = (c_val is not None and math.isfinite(float(c_val))
-                and float(c_val) > 0.0)
-        s_ok = (s_val is not None and math.isfinite(float(s_val))
-                and float(s_val) > 0.0)
+        c_ok = _valid_positive(c_val)
+        s_ok = _valid_positive(s_val)
         if c_ok:
             coin[stamp] = float(c_val)
         if s_ok:
@@ -283,10 +308,123 @@ def build_feature_histories(history: HistoryState, data: LiveData,
                 _append_history(hist, T_abs, float(decision.feature))
 
 
+def _append_pending_recompute(history: HistoryState, component: str,
+                              T_abs: int, missing_ts_ms: int,
+                              now_ms: int) -> None:
+    for item in history.pending_recompute:
+        if (item.get('component') == component
+                and int(item.get('T_abs', -10**18)) == int(T_abs)):
+            item['missing_ts_ms'] = int(missing_ts_ms)
+            return
+    history.pending_recompute.append({
+        'component': component, 'T_abs': int(T_abs),
+        'missing_ts_ms': int(missing_ts_ms), 'added_at_ms': int(now_ms),
+    })
+
+
+def _process_pending_recompute(history: HistoryState, data: LiveData,
+                               now_ms: int) -> None:
+    if not history.pending_recompute:
+        return
+    remaining: list[dict] = []
+    for item in history.pending_recompute:
+        component = str(item.get('component'))
+        try:
+            T_abs = int(item.get('T_abs'))
+            missing_ts = int(item.get('missing_ts_ms'))
+        except (TypeError, ValueError):
+            continue
+        if component == 'C4':
+            available = _valid_hour_pair(
+                history.coinbase_rows, history.spot_rows, missing_ts)
+        elif component == 'C3':
+            pair = history.metrics_raw.get(missing_ts)
+            available = (pair is not None and pair[0] is not None
+                         and pair[1] is not None)
+        else:
+            available = False
+        if not available:
+            remaining.append(item)
+            continue
+        decision, _ = evaluate_component_live(
+            component, T_abs, history.feature_histories, data, None)
+        if decision.feature is not None and math.isfinite(
+                float(decision.feature)):
+            _append_history(history.feature_histories[component], T_abs,
+                            float(decision.feature))
+    history.pending_recompute = remaining
+
+
+def _retry_latest_for_T(history: HistoryState, fetcher: RetryingFetcher,
+                        clock, statuses: dict, T_abs: int,
+                        deadline_ms: int) -> None:
+    T_ms = abs_minutes_to_ms(T_abs)
+    latest_hour = T_ms - MS_HOUR
+    expected_ratio = T_ms - 10 * MS_MINUTE
+
+    def missing() -> tuple[bool, bool]:
+        c4_missing = not _valid_hour_pair(
+            history.coinbase_rows, history.spot_rows, latest_hour)
+        pair = history.metrics_raw.get(expected_ratio)
+        c3_missing = not (pair is not None and pair[0] is not None
+                          and pair[1] is not None)
+        return c4_missing, c3_missing
+
+    while True:
+        c4_missing, c3_missing = missing()
+        if not c4_missing and not c3_missing:
+            return
+        if int(clock.now_ms()) >= int(deadline_ms):
+            return
+        if c4_missing:
+            for name, action, rows in (
+                    ('spot', topup_spot, history.spot_rows),
+                    ('coinbase', topup_coinbase, history.coinbase_rows)):
+                if _valid_positive(rows.get(latest_hour)):
+                    continue
+                status = statuses.get(name, {'ok': True})
+                if status.get('ok') or status.get('error_type') in (
+                        'input_unavailable', 'rate_limited'):
+                    try:
+                        action(history, fetcher, int(clock.now_ms()))
+                    except (FetchError, RateLimitError, SchemaError,
+                            ValueError) as exc:
+                        statuses[name] = _classify_source_error(name, exc)
+                    else:
+                        statuses[name] = {'ok': True}
+        if c3_missing:
+            pair = history.metrics_raw.get(expected_ratio)
+            if not (pair is not None and pair[0] is not None
+                    and pair[1] is not None):
+                history.metrics_pending_ts.add(int(expected_ratio))
+                status = statuses.get('metrics', {'ok': True})
+                if status.get('ok') or status.get('error_type') in (
+                        'input_unavailable', 'rate_limited'):
+                    try:
+                        topup_metrics(history, fetcher,
+                                      int(clock.now_ms()))
+                    except (FetchError, RateLimitError, SchemaError,
+                            ValueError) as exc:
+                        statuses['metrics'] = _classify_source_error(
+                            'metrics', exc)
+                    else:
+                        statuses['metrics'] = {'ok': True}
+        new_c4, new_c3 = missing()
+        if not new_c4 and not new_c3:
+            return
+        remaining = int(deadline_ms) - int(clock.now_ms())
+        if remaining <= 0:
+            return
+        sleep_ms = min(10_000, remaining)
+        if sleep_ms <= 0:
+            return
+        clock.sleep(sleep_ms / 1000.0)
+
+
 def _pending_needed_ms(records: list[dict]) -> list[int]:
     decisions = {}
     entries = set()
-    exits = set()
+    final_exits = set()
     for record in records:
         kind = record.get('record_type')
         comp = record.get('component')
@@ -299,8 +437,8 @@ def _pending_needed_ms(records: list[dict]) -> list[int]:
             decisions[key] = record
         elif kind == 'entry':
             entries.add(key)
-        elif kind == 'exit':
-            exits.add(key)
+        elif kind == 'exit' and record.get('funding_known') is True:
+            final_exits.add(key)
     needed: list[int] = []
     for key, dec in decisions.items():
         if dec.get('late') is not False or dec.get('admitted') is not True:
@@ -312,9 +450,52 @@ def _pending_needed_ms(records: list[dict]) -> list[int]:
         exit_abs = entry_abs + COMPONENT_SPECS[comp].hold_minutes
         if key not in entries:
             needed.append(abs_minutes_to_ms(entry_abs))
-        if key not in exits:
+        if key not in final_exits:
             needed.append(abs_minutes_to_ms(exit_abs))
     return needed
+
+
+def _pending_funding_needed(history: HistoryState, records: list[dict],
+                            now_ms: int) -> list[int]:
+    decisions = {}
+    entries = {}
+    final_exits = set()
+    for record in records:
+        kind = record.get('record_type')
+        comp = str(record.get('component'))
+        try:
+            T_abs = int(record.get('T_abs'))
+        except (TypeError, ValueError):
+            continue
+        key = (comp, T_abs)
+        if kind == 'decision':
+            decisions[key] = record
+        elif kind == 'entry':
+            entries[key] = record
+        elif kind == 'exit' and record.get('funding_known') is True:
+            final_exits.add(key)
+    now_abs = ms_to_abs_minutes(now_ms)
+    missing: set[int] = set()
+    for key, dec in decisions.items():
+        if dec.get('late') is not False or dec.get('admitted') is not True:
+            continue
+        comp, T_abs = key
+        if comp not in COMPONENT_SPECS or key not in entries:
+            continue
+        if key in final_exits:
+            continue
+        entry_abs = int(entries[key].get('entry_abs', T_abs + 5))
+        exit_abs = entry_abs + COMPONENT_SPECS[comp].hold_minutes
+        if exit_abs > now_abs:
+            continue
+        entry_ms = abs_minutes_to_ms(entry_abs)
+        exit_ms = abs_minutes_to_ms(exit_abs)
+        stamp = (entry_ms // FUNDING_GRID_MS + 1) * FUNDING_GRID_MS
+        while stamp <= exit_ms:
+            if stamp not in history.funding_rates:
+                missing.add(int(stamp))
+            stamp += FUNDING_GRID_MS
+    return sorted(missing)
 
 
 def _record_base_times(record: dict, T_abs: int, clock,
@@ -349,12 +530,12 @@ def _reconstruct_admission(records: list[dict]) -> dict[str, int]:
     return next_allowed
 
 
-def _process_outcomes(history: HistoryState, records_path: Path,
+def _process_outcomes(history: HistoryState, writer: ChainWriter,
                       records: list[dict], clock, code_hash: str,
                       sha: str | None) -> int:
     decisions = {}
     entries: dict[tuple[str, int], dict] = {}
-    exits: set[tuple[str, int]] = set()
+    final_exits: set[tuple[str, int]] = set()
     for record in records:
         kind = record.get('record_type')
         comp = str(record.get('component'))
@@ -367,8 +548,8 @@ def _process_outcomes(history: HistoryState, records_path: Path,
             decisions[key] = record
         elif kind == 'entry':
             entries[key] = record
-        elif kind == 'exit':
-            exits.add(key)
+        elif kind == 'exit' and record.get('funding_known') is True:
+            final_exits.add(key)
     appended = 0
     ordered = sorted(
         decisions.items(),
@@ -386,8 +567,7 @@ def _process_outcomes(history: HistoryState, records_path: Path,
         key = (comp, T_abs)
         entry_price = history.recent_opens.get(abs_minutes_to_ms(entry_abs))
         if key not in entries:
-            if entry_price is not None and math.isfinite(float(entry_price)) \
-                    and float(entry_price) > 0.0:
+            if _valid_positive(entry_price):
                 now_ms = int(clock.now_ms())
                 record = {
                     'record_type': 'entry',
@@ -403,16 +583,15 @@ def _process_outcomes(history: HistoryState, records_path: Path,
                     'git_sha': sha,
                     'signal_code_hash': code_hash,
                 }
-                appended_record = append_record(records_path, record)
+                appended_record = writer.append(record)
                 records.append(appended_record)
                 entries[key] = appended_record
                 appended += 1
         entry_record = entries.get(key)
-        if entry_record is None or key in exits:
+        if entry_record is None or key in final_exits:
             continue
         exit_price = history.recent_opens.get(abs_minutes_to_ms(exit_abs))
-        if exit_price is None or not math.isfinite(float(exit_price)) \
-                or float(exit_price) <= 0.0:
+        if not _valid_positive(exit_price):
             continue
         entry_val = float(entry_record['entry_price'])
         exit_val = float(exit_price)
@@ -421,6 +600,9 @@ def _process_outcomes(history: HistoryState, records_path: Path,
             continue
         funding = compute_funding_settlements(
             side, entry_abs, exit_abs, history.funding_rates)
+        if not funding['funding_known']:
+            # Pending settlement: append exit only once funding is known.
+            continue
         now_ms = int(clock.now_ms())
         record = {
             'record_type': 'exit',
@@ -437,33 +619,71 @@ def _process_outcomes(history: HistoryState, records_path: Path,
             'status': 'scored',
             'gross_bps': float(gross),
             'gross_bps_quarter': float(gross / 4.0),
-            'funding_known': bool(funding['funding_known']),
+            'funding_known': True,
             'funding_rate_sum': funding['funding_rate_sum'],
             'funding_bps': funding['funding_bps'],
             'funding_bps_quarter': funding['funding_bps_quarter'],
             'funding_settlements': funding['funding_settlements'],
-            'missing_funding_ts_ms': funding['missing_ts_ms'],
+            'missing_funding_ts_ms': [],
             'recorded_at_ms': now_ms,
             'recorded_at': ms_to_iso(now_ms),
             'git_sha': sha,
             'signal_code_hash': code_hash,
         }
-        appended_record = append_record(records_path, record)
+        appended_record = writer.append(record)
         records.append(appended_record)
-        exits.add(key)
+        final_exits.add(key)
         appended += 1
     return appended
+
+
+def _write_heartbeat(state_dir: Path, clock, records: list[dict],
+                     exit_code: int, reason: str) -> None:
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    now_ms = int(clock.now_ms())
+    on_time = [
+        r for r in records
+        if r.get('record_type') == 'decision' and r.get('late') is False
+    ]
+    last_T = max((int(r['T_abs']) for r in on_time), default=None)
+    payload = {
+        'last_run_ms': now_ms,
+        'last_run': ms_to_iso(now_ms),
+        'last_on_time_T_abs': last_T,
+        'last_on_time_T': abs_to_iso(last_T) if last_T is not None else None,
+        'exit_code': int(exit_code),
+        'reason': str(reason),
+    }
+    temp = state_dir / f'.heartbeat.json.tmp.{os.getpid()}'
+    data = json.dumps(payload, sort_keys=True, separators=(',', ':'),
+                      ensure_ascii=False, allow_nan=False).encode('utf-8')
+    with open(temp, 'wb') as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, state_dir / 'heartbeat.json')
+
+
+def _successfully_initialized(state_dir: Path) -> bool:
+    if not (Path(state_dir) / 'history.json').is_file():
+        return False
+    try:
+        history = HistoryState.load(state_dir)
+    except Exception:
+        return False
+    return history.initialized_at_ms is not None
 
 
 def init_locked(paths, state_dir: Path, config: LiveConfig, clock,
                 transport) -> int:
     state_dir = Path(state_dir)
     records_path = state_dir / 'records.jsonl'
+    if _successfully_initialized(state_dir):
+        raise ValueError('state already initialized; init refused')
     chain = load_chain(records_path)
     if not chain.valid:
         raise HistoryError('; '.join(chain.issues))
-    if chain.records:
-        raise ValueError('state already contains records; init refused')
     now_ms = int(clock.now_ms())
     fetcher = RetryingFetcher(
         transport, clock, now_ms + 120_000,
@@ -492,18 +712,25 @@ def init_locked(paths, state_dir: Path, config: LiveConfig, clock,
             'error_type': status.get('error_type'),
             'message': status.get('message'),
         })
+    if failures:
+        summary = ', '.join(f'{name}:{status.get("error_type")}'
+                            for name, status in sorted(failures.items()))
+        raise FatalRunError(f'init refused: source unavailable: {summary}')
     data = LiveData.from_history(history)
     start_T = history_start_day.toordinal() * MINUTES
     build_feature_histories(history, data, start_T, cutoff_target)
     history.history_cutoff_T_abs = int(cutoff_target)
+    history.last_record_seq = len(chain.records)
+    history.last_record_hash = (str(chain.records[-1]['hash'])
+                                if chain.records else GENESIS_HASH)
     history.updated_at_ms = int(clock.now_ms())
     history.prune(now_ms)
     history.save(state_dir)
     gap_text = ''
     if history.gaps.get('ratios'):
         gap_text = ' ratios_gap=' + ','.join(
-            f'{abs_to_iso((ms_to_abs_minutes(a)) // 1)}..'
-            f'{abs_to_iso((ms_to_abs_minutes(b)) // 1)}'
+            f'{abs_to_iso(ms_to_abs_minutes(a))}..'
+            f'{abs_to_iso(ms_to_abs_minutes(b))}'
             for a, b in history.gaps['ratios'])
     print(f'init: history_cutoff={abs_to_iso(cutoff_target)} '
           f'features=C2:{len(history.feature_histories["C2"])},'
@@ -511,10 +738,6 @@ def init_locked(paths, state_dir: Path, config: LiveConfig, clock,
           f'C4:{len(history.feature_histories["C4"])} '
           f'daily_bars={len(history.daily_bars)}'
           f'{gap_text}')
-    if failures:
-        print('init: source_warnings=' + ','.join(
-            f'{name}:{status.get("error_type")}'
-            for name, status in sorted(failures.items())))
     return 0
 
 
@@ -528,13 +751,15 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
     history = HistoryState.load(state_dir, config)
     if history.history_cutoff_T_abs is None:
         raise HistoryError('history missing cutoff; run init first')
+    writer = ChainWriter.from_chain(records_path, chain)
     now_ms = int(clock.now_ms())
     T_current = current_4h_slot(now_ms)
-    deadline_t4 = abs_minutes_to_ms(T_current + 4 * 60)
+    deadline_t4 = abs_minutes_to_ms(T_current + 4)
     if now_ms < deadline_t4:
         deadline = deadline_t4
     else:
-        deadline = now_ms + 20_000
+        # Late run: preserve time for every source/outcome, still short-lived.
+        deadline = now_ms + 120_000
     fetcher = RetryingFetcher(
         transport, clock, deadline,
         max_attempts=config.max_attempts, backoff_s=config.backoff_s,
@@ -547,8 +772,10 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
             f'{config.clock_skew_ms} ms vs Binance server time')
     records = list(chain.records)
     needed_ms = _pending_needed_ms(records)
+    needed_funding_ms = _pending_funding_needed(history, records, now_ms)
     statuses = topup_all(history, fetcher, clock, now_ms,
-                         needed_ms=needed_ms)
+                         needed_ms=needed_ms,
+                         needed_funding_ms=needed_funding_ms)
     failed = {name: status for name, status in statuses.items()
               if not status.get('ok')}
     if len(failed) == len(statuses):
@@ -559,20 +786,31 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
             'command': 'run', 'source': name,
             'error_type': status.get('error_type'),
             'message': status.get('message'),
+            'status_code': status.get('status_code'),
+            'retry_after_s': status.get('retry_after_s'),
         })
     history.source_errors = history.source_errors[-50:]
+    existing_keys = {
+        (str(r.get('component')), int(r.get('T_abs')))
+        for r in records if r.get('record_type') == 'decision'
+    }
+    last_cutoff = int(history.history_cutoff_T_abs)
+    slots = (list(range(last_cutoff + 240, T_current + 1, 240))
+             if T_current > last_cutoff else [])
+    if (slots and slots[-1] == T_current
+            and any((comp, T_current) not in existing_keys
+                    for comp in ('C3', 'C4'))):
+        _retry_latest_for_T(history, fetcher, clock, statuses, T_current,
+                            deadline)
     data = LiveData.from_history(history)
+    _process_pending_recompute(history, data, int(clock.now_ms()))
     existing_decisions = {
         (str(r.get('component')), int(r.get('T_abs'))): r
-        for r in records
-        if r.get('record_type') == 'decision'
+        for r in records if r.get('record_type') == 'decision'
     }
     next_allowed = _reconstruct_admission(records)
     code_hash = signal_code_hash()
     sha = git_sha()
-    last_cutoff = int(history.history_cutoff_T_abs)
-    slots = (list(range(last_cutoff + 240, T_current + 1, 240))
-             if T_current > last_cutoff else [])
     for slot_T in slots:
         for comp in COMPONENT_IDS:
             key = (comp, slot_T)
@@ -594,6 +832,21 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
                     and math.isfinite(float(decision.feature)):
                 _append_history(history.feature_histories[comp], slot_T,
                                 float(decision.feature))
+            if comp == 'C4' and _is_scheduled(comp, slot_T) \
+                    and decision.reason == 'latest_hour_unpublished':
+                _append_pending_recompute(
+                    history, 'C4', slot_T,
+                    abs_minutes_to_ms(slot_T) - MS_HOUR,
+                    int(clock.now_ms()))
+            if comp == 'C3' and _is_scheduled(comp, slot_T):
+                expected_ratio = abs_minutes_to_ms(slot_T) - 10 * MS_MINUTE
+                pair = history.metrics_raw.get(expected_ratio)
+                if not (pair is not None and pair[0] is not None
+                        and pair[1] is not None):
+                    history.metrics_pending_ts.add(expected_ratio)
+                    _append_pending_recompute(
+                        history, 'C3', slot_T, expected_ratio,
+                        int(clock.now_ms()))
             now_rec = int(clock.now_ms())
             if slot_T < T_current:
                 late = True
@@ -644,20 +897,24 @@ def run_locked(state_dir: Path, config: LiveConfig, clock,
                 'input_timestamps_used': input_ts,
             }
             _record_base_times(record, slot_T, clock, code_hash, sha)
-            appended_record = append_record(records_path, record)
+            appended_record = writer.append(record)
             records.append(appended_record)
             existing_decisions[key] = appended_record
         history.history_cutoff_T_abs = int(slot_T)
         history.updated_at_ms = int(clock.now_ms())
-    _process_outcomes(history, records_path, records, clock, code_hash, sha)
+    _process_outcomes(history, writer, records, clock, code_hash, sha)
+    history.history_cutoff_T_abs = int(history.history_cutoff_T_abs)
+    history.last_record_seq = writer.last_seq
+    history.last_record_hash = writer.last_hash
     history.updated_at_ms = int(clock.now_ms())
     history.prune(int(clock.now_ms()))
     history.save(state_dir)
+    _write_heartbeat(state_dir, clock, records, 0, 'ok')
     return 0
 
 
 __all__ = [
-    'COMPONENT_SOURCES', 'build_feature_histories',
+    'COMPONENT_SOURCES', '_write_heartbeat', 'build_feature_histories',
     'evaluate_component_live', 'git_sha', 'init_locked', 'run_locked',
     'signal_code_hash',
 ]

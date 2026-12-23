@@ -72,6 +72,11 @@ class HistoryState:
         self.kline_through_ms: int | None = None
         self.gaps: dict[str, list[list[int]]] = {}
         self.source_errors: list[dict] = []
+        self.last_record_seq: int = 0
+        self.last_record_hash: str = '0' * 64
+        self.metrics_pending_ts: set[int] = set()
+        self.pending_recompute: list[dict] = []
+        self.funding_skipped: list[dict] = []
 
     def add_gap(self, source: str, start_ms: int, end_ms: int) -> None:
         if int(end_ms) <= int(start_ms):
@@ -161,6 +166,17 @@ class HistoryState:
                 hist = self.feature_histories[comp]
                 while hist and hist[0][0] < lower:
                     hist.popleft()
+            keep_from = int(self.history_cutoff_T_abs) - 181 * MINUTES
+            self.pending_recompute = [
+                item for item in self.pending_recompute
+                if int(item.get('T_abs', -10**18)) >= keep_from
+            ]
+        pending_cutoff = int(now_ms) - 31 * MS_DAY
+        self.metrics_pending_ts = {
+            int(ts) for ts in self.metrics_pending_ts
+            if int(ts) >= pending_cutoff
+        }
+        self.funding_skipped = self.funding_skipped[-100:]
 
     def to_payload(self) -> dict:
         self.normalize()
@@ -209,6 +225,12 @@ class HistoryState:
             'gaps': {key: merge_intervals(value)
                      for key, value in sorted(self.gaps.items())},
             'source_errors': self.source_errors,
+            'last_record_seq': int(self.last_record_seq),
+            'last_record_hash': str(self.last_record_hash),
+            'metrics_pending_ts': sorted(
+                int(ts) for ts in self.metrics_pending_ts),
+            'pending_recompute': list(self.pending_recompute),
+            'funding_skipped': list(self.funding_skipped),
         }
 
     def save(self, state_dir: Path) -> None:
@@ -285,6 +307,18 @@ class HistoryState:
                 for key, value in (payload.get('gaps') or {}).items()
             }
             state.source_errors = list(payload.get('source_errors') or [])
+            state.last_record_seq = int(payload.get('last_record_seq') or 0)
+            state.last_record_hash = str(
+                payload.get('last_record_hash') or ('0' * 64))
+            state.metrics_pending_ts = {
+                int(ts) for ts in (payload.get('metrics_pending_ts') or [])
+            }
+            state.pending_recompute = [
+                dict(item) for item in (payload.get('pending_recompute') or [])
+                if isinstance(item, dict)
+            ]
+            state.funding_skipped = list(
+                payload.get('funding_skipped') or [])
             state.normalize()
             return state
         except (TypeError, ValueError, IndexError) as exc:
