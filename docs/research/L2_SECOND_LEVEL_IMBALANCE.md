@@ -236,3 +236,7 @@ protocol vs new trigger/YAML; mirror harness direction fixed after RED); final:
   only on the holdout days. One pass on 3 days is not durable edge proof.
 - No returns were computed during T1; all real-data commands run were
   count-only/metadata/gap checks or synthetic tests.
+
+## Verdict
+
+Null. No configuration passed Step A on the design days; the best gross mean equals its same-minute baseline and the largest uplift is +0.78 bps against 12 bps of cost. The held-out Replay had no trigger at the selected threshold, so it adds no evidence for or against. Scope: five design days, a $100-bucketed book recorded once per second, market entries. Details and artifacts: `odd/tasks/l2-second-level.md`.
