@@ -83,7 +83,9 @@ These choices are also logged as L3 in the task file before source edits:
 - Confirmation Holm family is the conservative 2*k p-values (timing-null and
   bootstrap for k survivors) at alpha 0.05, standard step-down Holm. Confirmation
   compares config/code/input fingerprints recorded by discovery on the shared
-  discovery prefix (<= 2023-12-31), refuses exit 2 with no output if there is no
+  discovery prefix (<= 2023-12-31), recomputes discovery survivors from the
+  stored gate statuses/booleans and refuses exit 2 with no output if the
+  survivor list or survivor booleans disagree, refuses when there is no
   survivor or any fingerprint differs, and evaluates only survivors.
 - Discovery loaders and fingerprints never expose data/rows/days after
   2023-12-31 23:59 UTC. P4 failing only the scored-count floor is labelled
@@ -145,10 +147,12 @@ empty stdout and no output directory; `3` memory abort.
   neighbours/gates/label/survivor (discovery) or verdicts/Holm details
   (confirmation), survivors/confirmed.
 - `trades.csv`: admitted P1–P5 trade rows (including censored/unavailable
-  statuses, entry/exit prices, gross/funding/net at 11/13/20 bps) and P6
-  realized daily rows (exposure, returns, net, timing excess).
+  statuses, filled entry/exit prices for scored rows, gross/funding/net at
+  11/13/20 bps) and P6 realized daily rows (filled entry/exit open prices,
+  exposure, returns, net, timing excess).
 - `per_year.csv`: per-idea yearly stats (P1–P5 UTC entry year; P6 decision
-  day year) including annualized/Sharpe/drawdown/time-in-market/turnover for P6.
+  day year) including `net_11bps_mean_bps` and `net_20bps_mean_bps`, and
+  annualized/Sharpe/drawdown/time-in-market/turnover for P6.
 - `neighbours.csv`: four stability neighbours per idea with scored count,
   net mean / timing excess, positive flag.
 - `null.csv`: timing-null distribution summary, p-value, MDE from null spread,
@@ -172,3 +176,56 @@ empty stdout and no output directory; `3` memory abort.
 - T1 tests are synthetic-only; no real historical outcome was computed or
   inspected. Real discovery/confirmation runs belong to parent T2 (results
   gitignored; commits pending).
+
+
+## Result (T2 real runs, commit `82f4f88b`)
+
+Artifacts (read from the SUMMARY files; no rerun after the reporting fixes):
+
+- `D:/RTB-Flow/results/positioning_study/btc_positioning_discovery_v1/SUMMARY.md`
+- `D:/RTB-Flow/results/positioning_study/btc_positioning_confirmation_v1/SUMMARY.md`
+
+**Run provenance.** Both runs used commit `82f4f88b`. The reporting fixes in
+L5 came afterwards: they fill `trades.csv` entry/exit prices, add the
+`per_year.csv` 11/20 bps columns, and make confirmation recompute survivors
+from stored gate statuses/booleans. They change no spec, gate, parameter or
+statistic; they do change the code fingerprint recorded for future runs.
+
+### Discovery (2021-03-01..2023-12-31)
+
+Survivors: **P1 and P4**.
+
+| Idea | Scored | Net mean bps | Timing-null p | Neighbours positive | Gates a/b/c/d | Outcome |
+|---|---:|---:|---:|---:|---|---|
+| P1 funding_neg_long | 193 | +18.56 | 0.09099 | 3/4 | PASS/PASS/PASS/PASS | SURVIVOR |
+| P4 smart_vs_crowd | 245 | +49.17 | 0.0007999 | 4/4 | PASS/PASS/PASS/PASS | SURVIVOR |
+| P2 oi_flush_long | 72 | -26.82 | 0.6577 | 1/4 | FAIL/FAIL/FAIL/FAIL | NOT SURVIVOR |
+| P3 oi_backed_momentum | 223 | +10.57 | 0.1467 | 1/4 | PASS/PASS/FAIL/FAIL | NOT SURVIVOR |
+| P5 spot_led_flow | 372 | +3.97 | 0.1568 | 0/4 | PASS/PASS/FAIL/FAIL | NOT SURVIVOR |
+| P6 trend_ensemble | 1035 days | +0.58 bps/day | 0.4447 | 3/4 | PASS/PASS/FAIL/PASS | NOT SURVIVOR |
+
+Discovery minimum detectable effects from the timing-null spread: P1 54.61
+bps, P4 53.66 bps (MDE formula in S11).
+
+### Confirmation (2024-01-01..2026-12-20; only P1 and P4 evaluated)
+
+**Confirmed: none. Both survivors are NOT CONFIRMED (gates c and d).**
+
+| Idea | Scored | Net mean bps | Gate c (Holm timing p / bootstrap p) | Gate d trimmed mean bps | Verdict |
+|---|---:|---:|---|---:|---|
+| P1 funding_neg_long | 191 | +11.33 | FAIL (p=0.07529, boot=0.2176) | FAIL (-18.03) | NOT CONFIRMED |
+| P4 smart_vs_crowd | 361 | +6.18 | FAIL (p=0.08529, boot=0.3228) | FAIL (-31.94) | NOT CONFIRMED |
+
+Both passed gates a (scored floor), b (net mean > 0) and e (neighbours 4/4);
+both failed Holm-corrected gate c and top-5%-removed gate d. Confirmation
+minimum detectable effects: P1 40.23 bps, P4 35.25 bps. P2, P3, P5 and P6
+confirmation outcomes were never computed (not survivors).
+
+**Independent check.** Blind independent recomputation matched all trades and
+all discovery/confirmation gates in both stages. Ratio and OI timestamps match
+the live API at zero shift.
+
+**Caveats.** About 73% of P4's discovery profit came from May-July 2021. The
+minimum detectable effect is 35-40 bps, so this is a failure to confirm, not
+proof that there is no edge. P2, P3, P5 and P6 were not confirmed. Do not
+retune on this data.

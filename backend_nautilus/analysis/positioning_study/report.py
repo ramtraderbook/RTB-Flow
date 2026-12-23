@@ -24,7 +24,8 @@ TRADES_FIELDS = (
 PER_YEAR_FIELDS = (
     'stage', 'idea', 'name', 'year', 'scored_trades', 'long_trades',
     'short_trades', 'gross_mean_bps', 'funding_mean_bps', 'net_mean_bps',
-    'net_median_bps', 'win_rate', 'profit_factor', 'worst_bps',
+    'net_median_bps', 'net_11bps_mean_bps', 'net_20bps_mean_bps',
+    'win_rate', 'profit_factor', 'worst_bps',
     'max_drawdown_bps', 'annualized_return', 'sharpe', 'max_drawdown',
     'time_in_market', 'turnover', 'timing_excess_mean_bps',
 )

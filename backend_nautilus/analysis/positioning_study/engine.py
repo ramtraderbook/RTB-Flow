@@ -466,7 +466,8 @@ def p6_performance_stats(net_returns, exposures, valid_mask=None) -> dict:
 
 def admit_trades(idea: str, sides, slot_abs, horizon: int, status_codes,
                  gross_long_bps, funding_known, funding_rate_bps,
-                 cost_bps: float = COST_BPS) -> list[dict]:
+                 cost_bps: float = COST_BPS, entry_prices=None,
+                 exit_prices=None) -> list[dict]:
     trades: list[dict] = []
     next_allowed: int | None = None
     n = len(slot_abs)
@@ -491,6 +492,14 @@ def admit_trades(idea: str, sides, slot_abs, horizon: int, status_codes,
         }
         if code == STATUS_SCORED:
             gl = float(gross_long_bps[i])
+            if entry_prices is not None:
+                ep = float(entry_prices[i])
+                if math.isfinite(ep):
+                    trade['entry_price'] = ep
+            if exit_prices is not None:
+                xp = float(exit_prices[i])
+                if math.isfinite(xp):
+                    trade['exit_price'] = xp
             if math.isfinite(gl):
                 trade['gross_bps'] = float(side * gl)
             if (math.isfinite(gl) and bool(funding_known[i])
@@ -894,6 +903,65 @@ def evaluate_discovery_idea_gates(idea: str, stats: dict,
     return {'gates': gates, 'survivor': bool(survivor), 'label': label}
 
 
+def recompute_discovery_survivors(payload: dict) -> list[str]:
+    """Recompute discovery survivors from stored gate booleans/statuses.
+
+    Refuses malformed or inconsistent discovery reports instead of trusting
+    the stored survivors list alone.
+    """
+    if not isinstance(payload, dict) or payload.get('stage') != 'discovery':
+        raise ValueError('discovery gates.json is not a discovery report')
+    ideas = payload.get('ideas')
+    if not isinstance(ideas, dict):
+        raise ValueError('discovery gates missing ideas object')
+
+    def gate_passed(gate) -> bool:
+        if isinstance(gate, bool):
+            return gate
+        if not isinstance(gate, dict):
+            raise ValueError('discovery gate entry is not an object')
+        status = gate.get('status')
+        if isinstance(status, bool):
+            return status
+        if isinstance(status, str) and status in ('PASS', 'FAIL'):
+            return status == 'PASS'
+        raise ValueError('discovery gate has invalid stored status/boolean')
+
+    ordered_keys = [idea for idea in IDEAS if idea in ideas] + sorted(
+        key for key in ideas if key not in IDEAS)
+    computed: list[str] = []
+    for idea in ordered_keys:
+        item = ideas[idea]
+        if not isinstance(item, dict):
+            raise ValueError(f'discovery idea {idea} is not an object')
+        gates = item.get('gates')
+        if not isinstance(gates, dict):
+            raise ValueError(f'discovery idea {idea} is missing gates')
+        passed = True
+        for key in ('a', 'b', 'c', 'd'):
+            if key not in gates:
+                raise ValueError(f'discovery idea {idea} gate {key} missing')
+            if not gate_passed(gates[key]):
+                passed = False
+        if 'survivor' in item and bool(item['survivor']) != passed:
+            raise ValueError(
+                f'discovery idea {idea} stored survivor boolean disagrees '
+                'with its gates')
+        if passed:
+            computed.append(idea)
+    stored = payload.get('survivors')
+    if not isinstance(stored, list) or any(
+            not isinstance(value, str) for value in stored):
+        raise ValueError('discovery survivors must be a list of idea ids')
+    if len(set(stored)) != len(stored):
+        raise ValueError('discovery survivors contains duplicates')
+    if stored != computed:
+        raise ValueError(
+            'confirmation refused: discovery survivor list disagrees with '
+            'stored gates')
+    return computed
+
+
 def evaluate_confirmation_gates(records: dict[str, dict],
                                 alpha: float = 0.05) -> dict:
     idea_keys = sorted(records)
@@ -1009,6 +1077,8 @@ class _OutcomeTable:
     gross_long: np.ndarray
     funding_known: np.ndarray
     funding_rate_bps: np.ndarray
+    entry_price: np.ndarray
+    exit_price: np.ndarray
 
     @classmethod
     def create(cls, n: int) -> '_OutcomeTable':
@@ -1017,14 +1087,19 @@ class _OutcomeTable:
             np.full(n, np.nan, dtype=np.float64),
             np.zeros(n, dtype=bool),
             np.full(n, np.nan, dtype=np.float64),
+            np.full(n, np.nan, dtype=np.float64),
+            np.full(n, np.nan, dtype=np.float64),
         )
 
 
 def _finalize_outcome(table: _OutcomeTable, slot: int, gross_long: float,
                       entry_abs: int, exit_abs: int,
-                      rates: dict[int, float]) -> None:
+                      rates: dict[int, float], entry_price: float,
+                      exit_price: float) -> None:
     table.status[slot] = STATUS_SCORED
     table.gross_long[slot] = float(gross_long)
+    table.entry_price[slot] = float(entry_price)
+    table.exit_price[slot] = float(exit_price)
     known, rate_sum = funding_rate_sum(entry_abs, exit_abs, rates)
     if known and rate_sum is not None:
         table.funding_known[slot] = True
@@ -1214,7 +1289,9 @@ def _trade_row(trade: dict, stage: str, idea: str) -> dict:
 def _p6_daily_row(stage: str, decision_day: date, valid: bool,
                   exposure: float, gross_return: float | None,
                   cost_return: float | None, funding_return: float | None,
-                  net_return: float | None, timing_excess: float | None) -> dict:
+                  net_return: float | None, timing_excess: float | None,
+                  *, entry_price: float | None = None,
+                  exit_price: float | None = None) -> dict:
     decision_abs = decision_day.toordinal() * MINUTES
     entry_abs = decision_abs + 5
     exit_abs = entry_abs + PRIMARY_HOLD
@@ -1231,8 +1308,8 @@ def _p6_daily_row(stage: str, decision_day: date, valid: bool,
         'entry_abs': entry_abs,
         'exit_abs': exit_abs,
         'status': 'scored' if valid else 'excluded',
-        'entry_price': None,
-        'exit_price': None,
+        'entry_price': entry_price,
+        'exit_price': exit_price,
         'exposure': float(exposure),
         'gross_bps': None,
         'cost_bps': None,
@@ -1287,6 +1364,8 @@ def _per_year_holder(idea: str, stage: str, stats: dict, year: int) -> dict:
         'funding_mean_bps': stats.get('funding_mean_bps'),
         'net_mean_bps': stats.get('net_mean_bps'),
         'net_median_bps': stats.get('net_median_bps'),
+        'net_11bps_mean_bps': stats.get('net_11bps_mean_bps'),
+        'net_20bps_mean_bps': stats.get('net_20bps_mean_bps'),
         'win_rate': stats.get('win_rate'),
         'profit_factor': stats.get('profit_factor'),
         'worst_bps': stats.get('worst_bps'),
@@ -1319,8 +1398,8 @@ def run_study(paths: StudyPaths, config: Config, *,
     if stage == 'confirmation':
         if discovery_payload is None or not isinstance(discovery_payload, dict):
             raise ValueError('confirmation requires --discovery-dir')
-        survivors = discovery_payload.get('survivors')
-        if not isinstance(survivors, list) or not survivors:
+        survivors = recompute_discovery_survivors(discovery_payload)
+        if not survivors:
             raise ValueError('no discovery survivor; confirmation is not run')
         for idea in survivors:
             if idea not in IDEAS:
@@ -1431,6 +1510,8 @@ def run_study(paths: StudyPaths, config: Config, *,
     }
     p6_gross = np.full(p6_n, np.nan, dtype=np.float64)
     p6_funding = np.full(p6_n, np.nan, dtype=np.float64)
+    p6_entry_price = np.full(p6_n, np.nan, dtype=np.float64)
+    p6_exit_price = np.full(p6_n, np.nan, dtype=np.float64)
     p6_valid = np.zeros(p6_n, dtype=bool)
     p6_pending: dict | None = None
 
@@ -1606,7 +1687,8 @@ def run_study(paths: StudyPaths, config: Config, *,
                     exit_price = float(bars[rel_exit, 0])
                     gross = (exit_price / ev['entry_price'] - 1.0) * 10_000.0
                     _finalize_outcome(table, ev['slot'], gross, ev['entry_abs'],
-                                      exit_abs, rates)
+                                      exit_abs, rates, ev['entry_price'],
+                                      exit_price)
                 else:
                     remaining.append(ev)
             pending_outcomes = remaining
@@ -1623,6 +1705,8 @@ def run_study(paths: StudyPaths, config: Config, *,
                 exit_price = float(bars[rel_exit, 0])
                 if exit_price > 0.0 and ev['entry_price'] > 0.0:
                     p6_gross[j] = exit_price / ev['entry_price'] - 1.0
+                    p6_entry_price[j] = float(ev['entry_price'])
+                    p6_exit_price[j] = float(exit_price)
                     known, rate_sum = funding_rate_sum(
                         ev['entry_abs'], exit_abs, rates)
                     if known and rate_sum is not None:
@@ -1654,6 +1738,7 @@ def run_study(paths: StudyPaths, config: Config, *,
                 exit_abs = entry_abs + PRIMARY_HOLD
                 if valid_mask[5] and valid_mask[5:].all():
                     entry_price = float(bars[5, 0])
+                    p6_entry_price[j] = entry_price
                     p6_pending = {
                         'index': j, 'entry_abs': entry_abs,
                         'exit_abs': exit_abs, 'entry_price': entry_price,
@@ -1692,7 +1777,8 @@ def run_study(paths: StudyPaths, config: Config, *,
                             exit_price = float(bars[rel_exit, 0])
                             gross = (exit_price / entry_price - 1.0) * 10_000.0
                             _finalize_outcome(table, slot, gross, entry_abs,
-                                              exit_abs, rates)
+                                              exit_abs, rates, entry_price,
+                                              exit_price)
                         else:
                             if not valid_mask[rel_entry:].all():
                                 table.status[slot] = STATUS_PATH_UNAVAILABLE
@@ -1779,7 +1865,8 @@ def run_study(paths: StudyPaths, config: Config, *,
         trades = admit_trades(
             idea, primary_sides, slots, PRIMARY_HOLD, table.status,
             table.gross_long, table.funding_known, table.funding_rate_bps,
-            cost_bps=config.cost_bps)
+            cost_bps=config.cost_bps, entry_prices=table.entry_price,
+            exit_prices=table.exit_price)
         scored = [t for t in trades
                   if t['status'] == 'scored' and t['net_bps'] is not None]
         stats = summarize_trades(scored, draws=config.bootstrap_draws,
@@ -1819,7 +1906,8 @@ def run_study(paths: StudyPaths, config: Config, *,
             vtrades = admit_trades(
                 idea, sides, slots, hold, vtable.status, vtable.gross_long,
                 vtable.funding_known, vtable.funding_rate_bps,
-                cost_bps=config.cost_bps)
+                cost_bps=config.cost_bps, entry_prices=vtable.entry_price,
+                exit_prices=vtable.exit_price)
             vscored = [t for t in vtrades
                        if t['status'] == 'scored' and t['net_bps'] is not None]
             vstats = summarize_trades(vscored, draws=0, seed=config.seed)
@@ -1890,14 +1978,23 @@ def run_study(paths: StudyPaths, config: Config, *,
                 funding_ret = e * float(fund_f[j])
                 net_ret = net_returns[j]
                 excess_j = excess[j]
+                ep = (float(p6_entry_price[j])
+                      if math.isfinite(float(p6_entry_price[j])) else None)
+                xp = (float(p6_exit_price[j])
+                      if math.isfinite(float(p6_exit_price[j])) else None)
                 trades_rows.append(_p6_daily_row(
                     stage, d, True, e, gross_ret, cost_ret, funding_ret,
-                    net_ret, excess_j))
+                    net_ret, excess_j, entry_price=ep, exit_price=xp))
                 _coverage_inc(coverage, 'P6', _month_label(d),
                               'trades_scored')
             else:
+                ep = (float(p6_entry_price[j])
+                      if math.isfinite(float(p6_entry_price[j])) else None)
+                xp = (float(p6_exit_price[j])
+                      if math.isfinite(float(p6_exit_price[j])) else None)
                 trades_rows.append(_p6_daily_row(
-                    stage, d, False, e, None, cost_ret, None, None, None))
+                    stage, d, False, e, None, cost_ret, None, None, None,
+                    entry_price=ep, exit_price=xp))
         # Per-year P6 rows.
         for year in range(stage_first.year, stage_last.year + 1):
             idxs = [j for j in range(p6_n)

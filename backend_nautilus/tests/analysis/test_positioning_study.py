@@ -744,3 +744,108 @@ def test_confirmation_refusal_paths_and_cli_bad_inputs(tmp_path):
     missing = _run_cli(args)
     assert missing.returncode == 2 and missing.stdout == ''
     assert not bad_out.exists()
+
+def test_report_outputs_include_cost_sensitivity_columns_and_prices(tmp_path):
+    from backend_nautilus.analysis.positioning_study.models import (
+        Config, StudyResult,
+    )
+    from backend_nautilus.analysis.positioning_study.report import write_outputs
+
+    result = StudyResult(
+        stage='discovery', config=Config(),
+        gates_payload={'stage': 'discovery', 'ideas': {}},
+        summary='# Summary\n',
+        trades_rows=[{
+            'stage': 'discovery', 'row_kind': 'trade', 'idea': 'P1',
+            'side': 1, 'status': 'scored', 'entry_price': 101.5,
+            'exit_price': 110.25, 'gross_bps': 862.0, 'net_bps': 800.0,
+        }],
+        per_year_rows=[{
+            'stage': 'discovery', 'idea': 'P1', 'name': 'funding_neg_long',
+            'year': 2021, 'scored_trades': 10, 'net_mean_bps': 5.0,
+            'net_11bps_mean_bps': 7.0, 'net_20bps_mean_bps': -2.0,
+        }],
+        neighbours_rows=[], null_rows=[], coverage_rows=[],
+    )
+    out = tmp_path / 'report'
+    write_outputs(result, out)
+    for name in ('trades.csv', 'per_year.csv'):
+        assert (out / name).is_file()
+    trades_lines = (out / 'trades.csv').read_text(encoding='utf-8').splitlines()
+    header = trades_lines[0].split(',')
+    row = trades_lines[1].split(',')
+    assert row[header.index('entry_price')] == '101.5'
+    assert row[header.index('exit_price')] == '110.25'
+    year_lines = (out / 'per_year.csv').read_text(encoding='utf-8').splitlines()
+    yheader = year_lines[0].split(',')
+    yrow = year_lines[1].split(',')
+    assert 'net_11bps_mean_bps' in yheader
+    assert 'net_20bps_mean_bps' in yheader
+    assert yrow[yheader.index('net_11bps_mean_bps')] == '7'
+    assert yrow[yheader.index('net_20bps_mean_bps')] == '-2'
+
+
+def test_outcome_table_and_admitted_trade_carry_entry_exit_prices():
+    from backend_nautilus.analysis.positioning_study.engine import (
+        STATUS_SCORED, _OutcomeTable, admit_trades, _finalize_outcome,
+        _trade_row,
+    )
+
+    table = _OutcomeTable.create(2)
+    table.status[0] = STATUS_SCORED
+    entry_abs = abs_min(date(2021, 3, 1), 0, 5)
+    exit_abs = entry_abs + 720
+    table.gross_long[0] = 1000.0
+    table.funding_known[0] = True
+    table.funding_rate_bps[0] = 0.0
+    # Supply prices through the same outcome table fields the engine will use.
+    table.entry_price[0] = 101.5
+    table.exit_price[0] = 112.0
+    slots = [abs_min(date(2021, 3, 1), 0)]
+    trades = admit_trades(
+        'P1', [1], slots, 720, table.status, table.gross_long,
+        table.funding_known, table.funding_rate_bps, cost_bps=13.0,
+        entry_prices=table.entry_price, exit_prices=table.exit_price)
+    assert trades[0]['entry_price'] == pytest.approx(101.5)
+    assert trades[0]['exit_price'] == pytest.approx(112.0)
+    row = _trade_row(trades[0], 'discovery', 'P1')
+    assert row['entry_price'] == pytest.approx(101.5)
+    assert row['exit_price'] == pytest.approx(112.0)
+
+
+def test_confirmation_refuses_survivor_list_mismatch_with_stored_gates(tmp_path):
+    fx = _make_minimal_fixture(tmp_path)
+    out = tmp_path / 'disc'
+    res = _run_cli(_discovery_args(fx, out))
+    assert res.returncode == 0, res.stderr
+    gates_path = out / 'gates.json'
+    original = json.loads(gates_path.read_text(encoding='utf-8'))
+    assert original['survivors'] == []
+
+    conf_out = tmp_path / 'conf'
+    conf_args = [
+        '--stage', 'confirmation', '--discovery-dir', out,
+        '--data-dir', fx['data'], '--extra-klines-dir', fx['extra'],
+        '--metrics-file', fx['metrics'], '--funding-file', fx['funding'],
+        '--premium-file', fx['premium'], '--spot-1h-file', fx['spot1h'],
+        '--spot-prehistory-dir', fx['spot_pre'], '--output', conf_out,
+        '--bootstrap-draws', '32', '--timing-null-draws', '32',
+    ]
+    # Claimed survivor P1 while its stored gates are FAIL: refuse before run.
+    tampered = json.loads(json.dumps(original))
+    tampered['survivors'] = ['P1']
+    gates_path.write_text(json.dumps(tampered), encoding='utf-8')
+    refused = _run_cli(conf_args)
+    assert refused.returncode == 2 and refused.stdout == ''
+    assert not conf_out.exists()
+
+    # Flip P1 stored gates to all PASS but hide it from the survivor list.
+    tampered = json.loads(json.dumps(original))
+    for gate in tampered['ideas']['P1']['gates'].values():
+        gate['status'] = 'PASS'
+    tampered['ideas']['P1']['survivor'] = True
+    tampered['survivors'] = []
+    gates_path.write_text(json.dumps(tampered), encoding='utf-8')
+    hidden = _run_cli(conf_args)
+    assert hidden.returncode == 2 and hidden.stdout == ''
+    assert not conf_out.exists()
