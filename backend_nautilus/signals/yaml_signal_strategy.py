@@ -143,6 +143,14 @@ def _registry_values_equal(previous, current) -> bool:
         )
     return previous == current
 
+
+def _refusal_should_emit(strategy: Any, name: str, kind: str) -> bool:
+    """Resolve the refusal gate; lightweight harnesses without one emit as before."""
+    gate = getattr(strategy, "_on_change_refusal_should_emit", None)
+    if gate is None:
+        return True
+    return gate(name, kind)
+
 # One-time warning guard for the A3 naked-SL downgrade (keyed by strategy name),
 # mirroring trigger_evaluator._ORDERING_TYPE_WARNED. Without it, a strategy that
 # structurally cannot compute a stop would log a WARNING on EVERY 5m bar in live
@@ -2219,8 +2227,8 @@ class YAMLSignalStrategy(Strategy):
                     # Rate-limit: default/interval warn once per strategy; on_change
                     # emits once per pending change (suppressed on retries).
                     if getattr(self._evaluation_config(), "is_on_change", False):
-                        emit_a3_warning = self._on_change_refusal_should_emit(
-                            name, "a3_naked_sl"
+                        emit_a3_warning = _refusal_should_emit(
+                            self, name, "a3_naked_sl"
                         )
                     else:
                         emit_a3_warning = name not in _A3_NAKED_SL_WARNED
@@ -2237,8 +2245,8 @@ class YAMLSignalStrategy(Strategy):
                     continue
                 if resting:
                     if evaluation.signal in ("LONG", "SHORT"):
-                        if self._on_change_refusal_should_emit(
-                            name, "ignored_while_resting"
+                        if _refusal_should_emit(
+                            self, name, "ignored_while_resting"
                         ):
                             self._limit_entry_stats.ignored_signals_while_resting += 1
                         if self._config.live_mode:
@@ -2773,8 +2781,8 @@ class YAMLSignalStrategy(Strategy):
         # `_guard_bracket_overfill_flip`). Opening a fresh position on top of it
         # would compound a fabricated PnL and break backtest↔real fidelity.
         if getattr(self, "_native_overfill_unrecovered", False):
-            if self._on_change_refusal_should_emit(
-                sig.strategy_name, "native_overfill_unrecovered"
+            if _refusal_should_emit(
+                self, sig.strategy_name, "native_overfill_unrecovered"
             ):
                 logger.critical(
                     "[native][%s] Entry REFUSED: unrecovered naked-reverse overfill — "
@@ -2803,8 +2811,8 @@ class YAMLSignalStrategy(Strategy):
             # Submitting a 0-qty order produces undefined ledger behaviour in
             # Nautilus. Release the position lock so future entries can proceed
             # once equity is replenished (e.g. by a subsequent profitable trade).
-            if self._on_change_refusal_should_emit(
-                sig.strategy_name, "native_qty_non_positive"
+            if _refusal_should_emit(
+                self, sig.strategy_name, "native_qty_non_positive"
             ):
                 logger.warning(
                     "[native][%s] Skipping entry: non-positive qty "
@@ -2829,8 +2837,8 @@ class YAMLSignalStrategy(Strategy):
         # venue rejects. Reject the order cleanly instead of submitting a zero.
         qty = self._safe_native_quantity(qty_value)
         if qty is None:
-            if self._on_change_refusal_should_emit(
-                sig.strategy_name, "native_qty_rounded_zero"
+            if _refusal_should_emit(
+                self, sig.strategy_name, "native_qty_rounded_zero"
             ):
                 logger.warning(
                     "[native][%s] Entry rejected: rounded qty zero (raw=%.6f). "
@@ -2870,8 +2878,8 @@ class YAMLSignalStrategy(Strategy):
                 or (instrument.min_price is not None and rounded < instrument.min_price.as_decimal())
                 or (instrument.max_price is not None and rounded > instrument.max_price.as_decimal())
             ):
-                if self._on_change_refusal_should_emit(
-                    sig.strategy_name, "limit_invalid_price"
+                if _refusal_should_emit(
+                    self, sig.strategy_name, "limit_invalid_price"
                 ):
                     self._limit_entry_stats.invalid_price_rejected += 1
                     logger.warning(
@@ -2893,8 +2901,8 @@ class YAMLSignalStrategy(Strategy):
                     stop_valid = rounded > trigger if buy else rounded < trigger
                     stop_description = f"native stop trigger {trigger_price} (stop-loss {stop})"
                 if not stop_valid:
-                    if self._on_change_refusal_should_emit(
-                        sig.strategy_name, "limit_invalid_stop"
+                    if _refusal_should_emit(
+                        self, sig.strategy_name, "limit_invalid_stop"
                     ):
                         self._limit_entry_stats.invalid_stop_rejected += 1
                         logger.warning(
@@ -2911,8 +2919,8 @@ class YAMLSignalStrategy(Strategy):
         # off the SIGNAL price, not the actual next-tick fill price.
         required_notional = min_notional * (1.0 + _MIN_NOTIONAL_BUFFER)
         if min_notional > 0.0 and entry_notional < required_notional:
-            if self._on_change_refusal_should_emit(
-                sig.strategy_name, "native_min_notional"
+            if _refusal_should_emit(
+                self, sig.strategy_name, "native_min_notional"
             ):
                 logger.warning(
                     "[native][%s] Entry rejected: notional %.2f USDT < required "
@@ -3042,8 +3050,8 @@ class YAMLSignalStrategy(Strategy):
             self.submit_order(order)
             self._native_entry_submit_outcome = "submitted"
         except Exception as exc:
-            if self._on_change_refusal_should_emit(
-                sig.strategy_name, "native_submit_failed"
+            if _refusal_should_emit(
+                self, sig.strategy_name, "native_submit_failed"
             ):
                 logger.warning(
                     "[native][%s] Entry submit failed (%s: %s); rolling back tentative state",
@@ -3214,8 +3222,8 @@ class YAMLSignalStrategy(Strategy):
         clock_ns = self.clock.timestamp_ns()
         deadline_ns = clock_ns + timeout * NANOSECONDS_PER_SECOND
         if deadline_ns > MAX_CLOCK_NS:
-            if self._on_change_refusal_should_emit(
-                sig.strategy_name, "limit_timeout_overflow"
+            if _refusal_should_emit(
+                self, sig.strategy_name, "limit_timeout_overflow"
             ):
                 self._limit_entry_stats.timeout_overflow_rejected += 1
                 logger.warning(
@@ -3640,8 +3648,8 @@ class YAMLSignalStrategy(Strategy):
             # Live T6: never open a position while a previous protective order is
             # still open on the venue (its cancel is not confirmed yet).
             if self._live_native_brackets_active() and self.has_open_protective_orders():
-                if self._on_change_refusal_should_emit(
-                    sig.strategy_name, "entry_deferred_protective"
+                if _refusal_should_emit(
+                    self, sig.strategy_name, "entry_deferred_protective"
                 ):
                     logger.warning("[native][%s] Entry deferred: a protective order is still open on the venue.",
                                    sig.strategy_name)
@@ -3651,8 +3659,8 @@ class YAMLSignalStrategy(Strategy):
                 return True
             return False
         if getattr(self, "_native_bracket_exits", False):
-            if self._on_change_refusal_should_emit(
-                sig.strategy_name, "entry_blocked_start_latch"
+            if _refusal_should_emit(
+                self, sig.strategy_name, "entry_blocked_start_latch"
             ):
                 logger.critical(
                     "[native][%s] Entry blocked: native brackets latched fail-closed at "
@@ -3660,8 +3668,8 @@ class YAMLSignalStrategy(Strategy):
                     sig.strategy_name,
                 )
         else:
-            if self._on_change_refusal_should_emit(
-                sig.strategy_name, "entry_blocked_start_latch"
+            if _refusal_should_emit(
+                self, sig.strategy_name, "entry_blocked_start_latch"
             ):
                 logger.critical("[live][%s] Entry blocked: venue was dirty or unknown at start. "
                                 "Flatten, cancel all orders, restart.", sig.strategy_name)
