@@ -123,6 +123,10 @@ class _Venue:
         self.auto_cancel_ack = True
         self.pending_cancels: list[_FakeOrder] = []
         self.accept_ts_ms = 0
+        # S12 replacement/reduce-only observation knobs.
+        self.lifecycle: list[tuple] = []
+        self.enforce_reduce_only = False
+        self.event_check = None
 
         class _Factory:
             def __init__(self, outer, inst):
@@ -164,6 +168,11 @@ class _Venue:
 
         self.factory = _Factory(self, instrument)
 
+    def _notify_event(self):
+        check = self.event_check
+        if check is not None:
+            check()
+
     # -- cache / portfolio surface --
     def __call__(self, cid):
         return self.order(cid)
@@ -204,10 +213,14 @@ class _Venue:
                 order.status = OrderStatus.REJECTED
                 order.is_open = False
                 order.is_closed = True
+                self.lifecycle.append(("submit_rejected", str(order.client_order_id), float(order.quantity)))
+                self._notify_event()
                 return False
         self._orders[str(order.client_order_id)] = order
         self.submissions.append(order)
         self.accept_queue.append(order)
+        self.lifecycle.append(("submit", str(order.client_order_id), float(order.quantity), list(order.tags)))
+        self._notify_event()
         return True
 
     def accept(self, order, ts_ms=None):
@@ -218,10 +231,12 @@ class _Venue:
         order._accepted = True
         order.venue_order_id = "V-" + str(order.client_order_id)
         order.status = OrderStatus.ACCEPTED
+        self.lifecycle.append(("accept", str(order.client_order_id)))
         self.strategy.on_order_accepted(SimpleNamespace(
             client_order_id=order.client_order_id,
             ts_event=self._now_ns(ts_ms),
         ))
+        self._notify_event()
 
     def accept_all(self, ts_ms=None):
         guard = 0
@@ -264,6 +279,7 @@ class _Venue:
         self.strategy.on_order_updated(SimpleNamespace(
             client_order_id=order.client_order_id, ts_event=self._now_ns(),
         ))
+        self._notify_event()
 
     def complete_modify(self, order):
         quantity, trigger_price = order._pending_modify or (None, None)
@@ -278,6 +294,7 @@ class _Venue:
         self.strategy.on_order_updated(SimpleNamespace(
             client_order_id=order.client_order_id, ts_event=self._now_ns(),
         ))
+        self._notify_event()
 
     def reject_pending_modify(self, order, ts_ms=0):
         order.is_pending_update = False
@@ -287,12 +304,30 @@ class _Venue:
             client_order_id=order.client_order_id, reason="modify rejected",
             ts_event=self._now_ns(ts_ms),
         ))
+        self._notify_event()
+
+    def reject_order(self, order, ts_ms=0, reason="venue rejected"):
+        if order.is_closed:
+            return
+        if order in self.accept_queue:
+            self.accept_queue.remove(order)
+        order.is_open = False
+        order.is_closed = True
+        order.status = OrderStatus.REJECTED
+        self.lifecycle.append(("rejected", str(order.client_order_id)))
+        self.strategy.on_order_rejected(SimpleNamespace(
+            client_order_id=order.client_order_id, reason=reason,
+            ts_event=self._now_ns(ts_ms), due_post_only=False,
+        ))
+        self._notify_event()
 
     def cancel_order(self, order):
         self.cancel_calls.append(str(order.client_order_id))
+        self.lifecycle.append(("cancel_request", str(order.client_order_id)))
         if not self.auto_cancel_ack:
             order.is_pending_cancel = True
             self.pending_cancels.append(order)
+            self._notify_event()
             return True
         self._finish_cancel(order)
         return True
@@ -302,10 +337,12 @@ class _Venue:
         order.is_open = False
         order.is_closed = True
         order.status = OrderStatus.CANCELED
+        self.lifecycle.append(("canceled", str(order.client_order_id)))
         self.strategy.on_order_canceled(SimpleNamespace(
             client_order_id=order.client_order_id,
             ts_event=self._now_ns(ts_ms),
         ))
+        self._notify_event()
 
     def ack_cancel(self, order, ts_ms=None):
         if order in self.pending_cancels:
@@ -349,6 +386,15 @@ class _Venue:
         side = order.side
         side_str = "BUY" if side == OrderSide.BUY else "SELL"
         is_entry = "RTB-LEG:entry" in order.tags
+        if self.enforce_reduce_only and order.is_reduce_only and not is_entry:
+            reduces = (side == OrderSide.SELL and self.net > 1e-12) or (
+                side == OrderSide.BUY and self.net < -1e-12
+            )
+            qty = min(float(qty), abs(self.net)) if reduces else 0.0
+            if qty <= 1e-12:
+                self.lifecycle.append(("reduce_only_no_fill", str(order.client_order_id)))
+                self._notify_event()
+                return
         prev_net = self.net
         signed = qty if side == OrderSide.BUY else -qty
         new_net = prev_net + signed
@@ -403,6 +449,7 @@ class _Venue:
             "qty": qty, "price": price, "commission": fill_commission,
             "is_entry": is_entry, "tags": list(order.tags), "ts_ms": ts_ms,
         })
+        self.lifecycle.append(("fill", str(order.client_order_id), float(qty), bool(is_entry)))
         self.strategy.on_order_filled(event)
         if trigger_position_event:
             if is_entry:
@@ -423,12 +470,19 @@ class _Venue:
                     self.strategy.on_position_changed(
                         self._position_event(ts_ms, position_id, abs(self.net), qty, price)
                     )
+        self._notify_event()
 
     def expire_order(self, order, ts_ms, reason="ioc expired"):
+        if order in self.accept_queue:
+            self.accept_queue.remove(order)
+        order.is_open = False
+        order.is_closed = True
+        order.status = OrderStatus.EXPIRED
         self.strategy.on_order_expired(SimpleNamespace(
             client_order_id=order.client_order_id, reason=reason,
             ts_event=(self.base_ms + ts_ms) * 1_000_000,
         ))
+        self._notify_event()
 
     # -- inspection helpers --
     def tagged(self, tag: str):
@@ -1171,3 +1225,143 @@ def test_seeded_randomized_slice_sequences_and_acceptance_delays(tmp_path):
         )
         assert len(strat.signals) == 1
         assert strat._daily_count.get(name, 0) == 1
+
+
+def _accepted_stop_quantity(venue):
+    """Working stop leaves whose submission the venue has ACCEPTED."""
+    total = 0.0
+    for order in venue.tagged("RTB-LEG:stop_loss"):
+        if order._accepted and not order.is_closed:
+            total += float(order.leaves_qty)
+    return total
+
+
+def test_seeded_randomized_stop_replacement_delays_and_rejections(tmp_path):
+    """Seeded live resize sweep: replacements delayed/rejected, no coverage gap."""
+    for seed in range(8):
+        rng = random.Random(12_100 + seed)
+        direction = rng.choice(["LONG", "SHORT"])
+        entry_order = rng.choice(["market", "limit_ioc", "limit_fok"])
+        name = f"rand_resize_{seed}"
+        strat, venue, instrument = _build(
+            tmp_path, name, entry_order=entry_order, direction=direction,
+            live=True, tp1_close_pct=50.0,
+        )
+        venue.enforce_reduce_only = True
+        first_stop_accepted = [False]
+        violations = []
+
+        def check_invariant():
+            open_qty = abs(venue.net)
+            if open_qty <= 1e-9:
+                return
+            accepted = _accepted_stop_quantity(venue)
+            exit_in_flight = bool(
+                strat._pending_native_exit is not None
+                or strat._pending_intrabar_stop_exit is not None
+                or any(o.is_open and not o.is_closed for o in venue.close_orders)
+            )
+            if first_stop_accepted[0] and open_qty > accepted + 1e-9 and not exit_in_flight:
+                violations.append((
+                    seed, open_qty, accepted,
+                    [(o.client_order_id, o.status.name, float(o.quantity),
+                      float(o.leaves_qty), o._accepted, o.is_closed)
+                     for o in venue.tagged("RTB-LEG:stop_loss")],
+                ))
+
+        venue.event_check = check_invariant
+        entry = _place_entry(strat, venue, entry_order=entry_order)
+        total = float(entry.quantity)
+        # Fill every entry slice before the first stop acceptance, so the
+        # accepted stop is sized to the full filled quantity. Limit entries
+        # fill in one slice here (the mid-slice growth path is covered by the
+        # existing seeded sweep above).
+        n_entry_slices = rng.choice([1, 2, 4]) if entry_order == "market" else 1
+        steps = int(round(total * 1000))
+        cuts = sorted(rng.sample(range(1, steps), n_entry_slices - 1)) if n_entry_slices > 1 else []
+        bounds = [0, *cuts, steps]
+        sign = 1 if direction == "LONG" else -1
+        for idx in range(len(bounds) - 1):
+            qty = (bounds[idx + 1] - bounds[idx]) / 1000.0
+            venue.fill_order(entry, qty, 50_000.0 + sign * rng.choice([0.0, 0.5, 1.0]), 1500 + idx * 10)
+        stops = venue.tagged("RTB-LEG:stop_loss")
+        assert stops, seed
+        venue.accept(stops[0], 1700)
+        first_stop_accepted[0] = True
+        assert float(stops[0].quantity) == pytest.approx(total, abs=1e-9)
+
+        tp1 = [o for o in venue.active_tps() if o.tags[0] == "RTB-LEG:take_profit_1"][0]
+        tp1_px = float(tp1.price)
+        tp1_total = float(tp1.quantity)
+        n_tp_slices = rng.choice([1, 2])
+        tp_qtys = ([tp1_total] if n_tp_slices == 1
+                   else [round(tp1_total / 2, 3), round(tp1_total - round(tp1_total / 2, 3), 3)])
+        ts = 3000
+        for idx, qty in enumerate(tp_qtys):
+            venue.fill_order(tp1, qty, tp1_px, ts)
+            ts += 50
+            pending_new = [
+                o for o in venue.tagged("RTB-LEG:stop_loss")
+                if not o.is_closed and not o._accepted
+            ]
+            # Optionally reject the replacement: the old accepted stop stays.
+            if pending_new and rng.random() < 0.35:
+                venue.reject_order(pending_new[-1], ts, "rejected replacement")
+                ts += 20
+                assert any(o._accepted and not o.is_closed for o in venue.tagged("RTB-LEG:stop_loss"))
+            if idx < len(tp_qtys) - 1 and rng.random() < 0.6:
+                # Keep the replacement pending across the second resize.
+                continue
+            for _ in range(6):
+                pending_new = [
+                    o for o in venue.tagged("RTB-LEG:stop_loss")
+                    if not o.is_closed and not o._accepted
+                ]
+                if not pending_new:
+                    break
+                policy = rng.random()
+                if policy < 0.30:
+                    venue.reject_order(pending_new[-1], ts, "rejected replacement")
+                else:
+                    venue.accept(pending_new[-1], ts)
+                ts += 20
+        # Drain any remaining pending replacement (accept or reject it).
+        for _ in range(8):
+            pending_new = [
+                o for o in venue.tagged("RTB-LEG:stop_loss")
+                if not o.is_closed and not o._accepted
+            ]
+            if not pending_new:
+                break
+            if rng.random() < 0.25:
+                venue.reject_order(pending_new[-1], ts, "rejected replacement")
+            else:
+                venue.accept(pending_new[-1], ts)
+            ts += 20
+        assert violations == [], violations
+        active = venue.active_stops()
+        assert active, (seed, [(o.status.name, float(o.quantity)) for o in venue.tagged("RTB-LEG:stop_loss")])
+        # Fill one accepted stop; enforce_reduce_only caps it to open exposure.
+        stop = active[-1]
+        venue.fill_order(stop, float(stop.leaves_qty), float(stop.trigger_price), 5000)
+        for step in range(4):
+            if venue.net == 0.0:
+                break
+            for close in list(venue.close_orders):
+                if close.is_open and not close.is_closed:
+                    venue.fill_order(close, float(close.leaves_qty),
+                                     float(stop.trigger_price), 5100 + step * 10)
+            if venue.net != 0.0:
+                strat.on_trade_tick(_trade_tick(5200 + step * 20, float(stop.trigger_price)))
+                venue.accept_all(5200 + step * 20)
+        assert venue.net == pytest.approx(0.0, abs=1e-9), (seed, venue.net_history)
+        assert all(n >= -1e-9 for n in venue.net_history) if direction == "LONG" else all(
+            n <= 1e-9 for n in venue.net_history
+        )
+        assert len(strat.signals) == 1
+        assert strat._daily_count.get(name, 0) == 1
+        closed = [t for t in strat.native_trade_history if t.get("status") == "CLOSED"]
+        assert closed and sum(float(t["entry_quantity"]) for t in closed) == pytest.approx(total, abs=1e-9)
+        assert sum(float(t.get("exit_fill_quantity") or 0.0) for t in closed) == pytest.approx(
+            total, abs=1e-9
+        )

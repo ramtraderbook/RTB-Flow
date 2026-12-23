@@ -106,6 +106,7 @@ class ExecutionGate:
     max_leverage: int = 5
     session_start_equity: float = 0.0
     _tripped: bool = field(default=False, repr=False)
+    last_block_reason: Optional[str] = field(default=None, repr=False, compare=False)
 
     def allow_entry(
         self,
@@ -129,8 +130,10 @@ class ExecutionGate:
           8. dry_run               → log intent + return False
           9. else                  → True (allow)
         """
+        self.last_block_reason = None
         # 1. Not enabled
         if not self.enabled:
+            self.last_block_reason = "disabled"
             _log.warning(
                 "[gate] Entry blocked — reason=disabled symbol=%s notional=%.2f",
                 symbol, notional_usdt,
@@ -139,6 +142,7 @@ class ExecutionGate:
 
         # 2. Already tripped (from a previous call)
         if self._tripped:
+            self.last_block_reason = "kill_switch_triggered"
             _log.warning(
                 "[gate] Entry blocked — reason=kill_switch_triggered symbol=%s",
                 symbol,
@@ -160,6 +164,7 @@ class ExecutionGate:
             and math.isfinite(self.max_position_usdt)
             and math.isfinite(self.max_leverage)
         ):
+            self.last_block_reason = "non_finite_input"
             _log.warning(
                 "[gate] Entry blocked — reason=non_finite_input symbol=%s",
                 symbol,
@@ -174,6 +179,7 @@ class ExecutionGate:
         # input — reject it outright, fail-closed, mirroring the finiteness
         # guard's style. Never log the actual values here either.
         if notional_usdt <= 0 or leverage <= 0:
+            self.last_block_reason = "non_positive_input"
             _log.warning(
                 "[gate] Entry blocked — reason=non_positive_input symbol=%s",
                 symbol,
@@ -185,6 +191,7 @@ class ExecutionGate:
         if session_loss >= self.max_daily_loss_usdt:
             self.enabled = False
             self._tripped = True
+            self.last_block_reason = "kill_switch_triggered"
             _log.warning(
                 "[gate] Kill switch TRIPPED — reason=kill_switch_triggered "
                 "session_loss=%.2f max_daily_loss_usdt=%.2f symbol=%s",
@@ -194,6 +201,7 @@ class ExecutionGate:
 
         # 5. Symbol whitelist
         if symbol not in self.allowed_symbols:
+            self.last_block_reason = "symbol_not_allowed"
             _log.warning(
                 "[gate] Entry blocked — reason=symbol_not_allowed symbol=%s "
                 "allowed=%s",
@@ -203,6 +211,7 @@ class ExecutionGate:
 
         # 6. Leverage guard
         if leverage > self.max_leverage:
+            self.last_block_reason = "leverage_exceeded"
             _log.warning(
                 "[gate] Entry blocked — reason=leverage_exceeded "
                 "requested=%d max=%d symbol=%s",
@@ -212,6 +221,7 @@ class ExecutionGate:
 
         # 7. Position cap
         if notional_usdt > self.max_position_usdt:
+            self.last_block_reason = "over_position_cap"
             _log.warning(
                 "[gate] Entry blocked — reason=over_position_cap "
                 "notional=%.2f max=%.2f symbol=%s",
@@ -221,6 +231,7 @@ class ExecutionGate:
 
         # 8. Dry run — log intent, still block actual submission
         if self.dry_run:
+            self.last_block_reason = "dry_run"
             _log.warning(
                 "[gate] Entry DRY-RUN — reason=dry_run symbol=%s notional=%.2f "
                 "leverage=%d current_equity=%.2f",

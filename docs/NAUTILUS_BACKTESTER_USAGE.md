@@ -328,19 +328,33 @@ evaluation:
   maker entries use (`_grow_protective_leg`, the `grow=True` protective-order
   path): before stop submission the waiting stop uses the accumulated filled
   qty, between submission and acceptance the pending-size resize is carried to
-  acceptance, and after acceptance the stop is amended (or cancelled/replaced
-  for a live `STOP_MARKET`, since Binance rejects STOP_MARKET modifies). On a
-  live TP1 partial the stop is also resized to the confirmed remainder for every
-  intrabar entry order (MARKET, FOK, IOC), so the venue's reduce-only clamp can
-  never refill a surviving full-size stop and produce duplicate overfill
-  rejections. A rejected modify recovers the stop or closes the remainder; a
-  late slice after the stop was triggered/in a full close is closed too (no
-  reversal, no leftover). Entry qty/fee/VWAP, stop trigger reference, daily slot
-  and signal are counted once per entry; tiny TP allocations below the
-  instrument quantity step are cancelled/omitted rather than sent as zero-size
-  legs. Non-intrabar bar-close `--native-brackets` market entries size the first
-  stop to the full intended quantity, so they already cover later slices without
-  this path.
+  acceptance. Live resizing of a `STOP_MARKET` cannot amend in place: the
+  installed Binance futures adapter 1.231 sends `STOP_MARKET` via
+  `new_algo_order` and its `_modify_order` accepts only LIMIT (or triggered
+  STOP_LIMIT) orders; the Algo Order API exposes POST/DELETE/GET with no amend.
+  So in live intrabar modes a resize submits the NEW replace-only stop FIRST
+  and cancels the old stop only after the new one is accepted; if the new stop
+  is rejected the old accepted stop stays. A second resize while a replacement
+  is pending updates its target (no extra stop emitted in that window); all
+  stop ids are tracked so a fill of the old stop while the new one is in flight,
+  both reduce-only stops triggering, and a position close all end with no
+  orphan stop and one ledger close. The adapter adds no duplicate-reduce-only
+  check of its own; Binance caps reduce-only fills at the live position (no
+  reversal), and the old oversized stop is removed immediately after the new
+  accepted stop covers the open quantity. On a live TP1 partial the stop is
+  also resized to the confirmed remainder for every intrabar entry order
+  (MARKET, FOK, IOC), so the venue's reduce-only clamp can never refill a
+  surviving full-size stop and produce duplicate overfill rejections. A
+  rejected modify recovers the stop or closes the remainder; a late slice after
+  the stop was triggered/in a full close is closed too (no reversal, no
+  leftover). Entry qty/fee/VWAP, stop trigger reference, daily slot and signal
+  are counted once per entry; tiny TP allocations below the instrument quantity
+  step are cancelled/omitted rather than sent as zero-size legs. Non-intrabar
+  bar-close `--native-brackets` market entries size the first stop to the full
+  intended quantity, so they already cover later slices without this path.
+  Bar-close live/maker paths keep the prior cancel-first replacement for maker
+  runs (`maker_stop_requires_replace`) and bar-close non-intrabar SLs do not
+  resize after TP1.
   **Previous-position events (S37):** in `interval`/`on_change` Replay and live
   (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or
@@ -797,6 +811,16 @@ execution:
   `liquidity_assumption`, `entries_killed` and the breakdown `limit_tif_entry`
   (`submitted`, `filled`, `killed`). Runs without these orders gain none of
   these keys.
+- **Refused entries (S13).** A run with any entry refused before submission
+  reports `entries_refused` and `entries_refused_by_reason` (mapping reason ->
+  count, e.g. `native_min_notional`, `native_qty_non_positive`,
+  `native_qty_rounded_zero`, `daily_limit`, `cooldown`, `execution_gate`,
+  `a3_naked_sl`, `stale_decision_burst`) in `metrics.json` and in the live
+  session snapshot/API listing; runs with zero refusals add neither key and stay
+  byte-identical. Counts come from the existing refusal/refund paths, not log
+  lines; in `on_change`, retries of the same pending change/reason are counted
+  once per pending change (the same gate that suppresses the duplicate log),
+  while each distinct refused decision in interval/bar-close paths counts once.
 - **Fees and haircut.** Fill commission is the venue taker fee (`taker_fee`)
   because the LIMIT crosses as taker. The existing native `execution_haircut`
   (`--slippage-pct`) is a post-hoc fitness/ranking cost computed from trade
@@ -2133,10 +2157,14 @@ Safety rules in force with the flag (testnet/paper):
 - Before the node is built, testnet reads open orders, open conditional (algo)
   orders and positions directly from Binance; any read error, open order or
   non-zero position refuses the start (exit 2).
-- Binance rejects any modify of a STOP_MARKET, so live never sends one: a
-  trailing raise or post-TP1 resize keeps the venue stop at its last accepted
-  trigger (a fill there is booked `stop_loss`), and the moved level is enforced
-  at bar close (as legacy live does). The bar-close SL check also covers a
+- Binance rejects any modify of a STOP_MARKET (adapter 1.231 sends it through
+  `new_algo_order` and `_modify_order` only amends LIMIT), so live never sends a
+  STOP_MARKET modify. In intrabar live modes a stop resize submits the new
+  reduce-only STOP_MARKET first and cancels the old one only after the new one
+  is accepted; a rejected replacement leaves the old accepted stop in place.
+  Bar-close/live trailing keeps the venue stop at its last accepted trigger (a
+  fill there is booked `stop_loss`) and enforces the moved level at bar close
+  (as legacy live does). The bar-close SL check also covers a captured
   rejected/cancelled venue stop and a stuck partial TP fill.
 - A bracket order id is kept until the venue confirms the order closed; when
   flat, leftover reduce-only orders are cancelled at bar close, and no new entry

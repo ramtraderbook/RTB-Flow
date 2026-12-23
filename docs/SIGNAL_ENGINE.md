@@ -29,17 +29,23 @@
 > slices: cada fill posterior re-dimensiona el stop nativo y reparte TP1/TP2
 > sobre la cantidad final llenada con la misma maquinaria de growth que las
 > entradas maker (`_grow_protective_leg` / `_resize_bracket_sl_to_remaining`);
-> si el stop ya fue aceptado se modifica o reemplaza, nunca queda una parte de la
-> posición sin stop, y tras un TP1 parcial el stop se reduce al remanente
-> confirmado para todas las entradas intrabar (MARKET/FOK/IOC); si el stop ya se
-> disparó o un cierre está en vuelo la slice tardía se cierra a mercado (sin
-> reversión ni remanente). Un modify rechazado recupera el stop o cierra el
+> si el stop ya fue aceptado se modifica o reemplaza. En live intrabar no hay
+> modify de `STOP_MARKET` (el adapter 1.231 solo amenda LIMIT y usa
+> `new_algo_order` para el stop), así que el reemplazo se ENVÍA PRIMERO y el stop
+> viejo se cancela sólo cuando el nuevo fue aceptado; si el nuevo es rechazado
+> el viejo sigue activo, dos reducciones reduce-only simultáneas no revierten la
+> posición y el cierre no deja stops huérfanos. Tras un TP1 parcial el stop se
+> reduce al remanente confirmado para todas las entradas intrabar
+> (MARKET/FOK/IOC), nunca queda una parte de la posición sin stop, y si el stop
+> ya se disparó o un cierre está en vuelo la slice tardía se cierra a mercado
+> (sin reversión ni remanente). Un modify rechazado recupera el stop o cierra el
 > remanente; el ledger, la fee, el VWAP de entrada, el precio de stop, el cupo
 > diario y la señal se cuentan una sola vez por entrada. Replay Nautilus
 > fresco y live paper/testnet con `nautilus_trade_fill` (native brackets
 > automáticos y stream de cotizaciones real); se rechaza en `bar_close`, Cribado,
 > compat, L2 y mainnet (mainnet antes de red/nodo). Detalle y métricas (`entry_order`,
-> `max_slippage_bps`, `liquidity_assumption`, `entries_killed`) en
+> `max_slippage_bps`, `liquidity_assumption`, `entries_killed`,
+> `entries_refused`, `entries_refused_by_reason`) en
 > `manual/MANUAL_YAML.md` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
 
 

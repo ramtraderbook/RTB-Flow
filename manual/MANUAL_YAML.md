@@ -624,9 +624,15 @@ Semántica y garantías:
   cubriendo la cantidad abierta y reparte TP1/TP2 sobre la cantidad final
   llenada, reutilizando el growth de las entradas maker (`_grow_protective_leg`,
   `_resize_bracket_sl_to_remaining`); antes de enviar el stop se usa la cantidad
-  acumulada, entre envío y aceptación se traslada el resize pendiente, y tras
-  aceptar se modifica o reemplaza el stop (en live un `STOP_MARKET` se
-  cancela/reemplaza, porque Binance rechaza su modify). Tras un TP1 parcial, el
+  acumulada, entre envío y aceptación se traslada el resize pendiente. En live
+  intrabar el `STOP_MARKET` no se puede modificar (adaptador Binance 1.231 sólo
+  amenda LIMIT y envía el stop por `new_algo_order`): el stop nuevo se envía
+  primero y el viejo se cancela recién cuando el nuevo fue aceptado; si el nuevo
+  es rechazado, el viejo aceptado sigue protegiendo. Un segundo resize mientras
+  hay un reemplazo pendiente actualiza el objetivo sin abrir otro stop; los ids
+  de todos los stops se siguen para que un fill del viejo en vuelo, dos stops
+  reduce-only disparados o un cierre de posición no dejen stops huérfanos ni
+  reviertan, y cierren el ledger una sola vez. Tras un TP1 parcial, el
   stop se reduce al remanente confirmado por el venue en todas las entradas
   intrabar (MARKET/FOK/IOC), no solo en maker, para que el clamp reduce-only no
   vuelva a llenar una orden sobredimensionada. Un modify rechazado
@@ -648,7 +654,13 @@ Semántica y garantías:
   resto de las corridas conserva la alimentación byte-idéntica. En `metrics.json`
   se registran `entry_order`, `max_slippage_bps`, `liquidity_assumption`,
   `entries_killed` y el desglose `limit_tif_entry` (`submitted`, `filled`,
-  `killed`).
+  `killed`). Si hubo entradas rechazadas antes de enviarse, se agregan
+  `entries_refused` y `entries_refused_by_reason` (p. ej. `native_min_notional`,
+  `native_qty_non_positive`, `native_qty_rounded_zero`, `daily_limit`,
+  `cooldown`, `execution_gate`) en `metrics.json` y en el snapshot/listado live;
+  corridas sin rechazos no agregan esas claves. En `on_change` los reintentos de
+  un mismo cambio pendiente cuentan una vez por cambio pendiente y motivo, no
+  por evento/log.
 - Alcance fail-closed: solo `interval`/`on_change` con
   `--execution-mode nautilus_trade_fill`. Replay y live paper/testnet los admiten;
   se rechazan en `bar_close`, Cribado/caché, `compat_fixed_slippage`,

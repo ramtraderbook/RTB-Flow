@@ -1799,6 +1799,7 @@ def _run_cli_batch_engine(
     leverage: float = 5.0,
     liquidation_halt_enabled: bool = False,
     initial_capital: float = 100_000.0,
+    live_mode: bool = False,
 ):
     from decimal import Decimal
 
@@ -1868,7 +1869,10 @@ def _run_cli_batch_engine(
         backtest_config=config,
         strategy_name=name,
         execution_mode="nautilus_trade_fill",
+        live_mode=live_mode,
     ))
+    if live_mode:
+        strat.enable_live_native_bracket_exits()
     if signal_end_ms is not None:
         strat.set_signal_end_ms(int(signal_end_ms))
 
