@@ -529,6 +529,28 @@ Reglas semánticas (motor canónico `backend_nautilus/signals/trigger_evaluator.
   se rankea por su PnL/WR aproximado.
 - **Paridad backtest/live:** el mismo camino de código corre en backtest, replay de
   snapshots Cribado y live (solo cambia la fuente de datos y el `FreshnessTracker`).
+- **Dependencias de actores:** el planificador hasheado solo lee `indicator`; los
+  callers de producción no hasheados usan el adaptador de solo-planificación
+  (`backend_nautilus/signals/planning.py`) que agrega una referencia de planning para
+  cada `value_indicator` (mismo `module` + `value_timeframe`, required u optional) sin
+  mutar la estrategia ejecutada. Un operando derecho desconocido se reporta unsupported
+  igual que uno izquierdo, y una clave depth dispara los mismos guards de Cribado/live.
+  Las estrategias sin `value_indicator` conservan el plan idéntico.
+- **Límite bound-L2 (`nautilus_l2_fill`):** ese carril planifica dentro de
+  `engine_runner.py` (superficie hasheada). El CLI/seam no hasheado rechaza fail-loud
+  toda estrategia con `value_indicator` antes de llegar al planificador; no usar
+  `value_indicator` en una invocación directa a `run_validated_l2_replay` ni en
+  `scripts/verify_l2_replay.py`.
+- **Diagnóstico de ausencia:** si un operando `value_indicator` nunca estuvo disponible
+  en las evaluaciones del run, el `on_stop` de la estrategia emite un solo WARNING con
+  estrategia, condición y key del registry (resuelta con `value_timeframe`), sin cambiar
+  decisiones ni loguear por barra. El diagnóstico corre después del shutdown crítico y
+  nunca puede lanzar hacia `on_stop`; un método ausente no es error y un fallo real se
+  loguea. Aplica a Replay/live y al finalize del Cribado.
+- **Cobertura de feeds live:** `_check_live_feed_coverage` evalúa ambos operandos de la
+  condición (izquierdo y `value_indicator`+`value_timeframe`); si cualquiera carece de
+  feed live la condición es insatisfacible, contando cada condición una sola vez en el
+  bloque opcional.
 
 Ejemplo objetivo (breakout diario, cierre 00:00 UTC contra el canal Donchian 1D previo):
 ```yaml

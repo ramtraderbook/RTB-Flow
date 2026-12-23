@@ -89,10 +89,38 @@ def run_l2_manifest_backtest(request, *, gate_evidence):
     from backend_nautilus.backtest.l2_manifest import ValidatedL2Context
     from backend_nautilus.backtest.l2_runner import run_l2_replay, run_validated_l2_replay
     if isinstance(request, ValidatedL2Context):
+        _reject_bound_l2_value_indicator(getattr(request, "loaded_strategy", None))
         if any(value == "failed" for value in gate_evidence.values()):
             raise RuntimeError("L2 replay blocked by failed fidelity gates")
         return run_validated_l2_replay(request, gate_evidence=gate_evidence)
     return run_l2_replay(request, gate_evidence=gate_evidence)
+
+
+def _reject_bound_l2_value_indicator(loaded_strategy) -> None:
+    """Fail loudly before the hashed bound-L2 planner sees value_indicator.
+
+    The bound-L2 branch in engine_runner.py computes its plan internally and
+    cannot be edited (hashed surface); this unhashed CLI/seam layer blocks a
+    strategy whose right operand would otherwise be silently omitted.
+    """
+    strategies = getattr(loaded_strategy, "strategies", None) or {}
+    for strategy in strategies.values():
+        conditions = list(getattr(strategy, "required_conditions", ()) or ())
+        optional = getattr(strategy, "optional_conditions", None)
+        if optional is not None:
+            conditions.extend(getattr(optional, "conditions", ()) or ())
+        for condition in conditions:
+            value_indicator = getattr(condition, "value_indicator", None)
+            if value_indicator is None:
+                continue
+            value_timeframe = getattr(condition, "value_timeframe", None)
+            key = f"{value_indicator}_{value_timeframe}" if value_timeframe else value_indicator
+            raise ValueError(
+                "nautilus_l2_fill bound L2 replay does not support value_indicator "
+                f"comparison conditions (strategy '{getattr(strategy, 'name', '?')}', "
+                f"condition '{getattr(condition, 'description', '')}', registry key '{key}'): "
+                "the bound-L2 planner cannot include the right-operand actor dependency."
+            )
 
 
 def _run_l2_cli(args: argparse.Namespace, *, gate_evidence: dict | None = None):
@@ -112,6 +140,7 @@ def _run_l2_cli(args: argparse.Namespace, *, gate_evidence: dict | None = None):
         args.l2_authority_path,
         project_id=args.l2_project_id,
     )
+    _reject_bound_l2_value_indicator(getattr(context, "loaded_strategy", None))
     evidence = get_gate_status(_fidelity_summary_path(PROJECT_ROOT)) if gate_evidence is None else gate_evidence
     return run_l2_manifest_backtest(context, gate_evidence=evidence)
 
@@ -2694,7 +2723,8 @@ def _resolve_actor_plan_metadata(
     ``advisory_plan`` always reports what plan_for_strategies would propose
     (including unsupported/unmapped indicators) for auditability.
     """
-    from backend_nautilus.backtest.actor_planner import full_actor_plan, plan_for_strategies
+    from backend_nautilus.backtest.actor_planner import full_actor_plan
+    from backend_nautilus.signals.planning import plan_with_indicator_operands
     from backend_nautilus.backtest.engine_runner import (
         _experimental_minimal_plan_enabled,
         _is_vah_minimal_candidate,
@@ -2717,7 +2747,7 @@ def _resolve_actor_plan_metadata(
     minimal_enabled = _experimental_minimal_plan_enabled()
     is_experimental = minimal_enabled and minimal_candidate
 
-    advisory_dep_plan = plan_for_strategies(list(loaded.values()), mode="precise", include_context=True)
+    advisory_dep_plan = plan_with_indicator_operands(list(loaded.values()), mode="precise", include_context=True)
     advisory_unsupported = advisory_dep_plan.unsupported
     advisory_unsupported_indicators = [ref.key for ref in advisory_unsupported]
 
@@ -3185,8 +3215,8 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
         RAW_L2_ACTORS,
         _BUCKETED_DEPTH_ACTORS,
         PlannerMode,
-        plan_for_strategies,
     )
+    from backend_nautilus.signals.planning import plan_with_indicator_operands
     from backend_nautilus.signals.strategy_loader import load_strategies
     from backend_nautilus.signals.strategy_validator import StrategyValidationError
 
@@ -3240,7 +3270,7 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
         None if args.use_nautilus_cache else _resolve_limit_fill_rule(args, strategies_for_plan.values())
     )
     planner_mode = PlannerMode(args.planner_mode)
-    plan = plan_for_strategies(
+    plan = plan_with_indicator_operands(
         strategies_for_plan.values(),
         mode=args.mode,
         planner_mode=planner_mode,

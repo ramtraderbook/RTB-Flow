@@ -300,6 +300,43 @@ independiente de si el actor 1D publicó antes o después del dispatch 5m.
   de escritura del YAML y `backend_nautilus/tests/test_yaml_indicator_compare.py` para
   la matriz de tests y paridad backtest/live/Cribado.
 
+### Planificador de actores y visibilidad de ausencia
+
+- El planificador de dependencias (`actor_planner.collect_indicator_refs`) es superficie
+  hasheada del cache Cribado y solo lee `indicator`/`timeframe` del lado izquierdo. Los
+  callers de producción no hasheados (`scripts/run_backtest_nautilus.py`,
+  `scripts/run_live_nautilus.py`, `nautilus_cache_evaluator.py`, `campaign/preflight.py`,
+  `generator_routes.py`) pasan por el adaptador de solo-planificación
+  `backend_nautilus/signals/planning.py::plan_with_indicator_operands`: por cada condición
+  con `value_indicator` (required u optional) la vista de planificación agrega una
+  referencia sintética con el mismo `module`, `value_indicator` y `value_timeframe`.
+  Las estrategias ejecutadas/evaluadas nunca se mutan y las que no usan
+  `value_indicator` llegan al planificador sin cambios (mismo plan). Así un operando
+  derecho desconocido aparece como `unsupported` igual que uno izquierdo, y una clave
+  depth dispara los mismos guards de Cribado y de rechazo live.
+- **Límite bound-L2:** el carril authority-bound `nautilus_l2_fill` planifica dentro de
+  `engine_runner.py` (superficie hasheada, sin adaptador). El seam no hasheado
+  (`scripts/run_backtest_nautilus.py::_run_l2_cli` / `run_l2_manifest_backtest`) rechaza
+  fail-loud una estrategia con `value_indicator` antes de llegar al planificador. Una
+  invocación programática directa a `run_validated_l2_replay` o
+  `scripts/verify_l2_replay.py` no pasa por ese seam y no debe usarse con
+  `value_indicator`.
+- Si un operando `value_indicator` se buscó en evaluaciones del run y nunca estuvo
+  disponible (siempre `None`/ausente), al `on_stop` de la estrategia se emite **un solo
+  WARNING** nombrando estrategia, condición y key del registry (resuelta con
+  `value_timeframe`). Es solo diagnóstico: no cambia decisiones, no usa wall-clock y no
+  loguea por barra. Corre después del trabajo crítico de shutdown (cancelación de
+  entradas resting/posiciones) y nunca puede lanzar hacia `on_stop`: si el diagnóstico
+  falla, se loguea el fallo; la ausencia del método de diagnóstico no es un error.
+  El tracking por evaluación en `TriggerEvaluator` está aislado para no afectar
+  decisiones. Aplica a Replay/live y al finalize del Cribado, que también invoca
+  `on_stop`.
+- El gate de cobertura de feeds live (`_check_live_feed_coverage`) considera ambos
+  operandos de cada condición (`indicator`+`timeframe` y `value_indicator`+
+  `value_timeframe`): una condición es insatisfacible si cualquiera de los dos no tiene
+  feed live, y cada condición cuenta una sola vez para la satisfacibilidad del bloque
+  opcional.
+
 ---
 
 ## Indicadores

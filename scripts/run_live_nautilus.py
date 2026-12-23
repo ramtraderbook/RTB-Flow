@@ -974,26 +974,43 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded
         # by the M1/6C gates) surface the canonical "not found" diagnostic.
         return
 
-    def _resolved_name(c: Any) -> str:
+    def _resolved_names(c: Any) -> tuple[str, ...]:
         # Mirrors TriggerEvaluator._evaluate_condition's exact resolution
         # (backend_nautilus/signals/trigger_evaluator.py): a condition with a
         # `timeframe` resolves as "{indicator}_{timeframe}" BEFORE prefix
         # matching — this matters for indicators like "naked_vpoc" (aggTrade,
         # bare) vs "naked_vpoc_5m" (bar_close_5m, suffixed) where the
-        # timeframe changes which source group wins. Using the bare
-        # `c.indicator` here would silently resolve to the wrong source for
-        # any such suffix-sensitive indicator.
-        return f"{c.indicator}_{c.timeframe}" if c.timeframe else c.indicator
+        # timeframe changes which source group wins. The right operand
+        # (`value_indicator` + optional `value_timeframe`) resolves the SAME
+        # way, and a condition is unsatisfiable if EITHER operand has no live
+        # feed.
+        names = [f"{c.indicator}_{c.timeframe}" if c.timeframe else c.indicator]
+        value_indicator = getattr(c, "value_indicator", None)
+        if value_indicator is not None:
+            value_timeframe = getattr(c, "value_timeframe", None)
+            names.append(
+                f"{value_indicator}_{value_timeframe}"
+                if value_timeframe else value_indicator
+            )
+        return tuple(names)
 
-    required_indicators = [_resolved_name(c) for c in strategy.required_conditions]
-    optional_indicators = (
-        [_resolved_name(c) for c in strategy.optional_conditions.conditions]
-        if strategy.optional_conditions is not None
-        else []
+    def _unfed_by_condition(conditions: list[Any]) -> tuple[list[tuple[str, str]], int]:
+        per_condition = [
+            find_unfed_condition_sources(list(_resolved_names(c)))
+            for c in conditions
+        ]
+        pairs = [pair for unfed in per_condition for pair in unfed]
+        unsatisfiable = sum(1 for unfed in per_condition if unfed)
+        return pairs, unsatisfiable
+
+    required_conditions = list(getattr(strategy, "required_conditions", ()) or ())
+    opt_block = getattr(strategy, "optional_conditions", None)
+    optional_conditions = (
+        list(getattr(opt_block, "conditions", ()) or ())
+        if opt_block is not None else []
     )
-
-    required_unfed = find_unfed_condition_sources(required_indicators)
-    optional_unfed = find_unfed_condition_sources(optional_indicators)
+    required_unfed, _ = _unfed_by_condition(required_conditions)
+    optional_unfed, optional_unsatisfiable_count = _unfed_by_condition(optional_conditions)
 
     if required_unfed:
         pairs = ", ".join(f"{ind!r} (source={src!r})" for ind, src in required_unfed)
@@ -1039,10 +1056,10 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded
     # false here).
     opt_block = getattr(strategy, "optional_conditions", None)
     min_required = int(getattr(opt_block, "min_required", 0) or 0) if opt_block is not None else 0
-    fed_optional_count = len(optional_indicators) - len(optional_unfed)
+    fed_optional_count = len(optional_conditions) - optional_unsatisfiable_count
     optional_block_unsatisfiable = (
         min_required > 0
-        and len(optional_indicators) > 0
+        and len(optional_conditions) > 0
         and fed_optional_count < min_required
     )
 
@@ -1050,7 +1067,7 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded
         pairs = ", ".join(f"{ind!r} (source={src!r})" for ind, src in optional_unfed)
         msg = (
             f"strategy '{strategy_name}' requires {min_required} of "
-            f"{len(optional_indicators)} OPTIONAL conditions, but only "
+            f"{len(optional_conditions)} OPTIONAL conditions, but only "
             f"{fed_optional_count} of them can be fed live — the N-of-M optional "
             f"gate can NEVER reach {min_required}, so the strategy can NEVER "
             f"generate an entry live (permanent HOLD). Unfed optional(s): {pairs}. "
@@ -1077,9 +1094,9 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded
 
 def _reject_replay_only_depth_live(loaded_strategy: Any) -> None:
     """Rechaza los nuevos actores raw antes de cualquier activación live."""
-    from backend_nautilus.backtest.actor_planner import plan_for_strategies
+    from backend_nautilus.signals.planning import plan_with_indicator_operands
 
-    plan = plan_for_strategies(list(loaded_strategy.strategies.values()), mode="precise")
+    plan = plan_with_indicator_operands(list(loaded_strategy.strategies.values()), mode="precise")
     blocked = sorted(set(plan.actors) & {
         "PullingActor", "SpoofingActor", "FlippingActor", "LTHTActor",
         "PassiveAbsorptionActor", "PayMovementActor", "RefreshingActor",
@@ -1129,7 +1146,7 @@ def _layering_actor_needed(strategy_name: str, strategies_dir: str, *, loaded_st
     trusting the dict key. `_check_live_feed_coverage` now uses the SAME
     `next(iter(strategies.values()), None)` idiom.
     """
-    from backend_nautilus.backtest.actor_planner import plan_for_strategies
+    from backend_nautilus.signals.planning import plan_with_indicator_operands
     from backend_nautilus.signals.strategy_loader import load_strategies
 
     try:
@@ -1141,7 +1158,7 @@ def _layering_actor_needed(strategy_name: str, strategies_dir: str, *, loaded_st
         if not strategies:
             return False
         strategy = next(iter(strategies.values()))
-        plan = plan_for_strategies([strategy], mode="precise")
+        plan = plan_with_indicator_operands([strategy], mode="precise")
         return "LayeringActor" in plan.actors
     except Exception as exc:
         logging.getLogger("live.feed_coverage").debug(

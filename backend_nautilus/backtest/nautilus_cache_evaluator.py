@@ -86,7 +86,8 @@ def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: s
     self-promotable) but needs no depth feed at all, so it must never trip
     this guard (Round-2 Judgment-Day regression fix; see actor_planner.py).
     """
-    from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
+    from backend_nautilus.backtest.actor_planner import PlannerMode
+    from backend_nautilus.signals.planning import plan_with_indicator_operands
     from backend_nautilus.signals.strategy_loader import load_strategies
 
     # NOTE: strategy_names here are FILENAME (basename) identifiers — the same
@@ -99,7 +100,7 @@ def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: s
         strategies.extend(loaded.values())
     if not strategies:
         return
-    plan = plan_for_strategies(strategies, mode="precise", planner_mode=PlannerMode.WARN)
+    plan = plan_with_indicator_operands(strategies, mode="precise", planner_mode=PlannerMode.WARN)
     if not plan.depth_actor_trust_tiers:
         return
     depth_actors = sorted(plan.depth_actor_trust_tiers)

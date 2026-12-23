@@ -101,6 +101,11 @@ class TriggerEvaluator:
         # Per-condition lag history: id(condition) -> deque[(ts_ms, value)].
         # Updated once per 5m evaluation after evaluating (sim-time only).
         self._condition_history: dict[int, deque[tuple[float, Any]]] = {}
+        # Diagnostics only (never decisions): (strategy, condition description,
+        # registry key) -> True once the value_indicator operand resolved to a
+        # non-None value in any evaluation of this run.
+        self._comparison_operands: dict[tuple[str, str, str], bool] = {}
+        self._active_strategy_name: str | None = None
 
     # ── Evaluación principal ───────────────────────────────────────────
 
@@ -121,31 +126,36 @@ class TriggerEvaluator:
         Position/cooldown skips (no evaluate call) still produce a gap.
         """
         eval_error: BaseException | None = None
+        previous_strategy_name = getattr(self, "_active_strategy_name", None)
+        self._active_strategy_name = getattr(strategy, "name", None)
         try:
-            return self._evaluate_strategy_inner(strategy, context, now_ms)
-        except BaseException as exc:
-            eval_error = exc
-            raise
-        finally:
             try:
-                self._record_condition_history(strategy, now_ms)
-            except BaseException as capture_exc:
-                if eval_error is not None:
-                    # Capture failure must never mask the original evaluation
-                    # exception that is already propagating.
-                    logger.warning(
-                        "[%s] RHS lag history capture failed while propagating %s: %s",
-                        getattr(strategy, "name", "?"),
-                        type(eval_error).__name__,
-                        capture_exc,
-                        exc_info=(
-                            type(capture_exc),
+                return self._evaluate_strategy_inner(strategy, context, now_ms)
+            except BaseException as exc:
+                eval_error = exc
+                raise
+            finally:
+                try:
+                    self._record_condition_history(strategy, now_ms)
+                except BaseException as capture_exc:
+                    if eval_error is not None:
+                        # Capture failure must never mask the original evaluation
+                        # exception that is already propagating.
+                        logger.warning(
+                            "[%s] RHS lag history capture failed while propagating %s: %s",
+                            getattr(strategy, "name", "?"),
+                            type(eval_error).__name__,
                             capture_exc,
-                            capture_exc.__traceback__,
-                        ),
-                    )
-                else:
-                    raise
+                            exc_info=(
+                                type(capture_exc),
+                                capture_exc,
+                                capture_exc.__traceback__,
+                            ),
+                        )
+                    else:
+                        raise
+        finally:
+            self._active_strategy_name = previous_strategy_name
 
     def _evaluate_strategy_inner(
         self,
@@ -495,6 +505,51 @@ class TriggerEvaluator:
 
     # ── Indicator-vs-indicator helpers ────────────────────────────────
 
+    def _note_value_indicator(self, condition: SignalCondition, *, available: bool) -> None:
+        """Record RHS operand availability for the end-of-run diagnostic."""
+        try:
+            strategy_name = getattr(self, "_active_strategy_name", None)
+            if strategy_name is None:
+                return
+            raw = getattr(condition, "value_indicator", None)
+            if not isinstance(raw, str):
+                return
+            base_name = raw.split(".", 1)[0]
+            value_timeframe = getattr(condition, "value_timeframe", None)
+            key = f"{base_name}_{value_timeframe}" if value_timeframe else base_name
+            entry = (
+                strategy_name,
+                getattr(condition, "description", ""),
+                key,
+            )
+            operands = getattr(self, "_comparison_operands", None)
+            if not isinstance(operands, dict):
+                operands = {}
+                self._comparison_operands = operands
+            operands[entry] = operands.get(entry, False) or available
+        except Exception as exc:
+            # Diagnostics must never affect a trading decision; log once.
+            if not getattr(self, "_value_indicator_note_error_logged", False):
+                self._value_indicator_note_error_logged = True
+                try:
+                    logger.warning(
+                        "value_indicator availability diagnostic update failed: %s",
+                        exc,
+                        exc_info=True,
+                    )
+                except Exception:
+                    pass
+
+    def unavailable_value_indicators(self) -> list[tuple[str, str, str]]:
+        """Return (strategy, condition, registry key) never available this run."""
+        operands = getattr(self, "_comparison_operands", None)
+        if not isinstance(operands, dict):
+            return []
+        return [
+            entry for entry, available in operands.items()
+            if not available
+        ]
+
     def _resolve_value_indicator(self, condition: SignalCondition) -> tuple[bool, Any]:
         """Resolve condition.value_indicator (+ value_timeframe) exactly like
         indicator + timeframe, including dot-notation subfield extraction."""
@@ -511,13 +566,17 @@ class TriggerEvaluator:
             indicator_name = f"{indicator_name}_{value_timeframe}"
         resolved = self.registry.get(condition.module, indicator_name)
         if resolved is None:
+            self._note_value_indicator(condition, available=False)
             return False, None
         if subfield:
             if not isinstance(resolved, dict):
+                self._note_value_indicator(condition, available=False)
                 return False, None
             resolved = resolved.get(subfield)
             if resolved is None:
+                self._note_value_indicator(condition, available=False)
                 return False, None
+        self._note_value_indicator(condition, available=True)
         return True, resolved
 
     def _is_value_source_fresh(self, condition: SignalCondition, now_ms: float) -> bool:

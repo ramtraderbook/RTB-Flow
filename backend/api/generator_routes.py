@@ -2730,13 +2730,16 @@ def _replay_unvalidatable_indicators(yaml_content: str) -> list[str]:
     se puede planear acá, no bloquea: el Replay sigue siendo la autoridad.
     """
     try:
-        from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
+        from backend_nautilus.backtest.actor_planner import PlannerMode
+        from backend_nautilus.signals.planning import plan_with_indicator_operands
         from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
         strategy = parse_strategy_dict(yaml.safe_load(yaml_content), source="replay-preflight")
         if strategy is None:
             return []
-        plan = plan_for_strategies([strategy], mode="precise", planner_mode=PlannerMode.WARN)
+        plan = plan_with_indicator_operands(
+            [strategy], mode="precise", planner_mode=PlannerMode.WARN,
+        )
         return sorted({ref.key for ref in plan.unsupported})
     except Exception:
         logger.warning("Replay preflight: no se pudo planear la estrategia", exc_info=True)
