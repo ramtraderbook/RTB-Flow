@@ -655,13 +655,19 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
     # reconciliation below (which trusts a clean canonical pass).
     canonical_ran = False
     try:
-        from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+        from backend_nautilus.signals.strategy_loader import (
+            parse_strategy_dict,
+            reject_duplicate_evaluation_keys,
+        )
         from backend_nautilus.signals.strategy_validator import (
             StrategyValidationError,
             validate_and_normalize_strategy,
         )
         canonical_ran = True
         try:
+            reject_duplicate_evaluation_keys(
+                yaml_content, yaml_dict, source=strategy_name or "<inline>"
+            )
             parsed = parse_strategy_dict(yaml_dict, source=strategy_name or "<inline>")
             if parsed is not None:
                 validate_and_normalize_strategy(
@@ -1165,9 +1171,17 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                         original_name = parsed['name']
                         if re.fullmatch(r'[A-Za-z0-9_-]+', original_name) is None:
                             from backend_nautilus.api.replay_tracking import _strategy_key
+                            from backend_nautilus.signals.strategy_loader import (
+                                reject_duplicate_evaluation_keys,
+                            )
+                            reject_duplicate_evaluation_keys(
+                                body.yaml_content, parsed, source=original_name,
+                            )
                             parsed['name'] = _strategy_key(original_name)
                             validation_content = _yaml.safe_dump(parsed, allow_unicode=True)
-                except _yaml.YAMLError:
+                except (_yaml.YAMLError, ValueError):
+                    # Invalid raw YAML (including duplicate evaluation keys) is
+                    # left as-is for _validate_yaml_content_static to reject.
                     pass
             validation = _validate_yaml_content_static(validation_content)
             if original_name is not None:

@@ -215,7 +215,9 @@ evaluation:
 ```
 
 - `mode: bar_close` (o bloque ausente): evalúa solo en `on_bar(5m)`, con precio de
-  `ohlcv_close` y sin cambios en los archivos de resultado.
+  `ohlcv_close` y sin cambios en los archivos de resultado. Un `evaluation.mode`
+  ausente o inválido lista `bar_close`, `interval` y `on_change` entre los
+  valores esperados (S31).
 - `mode: interval`: evalúa entradas desde ticks de aggTrade en la grilla UTC de
   `interval_seconds`, una vez por paso (el primer trade en cada paso; los pasos sin
   trade se saltean), con `now_ms` = timestamp del trade y precio = precio de ese
@@ -336,6 +338,9 @@ evaluation:
   clave depth observada por la estrategia está retenida por un gap S21; el
   rechazo no deja posición, señal, cooldown ni cuenta diaria, y en `on_change`
   el cambio queda pendiente y se reintenta cuando la clave retenida se libera.
+  En `interval` y `on_change`, un fill cuyo timestamp coincide con el cierre de
+  una vela entregada después también se recorta como cualquier vela de entrada
+  (S30); los modos `bar_close`/default conservan su comparación estricta.
 - **Sin posición sin protección (S26):** en `interval` y `on_change`, tras el
   fill de una entrada el venue debe aceptar su stop nativo, o la posición se
   cierra a mercado en el siguiente trade posible y se registra como salida
@@ -352,10 +357,23 @@ evaluation:
   bloquea las salidas evaluadas en el cierre de vela 5m (salvo una liquidación
   real) y se registra una sola vez como `stop_loss` en el siguiente trade. Si
   los datos terminan antes de otro trade, la posición se cierra como
-  `END_OF_DATA`. Un trade que alcanza el target mientras el stop aún espera se
-  resuelve de forma consistente con la pata take-profit del stop aceptado. Este
-  camino aplica solo a `interval`/`on_change`; el modo default/bar-close, maker
-  y live no cambian.
+  `END_OF_DATA`.
+  **Tocar un target no es un fill (S28):** mientras el stop de una entrada
+  intrabar no fue aceptado por el venue, cada trade procesado desde el fill en
+  adelante se chequea contra el stop, sin importar qué targets se tocaron antes
+  (tocar un target nunca suprime el chequeo de stop pasado). Si el stop fue
+  pasado y el venue no lo aceptó, la posición se cierra a mercado en el
+  siguiente trade como `stop_loss`, una sola vez; solo una orden de target
+  ejecutada cuenta como salida de target. Un stop aceptado después de programar
+  o enviar un cierre se cancela en vez de armar take-profits, para que nunca
+  duplique ni revierta la salida. Un cierre programado no se pierde mientras
+  otra salida está en vuelo ni si su envío es rechazado: se reintenta en el
+  siguiente trade. Una orden de cierre en vuelo rechazada o parcialmente
+  ejecutada conserva su estado pendiente para reintento (la posición no se trata
+  como plana antes de tiempo), y un resize de stop rechazado tras un TP1 parcial
+  deja el remanente en su stop con una sola salida completa y sin reversión.
+  Este camino aplica solo a `interval`/`on_change`; el modo default/bar-close,
+  maker y live no cambian.
 - Límites fail-closed de `mode: interval` y `mode: on_change` (mismos límites):
   solo Replay Nautilus (`--execution-mode nautilus_trade_fill`;
   `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache
@@ -365,8 +383,11 @@ evaluation:
   (`--legacy-bar-exits` rechazado). La propia estrategia rechaza el modo
   intrabar antes de cualquier evaluación si `execution_mode` no es
   `nautilus_trade_fill` o falta `backtest_config` (S27), así un caller que no
-  pasa por el CLI no puede correrlo sobre otro modelo de fill. No se pueden
-  mezclar estrategias con distinto `evaluation` en la misma corrida.
+  pasa por el CLI no puede correrlo sobre otro modelo de fill. Cargar un
+  directorio completo es tolerante a estrategias con distinto `evaluation`
+  (S32); si esas estrategias se van a correr juntas en un mismo motor, la
+  configuración mixta sigue fallando con un error claro antes de cualquier
+  evaluación.
 - Cualquier otra forma o valor (bloque no mapping, clave desconocida, modo
   desconocido, `interval_seconds` ausente/0/negativo/no divisor de 300/no entero,
   `interval_seconds` u otra clave con `mode: on_change`, claves duplicadas dentro
@@ -375,7 +396,10 @@ evaluation:
   (incluidos merges `<<` anidados y listas de merge), o claves de merge `<<`
   dentro de `evaluation`) falla al cargar la estrategia con un error claro; nunca
   se ignora en silencio. Los aliases YAML simples que no crean duplicados siguen
-  funcionando.
+  funcionando. La validación de YAML de la API, los caminos manuales/guardado
+  del Generator y la ingesta de YAML crudo de Campaign aplican el mismo chequeo
+  de texto crudo que el loader de archivos para duplicados/merges de `evaluation`
+  (S29).
 - Un run interval registra `evaluation_mode: interval` y
   `evaluation_interval_seconds` en `metrics.json`; un run `on_change` registra
   `evaluation_mode: on_change` (sin `evaluation_interval_seconds`); el path

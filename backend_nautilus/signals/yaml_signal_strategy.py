@@ -342,6 +342,7 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_eval_target: Optional[frozenset[str]] = None
         self._on_change_refusal_emitted: dict[str, set[str]] = {}
         self._last_trade_price: Optional[float] = None
+        self._last_trade_ts_ns: int = 0
         self._native_entry_submit_outcome: Optional[str] = None
 
         # Context state
@@ -746,6 +747,7 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_eval_target = None
         self._on_change_refusal_emitted = {}
         self._last_trade_price = None
+        self._last_trade_ts_ns = 0
         self._native_entry_submit_outcome = None
         self._validate_evaluation_scope(self._evaluation_config())
         self._require_maker_replay_feed(self._strategies.values())
@@ -1427,6 +1429,7 @@ class YAMLSignalStrategy(Strategy):
         self._maybe_daily_reset(now_ms)
         tick_price = float(tick.price)
         self._last_trade_price = tick_price
+        self._last_trade_ts_ns = int(tick.ts_event)
         self._flush_pending_intrabar_stop_exit(now_ms, tick.ts_event, tick_price)
         self._flush_pending_intrabar_protection(now_ms, tick_price)
         self._flush_deferred_native_entry(
@@ -1507,26 +1510,6 @@ class YAMLSignalStrategy(Strategy):
             return price <= stop_f
         return price >= stop_f
 
-    def _intrabar_target_reached(self, pos, price: float) -> bool:
-        direction = getattr(pos, "direction", None)
-        if direction not in ("LONG", "SHORT"):
-            return False
-        exit_cfg = getattr(pos, "exit_config", None)
-        tp1_pct_cfg = getattr(exit_cfg, "tp1_close_pct", 100.0)
-        tp1_pct = float(tp1_pct_cfg if tp1_pct_cfg is not None else 100.0)
-        tp1 = getattr(pos, "tp1_price", None)
-        tp2 = getattr(pos, "tp2_price", None)
-        targets: list[float] = []
-        if tp1 and tp1_pct > 0.0:
-            targets.append(float(tp1))
-        if tp2 and tp1 and tp1_pct < 100.0:
-            targets.append(float(tp2))
-        if not targets:
-            return False
-        if direction == "LONG":
-            return price >= min(targets)
-        return price <= max(targets)
-
     def _schedule_intrabar_stop_exit(self, stop, ts_event: int = 0) -> None:
         self._pending_intrabar_protection = None
         self._pending_intrabar_stop_exit = {
@@ -1587,20 +1570,17 @@ class YAMLSignalStrategy(Strategy):
             if full_qty <= 0 or self._safe_native_quantity(full_qty) is None:
                 self._schedule_intrabar_stop_exit(sl, int(fill.get("ts_event", 0) or 0))
                 return
-        target_reached = self._intrabar_target_reached(pos, fill_price)
         if sl and self._quote_rejects_stop(direction, float(sl), self._cached_quote()):
             self._pending_intrabar_protection = {
                 "fill": dict(fill),
                 "intended_qty": intended_qty,
                 "stage": "waiting",
-                "target_reached": bool(target_reached),
             }
             return
         self._submit_intrabar_protection_now({
             "fill": dict(fill),
             "intended_qty": intended_qty,
             "stage": "waiting",
-            "target_reached": bool(target_reached),
         })
 
     def _flush_pending_intrabar_protection(self, now_ms: float, price: float) -> None:
@@ -1614,16 +1594,17 @@ class YAMLSignalStrategy(Strategy):
         if pos is None or getattr(self, "_native_open_trade", None) is None:
             self._pending_intrabar_protection = None
             return
-        if pending.get("stage", "waiting") != "waiting":
-            return
+        stage = pending.get("stage", "waiting")
         sl = getattr(pos, "current_sl", None)
         direction = getattr(pos, "direction", None)
-        if sl and not pending.get("target_reached"):
-            if self._stop_passed(direction, sl, price):
-                self._schedule_intrabar_stop_exit(sl, int(now_ms * 1_000_000))
-                return
-        if sl and self._intrabar_target_reached(pos, price):
-            pending["target_reached"] = True
+        # S28: every processed trade from the fill onward is checked against
+        # the stop while the stop is not accepted by the venue, whatever
+        # targets were touched (a price touch is not a fill).
+        if sl and self._stop_passed(direction, sl, price):
+            self._schedule_intrabar_stop_exit(sl, int(now_ms * 1_000_000))
+            return
+        if stage != "waiting":
+            return
         if sl and self._quote_rejects_stop(direction, float(sl), self._cached_quote()):
             return
         self._submit_intrabar_protection_now(pending)
@@ -1631,9 +1612,19 @@ class YAMLSignalStrategy(Strategy):
     def _handle_intrabar_pending_stop_event(self, event: Any, cid: Any) -> bool:
         if not self._is_intrabar_mode():
             return False
-        if cid is None or cid != getattr(self, "_bracket_sl_id", None):
+        if cid is None:
             return False
         if str(cid) in getattr(self, "_native_routine_cancel_ids", set()):
+            # S28: a protective leg we already canceled because an intrabar
+            # close was scheduled/submitted must not be misrouted as a failed
+            # pending exit (which would submit a duplicate close).
+            if (
+                getattr(self, "_pending_intrabar_stop_exit", None) is not None
+                or getattr(self, "_pending_native_exit", None) is not None
+            ):
+                return True
+            return False
+        if cid != getattr(self, "_bracket_sl_id", None):
             return False
         pending_exit = getattr(self, "_pending_native_exit", None)
         if pending_exit is not None and pending_exit.get("source") != "bracket_fill":
@@ -1661,20 +1652,30 @@ class YAMLSignalStrategy(Strategy):
                 },
                 "intended_qty": trade.get("opening_quantity") or trade.get("entry_quantity"),
                 "stage": "waiting",
-                "target_reached": False,
             }
         pos = self._current_position
         if pos is None or getattr(self, "_native_open_trade", None) is None:
             self._pending_intrabar_protection = None
             return True
+        if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
+            # S28: a close was already scheduled while this stop was in flight;
+            # keep that scheduled close and never re-arm a waiting stop.
+            self._pending_intrabar_protection = None
+            return True
         sl = getattr(pos, "current_sl", None)
         direction = getattr(pos, "direction", None)
         stop_passed = False
-        if sl and not pending.get("target_reached"):
+        if sl:
             fill_price = self._native_float(pending["fill"].get("price"))
             last_price = getattr(self, "_last_trade_price", None)
+            fill_ts_ns = int(pending["fill"].get("ts_event") or 0)
+            last_ts_ns = int(getattr(self, "_last_trade_ts_ns", 0) or 0)
+            last_is_from_fill_onward = (
+                not fill_ts_ns or last_ts_ns >= fill_ts_ns
+            )
             stop_passed = self._stop_passed(direction, sl, fill_price) or (
                 last_price is not None
+                and last_is_from_fill_onward
                 and self._stop_passed(direction, sl, float(last_price))
             )
         pending["stage"] = "waiting"
@@ -1694,19 +1695,23 @@ class YAMLSignalStrategy(Strategy):
         pending = getattr(self, "_pending_intrabar_stop_exit", None)
         if pending is None:
             return
-        self._pending_intrabar_stop_exit = None
         if not self._is_intrabar_mode():
+            self._pending_intrabar_stop_exit = None
             return
         if self._current_position is None or getattr(self, "_native_open_trade", None) is None:
+            self._pending_intrabar_stop_exit = None
             return
         if self._pending_native_exit is not None:
+            # Another exit is already in flight; keep this scheduled stop close
+            # pending so it is retried on the next trade (never silently lost).
             return
         stop = pending.get("stop")
-        if self._has_venue_protection():
-            self._cancel_bracket_orders()
-        self._submit_native_exit(
+        if not self._submit_native_exit(
             ExitSignal("stop_loss", stop), price, now_ms,
-        )
+        ):
+            # Refused/failed submission: keep scheduled for the next trade.
+            return
+        self._pending_intrabar_stop_exit = None
 
     def on_data(self, data: Any) -> None:
         """S18-S21 snapshot-driven comparison for on_change depth strategies.
@@ -2181,9 +2186,18 @@ class YAMLSignalStrategy(Strategy):
 
             seg_low, seg_high, seg_close = float(bar.low), float(bar.high), float(bar.close)
             entry_bar = getattr(self, "_legacy_limit_bar", None)
-            if entry_bar is not None and entry_bar.fill_time_ns < bar.ts_event:
+            if entry_bar is not None and (
+                entry_bar.fill_time_ns < bar.ts_event
+                or (
+                    self._is_intrabar_mode()
+                    and entry_bar.fill_time_ns == bar.ts_event
+                )
+            ):
                 # The production 5m bar closes before the next interval's first
                 # tick. Only observations after the fill belong to this position.
+                # S30: in intrabar modes an external bar delivered at the fill's
+                # own timestamp is clipped too (equality only for intrabar modes;
+                # default bar-close behavior keeps the strict comparison).
                 self._legacy_limit_bar = None
                 seg_low, seg_high, seg_close = entry_bar.range()
 
@@ -3636,13 +3650,24 @@ class YAMLSignalStrategy(Strategy):
     def _arm_intrabar_take_profits_after_stop_accepted(self, cid) -> None:
         if not self._is_intrabar_mode():
             return
-        pending = getattr(self, "_pending_intrabar_protection", None)
-        if pending is None or pending.get("stage") != "stop_submitted":
-            return
         if cid is None or cid != getattr(self, "_bracket_sl_id", None):
             return
+        pending = getattr(self, "_pending_intrabar_protection", None)
+        close_pending = (
+            getattr(self, "_pending_intrabar_stop_exit", None) is not None
+            or getattr(self, "_pending_native_exit", None) is not None
+        )
+        if pending is None:
+            if close_pending or self._current_position is None:
+                # S28: the stop was accepted after a close had been scheduled or
+                # submitted; cancel it so it can never double/reverse the exit.
+                self._cancel_bracket_orders()
+            return
+        if pending.get("stage") != "stop_submitted":
+            return
         self._pending_intrabar_protection = None
-        if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
+        if close_pending:
+            self._cancel_bracket_orders()
             return
         if self._current_position is None or getattr(self, "_native_open_trade", None) is None:
             return
@@ -4789,6 +4814,11 @@ class YAMLSignalStrategy(Strategy):
             # In live mode, the fill is truly async — keep _current_position
             # set until on_position_closed confirms.
             if not self._config.live_mode and not maker_cycle:
+                if self._is_intrabar_mode():
+                    # S28: keep the position and pending exit until the venue
+                    # confirms the close. A rejected/partial close stays
+                    # observable and retryable instead of silently flat.
+                    return True
                 self._process_exit_inline(exit_signal)
                 # A2 diagnostic: record the sim-time of this inline full close
                 # (never wall-clock — fidelity rule) so _evaluate can detect a

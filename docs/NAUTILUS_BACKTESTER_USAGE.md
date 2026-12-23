@@ -257,9 +257,21 @@ evaluation:
   closes at market on the next possible trade, never left open without a stop;
   a scheduled stop close blocks exits evaluated at a 5m bar close (except a real
   liquidation) and is booked once as `stop_loss` on the next trade. If the data
-  ends before another trade, the position closes as `END_OF_DATA`. A trade that
-  reaches the target while the stop is still waiting is settled consistently by
-  the accepted-stop take-profit leg. This path is scoped to `interval`/`on_change`;
+  ends before another trade, the position closes as `END_OF_DATA`.
+  **A price that touches a target is not a fill (S28):** while the stop of an
+  intrabar entry is not accepted by the venue, every processed trade from the
+  fill onward is checked against the stop, whatever targets were touched before
+  (touching a target never suppresses a passed-stop check). If the stop was
+  passed and the venue has not accepted it, the position closes at market on the
+  next trade as `stop_loss`, once; only an executed target order counts as a
+  target exit. A stop accepted after a close was scheduled/submitted is
+  canceled instead of arming take-profits, so it can never double or reverse the
+  exit. A scheduled close is not lost while another exit is in flight or when
+  its submission is refused; it is retried on the next trade. An in-flight close
+  order that is rejected or partially filled keeps its pending exit state for
+  retry (the position is not treated as flat early), and a rejected stop-resize
+  after a TP1 partial still leaves the remainder on its stop with one full exit
+  and no reversal. This path is scoped to `interval`/`on_change`;
   default/bar-close, maker and live paths are unchanged.
 - **Depth snapshot events (S18–S22):** when the watched set contains keys
   published by a Module 3.2 depth actor, `on_change` also runs the same
@@ -324,15 +336,23 @@ evaluation:
     maker `tp_order: limit_post_only`) is rejected.
   - **Native bracket exits required:** `--legacy-bar-exits` (or
     `native_bracket_exits=False`) is rejected.
-  - **No mixed settings in one engine:** strategies in the same run must declare
-    the same `evaluation`; mixed settings fail at load time.
+  - **No mixed settings in one engine:** loading a whole directory is tolerant
+    of strategies with different `evaluation` settings (S32); strategies that
+    would run together in one engine must declare the same `evaluation`, and
+    mixed settings still fail with a clear error before any evaluation at
+    runtime.
   - **Duplicate / merge keys fail closed:** duplicate keys inside `evaluation`,
     a duplicate top-level `evaluation` key, a duplicate of `evaluation` or of its
     keys supplied through a YAML merge at any depth (including nested `<<` merges
     and merge lists), and YAML merge keys (`<<`) inside the `evaluation` mapping
     are rejected for every mode with `StrategyValidationError`. Plain aliases
     that do not create duplicates remain allowed; parsing of every other
-    strategy section is unchanged.
+    strategy section is unchanged. The API YAML validation (`/api/nautilus/
+    backtest/validate-yaml` and inline preflight), the Generator manual YAML
+    validation/save paths and Campaign raw-YAML intake apply the same raw-text
+    check as the file loader (S29).
+  - **Mode errors list all values (S31):** a missing `evaluation.mode` or an
+    invalid value reports `bar_close`, `interval` and `on_change`.
   - **Execution mode:** only `--execution-mode nautilus_trade_fill` supports
     intrabar evaluation. `compat_fixed_slippage` and `nautilus_l2_fill` are
     rejected (CLI exit 2; the L2 coordinator raises a named scope error) before
@@ -345,7 +365,10 @@ evaluation:
   exit computations — trailing, the ExitManager's price-level checks (SL/TP and
   related price levels), MTM extremes, and the liquidation check — use only
   prices from the entry fill onward. A pre-entry wick in that bar cannot move
-  the trailing stop or trigger a price-level exit.
+  the trailing stop or trigger a price-level exit. In `interval` and
+  `on_change`, a fill whose timestamp equals the bar close timestamp is clipped
+  like any other entry bar (S30); other modes keep the strict comparison and
+  are unchanged.
 - **YAML `exit_conditions` exception (by design):** `exit_conditions` compare
   shared registry indicators, and indicators are never clipped per position.
   `ohlcv_5m_high` / `ohlcv_5m_low` describe the whole 5m bar and therefore

@@ -48,7 +48,7 @@ def load_loaded_strategy(filepath: str) -> LoadedStrategy:
     with open(filepath, "rb") as strategy_file:
         raw_bytes = strategy_file.read()
     data = yaml.safe_load(raw_bytes)
-    _reject_duplicate_evaluation_keys(raw_bytes, data, source=filepath)
+    reject_duplicate_evaluation_keys(raw_bytes, data, source=filepath)
     strategy = parse_strategy_dict(data, source=filepath)
     if strategy is None:
         raise ValueError(f"Strategy YAML is empty: {filepath}")
@@ -193,12 +193,11 @@ def load_strategies(
             f"{strategies_dir} (strict) — no se puede continuar con 0 estrategias."
         )
 
-    # Un mismo YAMLSignalStrategy tiene un solo callback on_trade_tick; no puede
-    # mezclar estrategias bar_close, interval ni on_change (ni intervalos
-    # distintos). Rechazar fail-closed con un error claro en vez de elegir una
-    # cadencia en silencio.
-    uniform_evaluation_config(strategies)
-
+    # S32: load_strategies stays tolerant of mixed `evaluation` settings so a
+    # whole directory can be inspected/loaded. Running strategies with different
+    # settings in one YAMLSignalStrategy still fails closed in
+    # uniform_evaluation_config() (called from the strategy runtime before any
+    # evaluation).
     return strategies
 
 
@@ -228,7 +227,7 @@ def uniform_evaluation_config(strategies) -> EvaluationConfig:
     return EvaluationConfig(mode=mode, interval_seconds=interval)
 
 
-def _reject_duplicate_evaluation_keys(raw_yaml, data, *, source: str = "?") -> None:
+def reject_duplicate_evaluation_keys(raw_yaml, data, *, source: str = "?") -> None:
     """Reject duplicate/merge keys affecting the top-level `evaluation` mapping (S2).
 
     yaml.safe_load silently keeps the last duplicate key and resolves YAML merge
@@ -346,6 +345,10 @@ def _reject_duplicate_evaluation_keys(raw_yaml, data, *, source: str = "?") -> N
         _check_evaluation_mapping(value_node)
 
 
+# Backward-compatible private alias used by existing loader calls/tests.
+_reject_duplicate_evaluation_keys = reject_duplicate_evaluation_keys
+
+
 def _parse_evaluation_config(raw: object, strategy_name: str) -> EvaluationConfig:
     """Parse/validate the optional top-level `evaluation` YAML mapping (S2/S12)."""
     def _fail(msg: str):
@@ -362,10 +365,12 @@ def _parse_evaluation_config(raw: object, strategy_name: str) -> EvaluationConfi
             "permitidas: ['mode', 'interval_seconds']"
         )
     if "mode" not in raw:
-        _fail("requiere el campo mode ('bar_close' | 'interval')")
+        _fail("requiere el campo mode ('bar_close' | 'interval' | 'on_change')")
     mode = raw["mode"]
     if mode not in ("bar_close", "interval", "on_change"):
-        _fail(f"mode={mode!r} inválido; esperado 'bar_close' o 'interval'")
+        _fail(
+            f"mode={mode!r} inválido; esperado 'bar_close', 'interval' o 'on_change'"
+        )
     if mode == "bar_close":
         if "interval_seconds" in raw:
             _fail(
@@ -418,7 +423,7 @@ def _load_from_file(filepath: str) -> Strategy | None:
     if not data:
         return None
 
-    _reject_duplicate_evaluation_keys(raw_text, data, source=filepath)
+    reject_duplicate_evaluation_keys(raw_text, data, source=filepath)
     strategy = parse_strategy_dict(data, source=filepath)
     if strategy is None:
         return None

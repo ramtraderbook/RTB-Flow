@@ -355,11 +355,17 @@ class TestS12OnChangeYaml:
         with pytest.raises(StrategyValidationError, match=r"merge_key_on_change_probe.*evaluation.*merge"):
             load_loaded_strategy(str(path))
 
-    def test_mixed_on_change_and_other_evaluation_rejected(self, tmp_path):
+    def test_mixed_on_change_and_other_evaluation_rejected_when_run_together(self, tmp_path):
         _write_yaml(tmp_path, "mix_on_change_a", evaluation={"mode": "on_change"})
         _write_yaml(tmp_path, "mix_on_change_b", evaluation={"mode": "interval", "interval_seconds": 5})
+        # S32: a whole-directory load is tolerant of differing evaluation settings.
+        loaded = load_strategies(str(tmp_path))
+        assert set(loaded) == {"mix_on_change_a", "mix_on_change_b"}
+        # Running them together in one engine still fails with a clear error
+        # (the runtime resolves one shared configuration before any evaluation).
+        from backend_nautilus.signals.strategy_loader import uniform_evaluation_config
         with pytest.raises(ValueError) as excinfo:
-            load_strategies(str(tmp_path))
+            uniform_evaluation_config(loaded.values())
         msg = str(excinfo.value)
         assert "mix_on_change_a" in msg and "mix_on_change_b" in msg
         assert "on_change" in msg and "interval" in msg

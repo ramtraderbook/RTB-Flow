@@ -1078,6 +1078,17 @@ def _warn_data_dependent_unprovisioned(yaml_content: str) -> list[str]:
         return []
 
 
+def _reject_duplicate_evaluation_or_400(yaml_content: str, yaml_dict: Any, *, source: str = "manual") -> None:
+    """S29: reject raw YAML duplicates/merges around `evaluation` like the loader."""
+    from backend_nautilus.signals.strategy_loader import reject_duplicate_evaluation_keys
+    from backend_nautilus.signals.strategy_validator import StrategyValidationError
+
+    try:
+        reject_duplicate_evaluation_keys(yaml_content, yaml_dict, source=source)
+    except StrategyValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
     """Valida el YAML manual contra el catálogo antes de lanzar el backtest."""
     try:
@@ -1090,6 +1101,8 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
             status_code=400,
             detail="El YAML manual debe representar una sola estrategia (dict raíz).",
         )
+
+    _reject_duplicate_evaluation_or_400(yaml_content, yaml_dict)
 
     catalog = load_semantic_catalog()
     errors = validate_strategy_dict_with_catalog(
@@ -2501,6 +2514,18 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
             pre_screening = {"fail_parse", "fail_validate", "fail_provider", "skipped"}
             if any(item.get("iteration") == iteration and item.get("outcome") in pre_screening for item in iterations):
                 raise HTTPException(status_code=422, detail="La estrategia fue rechazada antes de Cribado y no puede guardarse en producción.")
+        # S29: reject duplicate/merge evaluation keys in the stored raw YAML
+        # before it can reach the production strategies directory.
+        _row_yaml = row.get("yaml_content") or ""
+        try:
+            _row_yaml_dict = yaml.safe_load(_row_yaml)
+        except yaml.YAMLError as exc:
+            raise HTTPException(status_code=422, detail=f"Estrategia con YAML inválido: {exc}") from exc
+        if isinstance(_row_yaml_dict, dict):
+            _reject_duplicate_evaluation_or_400(
+                _row_yaml, _row_yaml_dict,
+                source=str(row.get("strategy_name") or strategy_id),
+            )
         # REPLAY APPROVAL BLOCK: a fresh Replay whose metrics failed the
         # operator's own filters must not be saved as an approved strategy.
         # Rows without the key (everything stored before replay approval
@@ -2733,7 +2758,11 @@ def _replay_unvalidatable_indicators(yaml_content: str) -> list[str]:
         from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
         from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
-        strategy = parse_strategy_dict(yaml.safe_load(yaml_content), source="replay-preflight")
+        from backend_nautilus.signals.strategy_loader import reject_duplicate_evaluation_keys
+
+        document = yaml.safe_load(yaml_content)
+        reject_duplicate_evaluation_keys(yaml_content, document, source="replay-preflight")
+        strategy = parse_strategy_dict(document, source="replay-preflight")
         if strategy is None:
             return []
         plan = plan_for_strategies([strategy], mode="precise", planner_mode=PlannerMode.WARN)

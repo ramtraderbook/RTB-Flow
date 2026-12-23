@@ -623,12 +623,18 @@ class TestS6ScopeLimits:
         assert "maker_interval_probe" in combined
         assert "interval" in combined.lower()
 
-    def test_mixed_evaluation_settings_rejected_with_clear_error(self, tmp_path):
+    def test_mixed_evaluation_settings_rejected_when_run_together(self, tmp_path):
         _write_yaml(tmp_path, "mix_bar_close", evaluation=...)
         _write_yaml(tmp_path, "mix_interval",
                     evaluation={"mode": "interval", "interval_seconds": 5})
+        # S32: a whole-directory load is tolerant of differing evaluation settings.
+        loaded = load_strategies(str(tmp_path))
+        assert set(loaded) == {"mix_bar_close", "mix_interval"}
+        # Running them together in one engine still fails with a clear error
+        # (the runtime resolves one shared configuration before any evaluation).
+        from backend_nautilus.signals.strategy_loader import uniform_evaluation_config
         with pytest.raises(ValueError) as excinfo:
-            load_strategies(str(tmp_path))
+            uniform_evaluation_config(loaded.values())
         msg = str(excinfo.value)
         assert "mix_bar_close" in msg and "mix_interval" in msg
         assert "evaluation" in msg.lower() or "evaluación" in msg.lower()
@@ -998,6 +1004,47 @@ class TestS10EntryBarClipping:
     def test_post_entry_wick_still_drives_trailing_stop(self, tmp_path):
         trade = _run_s10_wick_engine(tmp_path, post_wick=True)
         assert trade["exit_reason"] == "trailing_stop"
+
+    @pytest.mark.parametrize("mode", ["interval", "on_change"])
+    def test_fill_at_bar_close_timestamp_is_clipped_in_intrabar_modes(self, tmp_path, mode):
+        """S30: a fill whose timestamp equals the bar close is clipped like any entry bar."""
+        from backend_nautilus.signals.limit_entry import LegacyEntryBar
+        evaluation = (
+            {"mode": "interval", "interval_seconds": 5}
+            if mode == "interval" else {"mode": "on_change"}
+        )
+        strat = _make_wired_strategy(
+            tmp_path, f"s30_{mode}", evaluation=evaluation,
+            extra={"exit_config": {"trailing": {"enabled": False}, "tp1_close_pct": 100}},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 68000.0)
+        bar_close_ns = (_BASE_MS + 300_000) * 1_000_000
+        strat._sim = None
+        strat._native_bracket_exits = True
+        strat._current_position = SimpleNamespace(direction="LONG", current_sl=67000.0)
+        strat._native_open_trade = {"limit_entry": False}
+        strat._legacy_limit_bar = LegacyEntryBar(
+            bar_close_ns, 68000.0, (68000.0, 68000.0, 68000.0),
+        )
+        strat._update_mtm_drawdown = lambda low, high: None
+        strat._accrue_funding = lambda bar: None
+        strat._check_liquidation = lambda low, high: None
+        strat._check_exit_at_price = lambda *a, **k: False
+        seen = {}
+        strat._recompute_bracket_trailing = (
+            lambda seg_high, seg_low, seg_close, ts_last: seen.update(
+                high=seg_high, low=seg_low, close=seg_close
+            )
+        )
+        bar = _make_5m_bar_ohlc(
+            bar_close_ns, open_=68000.0, high=68200.0, low=67500.0,
+            close=68000.0, ts_init_ns=bar_close_ns,
+            instrument=__import__(
+                "backend_nautilus.data.catalog_helpers", fromlist=["make_instrument"]
+            ).make_instrument(),
+        )
+        strat.on_bar(bar)
+        assert seen == {"high": 68000.0, "low": 68000.0, "close": 68000.0}
 
 
 class TestS2TopLevelAndMergeEvaluationKeys:
@@ -1400,8 +1447,8 @@ def test_interval_rejection_messages_preserve_07fa798c_text(tmp_path, monkeypatc
 
 def test_interval_loader_error_messages_preserve_07fa798c_text(tmp_path):
     cases = [
-        ({}, "evaluation requiere el campo mode ('bar_close' | 'interval')"),
-        ({"mode": "tick"}, "evaluation mode='tick' inválido; esperado 'bar_close' o 'interval'"),
+        ({}, "evaluation requiere el campo mode ('bar_close' | 'interval' | 'on_change')"),
+        ({"mode": "tick"}, "evaluation mode='tick' inválido; esperado 'bar_close', 'interval' o 'on_change'"),
         ({"mode": "interval"}, "evaluation con mode='interval' requiere interval_seconds (entero, divisor de 300)"),
         ({"mode": "interval", "interval_seconds": 0}, "evaluation interval_seconds=0 debe ser >= 1"),
         ({"mode": "interval", "interval_seconds": 7}, "evaluation interval_seconds=7 debe ser divisor de 300"),
@@ -2119,9 +2166,9 @@ def test_s26_cli_batch_no_next_trade_closes_end_of_data(
 def test_s26_cli_batch_target_reached_while_waiting_is_consistent(
     tmp_path, mode, direction,
 ):
-    # Target is reached before the stop in the same burst while protection is
-    # still waiting for an acceptable quote; the target must win. Later trades
-    # and outside quotes settle the TP limit once the stop is accepted.
+    # S28: touching a target is not a fill. While the stop is not accepted, a
+    # processed trade through the stop closes at market on the next trade as
+    # stop_loss, even when the target price was touched before in the burst.
     if direction == "LONG":
         specs = [
             (0, 50_000.0, "BUYER"),
@@ -2131,8 +2178,8 @@ def test_s26_cli_batch_target_reached_while_waiting_is_consistent(
             (1_000, 50_200.0, "SELLER"),
             (2_000, 51_150.0, "BUYER"),
         ]
-        expected_reason = "take_profit_1"
-        expected_price = 51_005.0
+        expected_reason = "stop_loss"
+        expected_price = 51_150.0
     else:
         specs = [
             (0, 51_000.0, "SELLER"),
@@ -2142,8 +2189,8 @@ def test_s26_cli_batch_target_reached_while_waiting_is_consistent(
             (1_000, 50_900.0, "BUYER"),
             (2_000, 49_850.0, "SELLER"),
         ]
-        expected_reason = "take_profit_1"
-        expected_price = 49_995.0
+        expected_reason = "stop_loss"
+        expected_price = 49_850.0
     name = f"s26_target_{mode}_{direction}"
     engine, strat, _instrument = _run_cli_batch_engine(
         tmp_path, name, mode=mode, direction=direction, specs=specs,

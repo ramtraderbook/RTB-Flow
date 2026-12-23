@@ -180,10 +180,14 @@ def recommend_wfo(brief):
 
 def _plan(data):
     import yaml
-    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+    from backend_nautilus.signals.strategy_loader import (
+        parse_strategy_dict,
+        reject_duplicate_evaluation_keys,
+    )
     from backend_nautilus.signals.strategy_validator import validate_and_normalize_strategy
     from backend_nautilus.backtest.actor_planner import plan_for_strategies
     document = yaml.safe_load(data)
+    reject_duplicate_evaluation_keys(data, document, source="preflight")
     strategy = parse_strategy_dict(document)
     if strategy is None:
         raise ValueError('empty strategy')

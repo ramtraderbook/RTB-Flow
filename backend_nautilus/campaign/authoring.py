@@ -690,6 +690,10 @@ def approve_parameters(
             document = library.yaml.safe_load(version['yaml_bytes'])
             if not isinstance(document, dict):
                 raise ValueError('invalid candidate YAML')
+            from backend_nautilus.signals.strategy_loader import reject_duplicate_evaluation_keys
+            reject_duplicate_evaluation_keys(
+                version['yaml_bytes'], document, source=str(strategy_id),
+            )
             validate_true_wfo(parsed['true_wfo'], parsed.get('optimization'), document)
         except (AttributeError, KeyError, TypeError, ValueError, library.yaml.YAMLError) as exc:
             raise InvalidApprovedParametersError(f'invalid true_wfo candidate YAML: {exc}') from exc
