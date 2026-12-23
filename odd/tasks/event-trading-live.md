@@ -32,6 +32,7 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - [x] T5c — S11 — writer — commit: `fix(signals): never skip a strategy silently for a missing price`
 - [x] T5 — S7 — writer — commit: `feat(live): deliver L2 snapshots to intrabar strategies in paper`
 - [x] T5d — S12, S13 — writer — commit: `fix(signals): keep the stop while resizing and report refused entries`
+- [ ] T5e — S7, S11 — writer — commit: `fix(live): receive the mark price and name every depth block`
 - [ ] T6 — S8 — Judgment Day
 - [ ] T7 — S9 — paper run and comparison — parent
 
@@ -57,3 +58,4 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - L14 (T5): all twelve depth actors in paper behind `--allow-screening-depth-live`; slowest raw actor 30 ms per snapshot at 2,000 levels per side. No real session with L2 yet.
 - L15 (Replay of 2026-12-15, valid order size, e58a5f7f): 57 decisions (42 LONG, 15 SHORT), all 57 on the exact millisecond of a trigger found by the independent counter; the other 56 triggers fall inside an open position or its cooldown, none is unexplained. Fills up to 0.5 s after the decision (next trade).
 - L16 (T5d): Binance has no amend for STOP_MARKET (algo orders), so the new stop is sent first and the old one is cancelled after its acceptance; refused entries are counted by reason. Maker bar-close with --native-brackets keeps the older cancel-first path (reported, not changed).
+- L17 (third real paper session, d94c1d40, first with L2, stopped after 22 min): 0 entries. `mark_price` stayed 0.0, so no bucketed snapshot was ever valid and every depth key stayed held, while the status said `state: ok` and `entry_block_reason: None`. Cause, checked against Binance with a probe: fstream.binance.com without a route (and /public) delivers depth but silently drops markPrice; /market delivers markPrice and not depth (`backend/config.py:129-170` already knows this). Second finding: once per minute, always at the same second, the depth queue lags 5 to 10 snapshots (0.5 to 1 s), so something blocks the event loop of the node for that long; trades and stops share that loop.
