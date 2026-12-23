@@ -1044,3 +1044,18 @@ verify-report), `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep" a
 | `openspec/specs/execution/spec.md` | Native Nautilus execution requirements |
 | `openspec/specs/fidelity/spec.md` | Determinism and wall-clock gate requirements |
 | `CLAUDE.md` — Fidelity section | The inviolable fidelity rule and its anti-patterns |
+
+
+## Paper live depth (T5/S7) is not promotion evidence
+
+For paper `interval`/`on_change` strategies, `--allow-screening-depth-live`
+extends to all twelve Module 3.2 depth actors, fed from the session public book
+(raw 100 ms + recorder-identical 1 s `$100` bucketed snapshots with mark price).
+The flag is an operator acknowledgment only: depth remains SCREENING-only and
+non-promotable, testnet/mainnet reject the eleven non-Layering actors even with
+the flag (existing Layering behavior outside paper unchanged), and gaps,
+reseed, disconnect/stale/REST failure and lag hold/clear keys and block entries
+until a valid book (`depth_feed` in snapshot/API). Paper results driven by
+depth still require a fresh Replay Nautilus and the normal promotion ladder;
+this feed does not provide VALIDATED evidence, live/replay parity proof or
+mainnet readiness.

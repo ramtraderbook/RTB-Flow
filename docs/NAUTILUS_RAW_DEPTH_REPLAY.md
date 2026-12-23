@@ -185,31 +185,127 @@ Run the test with `.venv-nautilus/Scripts/python.exe -B -m pytest -q
 backend_nautilus/tests/test_depth_strategy_replay_e2e.py` (one shell command).
 Scope and evidence: [test feature record](../odd/tasks/depth-strategy-replay-e2e.md).
 
-## Live restriction and existing Layering delivery
+## Live restriction, paper opt-in and existing Layering delivery
 
-The live CLI rejects all seven actors with exit **2**, before feed checks,
-node construction or trading. This includes required and optional references
-recognized by the dependency planner, on every live lane. The error begins
-`ERROR: replay-only depth actors cannot run live:` and names the actors.
-`--allow-screening-depth-live` remains **Layering-only** and cannot bypass this
-restriction. General feed coverage remains advisory unless
-`RTB_STRICT_LIVE_FEED_COVERAGE` enables its existing strict policy.
+For `evaluation.mode: interval` or `on_change`, all twelve depth actors can be
+required in **paper** behind the existing explicit flag
+`--allow-screening-depth-live` (extended from Layering-only). The launcher is
+fail-closed before any network or node work: without the flag it exits 2 with a
+message naming the required actors and the flag; on testnet (`--testnet`,
+`--testnet-exec`) and mainnet (`--real`/`--mainnet-exec`) the eleven
+non-Layering actors are rejected with exit 2 even with the flag. Existing
+`LayeringActor` behavior outside paper (paper/testnet/mainnet with the flag, and
+the old bar-close rejection paths) is unchanged. `bar_close` strategies keep
+their previous JSON/live behavior (the seven raw actors remain rejected with the
+old message; the missing depth feed for bar-close bucketed keys is not newly
+enabled). Depth remains **SCREENING-only, non-promotable and not VALIDATED**;
+the flag is an operator acknowledgment, never promotion evidence. No cache
+Cribado file is edited by this feed.
+
+### One live book, two products
+
+The paper session consumes the public book stream (`@depth@100ms` plus
+`@markPrice@1s`) via `LiveL2FeedThread` and its REST seed. On the node's owning
+event loop, `LiveDepthSession` delivers:
+
+1. the raw `RawL2Snapshot` at the 100 ms cadence to each required raw actor
+   (`Layering`, `Pulling`, `Spoofing`, `Flipping`, `LTHT`,
+   `PassiveAbsorption`, `PayMovement`, `Refreshing`); and
+2. once per exchange second (and on the first valid recovery sample), a
+   `BucketedDepthSnapshot` built from the SAME book with the recorder's exact
+   `$100` bucketing (`floor(price/100)*100`), shared bid/ask bucket population,
+   descending/ascending order, top-20 real buckets with zero-padding removed, and
+   the latest exchange mark price, for `DepthSnapshotActor`, `WallActor`,
+   `StackingActor` and `ExhaustionActor`.
+
+All actors for the snapshot run first, then the strategy's `on_data` runs on the
+same loop. No actor or strategy is called from the producer thread. A
+strategy with `on_change` therefore reacts to the snapshot itself without
+waiting for a trade, using the snapshot timestamp and the last already-processed
+trade price. In live intrabar paper the entry-freshness rule of T5b still
+applies: the real quote stream decides whether the venue book is fresh (a
+snapshot decision submits only when the last quote is not older than the
+decision and within the existing exchange-time bound; otherwise it is deferred
+until a fresh quote/trade event).
+
+### Gaps, failures, ordering and load
+
+A flagged raw snapshot (`gap`, `no_data`, `reseed`) is delivered to the raw
+actors and strategy, does not produce a bucketed product, clears the depth keys
+to `None` and holds the watched depth keys (in live paper one book invalidates
+both raw and bucketed keys). Disconnect, REST-failure and stale-stream states
+(15 s exchange-time staleness limit) do the same; entries are blocked while any
+depth key is held/unhealthy and the open position keeps its venue protection and
+exits. Recovery after a valid book publishes the actors' new values, releases
+the hold and compares against the pre-gap remembered values, so a change across
+the gap evaluates once and values cleared during the gap never count as a
+change. The state is exposed in the session snapshot and API session listing
+under `depth_feed` (`state`, `entry_block_reason`, `book_valid`, `feed_state`,
+`last_valid_ts_ms`, `mark_price`, `raw_snapshots`, `bucketed_snapshots`,
+`skipped_total`, `lagging`, `held_keys`, actor lists).
+
+Processing uses a bounded newest-book coalescing dispatcher: at most one
+pending payload is retained; newer snapshots replace it and increment
+`skipped_total` (reported in status). After the stated lag limit
+(`max_skips_before_hold`, default 3) or when a snapshot is superseded by a newer
+pending book, depth decisions are held (`depth_lag`) while actors still update to
+the newest book; the decision is never made on a late book, and the hold clears
+after a caught-up snapshot. Callback failure latches delivery off until session
+restart and invalidates depth keys to `None`. Measured on an offline synthetic
+full book (2,000 levels per side), median time per raw snapshot is about
+1.7–22 ms per actor (max ~30 ms for `SpoofingActor`) across all eight raw actors
+on the development machine — well under 100 ms; the load test records the
+measured medians.
+
+### Recording for later comparison (S9)
+
+No second heavy recorder is added. The Data program already runs
+`DepthL2RawRecorder` (raw L2 diffs + checkpoints, reconstructable at the 100 ms
+grid) and `DepthHFRecorder` (the recorder-identical 1 s bucketed snapshots with
+`mark_price`) for the same public market and period; together they cover both
+products the paper session saw and allow rebuilding the strategy inputs and the
+fresh Replay comparison. The existing session-scoped `LiveL2Recorder` side-car
+continues to capture this session's raw snapshots next to `LiveTradeRecorder`
+and `LiveFillRecorder`; it is not a substitute for the Data recorders for
+bucketed/mark-price reconstruction, and this change adds no additional heavy
+recorder.
+
+Example paper invocation and YAML conditions (one bucketed and one raw key):
+
+```bash
+.venv-nautilus/Scripts/python.exe scripts/run_live_nautilus.py \
+  --strategy depth_paper_probe --strategies-dir <your_strategies_dir> \
+  --allow-screening-depth-live --execution-mode nautilus_trade_fill \
+  --session-id depth-paper-probe-001
+```
+
+```yaml
+evaluation:
+  mode: on_change
+required_conditions:
+  - module: depth
+    indicator: layering_signal          # raw-L2 100 ms actor key
+    operator: "!="
+    value: "NONE"
+    description: raw-L2 layering
+  - module: depth
+    indicator: dom_mid_price            # bucketed 1 s recorder-style key
+    operator: ">"
+    value: 0
+    description: bucketed DOM mid price
+```
 
 For the already-existing Layering lane, the raw producer schedules callbacks
 through `TradingNode.get_event_loop()`. Normal delivery preserves snapshot
-identity, exchange timestamps and FIFO; it skips actors not running. At most
-32 callbacks can be pending. Overflow or actor callback failure latches delivery
-off and publishes `None` for Layering keys on the owning loop, logging
-`Raw-L2 actor delivery disabled until session restart:`. This does **not** stop
-the node, flatten positions, or change optional-condition policy. Recovery
-requires a new session; a feed watchdog reconnect alone does not clear the latch.
-A closed/unavailable loop rejects delivery without off-thread registry writes.
-
-Shutdown closes the dispatcher before producer/recorder teardown, suppressing
-pending callbacks. Capture stays producer-side and best-effort: a recorded
-snapshot does not prove actor consumption. Registry writes are not globally
-atomic; unrelated producers are unchanged. This routing is not empirical
-live/replay parity, YAML execution proof, PnL validation or promotion.
+identity, exchange timestamps and FIFO; it skips actors not running. For the
+paper depth path the coalescing dispatcher above replaces the old fixed
+max-pending overflow policy; the legacy `create_layering_dispatcher` remains
+unchanged for the existing Layering-only path and its own tests. Shutdown closes
+the dispatcher before producer/recorder teardown, suppressing pending callbacks.
+Capture stays producer-side and best-effort: a recorded snapshot does not prove
+actor consumption. Registry writes are not globally atomic; unrelated producers
+are unchanged. This routing is not empirical live/replay parity, YAML execution
+proof, PnL validation or promotion.
 
 T12/T9 verification status is tracked in
 [`odd/tasks/funding-depth-validation.md`](../odd/tasks/funding-depth-validation.md).

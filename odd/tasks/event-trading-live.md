@@ -28,7 +28,7 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - [x] T5a — S6, S26 — writer — commit: `fix(live): protect every filled slice of an intrabar entry`
 - [x] T5b — S6, S9 — writer — commit: `fix(live): act on what the first real paper session showed`
 - [x] T5c — S11 — writer — commit: `fix(signals): never skip a strategy silently for a missing price`
-- [ ] T5 — S7 — writer — commit: `feat(live): deliver L2 snapshots to intrabar strategies in paper`
+- [x] T5 — S7 — writer — commit: `feat(live): deliver L2 snapshots to intrabar strategies in paper`
 - [ ] T6 — S8 — Judgment Day
 - [ ] T7 — S9 — paper run and comparison — parent
 
@@ -51,3 +51,4 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - L11 (T5c): OHLCVActor is now planned in every unhashed lane; no default plan of the 31 repository strategies changes. Blocked runs warn and record the guard.
 - L12 (second real paper session, e23fb83f, 30 min, same strategy): 35 entries sent, 31 filled, 4 killed; 0 skipped quotes, 0 double fills; decision to submit 0 ms median (282 max); longest time without full stop cover 35 ms (audit script `results/event_paper/audit_paper.py`). After TP1 the stop is cancelled and sent again with the new size, which leaves a gap that a real venue would widen: Judgment Day must look at sending the new stop before cancelling the old one.
 - L13 (Replay of 2026-12-15 after T5c): the engine now accepts 765 of 765 trigger states in a probe, but the study YAML asks for 100 USDT, which rounds to about 90 and is under the venue minimum, so every entry was refused. The refusals are in the log only; metrics.json shows 0 signals and 0 trades without a reason. To fix together with Judgment Day findings: refused entries and their reason in the metrics.
+- L14 (T5): all twelve depth actors in paper behind `--allow-screening-depth-live`; slowest raw actor 30 ms per snapshot at 2,000 levels per side. No real session with L2 yet.

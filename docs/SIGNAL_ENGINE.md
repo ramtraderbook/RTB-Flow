@@ -466,3 +466,23 @@ Los 4 bugs de timestamp han sido corregidos. Todos los indicadores ahora aceptan
 | `price_levels.py` | `_current_period_start()` y `update()` usaban `datetime.now()` | `_current_period_start(period, now)` ahora recibe `now` como parámetro |
 
 **Patrón aplicado:** los métodos con fallback a `time.time()` funcionan en live sin cambio. En backtest, `module.py` pasa `self._last_trade_ts_s` (timestamp del exchange) hacia los sub-calculadores.
+
+
+## Paper live L2 snapshots (T5/S7)
+
+In live paper `on_change` strategies watching Module 3.2 depth keys receive the
+same kind of snapshot events as Replay, delivered on the node's event loop after
+every required depth actor processed that snapshot. One public book produces
+both the 100 ms raw snapshot for raw-L2 actors and a once-per-second `$100`
+bucketed snapshot (recorder bucketing/order/range/mark price) for the bucketed
+actors. `now_ms` is the snapshot exchange timestamp and the price is the last
+already-processed trade; no synthetic quote is invented live (the real quote
+stream still decides venue book freshness per T5b). Flagged snapshots
+(`gap`/`no_data`/`reseed`), disconnect, REST failure and stale stream hold/clear
+the depth keys in live paper (both raw and bucketed products share the book), do
+not trigger themselves, block entries until a valid book publishes, and keep
+exits/protection active; recovered values compare against pre-gap remembered
+values once. Feed lag coalesces to the newest snapshot, reports skipped counts
+and holds decisions while lagging; status is visible in `depth_feed` in the
+session snapshot/API. This is paper-only behind `--allow-screening-depth-live`,
+SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.

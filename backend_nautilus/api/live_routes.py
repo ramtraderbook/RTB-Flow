@@ -161,6 +161,7 @@ _SESSION_METADATA_KEYS = (
     "liquidity_assumption",
     "entries_killed",
     "limit_tif_entry",
+    "depth_feed",
 )
 
 

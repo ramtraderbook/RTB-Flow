@@ -566,7 +566,7 @@ entry evaluation moves inside the bar. Maker/limit paths are excluded.
 > `compare_entry_times()` does not expose an `execution_mode` parameter for
 > this reason — it is a correctness requirement, not a configurable knob.
 
-> Nautilus keeps its **27-actor canonical plan** (3.0/3.1/3.3). Up to **12 additive SCREENING-only depth actors** are selected by explicit published keys: DepthSnapshot/Wall/Stacking/Exhaustion plus raw-L2 Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement/Refreshing. They require fresh Replay Nautilus; Cribado rejects them before cache access. The seven replay-only actors have `partial` coverage and are **non-promotable**, not validated strategy PnL. The live CLI rejects them with exit 2 even with `--allow-screening-depth-live`, which remains Layering-only. `lthttf_*` is unsupported, not an alias for the 12 LTHT/STHT/channeling keys. No empirical live parity or native TradingNode startup is proved by these tests. Refreshing also has a private observation callback API, not live execution or an automatic launcher; see [its contract](NAUTILUS_REFRESHING_INTEGRATION.md). See [exact-price Replay scope](NAUTILUS_RAW_DEPTH_REPLAY.md), `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
+> Nautilus keeps its **27-actor canonical plan** (3.0/3.1/3.3). Up to **12 additive SCREENING-only depth actors** are selected by explicit published keys: DepthSnapshot/Wall/Stacking/Exhaustion plus raw-L2 Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement/Refreshing. They require fresh Replay Nautilus; Cribado rejects them before cache access. The seven replay-only actors have `partial` coverage and are **non-promotable**, not validated strategy PnL. For paper `evaluation.mode: interval`/`on_change` only, `--allow-screening-depth-live` extends to all twelve depth actors over the session's public book stream: raw actors get 100 ms `RawL2Snapshot` and the four bucketed actors get 1 s `BucketedDepthSnapshot` built from the same book with the recorder's $100 bucketing/range/order/mark price; actors run before the strategy on the owner loop, gaps/reseed/disconnect/stale/REST-failure clear/held keys and block entries until a valid book, and lag coalesces to the newest book with a reported skipped count (`depth_feed` in snapshot/API). Without the flag paper rejects the depth actors before network/node; testnet/mainnet reject the eleven non-Layering actors even with the flag, and existing Layering behavior outside paper is unchanged. `lthttf_*` is unsupported, not an alias for the 12 LTHT/STHT/channeling keys. No empirical live parity or native TradingNode startup is proved by these tests. Refreshing also has a private observation callback API, not live execution or an automatic launcher; see [its contract](NAUTILUS_REFRESHING_INTEGRATION.md). See [exact-price Replay scope](NAUTILUS_RAW_DEPTH_REPLAY.md), `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
 
 ---
 
@@ -2338,3 +2338,39 @@ follow-up A1 — appending `actor_planner.py` to `_compute_hash_for_backend_naut
 list — has now ALSO been applied (the Nautilus cache was empty, so the hash bump cost nothing). The
 latent gap is closed permanently and bit-exactly (the bump invalidates files, not indicator math).
 The next full rebuild therefore already includes `actor_planner.py` coverage out of the box.
+
+
+## Paper live depth (T5/S7) — opt-in, SCREENING-only
+
+`scripts/run_live_nautilus.py` extends `--allow-screening-depth-live` to all
+twelve Module 3.2 depth actors for paper `interval`/`on_change` strategies.
+The gate rejects before network or node creation: without the flag (clear
+message naming actors and flag); on `--testnet`/`--testnet-exec` and
+`--real`/`--mainnet-exec` the eleven non-Layering actors are rejected even with
+the flag (existing Layering behavior outside paper is unchanged). Depth stays
+SCREENING-only and non-promotable.
+
+The paper session uses one public book feed (`@depth@100ms` + `@markPrice@1s`
+and REST seed): raw actors receive the 100 ms snapshot; the four bucketed actors
+receive a once-per-exchange-second snapshot built from the same book with the
+recorder's exact `$100` bucketing, top-20 order/range and mark price (mid-bucket
+overlap preserved; no phantom padding). All depth actors run before the strategy
+on the node's event loop, so `on_change` reacts to the snapshot itself using the
+snapshot exchange timestamp and last processed trade price; live entries still
+require the T5b quote-stream freshness (quote not older than the decision,
+within 1 s event time), otherwise the entry defers to a fresh quote/trade event.
+Gaps/no_data/reseed, disconnect, REST failure and 15 s stale stream hold/clear
+depth keys to `None`, block entries, keep open-position protection/exits, and
+recover on a valid book (pre-gap values remembered; cleared values never compare
+as a change). A bounded newest-book dispatcher retains at most one pending
+payload, skips superseded snapshots (counted in `depth_feed.skipped_total`), holds
+depth decisions when lag exceeds the stated limit or the book is superseded, and
+latches off on callback failure. `depth_feed` is written into the session
+snapshot and API session listing. S9 recording needs no second heavy recorder:
+Data's `DepthL2RawRecorder` (raw diffs/checkpoints) and `DepthHFRecorder` (1 s
+bucketed + mark price) already cover the period; the existing session
+`LiveL2Recorder` remains a raw side-car.
+
+See [exact-price Replay scope](NAUTILUS_RAW_DEPTH_REPLAY.md) for the full
+command, sample raw+bucketed YAML conditions, status fields and measured
+per-snapshot actor timings.

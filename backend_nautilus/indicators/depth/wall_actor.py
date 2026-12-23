@@ -43,7 +43,7 @@ from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import DataType
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.data.depth_data import BucketedDepthSnapshot
+from backend_nautilus.data.depth_data import BucketedDepthSnapshot, record_depth_publication
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -274,6 +274,7 @@ class WallActor(Actor):
         }
         for key, value in aggregate.items():
             self._registry.set(key, value)
+        record_depth_publication(self._registry, "WallActor")
 
     @staticmethod
     def _wall_entry(w: WallInfo) -> dict[str, Any]:

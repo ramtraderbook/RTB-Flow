@@ -71,6 +71,10 @@ from backend_nautilus.data.depth_data import RawL2Snapshot
 logger = logging.getLogger(__name__)
 
 DIFF_STREAM_URL_TEMPLATE = "wss://fstream.binance.com/ws/{symbol}@depth@100ms"
+COMBINED_STREAM_URL_TEMPLATE = (
+    "wss://fstream.binance.com/stream?streams="
+    "{symbol}@depth@100ms/{symbol}@markPrice@1s"
+)
 SNAPSHOT_URL_TEMPLATE = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol_upper}&limit=1000"
 
 # Wall-clock I/O-scheduling constants ONLY (connection retry backoff /
@@ -286,6 +290,8 @@ def _parse_diff_message(raw: Any) -> Optional[dict]:
         data = json.loads(raw)
     except Exception:
         return None
+    if isinstance(data, dict) and "stream" in data and "data" in data:
+        data = data.get("data")
     if not isinstance(data, dict) or data.get("e") != "depthUpdate":
         return None
     try:
@@ -297,6 +303,26 @@ def _parse_diff_message(raw: Any) -> Optional[dict]:
             "bids": [(float(p), float(q)) for p, q in data.get("b", [])],
             "asks": [(float(p), float(q)) for p, q in data.get("a", [])],
         }
+    except Exception:
+        return None
+
+
+def _parse_mark_price_message(raw: Any) -> Optional[dict]:
+    """Parse one public markPrice@1s frame (raw or combined-stream envelope)."""
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(data, dict) and "stream" in data and "data" in data:
+        data = data.get("data")
+    if not isinstance(data, dict) or data.get("e") != "markPriceUpdate":
+        return None
+    try:
+        ts_ms = int(data.get("E", data.get("T", 0)))
+        price = float(data["p"])
+        if ts_ms <= 0 or not (price > 0.0 and price == price and price != float("inf")):
+            return None
+        return {"ts_ms": ts_ms, "price": price}
     except Exception:
         return None
 
@@ -318,10 +344,14 @@ class LiveL2FeedThread(threading.Thread):
         on_snapshot: Callable[[RawL2Snapshot], None],
         symbol: str = "btcusdt",
         testnet: bool = False,
+        on_status: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         super().__init__(daemon=True, name="LiveL2Feed")
         self._instrument_id = instrument_id
         self._on_snapshot = on_snapshot
+        self._on_status = on_status
+        self._mark_price: float = 0.0
+        self._mark_price_ts_ms: int = -1
         self._symbol = symbol.lower()
         # Futures depth WS/REST are read-only public market data — same
         # rationale `_OIPollerThread` documents (G17) for always hitting
@@ -335,6 +365,26 @@ class LiveL2FeedThread(threading.Thread):
         self._log = logging.getLogger("live.l2_feed")
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_buffer_drop_warn_wall: float = 0.0
+
+    @property
+    def mark_price(self) -> float:
+        return float(self._mark_price)
+
+    def _notify_status(self, kind: str, detail: str = "") -> None:
+        callback = self._on_status
+        if callback is None:
+            return
+        try:
+            callback(kind, detail)
+        except Exception as exc:
+            self._log.warning("LiveL2FeedThread: on_status callback error: %s", exc)
+
+    def _apply_mark_price_message(self, parsed: dict) -> None:
+        ts_ms = int(parsed["ts_ms"])
+        if ts_ms < self._mark_price_ts_ms:
+            return
+        self._mark_price_ts_ms = ts_ms
+        self._mark_price = float(parsed["price"])
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -379,7 +429,7 @@ class LiveL2FeedThread(threading.Thread):
             )
             return
 
-        diff_url = DIFF_STREAM_URL_TEMPLATE.format(symbol=self._symbol)
+        diff_url = COMBINED_STREAM_URL_TEMPLATE.format(symbol=self._symbol)
         reconnect_attempt = 0
         while not self._stop_event.is_set():
             # JD round2 fix W1: capture the session start so a disconnect
@@ -393,6 +443,7 @@ class LiveL2FeedThread(threading.Thread):
                 # session without raising) — not a failure, reset backoff.
                 reconnect_attempt = 0
             except Exception as exc:
+                self._notify_status("disconnected", f"{type(exc).__name__}: {exc}")
                 session_duration = _monotonic_now() - session_start
                 if session_duration >= RECONNECT_HEALTHY_SESSION_S:
                     # The session ran long enough to count as healthy —
@@ -414,6 +465,8 @@ class LiveL2FeedThread(threading.Thread):
                 # data path (see module docstring).
                 await asyncio.sleep(delay)
                 continue
+            if not self._stop_event.is_set():
+                self._notify_status("disconnected", "stream closed")
             self._reconstructor.reset()
             if self._stop_event.is_set():
                 return
@@ -437,11 +490,15 @@ class LiveL2FeedThread(threading.Thread):
         no_data_emitted_for_episode = False
         async with websockets_module.connect(diff_url, ping_interval=20, ping_timeout=20) as ws:
             self._log.info("LiveL2FeedThread connected: %s", diff_url)
+            self._notify_status("connected", "")
             async for raw in ws:
                 if self._stop_event.is_set():
                     return
                 msg = _parse_diff_message(raw)
                 if msg is None:
+                    mark = _parse_mark_price_message(raw)
+                    if mark is not None:
+                        self._apply_mark_price_message(mark)
                     continue
 
                 if not self._reconstructor.synced:
@@ -608,6 +665,7 @@ class LiveL2FeedThread(threading.Thread):
             data = await loop.run_in_executor(None, _do_fetch)
         except (urllib.error.URLError, Exception) as exc:
             self._log.warning("LiveL2FeedThread: REST depth snapshot fetch failed: %s", exc)
+            self._notify_status("rest_failure", f"{type(exc).__name__}: {exc}")
             return None
         try:
             last_update_id = int(data["lastUpdateId"])
@@ -615,5 +673,6 @@ class LiveL2FeedThread(threading.Thread):
             asks = {float(p): float(q) for p, q in data.get("asks", [])}
         except Exception as exc:
             self._log.warning("LiveL2FeedThread: malformed REST depth snapshot payload: %s", exc)
+            self._notify_status("rest_failure", f"malformed snapshot: {type(exc).__name__}")
             return None
         return last_update_id, bids, asks

@@ -1,0 +1,623 @@
+"""Live paper L2 depth delivery — STAGE-compatible, SCREENING-only.
+
+Paper-only opt-in behind ``--allow-screening-depth-live``.  One live book is
+turned into two products on the owner loop:
+
+* the 100 ms ``RawL2Snapshot`` for the eight exact-price raw actors, and
+* a 1 s ``BucketedDepthSnapshot`` built with the recorder's exact $100
+  bucketing, top-20 range/order and mark-price semantics for the four bucketed
+  actors.
+
+The session never evaluates orders itself.  It only calls depth actors and the
+strategy on the owner loop in deterministic order (all actors first, then the
+strategy) and exposes a health status used by the strategy guards, the live
+snapshot and the API listing.  Depth remains SCREENING-only, non-promotable and
+offline-testable (no network here).
+"""
+from __future__ import annotations
+
+import logging
+import math
+import threading
+from typing import Any, Mapping
+
+from backend_nautilus.data.depth_data import (
+    BucketedDepthSnapshot,
+    RawL2Snapshot,
+    depth_actor_publication_sequences,
+    depth_publication_checkpoint,
+)
+
+logger = logging.getLogger("live.depth")
+
+BUCKETED_DEPTH_ACTOR_NAMES: tuple[str, ...] = (
+    "DepthSnapshotActor", "WallActor", "StackingActor", "ExhaustionActor",
+)
+RAW_DEPTH_ACTOR_NAMES: tuple[str, ...] = (
+    "LayeringActor", "PullingActor", "SpoofingActor", "FlippingActor",
+    "LTHTActor", "PassiveAbsorptionActor", "PayMovementActor", "RefreshingActor",
+)
+ALL_DEPTH_ACTOR_NAMES: tuple[str, ...] = (
+    *BUCKETED_DEPTH_ACTOR_NAMES, *RAW_DEPTH_ACTOR_NAMES,
+)
+
+# Exact keys each actor may publish (used to clear held keys to None on an
+# invalid/disconnected book without touching unrelated producers).
+ACTOR_KEYS: dict[str, tuple[str, ...]] = {
+    "DepthSnapshotActor": (
+        "dom_levels", "dom_bid_total", "dom_ask_total", "dom_ratio",
+        "dom_imbalance_pct", "dom_pressure", "dom_mid_price", "dom_best_ask",
+        "dom_best_bid", "dom_spread", "dom_spread_ticks",
+    ),
+    "WallActor": (
+        "bid_walls", "ask_walls", "bid_wall_count", "ask_wall_count",
+        "bid_wall_near_price", "ask_wall_near_price", "nearest_bid_wall",
+        "nearest_ask_wall", "wall_dominant", "thick_wall_bid", "thick_wall_ask",
+        "wall_total_bid_qty", "wall_total_ask_qty",
+    ),
+    "StackingActor": (
+        "stacking_bid_volume_5m", "stacking_ask_volume_5m",
+        "stacking_bid_count_5m", "stacking_ask_count_5m", "stacking_dominant",
+        "stacking_significant_last", "stacking_near_price", "stacking_zones",
+        "stacking_direction_signal", "sat_on_bid", "sat_on_offer",
+        "refreshing_levels", "refreshing_active", "refreshing_side",
+    ),
+    "ExhaustionActor": (
+        "exhaustion_above", "exhaustion_below", "exhaustion_above_zones",
+        "exhaustion_below_zones", "exhaustion_nearest_above",
+        "exhaustion_nearest_below", "exhaustion_signal",
+    ),
+    "LayeringActor": (
+        "layering_static_bid", "layering_static_ask",
+        "layering_static_bid_levels", "layering_static_ask_levels",
+        "layering_static_bid_qty", "layering_static_ask_qty",
+        "layering_dynamic_active", "layering_dynamic_side",
+        "layering_dynamic_direction", "layering_dynamic_moves", "layering_signal",
+    ),
+    "PullingActor": (
+        "pulling_bid_volume_5m", "pulling_ask_volume_5m", "pulling_bid_count_5m",
+        "pulling_ask_count_5m", "pulling_dominant", "pulling_significant_last",
+        "pulling_near_price", "pulling_zones", "pulling_direction_signal",
+    ),
+    "SpoofingActor": (
+        "spoofing_detected", "spoofing_last", "spoofing_count_5m",
+        "spoofing_bid_count_5m", "spoofing_ask_count_5m", "spoofing_direction",
+        "spoofing_zones", "spoofing_recent",
+    ),
+    "FlippingActor": (
+        "flipping_detected", "flipping_last", "flipping_count_30m",
+        "flipping_to_support_count", "flipping_to_resistance_count",
+        "flipping_direction", "flipping_zones",
+    ),
+    "LTHTActor": (
+        "ltht_bid_levels", "ltht_ask_levels", "stht_bid_levels", "stht_ask_levels",
+        "ltht_count_bid", "ltht_count_ask", "ltht_nearest_bid", "ltht_nearest_ask",
+        "channeling_active", "channeling_high", "channeling_low", "channeling_range",
+    ),
+    "PassiveAbsorptionActor": (
+        "passive_absorption_active", "passive_absorption_levels",
+        "passive_absorption_volume_bid", "passive_absorption_volume_ask",
+        "passive_absorption_direction",
+    ),
+    "PayMovementActor": (
+        "pay_up_detected", "pay_up_last", "pay_up_count_5m",
+        "pay_down_detected", "pay_down_last", "pay_down_count_5m",
+        "pay_movement_direction",
+    ),
+    "RefreshingActor": (
+        "refreshing_levels", "refreshing_active", "refreshing_side",
+    ),
+}
+
+# Stated freshness limit on the exchange-event-time clock.
+DEPTH_STALE_MS = 15_000
+
+
+def required_depth_actors(loaded_strategy: Any) -> tuple[str, ...]:
+    """Return ordered depth actor names required by the loaded strategy(s)."""
+    from backend_nautilus.backtest.actor_planner import DEPTH_ACTORS
+    from backend_nautilus.signals.planning import plan_with_indicator_operands
+
+    if hasattr(loaded_strategy, "strategies"):
+        strategies = list(loaded_strategy.strategies.values())
+    elif isinstance(loaded_strategy, Mapping):
+        strategies = list(loaded_strategy.values())
+    else:
+        strategies = list(loaded_strategy)
+    if not strategies:
+        return ()
+    plan = plan_with_indicator_operands(strategies, mode="precise")
+    return tuple(actor for actor in plan.actors if actor in DEPTH_ACTORS)
+
+
+def build_live_depth_actors(
+    names: Any, registry: Any, instrument_id: Any,
+) -> dict[str, Any]:
+    """Instantiate only the requested depth actors, in canonical order."""
+    requested = set(names)
+    from backend_nautilus.indicators.depth.depth_actor import DepthSnapshotActor
+    from backend_nautilus.indicators.depth.exhaustion_actor import ExhaustionActor
+    from backend_nautilus.indicators.depth.flipping_actor import FlippingActor
+    from backend_nautilus.indicators.depth.layering_actor import LayeringActor
+    from backend_nautilus.indicators.depth.ltht_actor import LTHTActor
+    from backend_nautilus.indicators.depth.passive_absorption_actor import PassiveAbsorptionActor
+    from backend_nautilus.indicators.depth.pay_movement_actor import PayMovementActor
+    from backend_nautilus.indicators.depth.pulling_actor import PullingActor
+    from backend_nautilus.indicators.depth.refreshing_actor import RefreshingActor
+    from backend_nautilus.indicators.depth.spoofing_actor import SpoofingActor
+    from backend_nautilus.indicators.depth.stacking_actor import StackingActor
+    from backend_nautilus.indicators.depth.wall_actor import WallActor
+
+    refreshing_wanted = "RefreshingActor" in requested
+    out: dict[str, Any] = {}
+    if "LayeringActor" in requested:
+        out["LayeringActor"] = LayeringActor(registry=registry, instrument_id=instrument_id)
+    if "PullingActor" in requested:
+        out["PullingActor"] = PullingActor(registry=registry, instrument_id=instrument_id)
+    if "SpoofingActor" in requested:
+        out["SpoofingActor"] = SpoofingActor(registry=registry, instrument_id=instrument_id)
+    if "FlippingActor" in requested:
+        out["FlippingActor"] = FlippingActor(registry=registry, instrument_id=instrument_id)
+    if "LTHTActor" in requested:
+        out["LTHTActor"] = LTHTActor(registry=registry, instrument_id=instrument_id)
+    if "PassiveAbsorptionActor" in requested:
+        out["PassiveAbsorptionActor"] = PassiveAbsorptionActor(
+            registry=registry, instrument_id=instrument_id,
+        )
+    if "PayMovementActor" in requested:
+        out["PayMovementActor"] = PayMovementActor(
+            registry=registry, instrument_id=instrument_id,
+        )
+    if "RefreshingActor" in requested:
+        out["RefreshingActor"] = RefreshingActor(
+            registry=registry, instrument_id=instrument_id,
+        )
+    if "DepthSnapshotActor" in requested:
+        out["DepthSnapshotActor"] = DepthSnapshotActor(
+            registry=registry, instrument_id=instrument_id,
+        )
+    if "WallActor" in requested:
+        out["WallActor"] = WallActor(registry=registry, instrument_id=instrument_id)
+    if "StackingActor" in requested:
+        out["StackingActor"] = StackingActor(
+            registry=registry, instrument_id=instrument_id,
+            publish_unavailable_refreshing=not refreshing_wanted,
+        )
+    if "ExhaustionActor" in requested:
+        out["ExhaustionActor"] = ExhaustionActor(
+            registry=registry, instrument_id=instrument_id,
+        )
+    ordered_names = [n for n in (*RAW_DEPTH_ACTOR_NAMES, *BUCKETED_DEPTH_ACTOR_NAMES) if n in out]
+    return {name: out[name] for name in ordered_names}
+
+
+def _as_positive_book(prices: Any, qtys: Any) -> dict[float, float]:
+    book: dict[float, float] = {}
+    for price, qty in zip(prices, qtys):
+        if price is None or qty is None:
+            continue
+        p, q = float(price), float(qty)
+        if not (math.isfinite(p) and math.isfinite(q)) or p <= 0.0 or q <= 0.0:
+            continue
+        book[p] = book.get(p, 0.0) + q
+    return book
+
+
+def bucket_live_book(
+    raw: RawL2Snapshot, mark_price: float, instrument_id: Any,
+) -> BucketedDepthSnapshot:
+    """Build the recorder-identical $100 bucketed product from one raw book.
+
+    Matches ``DOMProcessor._build_levels`` + ``DepthHFRecorder._capture_snapshot``:
+    all raw levels are bucketed by ``floor(price / 100) * 100`` (both sides
+    share buckets), buckets are sorted descending, then the recorder keeps up to
+    20 bid buckets with bid_qty > 0 (descending) and 20 ask buckets with
+    ask_qty > 0 (ascending), without padding or phantom buckets.
+    """
+    bids = _as_positive_book(raw.bid_prices, raw.bid_qtys)
+    asks = _as_positive_book(raw.ask_prices, raw.ask_qtys)
+    grouped: dict[float, dict[str, float]] = {}
+    for price, qty in bids.items():
+        key = math.floor(price / 100.0) * 100.0
+        entry = grouped.setdefault(key, {"bid_qty": 0.0, "ask_qty": 0.0})
+        entry["bid_qty"] += qty
+    for price, qty in asks.items():
+        key = math.floor(price / 100.0) * 100.0
+        entry = grouped.setdefault(key, {"bid_qty": 0.0, "ask_qty": 0.0})
+        entry["ask_qty"] += qty
+    levels = [
+        {"price": key, "bid_qty": value["bid_qty"], "ask_qty": value["ask_qty"]}
+        for key, value in sorted(grouped.items(), reverse=True)
+    ]
+    bid_levels = sorted(
+        [(lvl["price"], lvl["bid_qty"]) for lvl in levels if lvl["bid_qty"] > 0.0],
+        key=lambda item: item[0], reverse=True,
+    )[:20]
+    ask_levels = sorted(
+        [(lvl["price"], lvl["ask_qty"]) for lvl in levels if lvl["ask_qty"] > 0.0],
+        key=lambda item: item[0],
+    )[:20]
+    mark = float(mark_price) if mark_price is not None else 0.0
+    if not math.isfinite(mark):
+        mark = 0.0
+    return BucketedDepthSnapshot(
+        instrument_id=instrument_id,
+        bid_prices=[p for p, _ in bid_levels],
+        bid_qtys=[q for _, q in bid_levels],
+        ask_prices=[p for p, _ in ask_levels],
+        ask_qtys=[q for _, q in ask_levels],
+        mark_price=mark,
+        ts_event=raw.ts_event,
+        ts_init=raw.ts_event,
+    )
+
+
+class LiveDepthSession:
+    """Owner-loop coordinator for live paper depth actors and the strategy."""
+
+    def __init__(
+        self,
+        *,
+        instrument_id: Any,
+        registry: Any,
+        raw_actors: Mapping[str, Any] | None = None,
+        bucketed_actors: Mapping[str, Any] | None = None,
+        strategy: Any = None,
+        stale_ms: int = DEPTH_STALE_MS,
+    ) -> None:
+        self.instrument_id = instrument_id
+        self.registry = registry
+        self.raw_actors = dict(raw_actors or {})
+        self.bucketed_actors = dict(bucketed_actors or {})
+        self.strategy = strategy
+        self.stale_ms = int(stale_ms)
+        self._lock = threading.RLock()
+        self._block_reason: str | None = "depth_no_data"
+        self._feed_state = "connecting"
+        self._state = "no_data"
+        self._invalid = True
+        self._last_valid_ts_ms: int | None = None
+        self._last_snapshot_ts_ms: int | None = None
+        self._last_second: int | None = None
+        self._mark_price = 0.0
+        self._raw_snapshots = 0
+        self._bucketed_snapshots = 0
+        self._gap_snapshots = 0
+        self._recovery_events = 0
+        self._recovery_checkpoint: int | None = None
+        self._last_flag: str | None = None
+        self._dispatcher_stats: dict[str, Any] = {}
+        self._dispatcher: Any = None
+        self._held_keys: list[str] = []
+        self._logged_lagging = False
+        self._next_skip_log = 10
+        if strategy is not None:
+            try:
+                cfg = getattr(strategy, "_config", None)
+                if cfg is not None:
+                    cfg.depth_active = True
+            except Exception:
+                pass
+            try:
+                strategy._live_depth_session = self
+                strategy._live_depth_status_provider = self.status
+            except Exception:
+                pass
+
+    # ── public lifecycle hooks ───────────────────────────────────────────────
+
+    def attach_dispatcher(self, dispatcher: Any) -> None:
+        self._dispatcher = dispatcher
+
+    def _strategy_hold(self) -> None:
+        holder = getattr(self.strategy, "hold_live_depth_keys", None)
+        if callable(holder):
+            try:
+                holder()
+            except Exception:
+                logger.exception("LiveDepthSession: strategy hold failed")
+        holds = getattr(self.strategy, "_on_change_depth_holds", None) or {}
+        self._held_keys = sorted(holds.keys())
+
+    def _clear_actor_keys(self) -> None:
+        names = (*self.raw_actors.keys(), *self.bucketed_actors.keys())
+        for name in names:
+            for key in ACTOR_KEYS.get(name, ()):
+                if key in ("refreshing_levels", "refreshing_active", "refreshing_side") \
+                        and name == "StackingActor" and "RefreshingActor" in self.raw_actors:
+                    continue
+                self.registry.set(key, None)
+
+    def _block(self, reason: str, *, clear_keys: bool, state: str | None = None) -> None:
+        with self._lock:
+            self._block_reason = reason
+            self._invalid = True
+            self._state = state or reason.removeprefix("depth_")
+            if clear_keys:
+                self._clear_actor_keys()
+            self._strategy_hold()
+
+    def on_feed_state(self, kind: str, detail: str = "") -> None:
+        """Feed-thread status callback (must run on the owner loop)."""
+        with self._lock:
+            if kind in ("disconnected", "rest_failure", "failure"):
+                self._feed_state = kind
+                reason = f"depth_{kind}"
+                self._block_reason = reason
+                self._invalid = True
+                self._state = kind
+                self._recovery_checkpoint = depth_publication_checkpoint(self.registry)
+                self._clear_actor_keys()
+                self._strategy_hold()
+            elif kind == "connected":
+                self._feed_state = "connected"
+            elif kind == "lag_cleared":
+                logger.info("Live depth caught up — depth decisions released (state ok)")
+                if self._block_reason == "depth_lag":
+                    self._block_reason = None
+                    self._invalid = False
+                    self._state = "ok"
+            else:
+                # Unknown status is retained for visibility, never clears a hold.
+                self._dispatcher_stats["last_feed_detail"] = f"{kind}: {detail}"
+
+    def entry_block_reason(self, now_ms: float) -> str | None:
+        """Entry guard on the exchange-event-time clock (owner loop)."""
+        with self._lock:
+            if self._block_reason is not None:
+                return self._block_reason
+            if self._last_valid_ts_ms is None:
+                return "depth_no_data"
+            try:
+                if float(now_ms) - float(self._last_valid_ts_ms) > self.stale_ms:
+                    self._block_reason = "depth_stale"
+                    self._invalid = True
+                    self._state = "stale"
+                    self._recovery_checkpoint = depth_publication_checkpoint(self.registry)
+                    self._clear_actor_keys()
+                    self._strategy_hold()
+                    return "depth_stale"
+            except (TypeError, ValueError):
+                return "depth_stale"
+            return None
+
+    # ── snapshot processing (owner loop only) ────────────────────────────────
+
+    def process_snapshot(
+        self,
+        raw_snapshot: Any,
+        mark_price: float = 0.0,
+        *,
+        lagging: bool = False,
+        superseded: Any = None,
+        stats: Mapping[str, Any] | None = None,
+    ) -> None:
+        if not isinstance(raw_snapshot, RawL2Snapshot):
+            return
+        with self._lock:
+            self._raw_snapshots += 1
+            self._last_snapshot_ts_ms = int(raw_snapshot.ts_event // 1_000_000)
+            try:
+                mark = float(mark_price)
+                if math.isfinite(mark) and mark >= 0.0:
+                    self._mark_price = mark
+            except (TypeError, ValueError):
+                pass
+            if stats is not None:
+                self._dispatcher_stats = dict(stats)
+                self._report_lag(dict(stats))
+
+        flagged = bool(raw_snapshot.gap or raw_snapshot.no_data or raw_snapshot.reseed)
+        if flagged:
+            flag = "gap" if raw_snapshot.gap else "reseed" if raw_snapshot.reseed else "no_data"
+            reason = f"depth_{flag}"
+            with self._lock:
+                self._gap_snapshots += 1
+                self._last_flag = flag
+                self._block_reason = reason
+                self._invalid = True
+                self._state = flag
+                self._last_second = None
+                self._recovery_checkpoint = depth_publication_checkpoint(self.registry)
+            self._strategy_hold()
+            for actor in self.raw_actors.values():
+                actor.on_data(raw_snapshot)
+            # Bucketed product is not produced from a suspect book.
+            with self._lock:
+                self._clear_actor_keys()
+                self._strategy_hold()
+            self._deliver_strategy(raw_snapshot)
+            return
+
+        ts_ms = int(raw_snapshot.ts_event // 1_000_000)
+        second = ts_ms // 1000
+        with self._lock:
+            recovery = self._invalid or self._block_reason is not None
+            emit_bucketed = recovery or self._last_second != second
+            self._feed_state = "connected"
+            self._last_flag = None
+        bucketed = None
+        for actor in self.raw_actors.values():
+            actor.on_data(raw_snapshot)
+        if emit_bucketed:
+            bucketed = bucket_live_book(raw_snapshot, self._mark_price, self.instrument_id)
+            for actor in self.bucketed_actors.values():
+                actor.on_data(bucketed)
+            with self._lock:
+                self._bucketed_snapshots += 1
+                self._last_second = second
+        else:
+            with self._lock:
+                self._last_second = self._last_second if self._last_second is not None else second
+
+        publication_pending = False
+        with self._lock:
+            checkpoint = self._recovery_checkpoint
+            if checkpoint is not None:
+                sequences = depth_actor_publication_sequences(self.registry)
+                actor_names = (*self.raw_actors.keys(), *self.bucketed_actors.keys())
+                publication_pending = any(
+                    sequences.get(name, 0) <= checkpoint for name in actor_names
+                )
+                if not publication_pending:
+                    self._recovery_checkpoint = None
+            if not publication_pending:
+                self._last_valid_ts_ms = ts_ms
+                self._invalid = False
+                if recovery:
+                    self._recovery_events += 1
+            else:
+                self._recovery_checkpoint = checkpoint
+                self._block_reason = "depth_publication"
+                self._invalid = True
+                self._state = "recovery"
+                self._strategy_hold()
+            if stats is not None:
+                self._dispatcher_stats = dict(stats)
+                self._report_lag(dict(stats))
+
+        # A snapshot superseded by a newer pending book, or processing beyond
+        # the stated lag limit, updates actor state but holds the decision.
+        hold_decision = bool(lagging)
+        if callable(superseded):
+            try:
+                hold_decision = hold_decision or bool(superseded())
+            except Exception:
+                pass
+        if hold_decision:
+            with self._lock:
+                self._block_reason = "depth_lag"
+                self._invalid = True
+                self._state = "lag"
+            self._strategy_hold()
+            return
+
+        if publication_pending:
+            # Let on_change update remembered values/holds for the actors that
+            # did publish; the guard still blocks any decision until all have
+            # published from a valid book.
+            self._deliver_strategy(raw_snapshot)
+            if bucketed is not None:
+                self._deliver_strategy(bucketed)
+            return
+
+        with self._lock:
+            self._block_reason = None
+            self._invalid = False
+            self._state = "ok"
+            self._feed_state = "connected"
+        self._deliver_strategy(raw_snapshot)
+        if bucketed is not None:
+            self._deliver_strategy(bucketed)
+
+    def _report_lag(self, stats: dict[str, Any]) -> None:
+        skipped = int(stats.get("skipped_total", 0) or 0)
+        lagging = bool(stats.get("lagging", False))
+        if lagging and not self._logged_lagging:
+            logger.warning(
+                "Live depth processing lag: skipping to newest book "
+                "(skipped_total=%d, processed=%s) — holding depth decisions",
+                skipped, stats.get("processed"),
+            )
+        elif skipped >= self._next_skip_log:
+            logger.warning(
+                "Live depth skipped %d older snapshot(s) to newest "
+                "(lagging=%s, processed=%s)",
+                skipped, lagging, stats.get("processed"),
+            )
+            self._next_skip_log = skipped + 10
+        if self._logged_lagging and not lagging:
+            logger.info(
+                "Live depth caught up after %d skipped snapshot(s)", skipped,
+            )
+        self._logged_lagging = lagging
+
+    def _deliver_strategy(self, snapshot: Any) -> None:
+        strategy = self.strategy
+        if strategy is None:
+            return
+        callback = getattr(strategy, "on_data", None)
+        if callable(callback):
+            callback(snapshot)
+
+    # ── status ───────────────────────────────────────────────────────────────
+
+    def status(self, now_ms: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            last_valid = self._last_valid_ts_ms
+            stale = False
+            if now_ms is not None and last_valid is not None:
+                try:
+                    stale = float(now_ms) - float(last_valid) > self.stale_ms
+                except (TypeError, ValueError):
+                    stale = True
+            state = self._state
+            if state == "ok" and stale:
+                state = "stale"
+            book_valid = bool(
+                not self._invalid
+                and self._block_reason is None
+                and last_valid is not None
+                and not stale
+            )
+            out = {
+                "state": state,
+                "entry_block_reason": self._block_reason or ("depth_stale" if stale else None),
+                "book_valid": book_valid,
+                "feed_state": self._feed_state,
+                "last_flag": self._last_flag,
+                "last_snapshot_ts_ms": self._last_snapshot_ts_ms,
+                "last_valid_ts_ms": last_valid,
+                "mark_price": self._mark_price,
+                "raw_snapshots": self._raw_snapshots,
+                "bucketed_snapshots": self._bucketed_snapshots,
+                "gap_snapshots": self._gap_snapshots,
+                "recovery_events": self._recovery_events,
+                "held_keys": list(self._held_keys),
+                "raw_actors": list(self.raw_actors),
+                "bucketed_actors": list(self.bucketed_actors),
+                "stale": stale,
+            }
+            out.update(self._dispatcher_stats)
+            dispatcher = self._dispatcher
+            stats_fn = getattr(dispatcher, "stats", None)
+            if callable(stats_fn):
+                try:
+                    live = stats_fn()
+                    for key in (
+                        "processed", "skipped_total", "consecutive_skips",
+                        "pending", "lagging", "closed", "failure",
+                    ):
+                        if key in live:
+                            out["skipped_total" if key == "skipped_total" else key] = live[key]
+                except Exception:
+                    pass
+            return out
+
+
+def attach_live_depth_session(
+    strategy: Any,
+    *,
+    instrument_id: Any = None,
+    registry: Any = None,
+    raw_actors: Mapping[str, Any] | None = None,
+    bucketed_actors: Mapping[str, Any] | None = None,
+) -> LiveDepthSession:
+    """Create and attach a LiveDepthSession to an existing strategy."""
+    if registry is None:
+        registry = getattr(getattr(strategy, "_config", None), "registry", None)
+    if instrument_id is None:
+        instrument_id = getattr(strategy, "_instrument_id", None)
+    session = LiveDepthSession(
+        instrument_id=instrument_id,
+        registry=registry,
+        raw_actors=raw_actors,
+        bucketed_actors=bucketed_actors,
+        strategy=strategy,
+    )
+    try:
+        strategy._live_depth_session = session
+        strategy._live_depth_status_provider = session.status
+    except Exception:
+        pass
+    return session

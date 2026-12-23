@@ -785,12 +785,15 @@ NOTE: Must be run with .venv-nautilus Python:
     parser.add_argument(
         "--allow-screening-depth-live", action="store_true", dest="allow_screening_depth_live",
         help=(
-            "Acknowledge the existing LayeringActor SCREENING-only live override "
-            "(paper/testnet-exec/mainnet-exec). Default refuses startup; override "
-            "is loudly logged and does not certify fidelity or promotion. "
-            "LayeringActor ONLY: Pulling, "
-            "Spoofing, Flipping and LTHT remain replay-only and exit 2 on live startup. "
-            "PassiveAbsorption, PayMovement and Refreshing are also replay-only; no override applies."
+            "Acknowledge the SCREENING-only depth override. In paper, extends "
+            "LayeringActor to all twelve depth actors (DOM, walls, stacking, "
+            "exhaustion and the eight raw-L2 actors) for interval/on_change "
+            "strategies, fed in-process from the public book stream: raw actors "
+            "on 100 ms snapshots and bucketed actors on 1 s recorder-identical "
+            "$100 snapshots. Testnet/mainnet reject the eleven non-Layering "
+            "actors even with this flag; existing paper/testnet/mainnet "
+            "LayeringActor behavior behind the flag is unchanged. Loudly logged; "
+            "never certifies fidelity or promotion."
         ),
     )
     parser.add_argument(
@@ -1093,9 +1096,15 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded
 
 
 def _reject_replay_only_depth_live(loaded_strategy: Any) -> None:
-    """Rechaza los nuevos actores raw antes de cualquier activación live."""
+    """Rechaza los actores raw en bar_close; intrabar lo decide _reject_intrabar_depth_lane_live."""
+    from backend_nautilus.live.live_scope import requires_intrabar_native_brackets
     from backend_nautilus.signals.planning import plan_with_indicator_operands
 
+    if requires_intrabar_native_brackets(loaded_strategy):
+        # Intrabar/on-change depth is the T5 paper extension; the lane gate
+        # below owns its exact paper/flag/testnet/mainnet policy.
+        plan = plan_with_indicator_operands(list(loaded_strategy.strategies.values()), mode="precise")
+        return
     plan = plan_with_indicator_operands(list(loaded_strategy.strategies.values()), mode="precise")
     blocked = sorted(set(plan.actors) & {
         "PullingActor", "SpoofingActor", "FlippingActor", "LTHTActor",
@@ -1115,6 +1124,66 @@ def _reject_replay_only_depth_live(loaded_strategy: Any) -> None:
             file=sys.stderr,
         )
         sys.exit(2)
+
+
+def _required_depth_actors_live(loaded_strategy: Any) -> tuple[str, ...]:
+    """Ordered depth actors required by the loaded strategy (shared planning)."""
+    from backend_nautilus.backtest.actor_planner import DEPTH_ACTORS
+    from backend_nautilus.signals.planning import plan_with_indicator_operands
+
+    strategies = list(getattr(loaded_strategy, "strategies", {}).values())
+    if not strategies:
+        return ()
+    plan = plan_with_indicator_operands(strategies, mode="precise")
+    return tuple(actor for actor in plan.actors if actor in DEPTH_ACTORS)
+
+
+def _reject_intrabar_depth_lane_live(loaded_strategy: Any, args: Any) -> None:
+    """Paper-only all-twelve depth gate, before network or node creation."""
+    from backend_nautilus.live.live_scope import requires_intrabar_native_brackets
+
+    if not requires_intrabar_native_brackets(loaded_strategy):
+        return
+    names = _required_depth_actors_live(loaded_strategy)
+    if not names:
+        return
+    actors = ", ".join(names)
+    allow = bool(getattr(args, "allow_screening_depth_live", False))
+    log = logging.getLogger("live.feed_coverage")
+    if not allow:
+        print(
+            f"ERROR: depth actors require --allow-screening-depth-live in a paper "
+            f"session (interval/on_change): {actors}. Depth remains SCREENING-only "
+            "and non-promotable; without the flag the launcher refuses before "
+            "network or node creation.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    non_paper = bool(
+        getattr(args, "testnet", False)
+        or getattr(args, "testnet_exec", False)
+        or getattr(args, "mainnet_exec", False)
+    )
+    if non_paper:
+        not_allowed = [name for name in names if name != "LayeringActor"]
+        if not_allowed:
+            print(
+                f"ERROR: paper-only depth actors cannot run on testnet/mainnet: "
+                f"{', '.join(not_allowed)}. The live paper depth extension is "
+                "paper only; --allow-screening-depth-live does not authorize "
+                "these actors on testnet or mainnet.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        # Layering-only outside paper keeps its existing gate/behavior.
+        return
+    log.warning(
+        "[gate] SCREENING-TIER DEPTH OVERRIDE ACTIVE (--allow-screening-depth-live): "
+        "paper session depth actors enabled: %s. One live public book feeds raw "
+        "100 ms snapshots and 1 s $100-bucketed snapshots; depth remains "
+        "SCREENING-only, non-promotable and not VALIDATED. Operator override "
+        "acknowledged.", actors,
+    )
 
 
 def _intrabar_run_requires_native_brackets(loaded_strategy: Any) -> bool:
@@ -3800,6 +3869,16 @@ class _PublisherThread(threading.Thread):
 
         evaluation_metadata: dict = {}
         entry_metadata: dict = {}
+        depth_feed_status: Optional[dict] = None
+        try:
+            depth_provider = getattr(self._strategy, "_live_depth_status_provider", None)
+            if callable(depth_provider):
+                try:
+                    depth_feed_status = depth_provider(now_ms)
+                except TypeError:
+                    depth_feed_status = depth_provider()
+        except Exception:
+            depth_feed_status = None
         try:
             ev_fn = getattr(self._strategy, "evaluation_result_metadata", None)
             if callable(ev_fn):
@@ -3818,6 +3897,7 @@ class _PublisherThread(threading.Thread):
 
         snapshot = {
             **({"market_data": self._market_data_getter()} if self._market_data_getter else {}),
+            **({"depth_feed": depth_feed_status} if depth_feed_status is not None else {}),
             "indicator_engine": self._indicator_engine,
             "status": _status,
             "strategy": self._args.strategy,
@@ -5427,6 +5507,11 @@ def main() -> None:
     args.strategy_yaml_sha256 = loaded_strategy.sha256
     _intrabar_run_requires_brackets = _intrabar_run_requires_native_brackets(loaded_strategy)
     _reject_replay_only_depth_live(loaded_strategy)
+    _reject_intrabar_depth_lane_live(loaded_strategy, args)
+    _intrabar_depth_actor_names = (
+        _required_depth_actors_live(loaded_strategy)
+        if _intrabar_run_requires_brackets else ()
+    )
     _reject_intrabar_evaluation_live(
         loaded_strategy, mainnet=getattr(args, "mainnet_exec", False),
     )
@@ -5804,6 +5889,7 @@ def main() -> None:
     _layering_needed = _layering_actor_needed(
         args.strategy, args.strategies_dir, loaded_strategy=loaded_strategy
     )
+    _intrabar_depth_actors = tuple(_intrabar_depth_actor_names)
 
     # JD round1 (LIVE-RAIL) fix #4 — fail-closed trust-tier gate: refuse to
     # arm this live rail off a SCREENING-only depth indicator unless the
@@ -5826,13 +5912,46 @@ def main() -> None:
             verbose=args.verbose,
             execution_mode=live_config.execution_mode,
             live_mode=live_config.live_mode,
-            force_layering_actor=_layering_needed,
+            force_layering_actor=(False if _intrabar_depth_actors else _layering_needed),
             preloaded_strategies=loaded_strategy.strategies,
             live_config=live_config,
         )
     except Exception as exc:
         log.error("Failed to build actors/strategy: %s", exc, exc_info=True)
         sys.exit(1)
+
+    # ── Paper live depth actors/session (T5/S7) ───────────────────────────────
+    _live_depth_session = None
+    if _intrabar_depth_actors:
+        from backend_nautilus.live.live_depth import (
+            BUCKETED_DEPTH_ACTOR_NAMES,
+            LiveDepthSession,
+            build_live_depth_actors,
+        )
+        _live_depth_instances = build_live_depth_actors(
+            _intrabar_depth_actors, registry, INSTRUMENT_ID,
+        )
+        actors_all = list(actors_all) + list(_live_depth_instances.values())
+        _raw_depth_actors = {
+            name: actor for name, actor in _live_depth_instances.items()
+            if name not in BUCKETED_DEPTH_ACTOR_NAMES
+        }
+        _bucketed_depth_actors = {
+            name: actor for name, actor in _live_depth_instances.items()
+            if name in BUCKETED_DEPTH_ACTOR_NAMES
+        }
+        _live_depth_session = LiveDepthSession(
+            instrument_id=INSTRUMENT_ID, registry=registry,
+            raw_actors=_raw_depth_actors,
+            bucketed_actors=_bucketed_depth_actors,
+            strategy=strategy_inst,
+        )
+        log.info(
+            "Live paper depth actors enabled (SCREENING-only): %s — raw=%s bucketed=%s",
+            ", ".join(_live_depth_instances),
+            ", ".join(_raw_depth_actors) or "none",
+            ", ".join(_bucketed_depth_actors) or "none",
+        )
 
     # ── TradingNode config ─────────────────────────────────────────────────────
     data_client_kwargs: dict = {
@@ -6308,13 +6427,18 @@ def main() -> None:
     log.info("LiveFillRecorder registered — session=%s", fill_recorder.session_id)
 
     # Resolve the public owning loop before starting producer/watchdog threads.
-    # New raw detectors never reach this point: the startup gate rejects them.
     l2_dispatcher = None
     from backend_nautilus.live.actor_lookup import find_actor
-    _layering_actor_inst = find_actor(actors_all, "layering") if _layering_needed else None
-    if _layering_actor_inst is not None:
-        from backend_nautilus.live.raw_l2_dispatch import create_layering_dispatcher
-        l2_dispatcher = create_layering_dispatcher(node, _layering_actor_inst, registry, log)
+    if _live_depth_session is not None:
+        from backend_nautilus.live.raw_l2_dispatch import create_live_depth_dispatcher
+        l2_dispatcher = create_live_depth_dispatcher(
+            node, _live_depth_session, registry, log,
+        )
+    else:
+        _layering_actor_inst = find_actor(actors_all, "layering") if _layering_needed else None
+        if _layering_actor_inst is not None:
+            from backend_nautilus.live.raw_l2_dispatch import create_layering_dispatcher
+            l2_dispatcher = create_layering_dispatcher(node, _layering_actor_inst, registry, log)
 
     # ── Heartbeat ──────────────────────────────────────────────────────────────
     heartbeat: Optional[_HeartbeatThread] = None
@@ -6355,21 +6479,33 @@ def main() -> None:
     # feed-thread death that escapes its own internal reconnect loop used to
     # go completely unnoticed until shutdown).
     l2_feed_watchdog: Optional["_L2FeedLivenessWatchdogThread"] = None
-    if _layering_needed:
+    _l2_feed_needed = bool(_live_depth_session is not None or _layering_needed)
+    if _l2_feed_needed:
         if l2_dispatcher is not None:
             from backend_nautilus.live.live_l2_feed import LiveL2FeedThread
             from backend_nautilus.live.live_l2_recorder import LiveL2Recorder
 
             l2_recorder = LiveL2Recorder(capture_root=_capture_root, session_id=recorder.session_id)
+            _l2_feed_holder: dict[str, Any] = {}
 
             def _l2_on_snapshot(snapshot, _dispatch=l2_dispatcher, _rec=l2_recorder):
                 # Queue indicator delivery first; capture remains producer-side.
                 # Capture is not proof that the actor consumed this snapshot.
-                _dispatch.submit(snapshot)
+                if _live_depth_session is not None:
+                    feed_obj = _l2_feed_holder.get("feed")
+                    mark = feed_obj.mark_price if feed_obj is not None else 0.0
+                    _dispatch.submit(snapshot, mark)
+                else:
+                    _dispatch.submit(snapshot)
                 try:
                     _rec.on_snapshot(snapshot)
                 except Exception as _rec_exc:
                     log.warning("LiveL2Recorder.on_snapshot error: %s", _rec_exc)
+
+            def _l2_on_feed_state(kind, detail="", _dispatch=l2_dispatcher):
+                submit_state = getattr(_dispatch, "submit_feed_state", None)
+                if callable(submit_state):
+                    submit_state(kind, detail)
 
             def _start_l2_feed() -> "LiveL2FeedThread":
                 feed = LiveL2FeedThread(
@@ -6380,15 +6516,25 @@ def main() -> None:
                     # symbol matches it.
                     symbol="btcusdt",
                     testnet=args.testnet,
+                    on_status=_l2_on_feed_state if _live_depth_session is not None else None,
                 )
+                _l2_feed_holder["feed"] = feed
                 feed.start()
                 return feed
 
             l2_feed = _start_l2_feed()
-            log.info(
-                "Raw-L2 live feed started — LayeringActor + LiveL2Recorder session=%s",
-                l2_recorder.session_id,
-            )
+            if _live_depth_session is not None:
+                log.info(
+                    "Primary paper depth feed started — all required depth actors + "
+                    "LiveL2Recorder session=%s (public book + mark price; raw 100 ms, "
+                    "bucketed 1 s)",
+                    l2_recorder.session_id,
+                )
+            else:
+                log.info(
+                    "Raw-L2 live feed started — LayeringActor + LiveL2Recorder session=%s",
+                    l2_recorder.session_id,
+                )
 
             def _restart_l2_feed() -> None:
                 # Deferred-safe fix #1: rebinds the OUTER `l2_feed` so the

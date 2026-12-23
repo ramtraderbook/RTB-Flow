@@ -380,6 +380,10 @@ class YAMLSignalStrategy(Strategy):
         self._last_trade_price: Optional[float] = None
         self._last_trade_ts_ns: int = 0
         self._last_quote_ts_ns: int = 0
+        self._last_snapshot_ts_ns: int = 0
+        self._live_depth_session: Any = None
+        self._live_depth_status_provider: Any = None
+        self._live_depth_unhealthy_reason: Optional[str] = None
         self._native_entry_submit_outcome: Optional[str] = None
 
         # Context state
@@ -812,6 +816,8 @@ class YAMLSignalStrategy(Strategy):
         self._last_trade_price = None
         self._last_trade_ts_ns = 0
         self._last_quote_ts_ns = 0
+        self._last_snapshot_ts_ns = 0
+        self._live_depth_unhealthy_reason = None
         self._native_entry_submit_outcome = None
         self._limit_tif_entry_stats = LimitTifEntryStats()
         self._validate_evaluation_scope(self._evaluation_config())
@@ -2315,6 +2321,7 @@ class YAMLSignalStrategy(Strategy):
         if not isinstance(data, (RawL2Snapshot, BucketedDepthSnapshot)):
             return
         ts_event = int(data.ts_event)
+        self._last_snapshot_ts_ns = ts_event
         self._maybe_daily_reset(ts_event // 1_000_000)
         previous_in_snapshot = getattr(self, "_in_snapshot_evaluation", False)
         self._in_snapshot_evaluation = True
@@ -2429,6 +2436,9 @@ class YAMLSignalStrategy(Strategy):
             or ohlcv_close <= 0
         ):
             return "missing_price"
+        depth_reason = self.live_depth_block_reason(now_ms)
+        if depth_reason is not None:
+            return depth_reason
         if getattr(self, "_liq_halt_fired_this_bar", False):
             return "liquidation_halt"
         tracker = getattr(self, "_freshness_tracker", None)
@@ -2569,14 +2579,40 @@ class YAMLSignalStrategy(Strategy):
         if holds is None:
             holds = {}
             self._on_change_depth_holds = holds
-        from backend_nautilus.backtest.actor_planner import RAW_L2_ACTORS
+        from backend_nautilus.backtest.actor_planner import DEPTH_ACTORS, RAW_L2_ACTORS
         from backend_nautilus.data.depth_data import depth_publication_checkpoint
 
+        # In live paper one book feeds both raw and bucketed depth products, so
+        # a flagged raw snapshot invalidates every depth key. Replay keeps its
+        # independent raw/bucketed feeds (S21).
+        live_all = bool(
+            getattr(self._config, "live_mode", False)
+            and getattr(self, "_live_depth_session", None) is not None
+        )
+        actor_filter = DEPTH_ACTORS if live_all else RAW_L2_ACTORS
         checkpoint = depth_publication_checkpoint(self._config.registry)
         for key, actors in self._on_change_depth_key_actors().items():
-            key_actors = actors & RAW_L2_ACTORS
+            key_actors = actors & actor_filter
             if key_actors:
                 holds[key] = (frozenset(key_actors), checkpoint)
+
+    def hold_live_depth_keys(self) -> None:
+        """Hold watched depth keys while the live L2 book is invalid."""
+        self._hold_raw_depth_keys()
+
+    def live_depth_block_reason(self, now_ms: float) -> Optional[str]:
+        """Entry guard reason while live L2 is unavailable/stale/held."""
+        reason = getattr(self, "_live_depth_unhealthy_reason", None)
+        if reason:
+            return reason
+        session = getattr(self, "_live_depth_session", None)
+        checker = getattr(session, "entry_block_reason", None)
+        if callable(checker):
+            try:
+                return checker(now_ms)
+            except Exception:
+                return "depth_status_unavailable"
+        return None
 
     def _release_depth_holds(self) -> None:
         holds = getattr(self, "_on_change_depth_holds", None)
@@ -3109,6 +3145,12 @@ class YAMLSignalStrategy(Strategy):
         def _mark_blocked(names) -> None:
             if pending is not None:
                 pending.update(names)
+
+        depth_reason = self.live_depth_block_reason(now_ms)
+        if depth_reason is not None:
+            _mark_blocked(remaining_target)
+            self._record_entry_eval_blocked(depth_reason, now_ms)
+            return
 
         # FR-POS-1: position gate — no new signals while position is open OR a
         # native exit is in-flight.  Mode-agnostic: the same two conditions
@@ -3832,11 +3874,12 @@ class YAMLSignalStrategy(Strategy):
             return False
 
         side = OrderSide.BUY if sig.type == SignalType.LONG else OrderSide.SELL
-        intrabar_decision_ts_ns = (
-            int(getattr(self, "_last_trade_ts_ns", 0) or 0)
-            if getattr(self, "_in_intrabar_trade_evaluation", False)
-            else 0
-        )
+        if getattr(self, "_in_intrabar_trade_evaluation", False):
+            intrabar_decision_ts_ns = int(getattr(self, "_last_trade_ts_ns", 0) or 0)
+        elif getattr(self, "_in_snapshot_evaluation", False):
+            intrabar_decision_ts_ns = int(getattr(self, "_last_snapshot_ts_ns", 0) or 0)
+        else:
+            intrabar_decision_ts_ns = 0
         self._pending_native_entry = {
             "strategy_name": sig.strategy_name,
             "signal_type": sig.type.value if hasattr(sig.type, "value") else str(sig.type),

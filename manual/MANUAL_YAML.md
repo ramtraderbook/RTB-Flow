@@ -225,6 +225,35 @@ evaluation:
   l2_update_ms: 500           # opcional en interval/on_change; 100, 200, 300, 400 o 500 (default 500)
 ```
 
+- **L2 depth en paper (S7):** una estrategia `interval`/`on_change` puede exigir
+  cualquiera de los doce actores depth del Módulo 3.2 en **paper** con
+  `--allow-screening-depth-live` (sin la flag el launcher rechaza antes de red o
+  nodo; testnet/mainnet rechazan los once actores no-Layering aunque esté la
+  flag; el comportamiento previo de Layering fuera de paper no cambia). El libro
+  público de la sesión alimenta los actores raw a 100 ms y a los bucketed con un
+  snapshot por segundo construido con el mismo bucketing `$100`/orden/rango/mark
+  price del recorder; los actores corren antes que la estrategia en el loop del
+  nodo. Gaps/reseed/desconexión/stale/REST failure retienen o limpian las claves
+  a `None`, bloquean entradas, conservan la protección/salidas de posiciones
+  abiertas y recuperan con un libro válido. Sigue siendo SCREENING-only, no
+  promovible. Ejemplo mínimo de condiciones (una raw y una bucketed):
+
+```yaml
+evaluation:
+  mode: on_change
+required_conditions:
+  - module: depth
+    indicator: layering_signal      # raw-L2 100 ms
+    operator: "!="
+    value: "NONE"
+    description: layering raw
+  - module: depth
+    indicator: dom_mid_price        # bucketed 1 s (recorder $100 + mark price)
+    operator: ">"
+    value: 0
+    description: DOM mid price
+```
+
 - `mode: bar_close` (o bloque ausente): evalúa solo en `on_bar(5m)`, con precio de
   `ohlcv_close` y sin cambios en los archivos de resultado. Un `evaluation.mode`
   ausente o inválido lista `bar_close`, `interval` y `on_change` entre los

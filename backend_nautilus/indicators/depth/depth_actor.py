@@ -27,7 +27,7 @@ from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import DataType
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.data.depth_data import BucketedDepthSnapshot
+from backend_nautilus.data.depth_data import BucketedDepthSnapshot, record_depth_publication
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -220,6 +220,7 @@ class DepthSnapshotActor(Actor):
 
         for key in _UNRECOVERABLE_KEYS:
             self._registry.set(key, None)
+        record_depth_publication(self._registry, "DepthSnapshotActor")
 
         if not self._warned:
             logger.warning(_COVERAGE_WARNING)
