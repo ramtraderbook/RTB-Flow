@@ -13,10 +13,11 @@ Research only: SCREENING evidence, no promotion.
 
 ## Tasks
 
-- [ ] T1 — S1-S5 — protocol, streaming script, tests, strategy YAML — writer
+- [x] T1 — S1-S5 — protocol, streaming script, tests, strategy YAML — writer
 - [ ] T2 — S3, S4 — run and verdict — parent
 
 ## Log
 
 - L1: the owner approved the order of `event-trading-live.md` L1, where this study is step 2.
 - L2: local raw L2 days: 2026-12-14 to 2026-12-23 from our recorder (`data/btcusdt/depth_l2_raw`), and 2026-06-17 to 2026-12-13 from an uncertified historical provider (`results/data-recovery/historical/cryptohftdata`).
+- L3: protocol amended twice before any return was computed (first trigger was absorption at value areas; then the burst key, which checks BUY first, was replaced by 5-minute net aggressive volume). Frozen in this commit.
