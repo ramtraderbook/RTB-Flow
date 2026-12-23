@@ -231,6 +231,49 @@ evaluation:
   even if the venue later rejects or cancels it. A condition on a key that changes
   continuously (for example a VWAP refreshed every 250 ms) makes `on_change`
   evaluate at that key's refresh rate.
+- **Depth snapshot events (S18–S22):** when the watched set contains keys
+  published by a Module 3.2 depth actor, `on_change` also runs the same
+  comparison when a book snapshot arrives: `RawL2Snapshot` for raw-L2 actors
+  (Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement/
+  Refreshing) or `BucketedDepthSnapshot` for bucketed depth actors (DOM, WALLS,
+  STACKING, EXHAUSTION). The subscribed data class(es) are derived once from the
+  watched keys through the actor planner's key-to-actor resolution (no
+  hand-written key list); a strategy with no watched depth key subscribes to
+  nothing. The comparison runs only after every depth actor has processed the
+  same snapshot (Nautilus starts actors before strategies, so their subscription
+  handlers run first; pinned by a real `BacktestEngine` test). `now_ms` is the
+  snapshot's `ts_event` and the evaluation price is the price of the last
+  already-processed trade, never a later trade or a book price. Before the first
+  trade there is no evaluation and the change stays pending. Only
+  `RawL2Snapshot` carries the `gap`, `no_data` and `reseed` flags;
+  `BucketedDepthSnapshot` has none and its format does not change. A flagged
+  snapshot does not itself trigger an evaluation. Until the raw-L2 actors
+  feeding a held key have published from a valid book again, the raw-L2 depth
+  keys are excluded from the comparison and keep their pre-gap remembered
+  values; keys from other sources (bucketed depth keys and non-depth keys) keep
+  being compared, also on trades during the gap. While any depth key of a
+  strategy is held, that strategy is not evaluated: a change in its other keys
+  stays pending until the book is valid again. Completed pending changes stay
+  pending while their strategy watches a held key. Once the relevant raw-L2
+  actors publish from a valid book, the comparison resumes against the pre-gap
+  values, so a change across the gap is evaluated once and values the actors
+  cleared never count as a change. The 0.5 s sim-time publication throttle of
+  LAYERING, DOM, WALLS, STACKING and EXHAUSTION means a throttled actor may skip
+  the first valid snapshot after a gap; the raw-L2 hold persists until that
+  actor actually publishes valid values (unthrottled raw actors wait for their
+  own valid publication state), so the still-cleared registry value is never
+  treated as a change. A MARKET entry
+  evaluated from a snapshot is submitted on the next trade tick and fills there;
+  entry-bar clipping still starts at that fill. Stop, target, quantity and
+  minimum notional are taken from the snapshot decision and are not recomputed
+  on the next trade, so a price jump can open beyond a tight stop or target.
+  The signal window is checked with the snapshot's own timestamp first and
+  again on the submitting trade. With a nonzero venue latency setting, latency
+  counts from the trade tick that submits the deferred order, not from the
+  snapshot. Raw L2 is sampled at 100 ms; DOM, WALLS, STACKING, EXHAUSTION and
+  LAYERING throttle publication to 0.5 s sim-time, so the comparison observes
+  their post-throttle values. Depth remains SCREENING-only: no queue/fill
+  fidelity, not Cribado, not live, and no promotion.
 - **Same guards as bar close:** valid `ohlcv_close` warm-up, no liquidation halt
   suppression, signal window checked against the trade timestamp, position and
   in-flight-exit gates, cooldown and daily limits. Opt-in interval runs label

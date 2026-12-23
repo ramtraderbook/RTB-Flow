@@ -13,7 +13,7 @@ from backend.indicators.depth.spoofing import (
     SPOOFING_DISAPPEAR_RATIO, SPOOFING_MAX_DURATION, SPOOFING_NEAR_DISTANCE,
     SPOOFING_QTY_MIN, SpoofingDetector, SpoofingEvent,
 )
-from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.data.depth_data import RawL2Snapshot, record_depth_publication
 from backend_nautilus.indicators.depth.pulling_actor import _book
 from backend_nautilus.indicators.depth.raw_book_tracker import RawBookTracker, SnapshotResult
 from backend_nautilus.indicators.depth.raw_wall_tracker import RawWall, RawWallTracker
@@ -99,6 +99,8 @@ class SpoofingActor(Actor):
                     return
                 self._update(walls.walls, changes, bids, asks, stamp / 1000)
                 self._publish(self._detector.get_indicators() if changes.status == 'ready' else {})
+                if changes.status == 'ready':
+                    record_depth_publication(self._registry, "SpoofingActor")
             except (TypeError, ValueError, OverflowError):
                 self._reset()
 

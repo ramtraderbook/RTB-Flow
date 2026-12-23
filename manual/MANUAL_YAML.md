@@ -275,6 +275,52 @@ evaluation:
     cambio se consume aunque el venue después la rechace o cancele. Una condición
     sobre una clave que cambia continuamente (por ejemplo un VWAP refrescado cada
     250 ms) hace que este modo evalúe a la cadencia de refresco de esa clave.
+  - **Evento de snapshot de profundidad:** si el conjunto observado incluye
+    claves publicadas por actores del Módulo 3.2 depth, `mode: on_change`
+    también corre la misma comparación cuando llega un snapshot de libro:
+    `RawL2Snapshot` para actores raw-L2 (Layering/Pulling/Spoofing/Flipping/
+    LTHT/PassiveAbsorption/PayMovement/Refreshing) o `BucketedDepthSnapshot`
+    para los bucketed DOM, WALLS, STACKING y EXHAUSTION. La clase de dato se
+    deriva una vez del mapeo clave→actor del planificador (sin lista de claves
+    a mano); una estrategia sin clave depth observada no se suscribe a nada. La
+    comparación corre solo después de que todos los actores depth procesaron el
+    mismo snapshot (Nautilus inicia actores antes que estrategias; fijado por un
+    test con `BacktestEngine` real). `now_ms` es el `ts_event` del snapshot y el
+    precio de evaluación es el del último trade ya procesado, nunca un trade
+    posterior ni un precio de libro. Antes del primer trade no se evalúa y el
+    cambio queda pendiente. Solo `RawL2Snapshot` lleva los flags `gap`,
+    `no_data` y `reseed`; `BucketedDepthSnapshot` no tiene ninguno y su formato
+    no cambia. Un snapshot marcado no dispara por sí solo una evaluación. Hasta
+    que los actores raw-L2 que alimentan una clave retenida publiquen de nuevo
+    desde un libro válido, las claves depth raw-L2 quedan fuera de la
+    comparación y conservan sus valores recordados pre-gap; las claves de otras
+    fuentes (claves depth bucketed y claves no-depth) se siguen comparando,
+    también en trades durante el gap. Mientras cualquier clave depth de una
+    estrategia esté retenida, esa estrategia no se evalúa: un cambio en sus
+    otras claves queda pendiente hasta que el libro sea válido de nuevo. Los
+    cambios pendientes completados siguen pendientes mientras su estrategia
+    observe una clave retenida. Cuando los actores raw-L2 relevantes publican
+    desde un libro válido, la comparación se reanuda contra los valores
+    pre-gap, así un cambio a través del gap se evalúa una sola vez y los
+    valores que los actores limpiaron nunca cuentan como cambio. El throttle
+    de publicación de 0,5 s de tiempo simulado de LAYERING, DOM, WALLS,
+    STACKING y EXHAUSTION hace que un actor con throttle pueda saltear el primer
+    snapshot válido después de un gap; la retención raw-L2 continúa hasta que
+    ese actor publica valores válidos (los actores raw sin throttle esperan su
+    propio estado de publicación válida), así el valor aún limpiado en el
+    registry nunca se trata como cambio. Una entrada MARKET evaluada desde un snapshot se envía en
+    el siguiente tick de trade y se llena ahí; el recorte de la vela de entrada
+    sigue arrancando en ese fill. El stop, el target, la cantidad y el mínimo
+    notional se toman de la decisión del snapshot y no se recalculan en el
+    siguiente trade, así un salto de precio puede abrir más allá de un stop o
+    target ajustados. La ventana de señales se chequea primero con el timestamp
+    propio del snapshot y otra vez en el trade que envía la orden. Con latencia
+    de venue mayor que cero, la latencia cuenta desde el tick de trade que envía
+    la orden diferida, no desde el snapshot. El L2 crudo se muestrea cada
+    100 ms; DOM, WALLS, STACKING, EXHAUSTION y LAYERING publican con throttle de
+    0,5 s de tiempo simulado, así que la comparación ve sus valores
+    post-throttle. Depth sigue siendo SCREENING-only: sin fidelidad de
+    cola/fill, no Cribado, no live, no promoción.
 - Límites fail-closed de `mode: interval` y `mode: on_change` (mismos límites):
   solo Replay Nautilus (`--execution-mode nautilus_trade_fill`;
   `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache

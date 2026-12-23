@@ -1812,3 +1812,90 @@ def test_s14_refused_pending_change_cleared_when_conditions_false(tmp_path, capl
         if "Entry rejected: notional" in record.getMessage()
     ]
     assert len(refusals) == 1
+
+
+def test_s14_real_engine_min_notional_retry_submits_one_long_at_51000(tmp_path):
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AggressorSide
+    from nautilus_trader.model.identifiers import TradeId
+    from nautilus_trader.model.objects import Quantity
+
+    ctx = _make_on_change_engine(
+        tmp_path,
+        "min_notional_engine_probe",
+        evaluation={"mode": "on_change"},
+        extra={
+            "cooldown_seconds": 300,
+            "required_conditions": [{
+                "module": "general", "indicator": "entry_ready",
+                "operator": "==", "value": True, "description": "watched entry gate",
+            }],
+            "stop_loss": {"type": "fixed_pct", "value": 1.0},
+            "take_profit": {"type": "rr_ratio", "value": 1.0},
+            "position_size": {"sizing_mode": "fixed_usd", "fixed_usd_amount": 20.60},
+            "exit_config": {
+                "trailing": {"enabled": False},
+                "tp1_close_pct": 100,
+                "context_invalidation": False,
+                "max_hold_seconds": 0,
+            },
+        },
+    )
+    instrument, registry, strat = ctx["instrument"], ctx["registry"], ctx["strat"]
+
+    class _Publisher(ctx["Actor"]):
+        def on_start(self):
+            self.subscribe_trade_ticks(instrument.id)
+
+        def on_trade_tick(self, tick):
+            registry.set("ohlcv_close", float(tick.price))
+            registry.set("entry_ready", True)
+
+    engine = ctx["BacktestEngine"](ctx["BacktestEngineConfig"](
+        trader_id=ctx["TraderId"]("ONCHG-MIN-NOTIONAL"),
+        logging=ctx["LoggingConfig"](bypass_logging=True),
+    ))
+    ctx["add_fidelity_venue"](
+        engine,
+        venue=ctx["Venue"]("BINANCE"),
+        oms_type=ctx["OmsType"].NETTING,
+        account_type=ctx["AccountType"].MARGIN,
+        base_currency=ctx["USDT"],
+        starting_balances=[ctx["Money"](100_000.0, ctx["USDT"])],
+        default_leverage=ctx["Decimal"]("5"),
+    )
+    engine.add_instrument(instrument)
+    engine.add_actor(_Publisher())
+    engine.add_strategy(strat)
+
+    ticks = [
+        TradeTick(
+            instrument_id=instrument.id,
+            price=instrument.make_price(price),
+            size=Quantity.from_str("0.001"),
+            aggressor_side=AggressorSide.BUYER,
+            trade_id=TradeId(f"MIN-NOTIONAL-{idx}"),
+            ts_event=(_BASE_MS + offset) * 1_000_000,
+            ts_init=(_BASE_MS + offset) * 1_000_000,
+        )
+        for idx, (offset, price) in enumerate(
+            ((1_000, 69_000.0), (2_000, 51_000.0), (3_000, 51_000.0))
+        )
+    ]
+    try:
+        engine.add_data(ticks, sort=False)
+        engine.sort_data()
+        engine.run(streaming=True)
+        assert len(strat.signals) == 1
+        signal = strat.signals[0]
+        assert signal.type.value == "LONG"
+        assert signal.timestamp == _BASE_MS + 2_000
+        assert signal.price == pytest.approx(51_000.0)
+        entry_orders = [
+            order for order in engine.cache.orders()
+            if any(str(tag) == "RTB-LEG:entry" for tag in order.tags)
+        ]
+        assert len(entry_orders) == 1
+        assert entry_orders[0].side.name == "BUY"
+    finally:
+        engine.dispose()

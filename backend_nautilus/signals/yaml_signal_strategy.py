@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from nautilus_trader.common.actor import Actor
-from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
+from nautilus_trader.model.data import Bar, BarSpecification, BarType, DataType, TradeTick
 from nautilus_trader.model.enums import BarAggregation, PriceType
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
@@ -118,6 +118,9 @@ def _entry_condition_registry_key(condition) -> str:
     if getattr(condition, "timeframe", None):
         base_name = f"{base_name}_{condition.timeframe}"
     return base_name
+
+
+_ON_CHANGE_UNREMEMBERED = object()
 
 
 def _registry_values_equal(previous, current) -> bool:
@@ -316,10 +319,18 @@ class YAMLSignalStrategy(Strategy):
         self._last_intrabar_step_index: Optional[int] = None
         self._evaluation_scope_validated: bool = False
         self._on_change_watched_keys_cache: Optional[tuple[str, ...]] = None
+        self._on_change_depth_data_types_cache: Optional[tuple[type, ...]] = None
+        self._on_change_depth_key_actors_cache: Optional[dict[str, frozenset[str]]] = None
+        self._on_change_depth_holds: dict[str, tuple[frozenset[str], int]] = {}
+        self._on_change_strategy_watched_keys_cache: Optional[dict[str, frozenset[str]]] = None
+        self._on_change_depth_subscribed: tuple[type, ...] = ()
+        self._in_snapshot_evaluation: bool = False
+        self._deferred_native_entry: Optional[dict[str, Any]] = None
         self._on_change_snapshot: Optional[tuple[object, ...]] = None
         self._on_change_pending: set[str] = set()
         self._on_change_eval_target: Optional[frozenset[str]] = None
         self._on_change_refusal_emitted: dict[str, set[str]] = {}
+        self._last_trade_price: Optional[float] = None
         self._native_entry_submit_outcome: Optional[str] = None
 
         # Context state
@@ -709,10 +720,18 @@ class YAMLSignalStrategy(Strategy):
         self._last_intrabar_step_index = None
         self._evaluation_scope_validated = False
         self._on_change_watched_keys_cache = None
+        self._on_change_depth_data_types_cache = None
+        self._on_change_depth_key_actors_cache = None
+        self._on_change_depth_holds = {}
+        self._on_change_strategy_watched_keys_cache = None
+        self._on_change_depth_subscribed = ()
+        self._in_snapshot_evaluation = False
+        self._deferred_native_entry = None
         self._on_change_snapshot = None
         self._on_change_pending = set()
         self._on_change_eval_target = None
         self._on_change_refusal_emitted = {}
+        self._last_trade_price = None
         self._native_entry_submit_outcome = None
         self._validate_evaluation_scope(self._evaluation_config())
         self._require_maker_replay_feed(self._strategies.values())
@@ -750,6 +769,13 @@ class YAMLSignalStrategy(Strategy):
 
         # Subscribe to trade ticks (daily reset only)
         self.subscribe_trade_ticks(self._instrument_id)
+
+        # S18-S21: on_change strategies watching depth keys also react to the
+        # book-snapshot stream that feeds those depth actors. Strategies with
+        # no watched depth key subscribe to nothing.
+        self._on_change_depth_subscribed = ()
+        if self._evaluation_config().is_on_change:
+            self._subscribe_on_change_depth_data()
 
         # ── Execution mode routing ──────────────────────────────────────────
         # compat_fixed_slippage: TradeSimulator handles fills (default, prod-ready).
@@ -813,6 +839,12 @@ class YAMLSignalStrategy(Strategy):
 
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
+        for data_type_cls in getattr(self, "_on_change_depth_subscribed", ()):
+            self.unsubscribe_data(
+                DataType(data_type_cls), instrument_id=self._instrument_id,
+            )
+        self._on_change_depth_subscribed = ()
+        self._deferred_native_entry = None
         self._maker_replay_quotes_loaded = False
         if getattr(self, "_maker_drain", None) is not None:
             if self._config.live_mode:
@@ -1372,11 +1404,52 @@ class YAMLSignalStrategy(Strategy):
             # (freshness_tracker is None there) — see freshness.py docstring.
             self._freshness_tracker.touch_agg_trade_with_gap_detection(now_ms)
         self._maybe_daily_reset(now_ms)
+        self._flush_deferred_native_entry(
+            now_ms, tick.ts_event, float(tick.price),
+        )
         cfg = self._evaluation_config()
         if cfg.is_interval:
             self._maybe_evaluate_interval(now_ms, tick)
         elif cfg.is_on_change:
-            self._maybe_evaluate_on_change(now_ms, tick)
+            self._last_trade_price = float(tick.price)
+            self._maybe_evaluate_on_change(
+                now_ms, tick.ts_event, float(tick.price),
+            )
+
+    def on_data(self, data: Any) -> None:
+        """S18-S21 snapshot-driven comparison for on_change depth strategies.
+
+        Runs after every depth actor processed the same snapshot (engine
+        dispatches Actors before Strategies). Uses the snapshot timestamp as
+        `now_ms` and the last already-processed trade price; before the first
+        trade there is no evaluation and a change stays pending.
+        """
+        cfg = self._evaluation_config()
+        if not getattr(cfg, "is_on_change", False):
+            return
+        from backend_nautilus.data.depth_data import (
+            BucketedDepthSnapshot,
+            RawL2Snapshot,
+        )
+        if not isinstance(data, (RawL2Snapshot, BucketedDepthSnapshot)):
+            return
+        ts_event = int(data.ts_event)
+        self._maybe_daily_reset(ts_event // 1_000_000)
+        previous_in_snapshot = getattr(self, "_in_snapshot_evaluation", False)
+        self._in_snapshot_evaluation = True
+        try:
+            self._maybe_evaluate_on_change(
+                ts_event // 1_000_000,
+                ts_event,
+                getattr(self, "_last_trade_price", None),
+                discontinuity=bool(
+                    getattr(data, "gap", False)
+                    or getattr(data, "no_data", False)
+                    or getattr(data, "reseed", False)
+                ),
+            )
+        finally:
+            self._in_snapshot_evaluation = previous_in_snapshot
 
     def _evaluation_config(self):
         cfg = getattr(self, "_evaluation_config_cache", None)
@@ -1422,7 +1495,9 @@ class YAMLSignalStrategy(Strategy):
                 )
         self._evaluation_scope_validated = True
 
-    def _intrabar_entry_guards_allow(self, tick: TradeTick) -> bool:
+    def _intrabar_entry_guards_allow(
+        self, now_ms: float, ts_event: int, price: float,
+    ) -> bool:
         # Same warm-up guard as on_bar's 5m entry path: ohlcv_close must be
         # published/valid before any entry evaluation.
         ohlcv_close = self._config.registry.get("ohlcv_close")
@@ -1436,9 +1511,9 @@ class YAMLSignalStrategy(Strategy):
             return False
         signal_start = getattr(self, "_signal_start_ms", None)
         signal_end = getattr(self, "_signal_end_ms", None)
-        if signal_start is not None and tick.ts_event <= signal_start * 1_000_000:
+        if signal_start is not None and ts_event <= signal_start * 1_000_000:
             return False
-        if signal_end is not None and tick.ts_event >= signal_end * 1_000_000:
+        if signal_end is not None and ts_event >= signal_end * 1_000_000:
             return False
         return True
 
@@ -1452,7 +1527,9 @@ class YAMLSignalStrategy(Strategy):
         if last_step is not None and step_index <= last_step:
             return
         self._last_intrabar_step_index = step_index
-        if not self._intrabar_entry_guards_allow(tick):
+        if not self._intrabar_entry_guards_allow(
+            now_ms, tick.ts_event, float(tick.price),
+        ):
             return
         self._evaluate(now_ms, price_override=float(tick.price))
 
@@ -1472,69 +1549,246 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_watched_keys_cache = watched
         return watched
 
-    def _maybe_evaluate_on_change(self, now_ms: float, tick: TradeTick) -> None:
+    def _on_change_depth_key_actors(self) -> dict[str, frozenset[str]]:
+        """Watched key -> depth actors, from actor_planner's resolver (read-only)."""
+        cached = getattr(self, "_on_change_depth_key_actors_cache", None)
+        if cached is not None:
+            return cached
+        from backend_nautilus.backtest.actor_planner import (
+            DEPTH_ACTORS,
+            IndicatorRef,
+            _actors_for_ref,
+        )
+
+        watched = set(self._on_change_watched_keys())
+        mapping: dict[str, set[str]] = {}
+        for strategy in (getattr(self, "_strategies", {}) or {}).values():
+            conditions = list(getattr(strategy, "required_conditions", []) or [])
+            optional = getattr(strategy, "optional_conditions", None)
+            if optional is not None:
+                conditions.extend(getattr(optional, "conditions", []) or [])
+            for cond in conditions:
+                key = _entry_condition_registry_key(cond)
+                if key not in watched:
+                    continue
+                ref = IndicatorRef(
+                    getattr(cond, "module", ""),
+                    getattr(cond, "indicator", ""),
+                    getattr(cond, "timeframe", None),
+                )
+                depth_actors = _actors_for_ref(ref) & DEPTH_ACTORS
+                if depth_actors:
+                    mapping.setdefault(key, set()).update(depth_actors)
+        result = {key: frozenset(actors) for key, actors in mapping.items()}
+        self._on_change_depth_key_actors_cache = result
+        return result
+
+    def _on_change_depth_data_types(self) -> tuple[type, ...]:
+        """Depth snapshot data classes feeding the watched depth keys.
+
+        Resolution reuses actor_planner's key-to-actor mapping read-only;
+        no hand-maintained key list. A key mapped to a raw-L2 actor subscribes
+        to RawL2Snapshot; a key mapped to a bucketed depth actor subscribes to
+        BucketedDepthSnapshot.
+        """
+        cached = getattr(self, "_on_change_depth_data_types_cache", None)
+        if cached is not None:
+            return cached
+        from backend_nautilus.backtest.actor_planner import RAW_L2_ACTORS
+        from backend_nautilus.data.depth_data import (
+            BucketedDepthSnapshot,
+            RawL2Snapshot,
+        )
+
+        depth_map = self._on_change_depth_key_actors()
+        raw_l2 = any(actors & RAW_L2_ACTORS for actors in depth_map.values())
+        bucketed = any(actors - RAW_L2_ACTORS for actors in depth_map.values())
+        data_types = tuple(
+            data_type
+            for data_type, present in (
+                (RawL2Snapshot, raw_l2),
+                (BucketedDepthSnapshot, bucketed),
+            )
+            if present
+        )
+        self._on_change_depth_data_types_cache = data_types
+        return data_types
+
+    def _on_change_strategy_watched_keys_map(self) -> dict[str, frozenset[str]]:
+        cached = getattr(self, "_on_change_strategy_watched_keys_cache", None)
+        if cached is not None:
+            return cached
+        mapping: dict[str, frozenset[str]] = {}
+        for name, strategy in (getattr(self, "_strategies", {}) or {}).items():
+            keys: set[str] = set()
+            for cond in getattr(strategy, "required_conditions", []) or []:
+                keys.add(_entry_condition_registry_key(cond))
+            optional = getattr(strategy, "optional_conditions", None)
+            if optional is not None:
+                for cond in getattr(optional, "conditions", []) or []:
+                    keys.add(_entry_condition_registry_key(cond))
+            mapping[name] = frozenset(keys)
+        self._on_change_strategy_watched_keys_cache = mapping
+        return mapping
+
+    def _hold_raw_depth_keys(self) -> None:
+        holds = getattr(self, "_on_change_depth_holds", None)
+        if holds is None:
+            holds = {}
+            self._on_change_depth_holds = holds
+        from backend_nautilus.backtest.actor_planner import RAW_L2_ACTORS
+        from backend_nautilus.data.depth_data import depth_publication_checkpoint
+
+        checkpoint = depth_publication_checkpoint(self._config.registry)
+        for key, actors in self._on_change_depth_key_actors().items():
+            key_actors = actors & RAW_L2_ACTORS
+            if key_actors:
+                holds[key] = (frozenset(key_actors), checkpoint)
+
+    def _release_depth_holds(self) -> None:
+        holds = getattr(self, "_on_change_depth_holds", None)
+        if not holds:
+            return
+        from backend_nautilus.data.depth_data import depth_actor_publication_sequences
+
+        sequences = depth_actor_publication_sequences(self._config.registry)
+        for key in list(holds):
+            actors, checkpoint = holds[key]
+            if all(sequences.get(actor, 0) > checkpoint for actor in actors):
+                del holds[key]
+
+    def _subscribe_on_change_depth_data(self) -> None:
+        subscribed = []
+        for data_type_cls in self._on_change_depth_data_types():
+            self.subscribe_data(
+                DataType(data_type_cls), instrument_id=self._instrument_id,
+            )
+            subscribed.append(data_type_cls)
+        self._on_change_depth_subscribed = tuple(subscribed)
+
+    def _maybe_evaluate_on_change(
+        self,
+        now_ms: float,
+        ts_event: int,
+        price: Optional[float],
+        *,
+        discontinuity: bool = False,
+    ) -> None:
         cfg = self._evaluation_config()
         if not getattr(self, "_evaluation_scope_validated", False):
             self._validate_evaluation_scope(cfg)
         watched = self._on_change_watched_keys()
         current = tuple(self._config.registry.get(key) for key in watched)
         previous = getattr(self, "_on_change_snapshot", None)
-        changed = (
-            previous is None
-            or len(previous) != len(current)
-            or any(
-                not _registry_values_equal(prev, cur)
-                for prev, cur in zip(previous, current)
-            )
-        )
         pending = getattr(self, "_on_change_pending", None)
         if pending is None:
             pending = set()
             self._on_change_pending = pending
         strategies = getattr(self, "_strategies", {}) or {}
+        if discontinuity:
+            # S21 (extended): a flagged snapshot does not trigger evaluation.
+            # Hold the depth keys fed by this stream out of the comparison and
+            # keep their pre-gap remembered values until their actors publish
+            # from a valid book again. Keys from other sources remain comparable
+            # on later events.
+            self._hold_raw_depth_keys()
+            if previous is None:
+                self._on_change_snapshot = tuple(
+                    _ON_CHANGE_UNREMEMBERED for _ in watched
+                )
+            return
+        self._release_depth_holds()
+        holds = getattr(self, "_on_change_depth_holds", None) or {}
+        comparable = [
+            index for index, key in enumerate(watched) if key not in holds
+        ]
+        if previous is None or len(previous) != len(current):
+            changed = bool(comparable)
+        else:
+            changed = any(
+                not _registry_values_equal(previous[index], current[index])
+                for index in comparable
+            )
         if changed:
-            # Remember deep copies of the observed values even if a guard blocks
-            # this evaluation: copying keeps in-place actor mutations visible.
-            self._on_change_snapshot = tuple(copy.deepcopy(value) for value in current)
-            target = frozenset(
+            # Remember deep copies of the comparable (non-held) values even if
+            # a guard blocks this evaluation; held depth keys keep their
+            # pre-gap remembered values.
+            base_prev = previous
+            if base_prev is None or len(base_prev) != len(watched):
+                base_prev = tuple(_ON_CHANGE_UNREMEMBERED for _ in watched)
+            comparable_set = set(comparable)
+            self._on_change_snapshot = tuple(
+                copy.deepcopy(current[index])
+                if index in comparable_set else base_prev[index]
+                for index in range(len(watched))
+            )
+            strategy_keys = self._on_change_strategy_watched_keys_map()
+            held_keys = set(holds.keys())
+            enabled = [
                 name for name, strategy in strategies.items()
                 if getattr(strategy, "enabled", True)
+            ]
+            target = frozenset(
+                name for name in enabled
+                if not (held_keys & strategy_keys.get(name, frozenset()))
+            )
+            held_blocked = frozenset(
+                name for name in enabled
+                if held_keys & strategy_keys.get(name, frozenset())
             )
             for name in target:
                 self._clear_on_change_refusal_state(name)
-            if not self._intrabar_entry_guards_allow(tick):
-                # S14: a change blocked by any guard stays pending per strategy
-                # and is retried on later trades until it is no longer blocked.
+            if held_blocked:
+                # S21: while any depth key of a strategy is held, that strategy
+                # is not evaluated; its non-depth changes stay pending until the
+                # book is valid again.
+                pending.update(held_blocked)
+            if price is None:
                 pending.update(target)
                 return
-            self._evaluate_on_change_target(target, now_ms, tick)
+            if not self._intrabar_entry_guards_allow(now_ms, ts_event, price):
+                pending.update(target)
+                return
+            if not target:
+                return
+            self._evaluate_on_change_target(target, now_ms, price)
             return
         if not pending:
             return
-        if not self._intrabar_entry_guards_allow(tick):
+        if price is None:
             return
-        target = frozenset(
+        if not self._intrabar_entry_guards_allow(now_ms, ts_event, price):
+            return
+        strategy_keys = self._on_change_strategy_watched_keys_map()
+        held_keys = set(holds.keys())
+        pending_enabled = {
             name for name in pending
             if name in strategies and getattr(strategies[name], "enabled", True)
-        )
-        if not target:
+        }
+        if not pending_enabled:
             pending.clear()
             emitted = getattr(self, "_on_change_refusal_emitted", None)
             if emitted is not None:
                 emitted.clear()
             return
-        self._evaluate_on_change_target(target, now_ms, tick)
+        target = frozenset(
+            name for name in pending_enabled
+            if not (held_keys & strategy_keys.get(name, frozenset()))
+        )
+        if not target:
+            return
+        self._evaluate_on_change_target(target, now_ms, price)
 
     def _evaluate_on_change_target(
         self,
         target: frozenset[str],
         now_ms: float,
-        tick: TradeTick,
+        price: float,
     ) -> None:
         previous_target = getattr(self, "_on_change_eval_target", None)
         self._on_change_eval_target = target
         try:
-            self._evaluate(now_ms, price_override=float(tick.price))
+            self._evaluate(now_ms, price_override=float(price))
         finally:
             self._on_change_eval_target = previous_target
 
@@ -2066,9 +2320,14 @@ class YAMLSignalStrategy(Strategy):
                         self._open_native_position_id = self._TENTATIVE_POSITION_ID
                         self._native_entry_submit_outcome = None
                         if self._submit_native_entry(sig, price, now_ms):
+                            _outcome = getattr(
+                                self, "_native_entry_submit_outcome", None
+                            )
                             logger.info(
-                                "[%s] native entry submitted signal=%s price=%.2f ts=%d",
-                                name, evaluation.signal, price, now_ms,
+                                "[%s] native entry %s signal=%s price=%.2f ts=%d",
+                                name,
+                                "deferred" if _outcome == "deferred" else "submitted",
+                                evaluation.signal, price, now_ms,
                             )
                             if pending is not None:
                                 pending.discard(name)
@@ -2707,6 +2966,63 @@ class YAMLSignalStrategy(Strategy):
             execution, exit_config, market_modes = limit_plan
             return self._submit_limit_entry(sig, side, qty, limit_px, execution.entry_timeout_seconds,
                                             exit_config, market_modes)
+
+        if getattr(self, "_in_snapshot_evaluation", False):
+            # S20: a MARKET entry evaluated on a snapshot must fill on a later
+            # trade, never against a book/tape the snapshot callback already
+            # observed. Defer the venue submission to the next trade tick;
+            # validations above ran at snapshot time. The evaluation consumes
+            # its signal/change as accepted and the flush refunds them if the
+            # deferred submission is refused (S14 submit consumes the change).
+            self._deferred_native_entry = {"sig": sig, "side": side, "qty": qty}
+            self._native_entry_submit_outcome = "deferred"
+            return True
+        return self._submit_native_market_entry(sig, side, qty)
+
+    def _flush_deferred_native_entry(
+        self, now_ms: float, ts_event: int, price: float,
+    ) -> None:
+        deferred = getattr(self, "_deferred_native_entry", None)
+        if deferred is None:
+            return
+        self._deferred_native_entry = None
+        sig = deferred["sig"]
+
+        def _refuse() -> None:
+            outcome = getattr(self, "_native_entry_submit_outcome", None)
+            self._rollback_tentative_native_entry()
+            self._refund_tentative_entry_counters()
+            if outcome != "submitted" and getattr(
+                self._evaluation_config(), "is_on_change", False
+            ):
+                pending = getattr(self, "_on_change_pending", None)
+                if pending is not None:
+                    pending.add(sig.strategy_name)
+
+        if (
+            getattr(self, "_pending_native_exit", None) is not None
+            or not self._intrabar_entry_guards_allow(now_ms, ts_event, price)
+        ):
+            _refuse()
+            return
+        if self._submit_native_market_entry(
+            sig, deferred["side"], deferred["qty"],
+        ):
+            logger.info(
+                "[%s] native entry submitted signal=%s price=%.2f ts=%d",
+                sig.strategy_name, sig.type.value, float(sig.price), now_ms,
+            )
+            return
+        _refuse()
+
+    def _submit_native_market_entry(
+        self, sig: Signal, side: Any, qty: Any,
+    ) -> bool:
+        """Create and submit the native MARKET entry order.
+
+        Shared by immediate submission and the S20 deferred snapshot flush.
+        """
+        from nautilus_trader.model.enums import OrderStatus
 
         try:
             # Option A (Phase 3.3): plain MARKET entry; the protective SL/TP1/TP2 are

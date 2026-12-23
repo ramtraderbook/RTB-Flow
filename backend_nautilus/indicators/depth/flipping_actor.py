@@ -6,7 +6,7 @@ from nautilus_trader.model.data import DataType
 from nautilus_trader.model.identifiers import InstrumentId
 
 from backend.indicators.depth.flipping import FlippingDetector, FLIP_HISTORY_WINDOW
-from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.data.depth_data import RawL2Snapshot, record_depth_publication
 from backend_nautilus.indicators.depth.pulling_actor import _book
 from backend_nautilus.indicators.depth.raw_wall_tracker import RawWallTracker
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -78,5 +78,7 @@ class FlippingActor(Actor):
                     del detector._wall_history[key]
             detector._calculate_indicators(now)
             self._publish(detector.get_indicators() if result.status == 'ready' else {})
+            if result.status == 'ready':
+                record_depth_publication(self._registry, "FlippingActor")
         except (TypeError, ValueError, OverflowError):
             self._reset()

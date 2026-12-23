@@ -63,7 +63,7 @@ from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import DataType
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.data.depth_data import RawL2Snapshot, record_depth_publication
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -250,7 +250,8 @@ class LayeringActor(Actor):
         # el historial YA confiable (no se agrega ningún bloque nuevo cuando
         # la detección estática se saltea), así la ventana de 120s decae
         # naturalmente en vez de resetearse en silencio.
-        if data.gap or data.no_data:
+        flagged = bool(data.gap or data.no_data)
+        if flagged:
             bids: dict[float, float] = {}
             asks: dict[float, float] = {}
         else:
@@ -258,6 +259,8 @@ class LayeringActor(Actor):
             asks = _build_book(list(data.ask_prices), list(data.ask_qtys))
 
         self._calculate_and_publish(now_s, bids, asks)
+        if not flagged:
+            record_depth_publication(self._registry, "LayeringActor")
 
     # ------------------------------------------------------------------
     # Internals
