@@ -143,6 +143,30 @@ Artifacts:
 - `null.csv`: statistics `a_primary` and `b_max_25` with observed, null mean,
   p95/max, exceedances, draws, seed, one-sided p-value.
 
+## Result (T2 parent real run, commit `35010936`)
+
+- Run: code committed before the run as `35010936`; artifacts
+  `D:/RTB-Flow/results/swing_robustness/btc_donchian_robustness_v1/`;
+  reconciliation against the plateau report matched (pooled scored 154,
+  gross 48.33 bps).
+- Verdict: **FAIL**. G1 FAIL (seen primary net mean +33.08 bps, monthly-block
+  CI [-3.94, 69.09]); G4 FAIL (timing-null (b) p = 0.248); G2, G3, G5 and G6
+  PASS. Seen primary 154 trades; spot 2017-2019 primary 51 trades, net
+  +75.94 bps, CI [-48.13, 152.19].
+- Independent blind recomputation reproduced every trade, all 75 grid cells,
+  all gates and the verdict; Monte Carlo figures agreed within noise.
+- Interpretation: **not evidence for paper; also not proof that there is no
+  edge.** The top 5% of trades make 87% of net (0.8670), the median trade
+  loses (-1.96 bps), and 2025 (-50.47 bps) and spot 2018 (-110.01 bps) lost.
+- Caveats: G5 is nearly empty (k=2.0 triggered 1 of 154, k=3.0 never), so it
+  does not show that a stop protects. The "top 1%/2%" shares are 2 and 4
+  trades, while the single best trade is 16.9% and the best two are 30.2% of
+  net. The 00:00 funding exclusion is worth about 2.1 bps; entering one minute
+  later gives +29.03 bps. The strict spot rule makes G6 INCONCLUSIVE and a
+  20 bps cost also fails G2, while the verdict stays FAIL in both. A
+  noise-scaled version of the 25-cell null gave p about 0.03, but it was tried
+  after seeing results, so it is post hoc and cannot replace G4.
+
 ## Development and safety
 
 - Implementation lives in `backend_nautilus/analysis/swing_robustness/`
