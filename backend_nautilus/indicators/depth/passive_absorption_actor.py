@@ -11,7 +11,7 @@ from nautilus_trader.model.identifiers import InstrumentId
 from backend.indicators.depth.absorption_passive import (
     ABSORPTION_MIN_TRADE_VOL, ABSORPTION_WINDOW, AbsorbedLevel, PassiveAbsorptionDetector,
 )
-from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.data.depth_data import RawL2Snapshot, record_depth_publication
 from backend_nautilus.indicators.depth.pulling_actor import _book
 from backend_nautilus.indicators.depth.raw_book_tracker import RawBookTracker, _OwnedFloatBook
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -107,5 +107,6 @@ class PassiveAbsorptionActor(Actor):
                         del levels[key]
                 self._detector._calculate_indicators(bids, asks, now)
                 self._publish(self._detector.get_indicators())
+                record_depth_publication(self._registry, "PassiveAbsorptionActor")
             except (TypeError, ValueError, OverflowError):
                 self._reset()

@@ -262,6 +262,9 @@ def _fresh_arming_strategy() -> YAMLSignalStrategy:
     strat._bracket_tp2_id = None
     # Trade N left the flag True; trade N+1's fresh arming must clear it.
     strat._bracket_sl_trailing_raised = True
+    strat._native_open_trade = None
+    strat._pending_native_exit = None
+    strat._pending_native_exit_reason = None
     strat._fake_cache = SimpleNamespace(instrument=lambda _id: SimpleNamespace())
     return strat
 

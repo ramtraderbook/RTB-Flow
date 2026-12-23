@@ -12,21 +12,41 @@ planner unchanged.
 from __future__ import annotations
 
 import copy
-from types import SimpleNamespace
 from typing import Any, Iterable
 
 
-def _right_operand_refs(condition: Any) -> list[SimpleNamespace]:
-    value_indicator = getattr(condition, "value_indicator", None)
-    if value_indicator is None:
-        return []
-    return [
-        SimpleNamespace(
-            module=condition.module,
-            indicator=value_indicator,
-            timeframe=getattr(condition, "value_timeframe", None),
+def condition_operand_refs(condition: Any) -> tuple[Any, ...]:
+    """Return left and right operand refs resolved exactly like evaluation.
+
+    Shared by the planning view and ``on_change`` watched-key/depth-key
+    derivation. The actor planner's IndicatorRef key strips dot-notation
+    subfields and applies the ``_{timeframe}`` suffix to the base name — the
+    same resolution ``TriggerEvaluator`` uses for both operands. Right operand
+    fields are optional and absent for legacy constant-value conditions.
+    """
+    from backend_nautilus.backtest.actor_planner import IndicatorRef
+
+    refs = [
+        IndicatorRef(
+            condition.module,
+            condition.indicator,
+            getattr(condition, "timeframe", None),
         )
     ]
+    value_indicator = getattr(condition, "value_indicator", None)
+    if value_indicator is not None:
+        refs.append(
+            IndicatorRef(
+                condition.module,
+                value_indicator,
+                getattr(condition, "value_timeframe", None),
+            )
+        )
+    return tuple(refs)
+
+
+def _right_operand_refs(condition: Any) -> list[Any]:
+    return list(condition_operand_refs(condition)[1:])
 
 
 def prepare_strategies_for_planning(strategies: Iterable[Any]) -> tuple[Any, ...]:

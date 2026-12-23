@@ -1117,6 +1117,72 @@ def _reject_replay_only_depth_live(loaded_strategy: Any) -> None:
         sys.exit(2)
 
 
+def _reject_intrabar_evaluation_live(loaded_strategy: Any) -> None:
+    """Rechaza evaluation.mode=interval/on_change en cualquier carril live (exit 2)."""
+    from backend_nautilus.signals.strategy_validator import (
+        validate_intrabar_comparison_support,
+    )
+
+    for strategy in loaded_strategy.strategies.values():
+        try:
+            validate_intrabar_comparison_support(strategy)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
+    offenders = [
+        strategy for strategy in loaded_strategy.strategies.values()
+        if getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+        in ("interval", "on_change")
+    ]
+    if not offenders:
+        return
+    modes = {
+        getattr(getattr(strategy, "evaluation", None), "mode", None)
+        for strategy in offenders
+    }
+    if modes == {"interval"}:
+        details = ", ".join(
+            f"'{strategy.name}' (interval_seconds={getattr(strategy.evaluation, 'interval_seconds', None)})"
+            for strategy in offenders
+        )
+        print(
+            "ERROR: interval evaluation mode cannot run live: "
+            f"{details}. Intrabar interval evaluation is fresh Replay Nautilus "
+            "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
+            file=sys.stderr,
+        )
+    elif modes == {"on_change"}:
+        details = ", ".join(
+            f"'{strategy.name}' (evaluation.mode=on_change)"
+            for strategy in offenders
+        )
+        print(
+            "ERROR: on_change evaluation mode cannot run live: "
+            f"{details}. Intrabar on_change evaluation is fresh Replay Nautilus "
+            "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
+            file=sys.stderr,
+        )
+    else:
+        details = ", ".join(
+            f"'{strategy.name}' "
+            f"(evaluation.mode={getattr(getattr(strategy, 'evaluation', None), 'mode', '?')}"
+            + (
+                f", interval_seconds={getattr(strategy.evaluation, 'interval_seconds', None)}"
+                if getattr(getattr(strategy, "evaluation", None), "mode", None) == "interval"
+                else ""
+            )
+            + ")"
+            for strategy in offenders
+        )
+        print(
+            "ERROR: intrabar evaluation mode cannot run live: "
+            f"{details}. Intrabar evaluation is fresh Replay Nautilus "
+            "(backtest) only; use evaluation.mode=bar_close or omit evaluation.",
+            file=sys.stderr,
+        )
+    sys.exit(2)
+
+
 def _layering_actor_needed(strategy_name: str, strategies_dir: str, *, loaded_strategy: Any = None) -> bool:
     """Phase 6 (raw-L2 depth feed pilot): does `strategy_name` reference any
     `layering_*` key? If so, the live rail must additively pull in
@@ -5362,6 +5428,7 @@ def main() -> None:
         sys.exit(2)
     args.strategy_yaml_sha256 = loaded_strategy.sha256
     _reject_replay_only_depth_live(loaded_strategy)
+    _reject_intrabar_evaluation_live(loaded_strategy)
     _check_live_feed_coverage(
         args.strategy, args.strategies_dir, loaded_strategy=loaded_strategy
     )

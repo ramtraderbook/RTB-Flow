@@ -101,6 +101,88 @@ _NEW_CONDITION_FIELD_KEYS = (
 _VALID_ONLY_AT_CLOSE = frozenset({"1D", "4h"})
 
 
+def _intrabar_comparison_error(name: str, mode: str, description: str, fields: list[str]) -> str:
+    fields_text = ", ".join(fields)
+    return (
+        f"Strategy '{name}': evaluation.mode={mode} no soporta la comparación "
+        f"con {fields_text} en la condición '{description}': "
+        "value_lag_evaluations y only_at_close mantienen su significado "
+        "documentado solo en evaluación al cierre de vela (mode=bar_close); "
+        "evaluar dentro de la vela no puede conservar su historial de "
+        "evaluaciones 5m ni el cierre UTC exacto del timeframe. Usá "
+        f"evaluation.mode=bar_close o quitá {fields_text}."
+    )
+
+
+def validate_intrabar_comparison_support(strategy: object) -> None:
+    """Reject lagged/TF-close comparisons in intrabar evaluation modes (S38).
+
+    ``value_lag_evaluations`` depends on the 5m evaluation sequence and
+    ``only_at_close`` on a completed 5m bar at an exact UTC TF close; neither
+    can keep its documented meaning when evaluating inside the bar, so fail
+    closed instead of changing semantics. Default bar_close is untouched.
+    """
+    evaluation = getattr(strategy, "evaluation", None)
+    mode = getattr(evaluation, "mode", "bar_close")
+    if mode not in ("interval", "on_change"):
+        return
+    name = getattr(strategy, "name", "?")
+    conditions = list(getattr(strategy, "required_conditions", ()) or ())
+    optional = getattr(strategy, "optional_conditions", None)
+    if optional is not None:
+        conditions.extend(getattr(optional, "conditions", ()) or ())
+    for cond in conditions:
+        fields = []
+        if getattr(cond, "value_lag_evaluations", None) is not None:
+            fields.append("value_lag_evaluations")
+        if getattr(cond, "only_at_close", None) is not None:
+            fields.append("only_at_close")
+        if fields:
+            raise StrategyValidationError(
+                _intrabar_comparison_error(
+                    name, mode, getattr(cond, "description", ""), fields
+                )
+            )
+
+
+def validate_raw_intrabar_comparison_support(
+    raw_data: object, *, name: str | None = None
+) -> None:
+    """Raw-YAML variant of S38 validation for API/Generator preflight."""
+    if not isinstance(raw_data, dict):
+        return
+    evaluation = raw_data.get("evaluation")
+    if not isinstance(evaluation, dict):
+        return
+    mode = evaluation.get("mode")
+    if mode not in ("interval", "on_change"):
+        return
+    strategy_name = name or raw_data.get("name") or "?"
+    conditions: list[object] = []
+    required = raw_data.get("required_conditions")
+    if required is None:
+        required = raw_data.get("entry_conditions", [])
+    if isinstance(required, list):
+        conditions.extend(required)
+    optional = raw_data.get("optional_conditions")
+    if isinstance(optional, dict) and isinstance(optional.get("conditions"), list):
+        conditions.extend(optional["conditions"])
+    for cond in conditions:
+        if not isinstance(cond, dict):
+            continue
+        fields = [
+            field for field in ("value_lag_evaluations", "only_at_close")
+            if cond.get(field) is not None
+        ]
+        if fields:
+            raise StrategyValidationError(
+                _intrabar_comparison_error(
+                    strategy_name, mode, str(cond.get("description", "")), fields
+                )
+            )
+
+
+
 def _is_number(v) -> bool:
     """True only for a FINITE real number. bool is an int subclass but is NOT a
     valid numeric config value. NaN/Inf are numbers but slip past every ``<= 0`` /
@@ -399,6 +481,8 @@ def validate_and_normalize_strategy(
                 f"condición '{cond.description}': only_at_close={only_at_close!r} "
                 f"inválido; esperado uno de {sorted(_VALID_ONLY_AT_CLOSE)}"
             )
+
+    validate_intrabar_comparison_support(strategy)
 
     # ── FIX 5: module NAME validity (typo guard) on every condition ───────────
     # A condition on an unknown/typo'd module NAME (not one of general/orderflow/

@@ -9,7 +9,7 @@ from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import InstrumentId
 
 from backend.indicators.depth.pay_movement import PAY_MIN_BTC, PayMovementDetector
-from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.data.depth_data import RawL2Snapshot, record_depth_publication
 from backend_nautilus.indicators.depth.pulling_actor import _book
 from backend_nautilus.indicators.depth.raw_book_tracker import RawBookTracker
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -99,5 +99,6 @@ class PayMovementActor(Actor):
                 self._detector._detect_pay_patterns(now)
                 self._detector._calculate_indicators(now)
                 self._publish(self._detector.get_indicators())
+                record_depth_publication(self._registry, "PayMovementActor")
             except (TypeError, ValueError, OverflowError):
                 self._reset()

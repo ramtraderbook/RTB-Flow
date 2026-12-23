@@ -646,10 +646,20 @@ class CampaignDriver:
         `machine.mint()`)."""
         try:
             yaml_dict = yaml.safe_load(yaml_bytes)
+            from backend_nautilus.signals.strategy_loader import reject_duplicate_evaluation_keys
+            reject_duplicate_evaluation_keys(
+                yaml_bytes, yaml_dict, source=str(self._candidate_id),
+            )
         except yaml.YAMLError as exc:
             raise MintedYamlUnparseableError(
                 f"candidate_id={self._candidate_id!r}: yaml_bytes no parsea "
                 f"como YAML valido -- rehusado antes de tocar machine.mint(): "
+                f"{exc}"
+            ) from exc
+        except ValueError as exc:
+            raise MintedYamlUnparseableError(
+                f"candidate_id={self._candidate_id!r}: yaml_bytes invalido "
+                f"(evaluation) -- rehusado antes de tocar machine.mint(): "
                 f"{exc}"
             ) from exc
 

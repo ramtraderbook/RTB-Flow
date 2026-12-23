@@ -24,7 +24,11 @@ def validate_strategy_version(strategy_id: str, yaml_bytes: bytes, expected_sha2
     if sha256_bytes(yaml_bytes) != expected_sha256:
         raise ValueError("YAML hash mismatch")
     try:
+        from backend_nautilus.signals.strategy_loader import reject_duplicate_evaluation_keys
         from backend_nautilus.campaign.oos_policy import validate_strategy_parameters
+        reject_duplicate_evaluation_keys(
+            yaml_bytes, yaml.safe_load(yaml_bytes), source=strategy_id,
+        )
         validate_strategy_parameters(project_parameters(yaml_bytes))
     except (UnsafeArtifact, yaml.YAMLError, UnicodeError, ValueError) as exc:
         raise ValueError("invalid strategy YAML") from exc

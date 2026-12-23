@@ -8,7 +8,7 @@ from nautilus_trader.model.data import DataType, TradeTick
 from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.data.depth_data import RawL2Snapshot, record_depth_publication
 from backend_nautilus.indicators.depth.pulling_detector import RawPullingDetector
 from backend_nautilus.indicators.depth.raw_book_tracker import RawBookTracker, valid_number
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -88,6 +88,8 @@ class PullingActor(Actor):
                 price = (max(bids) + min(asks)) / 2 if result.status in ('seed', 'ready') else None
                 self._detector.update(result, price=price)
                 self._publish(self._detector.get_indicators())
+                if result.status == 'ready':
+                    record_depth_publication(self._registry, "PullingActor")
             except (TypeError, ValueError, OverflowError):
                 self._invalidate()
 

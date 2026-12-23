@@ -19,6 +19,10 @@ class BacktestInvalidStrategyError(Exception):
     """
 
 
+class IntrabarEvaluationUnsupportedError(ValueError):
+    """Intrabar (interval/on_change) evaluation requested in an unsupported lane/execution mode."""
+
+
 class SignalType(Enum):
     LONG = "LONG"
     SHORT = "SHORT"
@@ -161,6 +165,27 @@ _ADMITTED_MACRO_STRATEGIES: WeakValueDictionary[int, "Strategy"] = WeakValueDict
 
 
 @dataclass
+class EvaluationConfig:
+    """Configuración de cadencia de evaluación de entradas de una estrategia."""
+
+    mode: str = "bar_close"            # "bar_close" | "interval" | "on_change"
+    interval_seconds: Optional[int] = None  # solo mode == "interval"
+
+    @property
+    def is_interval(self) -> bool:
+        return self.mode == "interval"
+
+    @property
+    def is_on_change(self) -> bool:
+        return self.mode == "on_change"
+
+    @property
+    def is_intrabar(self) -> bool:
+        """True for the tick-driven modes (interval and on_change)."""
+        return self.mode in ("interval", "on_change")
+
+
+@dataclass
 class Strategy:
     """Una estrategia de trading completa."""
     name: str
@@ -185,6 +210,25 @@ class Strategy:
     exit_config: Optional[ExitConfig] = None
     macro_entry_gate_enabled: bool = True
     execution: ExecutionConfig = field(default_factory=ExecutionConfig, repr=False)
+
+    @property
+    def evaluation(self) -> EvaluationConfig:
+        """Opt-in evaluation cadence; excluded from dataclass fields/asdict on purpose.
+
+        The historical strict-parser fingerprint test (test_execution_config.py)
+        hashes `asdict(strategy)` for every repo YAML; keeping `evaluation` as a
+        model attribute rather than a dataclass field preserves that baseline
+        while still exposing the parsed config on the Strategy model.
+        """
+        ev = self.__dict__.get("_evaluation")
+        if ev is None:
+            ev = EvaluationConfig()
+            self.__dict__["_evaluation"] = ev
+        return ev
+
+    @evaluation.setter
+    def evaluation(self, value: EvaluationConfig) -> None:
+        self.__dict__["_evaluation"] = value
 
     def _macro_entry_gate_is_admitted(self) -> bool:
         return _ADMITTED_MACRO_STRATEGIES.get(id(self)) is self

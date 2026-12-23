@@ -176,6 +176,270 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills. It is a **fixed-slippage baseline, NOT a pessimistic floor**: `TradeSimulator` fills synchronously at the signal price with no next-tick drift, so it does not bound real execution from below — a live/real fill can still be worse than compat's number.
 
+### Intrabar entry evaluation (opt-in, Replay Nautilus only)
+
+A YAML strategy may opt into tick-driven entry evaluation with the optional
+top-level `evaluation` mapping (see `manual/MANUAL_YAML.md` for field syntax and
+errors):
+
+```yaml
+evaluation:
+  mode: interval              # or mode: on_change
+  interval_seconds: 5   # integer >= 1, divisor of 300 (UTC epoch grid); interval only
+```
+
+- **Default unchanged:** absent `evaluation` or `mode: bar_close` keeps today's
+  5m bar-close evaluation, price source (`ohlcv_close`) and byte-identical
+  `metrics.json`, `trades.json` and `equity.json` (no new result keys).
+- **Grid semantics:** in `mode: interval`, each evaluation runs on the first
+  trade whose timestamp is at or after the next UTC grid multiple of
+  `interval_seconds`, at most once per grid step; steps with no trade are
+  skipped. `now_ms` is that trade's timestamp and the evaluation/entry price is
+  that trade's price (not `ohlcv_close`). The 5m `on_bar` keeps all its other
+  work (exits, trailing, funding, liquidation halt, bar diagnostics) but does not
+  call entry evaluation. In `interval` (and `on_change`), a MARKET entry decided
+  on a trade is sent on a later trade — never filled against the trade that
+  produced the decision — while the evaluation price stays the triggering
+  trade's price (S24).
+- **Change-driven semantics (`mode: on_change`):** takes no other key (no
+  `interval_seconds`). The watched set is every registry key the strategy's
+  entry conditions read — required and optional conditions, every loaded
+  strategy/side, **both operands**: the left operand (`indicator` + `timeframe`)
+  and, for an indicator-vs-indicator condition, the right operand
+  (`value_indicator` + `value_timeframe`) — resolved exactly as entry
+  evaluation resolves them (base before dot-notation plus the `_{tf}` suffix
+  when the operand declares a timeframe), computed once deterministically with
+  no YAML list; `exit_conditions` are not watched. On every trade tick, after the actors have processed that trade, the
+  strategy compares the current registry value of each watched key against the
+  value remembered from the previous trade tick. If any differs, it runs one
+  entry evaluation with `now_ms` equal to that trade's timestamp and the trade's
+  price (S4), then remembers the current values. Nothing is remembered before
+  the first trade, so the first trade evaluates. `None` equals `None`; `NaN`
+  equals `NaN`; any other difference in value or type is a change. At most one
+  evaluation per trade tick. The 5m bar close keeps all its other work but does
+  not call entry evaluation; a key that only changes at bar close is detected on
+  the first trade after it changed. Entry evaluation applies the same guards as
+  `mode: interval` (and the same entry-bar clipping below, with the same
+  documented `exit_conditions` exception). A change blocked by any guard other
+  than the strategy's entry conditions being false (warm-up, liquidation halt,
+  signal window, open position or in-flight exit, cooldown, daily limits, macro /
+  market-mode gate) stays pending per strategy and is retried on the following
+  trades with each trade's own timestamp and price until it is no longer blocked;
+  it is then evaluated once and cleared. False entry conditions clear the pending
+  evaluation (it was evaluated), and a pending retry plus a new change on the same
+  trade still produce one evaluation. A pre-submission entry refusal (sizing /
+  non-positive or zero-rounded qty, minimum notional, execution gate, native start
+  latch or protective-order block, unrecovered-overfill halt, limit-plan refusal,
+  or submit failure) also keeps the change pending and retries it on the next
+  trade; its refusal log line and any refusal counter are emitted once per pending
+  change, not on every retry. Once an order is submitted the change is consumed,
+  even if the venue later rejects or cancels it. A condition on a key that changes
+  continuously (for example a VWAP refreshed every 250 ms) makes `on_change`
+  evaluate at that key's refresh rate.
+- **No fill on the deciding trade (S24); deferred re-check (S25):** in
+  `interval` and `on_change`, a MARKET entry decided on a trade or on a snapshot
+  is sent on a later trade and never fills against the trade/snapshot that
+  produced the decision; the decision's price and timestamp remain those of the
+  deciding event. Before a deferred entry is sent it is re-checked: besides the
+  existing entry guards, it is refused while any depth key watched by that
+  strategy is held by an S21 gap. The refusal leaves no position, signal,
+  cooldown or daily count, and in `on_change` the change stays pending and is
+  retried once the held key is released. An entry counts for the UTC day in
+  which it is sent: a deferred entry decided on the last trade of a UTC day
+  claims its daily slot on the new day when submitted. If the new day has no
+  slot left, the deferred entry is refused and refunded before submission; a
+  refund never makes a counter negative and never touches another UTC day's
+  count. This daily-limit send-day rule applies only to intrabar modes;
+  `bar_close`, live and maker keep their behavior.
+- **No position without protection (S26) and feed order (S33):** in
+  `interval` and `on_change`, the replay delivers each trade's synthetic quote
+  immediately before the trade (the same order maker execution already uses),
+  and the strategy refuses these modes on a feed without that order. The venue
+  therefore never holds a quote older than the last processed trade and never
+  receives, after an entry, the quote of a trade that preceded it: no stop,
+  target or entry fills at a price that no trade from the fill onward printed.
+  After an entry fills the venue must accept its native stop, or the position is
+  closed at market on the next possible trade and booked as a `stop_loss` exit.
+  The stop used for every decision and for the order is the same tick-rounded
+  trigger the venue receives (S34); a rounded stop at or beyond the market
+  counts as passed and closes on the next trade as `stop_loss`. Take-profits
+  are armed only after the stop is accepted. A stop rejected as in the market
+  returns to that same decision instead of closing blindly. If the market
+  already passed the stop the position closes at market on the next possible
+  trade, never left open without a stop; a scheduled stop close blocks exits
+  evaluated at a 5m bar close (except a real liquidation) and is booked once as
+  `stop_loss` on the next trade. A failed scheduled close dispatch (refusal or
+  exception) never leaves the strategy believing an exit is in flight; it is
+  retried on the next trade (S36). If the data ends before another trade, the
+  position closes as `END_OF_DATA`.
+  **A price that touches a target is not a fill (S28):** while the stop of an
+  intrabar entry is not accepted by the venue, every processed trade from the
+  fill onward is checked against the stop, whatever targets were touched before
+  (touching a target never suppresses a passed-stop check). If the stop was
+  passed and the venue has not accepted it, the position closes at market on the
+  next trade as `stop_loss`, once; only an executed target order counts as a
+  target exit. A stop accepted after a close was scheduled/submitted is
+  canceled instead of arming take-profits, so it can never double or reverse the
+  exit. A scheduled close is not lost while another exit is in flight or when
+  its submission is refused; it is retried on the next trade. An in-flight close
+  order that is rejected or partially filled keeps its pending exit state for
+  retry (the position is not treated as flat early), and a rejected stop-resize
+  after a TP1 partial still leaves the remainder on its stop with one full exit
+  and no reversal. This path is scoped to `interval`/`on_change`;
+  default/bar-close, maker and live paths are unchanged.
+  **Previous-position events (S37):** only in `interval`/`on_change` Replay
+  (never in `bar_close`, live or maker), rejected, denied, canceled, expired and
+  fill events for an order of a previous position (entry, stop, TP1, TP2 or
+  close) are routed by their `client_order_id` and never roll back, refund or
+  lose tracking of a new entry; signals, filled entries and tracked positions
+  always match. If an ignored fill leaves the venue position different from the
+  tracked one, it is not discarded silently: the excess is reconciled with a
+  market order.
+- **Depth snapshot events (S18–S22):** when the watched set contains keys
+  published by a Module 3.2 depth actor, `on_change` also runs the same
+  comparison when a book snapshot arrives: `RawL2Snapshot` for raw-L2 actors
+  (Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement/
+  Refreshing) or `BucketedDepthSnapshot` for bucketed depth actors (DOM, WALLS,
+  STACKING, EXHAUSTION). The subscribed data class(es) are derived once from the
+  watched keys through the actor planner's key-to-actor resolution (no
+  hand-written key list); the subscription and gap holds include right-hand
+  depth keys (`value_indicator` + `value_timeframe`) resolved through the same
+  mapping; a strategy with no watched depth key subscribes to
+  nothing. The comparison runs only after every depth actor has processed the
+  same snapshot (Nautilus starts actors before strategies, so their subscription
+  handlers run first; pinned by a real `BacktestEngine` test). `now_ms` is the
+  snapshot's `ts_event` and the evaluation price is the price of the last
+  already-processed trade, never a later trade or a book price. Before the first
+  trade there is no evaluation and the change stays pending. Only
+  `RawL2Snapshot` carries the `gap`, `no_data` and `reseed` flags;
+  `BucketedDepthSnapshot` has none and its format does not change. A flagged
+  snapshot does not itself trigger an evaluation. Until the raw-L2 actors
+  feeding a held key have published from a valid book again, the raw-L2 depth
+  keys are excluded from the comparison and keep their pre-gap remembered
+  values; keys from other sources (bucketed depth keys and non-depth keys) keep
+  being compared, also on trades during the gap. While any depth key of a
+  strategy is held, that strategy is not evaluated: a change in its other keys
+  stays pending until the book is valid again. Completed pending changes stay
+  pending while their strategy watches a held key. Once the relevant raw-L2
+  actors publish from a valid book, the comparison resumes against the pre-gap
+  values, so a change across the gap is evaluated once and values the actors
+  cleared never count as a change. The 0.5 s sim-time publication throttle of
+  LAYERING, DOM, WALLS, STACKING and EXHAUSTION means a throttled actor may skip
+  the first valid snapshot after a gap; the raw-L2 hold persists until that
+  actor actually publishes valid values (unthrottled raw actors wait for their
+  own valid publication state), so the still-cleared registry value is never
+  treated as a change. A MARKET entry
+  evaluated from a snapshot is submitted on the next trade tick and fills there;
+  entry-bar clipping still starts at that fill. Stop, target, quantity and
+  minimum notional are taken from the snapshot decision and are not recomputed
+  on the next trade, so a price jump can open beyond a tight stop or target; if
+  the next trade is already past the decision-time stop, the position is closed
+  at market on the following possible trade and booked as `stop_loss` (S26),
+  never left open without a stop.
+  The signal window is checked with the snapshot's own timestamp first and
+  again on the submitting trade. With a nonzero venue latency setting, latency
+  counts from the trade tick that submits the deferred order, not from the
+  snapshot. Raw L2 is sampled at 100 ms; DOM, WALLS, STACKING, EXHAUSTION and
+  LAYERING throttle publication to 0.5 s sim-time, so the comparison observes
+  their post-throttle values. Depth remains SCREENING-only: no queue/fill
+  fidelity, not Cribado, not live, and no promotion.
+- **Same guards as bar close:** valid `ohlcv_close` warm-up, no liquidation halt
+  suppression, signal window checked against the trade timestamp, position and
+  in-flight-exit gates, cooldown and daily limits. Opt-in interval runs label
+  `metrics.json` with `evaluation_mode: interval` and
+  `evaluation_interval_seconds`; opt-in `on_change` runs label
+  `evaluation_mode: on_change` and no `evaluation_interval_seconds`; default
+  runs gain no keys.
+- **Limits (fail-closed, clear message naming the strategy and reason; same for
+  `interval` and `on_change`):**
+  - **Replay Nautilus only.** Cribado (single and batch cache evaluators)
+    rejects intrabar strategies before loading any cache; the live launcher
+    rejects them with exit code 2. Generator/Campaign cache callers inherit the
+    Cribado rejection.
+  - **No maker execution:** `execution.entry_order: limit` (and post-only
+    maker `tp_order: limit_post_only`) is rejected.
+  - **Native bracket exits required:** `--legacy-bar-exits` (or
+    `native_bracket_exits=False`) is rejected.
+  - **No mixed settings in one engine:** loading a whole directory is tolerant
+    of strategies with different `evaluation` settings (S32); strategies that
+    would run together in one engine must declare the same `evaluation`, and
+    mixed settings still fail with a clear error before any evaluation at
+    runtime.
+  - **Duplicate / merge keys fail closed:** duplicate keys inside `evaluation`,
+    a duplicate top-level `evaluation` key, a duplicate of `evaluation` or of its
+    keys supplied through a YAML merge at any depth (including nested `<<` merges
+    and merge lists), and YAML merge keys (`<<`) inside the `evaluation` mapping
+    are rejected for every mode with `StrategyValidationError`. Plain aliases
+    that do not create duplicates remain allowed; parsing of every other
+    strategy section is unchanged. The API YAML validation (`/api/nautilus/
+    backtest/validate-yaml` and inline preflight), the Generator manual YAML
+    validation/save paths and Campaign raw-YAML intake apply the same raw-text
+    check as the file loader (S29). The Generator manual validation paths also
+    parse and validate the `evaluation` content with the loader's parser,
+    returning HTTP 400 with its message on an invalid shape or value; because
+    those manual requests go to Cribado, they reject a valid `evaluation.mode:
+    interval` or `on_change` before the run with a message naming the mode and
+    saying it requires a fresh Replay Nautilus. YAML without `evaluation` (or
+    with `bar_close`) behaves as before.
+  - **Mode errors list all values (S31):** a missing `evaluation.mode` or an
+    invalid value reports `bar_close`, `interval` and `on_change`.
+  - **Lagged / TF-close comparisons rejected inside the bar:** an entry
+    condition using `value_lag_evaluations` or `only_at_close` keeps its
+    documented meaning only in default/bar-close evaluation (it depends on the
+    sequence of 5m evaluations and on a completed 5m bar closing exactly at a
+    UTC timeframe close). In `interval` and `on_change` such a strategy is
+    rejected with a clear error naming the strategy, mode and field at
+    load/validation (loader, validator, API YAML validation, Generator manual
+    validation, Campaign preflight) and at runtime before any evaluation.
+    Plain `value_indicator` + `value_timeframe` comparisons (without
+    lag/`only_at_close`) are supported and evaluated inside the bar.
+  - **Execution mode:** only `--execution-mode nautilus_trade_fill` supports
+    intrabar evaluation. `compat_fixed_slippage` and `nautilus_l2_fill` are
+    rejected (CLI exit 2; the L2 coordinator raises a named scope error) before
+    any engine is created. Parallel Cribado rejects the whole batch before
+    starting workers or opening any cache. The strategy itself raises the same
+    scope error before any evaluation when its `execution_mode` is not
+    `nautilus_trade_fill` or its `backtest_config` is missing, so non-CLI callers
+    cannot run intrabar strategies on another fill model (S27). The strategy
+    also refuses intrabar modes when the Replay feed does not carry the paired
+    quote-before-trade order (S33).
+- **Entry-bar clipping (S10):** on the 5m close of the entry bar, bar-level
+  exit computations — trailing, the ExitManager's price-level checks (SL/TP and
+  related price levels), MTM extremes, and the liquidation check — use only
+  prices from the entry fill onward. A pre-entry wick in that bar cannot move
+  the trailing stop or trigger a price-level exit. In `interval` and
+  `on_change`, a fill whose timestamp equals the bar close timestamp is clipped
+  like any other entry bar (S30), and that timestamp is also the first
+  millisecond of the following bar, so the tracker stays active for that next
+  bar too and no pre-fill trade from the boundary enters its extremes (S35);
+  other modes keep the strict comparison and are unchanged.
+- **YAML `exit_conditions` exception (by design):** `exit_conditions` compare
+  shared registry indicators, and indicators are never clipped per position.
+  `ohlcv_5m_high` / `ohlcv_5m_low` describe the whole 5m bar and therefore
+  include prices from before the entry within the entry bar (the same behavior
+  LIMIT mid-bar entries already had). Choose indicators whose definition fits
+  the intended exit timing.
+- **Still bar-anchored:** the default `cooldown_seconds: 300` still applies in
+  interval and on_change modes; funding settlement and the liquidation halt
+  remain 5m bar-close anchored (only entry evaluation moves inside the bar); 4h
+  context refresh, `_last_bar_close_*` EOD/funding metadata, `exit_decision_ms`
+  (a bar marker, not the fill timestamp; `exit_fill_time_ms` is the fill time),
+  and same-bar diagnostics remain anchored to the bar grid. Maker/limit paths
+  are excluded.
+
+Indicator update timing relevant to interval and on_change evaluation (from Log L3):
+
+| Update timing | Indicator families / keys |
+|---|---|
+| Every trade (in-progress bar) | `ohlcv_{tf}_*` in-progress bar, `delta_current_{tf}`, `bar_stats_*` |
+| Throttled inside the bar (sim-time) | aggressive/whale, sweep, VWAP and multi-period VWAP, volume profile / VAH / VAL / VPOC / `value_area_state_*`, price levels, level rejection, liquidations (250 ms); funding, net positions, changepoint (500 ms); footprint live scalars, absorption, imbalance (1,000 ms); velocity (10 s buckets); OI (new 5 m period) |
+| Bar close only (5m accumulation keys) | `ohlcv_close`, CVD registry keys, `delta_{tf}` and `delta_accum_*`, trapped, general accumulators, flow confluence, OI signals (`oi_squeeze_*`), `sweep_follow_through_*` |
+| Bar close of each technical indicator's own timeframe | all Module 3.3 technical keys (ATR, EMA, BB, …) update at the close of their own timeframe (`docs/MODULO_3_3_TECHNICAL_INDICATORS.md`) |
+| 4h bar close | market mode |
+
+Exits remain bar-close (or native bracket orders) in this first version; only
+entry evaluation moves inside the bar. Maker/limit paths are excluded.
+
 > **Cribado cache warmup default: 14 → 60 days (ADR-0012).** `build_cache_nautilus.py --warmup-days` (and the mirrored defaults in `backend_nautilus/backtest/nautilus_cache.py` and `backend/api/cache_routes.py`) now default to **60**, not 14. Reason: `initialized ≠ converged` — recursive smoothers (EMA/Wilder RMA/MACD) stay cold-start-biased for ~3× their period, and in a chunk-built cache a 14d warmup let several medium-horizon keys (`atr_1D`, `rsi_1D`, `dmi_1D`, `sma_1D_50`, `ema_1D_20`, `keltner_1D_*`, `changepoint_*_4h`) publish chunk-boundary artifacts — `initialized == True` but the value's bias differed per chunk, a non-reproducible pseudo-signal. 60 days rescues those; it does NOT rescue the longest-lookback keys (`ema_4h_200`, `ema_1D_200`, `ema_1D_50`, `macd_1D`/`macd_signal_1D`/`macd_hist_1D`, `adx_1D`, `changepoint_prob_1D`/`changepoint_detected_1D`/`changepoint_run_length_1D` — these need 78–600d, explicitly out of scope), which stay MASKED and now honestly publish `None` in the cache instead of a biased value. Full per-key convergence table: `docs/ADR/ADR-0012-highTF-cache-convergence-mask.md`; masked-key list: `docs/BACKTEST_INDICATOR_TIERS.md`. **If you have an existing 14d-warmup cache, rebuild it** — the gate change bumps `code_hash`.
 
 > **Ranking-replay warmup continuity (G6, 2026-07-09):** when you re-run a

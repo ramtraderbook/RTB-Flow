@@ -45,6 +45,11 @@ def _make_strategy(exit_config: ExitConfig):
     # A1: from_signal now reads strategy.allowed_market_modes (must be a real list,
     # not a Mock — the code copies it via list(...)).
     strategy.allowed_market_modes = ["TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE", "TRANSITION"]
+    # Market execution (no maker replay feed required). A bare Mock here would
+    # make `uses_maker_execution` truthy and trigger the maker replay guard.
+    strategy.execution = SimpleNamespace(
+        uses_maker_execution=False, entry_order="market"
+    )
     return strategy
 
 
@@ -63,6 +68,11 @@ def _bare_native_strategy(
     """
     strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
     strat._sim = sim
+    strat._config = SimpleNamespace(
+        live_mode=False,
+        execution_mode="nautilus_trade_fill",
+        backtest_config=None,
+    )
     strat._current_position = None
     # JD cleanup: bare __new__ harness never runs __init__, so the position
     # gate's `self._pending_native_exit is not None` read in `_evaluate`

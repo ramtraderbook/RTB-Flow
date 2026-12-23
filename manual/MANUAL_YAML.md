@@ -46,6 +46,9 @@ max_daily_trades: N
 execution:                     # Opcional; omitilo para conservar la ejecución estándar
   entry_order: market
   tp_order: limit
+evaluation:                    # Opcional; omitilo para evaluar al cierre de vela 5m
+  mode: interval               # "interval" (con interval_seconds) o "on_change"
+  interval_seconds: 5          # solo con mode: interval
 
 # ── CONTEXTO DE MERCADO ──
 allowed_market_modes:
@@ -198,7 +201,261 @@ max_daily_trades: 20      # Agresivo
 Límite duro de trades por día (00:00 UTC se reinicia). Protege contra
 estrategias que generan demasiadas señales en condiciones de alta volatilidad.
 
+### evaluation (opcional)
+
+Controla **cuándo se evalúan las entradas** de la estrategia. Omitir el bloque (o
+usar `mode: bar_close`) conserva el comportamiento histórico: evaluación al cierre
+de cada vela de 5 minutos. Es solo para backtest/Replay Nautilus; Cribado y live
+la rechazan fail-closed.
+
+```yaml
+evaluation:
+  mode: interval              # "bar_close" (default) | "interval" | "on_change"
+  interval_seconds: 5         # obligatorio con mode: interval; entero >= 1 divisor de 300
+```
+
+- `mode: bar_close` (o bloque ausente): evalúa solo en `on_bar(5m)`, con precio de
+  `ohlcv_close` y sin cambios en los archivos de resultado. Un `evaluation.mode`
+  ausente o inválido lista `bar_close`, `interval` y `on_change` entre los
+  valores esperados (S31).
+- `mode: interval`: evalúa entradas desde ticks de aggTrade en la grilla UTC de
+  `interval_seconds`, una vez por paso (el primer trade en cada paso; los pasos sin
+  trade se saltean), con `now_ms` = timestamp del trade y precio = precio de ese
+  trade. Las salidas siguen siendo al cierre de vela 5m (más brackets nativos).
+  En el cierre de la vela de entrada, el trailing, los chequeos de precio del
+  ExitManager, los extremos MTM y el chequeo de liquidación solo usan precios
+  desde el fill de entrada en adelante (sin wicks previos). **Excepción por
+  diseño:** los `exit_conditions` YAML comparan indicadores del registry tal
+  como se publican y no se recortan por posición; los indicadores de vela como
+  `ohlcv_5m_high`/`ohlcv_5m_low` incluyen precios anteriores a la entrada dentro
+  de la vela de entrada. Los indicadores nunca se recortan por posición: elegí
+  indicadores cuya definición coincida con la intención. El funding y la
+  liquidación siguen anclados a la vela de 5m; `exit_decision_ms` es un
+  marcador de vela, no el timestamp del fill (`exit_fill_time_ms` es el fill).
+  El `cooldown_seconds` default de 300 s sigue aplicando en modo interval.
+  Mantiene los mismos guards que el cierre de vela: warm-up válido de
+  `ohlcv_close`, sin liquidation halt, ventana `--signal-start` (el fin se
+  deriva de `--to`), posición/exit in-flight, cooldown y límite diario. Una
+  entrada MARKET decidida en un trade se envía en un trade posterior y nunca se
+  llena contra el trade que produjo la decisión; el precio de evaluación sigue
+  siendo el del trade disparador (S24).
+- `mode: on_change`: evalúa en el trade donde cambia alguna clave usada por las
+  condiciones de entrada. No acepta otras claves (ni `interval_seconds`).
+  - **Conjunto observado (watched set):** toda clave de registry que leen las
+    condiciones de entrada de la estrategia (required y optional, todos los
+    lados/estrategias cargadas), **ambos operandos**: el izquierdo
+    (`indicator` + `timeframe`) y, si la condición compara contra otro
+    indicador, el derecho (`value_indicator` + `value_timeframe`), resueltos
+    exactamente igual que en la evaluación de entrada: base antes de la
+    notación con punto y sufijo `_{tf}` si el operando declara timeframe. Se
+    calcula una sola vez, de forma determinística, sin lista YAML que mantener.
+    Las `exit_conditions` **no** se observan.
+  - **Disparo:** en cada tick de trade, después de que los actores procesaron
+    ese trade, la estrategia compara el valor actual en el registry de cada
+    clave observada contra el valor recordado del tick anterior. Si al menos una
+    difiere, corre **una** evaluación de entrada con `now_ms` = timestamp de ese
+    trade y precio = precio de ese trade (mismo S4 que interval), y luego
+    recuerda los valores actuales. Antes del primer trade no hay nada recordado,
+    así que el primer trade evalúa. `None` es igual a `None`; `NaN` es igual a
+    `NaN`; cualquier otra diferencia de valor o de tipo es un cambio. Como
+    máximo una evaluación por tick. El cierre de vela 5m hace todo lo de hoy
+    salvo llamar a la evaluación de entrada; una clave que solo cambia al
+    cierre de vela se detecta en el primer trade posterior al cambio. Aplica los
+    mismos guards que `mode: interval` (warm-up, sin liquidation halt, ventana
+    `--signal-start`, posición/exit in-flight, cooldown y límite diario) y el
+    mismo recorte de la vela de entrada desde el fill (con la excepción
+    documentada de `exit_conditions`). Un cambio bloqueado por cualquier guard
+    distinto de que las condiciones de entrada de la estrategia sean falsas
+    (warm-up, liquidation halt, ventana de señales, posición abierta o exit
+    in-flight, cooldown, límite diario, gate macro / market-mode) queda pendiente
+    por estrategia y se reintenta en los trades siguientes con el timestamp y el
+    precio de cada trade hasta que deja de estar bloqueado; entonces se evalúa
+    una vez y se limpia. Condiciones de entrada falsas limpian la evaluación
+    pendiente (ya se evaluó), y un reintento pendiente junto con un cambio nuevo
+    en el mismo trade producen una sola evaluación. Un rechazo de la entrada antes
+    de enviar la orden (sizing / qty no positiva o redondeada a cero, mínimo
+    notional, gate de ejecución, latch de inicio nativo o bloqueo por orden
+    protectora abierta, halt por overfill no recuperado, rechazo del plan limit o
+    fallo de envío) también mantiene el cambio pendiente y se reintenta en el
+    siguiente trade; su línea de log y cualquier contador de rechazo se emiten una
+    vez por cambio pendiente, no en cada reintento. Una vez enviada la orden, el
+    cambio se consume aunque el venue después la rechace o cancele. Una condición
+    sobre una clave que cambia continuamente (por ejemplo un VWAP refrescado cada
+    250 ms) hace que este modo evalúe a la cadencia de refresco de esa clave.
+  - **Evento de snapshot de profundidad:** si el conjunto observado incluye
+    claves publicadas por actores del Módulo 3.2 depth, `mode: on_change`
+    también corre la misma comparación cuando llega un snapshot de libro:
+    `RawL2Snapshot` para actores raw-L2 (Layering/Pulling/Spoofing/Flipping/
+    LTHT/PassiveAbsorption/PayMovement/Refreshing) o `BucketedDepthSnapshot`
+    para los bucketed DOM, WALLS, STACKING y EXHAUSTION. La clase de dato se
+    deriva una vez del mapeo clave→actor del planificador (sin lista de claves
+    a mano); la suscripción y las retenciones por gap incluyen las claves depth
+    del operando derecho (`value_indicator` + `value_timeframe`), resueltas con
+    el mismo mapeo. Una estrategia sin clave depth observada no se suscribe a
+    nada. La
+    comparación corre solo después de que todos los actores depth procesaron el
+    mismo snapshot (Nautilus inicia actores antes que estrategias; fijado por un
+    test con `BacktestEngine` real). `now_ms` es el `ts_event` del snapshot y el
+    precio de evaluación es el del último trade ya procesado, nunca un trade
+    posterior ni un precio de libro. Antes del primer trade no se evalúa y el
+    cambio queda pendiente. Solo `RawL2Snapshot` lleva los flags `gap`,
+    `no_data` y `reseed`; `BucketedDepthSnapshot` no tiene ninguno y su formato
+    no cambia. Un snapshot marcado no dispara por sí solo una evaluación. Hasta
+    que los actores raw-L2 que alimentan una clave retenida publiquen de nuevo
+    desde un libro válido, las claves depth raw-L2 quedan fuera de la
+    comparación y conservan sus valores recordados pre-gap; las claves de otras
+    fuentes (claves depth bucketed y claves no-depth) se siguen comparando,
+    también en trades durante el gap. Mientras cualquier clave depth de una
+    estrategia esté retenida, esa estrategia no se evalúa: un cambio en sus
+    otras claves queda pendiente hasta que el libro sea válido de nuevo. Los
+    cambios pendientes completados siguen pendientes mientras su estrategia
+    observe una clave retenida. Cuando los actores raw-L2 relevantes publican
+    desde un libro válido, la comparación se reanuda contra los valores
+    pre-gap, así un cambio a través del gap se evalúa una sola vez y los
+    valores que los actores limpiaron nunca cuentan como cambio. El throttle
+    de publicación de 0,5 s de tiempo simulado de LAYERING, DOM, WALLS,
+    STACKING y EXHAUSTION hace que un actor con throttle pueda saltear el primer
+    snapshot válido después de un gap; la retención raw-L2 continúa hasta que
+    ese actor publica valores válidos (los actores raw sin throttle esperan su
+    propio estado de publicación válida), así el valor aún limpiado en el
+    registry nunca se trata como cambio. Una entrada MARKET evaluada desde un snapshot se envía en
+    el siguiente tick de trade y se llena ahí; el recorte de la vela de entrada
+    sigue arrancando en ese fill. El stop, el target, la cantidad y el mínimo
+    notional se toman de la decisión del snapshot y no se recalculan en el
+    siguiente trade, así un salto de precio puede abrir más allá de un stop o
+    target ajustados; si el siguiente trade ya está más allá del stop de
+    decisión, la posición se cierra a mercado en el siguiente trade posible y se
+    registra como `stop_loss` (S26), nunca queda abierta sin stop. La ventana de
+    señales se chequea primero con el timestamp
+    propio del snapshot y otra vez en el trade que envía la orden. Con latencia
+    de venue mayor que cero, la latencia cuenta desde el tick de trade que envía
+    la orden diferida, no desde el snapshot. El L2 crudo se muestrea cada
+    100 ms; DOM, WALLS, STACKING, EXHAUSTION y LAYERING publican con throttle de
+    0,5 s de tiempo simulado, así que la comparación ve sus valores
+    post-throttle. Depth sigue siendo SCREENING-only: sin fidelidad de
+    cola/fill, no Cribado, no live, no promoción.
+- **Sin fill en el trade de decisión (S24) y re-chequeo diferido (S25):** en
+  `interval` y `on_change`, una entrada MARKET decidida en un trade (o en un
+  snapshot) se envía en un trade posterior y nunca se llena contra el
+  trade/snapshot que produjo la decisión; el precio y timestamp de la
+  evaluación siguen siendo los del evento de decisión. Antes de enviar una
+  entrada diferida se re-chequean los guards de entrada y se rechaza si alguna
+  clave depth observada por la estrategia está retenida por un gap S21; el
+  rechazo no deja posición, señal, cooldown ni cuenta diaria, y en `on_change`
+  el cambio queda pendiente y se reintenta cuando la clave retenida se libera.
+  Cada entrada cuenta para el día UTC en que se envía: una entrada diferida
+  decidida en el último trade de un día UTC ocupa su cupo diario en el día nuevo
+  al enviarse. Si el día nuevo no tiene cupo disponible, la entrada diferida se
+  rechaza y se reembolsa antes de enviar; un reembolso nunca deja un contador
+  negativo ni toca el cupo de otro día UTC. Esta regla de cupo diario por día de
+  envío aplica solo a los modos intrabar; `bar_close`, live y maker no cambian.
+  En `interval` y `on_change`, un fill cuyo timestamp coincide con el cierre de
+  una vela entregada después también se recorta como cualquier vela de entrada
+  (S30); esa vela y la siguiente quedan recortadas desde el fill, de modo que
+  ningún trade de esa frontera anterior al fill entra en los extremos de la
+  vela siguiente (S35). Los modos `bar_close`/default conservan su comparación
+  estricta.
+- **Sin posición sin protección (S26) y orden de la alimentación (S33):** en
+  `interval` y `on_change`, el replay entrega cada trade con su cotización
+  sintética inmediatamente antes (el mismo orden que ya usa maker), y la
+  estrategia rechaza estas modalidades si la alimentación no tiene ese orden.
+  Por eso el venue nunca tiene una cotización anterior al último trade
+  procesado y no recibe, después de una entrada, la cotización de un trade
+  previo: ningún stop, target o entrada se llena a un precio que ningún trade
+  desde el fill imprimió. Tras el fill de una entrada el venue debe aceptar su
+  stop nativo, o la posición se cierra a mercado en el siguiente trade posible
+  y se registra como salida `stop_loss`. El stop que se usa para chequear y para
+  la orden es el mismo trigger redondeado al tick del instrumento (S34); un
+  stop redondeado en o más allá del mercado cuenta como pasado y la posición se
+  cierra en el siguiente trade como `stop_loss`. Los take-profit se arman solo
+  después de aceptado el stop. Un stop rechazado por estar en el mercado vuelve
+  a esa misma decisión en vez de cerrar a ciegas. Si el mercado ya pasó el
+  stop, la posición se cierra a mercado en el siguiente trade posible, nunca
+  queda abierta sin stop; un cierre por stop programado bloquea las salidas
+  evaluadas en el cierre de vela 5m (salvo una liquidación real) y se registra
+  una sola vez como `stop_loss` en el siguiente trade. Si un envío de cierre
+  programado falla o lanza una excepción antes de despachar, no deja la
+  estrategia creyendo que hay un cierre en vuelo: se reintenta en el siguiente
+  trade (S36). Si los datos terminan antes de otro trade, la posición se cierra
+  como `END_OF_DATA`.
+  **Tocar un target no es un fill (S28):** mientras el stop de una entrada
+  intrabar no fue aceptado por el venue, cada trade procesado desde el fill en
+  adelante se chequea contra el stop, sin importar qué targets se tocaron antes
+  (tocar un target nunca suprime el chequeo de stop pasado). Si el stop fue
+  pasado y el venue no lo aceptó, la posición se cierra a mercado en el
+  siguiente trade como `stop_loss`, una sola vez; solo una orden de target
+  ejecutada cuenta como salida de target. Un stop aceptado después de programar
+  o enviar un cierre se cancela en vez de armar take-profits, para que nunca
+  duplique ni revierta la salida. Un cierre programado no se pierde mientras
+  otra salida está en vuelo ni si su envío es rechazado: se reintenta en el
+  siguiente trade. Una orden de cierre en vuelo rechazada o parcialmente
+  ejecutada conserva su estado pendiente para reintento (la posición no se trata
+  como plana antes de tiempo), y un resize de stop rechazado tras un TP1 parcial
+  deja el remanente en su stop con una sola salida completa y sin reversión.
+  Este camino aplica solo a `interval`/`on_change`; el modo default/bar-close,
+  maker y live no cambian.
+  **Eventos de una posición anterior (S37):** solo en `interval`/`on_change`
+  Replay (nunca en `bar_close`, live ni maker), un rechazo, denegación,
+  cancelación, expiración o fill de una orden de una posición anterior (entrada,
+  stop, TP1, TP2 o cierre) se decide por su `client_order_id` y nunca hace
+  rollback, refund, ni pierde el tracking de una entrada nueva; señales,
+  entradas llenadas y posiciones seguidas coinciden. Si un fill ignorado deja la
+  posición del venue distinta de la seguida, no se descarta en silencio: se
+  reconcilia cerrando el exceso con una orden a mercado.
+- Límites fail-closed de `mode: interval` y `mode: on_change` (mismos límites):
+  solo Replay Nautilus (`--execution-mode nautilus_trade_fill`;
+  `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache
+  (tampoco en batch paralelo, que rechaza todo el lote antes de abrir cache o
+  workers), no live; requiere `execution.entry_order: market` (rechaza ejecución
+  maker, incluido `tp_order: limit_post_only`) y brackets nativos
+  (`--legacy-bar-exits` rechazado). La propia estrategia rechaza el modo
+  intrabar antes de cualquier evaluación si `execution_mode` no es
+  `nautilus_trade_fill` o falta `backtest_config` (S27), así un caller que no
+  pasa por el CLI no puede correrlo sobre otro modelo de fill. La estrategia
+  también rechaza los modos intrabar si la alimentación Replay no entrega el
+  par cotización-antes-de-trade (S33). Cargar un
+  directorio completo es tolerante a estrategias con distinto `evaluation`
+  (S32); si esas estrategias se van a correr juntas en un mismo motor, la
+  configuración mixta sigue fallando con un error claro antes de cualquier
+  evaluación.
+  - **Comparaciones con lag / `only_at_close` rechazadas dentro de la vela:**
+    `value_lag_evaluations` y `only_at_close` mantienen su significado
+    documentado solo en evaluación al cierre de vela (`mode: bar_close`):
+    dependen de la secuencia de evaluaciones 5m y de una vela completa en un
+    cierre UTC exacto del timeframe. En `mode: interval` y `mode: on_change` una
+    condición de entrada con cualquiera de esos campos se rechaza fail-closed
+    con un error claro (estrategia, modo y campo) al cargar/validar y en
+    runtime antes de evaluar. Las comparaciones `value_indicator` +
+    `value_timeframe` sin esos campos sí se permiten y se evalúan dentro de la
+    vela.
+- Cualquier otra forma o valor (bloque no mapping, clave desconocida, modo
+  desconocido, `interval_seconds` ausente/0/negativo/no divisor de 300/no entero,
+  `interval_seconds` u otra clave con `mode: on_change`, claves duplicadas dentro
+  de `evaluation`, `evaluation` duplicado en el nivel superior o duplicado de
+  `evaluation` o de sus claves provisto vía merge a cualquier profundidad
+  (incluidos merges `<<` anidados y listas de merge), o claves de merge `<<`
+  dentro de `evaluation`) falla al cargar la estrategia con un error claro; nunca
+  se ignora en silencio. Los aliases YAML simples que no crean duplicados siguen
+  funcionando. La validación de YAML de la API, los caminos manuales/guardado
+  del Generator y la ingesta de YAML crudo de Campaign aplican el mismo chequeo
+  de texto crudo que el loader de archivos para duplicados/merges de `evaluation`
+  (S29). La validación manual del Generator además parsea y valida el contenido de
+  `evaluation` con el parser del loader, devolviendo HTTP 400 con su mensaje ante
+  una forma o valor inválido; como esos caminos manuales corren en Cribado,
+  rechazan una estrategia válida con `evaluation.mode: interval` u `on_change`
+  antes de correr, con un mensaje que nombra el modo e indica que requiere un
+  fresh Replay Nautilus. Un YAML sin `evaluation` (o con `bar_close`) se comporta
+  como antes.
+- Un run interval registra `evaluation_mode: interval` y
+  `evaluation_interval_seconds` en `metrics.json`; un run `on_change` registra
+  `evaluation_mode: on_change` (sin `evaluation_interval_seconds`); el path
+  default no agrega claves.
+
 ### execution (opcional)
+
+> Ver también los límites de `evaluation.mode: interval` y
+> `evaluation.mode: on_change` arriba: exigen entrada MARKET y brackets
+> nativos, y rechazan maker/`--legacy-bar-exits`.
 
 Configuración de órdenes del Motor Nautilus. Omitir el bloque, o usar
 `entry_order: market` y `tp_order: limit`, conserva el comportamiento estándar.
@@ -516,6 +773,13 @@ Reglas semánticas (motor canónico `backend_nautilus/signals/trigger_evaluator.
   (el timestamp capturado no está exactamente `5m × N` antes en sim-time) ⇒ condición
   `False`. El estado de lag vive en la instancia del evaluador/estrategia y usa solo
   sim-time; su historial está acotado (`deque(maxlen = max lag)`).
+- **Intrabar (`evaluation.mode: interval` / `on_change`):** `value_indicator` +
+  `value_timeframe` sin lag ni cierre de TF se evalúa normalmente dentro de la vela. Una
+  condición de entrada con `value_lag_evaluations` o `only_at_close` se rechaza con
+  error claro (estrategia, modo y campo) al cargar/validar y en runtime antes de evaluar:
+  evaluar dentro de la vela no puede conservar la secuencia de evaluaciones 5m ni usar
+  una vela terminada en el cierre UTC exacto del TF. Ambos campos siguen soportados en
+  el modo default/`bar_close`.
 - **Cribado (cache Nautilus):** estas condiciones se evalúan desde los snapshots 5m en
   orden por el mismo `YAMLSignalStrategy._evaluate`/`TriggerEvaluator`; si el snapshot no
   provee el operando necesario (clave referenciada ausente del snapshot actual y no

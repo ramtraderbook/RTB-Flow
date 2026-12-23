@@ -247,6 +247,18 @@ campos opcionales (ausentes por defecto ⇒ comportamiento existente byte-idént
 - Historial de lag: estado en la instancia del evaluador/estrategia, keyed por
   condición, actualizado una vez por evaluación 5m después de evaluar, usando solo
   sim-time (`bar.ts_event`/`now_ms`), acotado (`deque(maxlen = lag)`).
+- `evaluation.mode: interval` / `on_change` (entrada intrabar, Replay Nautilus): una
+  condición de entrada con `value_lag_evaluations` o `only_at_close` se rechaza
+  fail-closed con error claro (estrategia, modo y campo) al cargar/validar y en runtime
+  antes de evaluar: evaluar dentro de la vela no puede preservar la secuencia de
+  evaluaciones 5m ni usar una vela terminada en el cierre UTC exacto del timeframe.
+  `value_indicator` + `value_timeframe` sin esos campos sí se evalúa dentro de la vela;
+  el modo default/`bar_close` conserva la semántica documentada de ambos campos.
+- Con `evaluation.mode: on_change`, el conjunto observado incluye ambos operandos de cada
+  condición de entrada (izquierdo `indicator`+`timeframe` y derecho
+  `value_indicator`+`value_timeframe`, resueltos exactamente como en la evaluación), y
+  las suscripciones y retenciones por gap de depth incluyen las claves depth del
+  operando derecho.
 
 ### Fail-closed y validación
 

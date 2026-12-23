@@ -6,7 +6,7 @@ from nautilus_trader.model.data import DataType, TradeTick
 from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.data.depth_data import RawL2Snapshot, record_depth_publication
 from backend_nautilus.indicators.depth.pulling_actor import _book
 from backend_nautilus.indicators.depth.refreshing_detector import RawRefreshingDetector
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -95,5 +95,6 @@ class RefreshingActor(Actor):
                           for level in state.levels]
                 for key, value in zip(KEYS, (levels, state.active, direction)):
                     self._registry.set(key, value)
+                record_depth_publication(self._registry, "RefreshingActor")
             except (TypeError, ValueError, OverflowError):
                 self._unknown()

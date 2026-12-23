@@ -6,7 +6,7 @@ from nautilus_trader.model.data import DataType
 from nautilus_trader.model.identifiers import InstrumentId
 
 from backend.indicators.depth.ltht import _classify_persistence
-from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.data.depth_data import RawL2Snapshot, record_depth_publication
 from backend_nautilus.indicators.depth.pulling_actor import _book
 from backend_nautilus.indicators.depth.raw_wall_tracker import RawWallTracker
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -81,3 +81,4 @@ class LTHTActor(Actor):
                        'ltht_nearest_ask': ask[0] if ask else None,
                        'channeling_active': active, 'channeling_high': high,
                        'channeling_low': low, 'channeling_range': high - low if active else None})
+        record_depth_publication(self._registry, "LTHTActor")

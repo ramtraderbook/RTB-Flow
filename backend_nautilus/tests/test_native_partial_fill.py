@@ -11,6 +11,7 @@ from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
+from backend_nautilus.tests._native_stub import open_order
 
 
 def _build_strategy() -> YAMLSignalStrategy:
@@ -514,7 +515,7 @@ def test_partial_close_multi_slice_fills_book_delta_not_cumulative_sum() -> None
     tp1_cumulative_slices = [1.54, 4.46, 7.37, 10.29, 13.20, 16.12, 19.04, 21.95, 22.92]
     slice_qty = 0.025 / len(tp1_cumulative_slices)
 
-    fake_tp1_order = SimpleNamespace(is_closed=False)
+    fake_tp1_order = open_order("CID-EXIT-TP1")
 
     def _fake_order(cid) -> SimpleNamespace:
         # Cython-strict mirror of the REAL `Cache.order`: it only accepts a
@@ -683,7 +684,7 @@ def test_deferred_partial_tp1_leg_survives_sibling_sl_full_close() -> None:
     strategy.cancel_order = lambda *a, **k: None  # type: ignore[assignment]
 
     # TP1 order stays mid-fill (never is_closed) so partial-close keeps deferring.
-    fake_tp1_order = SimpleNamespace(is_closed=False)
+    fake_tp1_order = open_order("CID-EXIT-TP1")
 
     def _fake_order(cid) -> SimpleNamespace:
         # Cython-strict mirror of the real Cache.order (raises on a plain str).

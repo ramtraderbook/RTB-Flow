@@ -49,6 +49,7 @@ def _bare_partial_close_strategy(reason: str, sl_order_closed: bool = False):
     strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
     strat._instrument_id = "BTCUSDT-PERP.BINANCE"
     strat._pending_native_exit_reason = reason
+    strat._pending_native_exit = None
     strat._native_open_trade = {
         "exit_fill_quantity": 0.003,          # a partial slice has landed
         "exit_client_order_id": "EXIT-CID",

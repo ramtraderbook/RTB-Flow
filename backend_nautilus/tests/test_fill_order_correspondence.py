@@ -17,6 +17,7 @@ def _bare_strategy() -> YAMLSignalStrategy:
     strat._pending_native_entry = None
     strat._pending_native_exit = None
     strat._pending_native_exit_reason = None
+    strat._current_position = None
     return strat
 
 

@@ -51,6 +51,7 @@ from backend_nautilus.signals.yaml_signal_strategy import (
     YAMLSignalStrategy,
     YAMLSignalStrategyConfig,
 )
+from backend_nautilus.tests._native_stub import open_order
 
 
 def _build_strategy() -> YAMLSignalStrategy:
@@ -112,7 +113,7 @@ def test_terminal_tp1_partial_then_sl_splits_into_two_attributed_legs() -> None:
     strategy.cancel_order = lambda *a, **k: None  # type: ignore[assignment]
 
     # TP1 order stays mid-fill (never is_closed) so partial-close keeps deferring.
-    fake_tp1_order = SimpleNamespace(is_closed=False)
+    fake_tp1_order = open_order("CID-EXIT-TP1")
 
     def _fake_order(cid):
         # Cython-strict mirror of the real Cache.order (raises on a plain str).

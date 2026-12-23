@@ -1172,6 +1172,7 @@ def _run_day_chunked_by_subwindow(
     replay_end_ns: int = 0,
     raw_l2_data_dir: str | None = None,
     maker_strategy=None,
+    intrabar_strategy=None,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1290,7 +1291,9 @@ def _run_day_chunked_by_subwindow(
                 last_tick_ts_ns = int(ticks_window[-1].ts_event)
                 _add_replay_trade_batch(
                     engine, instrument, ticks_window,
-                    feed_bracket_quotes=feed_bracket_quotes, maker_strategy=maker_strategy,
+                    feed_bracket_quotes=feed_bracket_quotes,
+                    maker_strategy=maker_strategy,
+                    intrabar_strategy=intrabar_strategy,
                 )
                 added_anything = True
 
@@ -1520,6 +1523,9 @@ def _save_outputs(
     from backend_nautilus.native.engine_provenance import engine_provenance
     metrics["indicator_engine"] = engine_provenance()
     metrics["execution_mode"] = execution_mode
+    evaluation_metadata_fn = getattr(signal_strategy, "evaluation_result_metadata", None)
+    if callable(evaluation_metadata_fn):
+        metrics.update(evaluation_metadata_fn())
     metrics["strategy"] = strategy_name
     metrics["capital"] = capital
     metrics["leverage"] = leverage
@@ -2927,29 +2933,151 @@ def _abort_if_compat_drops_depth(plan: Any, dependency_plan_active: bool) -> Non
     sys.exit(1)
 
 
-def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes, maker_strategy=None):
+def _abort_if_intrabar_evaluation_unsupported(
+    strategies,
+    *,
+    legacy_bar_exits: bool,
+    use_nautilus_cache: bool = False,
+    execution_mode: str = "nautilus_trade_fill",
+) -> None:
+    """Fail-closed S6/S38 scope limits for intrabar (interval/on_change) evaluation before the run starts."""
+    for strategy in strategies:
+        ev = getattr(strategy, "evaluation", None)
+        mode = getattr(ev, "mode", "bar_close")
+        if mode not in ("interval", "on_change"):
+            continue
+        name = getattr(strategy, "name", "?")
+        from backend_nautilus.signals.strategy_validator import (
+            validate_intrabar_comparison_support,
+        )
+
+        try:
+            validate_intrabar_comparison_support(strategy)
+        except ValueError as exc:
+            print(f"\nError: {exc}", file=sys.stderr)
+            sys.exit(2)
+        if use_nautilus_cache:
+            if mode == "interval":
+                print(
+                    "\nError: --use-nautilus-cache does not support interval evaluation "
+                    f"(strategy '{name}', evaluation.mode=interval).\n"
+                    "  Cribado evaluates 5m snapshots only at bar close; run a fresh "
+                    "Replay Nautilus (without --use-nautilus-cache) or use "
+                    "evaluation.mode=bar_close.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "\nError: --use-nautilus-cache does not support on_change evaluation "
+                    f"(strategy '{name}', evaluation.mode=on_change).\n"
+                    "  Cribado evaluates 5m snapshots only at bar close; run a fresh "
+                    "Replay Nautilus (without --use-nautilus-cache) or use "
+                    "evaluation.mode=bar_close.",
+                    file=sys.stderr,
+                )
+            sys.exit(2)
+        if execution_mode != "nautilus_trade_fill":
+            if mode == "interval":
+                print(
+                    "\nError: interval evaluation does not support execution mode "
+                    f"'{execution_mode}' for strategy '{name}' "
+                    "(evaluation.mode=interval).\n"
+                    "  Only --execution-mode nautilus_trade_fill supports interval "
+                    "evaluation; compat_fixed_slippage and nautilus_l2_fill are rejected.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "\nError: on_change evaluation does not support execution mode "
+                    f"'{execution_mode}' for strategy '{name}' "
+                    "(evaluation.mode=on_change).\n"
+                    "  Only --execution-mode nautilus_trade_fill supports on_change "
+                    "evaluation; compat_fixed_slippage and nautilus_l2_fill are rejected.",
+                    file=sys.stderr,
+                )
+            sys.exit(2)
+        if legacy_bar_exits:
+            if mode == "interval":
+                print(
+                    "\nError: interval evaluation requires native bracket exits; "
+                    f"--legacy-bar-exits is not supported for strategy '{name}'.\n"
+                    "  Remove --legacy-bar-exits (or use evaluation.mode=bar_close).",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "\nError: on_change evaluation requires native bracket exits; "
+                    f"--legacy-bar-exits is not supported for strategy '{name}'.\n"
+                    "  Remove --legacy-bar-exits (or use evaluation.mode=bar_close).",
+                    file=sys.stderr,
+                )
+            sys.exit(2)
+        execution = getattr(strategy, "execution", None)
+        if getattr(execution, "uses_maker_execution", False):
+            features = []
+            if getattr(execution, "entry_order", None) == "limit":
+                features.append("execution.entry_order=limit")
+            if getattr(execution, "tp_order", None) == "limit_post_only":
+                features.append("execution.tp_order=limit_post_only")
+            if mode == "interval":
+                print(
+                    "\nError: interval evaluation does not support maker execution "
+                    f"for strategy '{name}' ({', '.join(features)}).\n"
+                    "  Use MARKET entry execution (execution.entry_order=market) with "
+                    "evaluation.mode=interval.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "\nError: on_change evaluation does not support maker execution "
+                    f"for strategy '{name}' ({', '.join(features)}).\n"
+                    "  Use MARKET entry execution (execution.entry_order=market) with "
+                    "evaluation.mode=on_change.",
+                    file=sys.stderr,
+                )
+            sys.exit(2)
+
+
+def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes,
+                            maker_strategy=None, intrabar_strategy=None):
     """Add the trades (and optional quotes) to an empty replay batch."""
     from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
     from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
+    from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
 
-    if maker_strategy is None:
+    if maker_strategy is None and intrabar_strategy is None:
         engine.add_data(ticks, sort=False)
         if feed_bracket_quotes:
             engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
         return
 
-    if not feed_bracket_quotes:
+    if maker_strategy is not None and not feed_bracket_quotes:
         raise MakerExecutionUnsupportedError("Maker execution requires the synthetic Replay quote feed.")
-    # Quote-only matching: otherwise a trade can match on the prior quote before
-    # its own quote arrives. Alternate pairs so equal-ms trades cannot reorder
+    if maker_strategy is None and intrabar_strategy is not None and not feed_bracket_quotes:
+        raise IntrabarEvaluationUnsupportedError(
+            "Intrabar evaluation requires the paired Replay quote feed."
+        )
+    # Quote-only matching for maker: otherwise a trade can match on the prior
+    # quote before its own quote arrives. Intrabar evaluation uses the same
+    # [quote, trade] order so the venue never holds a quote older than the last
+    # processed trade (S33). Alternate pairs so equal-ms trades cannot reorder
     # book updates. Trades still drive signals and the LAST price.
     quotes = quotes_from_trade_ticks(ticks, instrument)
     batch = [event for pair in zip(quotes, ticks, strict=True) for event in pair]
     engine.add_data(batch, sort=False)
     # Confirm the engine accepted the paired feed, not just a config flag.
-    if engine.data != batch:
-        raise MakerExecutionUnsupportedError("Maker execution requires the synthetic Replay quote feed.")
-    maker_strategy._maker_replay_quotes_loaded = True
+    if maker_strategy is not None:
+        if engine.data != batch:
+            raise MakerExecutionUnsupportedError(
+                "Maker execution requires the synthetic Replay quote feed."
+            )
+        maker_strategy._maker_replay_quotes_loaded = True
+    else:
+        if len(engine.data) < len(batch) or engine.data[-len(batch):] != batch:
+            raise IntrabarEvaluationUnsupportedError(
+                "Intrabar evaluation requires the paired Replay quote feed."
+            )
+        intrabar_strategy._intrabar_replay_quotes_loaded = True
 
 
 def _resolve_limit_fill_rule(args, strategies) -> str | None:
@@ -3109,8 +3237,13 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
     # Productive L2 has its own authority-bound source contract.  It must not
     # touch legacy strategy/date/data discovery or legacy output projection.
     if args.execution_mode == "nautilus_l2_fill":
+        from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
+
         try:
             result = _run_l2_cli(args)
+        except IntrabarEvaluationUnsupportedError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
         except (RuntimeError, ValueError) as exc:
             print(f"Error: {exc}")
             sys.exit(1)
@@ -3244,6 +3377,12 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
         print("\n  Fix the YAML (or pick a valid --strategy) and re-run.")
         print(f"{'='*60}\n")
         sys.exit(1)
+    _abort_if_intrabar_evaluation_unsupported(
+        strategies_for_plan.values(),
+        legacy_bar_exits=bool(args.legacy_bar_exits),
+        use_nautilus_cache=bool(args.use_nautilus_cache),
+        execution_mode=args.execution_mode,
+    )
     if not args.use_nautilus_cache and args.execution_mode != "nautilus_trade_fill":
         from backend_nautilus.signals.execution_config import (
             MakerExecutionUnsupportedError,
@@ -3754,6 +3893,13 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
         )
     )
     maker_strategy = strat if limit_fill_rule is not None else None
+    intrabar_strategy = (
+        strat if any(
+            getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+            in ("interval", "on_change")
+            for strategy in strategies_for_plan.values()
+        ) else None
+    )
     engine.add_venue(**_build_replay_venue_kwargs(args, limit_fill_rule))
     engine.add_instrument(instrument)
 
@@ -3851,7 +3997,9 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
                 if ticks:
                     _add_replay_trade_batch(
                         engine, instrument, ticks,
-                        feed_bracket_quotes=_feed_bracket_quotes, maker_strategy=maker_strategy,
+                        feed_bracket_quotes=_feed_bracket_quotes,
+                        maker_strategy=maker_strategy,
+                        intrabar_strategy=intrabar_strategy,
                     )
                 if bars:
                     engine.add_data(bars, sort=False)
@@ -3937,7 +4085,9 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
                     if ticks:
                         _add_replay_trade_batch(
                             engine, instrument, ticks,
-                            feed_bracket_quotes=_feed_bracket_quotes, maker_strategy=maker_strategy,
+                            feed_bracket_quotes=_feed_bracket_quotes,
+                            maker_strategy=maker_strategy,
+                            intrabar_strategy=intrabar_strategy,
                         )
                     if bars:
                         engine.add_data(bars, sort=False)
@@ -3981,6 +4131,7 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
                         replay_start_ns=replay_start_ns,
                         replay_end_ns=replay_end_ns,
                         maker_strategy=maker_strategy,
+                        intrabar_strategy=intrabar_strategy,
                     )
                 if truncated:
                     # The unobserved remainder cannot seed a later day's empty bars.

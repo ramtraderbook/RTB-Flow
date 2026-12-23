@@ -25,6 +25,8 @@ siguen el mismo patrón: `@customdataclass` + `class X(Data):`.
 
 from __future__ import annotations
 
+import weakref
+
 import pyarrow as pa
 
 from nautilus_trader.core.data import Data
@@ -138,3 +140,44 @@ class RawL2Snapshot(Data):
             "ts_init": pa.int64(),
         },
     )
+
+
+# ── Valid-book publication provenance (S21 extended) ────────────────────────
+#
+# Depth actors publish into a RegistryAdapter; the strategy needs to know when
+# the specific actors feeding held keys have actually published from a valid
+# (non-flagged) book, because throttled actors may skip the first valid snapshot
+# after a gap and leave the cleared registry value in place. This is a
+# read-only side channel keyed by the registry instance; it never adds registry
+# keys and is deterministic (monotonic integer sequence, no wall clock).
+
+_DEPTH_PUBLICATION_STATE: "weakref.WeakKeyDictionary[object, dict]" = weakref.WeakKeyDictionary()
+
+
+def _depth_publication_state(registry) -> dict:
+    state = _DEPTH_PUBLICATION_STATE.get(registry)
+    if state is None:
+        state = {"seq": 0, "last": {}}
+        _DEPTH_PUBLICATION_STATE[registry] = state
+    return state
+
+
+def record_depth_publication(registry, actor_name: str) -> None:
+    """Record that `actor_name` published from a valid (non-flagged) book."""
+    state = _depth_publication_state(registry)
+    state["seq"] += 1
+    state["last"][actor_name] = state["seq"]
+
+
+def depth_publication_checkpoint(registry) -> int:
+    """Return the current publication sequence for `registry`."""
+    state = _DEPTH_PUBLICATION_STATE.get(registry)
+    return int(state["seq"]) if state is not None else 0
+
+
+def depth_actor_publication_sequences(registry) -> dict[str, int]:
+    """Return the latest valid-publication sequence per actor name."""
+    state = _DEPTH_PUBLICATION_STATE.get(registry)
+    if state is None:
+        return {}
+    return dict(state["last"])

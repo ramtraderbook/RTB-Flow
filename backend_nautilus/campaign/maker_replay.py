@@ -21,6 +21,8 @@ def maker_replay_argv(yaml_bytes: bytes) -> list[str]:
     """Use the CLI's opt-in predicate; leave admission/errors to the Replay CLI."""
     try:
         document = yaml.safe_load(yaml_bytes)
+        from backend_nautilus.signals.strategy_loader import reject_duplicate_evaluation_keys
+        reject_duplicate_evaluation_keys(yaml_bytes, document, source="maker_replay_argv")
         if isinstance(document, dict) and 'execution' in document:
             if parse_execution_config(document['execution']).uses_maker_execution:
                 return ['--limit-fill-rule', LIMIT_FILL_RULE]

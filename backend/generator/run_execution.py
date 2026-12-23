@@ -3,12 +3,12 @@
 from dataclasses import asdict
 from typing import Any
 
-from backend_nautilus.signals.execution_config import parse_execution_config
-
 
 def normalize_run_execution(raw: object) -> dict[str, Any] | None:
     if raw is None:
         return None
+    from backend_nautilus.signals.execution_config import parse_execution_config
+
     if isinstance(raw, dict) and raw.get("entry_order") == "limit":
         raw = {
             "entry_offset_bps": 2,

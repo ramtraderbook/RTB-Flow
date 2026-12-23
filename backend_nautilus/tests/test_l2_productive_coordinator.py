@@ -1,6 +1,8 @@
 """Strict-TDD productive coordinator boundary for validated L2 bundles."""
 from __future__ import annotations
 
+import pytest
+
 
 def _two_eligible_context(tmp_path):
     import json
@@ -201,3 +203,127 @@ def test_validated_execution_threshold_excludes_before_construction(tmp_path, mo
     monkeypatch.setattr("backend_nautilus.backtest.engine_runner.build_raw_actors_and_strategy", lambda **_: (_ for _ in ()).throw(AssertionError("construction")))
     result = run_validated_l2_replay(context)
     assert result.audit["segments"][0]["reason"] == "duration_below_warmup_plus_margin"
+
+
+def test_bound_l2_interval_strategy_rejected_before_engine_creation(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from backend_nautilus.backtest.l2_runner import IntrabarEvaluationUnsupportedError
+    from backend_nautilus.backtest.l2_manifest import validate_replay_bundle
+    from backend_nautilus.tests.test_l2_manifest import (
+        _bundle_hash,
+        _rebind_bundle,
+        _write_producer_bundle,
+    )
+
+    bundle_path, authority_path, files = _write_producer_bundle(
+        tmp_path, strategy_fixture="parity_test.yaml"
+    )
+    strategy_path = files["strategy"]
+    strategy_path.chmod(0o644)
+    strategy_path.write_text(
+        strategy_path.read_text(encoding="utf-8").rstrip()
+        + "\nevaluation:\n  mode: interval\n  interval_seconds: 5\n",
+        encoding="utf-8",
+    )
+    strategy_path.chmod(0o444)
+    strategy_sha = hashlib.sha256(strategy_path.read_bytes()).hexdigest()
+    strategy_size = strategy_path.stat().st_size
+
+    authority_body = json.loads(authority_path.read_text(encoding="utf-8"))
+    authority_body["strategy"]["sha256"] = strategy_sha
+    authority_body["strategy"]["size"] = strategy_size
+    authority_path.chmod(0o644)
+    authority_path.write_text(
+        json.dumps(authority_body, sort_keys=True, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    authority_path.chmod(0o444)
+
+    bundle_body = json.loads(bundle_path.read_text(encoding="utf-8"))
+    bundle_body["strategy"]["sha256"] = strategy_sha
+    bundle_body["strategy"]["size"] = strategy_size
+    bundle_body["authority_hash"] = _bundle_hash(authority_body)
+    _rebind_bundle(bundle_path, bundle_body)
+
+    context = validate_replay_bundle(bundle_path, authority_path, project_id="rtb")
+    monkeypatch.setattr(
+        "backend_nautilus.backtest.l2_runner.BacktestEngine",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("engine created before interval rejection")
+        ),
+    )
+    monkeypatch.setattr(
+        "backend_nautilus.backtest.l2_runner.build_raw_actors_and_strategy",
+        None,
+        raising=False,
+    )
+    from backend_nautilus.backtest.l2_runner import run_validated_l2_replay
+
+    with pytest.raises(IntrabarEvaluationUnsupportedError, match="interval") as exc:
+        run_validated_l2_replay(context)
+    msg = str(exc.value)
+    assert context.loaded_strategy.yaml_name in msg
+    assert "nautilus_l2_fill" in msg
+
+
+def test_bound_l2_on_change_strategy_rejected_before_engine_creation(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from backend_nautilus.backtest.l2_runner import IntrabarEvaluationUnsupportedError
+    from backend_nautilus.backtest.l2_manifest import validate_replay_bundle
+    from backend_nautilus.tests.test_l2_manifest import (
+        _bundle_hash,
+        _rebind_bundle,
+        _write_producer_bundle,
+    )
+
+    bundle_path, authority_path, files = _write_producer_bundle(
+        tmp_path, strategy_fixture="parity_test.yaml"
+    )
+    strategy_path = files["strategy"]
+    strategy_path.chmod(0o644)
+    strategy_path.write_text(
+        strategy_path.read_text(encoding="utf-8").rstrip()
+        + "\nevaluation:\n  mode: on_change\n",
+        encoding="utf-8",
+    )
+    strategy_path.chmod(0o444)
+    strategy_sha = hashlib.sha256(strategy_path.read_bytes()).hexdigest()
+    strategy_size = strategy_path.stat().st_size
+
+    authority_body = json.loads(authority_path.read_text(encoding="utf-8"))
+    authority_body["strategy"]["sha256"] = strategy_sha
+    authority_body["strategy"]["size"] = strategy_size
+    authority_path.chmod(0o644)
+    authority_path.write_text(
+        json.dumps(authority_body, sort_keys=True, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    authority_path.chmod(0o444)
+
+    bundle_body = json.loads(bundle_path.read_text(encoding="utf-8"))
+    bundle_body["strategy"]["sha256"] = strategy_sha
+    bundle_body["strategy"]["size"] = strategy_size
+    bundle_body["authority_hash"] = _bundle_hash(authority_body)
+    _rebind_bundle(bundle_path, bundle_body)
+
+    context = validate_replay_bundle(bundle_path, authority_path, project_id="rtb")
+    monkeypatch.setattr(
+        "backend_nautilus.backtest.l2_runner.BacktestEngine",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("engine created before on_change rejection")
+        ),
+    )
+    monkeypatch.setattr(
+        "backend_nautilus.backtest.l2_runner.build_raw_actors_and_strategy",
+        None,
+        raising=False,
+    )
+    from backend_nautilus.backtest.l2_runner import run_validated_l2_replay
+
+    with pytest.raises(IntrabarEvaluationUnsupportedError, match="on_change") as exc:
+        run_validated_l2_replay(context)
+    msg = str(exc.value)
+    assert context.loaded_strategy.yaml_name in msg
+    assert "nautilus_l2_fill" in msg
