@@ -6141,7 +6141,11 @@ def main() -> None:
             starting_balances=[f"{initial_capital} USDT"],
             default_leverage=Decimal(str(args.leverage)),
             bar_execution=False,
-            trade_execution=True,
+            # T5b: intrabar paper has the real quote stream, so the Sandbox L1
+            # book is fed by real quotes only (real quotes lost when trades
+            # advanced the shared book clock). Bar-close keeps its existing
+            # trade-fed venue configuration unchanged.
+            trade_execution=not _intrabar_run_requires_brackets,
         )
 
         node_config = TradingNodeConfig(

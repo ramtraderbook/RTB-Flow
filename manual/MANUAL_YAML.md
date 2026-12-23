@@ -564,11 +564,13 @@ execution:
 
 Semántica y garantías:
 
-- La orden se envía recién en la **cotización emparejada** del evento siguiente
-  en Replay, o en la siguiente cotización o trade en live (lo primero que llegue,
-  nunca contra el trade que decidió la entrada; el precio de decisión sigue
-  siendo el del evento que disparó la señal). Si al llegar la orden el precio
-  quedó más allá del peor precio, FOK o IOC se cancelan sin fill.
+- La orden se envía en Replay en la **cotización emparejada** del evento
+  siguiente; en live intrabar paper/testnet se envía en la decisión cuando el
+  libro real de cotizaciones no es más viejo que el trade de decisión (y no lo
+  excede por más de 1 s de tiempo de exchange), y si no espera la próxima
+  cotización/trade fresco. El precio de decisión sigue siendo el del evento que
+  disparó la señal. Si al llegar la orden el precio quedó más allá del peor
+  precio, FOK o IOC se cancelan sin fill.
 - **Una entrada muerta no deja estado:** no abre posición ni deja señal,
   cooldown, cupo diario ni tracking de entrada; la estrategia puede volver a
   entrar en un evento posterior. Un fill parcial de IOC sí es una entrada
@@ -583,7 +585,10 @@ Semántica y garantías:
   `_resize_bracket_sl_to_remaining`); antes de enviar el stop se usa la cantidad
   acumulada, entre envío y aceptación se traslada el resize pendiente, y tras
   aceptar se modifica o reemplaza el stop (en live un `STOP_MARKET` se
-  cancela/reemplaza, porque Binance rechaza su modify). Un modify rechazado
+  cancela/reemplaza, porque Binance rechaza su modify). Tras un TP1 parcial, el
+  stop se reduce al remanente confirmado por el venue en todas las entradas
+  intrabar (MARKET/FOK/IOC), no solo en maker, para que el clamp reduce-only no
+  vuelva a llenar una orden sobredimensionada. Un modify rechazado
   recupera el stop o cierra el remanente; una slice tardía que llega cuando el
   stop ya se disparó o hay un cierre en vuelo también se cierra, sin reversión
   ni remanente. El ledger, la fee, el VWAP de entrada, el precio de stop de

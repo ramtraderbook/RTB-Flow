@@ -198,22 +198,29 @@ evaluation:
   bracket exits for these modes (there is no bar-close alternative inside the
   bar); the runner logs that it did so. Live intrabar strategies subscribe to
   the real quote stream so the venue has a real best bid/ask, and quotes older
-  than the last processed trade are ignored by the strategy. A trade and its
-  quote may arrive in either order; a MARKET entry is submitted on a later
-  trade, and a `limit_fok`/`limit_ioc` entry is submitted on the next quote or
-  next trade (whichever arrives first) so it never waits forever for a paired
-  quote. The execution gate is re-checked at deferred send time, freshness/warm-up
-  gates apply to tick-driven evaluations, and S24-S37 hold adapted to the real
-  venue (stops are reduce-only native orders; a stop rejected as immediately
-  triggerable closes at market if a processed trade passed it). **Mainnet
-  (`--real`/`--mainnet-exec`) rejects `interval`/`on_change` and
-  `limit_fok`/`limit_ioc` with exit 2 before any network or node work**, in the
-  CLI, API and supervisor. Session snapshots/API status expose
-  `evaluation_mode`, `evaluation_interval_seconds`, `entry_order` and
-  `entries_killed`; per-entry records/logs carry decision event time, submit
-  time/price, and fill time/price. Testnet restarts with a persisted open
-  position refuse to arm (existing fail-closed reconciliation); paper Sandbox
-  boots flat.
+  than the last processed trade are ignored by the strategy. For intrabar paper
+  the Sandbox book is fed by the real quote stream only (`trade_execution=False`)
+  so trades cannot advance the L1 stale-guard clock and make real quotes be
+  skipped as stale; bar-close paper keeps its existing trade-fed venue
+  configuration. A live intrabar entry is submitted at the decision trade when
+  that quote book is not older than the decision and its lead is at most 1 s
+  (fixed event-time bound `_LIVE_ENTRY_MAX_BOOK_LEAD_NS`; exchange time only,
+  no wall clock), otherwise it is deferred and flushed on the next event that
+  brings a usable book — never from a stale burst or if the book is older than
+  the decision. Replay keeps its S24 deferral unchanged. The execution gate is
+  re-checked at deferred send time, freshness/warm-up gates apply to tick-driven
+  evaluations, and S24-S37 hold adapted to the real venue (stops are reduce-only
+  native orders; a stop rejected as immediately triggerable closes at market if
+  a processed trade passed it). **Mainnet (`--real`/`--mainnet-exec`) rejects
+  `interval`/`on_change` and `limit_fok`/`limit_ioc` with exit 2 before any
+  network or node work**, in the CLI, API and supervisor. Session snapshots/API
+  status expose `evaluation_mode`, `evaluation_interval_seconds`, `entry_order`
+  and `entries_killed`; per-entry records/logs carry decision event time, submit
+  time/price, and fill time/price. Testnet restarts with a persisted open position
+  refuse to arm (existing fail-closed reconciliation); paper Sandbox boots flat.
+  A FOK killed in live paper may briefly log `Cannot cancel an order with
+  INITIALIZED` because Nautilus applies OrderAccepted asynchronously; the order
+  is eventually canceled with no fill, position, fee, cooldown or daily count.
 - **Grid semantics:** in `mode: interval`, each evaluation runs on the first
   trade whose timestamp is at or after the next UTC grid multiple of
   `interval_seconds`, at most once per grid step; steps with no trade are
@@ -322,14 +329,18 @@ evaluation:
   path): before stop submission the waiting stop uses the accumulated filled
   qty, between submission and acceptance the pending-size resize is carried to
   acceptance, and after acceptance the stop is amended (or cancelled/replaced
-  for a live `STOP_MARKET`, since Binance rejects STOP_MARKET modifies). A
-  rejected modify recovers the stop or closes the remainder; a late slice after
-  the stop was triggered/in a full close is closed too (no reversal, no
-  leftover). Entry qty/fee/VWAP, stop trigger reference, daily slot and signal
-  are counted once per entry; tiny TP allocations below the instrument quantity
-  step are cancelled/omitted rather than sent as zero-size legs. Non-intrabar
-  bar-close `--native-brackets` market entries size the first stop to the full
-  intended quantity, so they already cover later slices without this path.
+  for a live `STOP_MARKET`, since Binance rejects STOP_MARKET modifies). On a
+  live TP1 partial the stop is also resized to the confirmed remainder for every
+  intrabar entry order (MARKET, FOK, IOC), so the venue's reduce-only clamp can
+  never refill a surviving full-size stop and produce duplicate overfill
+  rejections. A rejected modify recovers the stop or closes the remainder; a
+  late slice after the stop was triggered/in a full close is closed too (no
+  reversal, no leftover). Entry qty/fee/VWAP, stop trigger reference, daily slot
+  and signal are counted once per entry; tiny TP allocations below the
+  instrument quantity step are cancelled/omitted rather than sent as zero-size
+  legs. Non-intrabar bar-close `--native-brackets` market entries size the first
+  stop to the full intended quantity, so they already cover later slices without
+  this path.
   **Previous-position events (S37):** in `interval`/`on_change` Replay and live
   (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or
@@ -748,9 +759,10 @@ execution:
   moved beyond that worst price when the order arrives, FOK/IOC is canceled
   with no fill.
 - **Submission and kills.** The order is a `post_only=False` LIMIT with TIF
-  FOK/IOC submitted on the next paired quote tick in Replay, or on the next
-  quote or trade in live (whichever arrives first, never on the deciding
-  event).
+  FOK/IOC. In Replay it is submitted on the next paired quote tick. In live
+  intrabar paper/testnet it is submitted at the decision when the real quote
+  book is not older than the decision trade (and not more than 1 s ahead in
+  exchange time); otherwise it waits for the next fresh quote/trade.
   A killed order leaves no position, signal, cooldown, daily slot or tracked
   entry state; a later event can enter again. FOK never fills partially. IOC may
   fill partially: the accepted position, native stop/targets, fees and ledger

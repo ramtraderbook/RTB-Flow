@@ -388,6 +388,234 @@ def test_live_on_change_work_is_bounded_per_trade(tmp_path):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# T5b — live intrabar entry latency, stale book guard and quote-fed sandbox
+# ─────────────────────────────────────────────────────────────────────────────
+
+_INSTRUMENT_ID_FOR_TEST = "BTCUSDT-PERP.BINANCE"
+
+
+def _live_entry_strategy(tmp_path, name, *, entry_order="market", live=True, mode="on_change"):
+    from backend_nautilus.data.catalog_helpers import make_instrument
+
+    extra = {"position_size": {"sizing_mode": "fixed_usd", "fixed_usd_amount": 1000.0}}
+    if entry_order != "market":
+        extra["execution"] = {"entry_order": entry_order, "max_slippage_bps": 10}
+    eval_cfg = (
+        {"mode": "interval", "interval_seconds": 1}
+        if mode == "interval" else {"mode": "on_change"}
+    )
+    strat = _make_on_change_wired(tmp_path, name, evaluation=eval_cfg, extra=extra)
+    strat._config.live_mode = bool(live)
+    strat._native_bracket_exits = True
+    strat._sim = None
+    strat._freshness_tracker = None
+    strat._native_current_equity = 100_000.0
+    strat._instrument_id = _INSTRUMENT_ID_FOR_TEST
+    strat.has_open_protective_orders = lambda: False
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+    strat._resolve_instrument = lambda: instrument
+    submitted = []
+
+    def _record(kind):
+        def _fn(*args, **kwargs):
+            submitted.append((kind, args, kwargs))
+            strat._native_entry_submit_outcome = "submitted"
+            return True
+        return _fn
+
+    strat._submit_native_market_entry = _record("market")
+    strat._submit_native_limit_tif_entry = _record("limit")
+    strat._bridge._adapter.set("ohlcv_close", 50_000.0)
+    return strat, submitted
+
+
+def _quote_tick_for(ts_ms: int, bid: float = 50_000.0, ask: float = 50_001.0):
+    from nautilus_trader.model.data import QuoteTick
+    from nautilus_trader.model.identifiers import InstrumentId
+    from nautilus_trader.model.objects import Price, Quantity
+
+    ts = ts_ms * 1_000_000
+    return QuoteTick(
+        instrument_id=InstrumentId.from_str(_INSTRUMENT_ID_FOR_TEST),
+        bid_price=Price.from_str(f"{bid:.2f}"),
+        ask_price=Price.from_str(f"{ask:.2f}"),
+        bid_size=Quantity.from_str("1.000"),
+        ask_size=Quantity.from_str("1.000"),
+        ts_event=ts,
+        ts_init=ts,
+    )
+
+
+@pytest.mark.parametrize("entry_order", ["market", "limit_fok", "limit_ioc"])
+def test_live_intrabar_submits_at_decision_when_book_not_older(tmp_path, entry_order):
+    strat, submitted = _live_entry_strategy(
+        tmp_path, f"live_fresh_{entry_order}", entry_order=entry_order,
+    )
+    strat._pending_native_entry = None
+    strat._pending_entry_refund = None
+    # Real book event newer than the decision trade (normal cross-stream skew).
+    strat.on_quote_tick(_quote_tick_for(_BASE_MS + 1_200))
+    strat._bridge._adapter.set("watched_key", True)
+    strat.on_trade_tick(_make_trade_tick((_BASE_MS + 1_000) * 1_000_000, 50_000.0))
+    assert len(submitted) == 1, (entry_order, submitted, strat._deferred_native_entry)
+    assert strat._deferred_native_entry is None
+    assert strat._pending_entry_refund is not None
+
+
+@pytest.mark.parametrize("entry_order", ["market", "limit_fok", "limit_ioc"])
+def test_live_intrabar_defers_when_book_older_than_decision_trade(tmp_path, entry_order):
+    strat, submitted = _live_entry_strategy(
+        tmp_path, f"live_stale_book_{entry_order}", entry_order=entry_order,
+    )
+    strat._pending_native_entry = None
+    strat._pending_entry_refund = None
+    strat.on_quote_tick(_quote_tick_for(_BASE_MS + 500))
+    strat._bridge._adapter.set("watched_key", True)
+    strat.on_trade_tick(_make_trade_tick((_BASE_MS + 1_000) * 1_000_000, 50_000.0))
+    assert submitted == []
+    assert strat._deferred_native_entry is not None
+
+
+@pytest.mark.parametrize("entry_order", ["market", "limit_fok", "limit_ioc"])
+def test_live_intrabar_defers_when_book_lead_is_stale_burst(tmp_path, entry_order):
+    strat, submitted = _live_entry_strategy(
+        tmp_path, f"live_burst_{entry_order}", entry_order=entry_order,
+    )
+    strat._pending_native_entry = None
+    strat._pending_entry_refund = None
+    # A burst of old decision trades arriving after a much newer book.
+    strat.on_quote_tick(_quote_tick_for(_BASE_MS + 5_000))
+    strat._bridge._adapter.set("watched_key", True)
+    strat.on_trade_tick(_make_trade_tick((_BASE_MS + 1_000) * 1_000_000, 50_000.0))
+    assert submitted == []
+    assert strat._deferred_native_entry is not None
+
+
+@pytest.mark.parametrize("entry_order", ["market", "limit_fok"])
+def test_live_intrabar_deferred_entry_waits_for_fresh_book_event(tmp_path, entry_order):
+    strat, submitted = _live_entry_strategy(
+        tmp_path, f"live_defer_flush_{entry_order}", entry_order=entry_order,
+    )
+    strat._pending_native_entry = None
+    strat._pending_entry_refund = None
+    strat.on_quote_tick(_quote_tick_for(_BASE_MS + 500))
+    strat._bridge._adapter.set("watched_key", True)
+    strat.on_trade_tick(_make_trade_tick((_BASE_MS + 1_000) * 1_000_000, 50_000.0))
+    assert submitted == []
+    assert strat._deferred_native_entry is not None
+    # Fresh quote arrives after the decision trade: submit now (no extra wait).
+    strat.on_quote_tick(_quote_tick_for(_BASE_MS + 1_100))
+    assert len(submitted) == 1
+    assert strat._deferred_native_entry is None
+
+
+def test_live_intrabar_stale_burst_deferred_entry_is_refused_on_late_event(tmp_path):
+    strat, submitted = _live_entry_strategy(
+        tmp_path, "live_burst_late_refuse", entry_order="limit_fok",
+    )
+    strat._pending_native_entry = None
+    strat._pending_entry_refund = None
+    strat.on_quote_tick(_quote_tick_for(_BASE_MS + 5_000))
+    strat._bridge._adapter.set("watched_key", True)
+    strat.on_trade_tick(_make_trade_tick((_BASE_MS + 1_000) * 1_000_000, 50_000.0))
+    assert submitted == []
+    assert strat._deferred_native_entry is not None
+    # The next event arrives >1 s after the stale decision: the deferred entry
+    # must be consumed and refused, never submitted late.
+    strat._flush_deferred_native_entry(
+        _BASE_MS + 2_500, (_BASE_MS + 2_500) * 1_000_000, 50_000.0,
+        quotes_event=False,
+    )
+    assert submitted == []
+    assert strat._deferred_native_entry is None
+    assert strat._pending_native_entry is None
+    assert strat._on_change_pending
+
+
+def test_replay_keeps_deferring_entry_to_a_later_tick(tmp_path):
+    strat, submitted = _live_entry_strategy(
+        tmp_path, "replay_defer_probe", entry_order="market", live=False,
+    )
+    strat._pending_native_entry = None
+    strat._pending_entry_refund = None
+    strat.on_quote_tick(_quote_tick_for(_BASE_MS + 1_200))
+    strat._bridge._adapter.set("watched_key", True)
+    strat.on_trade_tick(_make_trade_tick((_BASE_MS + 1_000) * 1_000_000, 50_000.0))
+    assert submitted == []
+    assert strat._deferred_native_entry is not None
+
+
+def test_paper_intrabar_quote_only_venue_ignores_trades_and_keeps_quotes():
+    import asyncio
+    from decimal import Decimal
+    from nautilus_trader.adapters.sandbox.config import SandboxExecutionClientConfig
+    from nautilus_trader.cache.cache import Cache
+    from nautilus_trader.common.component import LiveClock, MessageBus
+
+    from nautilus_trader.portfolio.portfolio import Portfolio
+    from nautilus_trader.model.identifiers import TradeId, TraderId
+    from nautilus_trader.model.enums import AggressorSide
+    from nautilus_trader.model.data import QuoteTick, TradeTick
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.live.sandbox_factory import SandboxLiveExecClientFactory
+    import scripts.run_live_nautilus as live_runner
+
+    async def probe(trade_execution: bool):
+        loop = asyncio.get_running_loop()
+        clock = LiveClock()
+        cache = Cache()
+        msgbus = MessageBus(TraderId("LIVE-BOOK-001"), clock)
+        portfolio = Portfolio(msgbus, cache, clock)
+        instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+        cache.add_instrument(instrument)
+        cfg = SandboxExecutionClientConfig(
+            venue="BINANCE", oms_type="NETTING", account_type="MARGIN",
+            base_currency="USDT", starting_balances=["100000 USDT"],
+            default_leverage=Decimal("5"), bar_execution=False,
+            trade_execution=trade_execution,
+        )
+        client = SandboxLiveExecClientFactory.create(
+            loop, "BINANCE", cfg, msgbus, cache, clock, portfolio,
+        )
+        client.connect()
+        iid = instrument.id
+
+        def quote_at(ts_ms, bid, ask):
+            ts = ts_ms * 1_000_000
+            return QuoteTick(
+                instrument_id=iid, bid_price=instrument.make_price(bid),
+                ask_price=instrument.make_price(ask),
+                bid_size=instrument.make_qty(1.0), ask_size=instrument.make_qty(1.0),
+                ts_event=ts, ts_init=ts,
+            )
+
+        client.on_data(quote_at(_BASE_MS + 1_000, 50_000.0, 50_001.0))
+        ts_t = (_BASE_MS + 1_200) * 1_000_000
+        client.on_data(TradeTick(
+            instrument_id=iid, price=instrument.make_price(50_100.0),
+            size=instrument.make_qty(1.0), aggressor_side=AggressorSide.BUYER,
+            trade_id=TradeId("probe-trade-1"), ts_event=ts_t, ts_init=ts_t,
+        ))
+        # In the live stream quote timestamps can trail the trade timestamp by
+        # milliseconds; this is a real, newer quote and must not be dropped.
+        client.on_data(quote_at(_BASE_MS + 1_100, 50_200.0, 50_201.0))
+        book = client.exchange.get_book(iid)
+        return (float(book.best_bid_price()), float(book.best_ask_price()), book.ts_last)
+
+    # Intrabar paper config: quote-only venue ignores trades, keeps the newer quote.
+    bid, ask, ts_last = asyncio.run(probe(False))
+    assert (bid, ask) == (50_200.0, 50_201.0)
+    assert ts_last == (_BASE_MS + 1_100) * 1_000_000
+    # Bar-close venue config unchanged: trades still feed the L1 book, so the
+    # older quote is rejected as stale (same defect if a quote stream were fed).
+    bid, ask, ts_last = asyncio.run(probe(True))
+    assert (bid, ask) == (50_100.0, 50_100.0)
+    assert ts_last == (_BASE_MS + 1_200) * 1_000_000
+    src = Path(live_runner.__file__).read_text(encoding="utf-8")
+    assert "trade_execution=not _intrabar_run_requires_brackets" in src
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Session records / API metadata
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -685,7 +913,7 @@ async def _run_sandbox_case(tmp_path, *, direction, entry_order, mode, arrival_o
             venue="BINANCE", oms_type="NETTING", account_type="MARGIN",
             base_currency="USDT", starting_balances=["100000 USDT"],
             default_leverage=Decimal("5"),
-            bar_execution=False, trade_execution=True,
+            bar_execution=False, trade_execution=False,
         )},
         timeout_connection=2.0, timeout_disconnection=2.0, timeout_post_stop=0.2,
     )
@@ -768,6 +996,191 @@ def test_real_sandbox_tradingnode_intrabar_entry_and_stop(
             tmp_path, direction=direction, entry_order=entry_order,
             mode=mode, arrival_order=arrival_order,
         ))
+    finally:
+        while _NODES:
+            node = _NODES.pop()
+            try:
+                node.dispose()
+            except Exception:
+                pass
+
+
+def test_real_sandbox_live_killed_fok_leaves_no_state_and_is_harmless(tmp_path):
+    """Finding 2: INITIALIZED cancel race on killed FOK is harmless.
+
+    LiveExecutionEngine applies OrderAccepted asynchronously, so a marketable
+    FOK whose book size is insufficient is cancelled while the order is still
+    INITIALIZED; the venue logs an error and retries on the next tick until
+    Accepted lands, then cancels once. No fill, position, fee or counter leaks.
+    """
+    import asyncio
+    from nautilus_trader.common.actor import Actor
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.common.providers import InstrumentProvider
+    from nautilus_trader.config import LiveDataClientConfig, TradingNodeConfig
+    from nautilus_trader.adapters.sandbox.config import SandboxExecutionClientConfig
+    from nautilus_trader.live.data_client import LiveMarketDataClient
+    from nautilus_trader.live.factories import LiveDataClientFactory
+    from nautilus_trader.live.node import TradingNode
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.data import QuoteTick, TradeTick
+    from nautilus_trader.model.enums import AggressorSide
+    from nautilus_trader.model.identifiers import (
+        ClientId, InstrumentId, TradeId, TraderId, Venue,
+    )
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.live.sandbox_factory import SandboxLiveExecClientFactory
+
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+    registry = RegistryAdapter()
+    name = "sb_killed_fok_live"
+    strat = _make_sandbox_strategy(
+        tmp_path, name, direction="LONG", entry_order="limit_fok", mode="on_change",
+    )
+    strat._config.registry = registry
+    script_id = uuid.uuid4().hex
+    _SCRIPTS[script_id] = (instrument, None)
+
+    class DataConfig(LiveDataClientConfig, frozen=True):
+        script_id: str = ""
+
+    class DataClient(LiveMarketDataClient):
+        def __init__(self, loop, client_name, config, msgbus, cache, clock):
+            super().__init__(
+                loop=loop, client_id=ClientId(client_name), venue=Venue("BINANCE"),
+                msgbus=msgbus, cache=cache, clock=clock,
+                instrument_provider=InstrumentProvider(), config=config,
+            )
+            self._started = False
+
+        async def _connect(self):
+            pass
+
+        async def _disconnect(self):
+            pass
+
+        async def _subscribe_trade_ticks(self, command):
+            self._maybe_start()
+
+        async def _subscribe_quote_ticks(self, command):
+            self._maybe_start()
+
+        async def _subscribe_bars(self, command):
+            pass
+
+        async def _unsubscribe_bars(self, command):
+            pass
+
+        def _maybe_start(self):
+            if not self._started:
+                self._started = True
+                self.create_task(self._publish())
+
+        async def _publish(self):
+            await asyncio.sleep(0.05)
+            ts = _BASE_MS * 1_000_000
+            def quote(ts_ms, size):
+                return QuoteTick(
+                    instrument_id=instrument.id,
+                    bid_price=instrument.make_price(50_000.0),
+                    ask_price=instrument.make_price(50_000.0),
+                    bid_size=instrument.make_qty(size),
+                    ask_size=instrument.make_qty(size),
+                    ts_event=ts_ms * 1_000_000, ts_init=ts_ms * 1_000_000,
+                )
+            def trade(ts_ms, idx):
+                return TradeTick(
+                    instrument_id=instrument.id,
+                    price=instrument.make_price(50_000.0),
+                    size=instrument.make_qty(0.001),
+                    aggressor_side=AggressorSide.BUYER,
+                    trade_id=TradeId(f"kill-{ts_ms}-{idx}"),
+                    ts_event=ts_ms * 1_000_000, ts_init=ts_ms * 1_000_000,
+                )
+            # Warm-up quote is deep; the decision quote is far too thin for the
+            # ~0.1 BTC FOK order, so the venue must kill it.
+            self._handle_data(quote(_BASE_MS, 1000.0))
+            self._handle_data(trade(_BASE_MS, 0))
+            await asyncio.sleep(0.005)
+            for idx, ts_ms in enumerate(
+                [_BASE_MS + 1_000, _BASE_MS + 1_500, _BASE_MS + 2_000, _BASE_MS + 2_500, _BASE_MS + 3_000]
+            ):
+                self._handle_data(quote(ts_ms, 0.001))
+                self._handle_data(trade(ts_ms, idx + 1))
+                await asyncio.sleep(0.005)
+            await asyncio.sleep(0.05)
+
+    class Factory(LiveDataClientFactory):
+        @staticmethod
+        def create(loop, name, config, msgbus, cache, clock):
+            return DataClient(loop, name, config, msgbus, cache, clock)
+
+    class Publisher(Actor):
+        def __init__(self):
+            super().__init__()
+            self._instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+        def on_start(self):
+            self.subscribe_trade_ticks(self._instrument_id)
+
+        def on_trade_tick(self, tick):
+            ts_ms = int(tick.ts_event // 1_000_000)
+            registry.set("ohlcv_close", float(tick.price))
+            registry.set("entry_ready", ts_ms >= _BASE_MS + 1_000)
+
+    async def run():
+        node_config = TradingNodeConfig(
+            trader_id=TraderId("LIVE-T5B-KILL"),
+            logging=LoggingConfig(log_level="ERROR"),
+            data_clients={"BINANCE": DataConfig(script_id=script_id)},
+            exec_clients={"BINANCE": SandboxExecutionClientConfig(
+                venue="BINANCE", oms_type="NETTING", account_type="MARGIN",
+                base_currency="USDT", starting_balances=["100000 USDT"],
+                default_leverage=Decimal("5"),
+                bar_execution=False, trade_execution=False,
+            )},
+            timeout_connection=2.0, timeout_disconnection=2.0, timeout_post_stop=0.2,
+        )
+        loop = asyncio.get_running_loop()
+        node = TradingNode(config=node_config, loop=loop)
+        node.add_data_client_factory("BINANCE", Factory)
+        node.add_exec_client_factory("BINANCE", SandboxLiveExecClientFactory)
+        node.build()
+        node.kernel.cache.add_instrument(instrument)
+        node.trader.add_actor(Publisher())
+        node.trader.add_strategy(strat)
+        _NODES.append(node)
+        task = asyncio.create_task(node.run_async())
+        try:
+            deadline = loop.time() + 5.0
+            while loop.time() < deadline:
+                if (
+                    strat.entry_execution_result_metadata().get("entries_killed") == 1
+                    and strat._pending_native_entry is None
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            assert strat._current_position is None
+            assert strat._native_open_trade is None
+            assert strat._pending_native_entry is None
+            assert strat._pending_native_exit is None
+            assert strat.signals == []
+            assert strat._daily_count.get(name, 0) == 0
+            assert strat.entry_execution_result_metadata()["entries_killed"] == 1
+            assert strat.entry_execution_result_metadata()["limit_tif_entry"]["filled"] == 0
+            assert float(node.kernel.portfolio.net_position(instrument.id)) == 0.0
+            assert float(node.kernel.portfolio.account(Venue("BINANCE")).balance(USDT).total) == pytest.approx(100_000.0)
+        finally:
+            await node.stop_async()
+            try:
+                await asyncio.wait_for(task, timeout=3.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                task.cancel()
+            _SCRIPTS.pop(script_id, None)
+
+    try:
+        asyncio.run(run())
     finally:
         while _NODES:
             node = _NODES.pop()

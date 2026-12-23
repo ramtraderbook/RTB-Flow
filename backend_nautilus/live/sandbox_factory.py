@@ -21,6 +21,28 @@ from __future__ import annotations
 
 from nautilus_trader.adapters.sandbox.execution import SandboxExecutionClient
 from nautilus_trader.live.factories import LiveExecClientFactory
+from nautilus_trader.model.data import TradeTick
+
+
+class SandboxLiveExecutionClient(SandboxExecutionClient):
+    """Sandbox client whose L1 book can be fed by the real quote stream only.
+
+    Nautilus 1.231's ``SimulatedExchange.process_trade_tick`` updates the L1
+    book and its stale-guard clock even when ``trade_execution=False``. In
+    live paper the quote and trade streams carry independent exchange
+    timestamps; a trade that is a few milliseconds newer therefore makes the
+    venue drop subsequent real quotes as stale, leaving paper fills on an old
+    book. With ``trade_execution=False`` (intrabar paper: real quote book,
+    trades still drive the strategy) this client does not forward TradeTicks to
+    the simulated venue at all; QuoteTicks keep feeding the book and matching.
+    Bar-close paper keeps ``trade_execution=True`` and forwards both streams as
+    before.
+    """
+
+    def on_data(self, data):
+        if isinstance(data, TradeTick) and not self.exchange.trade_execution:
+            return
+        super().on_data(data)
 
 
 class SandboxLiveExecClientFactory(LiveExecClientFactory):
@@ -51,7 +73,7 @@ class SandboxLiveExecClientFactory(LiveExecClientFactory):
         factory's __name__ matches the hardcoded string check. Without portfolio,
         SandboxExecutionClient cannot register account state or route fills.
         """
-        return SandboxExecutionClient(
+        return SandboxLiveExecutionClient(
             loop=loop,
             portfolio=portfolio,
             msgbus=msgbus,

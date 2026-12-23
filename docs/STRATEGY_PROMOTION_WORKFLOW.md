@@ -473,6 +473,19 @@ maker fill rates, partial sizes, paired-quote parity or PnL. Use fresh maker
 Replay (`cross`, compare `touch`) and inspect individual testnet fills before
 relying on a fill-rate or transaction-cost claim.
 
+For `evaluation.mode: interval` / `on_change` paper runs the Sandbox book is fed
+by the **real quote stream only**: `trade_execution=False`, and the sandbox
+execution client drops `TradeTick` events before they reach the simulated
+venue. Trades still drive the strategy, but they cannot advance the L1
+stale-guard clock and make real quotes be skipped as stale. A live intrabar
+entry is submitted at the decision trade when the real quote book is not older
+than that trade (and not more than 1 s ahead in exchange time), and otherwise
+waits for the next fresh quote/trade event; it is never submitted from a stale
+burst. Bar-close paper keeps its existing trade-fed venue configuration
+unchanged. A live killed FOK may log `Cannot cancel an order with INITIALIZED`
+while OrderAccepted is still queued; it ends canceled with no position, fee,
+cooldown or daily count.
+
 **API exposure requirement (paper and testnet):** if `BACKEND_HOST` is not a
 loopback host, configure a non-empty `RTB_LIVE_API_TOKEN` before starting the
 backend. The startup warning is advisory only; the token protects the mutating
@@ -853,7 +866,12 @@ and `on_change` (including `limit_fok`/`limit_ioc`) run in paper and testnet wit
 the same strategy code; paper/testnet always enable native bracket exits for
 those modes and the runner logs it. They subscribe to the real quote stream;
 stops/targets never fill from a price preceding entry and FOK/IOC never wait for
-a paired quote. Mainnet (`--real`/`--mainnet-exec`) rejects `interval`/
+a paired quote. Intrabar paper feeds the Sandbox book from the real quote stream
+only (trades still drive the strategy but do not advance the simulated book
+clock); the strategy submits at the decision trade when that book is not older
+than the decision, never from a stale burst. After a TP1 partial the live stop
+is resized to the confirmed remainder for all intrabar entry types. Mainnet
+(`--real`/`--mainnet-exec`) rejects `interval`/
 `on_change` and `limit_fok`/`limit_ioc` with exit 2 before any network or node
 work (CLI, API and supervisor). Testnet restart with a persisted open position
 still refuses to arm (fail-closed reconciliation); paper Sandbox boots flat.

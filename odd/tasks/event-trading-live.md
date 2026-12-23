@@ -16,16 +16,18 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - S7 — "para que luego ppaper/live no se quede solo con operativa de 5 miniutos": L2 conditions work in paper with `on_change`: the snapshot reaches the strategy after its actor, as in Replay. Depth keeps its SCREENING, non-promotable tier.
 - S8 — Owner: "recuerda que tenemos dia del juicio": Judgment Day over the complete change before the final merge.
 - S9 — Real paper sessions are compared with a fresh Replay of the same period, trade by trade.
+- S11 — A strategy can always be evaluated when its own conditions can: the actor that publishes `ohlcv_close` is planned for every strategy, in every lane and mode, also with `macro_entry_gate_enabled: false`. A run in which a guard blocked every entry evaluation says so loudly in the log and in the metrics, naming the guard; it never looks like a run without signals.
 - S10 — One L2 idea at second-level cadence is tested in fresh Replay. Its result does not condition S2-S9.
 
 ## Tasks
 
 - [x] T1 — S2, S3, S4 — writer — commit: `feat(signals): sub-second cadence for intrabar entries`
-- [ ] T2 — S10 — study — parent and writer
+- [x] T2 — S10 — study — parent and writer
 - [x] T3 — S5 — writer — commit: `feat(signals): FOK and IOC limit entries for intrabar strategies`
 - [x] T4 — S6 — writer — commit: `feat(live): run intrabar strategies in paper and testnet`
 - [x] T5a — S6, S26 — writer — commit: `fix(live): protect every filled slice of an intrabar entry`
-- [ ] T5b — S6, S9 — writer — commit: `fix(live): act on what the first real paper session showed`
+- [x] T5b — S6, S9 — writer — commit: `fix(live): act on what the first real paper session showed`
+- [ ] T5c — S11 — writer — commit: `fix(signals): never skip a strategy silently for a missing price`
 - [ ] T5 — S7 — writer — commit: `feat(live): deliver L2 snapshots to intrabar strategies in paper`
 - [ ] T6 — S8 — Judgment Day
 - [ ] T7 — S9 — paper run and comparison — parent
@@ -44,3 +46,5 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
   3. Decision to submit takes 88 ms (median) and up to 217 ms, because the entry waits for a later market event. That wait exists so that Replay cannot fill on the decision trade; live has a real book and does not need it unless the book is older than the decision.
   4. Trades reach us about 120 ms older than the best bid and ask, so the sandbox logs "Skipping stale trade" 18,716 times; and it skips 311,285 quotes as stale, often by 1 ms (60 of the 62 MB of log). Find out whether these are duplicates or real quotes that the simulated venue is losing, because that would make paper fills wrong.
 - L8 (T5a): RED 33 failed, GREEN 80 passed; reruns by the parent passed. The non-intrabar live market entry does not have the gap: its stop covers the intended quantity.
+- L9 (T2, details in `l2-second-level.md` on research/l2-second-level): null, 0 of 12 configurations pass; the best gross mean equals its baseline. The technical Replay of 2026-12-15 made 0 signals while the independent counter finds 82. Cause: with `macro_entry_gate_enabled: false` and no price indicator in the conditions, the planner leaves OHLCVActor out, `ohlcv_close` stays None and the guards of `on_bar` and `_intrabar_entry_guards_allow` skip every evaluation (206,340 of 206,340 in a probe). It exists on master and affects bar_close too. S11 and T5c added.
+- L10 (T5b): 1, the stop was not resized after TP1 for non-maker entries, so the sandbox kept its full size and refilled it on the next tick; the account was not altered (final balance equals 500 plus the ledger). 2, harmless: the sandbox cancels a killed FOK before its acceptance is applied. 3, live now submits at the decision when the last real quote is not older than it, with a fixed limit of 1 s of exchange time. 4, the 311,285 skipped quotes were real: trades advanced the clock of the simulated book, so intrabar paper now feeds the venue with quotes only. Fills of the first session were made with an incomplete book.

@@ -17,24 +17,31 @@
 > interval` u `on_change`, además de MARKET se admite `execution.entry_order:
 > limit_fok` o `limit_ioc` con `max_slippage_bps` obligatorio (0..1000): LIMIT
 > taker (`post_only=False`) con peor precio redondeado a favor, enviado en la
-> cotización emparejada siguiente (en live paper/testnet, la próxima cotización
-> o trade). Una orden muerta no deja posición, señal,
-> cooldown ni cupo diario; FOK no llena parcial, IOC puede hacerlo usando la
-> cantidad llenada para posición, stop, targets, fees y ledger. En un venue real
-> una orden taker (MARKET, FOK o IOC) puede llenarse en varias slices: cada fill
-> posterior re-dimensiona el stop nativo y reparte TP1/TP2 sobre la cantidad
-> final llenada con la misma maquinaria de growth que las entradas maker
-> (`_grow_protective_leg` / `_resize_bracket_sl_to_remaining`); si el stop ya fue
-> aceptado se modifica o reemplaza, nunca queda una parte de la posición sin
-> stop, y si el stop ya se disparó o un cierre está en vuelo la slice tardía se
-> cierra a mercado (sin reversión ni remanente). Un modify rechazado recupera el
-> stop o cierra el remanente; el ledger, la fee, el VWAP de entrada, el precio
-> de stop, el cupo diario y la señal se cuentan una sola vez por entrada. Replay Nautilus
+> cotización emparejada siguiente en Replay; en live paper/testnet se envía en
+> la decisión si el libro real de cotizaciones no es más viejo que el trade de
+> decisión (y no lo excede por más de 1 s de tiempo de exchange), si no espera la
+> próxima cotización/trade fresco. El libro de paper intrabar se alimenta solo del
+> stream real de cotizaciones (`trade_execution=False`); los trades manejan la
+> estrategia pero no avanzan el reloj L1 del venue. Una orden muerta no deja
+> posición, señal, cooldown ni cupo diario; FOK no llena parcial, IOC puede
+> hacerlo usando la cantidad llenada para posición, stop, targets, fees y ledger.
+> En un venue real una orden taker (MARKET, FOK o IOC) puede llenarse en varias
+> slices: cada fill posterior re-dimensiona el stop nativo y reparte TP1/TP2
+> sobre la cantidad final llenada con la misma maquinaria de growth que las
+> entradas maker (`_grow_protective_leg` / `_resize_bracket_sl_to_remaining`);
+> si el stop ya fue aceptado se modifica o reemplaza, nunca queda una parte de la
+> posición sin stop, y tras un TP1 parcial el stop se reduce al remanente
+> confirmado para todas las entradas intrabar (MARKET/FOK/IOC); si el stop ya se
+> disparó o un cierre está en vuelo la slice tardía se cierra a mercado (sin
+> reversión ni remanente). Un modify rechazado recupera el stop o cierra el
+> remanente; el ledger, la fee, el VWAP de entrada, el precio de stop, el cupo
+> diario y la señal se cuentan una sola vez por entrada. Replay Nautilus
 > fresco y live paper/testnet con `nautilus_trade_fill` (native brackets
 > automáticos y stream de cotizaciones real); se rechaza en `bar_close`, Cribado,
 > compat, L2 y mainnet (mainnet antes de red/nodo). Detalle y métricas (`entry_order`,
 > `max_slippage_bps`, `liquidity_assumption`, `entries_killed`) en
 > `manual/MANUAL_YAML.md` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
+
 
 ---
 

@@ -783,6 +783,53 @@ def test_entry_slices_before_stop_submission_use_final_filled_quantity(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# T5b — TP1 partial resizes the live intrabar stop for every entry order type
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("entry_order", ["market", "limit_fok", "limit_ioc"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_live_tp1_partial_resizes_stop_to_remaining_for_all_entry_orders(
+    tmp_path, entry_order, direction,
+):
+    name = f"live_tp1_resize_{entry_order}_{direction}"
+    strat, venue, instrument = _build(
+        tmp_path, name, entry_order=entry_order, direction=direction,
+        mode="on_change", live=True, tp1_close_pct=50.0,
+    )
+    entry = _place_entry(strat, venue, entry_order=entry_order)
+    total = float(entry.quantity)
+    assert total == pytest.approx(0.1)
+    venue.fill_order(entry, total, 50_000.0, 1500)
+    venue.accept_all(1500)
+    stops = venue.active_stops()
+    assert len(stops) == 1
+    assert float(stops[0].quantity) == pytest.approx(total, abs=1e-9)
+    tp1 = [o for o in venue.active_tps() if o.tags[0] == "RTB-LEG:take_profit_1"][0]
+    tp1_px = float(tp1.price)
+    half = total * 0.5
+    venue.fill_order(tp1, half, tp1_px, 2000)
+    venue.accept_all(2000)
+    # The live stop must be reduced to the venue-confirmed remainder (0.05), so
+    # the venue's reduce-only clamp never refills a surviving full-size order.
+    stops = venue.active_stops()
+    assert len(stops) == 1, [o for o in venue.tagged("RTB-LEG:stop_loss")]
+    assert float(stops[0].quantity) == pytest.approx(half, abs=1e-9), (
+        entry_order, float(stops[0].quantity), venue.modify_calls,
+        venue.cancel_calls,
+    )
+    stop_px = float(stops[0].trigger_price)
+    venue.fill_order(stops[0], half, stop_px, 3000)
+    venue.accept_all(3000)
+    assert venue.net == pytest.approx(0.0, abs=1e-9)
+    assert strat._current_position is None
+    assert strat._native_open_trade is None
+    assert all(
+        float(o.filled_qty) <= float(o.quantity) + 1e-9
+        for o in venue.tagged("RTB-LEG:stop_loss")
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Partial IOC -> expired, and modify rejected/racing
 # ─────────────────────────────────────────────────────────────────────────────
 

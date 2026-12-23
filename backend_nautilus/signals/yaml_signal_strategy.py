@@ -117,6 +117,16 @@ _EVAL_THROTTLE_MS: float = 5_000.0
 # means a FUTURE SL-terminal reason (e.g. "breakeven_stop") is added in ONE place.
 _SL_TERMINAL_REASONS = ("stop_loss", "trailing_stop")
 
+# T5b — live intrabar entry submission uses the real quote book when it is not
+# older than the decision trade. The venue book may be slightly NEWER than a
+# trade tick because Binance futures quote/trade streams carry independent
+# exchange timestamps (measured ~120 ms cross-stream skew in the first paper
+# session); a lead above this fixed event-time bound is a stale trade burst,
+# not a fresh decision. Fixed (no YAML field): it is a safety bound on exchange
+# time, not a strategy parameter, and stays below FreshnessTracker's 30 s gap
+# cool-down that already blocks replay bursts after a WS disconnect.
+_LIVE_ENTRY_MAX_BOOK_LEAD_NS = 1_000_000_000  # 1 s
+
 
 def _order_cid_text(value):
     if value is None:
@@ -360,6 +370,7 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_refusal_emitted: dict[str, set[str]] = {}
         self._last_trade_price: Optional[float] = None
         self._last_trade_ts_ns: int = 0
+        self._last_quote_ts_ns: int = 0
         self._native_entry_submit_outcome: Optional[str] = None
 
         # Context state
@@ -790,6 +801,7 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_refusal_emitted = {}
         self._last_trade_price = None
         self._last_trade_ts_ns = 0
+        self._last_quote_ts_ns = 0
         self._native_entry_submit_outcome = None
         self._limit_tif_entry_stats = LimitTifEntryStats()
         self._validate_evaluation_scope(self._evaluation_config())
@@ -2037,10 +2049,19 @@ class YAMLSignalStrategy(Strategy):
         if str(cid) in getattr(self, "_native_routine_cancel_ids", set()):
             # S28: a protective leg we already canceled because an intrabar
             # close was scheduled/submitted must not be misrouted as a failed
-            # pending exit (which would submit a duplicate close).
+            # pending exit (which would submit a duplicate close). A routine
+            # cancel issued to RESIZE the stop after a partial TP1 fills while
+            # the pending bracket_fill is still partial: let on_order_canceled
+            # replace the stop instead of swallowing the ack.
+            pending_exit = getattr(self, "_pending_native_exit", None)
+            partial_bracket_fill = (
+                isinstance(pending_exit, dict)
+                and pending_exit.get("source") == "bracket_fill"
+                and float(pending_exit.get("close_pct") or 100.0) < 100.0
+            )
             if (
                 getattr(self, "_pending_intrabar_stop_exit", None) is not None
-                or getattr(self, "_pending_native_exit", None) is not None
+                or (pending_exit is not None and not partial_bracket_fill)
             ):
                 return True
             return False
@@ -3637,6 +3658,11 @@ class YAMLSignalStrategy(Strategy):
             return False
 
         side = OrderSide.BUY if sig.type == SignalType.LONG else OrderSide.SELL
+        intrabar_decision_ts_ns = (
+            int(getattr(self, "_last_trade_ts_ns", 0) or 0)
+            if getattr(self, "_in_intrabar_trade_evaluation", False)
+            else 0
+        )
         self._pending_native_entry = {
             "strategy_name": sig.strategy_name,
             "signal_type": sig.type.value if hasattr(sig.type, "value") else str(sig.type),
@@ -3647,6 +3673,7 @@ class YAMLSignalStrategy(Strategy):
             "convergence_score": sig.convergence_score,
             "market_mode": sig.market_mode,
             "macro_entry_decision": sig.macro_entry_decision,
+            "intrabar_decision_ts_ns": intrabar_decision_ts_ns,
         }
         if YAMLSignalStrategy._s37_active(self):
             self._pending_native_entry["native_entry_flow"] = True
@@ -3858,6 +3885,12 @@ class YAMLSignalStrategy(Strategy):
                 "limit_tif": True,
                 "limit_price": float(limit_price),
             })
+            if self._live_intrabar_book_ready(intrabar_decision_ts_ns):
+                # Live intrabar: the venue has a real quote book at least as
+                # fresh as this decision trade. Submit now (no later-event wait).
+                return self._submit_native_limit_tif_entry(
+                    sig, side, qty, limit_price, tif_execution.entry_order,
+                )
             # Submit on the next paired quote tick (never on the deciding trade,
             # and not from the trade callback where Nautilus matches a taker LIMIT
             # against the previous trade size instead of the quote).
@@ -3869,19 +3902,34 @@ class YAMLSignalStrategy(Strategy):
             self._native_entry_submit_outcome = "deferred"
             return True
 
-        if getattr(self, "_in_snapshot_evaluation", False) or getattr(
+        if (getattr(self, "_in_snapshot_evaluation", False) or getattr(
             self, "_in_intrabar_trade_evaluation", False
-        ):
+        )) and not self._live_intrabar_book_ready(intrabar_decision_ts_ns):
             # S20/S24: a MARKET entry evaluated on a snapshot or on an intrabar
             # trade must fill on a later trade, never against the trade/tape
-            # that produced the decision. Defer the venue submission to the
-            # next trade tick; validations above ran at decision time. The
-            # evaluation consumes its signal/change as accepted and the flush
-            # refunds them if the deferred submission is refused.
+            # that produced the decision. Live intrabar bypasses this only when
+            # the real quote book is not older than the decision trade (T5b).
+            # The evaluation consumes its signal/change as accepted and the
+            # flush refunds them if the deferred submission is refused.
             self._deferred_native_entry = {"sig": sig, "side": side, "qty": qty}
             self._native_entry_submit_outcome = "deferred"
             return True
         return self._submit_native_market_entry(sig, side, qty)
+
+    def _live_intrabar_book_ready(self, decision_ts_ns: int) -> bool:
+        """True when live intrabar can submit at decision without a stale book."""
+        cfg = getattr(self, "_config", None)
+        if not getattr(cfg, "live_mode", False):
+            return False
+        if not self._is_intrabar_mode():
+            return False
+        decision_ts = int(decision_ts_ns or 0)
+        quote_ts = int(getattr(self, "_last_quote_ts_ns", 0) or 0)
+        if decision_ts <= 0 or quote_ts <= 0:
+            return False
+        if quote_ts < decision_ts:
+            return False
+        return (quote_ts - decision_ts) <= _LIVE_ENTRY_MAX_BOOK_LEAD_NS
 
     def _flush_deferred_native_entry(
         self, now_ms: float, ts_event: int, price: float, *, quotes_event: bool = False,
@@ -3889,17 +3937,6 @@ class YAMLSignalStrategy(Strategy):
         deferred = getattr(self, "_deferred_native_entry", None)
         if deferred is None:
             return
-        is_limit_tif = deferred.get("entry_order") in ("limit_fok", "limit_ioc")
-        # Replay: LIMIT FOK/IOC entries are submitted on the quote tick (the
-        # paired quote before the later trade); market entries keep their
-        # trade-tick flush. Live has no paired quote: a FOK/IOC entry may also
-        # flush on the next trade so it never waits forever for a quote that
-        # does not arrive. Never consume the pending record on a wrong event.
-        live_mode = bool(getattr(self._config, "live_mode", False))
-        if quotes_event != is_limit_tif:
-            if not (live_mode and is_limit_tif and not quotes_event):
-                return
-        self._deferred_native_entry = None
         sig = deferred["sig"]
 
         def _refuse() -> None:
@@ -3912,6 +3949,40 @@ class YAMLSignalStrategy(Strategy):
                 pending = getattr(self, "_on_change_pending", None)
                 if pending is not None:
                     pending.add(sig.strategy_name)
+
+        is_limit_tif = deferred.get("entry_order") in ("limit_fok", "limit_ioc")
+        # Replay: LIMIT FOK/IOC entries are submitted on the quote tick (the
+        # paired quote before the later trade); market entries keep their
+        # trade-tick flush. Live has no paired quote: a FOK/IOC entry may also
+        # flush on the next trade so it never waits forever for a quote that
+        # does not arrive, and a live intrabar deferred market entry may flush
+        # on the fresh quote that confirms the book. Never consume the pending
+        # record on a wrong event.
+        live_mode = bool(getattr(self._config, "live_mode", False))
+        if quotes_event != is_limit_tif:
+            if not (
+                (live_mode and is_limit_tif and not quotes_event)
+                or (live_mode and self._is_intrabar_mode() and quotes_event and not is_limit_tif)
+            ):
+                return
+        pending_meta = getattr(self, "_pending_native_entry", None)
+        decision_ts = (
+            int(pending_meta.get("intrabar_decision_ts_ns", 0) or 0)
+            if isinstance(pending_meta, dict) else 0
+        )
+        if live_mode and self._is_intrabar_mode() and decision_ts:
+            now_ts = int(ts_event or 0)
+            quote_ts = int(getattr(self, "_last_quote_ts_ns", 0) or 0)
+            if now_ts and (now_ts - decision_ts) > _LIVE_ENTRY_MAX_BOOK_LEAD_NS:
+                # Stale decision burst: consume and refuse, never act late.
+                self._deferred_native_entry = None
+                _refuse()
+                return
+            if quote_ts > 0 and quote_ts < decision_ts:
+                # The known venue book is older than the decision trade; keep
+                # the entry pending for the next event (never fill on it).
+                return
+        self._deferred_native_entry = None
 
         if (
             getattr(self, "_pending_native_exit", None) is not None
@@ -3985,17 +4056,21 @@ class YAMLSignalStrategy(Strategy):
         _refuse()
 
     def on_quote_tick(self, tick: Any) -> None:
-        """Live intrabar quote actions + deferred taker LIMIT FOK/IOC flush."""
+        """Live intrabar quote actions + deferred entry flush."""
         ts_event = int(tick.ts_event)
         now_ms = ts_event // 1_000_000
         live_mode = bool(getattr(self._config, "live_mode", False))
         intrabar_live = live_mode and self._is_intrabar_mode()
+        if intrabar_live:
+            self._last_quote_ts_ns = max(
+                int(getattr(self, "_last_quote_ts_ns", 0) or 0), ts_event,
+            )
         # A quote that preceded the last processed trade is stale for live
         # decisions: never use it to submit an entry or retry protection.
         stale_quote = (
             intrabar_live
             and getattr(self, "_last_trade_ts_ns", 0)
-            and ts_event < int(self._last_trade_ts_ns)
+            and ts_event < int(getattr(self, "_last_trade_ts_ns", 0))
         )
         if intrabar_live and not stale_quote:
             last_price = getattr(self, "_last_trade_price", None)
@@ -4009,7 +4084,8 @@ class YAMLSignalStrategy(Strategy):
         deferred = getattr(self, "_deferred_native_entry", None)
         if deferred is None:
             return
-        if deferred.get("entry_order") not in ("limit_fok", "limit_ioc"):
+        is_limit_tif = deferred.get("entry_order") in ("limit_fok", "limit_ioc")
+        if not is_limit_tif and not (live_mode and self._is_intrabar_mode()):
             return
         if stale_quote:
             return
@@ -5302,7 +5378,18 @@ class YAMLSignalStrategy(Strategy):
         # trigger (booked as stop_loss) and the strategy level is enforced by the
         # bar-close backstop. reduce-only caps an oversized SL quantity.
         if self._live_native_brackets_active():
-            if (getattr(self, "_native_open_trade", None) or {}).get("limit_entry"):
+            trade = getattr(self, "_native_open_trade", None) or {}
+            try:
+                _intrabar = bool(self._is_intrabar_mode())
+            except Exception:
+                _intrabar = False
+            if trade.get("limit_entry") or _intrabar:
+                # T5b: every intrabar entry (MARKET, FOK, IOC and maker LIMIT)
+                # must shrink its stop to the TP1-confirmed remainder. Skipping
+                # this for taker entries left a full-size reduce-only stop on
+                # the venue; after the clamped TP1 remainder filled, the venue
+                # refilled the surviving order on the next tick and the engine
+                # rejected the duplicate fills as overfills.
                 qty = self._safe_native_quantity(self._native_float(remaining_qty))
                 self._grow_protective_leg(self._bracket_sl_id, qty)
             else:
