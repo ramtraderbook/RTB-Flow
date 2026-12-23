@@ -771,6 +771,14 @@ class YAMLSignalStrategy(Strategy):
         self._validate_evaluation_scope(self._evaluation_config())
         self._require_maker_replay_feed(self._strategies.values())
         self._require_intrabar_replay_feed(self._evaluation_config())
+        evaluation_cfg = self._evaluation_config()
+        if getattr(evaluation_cfg, "is_intrabar", False):
+            from backend_nautilus.indicators.depth.layering_actor import (
+                configure_layering_update_ms,
+            )
+            configure_layering_update_ms(
+                self._config.registry, evaluation_cfg.effective_l2_update_ms,
+            )
         logger.info(
             "YAMLSignalStrategy: %d estrategia(s) cargadas desde %s",
             len(self._strategies), cfg.strategies_dir,
@@ -2118,7 +2126,9 @@ class YAMLSignalStrategy(Strategy):
         cfg = self._evaluation_config()
         if not getattr(self, "_evaluation_scope_validated", False):
             self._validate_evaluation_scope(cfg)
-        interval_ms = int(cfg.interval_seconds) * 1000
+        interval_ms = cfg.interval_ms
+        if not interval_ms:
+            return
         step_index = int(now_ms // interval_ms)
         last_step = getattr(self, "_last_intrabar_step_index", None)
         if last_step is not None and step_index <= last_step:
@@ -2418,10 +2428,14 @@ class YAMLSignalStrategy(Strategy):
         if cfg.is_interval:
             return {
                 "evaluation_mode": "interval",
-                "evaluation_interval_seconds": int(cfg.interval_seconds),
+                "evaluation_interval_seconds": cfg.interval_seconds,
+                "evaluation_l2_update_ms": cfg.effective_l2_update_ms,
             }
         if cfg.is_on_change:
-            return {"evaluation_mode": "on_change"}
+            return {
+                "evaluation_mode": "on_change",
+                "evaluation_l2_update_ms": cfg.effective_l2_update_ms,
+            }
         return {}
 
     def set_signal_start_ms(self, ts_ms: int | None) -> None:

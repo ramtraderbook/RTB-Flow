@@ -91,6 +91,11 @@ sample seeds, and the following valid sample can publish again. Malformed flags
 fail closed. Ordinary unmarked changes retain their existing classifications.
 Layering clears its temporal block history before its publish throttle; its
 existing neutral degradation values are preserved, rather than stale blocks.
+The Layering publish throttle defaults to 500 ms and can be set per strategy
+with `evaluation.l2_update_ms` (100, 200, 300, 400 or 500 ms) in `interval`
+or `on_change` modes; `100` publishes on every 100 ms raw-L2 sample while
+reseed/gap behavior above stays intact. The other depth actors keep their fixed
+0.5 s / bucketed cadence.
 
 This does not rewrite recorder parquet, alter thresholds or authorize live
 trading. The consumer regression is `test_raw_l2_reference_boundaries.py`;

@@ -20,6 +20,7 @@ from backend_nautilus.signals.models import (
     MarketMode,
     SignalCondition,
     Strategy,
+    default_cooldown_seconds_for_mode,
 )
 from backend_nautilus.utils.logger import get_logger
 
@@ -710,6 +711,16 @@ def validate_and_normalize_strategy(
             )
 
     # ── cooldown_seconds / max_daily_trades: coerce int, >= 0, warn on 0 ──────
+    # Raw YAML absent `cooldown_seconds` defaults by evaluation mode: 1 s in
+    # interval/on_change, 300 s in bar_close. The loader already applies this
+    # on parse; applying it here too makes every raw-YAML validation path agree.
+    if (
+        isinstance(raw_data, dict)
+        and raw_data
+        and "cooldown_seconds" not in raw_data
+    ):
+        mode = getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+        strategy.cooldown_seconds = default_cooldown_seconds_for_mode(mode)
     for field_name in ("cooldown_seconds", "max_daily_trades"):
         try:
             coerced = int(getattr(strategy, field_name))

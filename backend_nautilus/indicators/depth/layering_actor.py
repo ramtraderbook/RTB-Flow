@@ -31,6 +31,13 @@ history (unaffected by a throttled-out snapshot), so the 120s window
 naturally decays instead of resetting. This is a deliberate tradeoff
 (Cribado, not VALIDATED/paper/real) — not a bug to silently patch.
 
+The throttle is configurable per strategy via `evaluation.l2_update_ms`
+(100, 200, 300, 400 or 500 ms; only in `interval`/`on_change` modes). The
+default remains 500 ms (`DEPTH_INDICATOR_THROTTLE_S`) and keeps the existing
+float sim-time comparison byte-identical; configured values use exact
+integer milliseconds so every 100 ms raw-L2 sample is published when 100 is
+selected.
+
 Degrade contract (design D1 / spec "no seed checkpoint is distinguishable
 from a mid-stream gap"): a snapshot with `gap=True` or `no_data=True` is a
 SUSPECT book — the actor NEVER computes static layering from it. It is fed
@@ -73,6 +80,24 @@ logger = logging.getLogger(__name__)
 # Sim-time publish throttle (seconds) — same constant/idiom as
 # stacking_actor.py/exhaustion_actor.py/wall_actor.py.
 DEPTH_INDICATOR_THROTTLE_S: float = 0.5
+DEFAULT_L2_UPDATE_MS: int = 500
+_VALID_L2_UPDATE_MS: frozenset[int] = frozenset({100, 200, 300, 400, 500})
+_L2_UPDATE_MS_ATTR: str = "_rtb_layering_l2_update_ms"
+
+
+def configure_layering_update_ms(registry: Any, l2_update_ms: int | None) -> None:
+    """Configure the per-run Layering throttle on the shared registry.
+
+    Called from unhashed strategy code so Replay and live read the same
+    strategy-owned value without touching hashed actor-builder files.
+    """
+    value = DEFAULT_L2_UPDATE_MS if l2_update_ms is None else l2_update_ms
+    if type(value) is not int or value not in _VALID_L2_UPDATE_MS:
+        raise ValueError(
+            f"l2_update_ms={value!r} inválido; esperado uno de "
+            f"{sorted(_VALID_L2_UPDATE_MS)}"
+        )
+    setattr(registry, _L2_UPDATE_MS_ATTR, value)
 
 # Verbatim legacy constants (backend/indicators/depth/layering.py) — kept
 # unchanged by design (D1: the full per-price book keeps these thresholds
@@ -293,7 +318,14 @@ class LayeringActor(Actor):
         self._registry = registry
         self._instrument_id = instrument_id
         self._last_publish_s: float = float("-inf")
+        self._last_publish_ms: int | None = None
         self._block_history: deque[LayeringBlock] = deque(maxlen=_BLOCK_HISTORY_MAXLEN)
+
+    def _l2_update_ms(self) -> int:
+        configured = getattr(self._registry, _L2_UPDATE_MS_ATTR, None)
+        if type(configured) is int and configured in _VALID_L2_UPDATE_MS:
+            return configured
+        return DEFAULT_L2_UPDATE_MS
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -318,13 +350,26 @@ class LayeringActor(Actor):
         if data.reseed is not False:
             self._block_history.clear()
             self._last_publish_s = float('-inf')
+            self._last_publish_ms = None
             self._calculate_and_publish(now_s, {}, {})
             return
 
         # Sim-time throttle — nunca wall-clock (fidelity CORE, CLAUDE.md).
-        if now_s - self._last_publish_s < DEPTH_INDICATOR_THROTTLE_S:
-            return
-        self._last_publish_s = now_s
+        throttle_ms = self._l2_update_ms()
+        if throttle_ms == DEFAULT_L2_UPDATE_MS:
+            # Default path: keep the historical float-seconds comparison so
+            # results remain byte-identical.
+            if now_s - self._last_publish_s < DEPTH_INDICATOR_THROTTLE_S:
+                return
+            self._last_publish_s = now_s
+            self._last_publish_ms = int(data.ts_event // 1_000_000)
+        else:
+            now_ms = int(data.ts_event // 1_000_000)
+            last_ms = self._last_publish_ms
+            if last_ms is not None and now_ms - last_ms < throttle_ms:
+                return
+            self._last_publish_s = now_s
+            self._last_publish_ms = now_ms
 
         # Degrade contract (design D1/spec) — nunca computar static layering
         # sobre un book sospechoso (gap=True) o sin semilla (no_data=True):

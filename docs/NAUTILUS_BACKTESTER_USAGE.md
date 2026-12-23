@@ -185,7 +185,8 @@ errors):
 ```yaml
 evaluation:
   mode: interval              # or mode: on_change
-  interval_seconds: 5   # integer >= 1, divisor of 300 (UTC epoch grid); interval only
+  interval_seconds: 5   # 0.5 or integer >= 1 divisor of 300 (UTC epoch grid); interval only
+  l2_update_ms: 500     # optional in interval/on_change: 100, 200, 300, 400 or 500
 ```
 
 - **Default unchanged:** absent `evaluation` or `mode: bar_close` keeps today's
@@ -194,15 +195,17 @@ evaluation:
 - **Grid semantics:** in `mode: interval`, each evaluation runs on the first
   trade whose timestamp is at or after the next UTC grid multiple of
   `interval_seconds`, at most once per grid step; steps with no trade are
-  skipped. `now_ms` is that trade's timestamp and the evaluation/entry price is
+  skipped. `interval_seconds` accepts 0.5 (500 ms grid, metrics report 0.5)
+  besides the integers accepted before (integer metrics keep reporting an int);
+  any other fraction, bool, string, NaN or infinity is rejected. `now_ms` is that trade's timestamp and the evaluation/entry price is
   that trade's price (not `ohlcv_close`). The 5m `on_bar` keeps all its other
   work (exits, trailing, funding, liquidation halt, bar diagnostics) but does not
   call entry evaluation. In `interval` (and `on_change`), a MARKET entry decided
   on a trade is sent on a later trade — never filled against the trade that
   produced the decision — while the evaluation price stays the triggering
   trade's price (S24).
-- **Change-driven semantics (`mode: on_change`):** takes no other key (no
-  `interval_seconds`). The watched set is every registry key the strategy's
+- **Change-driven semantics (`mode: on_change`):** takes no `interval_seconds`
+  (only optional `l2_update_ms`). The watched set is every registry key the strategy's
   entry conditions read — required and optional conditions, every loaded
   strategy/side, **both operands**: the left operand (`indicator` + `timeframe`)
   and, for an indicator-vs-indicator condition, the right operand
@@ -323,12 +326,17 @@ evaluation:
   pending while their strategy watches a held key. Once the relevant raw-L2
   actors publish from a valid book, the comparison resumes against the pre-gap
   values, so a change across the gap is evaluated once and values the actors
-  cleared never count as a change. The 0.5 s sim-time publication throttle of
-  LAYERING, DOM, WALLS, STACKING and EXHAUSTION means a throttled actor may skip
-  the first valid snapshot after a gap; the raw-L2 hold persists until that
-  actor actually publishes valid values (unthrottled raw actors wait for their
-  own valid publication state), so the still-cleared registry value is never
-  treated as a change. A MARKET entry
+  cleared never count as a change. The default 0.5 s sim-time publication
+  throttle of LAYERING, DOM, WALLS, STACKING and EXHAUSTION means a throttled
+  actor may skip the first valid snapshot after a gap; the raw-L2 hold persists
+  until that actor actually publishes valid values (unthrottled raw actors wait
+  for their own valid publication state), so the still-cleared registry value is
+  never treated as a change. A strategy with `evaluation.l2_update_ms: 100`
+  makes `LayeringActor` publish on every 100 ms raw-L2 sample (default 500 keeps
+  existing results byte-identical; values are 100, 200, 300, 400 or 500,
+  rejected in `bar_close`, and two strategies with different values cannot run
+  together in one engine). Reseed and gap handling are unchanged at any
+  throttle. A MARKET entry
   evaluated from a snapshot is submitted on the next trade tick and fills there;
   entry-bar clipping still starts at that fill. Stop, target, quantity and
   minimum notional are taken from the snapshot decision and are not recomputed
@@ -339,17 +347,21 @@ evaluation:
   The signal window is checked with the snapshot's own timestamp first and
   again on the submitting trade. With a nonzero venue latency setting, latency
   counts from the trade tick that submits the deferred order, not from the
-  snapshot. Raw L2 is sampled at 100 ms; DOM, WALLS, STACKING, EXHAUSTION and
-  LAYERING throttle publication to 0.5 s sim-time, so the comparison observes
-  their post-throttle values. Depth remains SCREENING-only: no queue/fill
+  snapshot. Raw L2 is sampled at 100 ms; DOM, WALLS, STACKING and EXHAUSTION
+  throttle publication to 0.5 s sim-time, and LAYERING throttles to 0.5 s by
+  default (configurable with `evaluation.l2_update_ms`), so the comparison
+  observes their post-throttle values. Depth remains SCREENING-only: no queue/fill
   fidelity, not Cribado, not live, and no promotion.
 - **Same guards as bar close:** valid `ohlcv_close` warm-up, no liquidation halt
   suppression, signal window checked against the trade timestamp, position and
-  in-flight-exit gates, cooldown and daily limits. Opt-in interval runs label
-  `metrics.json` with `evaluation_mode: interval` and
-  `evaluation_interval_seconds`; opt-in `on_change` runs label
-  `evaluation_mode: on_change` and no `evaluation_interval_seconds`; default
-  runs gain no keys.
+  in-flight-exit gates, cooldown and daily limits. An absent `cooldown_seconds`
+  defaults to 1 s in `interval`/`on_change` (explicit values always win;
+  `bar_close` keeps 300 s; `max_daily_trades` keeps its default of 10). Opt-in
+  interval runs label `metrics.json` with `evaluation_mode: interval`,
+  `evaluation_interval_seconds` (0.5 stays 0.5; integers stay ints) and
+  `evaluation_l2_update_ms`; opt-in `on_change` runs label
+  `evaluation_mode: on_change` and `evaluation_l2_update_ms` without
+  `evaluation_interval_seconds`; default runs gain no keys.
 - **Limits (fail-closed, clear message naming the strategy and reason; same for
   `interval` and `on_change`):**
   - **Replay Nautilus only.** Cribado (single and batch cache evaluators)
@@ -419,9 +431,10 @@ evaluation:
   include prices from before the entry within the entry bar (the same behavior
   LIMIT mid-bar entries already had). Choose indicators whose definition fits
   the intended exit timing.
-- **Still bar-anchored:** the default `cooldown_seconds: 300` still applies in
-  interval and on_change modes; funding settlement and the liquidation halt
-  remain 5m bar-close anchored (only entry evaluation moves inside the bar); 4h
+- **Still bar-anchored:** absent `cooldown_seconds` is 1 s in `interval` and
+  `on_change` (300 s in `bar_close`; explicit values win); funding settlement
+  and the liquidation halt remain 5m bar-close anchored (only entry evaluation
+  moves inside the bar); 4h
   context refresh, `_last_bar_close_*` EOD/funding metadata, `exit_decision_ms`
   (a bar marker, not the fill timestamp; `exit_fill_time_ms` is the fill time),
   and same-bar diagnostics remain anchored to the bar grid. Maker/limit paths
@@ -432,7 +445,7 @@ Indicator update timing relevant to interval and on_change evaluation (from Log 
 | Update timing | Indicator families / keys |
 |---|---|
 | Every trade (in-progress bar) | `ohlcv_{tf}_*` in-progress bar, `delta_current_{tf}`, `bar_stats_*` |
-| Throttled inside the bar (sim-time) | aggressive/whale, sweep, VWAP and multi-period VWAP, volume profile / VAH / VAL / VPOC / `value_area_state_*`, price levels, level rejection, liquidations (250 ms); funding, net positions, changepoint (500 ms); footprint live scalars, absorption, imbalance (1,000 ms); velocity (10 s buckets); OI (new 5 m period) |
+| Throttled inside the bar (sim-time) | aggressive/whale, sweep, VWAP and multi-period VWAP, volume profile / VAH / VAL / VPOC / `value_area_state_*`, price levels, level rejection, liquidations (250 ms); funding, net positions, changepoint (500 ms); footprint live scalars, absorption, imbalance (1,000 ms); velocity (10 s buckets); OI (new 5 m period); DOM/WALLS/STACKING/EXHAUSTION/Layering (500 ms default; Layering `evaluation.l2_update_ms` can be 100–500 ms) |
 | Bar close only (5m accumulation keys) | `ohlcv_close`, CVD registry keys, `delta_{tf}` and `delta_accum_*`, trapped, general accumulators, flow confluence, OI signals (`oi_squeeze_*`), `sweep_follow_through_*` |
 | Bar close of each technical indicator's own timeframe | all Module 3.3 technical keys (ATR, EMA, BB, …) update at the close of their own timeframe (`docs/MODULO_3_3_TECHNICAL_INDICATORS.md`) |
 | 4h bar close | market mode |

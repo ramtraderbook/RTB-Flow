@@ -163,13 +163,28 @@ class ExitConfig:
 
 _ADMITTED_MACRO_STRATEGIES: WeakValueDictionary[int, "Strategy"] = WeakValueDictionary()
 
+DEFAULT_COOLDOWN_SECONDS: int = 300
+INTRABAR_DEFAULT_COOLDOWN_SECONDS: int = 1
+DEFAULT_L2_UPDATE_MS: int = 500
+VALID_L2_UPDATE_MS: tuple[int, ...] = (100, 200, 300, 400, 500)
+
+
+def default_cooldown_seconds_for_mode(mode: str) -> int:
+    """Absent `cooldown_seconds` default: 1 s intrabar, 300 s at bar close."""
+    return (
+        INTRABAR_DEFAULT_COOLDOWN_SECONDS
+        if mode in ("interval", "on_change")
+        else DEFAULT_COOLDOWN_SECONDS
+    )
+
 
 @dataclass
 class EvaluationConfig:
     """Configuración de cadencia de evaluación de entradas de una estrategia."""
 
     mode: str = "bar_close"            # "bar_close" | "interval" | "on_change"
-    interval_seconds: Optional[int] = None  # solo mode == "interval"
+    interval_seconds: Optional[float] = None  # solo mode == "interval" (0.5 or int divisor of 300)
+    l2_update_ms: Optional[int] = None  # solo intrabar; default 500
 
     @property
     def is_interval(self) -> bool:
@@ -183,6 +198,26 @@ class EvaluationConfig:
     def is_intrabar(self) -> bool:
         """True for the tick-driven modes (interval and on_change)."""
         return self.mode in ("interval", "on_change")
+
+    @property
+    def interval_ms(self) -> Optional[int]:
+        """Exact UTC grid step in milliseconds for `mode: interval`."""
+        if not self.is_interval or self.interval_seconds is None:
+            return None
+        if self.interval_seconds == 0.5:
+            return 500
+        return int(self.interval_seconds) * 1000
+
+    @property
+    def effective_l2_update_ms(self) -> Optional[int]:
+        """Recorded/effective Layering throttle for intrabar modes."""
+        if not self.is_intrabar:
+            return None
+        return (
+            self.l2_update_ms
+            if self.l2_update_ms is not None
+            else DEFAULT_L2_UPDATE_MS
+        )
 
 
 @dataclass
@@ -203,7 +238,7 @@ class Strategy:
     allowed_market_modes: List[str] = field(default_factory=lambda: [
         "TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE", "TRANSITION"
     ])
-    cooldown_seconds: int = 300
+    cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS
     max_daily_trades: int = 10
     primary_timeframe: str = "5m"
     tags: List[str] = field(default_factory=list)

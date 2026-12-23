@@ -30,6 +30,17 @@ Aceptar esta desviación como un tradeoff deliberado de nivel **SCREENING**. El 
 vive (short-circuit antes del tracker) por costo/perf; la resolución de delta más gruesa es una
 consecuencia asumida, NO un gap silencioso.
 
+### Nota 2026-12 (event-trading-live S4)
+
+El throttle de `LayeringActor` es configurable por estrategia con `evaluation.l2_update_ms`
+(100, 200, 300, 400 o 500 ms; solo en `evaluation.mode: interval` y `on_change`). El default sigue
+siendo 500 ms (`DEPTH_INDICATOR_THROTTLE_S`) y conserva la comparación float existente byte-idéntica;
+con 100 ms se publica cada muestra raw-L2 de 100 ms usando milisegundos enteros. El short-circuit
+sigue ocurriendo antes del tracker: con 100 ms no se saltea ninguna muestra de la grilla, pero
+cualquier muestra que caiga dentro de una ventana configurada más larga se sigue descartando igual
+que antes. `WallActor`, `StackingActor`, `ExhaustionActor` y los actores bucketed conservan su
+throttle fijo de 0.5 s; el tier SCREENING-only y la ausencia de promoción no cambian.
+
 Condiciones que hacen esto aceptable:
 
 1. **Trust tier SCREENING-only.** Estos actores solo alimentan el Cribado (filtrar candidatos, "¿genera

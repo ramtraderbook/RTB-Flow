@@ -48,7 +48,8 @@ execution:                     # Opcional; omitilo para conservar la ejecución 
   tp_order: limit
 evaluation:                    # Opcional; omitilo para evaluar al cierre de vela 5m
   mode: interval               # "interval" (con interval_seconds) o "on_change"
-  interval_seconds: 5          # solo con mode: interval
+  interval_seconds: 5          # solo con mode: interval; 0.5 o entero divisor de 300
+  l2_update_ms: 500            # opcional intrabar: 100, 200, 300, 400 o 500 (default 500)
 
 # ── CONTEXTO DE MERCADO ──
 allowed_market_modes:
@@ -192,6 +193,12 @@ otra durante este tiempo. Evita re-entradas rápidas después de un SL.
 
 **Recomendación:** 300s (5 min) para scalping 5m. 600s (10 min) para 15m.
 
+**Default por modo de evaluación:** si `cooldown_seconds` se omite, `bar_close`
+(o sin bloque `evaluation`) usa 300 s; `evaluation.mode: interval` y
+`evaluation.mode: on_change` usan 1 s (el default del ejemplo de Nautilus
+`min_seconds_between_triggers`). Un valor explícito en el YAML, incluido 0 o
+300, siempre gana. `max_daily_trades` no cambia: su default sigue siendo 10.
+
 ### max_daily_trades (obligatorio)
 ```yaml
 max_daily_trades: 10      # Máximo 10 operaciones por día
@@ -211,7 +218,8 @@ la rechazan fail-closed.
 ```yaml
 evaluation:
   mode: interval              # "bar_close" (default) | "interval" | "on_change"
-  interval_seconds: 5         # obligatorio con mode: interval; entero >= 1 divisor de 300
+  interval_seconds: 5         # obligatorio con mode: interval; 0.5 o entero >= 1 divisor de 300
+  l2_update_ms: 500           # opcional en interval/on_change; 100, 200, 300, 400 o 500 (default 500)
 ```
 
 - `mode: bar_close` (o bloque ausente): evalúa solo en `on_bar(5m)`, con precio de
@@ -232,7 +240,13 @@ evaluation:
   indicadores cuya definición coincida con la intención. El funding y la
   liquidación siguen anclados a la vela de 5m; `exit_decision_ms` es un
   marcador de vela, no el timestamp del fill (`exit_fill_time_ms` es el fill).
-  El `cooldown_seconds` default de 300 s sigue aplicando en modo interval.
+  El `cooldown_seconds` default es 1 s en `interval` y `on_change`; un valor
+  explícito siempre gana y `bar_close` conserva 300 s. El límite diario mantiene
+  su default de 10. `l2_update_ms` fija el throttle de publicación de
+  `LayeringActor`: 100 publica cada muestra raw-L2 de 100 ms, 500 (default)
+  conserva el comportamiento existente byte-idéntico; 100, 200, 300, 400 y 500
+  son los únicos valores válidos y solo se aceptan en `interval`/`on_change`
+  (en `bar_close` se rechazan).
   Mantiene los mismos guards que el cierre de vela: warm-up válido de
   `ohlcv_close`, sin liquidation halt, ventana `--signal-start` (el fin se
   deriva de `--to`), posición/exit in-flight, cooldown y límite diario. Una
@@ -240,7 +254,8 @@ evaluation:
   llena contra el trade que produjo la decisión; el precio de evaluación sigue
   siendo el del trade disparador (S24).
 - `mode: on_change`: evalúa en el trade donde cambia alguna clave usada por las
-  condiciones de entrada. No acepta otras claves (ni `interval_seconds`).
+  condiciones de entrada. No acepta `interval_seconds`; acepta únicamente
+  `l2_update_ms` opcional (mismos valores y default 500 que `interval`).
   - **Conjunto observado (watched set):** toda clave de registry que leen las
     condiciones de entrada de la estrategia (required y optional, todos los
     lados/estrategias cargadas), **ambos operandos**: el izquierdo
@@ -429,10 +444,12 @@ evaluation:
     `value_timeframe` sin esos campos sí se permiten y se evalúan dentro de la
     vela.
 - Cualquier otra forma o valor (bloque no mapping, clave desconocida, modo
-  desconocido, `interval_seconds` ausente/0/negativo/no divisor de 300/no entero,
-  `interval_seconds` u otra clave con `mode: on_change`, claves duplicadas dentro
-  de `evaluation`, `evaluation` duplicado en el nivel superior o duplicado de
-  `evaluation` o de sus claves provisto vía merge a cualquier profundidad
+  desconocido, `interval_seconds` ausente/0/negativo/no divisor de 300/no es
+  0.5 ni entero, `interval_seconds` con `mode: on_change`, `l2_update_ms`
+  fuera de 100..500 o no entero o usado con `mode: bar_close`, claves
+  duplicadas dentro de `evaluation`, `evaluation` duplicado en el nivel
+  superior o duplicado de `evaluation` o de sus claves provisto vía merge a
+  cualquier profundidad
   (incluidos merges `<<` anidados y listas de merge), o claves de merge `<<`
   dentro de `evaluation`) falla al cargar la estrategia con un error claro; nunca
   se ignora en silencio. Los aliases YAML simples que no crean duplicados siguen
@@ -446,10 +463,12 @@ evaluation:
   antes de correr, con un mensaje que nombra el modo e indica que requiere un
   fresh Replay Nautilus. Un YAML sin `evaluation` (o con `bar_close`) se comporta
   como antes.
-- Un run interval registra `evaluation_mode: interval` y
-  `evaluation_interval_seconds` en `metrics.json`; un run `on_change` registra
-  `evaluation_mode: on_change` (sin `evaluation_interval_seconds`); el path
-  default no agrega claves.
+- Un run interval registra `evaluation_mode: interval`,
+  `evaluation_interval_seconds` (0.5 se reporta como 0.5; los enteros siguen
+  siendo enteros) y `evaluation_l2_update_ms` en `metrics.json`; un run
+  `on_change` registra `evaluation_mode: on_change`,
+  `evaluation_l2_update_ms` (sin `evaluation_interval_seconds`); el path
+  default/bar_close no agrega claves y sigue byte-idéntico.
 
 ### execution (opcional)
 
