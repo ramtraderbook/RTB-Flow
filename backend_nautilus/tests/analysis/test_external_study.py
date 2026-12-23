@@ -726,6 +726,33 @@ def test_cm_loader_parses_symbols_and_never_uses_post_expiry_rows(tmp_path):
     assert market.perp.rows.get(ts_before) == pytest.approx(500.5)
 
 
+def test_spot_hour_with_truncated_close_time_is_invalid(tmp_path):
+    from backend_nautilus.analysis.positioning_study.inputs import load_hourly
+
+    open_bad = 1640318400000
+    open_good = open_bad + MS_HOUR
+    path = tmp_path / 'spot_truncated.parquet'
+    opens = [open_bad, open_good]
+    closes_time = [open_bad + 1594361, open_good + MS_HOUR - 1]
+    pq.write_table(pa.table({
+        'open_time': pa.array(opens, type=pa.int64()),
+        'open': pa.array([100.0, 100.0], type=pa.float64()),
+        'high': pa.array([101.0, 101.0], type=pa.float64()),
+        'low': pa.array([99.0, 99.0], type=pa.float64()),
+        'close': pa.array([100.5, 100.5], type=pa.float64()),
+        'volume': pa.array([1.0, 1.0], type=pa.float64()),
+        'close_time': pa.array(closes_time, type=pa.int64()),
+        'quote_volume': pa.array([100.0, 100.0], type=pa.float64()),
+        'trades': pa.array([10, 10], type=pa.int64()),
+        'taker_buy_volume': pa.array([0.5, 0.5], type=pa.float64()),
+        'taker_buy_quote_volume': pa.array([50.0, 50.0], type=pa.float64()),
+    }), path)
+    series = load_hourly(path, '--spot-1h-file', cutoff_ms=open_good + MS_DAY)
+    assert [int(v) for v in series.open_time_ms] == opens
+    assert bool(series.valid[0]) is False
+    assert bool(series.valid[1]) is True
+
+
 def test_external_report_artifacts_keep_prices_and_cost_columns(tmp_path):
     from backend_nautilus.analysis.external_study.models import (
         Config, StudyResult,

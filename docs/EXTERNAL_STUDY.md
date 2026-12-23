@@ -86,7 +86,10 @@ Logged as L2 in `odd/tasks/btc-external.md`. Key conservative choices:
   and no output if anything disagrees or there is no survivor, and evaluates
   only survivors.
 - Q1 windows use hour-open timestamps `T-24h..T-1h` and `T-168h..T-1h`;
-  matched hours require valid Coinbase and Binance spot closes.
+  matched hours require valid Coinbase and Binance spot closes. Spot 1h
+  validity (rule documented after the run; inherited loader already enforced
+  it before results): `close_time` must equal `open_time + 1h - 1ms`; an hour
+  with a truncated `close_time` is invalid/missing and breaks the hour match.
 - Q2 hourly perpetual close requires all 60 valid 1m bars of the UTC hour
   (minute-59 close); 720 log returns ending at T, ≥684 finite; realized vol is
   sample std (ddof=1) × `sqrt(24*365)` × 100 in vol points. DVOL picks latest
@@ -210,3 +213,63 @@ memory abort.
 - T1 tests are synthetic-only; no real historical outcome was computed or
   inspected. Real discovery/confirmation runs remain parent-owned and results
   are gitignored.
+
+## Result (final; recorded after the single run, no rerun)
+
+Run provenance: both stages used branch head commit
+`1f5fedba6b6181684c46a135f55717497a0857fb`. Protocol records:
+`D:/RTB-Flow/results/external_study/protocol_discovery_v1.txt` and
+`.../protocol_confirmation_v1.txt`. Artifacts:
+`D:/RTB-Flow/results/external_study/btc_external_discovery_v1/` and
+`D:/RTB-Flow/results/external_study/btc_external_confirmation_v1/`.
+No spec, gate, parameter or statistic changed after results; the study was
+not rerun; no code under `external_study/` was edited (code fingerprint kept).
+
+### Discovery (2021-03-01..2023-12-31)
+
+**Survivor: Q1 only.** Q2–Q5 fail all with negative net mean and 0/4
+neighbours positive.
+
+| Idea | Scored | Net mean bps | Timing-null p | Neighbours positive | Min-quarter-removed mean bps | Label |
+|---|---:|---:|---:|---:|---:|---|
+| Q1 coinbase_premium | 236 | +22.15 | 0.0492 | 4/4 | +6.92 | SURVIVOR |
+| Q2 vol_premium_long | 151 | -59.47 | 0.9762 | 0/4 | -98.16 | NOT SURVIVOR |
+| Q3 basis_crowding | 359 | -17.55 | 0.6273 | 0/4 | -22.83 | NOT SURVIVOR |
+| Q4 stablecoin_growth | 435 | -19.32 | 0.6450 | 0/4 | -39.35 | NOT SURVIVOR |
+| Q5 us_equity_lead | 291 | -12.58 | 0.5084 | 0/4 | -23.71 | NOT SURVIVOR |
+
+Q1 discovery gates a–e all pass; its minimum-quarter-removal statistic comes
+from removing 2022Q2 (28 trades, 72.44% share of total net). Discovery Q1 MDE
+was 52.33 bps (other ideas 40.80–60.49 bps).
+
+### Confirmation (2024-01-01..2026-12-20; Q1 only, run once)
+
+**Confirmed: none. Q1 is NOT CONFIRMED.**
+
+| Idea | Scored | Net mean bps | Gate c Holm p (timing / bootstrap) | Gate d min-quarter-removed bps | Gate e (neighbours) | Gate f (years) | Verdict |
+|---|---:|---:|---|---:|---|---|---|
+| Q1 coinbase_premium | 288 | +4.47 | FAIL (0.104 / 0.4036) | FAIL (-4.54) | PASS (3/4) | PASS (2/3) | NOT CONFIRMED |
+
+Gates a (288 scored) and b (+4.47 bps) pass; gates c and d fail. Confirmation
+MDE was 35.64 bps. Q2–Q5 confirmation outcomes were never computed (only the
+discovery survivor was evaluated).
+
+### Verification and disclosures
+
+- A blind independent recomputation matched all 1,472 discovery trades and
+  gates. The confirmation run was not independently recomputed.
+- **Finding B1 (disclosed before the confirmation run):** the inherited spot
+  loader rejects hours with a truncated `close_time` (`close_time !=
+  open_time + 1h - 1ms`). That rule was committed before results but was
+  missing from the documented Q1 validity list; it is now documented above as
+  added after the run. With it Q1 exact discovery p = 0.0490; without it
+  (accepting those hours) p = 0.0699; restoring a single one of the six can
+  flip the gate. The rule was not changed in either direction and does not
+  alter the final confirmation verdict (NOT CONFIRMED).
+- **Caveats:** Q1 also moves with USDT/USD (not only US spot demand); 2022Q2
+  gave 72% of Q1 discovery profit; minimum detectable effect is 36–52 bps
+  across these runs, so this is a failure to confirm, not proof of no edge.
+  Q2–Q5 confirmation outcomes were never computed. Running count caveat:
+  5 ideas here, 11 with the positioning study, and earlier studies in this
+  search screened thousands of rule variants on the same BTC prices, so
+  nominal p-values understate the chance of a false positive.
