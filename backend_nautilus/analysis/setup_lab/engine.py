@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from itertools import groupby
 import math
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
@@ -21,7 +22,14 @@ from .setups import Key, Thresholds, fit_thresholds, fp_signals, keys, mp_signal
 from .volume_profile import FAMILY as VP_FAMILY
 from .market_profile import FAMILY as MP_FAMILY, fit_mp_thresholds
 from .footprint import FAMILY as FOOTPRINT_FAMILY, fit_footprint_thresholds
-from .simulation import MakerConfig, PositionBook, exit_grid, mp_exit_grid
+from .l2_zone import (
+    FAMILY as L2_FAMILY, L2ZoneThresholds, build_event_uplift_rows,
+    day_event_signals as l2_day_events, fit_l2_zone_thresholds,
+)
+from .simulation import (
+    MakerConfig, PositionBook, exit_grid, l2_exit_grid, mp_exit_grid,
+    simulate_trade,
+)
 from .source import LIQUIDATION_SIDES, MarketSource, MINUTES, MINUTE_MS, start_ms
 from .statistics import TradeStats, adjust_pvalues, is_survivor
 
@@ -43,6 +51,7 @@ class Config:
     maker_bps: float = 2.
     tp_maker: bool = False
     taker_side_bps: float | None = None
+    l2_zone_dir: Path | None = None
 
 
 def _maker_config(config: Config) -> MakerConfig | None:
@@ -68,6 +77,7 @@ class Result:
     thresholds: Thresholds
     liquidation_gaps: dict[str, list[date]] = field(default_factory=dict)
     footprint_gaps: dict[str, list[tuple[date, str]]] = field(default_factory=dict)
+    l2_zone: dict | None = None
 
 
 def _coverage(source, day, data):
@@ -79,14 +89,20 @@ def _coverage(source, day, data):
 def _window(source, config, window, variants, thresholds, check, maker: MakerConfig | None = None):
     mp_on = MP_FAMILY in config.selected
     fp_on = FOOTPRINT_FAMILY in config.selected
+    l2_on = L2_FAMILY in config.selected
     managed = mp_on or fp_on
     books = {key: PositionBook(
+        l2_exit_grid(key.tf) if key.family == L2_FAMILY else
         mp_exit_grid(key.tf) if key.family in (MP_FAMILY, FOOTPRINT_FAMILY) else exit_grid(key.tf),
         config.cost_bps, maker=maker) for key in variants}
     stats = {key: [TradeStats() for _ in book.configs] for key, book in books.items()}
     missing = Counter()
     coverage = {}
     fp_gaps = []
+    l2_stats = {'admitted': 0, 'excluded': 0} if l2_on else None
+    l2_exit_configs = l2_exit_grid(1) if l2_on else ()
+    l2_event_base: dict = {}
+    l2_event_triggered: dict = {}
     cascade_events = CascadeEvents(thresholds.cascades) if LIQUIDATION_FAMILY in config.selected else None
     context_events = ContextEvents(thresholds.context) if CONTEXT_FAMILY in config.selected else None
     previous_liquidations = None
@@ -137,6 +153,31 @@ def _window(source, config, window, variants, thresholds, check, maker: MakerCon
                             reference_close=f.close, trigger_level=trigger)
             if cascade_events is not None or context_events is not None:
                 atr_at_close[f.tf, f.minute] = f.atr
+        if l2_on:
+            if config.l2_zone_dir is None:
+                raise ValueError('l2_zone_trigger requires l2_zone_dir')
+            l2_thresholds = thresholds.l2_zone or L2ZoneThresholds(math.nan)
+            for minute, zone, side, triggers in l2_day_events(
+                    source, day, config.l2_zone_dir, l2_thresholds,
+                    missing=missing, stats=l2_stats):
+                reference_close = float(market.bars[minute-1, 3])
+                for trigger in triggers:
+                    key = Key(L2_FAMILY, f'{zone}_{trigger}', 1, side)
+                    consume(key, None, minute, 1.0, bars, offset,
+                            reference_close=reference_close)
+                for cfg_index, cfg in enumerate(l2_exit_configs):
+                    trade = simulate_trade(
+                        bars, minute, side, 1.0, cfg, cost_bps=config.cost_bps,
+                        reference_close=reference_close, maker=maker)
+                    if trade is None:
+                        continue
+                    entry_day = (offset + trade.entry_index) // MINUTES
+                    l2_event_base.setdefault((zone, side, cfg_index), []).append(
+                        (entry_day, trade.gross_bps))
+                    for trigger in triggers:
+                        l2_event_triggered.setdefault(
+                            (zone, side, cfg_index, trigger), []).append(
+                                (entry_day, trade.gross_bps))
         if fp_on:
             status = source.footprint_status(day)
             if status != 'ok':
@@ -275,7 +316,12 @@ def _window(source, config, window, variants, thresholds, check, maker: MakerCon
                         float(book.entry_improvement_sum[i]) / filled if filled else None),
                 }
             result[key,cfg] = summary
-    return result, missing, coverage, liquidation_gaps, fp_gaps
+    if l2_on:
+        l2_stats['event_rows'] = build_event_uplift_rows(
+            l2_event_base, l2_event_triggered, l2_exit_configs,
+            window='design' if window == config.design else 'holdout',
+            resamples=config.resamples, seed=config.seed)
+    return result, missing, coverage, liquidation_gaps, fp_gaps, l2_stats
 
 
 def _neighbors(grid):
@@ -296,6 +342,9 @@ def _neighbors(grid):
 
 def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda: None) -> Result:
     variants = tuple(keys(config.selected))
+    l2_on = L2_FAMILY in config.selected
+    if l2_on and config.l2_zone_dir is None:
+        raise ValueError('l2_zone_trigger requires l2_zone_dir')
     needs_fit = config.selected & {'oi_quadrant', 'oi_spike', 'ratio_extreme', 'funding_extreme'}
     thresholds = fit_thresholds(iter_features(source, *config.design, safety_check=safety_check) if needs_fit else ())
     if LIQUIDATION_FAMILY in config.selected:
@@ -311,23 +360,29 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
     if fp_on:
         thresholds = replace(thresholds, footprint=fit_footprint_thresholds(
             source, *config.design, safety_check=safety_check))
+    if l2_on:
+        thresholds = replace(thresholds, l2_zone=fit_l2_zone_thresholds(
+            source, *config.design, config.l2_zone_dir, safety_check=safety_check))
     maker = _maker_config(config)
-    design, md, cd, ld, fd = _window(source, config, config.design, variants, thresholds,
-                                     safety_check, maker=maker)
-    holdout, mh, ch, lh, fh = _window(source, config, config.holdout, variants, thresholds,
-                                      safety_check, maker=maker)
+    design, md, cd, ld, fd, dl2 = _window(source, config, config.design, variants, thresholds,
+                                          safety_check, maker=maker)
+    holdout, mh, ch, lh, fh, hl2 = _window(source, config, config.holdout, variants,
+                                           thresholds, safety_check, maker=maker)
     adjusted = adjust_pvalues([row['p'] for row in design.values()], config.bh_q)
     neighbors = {('base', tf): _neighbors(exit_grid(tf)) for tf in (5, 15, 60)}
     if managed:
         neighbors.update({('mp', tf): _neighbors(mp_exit_grid(tf)) for tf in (5, 15, 60)})
+    if l2_on:
+        neighbors[('l2', 1)] = _neighbors(l2_exit_grid(1))
     rows = []
     for ((key, cfg), d), q in zip(design.items(), adjusted):
         h = holdout[key,cfg]
         if len(rows) % 256 == 0:
             safety_check()
-        grid_neighbors = (neighbors[('mp', key.tf)]
-                          if key.family in (MP_FAMILY, FOOTPRINT_FAMILY)
-                          else neighbors[('base', key.tf)])[cfg]
+        grid_neighbors = (
+            neighbors[('mp', key.tf)] if key.family in (MP_FAMILY, FOOTPRINT_FAMILY)
+            else neighbors[('l2', key.tf)] if key.family == L2_FAMILY
+            else neighbors[('base', key.tf)])[cfg]
         robust = sum((design[key,n]['mean_net_bps'] or 0.) > 0 and
                      (holdout[key,n]['mean_net_bps'] or 0.) > 0 for n in grid_neighbors)
         survivor = is_survivor(q=q, bh_q=config.bh_q, design_mean=d['mean_net_bps'] or 0.,
@@ -356,5 +411,7 @@ def run(source: MarketSource, config: Config, *, safety_check: Callable = lambda
     gaps = ({'design': ld, 'holdout': lh}
             if LIQUIDATION_FAMILY in config.selected or CONTEXT_FAMILY in config.selected else {})
     footprint_gaps = {'design': fd, 'holdout': fh} if fp_on else {}
+    l2_info = ({'design': dl2, 'holdout': hl2,
+                'l2_zone_dir': str(Path(config.l2_zone_dir).resolve())} if l2_on else None)
     return Result(rows, {'design':cd, 'holdout':ch}, {'design':md, 'holdout':mh}, thresholds,
-                  gaps, footprint_gaps)
+                  gaps, footprint_gaps, l2_info)

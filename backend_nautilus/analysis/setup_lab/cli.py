@@ -27,6 +27,8 @@ def cli_main(argv=None) -> int:
     parser.add_argument('--extra-klines-dir', type=Path, help='Optional directory of daily 1m Parquet files; fills missing primary slots only.')
     parser.add_argument('--out', type=Path, help='New output directory; default results/setup_lab/<UTC timestamp>.')
     parser.add_argument('--setups', default='all', help='All families, or comma-separated names: ' + ', '.join(FAMILIES))
+    parser.add_argument('--l2-zone-dir', type=Path,
+                        help='Read-only S7 daily feature directory (required for l2_zone_trigger).')
     parser.add_argument('--taker-bps', type=float, default=5.5, help='Taker cost per side in bps.')
     parser.add_argument('--slippage-bps', type=float, default=1., help='Slippage cost per side in bps.')
     parser.add_argument('--entry-model', choices=('taker', 'maker'), default='taker',
@@ -67,6 +69,12 @@ def cli_main(argv=None) -> int:
         selected = set(FAMILIES) if args.setups == 'all' else {k.strip() for k in args.setups.split(',')}
         if selected-set(FAMILIES):
             raise ValueError(f'unknown setup families: {", ".join(sorted(selected-set(FAMILIES)))}')
+        if args.setups == 'all' and args.l2_zone_dir is None:
+            selected.discard('l2_zone_trigger')
+        if 'l2_zone_trigger' in selected and args.l2_zone_dir is None:
+            raise ValueError('--l2-zone-dir is required for l2_zone_trigger')
+        if args.l2_zone_dir is not None and not args.l2_zone_dir.is_dir():
+            raise ValueError(f'--l2-zone-dir must be a directory: {args.l2_zone_dir}')
         if args.low_priority:
             lower_priority()
         with MemoryGuard(args.min_free_ram_gb, args.max_rss_gb) as guard:
@@ -79,6 +87,8 @@ def cli_main(argv=None) -> int:
             inputs = [args.data_dir.resolve(), Path('data').resolve()]
             if args.extra_klines_dir:
                 inputs.append(args.extra_klines_dir.resolve())
+            if args.l2_zone_dir:
+                inputs.append(args.l2_zone_dir.resolve())
             if (any(output.is_relative_to(p) for p in inputs) or
                     'nautilus_indicator_cache' in {x.lower() for x in output.parts}):
                 raise ValueError('output cannot be inside a data input or the Cribado cache')
@@ -93,7 +103,9 @@ def cli_main(argv=None) -> int:
                             maker_fill_rule=args.maker_fill_rule,
                             maker_bps=args.maker_bps,
                             tp_maker=args.tp_maker,
-                            taker_side_bps=args.taker_bps+args.slippage_bps)
+                            taker_side_bps=args.taker_bps+args.slippage_bps,
+                            l2_zone_dir=(args.l2_zone_dir.resolve()
+                                         if args.l2_zone_dir else None))
             if not math.isfinite(config.cost_bps):
                 raise ValueError('round-trip cost must be finite')
             result = run(source, config, safety_check=guard.check)

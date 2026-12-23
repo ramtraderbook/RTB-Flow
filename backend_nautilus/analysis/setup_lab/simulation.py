@@ -51,6 +51,14 @@ def exit_grid(tf: int) -> tuple[ExitConfig, ...]:
         (1., 1.5, 2.), (1., 1.5, 2., 3.), hours, (False, True)))
 
 
+def l2_exit_grid(tf: int) -> tuple[ExitConfig, ...]:
+    """Predeclared bps stop/target grid for the L2 zone trigger family."""
+    return tuple(ExitConfig(stop, target, timeout, False, 'bps')
+                 for stop in (15., 20.)
+                 for target in (30., 45.)
+                 for timeout in (15, 30, 60))
+
+
 def mp_exit_grid(tf: int) -> tuple[ExitConfig, ...]:
     """Predeclared 12-config management/ATR subset for the Market Profile family."""
     hours = (1, 2, 6) if tf == 5 else (2, 6, 12)
@@ -112,10 +120,14 @@ class _Path:
             return self._run_maker(atr, cfg, cap, maker)
         n = len(self.bars)
         origin = self.side * self.entry
-        risk = atr * cfg.stop_atr
+        if cfg.management == 'bps':
+            risk = abs(self.entry) * cfg.stop_atr / 10_000.
+            target_level = origin + abs(self.entry) * cfg.target_r / 10_000.
+        else:
+            risk = atr * cfg.stop_atr
+            target_level = origin + risk * cfg.target_r
         stop_level = origin - risk
-        target_level = origin + risk * cfg.target_r
-        effective_cap = None if cfg.management == 'atr' else cap
+        effective_cap = None if cfg.management in ('atr', 'bps') else cap
         if cfg.management == 'structural' and (
                 cap is None or not math.isfinite(cap)):
             return None, 'invalid_levels'
@@ -292,10 +304,14 @@ class _Path:
                    maker: MakerConfig) -> tuple[Trade | None, str]:
         n = len(self.bars)
         origin = self.side * self.entry
-        risk = atr * cfg.stop_atr
+        if cfg.management == 'bps':
+            risk = abs(self.entry) * cfg.stop_atr / 10_000.
+            target_level = origin + abs(self.entry) * cfg.target_r / 10_000.
+        else:
+            risk = atr * cfg.stop_atr
+            target_level = origin + risk * cfg.target_r
         stop_level = origin - risk
-        target_level = origin + risk * cfg.target_r
-        effective_cap = None if cfg.management == 'atr' else cap
+        effective_cap = None if cfg.management in ('atr', 'bps') else cap
         if cfg.management == 'structural' and (
                 cap is None or not math.isfinite(cap)):
             return None, 'invalid_levels'
@@ -408,6 +424,7 @@ class PositionBook:
         self.cost_bps = cost_bps
         self.maker = maker
         count = len(configs)
+        self._needs_atr = any(cfg.management != 'bps' for cfg in configs)
         self._next_entry = [0] * count
         self.missing_entries = np.zeros(count, dtype=int)
         self.missing_paths = np.zeros(count, dtype=int)
@@ -468,7 +485,7 @@ class PositionBook:
                 self.window_ends[i] += 1
             elif not math.isfinite(bars[entry, 0]):
                 self.missing_entries[i] += 1
-            elif not math.isfinite(atr) or atr <= 0:
+            elif self._needs_atr and (not math.isfinite(atr) or atr <= 0):
                 self.invalid_levels[i] += 1
             else:
                 if path is None:
@@ -508,7 +525,7 @@ class PositionBook:
             if not math.isfinite(bars[entry, 0]):
                 self.missing_entries[i] += 1
                 continue
-            if not math.isfinite(atr) or atr <= 0:
+            if self._needs_atr and (not math.isfinite(atr) or atr <= 0):
                 self.invalid_levels[i] += 1
                 continue
             if fill_state is None:

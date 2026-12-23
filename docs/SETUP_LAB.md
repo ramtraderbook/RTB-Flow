@@ -130,6 +130,7 @@ Direction is mirrored unless a specific quadrant fixes the side.
 | `vp_levels` | Causal daily Volume Profile levels (prior UTC day VAH/VAL/VPOC, developing current-day VAH/VAL/VPOC, naked VPOCs of the previous 5 days), events (rejection, accepted breakout, failed breakout, VPOC magnet) and predeclared flow confirmations on 5m/15m/1h bars. 14 variants, 6,048 rows including the exit grid; see below. |
 | `mp_structure` | Causal Market Profile structure (session Initial Balance and extensions, completed-day type and P/b/D shape, developing value-area migration, prior-day LVN/HVN and poor highs/lows, prior-session and prior-5-day composite VAH/VAL), events (IB acceptance/failure, LVN traverse, HVN rejection, poor-extreme retest, weekly/session VA rejection), regime filters and management exits on 5m/15m/1h bars. 72 variants × 12 exit/management configs = 5,184 rows; see below. |
 | `footprint` | Causal aggTrades footprint per 1m minute aggregated into 5m/15m/1h signal bars: $10 price buckets with buy/sell aggressor volume, bar delta, delta at bar high/low, max trade notional, large-trade counts/notional, trade speed. Events: absorption, thin/heavy exhaustion and consecutive-push delta decline, unfinished-auction retest, stacked diagonal imbalances (continuation and retest), large-order print clusters (continuation and fade), tape acceleration. 10 bases × 5 context filters × 3 TFs × 2 sides × 12 exit/management configs = 3,600 rows; see below. |
+| `l2_zone_trigger` | 1-minute decision clock at prior UTC-day VAH/VAL/VPOC zone touches with a causal S7 L2 feature filter (`none`, `absorb`, `pull`, `stack`, `imbalance`, `absorb_pull`) and bps stop/target exits (15/20 bps stop, 30/45 bps target, 15/30/60 min timeout). 18 zone×variant setups × applicable sides × 12 exit configs = 288 rows; reads `--l2-zone-dir`; see below. |
 
 Design thresholds (including spike center/scale) are computed on the whole
 design window and frozen before holdout. Design results are in-sample, not a
@@ -492,6 +493,115 @@ simulation. `SUMMARY.md` adds a "Footprint dimension summaries" section
 frozen footprint thresholds when `footprint` is selected; reports for other
 families are unchanged.
 
+### L2 zone trigger family (research only)
+
+`l2_zone_trigger` uses a **1-minute decision clock** (the only Setup Lab
+family with `tf_minutes = 1`): a 1m bar whose high/low range contains a prior
+complete UTC day's VAH, VAL or VPOC (the same $10-bucket 70% profile as
+`vp_levels`) is a zone event. VAL touches are LONG; VAH touches are SHORT; a
+VPOC touch is LONG when the bar opened above it and SHORT when it opened below
+(an open equal to VPOC emits no VPOC event). The **decision cutoff** is `T`,
+the 1m bar's exclusive end; the zone bar is complete at `T`, and entry is at
+the next 1m open. All thresholds are fitted on the design window only and
+frozen before holdout.
+
+Variants are evaluated on the 60 seconds before the 1m close using the S7 L2
+feature rows (`--l2-zone-dir`, built by `scripts/research/l2_zone_build.py`
+from `l2_windows.py`). The L2 **sampling timestamp** is the last whole-second
+sample at or before `T - 1 s` (a separate concept from cutoff `T`); its
+features use the trailing 60 s, and nothing with timestamp `>= T` may affect
+the signal. An event is admitted only when all 60 required one-second rows
+ending at the sampling timestamp are present and `usable = true`; a missing or
+unusable row excludes the event from **all** variants including `none`, and
+`SUMMARY.md` reports admitted and excluded event counts per window. aggTrades
+are validated causally against the cutoff: an event whose `[T - 60 s, T)` slice
+lies entirely before the day's first invalid trade row is unaffected; an event
+whose slice contains or follows that first invalid row is excluded from
+admission for every variant including `none` and is counted with its own
+`agg_invalid` exclusion reason. Variants:
+
+- `none`: control (every admitted event).
+- `absorb`: aggressive quantity against the trade side over the 60 s bar,
+  counting trades with timestamp in `[T - 60 s, T)` (`SELL` aggressor for LONG,
+  `BUY` aggressor for SHORT, from streamed aggTrades), is in the top design
+  quintile (>= the design 80th percentile of
+  admitted design events' against-side 60 s volume) **and** own-side 10 bps
+  depth keeps at least 70% of its level 60 s earlier (current >= 0.7 × earlier).
+- `pull`: opposite-side 10 bps depth falls at least 30% in 60 s (current <= 0.7 ×
+  earlier).
+- `stack`: own-side 10 bps depth rises at least 30% in 60 s (current >= 1.3 ×
+  earlier).
+- `imbalance`: 10 bps depth imbalance is at least 0.3 in the trade direction
+  (`side × imbalance_10bps >= 0.3`).
+- `absorb_pull`: both `absorb` and `pull`.
+
+Variant names are `<zone>_<variant>` (`val`, `vah`, `vpoc` × the six triggers).
+`val` rows are LONG only, `vah` rows SHORT only, and `vpoc` uses both sides.
+Exits are in **basis points of the entry price** (management `bps`), not ATR
+multiples: stop 15 or 20 bps, target 30 or 45 bps, timeout 15, 30 or 60
+minutes; 12 configs per setup/side, with same-bar stop-first ambiguity. In the
+report the `stop_atr`/`target_r` columns hold these bps values. Default taker
+cost is `2 × (--taker-bps + --slippage-bps)` (13 bps round trip); `--entry-model
+maker` and the maker flags reuse the existing passive fill model (default fill
+rule `cross`), with bps target/stop distances measured from the actual maker
+fill. The grid is 24 setup/side combinations × 12 exits = **288 rows**. A
+missing aggTrades file or structural schema failure leaves aggressive volume
+unknown (no `absorb` or `absorb_pull` trigger on that day) and increments
+`l2_zone_agg_unknown`; a malformed row is handled causally as above.
+
+S7 feature builder (writes one Parquet per UTC day plus `<day>.manifest.json`
+and a root `manifest.json`; each day is written to a temp file and renamed
+atomically, and a day with matching inputs is skipped on rerun). The skip
+manifest fingerprints the selected raw L2 files (`path`, `size`,
+modification time) and the event windows; replacing raw files at the same
+paths rebuilds the day. It covers every file the reader can consult (the
+previous, current and next day's diff/checkpoint files and the previous through
+next-plus-one day reports) and records absent report paths so a report
+appearing later also rebuilds the day. Overlapping or adjacent S5 event windows of a day are
+merged before reading, and each window includes 120 s of history before its
+first decision sampling second so the trailing 60 s features are available.
+Largest-level age is capped at 120 s, so merged and unmerged reads with at
+least 120 s of history give identical full feature rows. `--l2-root` is
+repeatable and absolute; the first root that has the day's `diff` data wins
+and roots are never mixed within a day. Days run in parallel with `--workers`
+and use the shared free-RAM/RSS guards and `--max-seconds` per-day budget:
+
+```bash
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/l2_zone_build.py \
+  --l2-root D:/RTB-Flow/results/data-recovery/historical/cryptohftdata/btcusdt/depth_l2_raw \
+  --data-dir D:/RTB-Flow/data \
+  --from 2026-06-17 --to 2026-12-13 \
+  --out D:/RTB-Flow/results/setup_lab/l2_zone_trigger_features \
+  --workers 6 --low-priority
+```
+
+Screen command (the screen reads only the S7 directory and never reconstructs
+L2; `--l2-zone-dir` is required for this family, and `--setups all` without it
+keeps the previous families only):
+
+```bash
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/setup_lab.py \
+  --setups l2_zone_trigger \
+  --l2-zone-dir D:/RTB-Flow/results/setup_lab/l2_zone_trigger_features \
+  --data-dir D:/RTB-Flow/data \
+  --design-from 2026-06-18 --design-to 2026-09-30 \
+  --holdout-from 2026-10-01 --holdout-to 2026-12-13 \
+  --out D:/RTB-Flow/results/setup_lab/l2_zone_trigger_screen --low-priority
+```
+
+`SUMMARY.md` adds an "L2 zone trigger events" section with the S7 directory,
+admitted/excluded counts per window and the frozen absorb volume quintile
+threshold when `l2_zone_trigger` is selected; reports for other families are
+unchanged. It also includes an **event-level uplift table**: every admitted
+event is simulated independently (no overlap skipping) per zone, side, exit
+config and window, while the CSV/de-overlapped grid statistics stay as before.
+For each variant the table reports triggered N, mean gross bps of triggered
+events, mean gross bps of all admitted events, their difference, and a
+deterministic day-block bootstrap 95% interval of the difference. The bootstrap
+interval is conditional on resampled draws that contain a triggered event. The
+30-trade floor of the S6 verdict uses the de-overlapped holdout trade count,
+not the event-level table count.
+
 ## Execution and reports
 
 - Enter at the next 1m open; don't jump forward over a missing entry. Stop
@@ -581,3 +691,36 @@ Minute OHLC cannot resolve the true tick sequence, queue position or adverse
 selection. The profile is not a tick-volume profile, position data are
 sampled at 5m, and the p-values are approximations under dependence. These
 outputs are research evidence, not a claim of executable edge.
+
+## Causal L2 window features (research only)
+
+`backend_nautilus/analysis/setup_lab/l2_windows.py` reads raw `@depth@100ms`
+L2 windows from an absolute `--l2-root` (the parent of `btcusdt/depth_l2_raw`
+or the raw directory itself) and returns one causal row per UTC second:
+`ts_ms`, `mid`, `spread_bps`, bid/ask depth and imbalance inside 5/10/25 bps of
+mid, the largest resting level per side within 25 bps (price, quantity, age in
+seconds capped at 120 s), the trailing 10 s and 60 s change in 10 bps depth per
+side, and
+`usable`. `usable` is false when the second carries a declared gap, cold start,
+continuity/seam flag, or an empty/crossed book; unusable rows never produce a
+trigger. Features at second `t` use only book data with timestamp `<= t`.
+Windows warm-start from checkpoints and are read in chunks of at most 20
+minutes (`MAX_CHUNK_MS`); the book and continuity helpers are imported read-only
+from the recorder and book-shock modules, and no input is modified.
+
+The S4 one-day benchmark counts 3-minute windows ending at each 1m close whose
+bar range contains the prior UTC day's VAH, VAL or VPOC, then writes one-row-per-
+second Parquet output under `results/setup_lab/l2_zone_trigger_bench/`:
+
+```bash
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/research/l2_zone_bench.py \
+  --l2-root D:/RTB-Flow/results/data-recovery/historical/cryptohftdata/btcusdt/depth_l2_raw \
+  --data-dir D:/RTB-Flow/data \
+  --day 2026-10-05 \
+  --out D:/RTB-Flow/results/setup_lab/l2_zone_trigger_bench/2026-10-05 \
+  --low-priority
+```
+
+The benchmark applies the shared memory guard (default 5 GiB RSS ceiling),
+prints window count, rows, usable fraction, wall time, rows/s and peak RSS, and
+stores `rows.parquet` plus `summary.json` in the output directory.
