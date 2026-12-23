@@ -244,7 +244,13 @@ evaluation:
   existing entry guards, it is refused while any depth key watched by that
   strategy is held by an S21 gap. The refusal leaves no position, signal,
   cooldown or daily count, and in `on_change` the change stays pending and is
-  retried once the held key is released.
+  retried once the held key is released. An entry counts for the UTC day in
+  which it is sent: a deferred entry decided on the last trade of a UTC day
+  claims its daily slot on the new day when submitted. If the new day has no
+  slot left, the deferred entry is refused and refunded before submission; a
+  refund never makes a counter negative and never touches another UTC day's
+  count. This daily-limit send-day rule applies only to intrabar modes;
+  `bar_close`, live and maker keep their behavior.
 - **No position without protection (S26) and feed order (S33):** in
   `interval` and `on_change`, the replay delivers each trade's synthetic quote
   immediately before the trade (the same order maker execution already uses),
@@ -368,7 +374,13 @@ evaluation:
     strategy section is unchanged. The API YAML validation (`/api/nautilus/
     backtest/validate-yaml` and inline preflight), the Generator manual YAML
     validation/save paths and Campaign raw-YAML intake apply the same raw-text
-    check as the file loader (S29).
+    check as the file loader (S29). The Generator manual validation paths also
+    parse and validate the `evaluation` content with the loader's parser,
+    returning HTTP 400 with its message on an invalid shape or value; because
+    those manual requests go to Cribado, they reject a valid `evaluation.mode:
+    interval` or `on_change` before the run with a message naming the mode and
+    saying it requires a fresh Replay Nautilus. YAML without `evaluation` (or
+    with `bar_close`) behaves as before.
   - **Mode errors list all values (S31):** a missing `evaluation.mode` or an
     invalid value reports `bar_close`, `interval` and `on_change`.
   - **Lagged / TF-close comparisons rejected inside the bar:** an entry

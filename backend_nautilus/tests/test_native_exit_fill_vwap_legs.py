@@ -6,6 +6,7 @@ import pytest
 from nautilus_trader.model.identifiers import ClientOrderId
 
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+from backend_nautilus.tests._native_stub import open_order
 from backend_nautilus.tests.test_native_partial_fill import _build_strategy, _fill_event
 from backend_nautilus.tests.test_native_ledger_condition_exit import _inline_condition_close
 
@@ -29,7 +30,7 @@ def test_deferred_partial_and_sibling_stop_have_independent_fill_prices():
     s.cancel_order = lambda *a, **k: None
     def order(cid):
         assert isinstance(cid, ClientOrderId)
-        return SimpleNamespace(is_closed=cid.value != 'TP')
+        return open_order(cid, is_closed=cid.value != 'TP')
     with patch.object(YAMLSignalStrategy, 'cache', new_callable=PropertyMock) as cache:
         cache.return_value = SimpleNamespace(order=order)
         for qty, price, pnl in [(0.004, 51000.0, 3.0), (0.006, 51200.0, 5.0)]:

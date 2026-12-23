@@ -208,6 +208,7 @@ def _resume_strategy():
     strat._current_position = None
     strat._pending_native_exit = None
     strat._pending_native_exit_reason = None
+    strat.native_order_events = []
     return strat
 
 

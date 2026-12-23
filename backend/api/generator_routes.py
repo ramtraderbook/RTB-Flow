@@ -1108,6 +1108,29 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
 
     _reject_duplicate_evaluation_or_400(yaml_content, yaml_dict)
 
+    if "evaluation" in yaml_dict:
+        from backend_nautilus.signals.strategy_loader import parse_evaluation_config
+        from backend_nautilus.signals.strategy_validator import StrategyValidationError
+
+        strategy_label = str(yaml_dict.get("name") or "manual")
+        try:
+            evaluation_cfg = parse_evaluation_config(
+                yaml_dict["evaluation"], strategy_label,
+            )
+        except StrategyValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        mode = getattr(evaluation_cfg, "mode", "bar_close")
+        if mode in ("interval", "on_change"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"evaluation.mode={mode} no se puede correr en Cribado "
+                    f"para la estrategia '{strategy_label}': requiere un fresh "
+                    "Replay Nautilus (screening approximate no soporta "
+                    "evaluación intrabar)."
+                ),
+            )
+
     catalog = load_semantic_catalog()
     errors = validate_strategy_dict_with_catalog(
         yaml_dict,

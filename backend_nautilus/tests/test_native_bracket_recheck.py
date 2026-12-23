@@ -31,9 +31,13 @@ def strategy(*, live=True):
     s = NS(_config=NS(live_mode=live, registry={'ohlcv_close': 103.}), _sim=None,
            _native_bracket_exits=True, _bar_type_5m='5m', _instrument_id='BTCUSDT-PERP.BINANCE',
            _current_position=None, _pending_native_entry=None, _pending_native_exit=None,
+           _pending_native_exit_reason=None,
            _native_open_trade=None, _native_float=lambda v: float(v or 0), _bracket_sl_id='SL',
            _bracket_sl_trailing_raised=False, _bracket_sl_venue_stale=False)
-    for name in ('_live_native_brackets_active', '_cancel_bracket_orders', 'has_open_protective_orders',
+    for name in ('_live_native_brackets_active', '_cancel_bracket_orders',
+                 '_cancel_routine_bracket_order', '_has_venue_protection',
+                 '_evaluation_config', '_submit_native_market_entry',
+                 'has_open_protective_orders',
                  '_live_sweep_orphan_protective_orders', '_native_entry_blocked_at_start',
                  '_pending_native_exit_blocks_conditions', '_modify_bracket_sl'):
         method = getattr(S, name, None)
@@ -77,7 +81,7 @@ def test_flat_bar_waits_for_orphan_cancel():
 @pytest.mark.parametrize('lookup', ['success', 'missing', 'error'])
 def test_live_keeps_id_until_terminal(lookup):
     s = strategy()
-    order = NS(is_closed=False)
+    order = NS(is_closed=False, client_order_id='SL')
     read = Mock(return_value=order)
     if lookup == 'missing':
         read.return_value = None
@@ -93,7 +97,7 @@ def test_live_keeps_id_until_terminal(lookup):
 
 def test_backtest_cancel_exception_clears_id():
     s = strategy(live=False)
-    s.cache = NS(order=lambda _: NS(is_closed=False))
+    s.cache = NS(order=lambda _: NS(is_closed=False, client_order_id='SL'))
     s.cancel_order = Mock(side_effect=TimeoutError('cancel queue'))
     s._cancel_bracket_orders()
     assert s._bracket_sl_id is None
@@ -103,7 +107,8 @@ def stop(s):
     s._current_position = NS(direction='LONG', current_sl=100., exit_config=NS(trailing_enabled=True))
     s._exit_manager = NS(update_trailing_level=lambda p, *_: setattr(p, 'current_sl', 101.))
     s.modify_order = Mock()
-    s.cache = NS(order=lambda _: NS(is_closed=False, quantity=2.), instrument=lambda _: NS(make_price=float))
+    s.cache = NS(order=lambda _: NS(is_closed=False, quantity=2., client_order_id='SL'),
+                 instrument=lambda _: NS(make_price=float))
     s._safe_native_quantity = float
 
 

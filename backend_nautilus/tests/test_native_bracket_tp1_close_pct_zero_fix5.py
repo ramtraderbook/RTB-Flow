@@ -41,6 +41,8 @@ def _bare_protect_strategy(direction, sl, tp1, tp2, tp1_close_pct):
     strat._bracket_tp1_id = None
     strat._bracket_tp2_id = None
     strat._bracket_sl_trailing_raised = False
+    strat._native_open_trade = None
+    strat._pending_native_exit = None
     strat._current_position = SimpleNamespace(
         direction=direction, current_sl=sl, tp1_price=tp1, tp2_price=tp2,
         exit_config=SimpleNamespace(tp1_close_pct=tp1_close_pct),

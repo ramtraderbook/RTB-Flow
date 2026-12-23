@@ -2983,6 +2983,10 @@ class YAMLSignalStrategy(Strategy):
                             "name": name,
                             "prev_last_signal_time": self._last_signal_time.get(name),
                             "signal": sig,
+                            "daily_day": (
+                                int(now_ms // 86_400_000)
+                                if self._is_intrabar_mode() else None
+                            ),
                         }
                     else:
                         self._pending_entry_refund = None
@@ -3648,6 +3652,9 @@ class YAMLSignalStrategy(Strategy):
                 if watched & set(holds):
                     _refuse()
                     return
+        if not self._claim_deferred_entry_daily_slot(sig, now_ms):
+            _refuse()
+            return
         if self._submit_native_market_entry(
             sig, deferred["side"], deferred["qty"],
         ):
@@ -3657,6 +3664,28 @@ class YAMLSignalStrategy(Strategy):
             )
             return
         _refuse()
+
+    def _claim_deferred_entry_daily_slot(self, sig: Signal, now_ms: float) -> bool:
+        """Count a deferred intrabar entry in the UTC day in which it is sent.
+
+        The decision consumed a slot in its own UTC day; if the deferred submit
+        happens after the midnight reset, claim a slot in the send day instead
+        (or refuse when that day has none left).
+        """
+        decision_day = int(sig.timestamp // 86_400_000)
+        send_day = int(now_ms // 86_400_000)
+        if send_day == decision_day:
+            return True
+        name = sig.strategy_name
+        strategy = (getattr(self, "_strategies", {}) or {}).get(name)
+        max_trades = getattr(strategy, "max_daily_trades", None)
+        if max_trades is not None and not self._check_daily_limit(name, max_trades):
+            return False
+        self._daily_count[name] = self._daily_count.get(name, 0) + 1
+        refund = getattr(self, "_pending_entry_refund", None)
+        if isinstance(refund, dict) and refund.get("name") == name:
+            refund["daily_day"] = send_day
+        return True
 
     def _submit_native_market_entry(
         self, sig: Signal, side: Any, qty: Any,
@@ -4085,8 +4114,13 @@ class YAMLSignalStrategy(Strategy):
         self._pending_entry_refund = None  # idempotent: consume the snapshot first
         name = refund.get("name")
         if name is not None:
-            # Decrement the daily slot (never below zero).
-            self._daily_count[name] = max(0, self._daily_count.get(name, 0) - 1)
+            # Decrement the daily slot (never below zero). An intrabar entry
+            # counted on an earlier UTC day is not part of today's bucket after
+            # the midnight reset, so its refund must not touch today's count.
+            day = refund.get("daily_day")
+            last_day = getattr(self, "_last_day", -1)
+            if day is None or last_day < 0 or day == last_day:
+                self._daily_count[name] = max(0, self._daily_count.get(name, 0) - 1)
             # Restore the cooldown clock to its pre-entry value (delete if there
             # was none) so this refused entry did not start a cooldown.
             prev = refund.get("prev_last_signal_time")

@@ -343,6 +343,12 @@ evaluation:
   clave depth observada por la estrategia está retenida por un gap S21; el
   rechazo no deja posición, señal, cooldown ni cuenta diaria, y en `on_change`
   el cambio queda pendiente y se reintenta cuando la clave retenida se libera.
+  Cada entrada cuenta para el día UTC en que se envía: una entrada diferida
+  decidida en el último trade de un día UTC ocupa su cupo diario en el día nuevo
+  al enviarse. Si el día nuevo no tiene cupo disponible, la entrada diferida se
+  rechaza y se reembolsa antes de enviar; un reembolso nunca deja un contador
+  negativo ni toca el cupo de otro día UTC. Esta regla de cupo diario por día de
+  envío aplica solo a los modos intrabar; `bar_close`, live y maker no cambian.
   En `interval` y `on_change`, un fill cuyo timestamp coincide con el cierre de
   una vela entregada después también se recorta como cualquier vela de entrada
   (S30); esa vela y la siguiente quedan recortadas desde el fill, de modo que
@@ -433,7 +439,13 @@ evaluation:
   funcionando. La validación de YAML de la API, los caminos manuales/guardado
   del Generator y la ingesta de YAML crudo de Campaign aplican el mismo chequeo
   de texto crudo que el loader de archivos para duplicados/merges de `evaluation`
-  (S29).
+  (S29). La validación manual del Generator además parsea y valida el contenido de
+  `evaluation` con el parser del loader, devolviendo HTTP 400 con su mensaje ante
+  una forma o valor inválido; como esos caminos manuales corren en Cribado,
+  rechazan una estrategia válida con `evaluation.mode: interval` u `on_change`
+  antes de correr, con un mensaje que nombra el modo e indica que requiere un
+  fresh Replay Nautilus. Un YAML sin `evaluation` (o con `bar_close`) se comporta
+  como antes.
 - Un run interval registra `evaluation_mode: interval` y
   `evaluation_interval_seconds` en `metrics.json`; un run `on_change` registra
   `evaluation_mode: on_change` (sin `evaluation_interval_seconds`); el path
