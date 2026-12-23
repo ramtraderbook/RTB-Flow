@@ -1491,6 +1491,9 @@ def _save_outputs(
     from backend_nautilus.native.engine_provenance import engine_provenance
     metrics["indicator_engine"] = engine_provenance()
     metrics["execution_mode"] = execution_mode
+    evaluation_metadata_fn = getattr(signal_strategy, "evaluation_result_metadata", None)
+    if callable(evaluation_metadata_fn):
+        metrics.update(evaluation_metadata_fn())
     metrics["strategy"] = strategy_name
     metrics["capital"] = capital
     metrics["leverage"] = leverage
@@ -2897,6 +2900,64 @@ def _abort_if_compat_drops_depth(plan: Any, dependency_plan_active: bool) -> Non
     sys.exit(1)
 
 
+def _abort_if_intrabar_evaluation_unsupported(
+    strategies,
+    *,
+    legacy_bar_exits: bool,
+    use_nautilus_cache: bool = False,
+    execution_mode: str = "nautilus_trade_fill",
+) -> None:
+    """Fail-closed S6 scope limits for interval evaluation before the run starts."""
+    for strategy in strategies:
+        ev = getattr(strategy, "evaluation", None)
+        if getattr(ev, "mode", "bar_close") != "interval":
+            continue
+        name = getattr(strategy, "name", "?")
+        if use_nautilus_cache:
+            print(
+                "\nError: --use-nautilus-cache does not support interval evaluation "
+                f"(strategy '{name}', evaluation.mode=interval).\n"
+                "  Cribado evaluates 5m snapshots only at bar close; run a fresh "
+                "Replay Nautilus (without --use-nautilus-cache) or use "
+                "evaluation.mode=bar_close.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if execution_mode != "nautilus_trade_fill":
+            print(
+                "\nError: interval evaluation does not support execution mode "
+                f"'{execution_mode}' for strategy '{name}' "
+                "(evaluation.mode=interval).\n"
+                "  Only --execution-mode nautilus_trade_fill supports interval "
+                "evaluation; compat_fixed_slippage and nautilus_l2_fill are rejected.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if legacy_bar_exits:
+            print(
+                "\nError: interval evaluation requires native bracket exits; "
+                f"--legacy-bar-exits is not supported for strategy '{name}'.\n"
+                "  Remove --legacy-bar-exits (or use evaluation.mode=bar_close).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        execution = getattr(strategy, "execution", None)
+        if getattr(execution, "uses_maker_execution", False):
+            features = []
+            if getattr(execution, "entry_order", None) == "limit":
+                features.append("execution.entry_order=limit")
+            if getattr(execution, "tp_order", None) == "limit_post_only":
+                features.append("execution.tp_order=limit_post_only")
+            print(
+                "\nError: interval evaluation does not support maker execution "
+                f"for strategy '{name}' ({', '.join(features)}).\n"
+                "  Use MARKET entry execution (execution.entry_order=market) with "
+                "evaluation.mode=interval.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+
 def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes, maker_strategy=None):
     """Add the trades (and optional quotes) to an empty replay batch."""
     from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
@@ -3079,8 +3140,13 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
     # Productive L2 has its own authority-bound source contract.  It must not
     # touch legacy strategy/date/data discovery or legacy output projection.
     if args.execution_mode == "nautilus_l2_fill":
+        from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
+
         try:
             result = _run_l2_cli(args)
+        except IntrabarEvaluationUnsupportedError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
         except (RuntimeError, ValueError) as exc:
             print(f"Error: {exc}")
             sys.exit(1)
@@ -3214,6 +3280,12 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
         print("\n  Fix the YAML (or pick a valid --strategy) and re-run.")
         print(f"{'='*60}\n")
         sys.exit(1)
+    _abort_if_intrabar_evaluation_unsupported(
+        strategies_for_plan.values(),
+        legacy_bar_exits=bool(args.legacy_bar_exits),
+        use_nautilus_cache=bool(args.use_nautilus_cache),
+        execution_mode=args.execution_mode,
+    )
     if not args.use_nautilus_cache and args.execution_mode != "nautilus_trade_fill":
         from backend_nautilus.signals.execution_config import (
             MakerExecutionUnsupportedError,

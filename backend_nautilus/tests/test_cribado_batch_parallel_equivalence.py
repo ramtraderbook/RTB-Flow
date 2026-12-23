@@ -557,3 +557,53 @@ def test_evaluator_does_not_mutate_shared_cache_snapshots(
             "results without necessarily showing up in the compared "
             "trade/metric/equity_curve output."
         )
+
+
+def test_parallel_batch_rejects_interval_before_workers_or_pool(tmp_path, monkeypatch):
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        NautilusCacheIntrabarEvaluationUnsupportedError,
+    )
+    from backend_nautilus.backtest import nautilus_cache_parallel
+
+    base = """\
+name: {name}
+version: "2.0"
+description: "parallel interval guard probe"
+direction: LONG
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 10
+required_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: ">"
+    value: 0
+    description: "probe"
+optional_conditions:
+  min_required: 0
+  conditions: []
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+    (tmp_path / "default.yaml").write_text(base.format(name="default"), encoding="utf-8")
+    (tmp_path / "interval.yaml").write_text(
+        base.format(name="interval")
+        + "evaluation:\n  mode: interval\n  interval_seconds: 5\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "multiprocessing.Pool",
+        lambda *args, **kwargs: pytest.fail("pool started before interval rejection"),
+    )
+    with pytest.raises(NautilusCacheIntrabarEvaluationUnsupportedError, match="interval"):
+        nautilus_cache_parallel.batch_evaluate_parallel(
+            ["default", "interval"],
+            "2026-03-10",
+            "2026-03-10",
+            strategies_dir=str(tmp_path),
+            cache_dir=str(tmp_path / "cache"),
+            workers=2,
+            serial_fallback_threshold=0,
+        )

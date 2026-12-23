@@ -1,0 +1,1204 @@
+"""Tests for opt-in intrabar (interval) entry evaluation — S2..S8.
+
+Public-interface tests only: strategy loader, YAMLSignalStrategy callbacks driven
+with a wired Nautilus-independent harness (same pattern as test_signal_parity),
+the Cribado evaluator boundary, and the Replay/live CLI entry points.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from backend_nautilus.backtest.nautilus_cache_evaluator import (
+    NautilusCacheIntrabarEvaluationUnsupportedError,
+    batch_evaluate_from_nautilus_cache,
+    evaluate_from_nautilus_cache,
+)
+from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.registry.bridge import RegistryBridge
+from backend_nautilus.signals.context_evaluator import ContextEvaluator
+from backend_nautilus.signals.context_state import ContextState
+from backend_nautilus.signals.market_mode import MarketModeClassifier
+from backend_nautilus.signals.strategy_loader import load_strategies
+from backend_nautilus.signals.strategy_validator import StrategyValidationError
+from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
+from backend_nautilus.signals.yaml_signal_strategy import (
+    YAMLSignalStrategy,
+    YAMLSignalStrategyConfig,
+    _4H_AGG,
+    _4H_STEP,
+    _5M_AGG,
+    _5M_STEP,
+)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _base_yaml_dict(name: str) -> dict:
+    return {
+        "name": name,
+        "version": "2.0",
+        "description": "intrabar evaluation probe",
+        "direction": "LONG",
+        "enabled": True,
+        "primary_timeframe": "5m",
+        "cooldown_seconds": 60,
+        "max_daily_trades": 10,
+        "allowed_market_modes": [
+            "RANGE", "TRENDING_BULLISH", "TRENDING_BEARISH", "TRANSITION",
+        ],
+        "required_conditions": [
+            {
+                "module": "general",
+                "indicator": "ohlcv_close",
+                "operator": ">",
+                "value": 0,
+                "description": "always-true probe condition",
+            },
+        ],
+        "optional_conditions": {"min_required": 0, "conditions": []},
+        "exit_conditions": [],
+        "stop_loss": {"type": "fixed_pct", "value": 0.5},
+        "take_profit": {"type": "rr_ratio", "value": 2.0},
+        "position_size": {"sizing_mode": "convergence", "base_pct": 5.0, "max_pct": 10.0},
+    }
+
+
+def _write_yaml(tmp_path: Path, name: str = "interval_probe", *, evaluation=..., extra=None) -> Path:
+    data = _base_yaml_dict(name)
+    if evaluation is not ...:
+        data["evaluation"] = evaluation
+    if extra:
+        data.update(extra)
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def _load_one(strategies_dir: Path, name: str):
+    return load_strategies(str(strategies_dir), strategy_name=name, strict=True)[name]
+
+
+def _make_5m_bar(ts_event_ns: int, price: float = 50000.0):
+    from nautilus_trader.model.data import Bar, BarType, BarSpecification
+    from nautilus_trader.model.enums import BarAggregation, PriceType
+    from nautilus_trader.model.identifiers import InstrumentId
+    from nautilus_trader.model.objects import Price, Quantity
+
+    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    spec = BarSpecification(_5M_STEP, _5M_AGG, PriceType.LAST)
+    bar_type = BarType(instrument_id, spec)
+    p = Price.from_str(f"{price:.2f}")
+    q = Quantity.from_str("1.0")
+    return Bar(
+        bar_type=bar_type,
+        open=p, high=p, low=p, close=p,
+        volume=q,
+        ts_event=ts_event_ns,
+        ts_init=ts_event_ns,
+    )
+
+
+def _make_trade_tick(ts_event_ns: int, price: float = 50000.0):
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AggressorSide
+    from nautilus_trader.model.identifiers import InstrumentId, TradeId
+    from nautilus_trader.model.objects import Price, Quantity
+
+    return TradeTick(
+        instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+        price=Price.from_str(f"{price:.2f}"),
+        size=Quantity.from_str("0.001"),
+        aggressor_side=AggressorSide.BUYER,
+        trade_id=TradeId(str(ts_event_ns)),
+        ts_event=ts_event_ns,
+        ts_init=ts_event_ns,
+    )
+
+
+def _valid_context(now_ms: float) -> ContextState:
+    ctx = ContextState()
+    ctx.evaluated_at = now_ms
+    ctx.valid_until = now_ms + 4 * 3600 * 1000
+    ctx.market_mode = "RANGE"
+    ctx.long_context_allowed = True
+    ctx.short_context_allowed = True
+    return ctx
+
+
+class _StubSim:
+    def __init__(self):
+        self.signal_calls = []
+
+    def on_signal(self, signal, current_price, timestamp):
+        self.signal_calls.append((signal, current_price, timestamp))
+        return object()
+
+
+def _make_wired_strategy(tmp_path: Path, name: str = "interval_probe", *, evaluation=..., extra=None):
+    """Build a YAMLSignalStrategy wired like the backtest harness (no kernel)."""
+    from nautilus_trader.model.data import BarSpecification, BarType
+    from nautilus_trader.model.enums import BarAggregation, PriceType
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    _write_yaml(tmp_path, name, evaluation=evaluation, extra=extra)
+    adapter = RegistryAdapter()
+    config = YAMLSignalStrategyConfig(
+        strategies_dir=str(tmp_path),
+        registry=adapter,
+        backtest_mode="precise",
+    )
+    strat = YAMLSignalStrategy(config)
+    strat._bridge = RegistryBridge(adapter, mode="precise")
+    mm = MarketModeClassifier(strat._bridge)
+    mm._backtest_mode = True
+    strat._market_mode = mm
+    ce = ContextEvaluator(strat._bridge, mm)
+    ce._backtest_mode = True
+    strat._context_evaluator = ce
+    te = TriggerEvaluator(strat._bridge, freshness_tracker=None)
+    te._backtest_mode = True
+    te._backtest_mode_str = "precise"
+    strat._trigger_evaluator = te
+    strat._strategies = load_strategies(str(tmp_path), strategy_name=name, strict=True)
+    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    strat._bar_type_5m = BarType(
+        instrument_id, BarSpecification(_5M_STEP, _5M_AGG, PriceType.LAST)
+    )
+    strat._bar_type_4h = BarType(
+        instrument_id, BarSpecification(_4H_STEP, _4H_AGG, PriceType.LAST)
+    )
+    strat._freshness_tracker = None
+    strat._sim = _StubSim()
+    strat._context = _valid_context(1_700_000_000_000.0)
+    return strat
+
+
+_BASE_MS = 1_700_000_000_000  # multiple of 5000 ms (UTC epoch grid boundary)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S2 — YAML field parsing/validation
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestS2EvaluationField:
+    def test_absent_evaluation_is_bar_close(self, tmp_path):
+        _write_yaml(tmp_path, "no_eval_probe", evaluation=...)
+        strategy = _load_one(tmp_path, "no_eval_probe")
+        assert strategy.evaluation.mode == "bar_close"
+        assert strategy.evaluation.interval_seconds is None
+
+    def test_explicit_bar_close_is_valid(self, tmp_path):
+        _write_yaml(tmp_path, "bar_close_probe", evaluation={"mode": "bar_close"})
+        strategy = _load_one(tmp_path, "bar_close_probe")
+        assert strategy.evaluation.mode == "bar_close"
+        assert strategy.evaluation.interval_seconds is None
+
+    @pytest.mark.parametrize("seconds", [1, 5, 30, 60, 300])
+    def test_valid_interval_seconds_load(self, tmp_path, seconds):
+        name = f"interval_valid_{seconds}"
+        _write_yaml(tmp_path, name, evaluation={"mode": "interval", "interval_seconds": seconds})
+        strategy = _load_one(tmp_path, name)
+        assert strategy.evaluation.mode == "interval"
+        assert strategy.evaluation.interval_seconds == seconds
+
+    @pytest.mark.parametrize(
+        "raw_eval, expected_fragment",
+        [
+            ("interval", "mapping"),
+            (["interval"], "mapping"),
+            (None, "mapping"),
+            ({}, "mode"),
+            ({"interval_seconds": 5}, "mode"),
+            ({"mode": "tick"}, "mode"),
+            ({"mode": "interval"}, "interval_seconds"),
+            ({"mode": "interval", "interval_seconds": 0}, "interval_seconds"),
+            ({"mode": "interval", "interval_seconds": -5}, "interval_seconds"),
+            ({"mode": "interval", "interval_seconds": 7}, "interval_seconds"),
+            ({"mode": "interval", "interval_seconds": 5.0}, "interval_seconds"),
+            ({"mode": "interval", "interval_seconds": "5"}, "interval_seconds"),
+            ({"mode": "interval", "interval_seconds": True}, "interval_seconds"),
+            ({"mode": "bar_close", "interval_seconds": 5}, "interval_seconds"),
+            ({"mode": "interval", "interval_seconds": 5, "unknown": 1}, "unknown"),
+        ],
+    )
+    def test_invalid_evaluation_shapes_fail_loud(self, tmp_path, raw_eval, expected_fragment):
+        name = "invalid_eval_probe"
+        _write_yaml(tmp_path, name, evaluation=raw_eval)
+        with pytest.raises(StrategyValidationError) as excinfo:
+            _load_one(tmp_path, name)
+        msg = str(excinfo.value)
+        assert name in msg
+        assert "evaluation" in msg
+        assert expected_fragment in msg
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S3 — tick-driven grid, guards, on_bar chores
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestS3IntervalGrid:
+    def test_grid_evaluates_first_trade_per_step_and_skips_empty_steps(self, tmp_path):
+        strat = _make_wired_strategy(
+            tmp_path, "grid_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        calls = []
+        strat._evaluate = lambda now_ms, price_override=None: calls.append(
+            (now_ms, price_override)
+        )
+
+        # First trade in the step at base+5s (boundary), then same step ignored.
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 5_500) * 1_000_000, 50002.0))
+        # Next occupied step is base+11s — first after boundary base+10s.
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 11_000) * 1_000_000, 50003.0))
+        # Empty steps base+15s, base+20s skipped? base+24s lands in step [20s,25s)
+        # and evaluates once at its own trade timestamp.
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 24_000) * 1_000_000, 50004.0))
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 24_001) * 1_000_000, 50005.0))
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 25_000) * 1_000_000, 50006.0))
+
+        assert calls == [
+            (_BASE_MS + 5_000, 50001.0),
+            (_BASE_MS + 11_000, 50003.0),
+            (_BASE_MS + 24_000, 50004.0),
+            (_BASE_MS + 25_000, 50006.0),
+        ]
+
+    def test_existing_tick_work_runs_before_interval_evaluation(self, tmp_path):
+        strat = _make_wired_strategy(
+            tmp_path, "order_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        seen = {}
+        strat._evaluate = lambda now_ms, price_override=None: seen.setdefault(
+            "last_day", strat._last_day
+        )
+        strat._last_day = -1
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+        assert seen["last_day"] == (_BASE_MS + 5_000) // 86_400_000
+
+    def test_ohlcv_close_warmup_guard_blocks_interval_evaluation(self, tmp_path):
+        strat = _make_wired_strategy(
+            tmp_path, "warmup_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        calls = []
+        strat._evaluate = lambda now_ms, price_override=None: calls.append(now_ms)
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+        assert calls == []
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 10_000) * 1_000_000, 50002.0))
+        assert calls == [_BASE_MS + 10_000]
+
+    def test_liquidation_halt_guard_blocks_interval_evaluation(self, tmp_path):
+        strat = _make_wired_strategy(
+            tmp_path, "liq_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        calls = []
+        strat._evaluate = lambda now_ms, price_override=None: calls.append(now_ms)
+        strat._liq_halt_fired_this_bar = True
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+        assert calls == []
+        strat._liq_halt_fired_this_bar = False
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 10_000) * 1_000_000, 50002.0))
+        assert calls == [_BASE_MS + 10_000]
+
+    def test_signal_window_guard_uses_trade_timestamp(self, tmp_path):
+        strat = _make_wired_strategy(
+            tmp_path, "window_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        strat._context = _valid_context(_BASE_MS + 3600 * 1000)
+        strat.set_signal_start_ms(_BASE_MS + 1_000)
+        strat.set_signal_end_ms(_BASE_MS + 20_000)
+        calls = []
+        strat._evaluate = lambda now_ms, price_override=None: calls.append(now_ms)
+        # exclusive on both edges, matching on_bar's strict comparisons
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 1_000) * 1_000_000, 50000.0))
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 5_001) * 1_000_000, 50001.0))
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 20_000) * 1_000_000, 50002.0))
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 25_000) * 1_000_000, 50003.0))
+        assert calls == [_BASE_MS + 5_001]
+
+    def _counting_trigger(self, strat):
+        calls = []
+        original = strat._trigger_evaluator.evaluate_strategy
+
+        def spy(strategy, context, now_ms):
+            calls.append((strategy.name, now_ms))
+            return original(strategy, context, now_ms)
+
+        strat._trigger_evaluator.evaluate_strategy = spy
+        return calls
+
+    def test_interval_entry_evaluation_respects_position_and_inflight_gates(self, tmp_path):
+        strat = _make_wired_strategy(
+            tmp_path, "position_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        strat._context = _valid_context(_BASE_MS + 100_000)
+        calls = self._counting_trigger(strat)
+        strat._current_position = object()
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+        assert calls == []
+
+        strat._current_position = None
+        strat._pending_native_exit = {"close_pct": 100.0}
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 10_000) * 1_000_000, 50002.0))
+        assert calls == []
+
+    def test_interval_entry_evaluation_respects_cooldown_and_daily_limit(self, tmp_path):
+        strat = _make_wired_strategy(
+            tmp_path, "limits_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        strat._context = _valid_context(_BASE_MS + 500_000)
+        calls = self._counting_trigger(strat)
+        name = "limits_probe"
+        # Cooldown from YAML is 60s: blocked inside cooldown, allowed after.
+        strat._last_signal_time[name] = _BASE_MS
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+        assert calls == []
+        strat.on_trade_tick(_make_trade_tick((_BASE_MS + 65_000) * 1_000_000, 50002.0))
+        assert len(calls) == 1
+
+        # Daily limit: max_daily_trades 10 in base YAML; consume it.
+        strat2 = _make_wired_strategy(
+            tmp_path, "limits_probe_2",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat2._bridge._adapter.set("ohlcv_close", 50000.0)
+        strat2._context = _valid_context(_BASE_MS + 100_000)
+        calls2 = self._counting_trigger(strat2)
+        strat2._daily_count["limits_probe_2"] = 10
+        strat2.on_trade_tick(_make_trade_tick((_BASE_MS + 5_000) * 1_000_000, 50001.0))
+        assert calls2 == []
+
+    def test_on_bar_in_interval_mode_runs_chores_but_not_evaluate(self, tmp_path, monkeypatch):
+        strat = _make_wired_strategy(
+            tmp_path, "chores_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        harness = _make_wired_strategy(
+            tmp_path, "chores_probe_default", evaluation=...,
+        )
+        harness._bridge._adapter.set("ohlcv_close", 50000.0)
+        eval_calls = []
+        strat._evaluate = lambda now_ms, price_override=None: eval_calls.append(now_ms)
+        funding_calls, liq_calls = [], []
+        strat._accrue_funding = lambda bar: funding_calls.append(bar)
+        strat._check_liquidation = lambda low, high: liq_calls.append((low, high))
+        bar_ns = (_BASE_MS + 300_000) * 1_000_000
+        strat._context = _valid_context(bar_ns // 1_000_000)
+        strat.on_bar(_make_5m_bar(bar_ns, 51234.0))
+        assert eval_calls == []
+        assert len(funding_calls) == 1
+        assert len(liq_calls) == 1
+        assert strat._last_bar_close_ms == bar_ns // 1_000_000
+        assert strat._last_bar_close_price == 51234.0
+        assert strat._last_eval_ms == bar_ns // 1_000_000
+
+        default_eval_calls = []
+        harness._evaluate = lambda now_ms, price_override=None: default_eval_calls.append(
+            (now_ms, price_override)
+        )
+        harness._accrue_funding = lambda bar: None
+        harness._check_liquidation = lambda low, high: None
+        harness._context = _valid_context(bar_ns // 1_000_000)
+        harness.on_bar(_make_5m_bar(bar_ns, 51234.0))
+        assert default_eval_calls == [(bar_ns // 1_000_000, None)]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S4 — price source
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestS4EvaluationPrice:
+    def test_interval_evaluation_uses_triggering_trade_price_and_timestamp(self, tmp_path):
+        strat = _make_wired_strategy(
+            tmp_path, "price_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        tick_ms = _BASE_MS + 5_000
+        tick_price = 51234.5
+        strat._context = _valid_context(tick_ms)
+        strat.on_trade_tick(_make_trade_tick(tick_ms * 1_000_000, tick_price))
+
+        assert len(strat.signals) == 1
+        sig = strat.signals[0]
+        assert sig.timestamp == tick_ms
+        assert sig.price == pytest.approx(tick_price)
+        assert sig.entry_price == pytest.approx(tick_price)
+        assert sig.stop_loss == pytest.approx(tick_price * (1 - 0.5 / 100))
+        assert sig.take_profit == pytest.approx(
+            tick_price + abs(tick_price - tick_price * (1 - 0.5 / 100)) * 2.0
+        )
+        assert sig.evaluation.timestamp == tick_ms
+        assert sig.evaluation.entry_price == pytest.approx(tick_price)
+        assert strat._sim.signal_calls[0][1] == pytest.approx(tick_price)
+        assert strat._sim.signal_calls[0][2] == tick_ms
+        assert strat._current_position is not None
+        assert strat._current_position.entry_price == pytest.approx(tick_price)
+        assert strat._current_position.entry_time_ms == tick_ms
+
+    def test_bar_close_evaluation_keeps_registry_price_source(self, tmp_path):
+        strat = _make_wired_strategy(tmp_path, "bar_price_probe", evaluation=...)
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        bar_ns = (_BASE_MS + 300_000) * 1_000_000
+        bar_ms = bar_ns // 1_000_000
+        strat._context = _valid_context(bar_ms)
+        strat._accrue_funding = lambda bar: None
+        strat._check_liquidation = lambda low, high: None
+        # A trade tick with a different price must not influence bar-close price.
+        strat.on_trade_tick(_make_trade_tick(bar_ms * 1_000_000, 51234.5))
+        strat.on_bar(_make_5m_bar(bar_ns, 51234.5))
+        assert len(strat.signals) == 1
+        sig = strat.signals[0]
+        assert sig.timestamp == bar_ms
+        assert sig.price == pytest.approx(50000.0)
+        assert sig.entry_price == pytest.approx(50000.0)
+        assert sig.stop_loss == pytest.approx(50000.0 * (1 - 0.5 / 100))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S5 — default unchanged / never enters tick path
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestS5DefaultPath:
+    def test_default_strategy_never_enters_tick_driven_path(self, tmp_path):
+        strat = _make_wired_strategy(tmp_path, "default_probe", evaluation=...)
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        calls = []
+        strat._evaluate = lambda now_ms, price_override=None: calls.append(
+            (now_ms, price_override)
+        )
+        for offset_ms in (5_000, 5_500, 11_000, 25_000):
+            strat.on_trade_tick(
+                _make_trade_tick((_BASE_MS + offset_ms) * 1_000_000, 50001.0)
+            )
+        assert calls == []
+        assert getattr(strat, "_last_intrabar_step_index", None) is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S6 — scope limits (Cribado, live, maker, legacy bar exits)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestS6ScopeLimits:
+    def test_cribado_single_rejects_interval_before_cache_load(self, tmp_path, monkeypatch):
+        _write_yaml(tmp_path, "interval_cache_probe",
+                    evaluation={"mode": "interval", "interval_seconds": 5})
+        cache_loads = []
+        from backend_nautilus.backtest.cache import CacheStorage
+
+        def _boom(self, *args, **kwargs):
+            cache_loads.append(True)
+            raise AssertionError("cache was loaded")
+
+        monkeypatch.setattr(CacheStorage, "load_range_strict", _boom)
+        with pytest.raises(NautilusCacheIntrabarEvaluationUnsupportedError) as excinfo:
+            evaluate_from_nautilus_cache(
+                strategy_name="interval_cache_probe",
+                date_from="2026-03-10",
+                date_to="2026-03-10",
+                strategies_dir=str(tmp_path),
+                cache_dir=str(tmp_path / "missing-cache"),
+            )
+        assert cache_loads == []
+        msg = str(excinfo.value)
+        assert "interval_cache_probe" in msg
+        assert "interval" in msg.lower()
+        assert "cache" in msg.lower() or "cribado" in msg.lower()
+
+    def test_cribado_batch_rejects_interval_before_cache_load(self, tmp_path, monkeypatch):
+        _write_yaml(tmp_path, "interval_batch_probe",
+                    evaluation={"mode": "interval", "interval_seconds": 5})
+        cache_loads = []
+        from backend_nautilus.backtest.cache import CacheStorage
+
+        def _boom(self, *args, **kwargs):
+            cache_loads.append(True)
+            raise AssertionError("cache was loaded")
+
+        monkeypatch.setattr(CacheStorage, "load_range_strict", _boom)
+        with pytest.raises(NautilusCacheIntrabarEvaluationUnsupportedError) as excinfo:
+            batch_evaluate_from_nautilus_cache(
+                strategy_names=["interval_batch_probe"],
+                date_from="2026-03-10",
+                date_to="2026-03-10",
+                strategies_dir=str(tmp_path),
+                cache_dir=str(tmp_path / "missing-cache"),
+            )
+        assert cache_loads == []
+        msg = str(excinfo.value)
+        assert "interval_batch_probe" in msg
+        assert "interval" in msg.lower()
+
+    def test_live_launcher_rejects_interval_with_exit_2(self, tmp_path, monkeypatch):
+        _write_yaml(tmp_path, "live_interval_probe",
+                    evaluation={"mode": "interval", "interval_seconds": 5})
+        import scripts.run_live_nautilus as live_runner
+
+        monkeypatch.setattr(live_runner, "_load_dotenv", lambda root: None)
+        boundary = lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("crossed live startup boundary")
+        )
+        monkeypatch.setattr(live_runner, "_check_live_feed_coverage", boundary)
+        monkeypatch.setattr(
+            sys, "argv",
+            ["run_live_nautilus.py", "--strategy", "live_interval_probe",
+             "--strategies-dir", str(tmp_path)],
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            live_runner.main()
+        assert excinfo.value.code == 2
+
+    def test_replay_runner_rejects_interval_with_legacy_bar_exits(self, tmp_path, monkeypatch, capsys):
+        _write_yaml(tmp_path, "legacy_interval_probe",
+                    evaluation={"mode": "interval", "interval_seconds": 5})
+        import scripts.run_backtest_nautilus as replay_runner
+
+        monkeypatch.setattr(
+            sys, "argv",
+            ["run_backtest_nautilus.py", "--strategy", "legacy_interval_probe",
+             "--from", "2026-03-10", "--to", "2026-03-10",
+             "--strategies-dir", str(tmp_path), "--legacy-bar-exits"],
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            replay_runner.main()
+        assert excinfo.value.code == 2
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert "legacy-bar-exits" in combined
+        assert "legacy_interval_probe" in combined
+        assert "interval" in combined.lower()
+
+    def test_replay_runner_rejects_interval_with_maker_entry(self, tmp_path, monkeypatch, capsys):
+        _write_yaml(
+            tmp_path, "maker_interval_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+            extra={"execution": {"entry_order": "limit", "entry_timeout_seconds": 30}},
+        )
+        import scripts.run_backtest_nautilus as replay_runner
+
+        monkeypatch.setattr(
+            sys, "argv",
+            ["run_backtest_nautilus.py", "--strategy", "maker_interval_probe",
+             "--from", "2026-03-10", "--to", "2026-03-10",
+             "--strategies-dir", str(tmp_path)],
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            replay_runner.main()
+        assert excinfo.value.code == 2
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert "maker" in combined.lower()
+        assert "maker_interval_probe" in combined
+        assert "interval" in combined.lower()
+
+    def test_mixed_evaluation_settings_rejected_with_clear_error(self, tmp_path):
+        _write_yaml(tmp_path, "mix_bar_close", evaluation=...)
+        _write_yaml(tmp_path, "mix_interval",
+                    evaluation={"mode": "interval", "interval_seconds": 5})
+        with pytest.raises(ValueError) as excinfo:
+            load_strategies(str(tmp_path))
+        msg = str(excinfo.value)
+        assert "mix_bar_close" in msg and "mix_interval" in msg
+        assert "evaluation" in msg.lower() or "evaluación" in msg.lower()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S7 — result metadata labeling
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestS7Labeling:
+    def _run_save_outputs(self, tmp_path, out_name, strategy):
+        from scripts.run_backtest_nautilus import _save_outputs
+
+        out_dir = tmp_path / out_name
+        out_dir.mkdir()
+        metrics = {}
+        _save_outputs(
+            out_dir=str(out_dir),
+            strategy_name="probe",
+            date_from="2026-03-10",
+            date_to="2026-03-10",
+            capital=500.0,
+            leverage=5,
+            slippage_pct=0.01,
+            fees_pct=0.055,
+            execution_mode="compat_fixed_slippage",
+            trades=[],
+            metrics=metrics,
+            equity_curve=[],
+            signal_strategy=strategy,
+        )
+        return json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+
+    def test_interval_run_labels_metadata_and_default_adds_no_keys(self, tmp_path):
+        interval = _make_wired_strategy(
+            tmp_path, "label_interval_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        default = _make_wired_strategy(tmp_path, "label_default_probe", evaluation=...)
+        m_interval = self._run_save_outputs(tmp_path, "out_interval", interval)
+        m_default = self._run_save_outputs(tmp_path, "out_default", default)
+        assert m_interval["evaluation_mode"] == "interval"
+        assert m_interval["evaluation_interval_seconds"] == 5
+        assert "evaluation_mode" not in m_default
+        assert "evaluation_interval_seconds" not in m_default
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S8 — determinism / no wall-clock
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestS8Determinism:
+    def _trace(self, tmp_path, name):
+        strat = _make_wired_strategy(
+            tmp_path, name,
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50000.0)
+        strat._context = _valid_context(_BASE_MS + 100_000)
+        eval_calls = []
+        original_evaluate = strat._evaluate
+
+        def spy(now_ms, price_override=None):
+            eval_calls.append((now_ms, price_override))
+            return original_evaluate(now_ms, price_override=price_override)
+
+        strat._evaluate = spy
+        ticks = [
+            (_BASE_MS + 5_000, 50001.0),
+            (_BASE_MS + 5_500, 50002.0),
+            (_BASE_MS + 11_000, 50003.0),
+            (_BASE_MS + 24_000, 50004.0),
+        ]
+        for ts_ms, price in ticks:
+            strat.on_trade_tick(_make_trade_tick(ts_ms * 1_000_000, price))
+        signals = [
+            (
+                sig.type.value, sig.strategy_name, sig.timestamp, sig.price,
+                sig.entry_price, sig.stop_loss, sig.take_profit,
+            )
+            for sig in strat.signals
+        ]
+        return eval_calls, signals
+
+    def test_two_identical_interval_runs_match_and_use_no_wall_clock(self, tmp_path, monkeypatch):
+        original_time = time.time
+        monkeypatch.setattr(
+            time, "time",
+            lambda: (_ for _ in ()).throw(AssertionError("wall-clock used in interval path")),
+        )
+        try:
+            trace_a = self._trace(tmp_path, "det_probe_a")
+            trace_b = self._trace(tmp_path, "det_probe_b")
+        finally:
+            monkeypatch.setattr(time, "time", original_time)
+        # Strategy names differ only because files differ; compare the rest equally.
+        assert trace_a[0] == trace_b[0]
+        assert len(trace_a[1]) == len(trace_b[1]) == 1
+        sig_a = (trace_a[1][0][0], *trace_a[1][0][2:])
+        sig_b = (trace_b[1][0][0], *trace_b[1][0][2:])
+        assert sig_a == sig_b
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Follow-up verification regressions: S2 raw duplicates/unknown keys,
+# S6 compat_fixed_slippage, S10 entry-bar clipping.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestS2RawEvaluationYaml:
+    def test_duplicate_interval_seconds_in_raw_yaml_is_rejected(self, tmp_path):
+        from backend_nautilus.signals.strategy_loader import load_loaded_strategy
+
+        name = "dupe_eval_probe"
+        base = yaml.safe_dump(_base_yaml_dict(name), sort_keys=False)
+        raw = base + (
+            "evaluation:\n"
+            "  mode: interval\n"
+            "  interval_seconds: 7\n"
+            "  interval_seconds: 5\n"
+        )
+        path = tmp_path / f"{name}.yaml"
+        path.write_text(raw, encoding="utf-8")
+        with pytest.raises(StrategyValidationError, match=r"evaluation.*(duplic|desconocida)"):
+            load_loaded_strategy(str(path))
+
+    def test_mixed_unknown_keys_in_evaluation_raise_validation_error_not_typeerror(self, tmp_path):
+        from backend_nautilus.signals.strategy_loader import load_loaded_strategy
+
+        name = "mixed_unknown_eval_probe"
+        base = yaml.safe_dump(_base_yaml_dict(name), sort_keys=False)
+        raw = base + (
+            "evaluation:\n"
+            "  mode: interval\n"
+            "  interval_seconds: 5\n"
+            "  1: a\n"
+            "  typo: b\n"
+        )
+        path = tmp_path / f"{name}.yaml"
+        path.write_text(raw, encoding="utf-8")
+        with pytest.raises(StrategyValidationError, match=r"evaluation.*(duplic|desconocida)"):
+            load_loaded_strategy(str(path))
+
+
+class TestS6CompatExecutionModeRejection:
+    def test_compat_cli_rejects_interval_with_exit_2(self, tmp_path, monkeypatch, capsys):
+        _write_yaml(
+            tmp_path,
+            "compat_interval_probe",
+            evaluation={"mode": "interval", "interval_seconds": 5},
+        )
+        import scripts.run_backtest_nautilus as replay_runner
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "run_backtest_nautilus.py",
+                "--strategy", "compat_interval_probe",
+                "--from", "2026-03-10",
+                "--to", "2026-03-10",
+                "--strategies-dir", str(tmp_path),
+                "--execution-mode", "compat_fixed_slippage",
+            ],
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            replay_runner.main()
+        assert excinfo.value.code == 2
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert "compat_interval_probe" in combined
+        assert "compat_fixed_slippage" in combined
+        assert "interval" in combined.lower()
+
+
+def _make_5m_bar_ohlc(ts_event_ns: int, open_: float, high: float, low: float, close: float,
+                      ts_init_ns: int | None = None, instrument=None):
+    from nautilus_trader.model.data import Bar, BarType, BarSpecification
+    from nautilus_trader.model.enums import PriceType
+    from nautilus_trader.model.identifiers import InstrumentId
+    from nautilus_trader.model.objects import Price, Quantity
+
+    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    spec = BarSpecification(_5M_STEP, _5M_AGG, PriceType.LAST)
+    bar_type = BarType(instrument_id, spec)
+    make_price = instrument.make_price if instrument is not None else (lambda v: Price.from_str(f"{v:.2f}"))
+    return Bar(
+        bar_type=bar_type,
+        open=make_price(open_),
+        high=make_price(high),
+        low=make_price(low),
+        close=make_price(close),
+        volume=Quantity.from_str("1.0"),
+        ts_event=ts_event_ns,
+        ts_init=ts_event_ns if ts_init_ns is None else ts_init_ns,
+    )
+
+
+def _run_s10_wick_engine(tmp_path: Path, *, pre_wick: bool = False, post_wick: bool = False):
+    """Real Nautilus engine run: LONG enters at 68,000 mid-bar; optional wick 68,200."""
+    from decimal import Decimal
+    from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+    from nautilus_trader.common.actor import Actor
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.enums import AccountType, OmsType
+    from nautilus_trader.model.identifiers import InstrumentId, TraderId, Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.signals.yaml_signal_strategy import (
+        YAMLSignalStrategy,
+        YAMLSignalStrategyConfig,
+    )
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
+    from scripts.run_backtest_nautilus import _finish_replay
+
+    name = "s10_wick_probe"
+    case_dir = tmp_path / ("pre" if pre_wick else "post" if post_wick else "control")
+    case_dir.mkdir(parents=True, exist_ok=True)
+    _write_yaml(
+        case_dir,
+        name,
+        evaluation={"mode": "interval", "interval_seconds": 1},
+        extra={
+            "cooldown_seconds": 300,
+            "required_conditions": [
+                {
+                    "module": "general",
+                    "indicator": "entry_ready",
+                    "operator": "==",
+                    "value": True,
+                    "description": "entry tick gate",
+                },
+            ],
+            "stop_loss": {"type": "fixed_pct", "value": 1.0},
+            "take_profit": {"type": "rr_ratio", "value": 5.0},
+            "position_size": {"sizing_mode": "fixed_usd", "fixed_usd_amount": 1000.0},
+            "exit_config": {
+                "trailing": {
+                    "enabled": True,
+                    "type": "percentage",
+                    "activation_rr": 0.25,
+                    "pct": 0.1,
+                },
+                "tp1_close_pct": 100,
+                "context_invalidation": False,
+                "max_hold_seconds": 0,
+            },
+        },
+    )
+    bar_start_ms = _BASE_MS
+    entry_ms = bar_start_ms + 2_000
+    bar_close_ms = bar_start_ms + 300_000
+    bar_close_ns = bar_close_ms * 1_000_000
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+    registry = RegistryAdapter()
+    config = BacktestConfig(
+        strategy_file=str(case_dir),
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+        initial_capital=100_000.0,
+        leverage=5,
+        native_bracket_exits=True,
+        liquidation_halt_enabled=False,
+        funding_settlement_enabled=False,
+    )
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(case_dir),
+        registry=registry,
+        backtest_mode="precise",
+        backtest_config=config,
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+    ))
+
+    class _Publisher(Actor):
+        def __init__(self):
+            super().__init__()
+
+        def on_start(self):
+            self.subscribe_trade_ticks(instrument.id)
+
+        def on_trade_tick(self, tick):
+            price = float(tick.price)
+            registry.set("ohlcv_close", price)
+            ts_ms = int(tick.ts_event // 1_000_000)
+            registry.set(
+                "entry_ready",
+                price == 68000.0 and ts_ms >= entry_ms,
+            )
+
+    engine = BacktestEngine(BacktestEngineConfig(
+        trader_id=TraderId(f"S10-{'PRE' if pre_wick else 'POST' if post_wick else 'CTRL'}"),
+        logging=LoggingConfig(log_level="ERROR"),
+    ))
+    add_fidelity_venue(
+        engine,
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(100_000.0, USDT)],
+        default_leverage=Decimal("5"),
+    )
+    engine.add_instrument(instrument)
+    engine.add_actor(_Publisher())
+    engine.add_strategy(strat)
+
+    tick_specs = []
+    if pre_wick:
+        tick_specs.append((bar_start_ms + 1_000, 68200.0))
+    tick_specs.append((entry_ms, 68000.0))
+    if post_wick:
+        tick_specs.append((bar_start_ms + 3_000, 68200.0))
+    tick_specs.extend([
+        (bar_start_ms + 4_000, 68000.0),
+        (bar_start_ms + 5_000, 68000.0),
+        (bar_close_ms + 1, 68000.0),
+    ])
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AggressorSide
+    from nautilus_trader.model.identifiers import TradeId
+    from nautilus_trader.model.objects import Quantity
+
+    ticks = [
+        TradeTick(
+            instrument_id=instrument.id,
+            price=instrument.make_price(price),
+            size=Quantity.from_str("0.001"),
+            aggressor_side=AggressorSide.BUYER,
+            trade_id=TradeId(str(ts_ms)),
+            ts_event=ts_ms * 1_000_000,
+            ts_init=ts_ms * 1_000_000,
+        )
+        for ts_ms, price in tick_specs
+    ]
+    high = 68200.0 if (pre_wick or post_wick) else 68000.0
+    bar = _make_5m_bar_ohlc(
+        bar_close_ns, open_=68000.0, high=high, low=68000.0, close=68000.0,
+        ts_init_ns=bar_close_ns, instrument=instrument,
+    )
+    engine.add_data([*ticks, bar], sort=False)
+    engine.sort_data()
+    engine.run(streaming=True)
+    _finish_replay(
+        engine, strat, instrument, 68000.0, (bar_close_ms + 1) * 1_000_000,
+        maker_enabled=False, latency_args=None,
+    )
+    closed = [
+        trade for trade in strat.native_trade_history
+        if trade.get("status") == "CLOSED"
+    ]
+    assert closed, strat.native_trade_history
+    return closed[-1]
+
+
+class TestS10EntryBarClipping:
+    def test_pre_entry_wick_is_clipped_and_matches_control(self, tmp_path):
+        control = _run_s10_wick_engine(tmp_path, pre_wick=False)
+        with_wick = _run_s10_wick_engine(tmp_path, pre_wick=True)
+        assert with_wick["entry_time"] == control["entry_time"]
+        assert with_wick["exit_reason"] == "end_of_data_force_close"
+        assert control["exit_reason"] == "end_of_data_force_close"
+
+    def test_post_entry_wick_still_drives_trailing_stop(self, tmp_path):
+        trade = _run_s10_wick_engine(tmp_path, post_wick=True)
+        assert trade["exit_reason"] == "trailing_stop"
+
+
+class TestS2TopLevelAndMergeEvaluationKeys:
+    @pytest.mark.parametrize("suffix", [
+        "evaluation: {mode: interval, interval_seconds: 7}\n"
+        "evaluation: {mode: bar_close}\n",
+        "anchor: &settings {mode: interval, interval_seconds: 7, interval_seconds: 5}\n"
+        "evaluation: {<<: *settings}\n",
+    ])
+    def test_evaluation_duplicate_keys_fail_closed(self, tmp_path, suffix):
+        from backend_nautilus.signals.strategy_loader import load_loaded_strategy
+        from backend_nautilus.signals.strategy_validator import StrategyValidationError
+
+        path = _write_yaml(tmp_path, "interval_probe")
+        path.write_text(path.read_text(encoding="utf-8") + suffix, encoding="utf-8")
+        with pytest.raises(StrategyValidationError, match=r"interval_probe.*evaluation.*(duplic|merge)"):
+            load_loaded_strategy(str(path))
+        with pytest.raises(StrategyValidationError, match=r"interval_probe.*evaluation.*(duplic|merge)"):
+            load_strategies(str(tmp_path), strategy_name="interval_probe", strict=True)
+
+    def test_evaluation_plain_alias_without_duplicates_still_loads(self, tmp_path):
+        from backend_nautilus.signals.strategy_loader import load_loaded_strategy
+
+        base = yaml.safe_dump(_base_yaml_dict("alias_probe"), sort_keys=False)
+        raw = base + (
+            "settings: &eval_settings {mode: interval, interval_seconds: 5}\n"
+            "evaluation: *eval_settings\n"
+        )
+        path = tmp_path / "alias_probe.yaml"
+        path.write_text(raw, encoding="utf-8")
+        loaded = load_loaded_strategy(str(path))
+        strategy = next(iter(loaded.strategies.values()))
+        assert strategy.evaluation.mode == "interval"
+        assert strategy.evaluation.interval_seconds == 5
+
+
+def _run_s10_condition_exit_engine(tmp_path: Path, *, pre_wick: bool):
+    """Real engine run with YAML exit_condition on whole-bar ohlcv_5m_high."""
+    from decimal import Decimal
+    from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+    from nautilus_trader.common.actor import Actor
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
+    from nautilus_trader.model.identifiers import TradeId, TraderId, Venue
+    from nautilus_trader.model.objects import Money, Quantity
+
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.signals.yaml_signal_strategy import (
+        YAMLSignalStrategy,
+        YAMLSignalStrategyConfig,
+    )
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
+    from scripts.run_backtest_nautilus import _finish_replay
+
+    name = "s10_condition_probe"
+    case_dir = tmp_path / ("cond_pre" if pre_wick else "cond_control")
+    case_dir.mkdir(parents=True, exist_ok=True)
+    _write_yaml(
+        case_dir,
+        name,
+        evaluation={"mode": "interval", "interval_seconds": 1},
+        extra={
+            "cooldown_seconds": 300,
+            "required_conditions": [
+                {
+                    "module": "general",
+                    "indicator": "entry_ready",
+                    "operator": "==",
+                    "value": True,
+                    "description": "entry tick gate",
+                },
+            ],
+            "exit_conditions": [
+                {
+                    "module": "general",
+                    "indicator": "ohlcv_5m_high",
+                    "operator": ">",
+                    "value": 68150.0,
+                    "description": "whole-bar high threshold",
+                },
+            ],
+            "stop_loss": {"type": "fixed_pct", "value": 1.0},
+            "take_profit": {"type": "rr_ratio", "value": 5.0},
+            "position_size": {"sizing_mode": "fixed_usd", "fixed_usd_amount": 1000.0},
+            "exit_config": {
+                "trailing": {"enabled": False},
+                "tp1_close_pct": 100,
+                "context_invalidation": False,
+                "max_hold_seconds": 0,
+            },
+        },
+    )
+    bar_start_ms = _BASE_MS
+    entry_ms = bar_start_ms + 2_000
+    bar_close_ms = bar_start_ms + 300_000
+    bar_close_ns = bar_close_ms * 1_000_000
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+    registry = RegistryAdapter()
+    config = BacktestConfig(
+        strategy_file=str(case_dir),
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+        initial_capital=100_000.0,
+        leverage=5,
+        native_bracket_exits=True,
+        liquidation_halt_enabled=False,
+        funding_settlement_enabled=False,
+    )
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(case_dir),
+        registry=registry,
+        backtest_mode="precise",
+        backtest_config=config,
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+    ))
+
+    class _Publisher(Actor):
+        def __init__(self):
+            super().__init__()
+            self._bucket = None
+            self._high = None
+
+        def on_start(self):
+            self.subscribe_trade_ticks(instrument.id)
+
+        def on_trade_tick(self, tick):
+            price = float(tick.price)
+            ts_ms = int(tick.ts_event // 1_000_000)
+            bucket = ts_ms // 300_000
+            if bucket != self._bucket:
+                self._bucket = bucket
+                self._high = price
+            else:
+                self._high = max(self._high, price)
+            registry.set("ohlcv_close", price)
+            registry.set("ohlcv_5m_high", self._high)
+            registry.set("entry_ready", price == 68000.0 and ts_ms >= entry_ms)
+
+    engine = BacktestEngine(BacktestEngineConfig(
+        trader_id=TraderId(f"S10-COND-{'PRE' if pre_wick else 'CTRL'}"),
+        logging=LoggingConfig(log_level="ERROR"),
+    ))
+    add_fidelity_venue(
+        engine,
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(100_000.0, USDT)],
+        default_leverage=Decimal("5"),
+    )
+    engine.add_instrument(instrument)
+    engine.add_actor(_Publisher())
+    engine.add_strategy(strat)
+
+    tick_specs = []
+    if pre_wick:
+        tick_specs.append((bar_start_ms + 1_000, 68200.0))
+    tick_specs.extend([
+        (entry_ms, 68000.0),
+        (bar_start_ms + 4_000, 68000.0),
+        (bar_start_ms + 5_000, 68000.0),
+        (bar_close_ms + 1, 68000.0),
+    ])
+    ticks = [
+        TradeTick(
+            instrument_id=instrument.id,
+            price=instrument.make_price(price),
+            size=Quantity.from_str("0.001"),
+            aggressor_side=AggressorSide.BUYER,
+            trade_id=TradeId(str(ts_ms)),
+            ts_event=ts_ms * 1_000_000,
+            ts_init=ts_ms * 1_000_000,
+        )
+        for ts_ms, price in tick_specs
+    ]
+    bar = _make_5m_bar_ohlc(
+        bar_close_ns,
+        open_=68000.0,
+        high=68200.0 if pre_wick else 68000.0,
+        low=68000.0,
+        close=68000.0,
+        ts_init_ns=bar_close_ns,
+        instrument=instrument,
+    )
+    engine.add_data([*ticks, bar], sort=False)
+    engine.sort_data()
+    engine.run(streaming=True)
+    _finish_replay(
+        engine, strat, instrument, 68000.0, (bar_close_ms + 1) * 1_000_000,
+        maker_enabled=False, latency_args=None,
+    )
+    closed = [trade for trade in strat.native_trade_history if trade.get("status") == "CLOSED"]
+    assert closed
+    return closed[-1]
+
+
+def test_yaml_exit_condition_reads_whole_bar_indicator_unclipped_by_design(tmp_path):
+    """S10 exception by design: YAML exit_conditions compare shared indicators, not position-clipped prices.
+
+    `ohlcv_5m_high` is the high of the whole 5m bar and includes prices before
+    the interval entry; indicators are never clipped per position. The documented
+    intent is to use indicators whose definition matches the desired intent.
+    """
+    with_wick = _run_s10_condition_exit_engine(tmp_path, pre_wick=True)
+    control = _run_s10_condition_exit_engine(tmp_path, pre_wick=False)
+    assert with_wick["exit_reason"] == "exit_condition"
+    assert control["exit_reason"] == "end_of_data_force_close"

@@ -46,6 +46,9 @@ max_daily_trades: N
 execution:                     # Opcional; omitilo para conservar la ejecución estándar
   entry_order: market
   tp_order: limit
+evaluation:                    # Opcional; omitilo para evaluar al cierre de vela 5m
+  mode: interval
+  interval_seconds: 5
 
 # ── CONTEXTO DE MERCADO ──
 allowed_market_modes:
@@ -198,7 +201,61 @@ max_daily_trades: 20      # Agresivo
 Límite duro de trades por día (00:00 UTC se reinicia). Protege contra
 estrategias que generan demasiadas señales en condiciones de alta volatilidad.
 
+### evaluation (opcional)
+
+Controla **cuándo se evalúan las entradas** de la estrategia. Omitir el bloque (o
+usar `mode: bar_close`) conserva el comportamiento histórico: evaluación al cierre
+de cada vela de 5 minutos. Es solo para backtest/Replay Nautilus; Cribado y live
+la rechazan fail-closed.
+
+```yaml
+evaluation:
+  mode: interval              # "bar_close" (default) | "interval"
+  interval_seconds: 5         # obligatorio con mode: interval; entero >= 1 divisor de 300
+```
+
+- `mode: bar_close` (o bloque ausente): evalúa solo en `on_bar(5m)`, con precio de
+  `ohlcv_close` y sin cambios en los archivos de resultado.
+- `mode: interval`: evalúa entradas desde ticks de aggTrade en la grilla UTC de
+  `interval_seconds`, una vez por paso (el primer trade en cada paso; los pasos sin
+  trade se saltean), con `now_ms` = timestamp del trade y precio = precio de ese
+  trade. Las salidas siguen siendo al cierre de vela 5m (más brackets nativos).
+  En el cierre de la vela de entrada, el trailing, los chequeos de precio del
+  ExitManager, los extremos MTM y el chequeo de liquidación solo usan precios
+  desde el fill de entrada en adelante (sin wicks previos). **Excepción por
+  diseño:** los `exit_conditions` YAML comparan indicadores del registry tal
+  como se publican y no se recortan por posición; los indicadores de vela como
+  `ohlcv_5m_high`/`ohlcv_5m_low` incluyen precios anteriores a la entrada dentro
+  de la vela de entrada. Los indicadores nunca se recortan por posición: elegí
+  indicadores cuya definición coincida con la intención. El funding y la
+  liquidación siguen anclados a la vela de 5m; `exit_decision_ms` es un
+  marcador de vela, no el timestamp del fill (`exit_fill_time_ms` es el fill).
+  El `cooldown_seconds` default de 300 s sigue aplicando en modo interval.
+  Mantiene los mismos guards que el cierre de vela: warm-up válido de
+  `ohlcv_close`, sin liquidation halt, ventana `--signal-start` (el fin se
+  deriva de `--to`), posición/exit in-flight, cooldown y límite diario.
+- Límites fail-closed de `mode: interval`: solo Replay Nautilus
+  (`--execution-mode nautilus_trade_fill`; `compat_fixed_slippage` y
+  `nautilus_l2_fill` rechazados), no Cribado/cache (tampoco en batch paralelo,
+  que rechaza todo el lote antes de abrir cache o workers), no live; requiere
+  `execution.entry_order: market` (rechaza ejecución maker, incluido
+  `tp_order: limit_post_only`) y brackets nativos (`--legacy-bar-exits`
+  rechazado). No se pueden mezclar estrategias con distinto `evaluation` en la
+  misma corrida.
+- Cualquier otra forma o valor (bloque no mapping, clave desconocida, modo
+  desconocido, `interval_seconds` ausente/0/negativo/no divisor de 300/no entero,
+  claves duplicadas dentro de `evaluation`, `evaluation` duplicado en el nivel
+  superior o provisto dos veces vía merge, o claves de merge `<<` dentro de
+  `evaluation`) falla al cargar la estrategia con un error claro; nunca se
+  ignora en silencio. Los aliases YAML simples que no crean duplicados siguen
+  funcionando.
+- Un run interval registra `evaluation_mode: interval` y
+  `evaluation_interval_seconds` en `metrics.json`; el path default no agrega claves.
+
 ### execution (opcional)
+
+> Ver también los límites de `evaluation.mode: interval` arriba: exige entrada
+> MARKET y brackets nativos, y rechaza maker/`--legacy-bar-exits`.
 
 Configuración de órdenes del Motor Nautilus. Omitir el bloque, o usar
 `entry_order: market` y `tp_order: limit`, conserva el comportamiento estándar.

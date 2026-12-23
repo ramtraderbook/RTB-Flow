@@ -11,6 +11,7 @@ import yaml
 
 from backend_nautilus.signals.execution_config import parse_execution_config
 from backend_nautilus.signals.models import (
+    EvaluationConfig,
     ExitCondition,
     ExitConfig,
     OptionalConditionsConfig,
@@ -47,6 +48,7 @@ def load_loaded_strategy(filepath: str) -> LoadedStrategy:
     with open(filepath, "rb") as strategy_file:
         raw_bytes = strategy_file.read()
     data = yaml.safe_load(raw_bytes)
+    _reject_duplicate_evaluation_keys(raw_bytes, data, source=filepath)
     strategy = parse_strategy_dict(data, source=filepath)
     if strategy is None:
         raise ValueError(f"Strategy YAML is empty: {filepath}")
@@ -191,7 +193,172 @@ def load_strategies(
             f"{strategies_dir} (strict) — no se puede continuar con 0 estrategias."
         )
 
+    # Un mismo YAMLSignalStrategy tiene un solo callback on_trade_tick; no puede
+    # mezclar estrategias bar_close e interval (ni intervalos distintos). Rechazar
+    # fail-closed con un error claro en vez de elegir una cadencia en silencio.
+    uniform_evaluation_config(strategies)
+
     return strategies
+
+
+def uniform_evaluation_config(strategies) -> EvaluationConfig:
+    """Return the shared evaluation config; reject mixed settings fail-closed."""
+    values = list(strategies.values()) if isinstance(strategies, Mapping) else list(strategies)
+    if not values:
+        return EvaluationConfig()
+    entries = []
+    for strategy in values:
+        ev = getattr(strategy, "evaluation", None) or EvaluationConfig()
+        mode = getattr(ev, "mode", "bar_close")
+        interval = getattr(ev, "interval_seconds", None) if mode == "interval" else None
+        entries.append(((mode, interval), getattr(strategy, "name", "?") or "?"))
+    distinct = {setting for setting, _ in entries}
+    if len(distinct) > 1:
+        detail = ", ".join(
+            f"'{name}'=" + (f"interval:{interval}s" if mode == "interval" else mode)
+            for (mode, interval), name in entries
+        )
+        raise ValueError(
+            "Configuración de evaluación (evaluation) mixta en la misma corrida "
+            f"(no soportada): {detail}. Usá el mismo evaluation en todas las "
+            "estrategias o ejecutá una estrategia por vez."
+        )
+    mode, interval = entries[0][0]
+    return EvaluationConfig(mode=mode, interval_seconds=interval)
+
+
+def _reject_duplicate_evaluation_keys(raw_yaml, data, *, source: str = "?") -> None:
+    """Reject duplicate/merge keys affecting the top-level `evaluation` mapping (S2).
+
+    yaml.safe_load silently keeps the last duplicate key and resolves YAML merge
+    keys (`<<`), so only the raw YAML node tree can see them. Inspection is scoped
+    to `evaluation` (direct keys, its mapping, and evaluation entries supplied by
+    top-level merges); every other YAML section keeps its existing parse behavior.
+    Strategies without `evaluation` skip compose entirely.
+    """
+    if not isinstance(data, dict) or "evaluation" not in data:
+        return
+    try:
+        root = yaml.compose(raw_yaml, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return  # yaml.safe_load raises the normal syntax error
+    if not isinstance(root, yaml.MappingNode):
+        return
+    name = data.get("name", source)
+
+    def _is_eval_key(node) -> bool:
+        return (
+            isinstance(node, yaml.ScalarNode)
+            and getattr(node, "tag", None) != "tag:yaml.org,2002:merge"
+            and node.value == "evaluation"
+        )
+
+    def _is_merge_key(node) -> bool:
+        return isinstance(node, yaml.ScalarNode) and (
+            getattr(node, "tag", None) == "tag:yaml.org,2002:merge"
+            or node.value == "<<"
+        )
+
+    def _fail_duplicate(detail: str) -> None:
+        raise StrategyValidationError(
+            f"Strategy '{name}': evaluation tiene clave(s) duplicada(s): {detail}"
+        )
+
+    def _fail_merge() -> None:
+        raise StrategyValidationError(
+            f"Strategy '{name}': evaluation usa una clave de merge ('<<') no "
+            "soportada; tampoco se permiten claves duplicadas (merge/duplicate key)"
+        )
+
+    def _check_evaluation_mapping(value_node) -> None:
+        if not isinstance(value_node, yaml.MappingNode):
+            return
+        duplicates: list[str] = []
+        seen = set()
+        for inner_key, inner_val in value_node.value:
+            if _is_merge_key(inner_key):
+                _fail_merge()
+            if isinstance(inner_key, yaml.ScalarNode):
+                token = (inner_key.tag, inner_key.value)
+                label = inner_key.value
+            else:
+                token = ("node", yaml.serialize(inner_key))
+                label = "?"
+            if token in seen and label not in duplicates:
+                duplicates.append(label)
+            seen.add(token)
+        if duplicates:
+            detail = ", ".join(repr(item) for item in duplicates)
+            _fail_duplicate(detail)
+
+    direct_eval_values = []
+    merged_eval_values = []
+
+    def _collect_from_merge_value(node) -> None:
+        if isinstance(node, yaml.MappingNode):
+            for k, v in node.value:
+                if _is_eval_key(k):
+                    merged_eval_values.append(v)
+        elif isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                _collect_from_merge_value(item)
+
+    for key_node, value_node in root.value:
+        if _is_merge_key(key_node):
+            _collect_from_merge_value(value_node)
+        elif _is_eval_key(key_node):
+            direct_eval_values.append(value_node)
+
+    if len(direct_eval_values) > 1:
+        _fail_duplicate("'evaluation' (nivel superior)")
+    if len(direct_eval_values) + len(merged_eval_values) > 1:
+        _fail_duplicate("'evaluation' (nivel superior / merge)")
+
+    for value_node in (*direct_eval_values, *merged_eval_values):
+        _check_evaluation_mapping(value_node)
+
+
+def _parse_evaluation_config(raw: object, strategy_name: str) -> EvaluationConfig:
+    """Parse/validate the optional top-level `evaluation` YAML mapping (S2)."""
+    def _fail(msg: str):
+        raise StrategyValidationError(f"Strategy '{strategy_name}': evaluation {msg}")
+
+    if not isinstance(raw, dict):
+        _fail(f"debe ser un mapping (dict); recibido {type(raw).__name__} ({raw!r})")
+    allowed_keys = {"mode", "interval_seconds"}
+    unknown = [key for key in raw if key not in allowed_keys]
+    if unknown:
+        unknown_repr = ", ".join(sorted(repr(key) for key in unknown))
+        _fail(
+            f"tiene clave(s) desconocida(s): {unknown_repr}; "
+            "permitidas: ['mode', 'interval_seconds']"
+        )
+    if "mode" not in raw:
+        _fail("requiere el campo mode ('bar_close' | 'interval')")
+    mode = raw["mode"]
+    if mode not in ("bar_close", "interval"):
+        _fail(f"mode={mode!r} inválido; esperado 'bar_close' o 'interval'")
+    if mode == "bar_close":
+        if "interval_seconds" in raw:
+            _fail(
+                "interval_seconds solo es válido con mode='interval'; con "
+                "mode='bar_close' no se debe declarar"
+            )
+        return EvaluationConfig(mode="bar_close")
+
+    if "interval_seconds" not in raw:
+        _fail("con mode='interval' requiere interval_seconds (entero, divisor de 300)")
+    interval = raw["interval_seconds"]
+    if type(interval) is not int:
+        _fail(
+            f"interval_seconds={interval!r} debe ser un entero >= 1 divisor de 300; "
+            f"recibido {type(interval).__name__}"
+        )
+    if interval < 1:
+        _fail(f"interval_seconds={interval} debe ser >= 1")
+    if 300 % interval != 0:
+        _fail(f"interval_seconds={interval} debe ser divisor de 300")
+    return EvaluationConfig(mode="interval", interval_seconds=interval)
 
 
 def _load_condition(c: dict) -> SignalCondition:
@@ -209,11 +376,13 @@ def _load_condition(c: dict) -> SignalCondition:
 def _load_from_file(filepath: str) -> Strategy | None:
     """Parsea un archivo YAML en un objeto Strategy (parse + validación)."""
     with open(filepath, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        raw_text = f.read()
+    data = yaml.safe_load(raw_text)
 
     if not data:
         return None
 
+    _reject_duplicate_evaluation_keys(raw_text, data, source=filepath)
     strategy = parse_strategy_dict(data, source=filepath)
     if strategy is None:
         return None
@@ -250,6 +419,11 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
             execution_kwargs["execution"] = parse_execution_config(data["execution"])
         except ValueError as exc:
             raise StrategyValidationError(f"Strategy '{strategy_name}': {exc}") from exc
+    evaluation_config = (
+        _parse_evaluation_config(data["evaluation"], strategy_name)
+        if "evaluation" in data
+        else EvaluationConfig()
+    )
 
     # ── Parsear required_conditions ───────────────────────────────────────────
     # Nuevo formato: required_conditions
@@ -400,6 +574,7 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
         macro_entry_gate_enabled=data.get("macro_entry_gate_enabled", True),
         **execution_kwargs,
     )
+    strategy.evaluation = evaluation_config
 
     # Unvalidated — caller runs validate_and_normalize_strategy().
     return strategy

@@ -55,6 +55,15 @@ def _safe_float(value: Any) -> float:
             return 0.0
 
 
+class NautilusCacheIntrabarEvaluationUnsupportedError(RuntimeError):
+    """Raised when a strategy opts into intrabar (interval) evaluation in Cribado.
+
+    The Nautilus-native cache has only 5m snapshot data and evaluates at bar
+    close; tick-driven interval evaluation requires a fresh Replay Nautilus.
+    Rejected at the shared evaluator boundary before any cache load.
+    """
+
+
 class NautilusCacheDepthUnsupportedError(RuntimeError):
     """Raised when a strategy's actor plan requires depth actor(s) that the
     Nautilus-native cache (Cribado) evaluator cannot feed.
@@ -70,6 +79,38 @@ class NautilusCacheDepthUnsupportedError(RuntimeError):
     boundary — `evaluate_from_nautilus_cache` / `batch_evaluate_from_nautilus_cache`
     — so the check is enforced ONCE for every caller.
     """
+
+
+def _raise_if_intrabar_evaluation_required(strategy_names: list[str], strategies_dir: str) -> None:
+    """Fail-closed: reject interval evaluation before loading any Cribado cache.
+
+    Runs at the SAME shared boundary as `_raise_if_depth_actors_required` for
+    both single and batch entry points so Generator/Campaign cache callers all
+    inherit the rejection. A strategy with `evaluation.mode=interval` cannot be
+    screened from 5m snapshots; it needs fresh Replay Nautilus.
+    """
+    from backend_nautilus.signals.strategy_loader import load_strategies
+
+    offenders: list[str] = []
+    for name in strategy_names:
+        loaded = load_strategies(strategies_dir, strategy_name=name)
+        for strategy in loaded.values():
+            ev = getattr(strategy, "evaluation", None)
+            if getattr(ev, "mode", "bar_close") == "interval":
+                offenders.append(
+                    f"'{strategy.name}' (file '{name}', "
+                    f"interval_seconds={getattr(ev, 'interval_seconds', None)})"
+                )
+    if not offenders:
+        return
+    raise NautilusCacheIntrabarEvaluationUnsupportedError(
+        "The Nautilus-native cache (Cribado) evaluator does not support "
+        "intrabar interval evaluation (evaluation.mode=interval).\n"
+        f"  Interval strategy/ies requested: {', '.join(sorted(offenders))}\n"
+        "  Cribado evaluates 5m snapshots only at bar close and cannot run "
+        "tick-driven evaluations. Run a fresh Replay Nautilus instead, or "
+        "use evaluation.mode=bar_close."
+    )
 
 
 def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: str) -> None:
@@ -1114,6 +1155,8 @@ def evaluate_from_nautilus_cache(
     # Fail-closed depth guard (PR4, guard uniformity) — must run BEFORE any
     # cache load, for every caller of this public function.
     _raise_if_depth_actors_required([strategy_name], strategies_dir)
+    # Fail-closed interval-evaluation guard — same boundary, before any cache load.
+    _raise_if_intrabar_evaluation_required([strategy_name], strategies_dir)
 
     cache_path = Path(cache_dir) if cache_dir else CACHE_DIR_DEFAULT
     cache_ctx = _resolve_cache_context(
@@ -1262,6 +1305,8 @@ def batch_evaluate_from_nautilus_cache(
     # benchmark_nautilus_cache.py). One depth strategy aborts the WHOLE batch —
     # never silently screens the depth one with a None feed.
     _raise_if_depth_actors_required(strategy_names, strategies_dir)
+    # Fail-closed interval-evaluation guard — same boundary, before any cache load.
+    _raise_if_intrabar_evaluation_required(strategy_names, strategies_dir)
 
     cache_path = Path(cache_dir) if cache_dir else CACHE_DIR_DEFAULT
     cache_ctx = _resolve_cache_context(

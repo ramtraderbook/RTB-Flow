@@ -236,6 +236,7 @@ def batch_evaluate_parallel(
     # of the partitioning logic run in-process).
     from backend_nautilus.backtest.nautilus_cache_evaluator import (
         _raise_if_depth_actors_required,
+        _raise_if_intrabar_evaluation_required,
         batch_evaluate_from_nautilus_cache,
     )
 
@@ -258,6 +259,7 @@ def batch_evaluate_parallel(
         strategies_dir = str(root / "backend" / "signals" / "strategies")
 
     _raise_if_depth_actors_required(strategy_names, strategies_dir)
+    _raise_if_intrabar_evaluation_required(strategy_names, strategies_dir)
 
     n = len(strategy_names)
     if n == 0:

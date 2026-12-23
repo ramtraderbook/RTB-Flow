@@ -85,7 +85,10 @@ from backend_nautilus.signals.models import (
     SignalType,
     Strategy as SignalStrategy,
 )
-from backend_nautilus.signals.strategy_loader import load_strategies
+from backend_nautilus.signals.strategy_loader import (
+    load_strategies,
+    uniform_evaluation_config,
+)
 from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
 from backend_nautilus.utils.logger import get_logger
 
@@ -277,6 +280,9 @@ class YAMLSignalStrategy(Strategy):
         self._last_bar_close_price: Optional[float] = None
         self._last_bar_close_ms: float = 0.0
         self._last_day: int = -1  # UTC day index for daily reset
+        self._evaluation_config_cache: Optional[object] = None
+        self._last_intrabar_step_index: Optional[int] = None
+        self._evaluation_scope_validated: bool = False
 
         # Context state
         self._context: ContextState = ContextState()
@@ -661,6 +667,10 @@ class YAMLSignalStrategy(Strategy):
             else dict(cfg.preloaded_strategies) if cfg.preloaded_strategies is not None
             else load_strategies(cfg.strategies_dir, strategy_name=cfg.strategy_name)
         )
+        self._evaluation_config_cache = None
+        self._last_intrabar_step_index = None
+        self._evaluation_scope_validated = False
+        self._validate_evaluation_scope(self._evaluation_config())
         self._require_maker_replay_feed(self._strategies.values())
         logger.info(
             "YAMLSignalStrategy: %d estrategia(s) cargadas desde %s",
@@ -1296,8 +1306,9 @@ class YAMLSignalStrategy(Strategy):
         """Process each aggTrade tick — daily reset + freshness touch.
 
         now_ms = tick.ts_event // 1_000_000 (nanoseconds → milliseconds).
-        Evaluation happens in on_bar(5min), not here.
-        Wall-clock absolutely prohibited (FR-SS-1, NFR wall-clock rule).
+        Evaluation happens in on_bar(5min) by default; opt-in
+        `evaluation.mode=interval` additionally drives tick-grid evaluation after
+        the existing work. Wall-clock absolutely prohibited (FR-SS-1, NFR rule).
 
         In live mode, touches FreshnessTracker("aggTrade") so TriggerEvaluator
         knows the stream is alive. If no tick arrives for >30s, next _evaluate()
@@ -1316,6 +1327,89 @@ class YAMLSignalStrategy(Strategy):
             # (freshness_tracker is None there) — see freshness.py docstring.
             self._freshness_tracker.touch_agg_trade_with_gap_detection(now_ms)
         self._maybe_daily_reset(now_ms)
+        if self._evaluation_config().is_interval:
+            self._maybe_evaluate_interval(now_ms, tick)
+
+    def _evaluation_config(self):
+        cfg = getattr(self, "_evaluation_config_cache", None)
+        if cfg is None:
+            cfg = uniform_evaluation_config(getattr(self, "_strategies", {}) or {})
+            self._evaluation_config_cache = cfg
+        return cfg
+
+    def _validate_evaluation_scope(self, evaluation_cfg) -> None:
+        if not getattr(evaluation_cfg, "is_interval", False):
+            return
+        for strategy in (getattr(self, "_strategies", {}) or {}).values():
+            name = getattr(strategy, "name", "?")
+            execution = getattr(strategy, "execution", None)
+            if getattr(execution, "uses_maker_execution", False):
+                features = []
+                if getattr(execution, "entry_order", None) == "limit":
+                    features.append("execution.entry_order=limit")
+                if getattr(execution, "tp_order", None) == "limit_post_only":
+                    features.append("execution.tp_order=limit_post_only")
+                raise ValueError(
+                    "Interval evaluation (evaluation.mode=interval) no soporta "
+                    f"ejecución maker para la estrategia '{name}' "
+                    f"({', '.join(features)}). Usá entrada MARKET."
+                )
+            if getattr(self._config, "live_mode", False):
+                raise ValueError(
+                    "Interval evaluation (evaluation.mode=interval) no está "
+                    f"soportada en live para la estrategia '{name}': es "
+                    "backtest/Replay Nautilus únicamente."
+                )
+            bt_cfg = getattr(self._config, "backtest_config", None)
+            if (
+                bt_cfg is not None
+                and not getattr(self, "_native_bracket_exits", True)
+            ):
+                raise ValueError(
+                    "Interval evaluation (evaluation.mode=interval) requiere "
+                    "native bracket exits (no compatible con --legacy-bar-exits) "
+                    f"para la estrategia '{name}'."
+                )
+        self._evaluation_scope_validated = True
+
+    def _maybe_evaluate_interval(self, now_ms: float, tick: TradeTick) -> None:
+        cfg = self._evaluation_config()
+        if not getattr(self, "_evaluation_scope_validated", False):
+            self._validate_evaluation_scope(cfg)
+        interval_ms = int(cfg.interval_seconds) * 1000
+        step_index = int(now_ms // interval_ms)
+        last_step = getattr(self, "_last_intrabar_step_index", None)
+        if last_step is not None and step_index <= last_step:
+            return
+        self._last_intrabar_step_index = step_index
+
+        # Same warm-up guard as on_bar's 5m entry path: ohlcv_close must be
+        # published/valid before any entry evaluation.
+        ohlcv_close = self._config.registry.get("ohlcv_close")
+        if (
+            ohlcv_close is None
+            or not isinstance(ohlcv_close, (int, float))
+            or ohlcv_close <= 0
+        ):
+            return
+        if getattr(self, "_liq_halt_fired_this_bar", False):
+            return
+        signal_start = getattr(self, "_signal_start_ms", None)
+        signal_end = getattr(self, "_signal_end_ms", None)
+        if signal_start is not None and tick.ts_event <= signal_start * 1_000_000:
+            return
+        if signal_end is not None and tick.ts_event >= signal_end * 1_000_000:
+            return
+        self._evaluate(now_ms, price_override=float(tick.price))
+
+    def evaluation_result_metadata(self) -> dict[str, object]:
+        cfg = self._evaluation_config()
+        if not cfg.is_interval:
+            return {}
+        return {
+            "evaluation_mode": "interval",
+            "evaluation_interval_seconds": int(cfg.interval_seconds),
+        }
 
     def set_signal_start_ms(self, ts_ms: int | None) -> None:
         """Set the holdout boundary; the bar closing at it is pre-roll."""
@@ -1533,12 +1627,15 @@ class YAMLSignalStrategy(Strategy):
 
             signal_start = getattr(self, "_signal_start_ms", None)
             signal_end = getattr(self, "_signal_end_ms", None)
-            if not self._liq_halt_fired_this_bar and (
-                signal_start is None or bar.ts_event > signal_start * 1_000_000
-            ) and (signal_end is None or bar.ts_event < signal_end * 1_000_000):
+            if (
+                self._evaluation_config().mode == "bar_close"
+                and not self._liq_halt_fired_this_bar
+                and (signal_start is None or bar.ts_event > signal_start * 1_000_000)
+                and (signal_end is None or bar.ts_event < signal_end * 1_000_000)
+            ):
                 self._evaluate(now_ms)
-            # else: Post-Halt Order Suppression — no new-entry evaluation on
-            # the bar a liquidation halt just fired.
+            # else: interval mode evaluates from on_trade_tick; or Post-Halt
+            # Order Suppression / signal window blocks new-entry evaluation.
 
         elif bar.bar_type == self._bar_type_4h:
             self._update_context(now_ms)
@@ -1568,11 +1665,13 @@ class YAMLSignalStrategy(Strategy):
             "last_macro_evaluation_decision": last.value if isinstance(last, MacroEntryDecision) else None,
         }
 
-    def _evaluate(self, now_ms: float) -> None:
+    def _evaluate(self, now_ms: float, *, price_override: Optional[float] = None) -> None:
         """Run one evaluation cycle: context check → per-strategy triggers → signals.
 
         Price is read from the registry (ohlcv_close → ohlcv_4h_close fallback),
-        NOT from tick.price (master engine.py:774-780).
+        NOT from tick.price (master engine.py:774-780). In opt-in interval mode
+        the caller supplies the triggering trade price via `price_override` (S4);
+        the default bar-close call site leaves it None and keeps the registry source.
         """
         # FR-POS-1: position gate — no new signals while position is open OR a
         # native exit is in-flight.  Mode-agnostic: the same two conditions
@@ -1594,8 +1693,12 @@ class YAMLSignalStrategy(Strategy):
                 )
             return
 
-        # Price from registry (FR — PRICE SOURCE rule)
-        price = self._get_current_price()
+        # Price from registry (FR — PRICE SOURCE rule), or the triggering trade
+        # price in opt-in interval mode.
+        if price_override is None:
+            price = self._get_current_price()
+        else:
+            price = float(price_override)
         if not price or price <= 0:
             return
 
@@ -1633,6 +1736,9 @@ class YAMLSignalStrategy(Strategy):
             except BacktestInvalidStrategyError:
                 # Propagate — caller (BacktestEngine) should abort this strategy.
                 raise
+
+            if price_override is not None:
+                self._apply_interval_evaluation_price(strategy, evaluation, price)
 
             self._record_macro_evaluation(evaluation)
 
@@ -1761,6 +1867,31 @@ class YAMLSignalStrategy(Strategy):
                     else:
                         self._pending_entry_refund = None
                     self._record_consumed_signal(name, sig, now_ms)
+
+    def _apply_interval_evaluation_price(
+        self, strategy: SignalStrategy, evaluation: EvaluationResult, price: float
+    ) -> None:
+        """Recompute price-derived trigger levels from the triggering trade price."""
+        if evaluation.signal == "HOLD":
+            return
+        te = self._trigger_evaluator
+        stop_price = te._calculate_stop_loss(strategy.stop_loss, price, strategy.direction)
+        tp_price = te._calculate_take_profit(
+            strategy.take_profit, price, stop_price, strategy.direction
+        )
+        tp2_price = None
+        if strategy.take_profit_2:
+            tp2_price = te._calculate_take_profit(
+                strategy.take_profit_2, price, stop_price, strategy.direction
+            )
+        rr = None
+        if stop_price and stop_price != price and tp_price:
+            rr = abs(tp_price - price) / abs(price - stop_price)
+        evaluation.entry_price = price
+        evaluation.stop_loss_price = stop_price
+        evaluation.take_profit_price = tp_price
+        evaluation.take_profit_2_price = tp2_price
+        evaluation.risk_reward_ratio = rr
 
     def _record_consumed_signal(self, name: str, sig: Signal, now_ms: float) -> None:
         self.signals.append(sig)
@@ -4024,6 +4155,13 @@ class YAMLSignalStrategy(Strategy):
             }
             if limit_entry is not None:
                 self._native_open_trade["limit_entry"] = True
+                self._legacy_limit_bar = LegacyEntryBar(
+                    fill["ts_event"], self._native_float(fill["price"]),
+                )
+            elif self._evaluation_config().is_interval:
+                # S10: interval market entries also fill mid-bar; clip the entry
+                # bar's exit computations (trailing/conditions/MTM/liquidation)
+                # to prices observed from the fill onward, same as LIMIT entries.
                 self._legacy_limit_bar = LegacyEntryBar(
                     fill["ts_event"], self._native_float(fill["price"]),
                 )

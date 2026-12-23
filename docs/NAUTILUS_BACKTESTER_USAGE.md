@@ -176,6 +176,86 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills. It is a **fixed-slippage baseline, NOT a pessimistic floor**: `TradeSimulator` fills synchronously at the signal price with no next-tick drift, so it does not bound real execution from below — a live/real fill can still be worse than compat's number.
 
+### Intrabar entry evaluation (opt-in, Replay Nautilus only)
+
+A YAML strategy may opt into tick-driven entry evaluation with the optional
+top-level `evaluation` mapping (see `manual/MANUAL_YAML.md` for field syntax and
+errors):
+
+```yaml
+evaluation:
+  mode: interval
+  interval_seconds: 5   # integer >= 1, divisor of 300 (UTC epoch grid)
+```
+
+- **Default unchanged:** absent `evaluation` or `mode: bar_close` keeps today's
+  5m bar-close evaluation, price source (`ohlcv_close`) and byte-identical
+  `metrics.json`, `trades.json` and `equity.json` (no new result keys).
+- **Grid semantics:** in `mode: interval`, each evaluation runs on the first
+  trade whose timestamp is at or after the next UTC grid multiple of
+  `interval_seconds`, at most once per grid step; steps with no trade are
+  skipped. `now_ms` is that trade's timestamp and the evaluation/entry price is
+  that trade's price (not `ohlcv_close`). The 5m `on_bar` keeps all its other
+  work (exits, trailing, funding, liquidation halt, bar diagnostics) but does not
+  call entry evaluation.
+- **Same guards as bar close:** valid `ohlcv_close` warm-up, no liquidation halt
+  suppression, signal window checked against the trade timestamp, position and
+  in-flight-exit gates, cooldown and daily limits. Opt-in interval runs label
+  `metrics.json` with `evaluation_mode: interval` and
+  `evaluation_interval_seconds`; default runs gain no keys.
+- **Limits (fail-closed, clear message naming the strategy and reason):**
+  - **Replay Nautilus only.** Cribado (single and batch cache evaluators)
+    rejects interval strategies before loading any cache; the live launcher
+    rejects them with exit code 2. Generator/Campaign cache callers inherit the
+    Cribado rejection.
+  - **No maker execution:** `execution.entry_order: limit` (and post-only
+    maker `tp_order: limit_post_only`) is rejected.
+  - **Native bracket exits required:** `--legacy-bar-exits` (or
+    `native_bracket_exits=False`) is rejected.
+  - **No mixed settings in one engine:** strategies in the same run must declare
+    the same `evaluation`; mixed settings fail at load time.
+  - **Duplicate / merge keys fail closed:** duplicate keys inside `evaluation`,
+    a duplicate top-level `evaluation` key, a duplicate supplied through a YAML
+    merge, and YAML merge keys (`<<`) inside the `evaluation` mapping are
+    rejected with `StrategyValidationError`. Plain aliases that do not create
+    duplicates remain allowed; parsing of every other strategy section is
+    unchanged.
+  - **Execution mode:** only `--execution-mode nautilus_trade_fill` supports
+    interval evaluation. `compat_fixed_slippage` and `nautilus_l2_fill` are
+    rejected (CLI exit 2; the L2 coordinator raises a named scope error) before
+    any engine is created. Parallel Cribado rejects the whole batch before
+    starting workers or opening any cache.
+- **Entry-bar clipping (S10):** on the 5m close of the entry bar, bar-level
+  exit computations — trailing, the ExitManager's price-level checks (SL/TP and
+  related price levels), MTM extremes, and the liquidation check — use only
+  prices from the entry fill onward. A pre-entry wick in that bar cannot move
+  the trailing stop or trigger a price-level exit.
+- **YAML `exit_conditions` exception (by design):** `exit_conditions` compare
+  shared registry indicators, and indicators are never clipped per position.
+  `ohlcv_5m_high` / `ohlcv_5m_low` describe the whole 5m bar and therefore
+  include prices from before the entry within the entry bar (the same behavior
+  LIMIT mid-bar entries already had). Choose indicators whose definition fits
+  the intended exit timing.
+- **Still bar-anchored:** the default `cooldown_seconds: 300` still applies in
+  interval mode; funding settlement and the liquidation halt remain 5m bar-close
+  anchored (only entry evaluation moves inside the bar); 4h context refresh,
+  `_last_bar_close_*` EOD/funding metadata, `exit_decision_ms` (a bar marker,
+  not the fill timestamp; `exit_fill_time_ms` is the fill time), and same-bar
+  diagnostics remain anchored to the bar grid. Maker/limit paths are excluded.
+
+Indicator update timing relevant to interval evaluation (from Log L3):
+
+| Update timing | Indicator families / keys |
+|---|---|
+| Every trade (in-progress bar) | `ohlcv_{tf}_*` in-progress bar, `delta_current_{tf}`, `bar_stats_*` |
+| Throttled inside the bar (sim-time) | aggressive/whale, sweep, VWAP and multi-period VWAP, volume profile / VAH / VAL / VPOC / `value_area_state_*`, price levels, level rejection, liquidations (250 ms); funding, net positions, changepoint (500 ms); footprint live scalars, absorption, imbalance (1,000 ms); velocity (10 s buckets); OI (new 5 m period) |
+| Bar close only (5m accumulation keys) | `ohlcv_close`, CVD registry keys, `delta_{tf}` and `delta_accum_*`, trapped, general accumulators, flow confluence, OI signals (`oi_squeeze_*`), `sweep_follow_through_*` |
+| Bar close of each technical indicator's own timeframe | all Module 3.3 technical keys (ATR, EMA, BB, …) update at the close of their own timeframe (`docs/MODULO_3_3_TECHNICAL_INDICATORS.md`) |
+| 4h bar close | market mode |
+
+Exits remain bar-close (or native bracket orders) in this first version; only
+entry evaluation moves inside the bar. Maker/limit paths are excluded.
+
 > **Cribado cache warmup default: 14 → 60 days (ADR-0012).** `build_cache_nautilus.py --warmup-days` (and the mirrored defaults in `backend_nautilus/backtest/nautilus_cache.py` and `backend/api/cache_routes.py`) now default to **60**, not 14. Reason: `initialized ≠ converged` — recursive smoothers (EMA/Wilder RMA/MACD) stay cold-start-biased for ~3× their period, and in a chunk-built cache a 14d warmup let several medium-horizon keys (`atr_1D`, `rsi_1D`, `dmi_1D`, `sma_1D_50`, `ema_1D_20`, `keltner_1D_*`, `changepoint_*_4h`) publish chunk-boundary artifacts — `initialized == True` but the value's bias differed per chunk, a non-reproducible pseudo-signal. 60 days rescues those; it does NOT rescue the longest-lookback keys (`ema_4h_200`, `ema_1D_200`, `ema_1D_50`, `macd_1D`/`macd_signal_1D`/`macd_hist_1D`, `adx_1D`, `changepoint_prob_1D`/`changepoint_detected_1D`/`changepoint_run_length_1D` — these need 78–600d, explicitly out of scope), which stay MASKED and now honestly publish `None` in the cache instead of a biased value. Full per-key convergence table: `docs/ADR/ADR-0012-highTF-cache-convergence-mask.md`; masked-key list: `docs/BACKTEST_INDICATOR_TIERS.md`. **If you have an existing 14d-warmup cache, rebuild it** — the gate change bumps `code_hash`.
 
 > **Ranking-replay warmup continuity (G6, 2026-07-09):** when you re-run a
