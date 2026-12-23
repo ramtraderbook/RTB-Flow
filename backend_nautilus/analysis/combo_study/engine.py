@@ -90,11 +90,16 @@ def _aggregate_exposure_changes(active_trades_by_comp: dict[str, list[dict]],
     exposure = 0.0
     for stamp in sorted(events):
         items = events[stamp]
-        delta = float(sum(value for _, value in items))
+        by_comp: dict[str, float] = {}
+        for comp, value in items:
+            by_comp[comp] = by_comp.get(comp, 0.0) + value
+        delta = float(sum(by_comp.values()))
         raw_abs = float(sum(abs(value) for _, value in items))
+        standalone_abs = float(sum(abs(value) for value in by_comp.values()))
         before = exposure
         after = exposure + delta
         cost = float(cost_bps * abs(delta))
+        standalone_cost = float(cost_bps * standalone_abs)
         raw_cost = float(cost_bps * raw_abs)
         comp_text = ';'.join(
             f'{comp}:{value:+.2f}'
@@ -109,8 +114,10 @@ def _aggregate_exposure_changes(active_trades_by_comp: dict[str, list[dict]],
             'exposure_after': after,
             'raw_abs_delta': raw_abs,
             'cost_bps': cost,
+            'standalone_cost_bps': standalone_cost,
             'raw_cost_bps': raw_cost,
-            'netting_saved_bps': float(raw_cost - cost),
+            'netting_saved_bps': float(standalone_cost - cost),
+            'rollover_saved_bps': float(raw_cost - standalone_cost),
             'components': comp_text,
         })
         exposure = after
@@ -140,6 +147,11 @@ def _per_year_rows(daily_rows: list[dict], first_day: date,
             'time_with_exposure': stats['time_with_exposure'],
             'average_abs_exposure': stats['average_abs_exposure'],
             'netting_saved_bps': stats['netting_saved_bps'],
+            'rollover_saved_bps': float(sum(
+                float(r.get('rollover_saved_bps') or 0.0) for r in subset)),
+            'net_no_netting_bps': (float(sum(
+                float(r.get('net_no_netting_bps') or 0.0) for r in subset))
+                if subset else None),
             'net_5_5bps_total': (float(sum(float(r.get('net_5_5bps') or 0.0)
                                             for r in subset))
                                  if subset else None),
@@ -716,6 +728,31 @@ def run_study(paths: StudyPaths, config: Config, *,
         sboot = bootstrap_month_blocks(
             derived_records, draws=config.bootstrap_draws, seed=config.seed)
         sensitivity[key]['bootstrap_p'] = sboot['p_share_le_zero']
+    no_net_rows = []
+    for row in daily_rows:
+        item = dict(row)
+        item['cost_bps'] = float(row.get('raw_cost_bps') or 0.0)
+        item['net_bps'] = float(row.get('net_no_netting_bps') or 0.0)
+        no_net_rows.append(item)
+    no_net_stats = summarize_daily(no_net_rows)
+    per_year_no_net: dict[str, float | None] = {}
+    for year in range(first.year, last.year + 1):
+        vals = [float(r.get('net_no_netting_bps') or 0.0)
+                for r in daily_rows
+                if str(r.get('date', '')).startswith(str(year))]
+        per_year_no_net[str(year)] = float(sum(vals)) if vals else None
+    sensitivity['no_free_rollover'] = {
+        'cost_bps_per_trade_round_trip': float(2.0 * config.cost_bps),
+        'label': '13 bps on every component trade (no free rollover)',
+        'annualized_return_bps': no_net_stats['annualized_return_bps'],
+        'net_total_bps': no_net_stats['net_total_bps'],
+        'net_mean_bps': no_net_stats['net_mean_bps'],
+        'sharpe': no_net_stats['sharpe'],
+        'cost_total_bps': no_net_stats['cost_total_bps'],
+        'per_year_net_bps': per_year_no_net,
+        'used_by_gates': False,
+        'gate_note': 'sensitivity only; not used by any S6 gate',
+    }
 
     gates_eval = evaluate_discard_gates(
         full_annualized_bps=full_stats['annualized_return_bps'],
@@ -731,13 +768,51 @@ def run_study(paths: StudyPaths, config: Config, *,
     )
     standalone_sum = float(sum(
         component_standalone[c]['net_total_bps'] for c in COMPONENT_IDS))
+    standalone_cost_sum = float(sum(
+        float(component_standalone[c]['cost_total_bps'])
+        for c in COMPONENT_IDS))
+    portfolio_cost = float(full_stats['cost_total_bps'])
     savings = float(primary_sim['netting_savings_bps'][0])
+    rollover_savings = float(primary_sim['rollover_savings_bps'][0])
+    nominal_cost = float(sum(
+        float(row.get('raw_cost_bps') or 0.0) for row in daily_rows))
+    active_trades = int(sum(
+        int(component_standalone[c]['trades']) for c in COMPONENT_IDS))
+    expected_savings = standalone_cost_sum - portfolio_cost
+    if not math.isclose(savings, expected_savings,
+                        rel_tol=1e-9, abs_tol=1e-6):
+        raise ValueError(
+            f'netting savings != standalone costs - portfolio cost: '
+            f'{savings} != {expected_savings}')
+    expected_nominal = float(
+        2.0 * config.cost_bps * active_trades / 4.0)
+    if not math.isclose(nominal_cost, expected_nominal,
+                        rel_tol=1e-9, abs_tol=1e-6):
+        raise ValueError(
+            f'nominal round-trip cost != 13 bps x trades / 4: '
+            f'{nominal_cost} != {expected_nominal}')
+    if not math.isclose(rollover_savings, nominal_cost - standalone_cost_sum,
+                        rel_tol=1e-9, abs_tol=1e-6):
+        raise ValueError(
+            f'rollover savings != nominal costs - standalone costs: '
+            f'{rollover_savings} != {nominal_cost - standalone_cost_sum}')
     portfolio_net = full_stats['net_total_bps']
+    identity_diff = float(standalone_sum + savings - portfolio_net)
+    if not math.isclose(identity_diff, 0.0, rel_tol=0.0, abs_tol=1e-6):
+        raise ValueError(
+            f'decomposition identity failed: sum standalone net + netting '
+            f'savings - portfolio net = {identity_diff}')
     decomposition = {
         'standalone_net_sum_bps': standalone_sum,
+        'standalone_cost_total_bps': standalone_cost_sum,
+        'portfolio_cost_total_bps': portfolio_cost,
+        'nominal_roundtrip_cost_bps': nominal_cost,
+        'active_trades': active_trades,
         'netting_savings_bps': savings,
+        'rollover_savings_bps': rollover_savings,
         'portfolio_net_bps': portfolio_net,
-        'identity_diff_bps': float(standalone_sum - savings - portfolio_net),
+        'identity': 'sum standalone net + netting savings = portfolio net',
+        'identity_diff_bps': identity_diff,
     }
     power = power_live_rule(full_stats['sharpe'])
     live_rule = {
@@ -758,9 +833,18 @@ def run_study(paths: StudyPaths, config: Config, *,
         'gates': gates_eval['gates'],
         'disclosure': (
             'NOTHING here is out of sample: every component was examined '
-            'before on this window, and three were kept because they looked '
-            'positive in it. This study can only discard the combination, '
-            'never confirm it.'),
+            'before on this window, and all four components were kept '
+            'because they looked positive on this window: C1 was picked '
+            'from 162 rule rows, and C2, C3 and C4 each failed their own '
+            'confirmation. The bootstrap and timing-null p-values do not '
+            'account for selection. This study can only discard the '
+            'combination, never confirm it.'),
+        'selection_disclosure': {
+            'all_four_kept_positive_window': True,
+            'c1_picked_from_rule_rows': 162,
+            'failed_own_confirmation': ['C2', 'C3', 'C4'],
+            'p_values_account_for_selection': False,
+        },
         'window': {
             'first': first.isoformat(), 'last': last.isoformat(),
             'days': int(n_days),
@@ -790,6 +874,7 @@ def run_study(paths: StudyPaths, config: Config, *,
         'component_correlation': correlation,
         'decomposition': decomposition,
         'netting_savings_bps': savings,
+        'rollover_savings_bps': rollover_savings,
         'beta': ba['beta'],
         'alpha_daily_bps': ba['alpha_daily_bps'],
         'alpha_annualized_bps': ba['alpha_annualized_bps'],
@@ -800,6 +885,24 @@ def run_study(paths: StudyPaths, config: Config, *,
         'reconciliation': reconciliation,
     }
 
+    def _p_csv(value, draws):
+        if value is None or isinstance(value, bool):
+            return value
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return value
+        if not math.isfinite(number):
+            return value
+        try:
+            denominator = int(draws) if draws is not None else 0
+        except (TypeError, ValueError):
+            denominator = 0
+        if denominator > 0 and (number <= 0.0
+                                or number < 1.0 / float(denominator)):
+            return f'< 1/{denominator}'
+        return number
+
     null_rows = [
         {
             'method': 'month_block_bootstrap',
@@ -808,9 +911,11 @@ def run_study(paths: StudyPaths, config: Config, *,
             'observed_unit': 'bps',
             'ci_low': boot['ci_low'],
             'ci_high': boot['ci_high'],
-            'p_value': boot['p_share_le_zero'],
-            'null_mean': boot['draw_mean'],
-            'null_sd': boot['draw_std'],
+            'p_value': _p_csv(boot['p_share_le_zero'], boot['draws']),
+            'draw_mean': boot['draw_mean'],
+            'draw_sd': boot['draw_std'],
+            'null_mean': None,
+            'null_sd': None,
             'null_p05': None, 'null_p95': None, 'null_max': None,
             'exceedances': None,
             'valid_draws': boot['draws'],
@@ -823,7 +928,9 @@ def run_study(paths: StudyPaths, config: Config, *,
             'observed': observed_mean,
             'observed_unit': 'bps',
             'ci_low': None, 'ci_high': None,
-            'p_value': null_p,
+            'p_value': _p_csv(null_p, config.timing_null_draws),
+            'draw_mean': None,
+            'draw_sd': None,
             'null_mean': null_mean,
             'null_sd': null_sd,
             'null_p05': null_p05,

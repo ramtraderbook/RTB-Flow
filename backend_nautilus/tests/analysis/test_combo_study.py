@@ -4,6 +4,7 @@ No real historical outcome is computed or inspected here.
 """
 from __future__ import annotations
 
+import csv
 from datetime import date, timedelta
 import json
 import math
@@ -482,6 +483,25 @@ def test_component_standalone_sum_minus_netting_savings_equals_portfolio():
     assert standalone_total - (-savings) == pytest.approx(port_total)
 
 
+def test_netting_savings_identity_holds_when_a_component_rolls_over():
+    from backend_nautilus.analysis.combo_study.portfolio import simulate_schedule
+    n = 4
+    sched = _schedules(n)
+    for day in (0, 1):
+        sched['C2'].sides[day, 0] = 1
+        sched['C2'].status[day, 0] = 1
+        sched['C2'].funding_known[day, 0] = True
+    kw = dict(first_day=date(2021, 3, 1), boundary_prices=_flat_prices(n),
+              settlement_rates=_rates(n), return_daily=True)
+    port = simulate_schedule(sched, [0], **kw)
+    alone = [simulate_schedule(sched, [0], active_components=(c,), **kw)
+             for c in ('C1', 'C2', 'C3', 'C4')]
+    port_net = sum(r['net_bps'] for r in port['daily_rows'])
+    assert port_net == pytest.approx(-3.25)
+    alone_net = sum(r['net_bps'] for a in alone for r in a['daily_rows'])
+    assert alone_net + port['netting_savings_bps'][0] == pytest.approx(port_net)
+
+
 def test_c1_entry_offset_is_t_plus_five_and_hold_720():
     from backend_nautilus.analysis.combo_study.portfolio import (
         COMPONENT_SPECS, trade_entry_exit_abs,
@@ -657,20 +677,32 @@ def test_reconciliation_mismatch_raises_and_tolerates_boundary_diff():
             component='C2', old_rows=bad, expected_by_stage=exp,
             continuous_trades=continuous)
     # Boundary-crossing status difference is tolerated and listed.
+    cross_entry = abs_min(date(2023, 12, 31), 16, 5)
     old_cross = [{
         'stage': 'discovery', 'row_kind': 'trade', 'idea': 'P1',
-        'entry_abs': 900, 'side': 1, 'status': 'split_censored',
+        'entry_abs': cross_entry, 'side': 1, 'status': 'split_censored',
         'gross_bps': '', 'funding_known': 'False', 'funding_bps': '',
     }]
-    exp_cross = {'discovery': [expected(900, 1, None, None,
+    exp_cross = {'discovery': [expected(cross_entry, 1, None, None,
                                         status='split_censored')],
                  'confirmation': []}
-    cont_cross = [expected(900, 1, 15.0, 3.0)]
+    cont_cross = [expected(cross_entry, 1, 15.0, 3.0)]
     tolerated = reconcile_trades(
         component='C2', old_rows=old_cross, expected_by_stage=exp_cross,
         continuous_trades=cont_cross)
     assert len(tolerated['diffs']) == 1
-    assert tolerated['diffs'][0]['entry_abs'] == 900
+    assert tolerated['diffs'][0]['entry_abs'] == cross_entry
+
+
+def test_reconciliation_refuses_continuous_difference_far_from_old_boundary():
+    from backend_nautilus.analysis.combo_study.reconcile import reconcile_trades
+    entry = abs_min(date(2021, 7, 25), 16, 5)
+    row = {'stage': 'discovery', 'entry_abs': entry, 'side': 1,
+           'status': 'scored', 'gross_bps': 10.0, 'funding_known': True,
+           'funding_bps': 2.0}
+    with pytest.raises(ValueError):
+        reconcile_trades('C4', [row], {'discovery': [row], 'confirmation': []},
+                         [dict(row, gross_bps=510.0)])
 
 
 def _write_minimal_fixture(root: Path):
@@ -772,6 +804,71 @@ def _cli_args(fx, out, extra=()):
     ]
 
 
+def test_summary_disclosure_gate_table_cells_p_resolution_and_sensitivities():
+    from backend_nautilus.analysis.combo_study.models import (
+        Config, StudyResult,
+    )
+    from backend_nautilus.analysis.combo_study.report import build_summary
+    gates = {}
+    for key in ('a', 'b', 'c', 'd', 'e', 'f'):
+        gates[key] = {'status': 'FAIL', 'requirement': f'req {key}',
+                      'observed': {}}
+    gates['d'] = {'status': 'FAIL', 'requirement': 'month-block p',
+                  'observed': {'bootstrap_p': 0.0}}
+    payload = {
+        'label': 'DISCARDED', 'discarded': True, 'gates': gates,
+        'window': {'first': '2021-03-01', 'last': '2026-12-20',
+                   'days': 2121},
+        'stats': {'days': 2121}, 'subperiod_stats': {},
+        'bootstrap': {'p_share_le_zero': 0.0, 'draws': 10000,
+                      'seed': 12345, 'ci_low': None, 'ci_high': None},
+        'timing_null': {
+            'p_value': 1.0 / 10001, 'valid_draws': 10000, 'draws': 10000,
+            'seed': 12346, 'observed_mean_bps': 1.0,
+            'null_mean_bps': 0.0, 'null_std_bps': 1.0},
+        'decomposition': {
+            'standalone_net_sum_bps': 10348.03,
+            'netting_savings_bps': 84.5,
+            'rollover_savings_bps': 2938.0,
+            'portfolio_net_bps': 10432.53,
+            'identity_diff_bps': 0.0,
+            'active_trades': 1000,
+            'standalone_cost_total_bps': 1000.0,
+            'portfolio_cost_total_bps': 915.5,
+        },
+        'netting_savings_bps': 84.5, 'rollover_savings_bps': 2938.0,
+        'cost_sensitivity': {
+            '6.5': {'cost_bps_per_unit': 6.5, 'label': 'primary',
+                    'annualized_return_bps': 1.0, 'sharpe': 1.0,
+                    'cost_total_bps': 1.0},
+            '5.5': {}, '10': {}, '2': {},
+            'no_free_rollover': {
+                'label': '13 bps on every component trade '
+                         '(no free rollover)',
+                'annualized_return_bps': 1274.0, 'sharpe': 0.85,
+                'cost_total_bps': 1.0, 'used_by_gates': False,
+                'per_year_net_bps': {'2021': 1.0, '2025': -100.0,
+                                     '2026': -35.0}},
+        },
+        'component_standalone': {}, 'leave_one_out': {},
+        'component_correlation': {}, 'power_estimate': 0.16,
+        'live_evidence_rule': {},
+    }
+    result = StudyResult(config=Config(), gates_payload=payload, summary='')
+    text = build_summary(result)
+    assert 'all four components were kept' in text
+    assert '162 rule rows' in text
+    assert 'failed their own confirmation' in text
+    assert '< 1/10000' in text
+    assert text.count('does not account for selection') >= 2
+    assert '13 bps on every component trade (no free rollover)' in text
+    assert 'not used by any gate' in text.lower()
+    for line in text.splitlines():
+        if line.startswith('| a |') or line.startswith('| d |'):
+            assert len(line.strip().strip('|').split('|')) == 4
+    assert 'standalone net + netting saving = portfolio net' in text
+
+
 def test_cli_determinism_disclosure_artifacts_and_exit_2(tmp_path):
     # funding rows empty is allowed only if loader accepts; add one grid row so
     # the read-only funding loader has a non-empty rows array.
@@ -797,6 +894,22 @@ def test_cli_determinism_disclosure_artifacts_and_exit_2(tmp_path):
     gates = json.loads((out1 / 'gates.json').read_text(encoding='utf-8'))
     assert gates['label'] == 'DISCARDED'
     assert 'power_estimate' in gates
+    assert gates['selection_disclosure']['c1_picked_from_rule_rows'] == 162
+    assert gates['decomposition']['identity_diff_bps'] == pytest.approx(0.0)
+    no_free = gates['cost_sensitivity']['no_free_rollover']
+    assert no_free['used_by_gates'] is False
+    assert no_free['label'] == ('13 bps on every component trade '
+                                '(no free rollover)')
+    with (out1 / 'null.csv').open(encoding='utf-8', newline='') as handle:
+        null_rows = list(csv.DictReader(handle))
+    boot_row = next(r for r in null_rows
+                    if r['method'] == 'month_block_bootstrap')
+    timing_row = next(r for r in null_rows
+                      if r['method'] == 'joint_timing_null_common_day_shift')
+    assert 'draw_mean' in boot_row and 'draw_sd' in boot_row
+    assert boot_row['null_mean'] == ''
+    assert boot_row['draw_mean'] != ''
+    assert timing_row['null_mean'] != ''
 
     out2 = tmp_path / 'out2'
     res2 = subprocess.run(_cli_args(fx, out2), cwd=str(ROOT),

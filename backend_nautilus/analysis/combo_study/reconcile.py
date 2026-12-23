@@ -1,13 +1,17 @@
 """Synthetic-testable reconciliation against earlier stage-separated runs."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import math
 from typing import Iterable, Mapping, Sequence
 
 from backend_nautilus.analysis.positioning_study.inputs import (
     EPOCH, MINUTES, abs_to_iso,
 )
+
+from .portfolio import COMPONENT_SPECS
+
+OLD_STAGE_BOUNDARY_ABS = date(2024, 1, 1).toordinal() * MINUTES
 
 
 def _number(value) -> float | None:
@@ -107,6 +111,72 @@ def _map_rows(rows: Iterable[Mapping], *, source: str) -> dict:
     return out
 
 
+
+def _validate_boundary_linkage(component: str, expected_all: dict,
+                               continuous: dict) -> None:
+    if component not in COMPONENT_SPECS:
+        raise ValueError(f'{component}: unknown component')
+    hold = int(COMPONENT_SPECS[component].hold_minutes)
+    boundary = OLD_STAGE_BOUNDARY_ABS
+    pre_expected = {k for k in expected_all if k[0] < boundary}
+    pre_continuous = {k for k in continuous if k[0] < boundary}
+    if pre_expected != pre_continuous:
+        raise ValueError(
+            f'{component}: continuous-vs-stage trade set differs before the '
+            f'old boundary')
+    for key in sorted(pre_expected):
+        exp = expected_all[key]
+        cur = continuous[key]
+        ok, _detail = _fields_match(exp, cur)
+        if ok:
+            continue
+        crossing = int(key[0]) + hold >= boundary
+        status_change = (exp['status'] == 'split_censored'
+                         and cur['status'] != 'split_censored')
+        if not (crossing and status_change):
+            raise ValueError(
+                f'{component}: continuous-vs-stage difference at '
+                f'entry_abs={key[0]} side={key[1]} is not causally linked to '
+                f'the old 2024-01-01 boundary')
+
+    post_keys = sorted(k for k in set(expected_all) | set(continuous)
+                       if k[0] >= boundary)
+    by_entry: dict[int, set[int]] = {}
+    for entry_abs, side in post_keys:
+        by_entry.setdefault(int(entry_abs), set()).add(int(side))
+    pre_cont = [k for k in continuous if k[0] < boundary]
+    cont_state = (int(max(pre_cont)[0]) + hold) if pre_cont else None
+    stage_state = None
+    for entry_abs in sorted(by_entry):
+        sides = by_entry[entry_abs]
+        if len(sides) != 1:
+            raise ValueError(
+                f'{component}: multiple continuous/stage sides at '
+                f'entry_abs={entry_abs} are not boundary-linked differences')
+        key = (entry_abs, next(iter(sides)))
+        exp = expected_all.get(key)
+        cur = continuous.get(key)
+        exp_present = exp is not None
+        cur_present = cur is not None
+        if exp_present and cur_present:
+            ok, detail = _fields_match(exp, cur)
+            if not ok:
+                raise ValueError(
+                    f'{component}: continuous-vs-stage trade differs after '
+                    f'the old boundary at entry_abs={entry_abs} '
+                    f'side={key[1]}: {detail}')
+        pred_exp = stage_state is None or entry_abs >= stage_state
+        pred_cur = cont_state is None or entry_abs >= cont_state
+        if pred_exp != exp_present or pred_cur != cur_present:
+            raise ValueError(
+                f'{component}: continuous-vs-stage difference at '
+                f'entry_abs={entry_abs} side={key[1]} is not causally linked '
+                f'to the old 2024-01-01 admission restart')
+        if pred_exp:
+            stage_state = entry_abs + hold
+        if pred_cur:
+            cont_state = entry_abs + hold
+
 def reconcile_trades(component: str, old_rows: Sequence[Mapping],
                      expected_by_stage: Mapping[str, Sequence[Mapping]],
                      continuous_trades: Sequence[Mapping]) -> dict:
@@ -157,6 +227,7 @@ def reconcile_trades(component: str, old_rows: Sequence[Mapping],
             key_stages[key] = [stage]
     continuous = _map_rows(continuous_trades,
                            source=f'{component}/continuous')
+    _validate_boundary_linkage(component, expected_all, continuous)
     diffs = []
     for key in sorted(set(expected_all) | set(continuous)):
         exp = expected_all.get(key)

@@ -16,12 +16,13 @@ from .models import StudyResult, StudyPaths
 DAILY_FIELDS = (
     'date', 'gross_bps', 'funding_bps', 'cost_bps', 'net_bps', 'turnover',
     'exposure', 'abs_exposure', 'minutes_exposed', 'netting_saved_bps',
-    'net_5_5bps', 'net_10bps', 'net_2bps',
+    'net_5_5bps', 'net_10bps', 'net_2bps', 'raw_cost_bps',
+    'standalone_cost_bps', 'net_no_netting_bps', 'rollover_saved_bps',
 )
 EXPOSURE_CHANGES_FIELDS = (
     'time', 'timestamp_abs', 'day', 'delta', 'exposure_before',
-    'exposure_after', 'raw_abs_delta', 'cost_bps', 'raw_cost_bps',
-    'netting_saved_bps', 'components',
+    'exposure_after', 'raw_abs_delta', 'cost_bps', 'standalone_cost_bps',
+    'raw_cost_bps', 'netting_saved_bps', 'rollover_saved_bps', 'components',
 )
 COMPONENTS_FIELDS = (
     'component', 'name', 'side', 'status', 'decision_time', 'entry_time',
@@ -35,37 +36,57 @@ PER_YEAR_FIELDS = (
     'annualized_return_bps', 'volatility_bps', 'sharpe',
     'max_drawdown_bps', 'turnover', 'turnover_per_year',
     'time_with_exposure', 'average_abs_exposure', 'netting_saved_bps',
+    'rollover_saved_bps', 'net_no_netting_bps',
     'net_5_5bps_total', 'net_10bps_total', 'net_2bps_total',
 )
 NULL_FIELDS = (
     'method', 'statistic', 'observed', 'observed_unit', 'ci_low', 'ci_high',
-    'p_value', 'null_mean', 'null_sd', 'null_p05', 'null_p95', 'null_max',
-    'exceedances', 'valid_draws', 'draws', 'seed',
+    'p_value', 'draw_mean', 'draw_sd', 'null_mean', 'null_sd', 'null_p05',
+    'null_p95', 'null_max', 'exceedances', 'valid_draws', 'draws', 'seed',
 )
 
 
-def _gate_cell(gate: dict) -> str:
-    status = gate.get('status', 'FAIL')
+def _p_text(p, draws) -> str:
+    if p is None or isinstance(p, bool):
+        return 'None'
+    try:
+        number = float(p)
+    except (TypeError, ValueError):
+        return 'None'
+    if not math.isfinite(number):
+        return 'None'
+    try:
+        denominator = int(draws) if draws is not None else 0
+    except (TypeError, ValueError):
+        denominator = 0
+    if denominator > 0 and (number <= 0.0
+                            or number < 1.0 / float(denominator)):
+        return f'< 1/{denominator}'
+    return _number(number, '.4g')
+
+
+def _gate_detail(gate: dict, p_draws=None) -> str:
     obs = gate.get('observed')
     detail = ''
     if isinstance(obs, dict):
         if 'annualized_return_bps' in obs and not isinstance(
                 obs['annualized_return_bps'], dict):
-            detail = f" ({_number(obs['annualized_return_bps'])} bps)"
+            detail = f"{_number(obs['annualized_return_bps'])} bps"
         elif 'bootstrap_p' in obs:
-            detail = f" (p={_number(obs['bootstrap_p'], '.4g')})"
+            detail = (f"p={_p_text(obs['bootstrap_p'], p_draws)} "
+                      f"(does not account for selection)")
         elif 'portfolio_sharpe' in obs:
-            detail = (f" (Sharpe {_number(obs['portfolio_sharpe'], '.3f')} vs "
-                      f"{_number(obs.get('best_component_sharpe'), '.3f')})")
+            detail = (f"Sharpe {_number(obs['portfolio_sharpe'], '.3f')} vs "
+                      f"{_number(obs.get('best_component_sharpe'), '.3f')}")
         elif 'annualized_return_bps' in obs and isinstance(
                 obs['annualized_return_bps'], dict):
             vals = ', '.join(f'{k}={_number(v)}' for k, v in
                              sorted(obs['annualized_return_bps'].items()))
-            detail = f" ({vals})"
+            detail = vals
         elif 'quarter' in obs:
-            detail = (f" ({obs.get('quarter')}: "
-                      f"{_number(obs.get('annualized_bps'))} bps)")
-    return f'{status}{detail}'
+            detail = (f"{obs.get('quarter')}: "
+                      f"{_number(obs.get('annualized_bps'))} bps")
+    return detail
 
 
 def build_summary(result: StudyResult) -> str:
@@ -73,17 +94,22 @@ def build_summary(result: StudyResult) -> str:
     stats = p.get('stats', {})
     sub = p.get('subperiod_stats', {})
     sim = p.get('cost_sensitivity', {})
+    dec = p.get('decomposition', {})
+    boot = p.get('bootstrap', {})
+    tn = p.get('timing_null', {})
     lines = [
         '# BTC Combo Study Summary',
         '',
         '## Disclosure (S4) — first',
         '',
         '**NOTHING here is out of sample: every component was examined before '
-        'on this window, and three were kept because they looked positive in '
-        'it. This study can only discard the combination, never confirm it.** '
-        'It is research-only: it never feeds the Signal Engine or bots, never '
-        'touches the Cribado cache or its hashed surface, and is not paper/real '
-        'evidence.',
+        'on this window, and all four components were kept because they looked '
+        'positive on this window: C1 was picked from 162 rule rows, and C2, C3 '
+        'and C4 each failed their own confirmation. The p-values below do not '
+        'account for selection. This study can only discard the combination, '
+        'never confirm it.** It is research-only: it never feeds the Signal '
+        'Engine or bots, never touches the Cribado cache or its hashed '
+        'surface, and is not paper/real evidence.',
         '',
         '## Gate table',
         '',
@@ -95,9 +121,11 @@ def build_summary(result: StudyResult) -> str:
     ]
     for key in ('a', 'b', 'c', 'd', 'e', 'f'):
         gate = p.get('gates', {}).get(key, {})
+        p_draws = boot.get('draws') if key == 'd' else None
         lines.append(
             f"| {key} | {gate.get('requirement')} | "
-            f"{_gate_cell(gate)} |")
+            f"{gate.get('status', 'FAIL')} | "
+            f"{_gate_detail(gate, p_draws)} |")
     lines.extend([
         '',
         'S6: all six gates must pass for NOT DISCARDED; any failure is '
@@ -139,10 +167,15 @@ def build_summary(result: StudyResult) -> str:
         f"turnover {_number(stats.get('turnover'))} units "
         f"({_number(stats.get('turnover_per_year'))}/yr).",
         f"- Totals: gross {_number(stats.get('gross_total_bps'))} bps, "
-        f"funding {_number(stats.get('funding_total_bps'))} bps, cost "
-        f"{_number(stats.get('cost_total_bps'))} bps, net "
-        f"{_number(stats.get('net_total_bps'))} bps; cost saved by netting "
-        f"{_number(p.get('netting_savings_bps'))} bps.",
+        f"funding {_number(stats.get('funding_total_bps'))} bps, net "
+        f"{_number(stats.get('net_total_bps'))} bps; portfolio cost "
+        f"{_number(dec.get('portfolio_cost_total_bps'))} bps; netting saving "
+        f"between components (sum standalone costs - combination cost) "
+        f"{_number(p.get('netting_savings_bps'))} bps; rollover saving (cost "
+        f"not paid because a component rolls into its own next same-side "
+        f"trade = 13 bps x {dec.get('active_trades')} active trades / 4 - sum "
+        f"standalone costs) {_number(p.get('rollover_savings_bps'))} bps; "
+        f"standalone costs {_number(dec.get('standalone_cost_total_bps'))} bps.",
         f"- Subperiod 2024-01-01..2026-12-20 annualized net: "
         f"{_number(sub.get('annualized_return_bps'))} bps "
         f"({sub.get('days')} days, total {_number(sub.get('net_total_bps'))} "
@@ -153,19 +186,19 @@ def build_summary(result: StudyResult) -> str:
         f"bps (days {p.get('quarter_removal', {}).get('days')}, net share "
         f"{_number(p.get('quarter_removal', {}).get('net_share'), '.4f')}).",
         f"- Month-block bootstrap: p(mean <= 0) = "
-        f"{_number(p.get('bootstrap', {}).get('p_share_le_zero'), '.4g')}, "
-        f"95% CI [{_number(p.get('bootstrap', {}).get('ci_low'))}, "
-        f"{_number(p.get('bootstrap', {}).get('ci_high'))}] bps "
-        f"(draws {p.get('bootstrap', {}).get('draws')}, seed "
-        f"{p.get('bootstrap', {}).get('seed')}).",
+        f"{_p_text(boot.get('p_share_le_zero'), boot.get('draws'))}, "
+        f"95% CI [{_number(boot.get('ci_low'))}, "
+        f"{_number(boot.get('ci_high'))}] bps "
+        f"(draws {boot.get('draws')}, seed {boot.get('seed')}); this p-value "
+        f"does not account for selection.",
         f"- Joint timing null (all four signals shifted together by one whole-"
         f"day offset >=10 days, admission/cost/funding rebuilt): observed mean "
-        f"{_number(p.get('timing_null', {}).get('observed_mean_bps'))} bps; "
-        f"null mean {_number(p.get('timing_null', {}).get('null_mean_bps'))}, "
-        f"sd {_number(p.get('timing_null', {}).get('null_std_bps'))}, "
-        f"p = {_number(p.get('timing_null', {}).get('p_value'), '.4g')} "
-        f"(valid draws {p.get('timing_null', {}).get('valid_draws')}, seed "
-        f"{p.get('timing_null', {}).get('seed')}).",
+        f"{_number(tn.get('observed_mean_bps'))} bps; "
+        f"null mean {_number(tn.get('null_mean_bps'))}, "
+        f"sd {_number(tn.get('null_std_bps'))}, "
+        f"p = {_p_text(tn.get('p_value'), tn.get('draws'))} "
+        f"(valid draws {tn.get('valid_draws')}, seed "
+        f"{tn.get('seed')}); this p-value does not account for selection.",
         f"- Beta/alpha vs BTC daily open-to-open returns: beta "
         f"{_number(p.get('beta'), '.4f')}, alpha daily "
         f"{_number(p.get('alpha_daily_bps'))} bps, alpha annualized "
@@ -185,6 +218,23 @@ def build_summary(result: StudyResult) -> str:
             f"{_number(row.get('annualized_return_bps'))} | "
             f"{_number(row.get('sharpe'), '.4f')} | "
             f"{_number(row.get('cost_total_bps'))} |")
+    no_free = sim.get('no_free_rollover')
+    if isinstance(no_free, dict) and no_free:
+        lines.extend([
+            '',
+            f"### Sensitivity (not used by any gate): {no_free.get('label')}",
+            '',
+            f"- Annualized net {_number(no_free.get('annualized_return_bps'))} "
+            f"bps; Sharpe {_number(no_free.get('sharpe'), '.4f')}; total net "
+            f"{_number(no_free.get('net_total_bps'))} bps; cost total "
+            f"{_number(no_free.get('cost_total_bps'))} bps.",
+        ])
+        per_year_nf = no_free.get('per_year_net_bps') or {}
+        if per_year_nf:
+            parts = ', '.join(
+                f"{year}: {_number(value)}"
+                for year, value in sorted(per_year_nf.items()))
+            lines.append(f"- Per-year net bps: {parts}.")
     lines.extend([
         '',
         '## Per year',
@@ -225,10 +275,17 @@ def build_summary(result: StudyResult) -> str:
             f"{c.get('trades')} |")
     lines.extend([
         '',
-        f"Decomposition check: sum standalone net minus netting savings = "
-        f"portfolio net ({p.get('decomposition', {}).get('standalone_net_sum_bps')} "
-        f"- {p.get('decomposition', {}).get('netting_savings_bps')} = "
-        f"{p.get('decomposition', {}).get('portfolio_net_bps')} bps).",
+        f"Decomposition check: sum standalone net + netting saving = "
+        f"portfolio net ({_number(dec.get('standalone_net_sum_bps'))} + "
+        f"{_number(dec.get('netting_savings_bps'))} = "
+        f"{_number(dec.get('portfolio_net_bps'))} bps; identity diff "
+        f"{_number(dec.get('identity_diff_bps'), '.4g')} bps). Netting saving "
+        f"= sum standalone costs - combination cost "
+        f"({_number(dec.get('standalone_cost_total_bps'))} - "
+        f"{_number(dec.get('portfolio_cost_total_bps'))} = "
+        f"{_number(dec.get('netting_savings_bps'))} bps). Rollover saving "
+        f"{_number(dec.get('rollover_savings_bps'))} bps is reported "
+        f"separately and is not part of this identity.",
         '',
         '### Daily-return correlation matrix of components',
         '',
@@ -275,8 +332,10 @@ def build_summary(result: StudyResult) -> str:
             'and C4(Q1) were required to match on entry time, side, status, '
             'gross and funding against a rebuilt stage-separated admission '
             '(old 2024-01-01T00:00Z cancellation and fresh confirmation '
-            'admission). Continuous-window differences caused only by that '
-            'boundary are listed below.',
+            'admission). Only continuous-window differences causally linked '
+            'to that boundary (the split-censored crossing trade and the '
+            'admission restart chain until both sequences reconverge) are '
+            'tolerated and listed below; any other difference is refused.',
             '',
             '| Component | Matched old rows | Tolerated differences |',
             '|---|---:|---:|',

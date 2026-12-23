@@ -4,9 +4,11 @@ Research-only BTCUSDT combination study for the owner request (L1/L2 in
 [`odd/tasks/btc-combo.md`](../odd/tasks/btc-combo.md)). It combines four
 previously defined weak signals into one fixed rule, tests it on the same
 historical window, and records the result. **NOTHING here is out of sample:
-every component was examined before on this window, and three were kept
-because they looked positive in it. This study can only discard the
-combination, never confirm it.** It never feeds the Signal Engine or bots,
+every component was examined before on this window, and all four components were kept
+because they looked positive on this window: C1 was picked from 162 rule rows, and
+C2, C3 and C4 each failed their own confirmation. The bootstrap and
+timing-null p-values do not account for selection. This study can only discard
+the combination, never confirm it.** It never feeds the Signal Engine or bots,
 never touches the Cribado cache or its hashed surface, and is not paper/real
 evidence.
 
@@ -18,6 +20,15 @@ S2 sum/4 exposure and netting, S3 costs/funding/sensitivity, S4 window and
 non-out-of-sample disclosure, S5 statistics/null/beta, S6 discard gates,
 S7 live-candidate meaning, S8 fixed live evidence rule. Pre-coding ambiguous
 choices are recorded as L3 in that file.
+
+## Result
+
+- **NOT DISCARDED.**
+- Blind recomputation agreed (1,631 trades, six gates).
+- Sharpe by period: 1.53 (2021-23), 0.83 (2024 on), 0.30 (2025-26).
+- Planning Sharpe 0.3-0.5 with zero plausible (verifier's judgement, not a
+  measurement).
+- S8 power of about 16% at Sharpe 0.4 versus 10% false-pass.
 
 ## Components (exact reuse, no retuning)
 
@@ -50,6 +61,14 @@ choices are recorded as L3 in that file.
   of |net change in exposure| (13 bps full round trip); sensitivity uses 5.5,
   10 and 2 bps per unit (2 labelled "maker, optimistic: assumes every order
   fills").
+- Cost savings are reported separately: **netting saving between components**
+  = sum of standalone portfolio costs - combination cost (the identity used),
+  and **rollover saving** = cost not paid because a component rolls into its
+  own next same-side trade, i.e. 13 bps x active component trades / 4 minus
+  the standalone costs. A clearly labelled sensitivity charges **13 bps on
+  every component trade (no free rollover)** (i.e. nominal full round-trip
+  cost per component trade, no netting at all) and reports annualized net,
+  Sharpe and per-year net; it is not used by any gate.
 - Funding applies to exposure held at 00/08/16 UTC settlements with
   `entry < ts <= exit`; long pays positive rates. Daily `funding_bps` follows
   the repository trade sign convention (positive = paid) and daily
@@ -57,7 +76,7 @@ choices are recorded as L3 in that file.
 - Daily return date D is the piecewise simple return from 00:00 UTC D to
   00:00 UTC D+1 on exact 1m opens, split at entry/exit timestamps; daily
   returns are summed without compounding. Window is 2021-03-01..2026-12-20
-  inclusive (2119 daily rows). Zero-exposure intervals require no price.
+  inclusive (2,121 daily rows). Zero-exposure intervals require no price.
 
 ## CLI and exact parent run command
 
@@ -99,27 +118,37 @@ directory; `3` memory abort.
 
 ## Artifacts (deterministic, atomically published)
 
-- `SUMMARY.md`: S4 non-out-of-sample disclosure first, then S6 gate table,
-  statistics, cost sensitivity (2 bps maker-optimistic label), per year,
-  per-component standalone/LOO decomposition, correlation matrix, beta/alpha,
-  S8 live rule + power, determinism, and reconciliation boundary differences.
+- `SUMMARY.md`: S4 non-out-of-sample disclosure first (including the
+  selection disclosure), then the 4-column S6 gate table, statistics, cost
+  sensitivity (2 bps maker-optimistic label and the 13 bps no-free-rollover
+  sensitivity not used by gates), per year, per-component standalone/LOO
+  decomposition, correlation matrix, beta/alpha, S8 live rule + power,
+  determinism, and reconciliation boundary-linked differences. P-values below
+  1/draws print as `< 1/draws`, never 0, and both selection-unadjusted
+  p-values say they do not account for selection.
 - `gates.json`: label/gates a–f, config, stats, subperiod, quarter removal,
-  bootstrap, timing null, component standalone/LOO, correlation, netting
-  savings, beta/alpha, cost sensitivity, power estimate, live evidence rule,
-  reconciliation.
+  bootstrap, timing null, disclosure and selection disclosure, component
+  standalone/LOO, correlation, netting and rollover savings, decomposition
+  identity diff, beta/alpha, cost sensitivity including the
+  `no_free_rollover` sensitivity (`used_by_gates: false`), power estimate,
+  live evidence rule, reconciliation.
 - `daily.csv`: date, gross/funding/cost/net bps, turnover, time-weighted
-  exposure, abs exposure, minutes exposed, netting savings, sensitivity net
-  columns (`net_5_5bps`, `net_10bps`, `net_2bps`).
+  exposure, abs exposure, minutes exposed, netting/rollover savings,
+  standalone/raw/no-netting cost and net columns, sensitivity net columns
+  (`net_5_5bps`, `net_10bps`, `net_2bps`).
 - `exposure_changes.csv`: each netted timestamp change with before/after
-  exposure, net delta, raw abs delta, cost, raw cost, netting saved and
-  component deltas.
+  exposure, net delta, raw abs delta, cost, standalone cost, raw cost, netting
+  saved, rollover saved and component deltas.
 - `components.csv`: all admitted component trades with decision/entry/exit
   times, side, status, prices, gross/funding bps and standalone quarter-weight
   trade net.
 - `per_year.csv`: yearly totals, annualized, volatility, Sharpe, drawdown,
-  turnover, exposure time and sensitivity totals.
+  turnover, exposure time, netting/rollover savings, no-net sensitivity totals
+  and sensitivity totals.
 - `null.csv`: month-block bootstrap and joint timing-null rows (observed,
-  CI/null distribution, p-value, draws/seed).
+  CI, p-value, bootstrap `draw_mean`/`draw_sd`, timing-null
+  `null_mean`/`null_sd`, draws/seed); the bootstrap mean is not labelled
+  `null_mean`.
 
 ## Statistics, gates, null, reconciliation
 
@@ -139,10 +168,13 @@ directory; `3` memory abort.
   on target-day outcomes; one-sided
   `p=(1+#{null mean >= observed mean})/(valid draws +1)`, 10000 draws fixed
   seed; unique offsets evaluated once.
-- Decomposition: standalone components use 1/4 weight with their own cost;
-  `sum standalone net + cost saved by netting = portfolio net` (equivalently
-  subtract the signed netting cost difference, which is negative when
-  netting saves cost). LOO removes a component but keeps the /4 denominator.
+- Decomposition: standalone components use 1/4 weight with their own cost
+  (including free same-side rollover within a component). Netting saving
+  between components = sum of standalone costs - combination cost; the
+  identity `sum standalone net + netting saving = portfolio net` holds and is
+  asserted. Rollover saving (13 bps x active component trades / 4 - sum
+  standalone costs) is reported separately and is not added again in that
+  identity. LOO removes a component but keeps the /4 denominator.
 - Beta/alpha regress combo daily net bps on BTC 00:00-to-00:00 open returns
   (sample covariance/variance ddof=1); alpha daily bps and annualized
   (x365); paired days reported.
@@ -153,8 +185,14 @@ directory; `3` memory abort.
   dirs). Old `trades.csv` rows must match rebuilt stage-separated trades on
   entry time, side, status, gross and funding (with old 2024-01-01T00:00Z
   split-cancellation and fresh confirmation admission); mismatch exits 2.
-  Continuous-window vs stage-separated differences caused only by that old
-  boundary are listed in `gates.json` and `SUMMARY.md`.
+  Continuous-window vs stage-separated differences are tolerated and listed
+  in `gates.json` and `SUMMARY.md` only when causally linked to that old
+  boundary: the split-censored crossing trade and the admission restart chain
+  that follows until both sequences coincide again. Anything else is refused
+  with exit 2.
+- p-value printing: a p below its resolution (e.g. 0 bootstrap exceedances)
+  is printed as `< 1/draws`, never as 0. The bootstrap and timing-null
+  p-values are explicitly labelled as not accounting for selection.
 
 ## Shared pure signal function for T2 (live logger)
 
