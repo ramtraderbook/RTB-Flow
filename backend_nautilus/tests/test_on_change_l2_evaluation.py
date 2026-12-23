@@ -1137,7 +1137,7 @@ def test_s20_deferred_entry_crosses_utc_day_with_consistent_counts(tmp_path):
             _feed_events(engine, [
                 ("trade", _trade(instrument, 1_000, 50000.0)),
             ])
-            assert strategy._daily_count.get(name, 0) == 0
+            assert strategy._daily_count.get(name, 0) == (0 if refuse else 1)
             assert all(value >= 0 for value in strategy._daily_count.values())
             if refuse:
                 assert strategy.signals == []

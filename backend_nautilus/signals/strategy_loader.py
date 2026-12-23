@@ -402,6 +402,11 @@ def _parse_evaluation_config(raw: object, strategy_name: str) -> EvaluationConfi
     return EvaluationConfig(mode="interval", interval_seconds=interval)
 
 
+def parse_evaluation_config(raw: object, strategy_name: str = "?") -> EvaluationConfig:
+    """Public parser/validator for a raw YAML `evaluation` mapping (same rules as loader)."""
+    return _parse_evaluation_config(raw, strategy_name)
+
+
 def _load_condition(c: dict) -> SignalCondition:
     """Parsea una condición individual de señal."""
     return SignalCondition(

@@ -90,3 +90,77 @@ def test_loader_and_campaign_reject_the_same_raw_text(tmp_path, suffix):
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     with pytest.raises(ValueError):
         validate_strategy_version("s29_strategy", raw.encode("utf-8"), digest)
+
+
+_MANUAL_VALID_YAML = """name: "valid_manual_strategy"
+direction: "LONG"
+required_conditions:
+  - module: "general"
+    indicator: "price_high_daily_breakout"
+    operator: "=="
+    value: true
+    description: "Breakout diario"
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "aggressive_burst_detected"
+      operator: "=="
+      value: true
+      description: "Burst agresivo catalogado"
+exit_config:
+  stop_loss:
+    type: "fixed_pct"
+    value: 0.5
+"""
+
+
+@pytest.mark.parametrize("suffix", [
+    "evaluation: {mode: typo}\n",
+    "evaluation: {mode: interval}\n",
+    "evaluation: {mode: interval, interval_seconds: 7}\n",
+    "evaluation: {mode: on_change, interval_seconds: 5}\n",
+    "evaluation: {mode: bar_close, interval_seconds: 5}\n",
+    "evaluation: []\n",
+    "evaluation: {mode: bar_close, bogus: 1}\n",
+])
+def test_generator_manual_validation_rejects_invalid_evaluation_like_loader(
+    tmp_path, suffix,
+):
+    from fastapi import HTTPException
+    from backend.api.generator_routes import _validate_manual_yaml_or_raise
+
+    raw = _base_yaml() + suffix
+    path = tmp_path / "invalid_evaluation_probe.yaml"
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(StrategyValidationError) as loader_excinfo:
+        load_loaded_strategy(str(path))
+
+    with pytest.raises(HTTPException) as excinfo:
+        _validate_manual_yaml_or_raise(raw)
+    assert excinfo.value.status_code == 400
+    assert str(excinfo.value.detail) == str(loader_excinfo.value)
+
+
+def test_generator_manual_validation_accepts_yaml_without_evaluation():
+    from backend.api.generator_routes import _validate_manual_yaml_or_raise
+
+    parsed = _validate_manual_yaml_or_raise(_MANUAL_VALID_YAML)
+    assert parsed["name"] == "valid_manual_strategy"
+    assert "evaluation" not in parsed
+
+
+@pytest.mark.parametrize("suffix,mode", [
+    ("evaluation: {mode: interval, interval_seconds: 5}\n", "interval"),
+    ("evaluation: {mode: on_change}\n", "on_change"),
+])
+def test_generator_manual_validation_rejects_intrabar_before_cribado(suffix, mode):
+    from fastapi import HTTPException
+    from backend.api.generator_routes import _validate_manual_yaml_or_raise
+
+    with pytest.raises(HTTPException) as excinfo:
+        _validate_manual_yaml_or_raise(_MANUAL_VALID_YAML + suffix)
+    assert excinfo.value.status_code == 400
+    detail = str(excinfo.value.detail)
+    assert mode in detail
+    assert "fresh Replay Nautilus" in detail

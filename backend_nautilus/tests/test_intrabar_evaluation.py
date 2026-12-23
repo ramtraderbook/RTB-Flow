@@ -2756,3 +2756,219 @@ def test_s26_live_stop_liquidation_cancels_without_new_stop(tmp_path, latency_ms
         assert _cli_net_position(strat, instrument) == pytest.approx(0.0, abs=1e-9)
     finally:
         engine.dispose()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Daily limit across UTC midnight for intrabar entries (JD-A2-005)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_MIDNIGHT_MS = ((_BASE_MS // 86_400_000) + 1) * 86_400_000
+
+
+def _midnight_daily_schedule(direction: str):
+    extreme = 49_000.0 if direction == "LONG" else 51_000.0
+    m = _MIDNIGHT_MS
+    return [
+        (m - 5_000, 50_000.0, False),
+        (m - 100, 50_000.0, True),
+        (m + 100, 50_000.0, False),
+        (m + 200, 50_000.0, False),
+        (m + 300, extreme, False),
+        (m + 400, extreme, False),
+        (m + 500, 50_000.0, False),
+        (m + 1_100, 50_000.0, True),
+        (m + 1_200, 50_000.0, False),
+        (m + 1_300, extreme, False),
+        (m + 1_400, extreme, False),
+        (m + 1_500, 50_000.0, False),
+        (m + 2_100, 50_000.0, True),
+        (m + 2_200, 50_000.0, False),
+        (m + 2_300, extreme, False),
+        (m + 2_400, extreme, False),
+    ]
+
+
+def _run_midnight_daily_engine(
+    tmp_path, name, *, mode, direction="LONG", max_daily_trades=1,
+    invalid_ohlcv_at=(),
+):
+    from decimal import Decimal
+    from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+    from nautilus_trader.common.actor import Actor
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
+    from nautilus_trader.model.identifiers import TraderId, Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
+
+    if mode == "interval":
+        evaluation = {"mode": "interval", "interval_seconds": 1}
+    elif mode == "on_change":
+        evaluation = {"mode": "on_change"}
+    elif mode == "bar_close":
+        evaluation = ...
+    else:
+        raise AssertionError(mode)
+
+    _write_yaml(
+        tmp_path,
+        name,
+        evaluation=evaluation,
+        extra={
+            "direction": direction,
+            "cooldown_seconds": 0,
+            "max_daily_trades": max_daily_trades,
+            "required_conditions": [{
+                "module": "general", "indicator": "entry_ready",
+                "operator": "==", "value": True, "description": "entry gate",
+            }],
+            "optional_conditions": {"min_required": 0, "conditions": []},
+            "exit_conditions": [],
+            "stop_loss": {"type": "fixed_pct", "value": 0.5},
+            "take_profit": {"type": "rr_ratio", "value": 2.0},
+            "position_size": {"sizing_mode": "fixed_usd", "fixed_usd_amount": 1000.0},
+            "exit_config": {
+                "trailing": {"enabled": False},
+                "tp1_close_pct": 100,
+                "context_invalidation": False,
+                "max_hold_seconds": 0,
+            },
+        },
+    )
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+    registry = RegistryAdapter()
+    config = BacktestConfig(
+        strategy_file=str(tmp_path),
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+        initial_capital=100_000.0,
+        leverage=5,
+        native_bracket_exits=True,
+        liquidation_halt_enabled=False,
+        funding_settlement_enabled=False,
+    )
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(tmp_path),
+        registry=registry,
+        backtest_mode="precise",
+        backtest_config=config,
+        strategy_name=name,
+        execution_mode="nautilus_trade_fill",
+    ))
+    schedule = _midnight_daily_schedule(direction)
+    by_ts = {ts_ms: (price, gate) for ts_ms, price, gate in schedule}
+
+    class _Publisher(Actor):
+        def on_start(self):
+            self.subscribe_trade_ticks(instrument.id)
+
+        def on_trade_tick(self, tick):
+            ts_ms = int(tick.ts_event // 1_000_000)
+            price, gate = by_ts[ts_ms]
+            registry.set(
+                "ohlcv_close",
+                None if ts_ms in invalid_ohlcv_at else price,
+            )
+            registry.set("entry_ready", gate)
+
+    engine = BacktestEngine(BacktestEngineConfig(
+        trader_id=TraderId(f"MIDNIGHT-{name[:12]}"),
+        logging=LoggingConfig(bypass_logging=True),
+    ))
+    add_fidelity_venue(
+        engine,
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(100_000.0, USDT)],
+        default_leverage=Decimal("5"),
+    )
+    engine.add_instrument(instrument)
+    engine.add_actor(_Publisher())
+    engine.add_strategy(strat)
+
+    ticks = [
+        _paired_interval_tick(
+            ts_ms, price, AggressorSide.BUYER, instrument,
+        )
+        for ts_ms, price, _gate in schedule
+    ]
+    from scripts.run_backtest_nautilus import _add_replay_trade_batch
+    if mode == "bar_close":
+        _add_replay_trade_batch(
+            engine, instrument, ticks, feed_bracket_quotes=False,
+        )
+    else:
+        _add_replay_trade_batch(
+            engine, instrument, ticks, feed_bracket_quotes=True,
+            intrabar_strategy=strat,
+        )
+    engine.sort_data()
+    engine.run(streaming=True)
+    return engine, strat
+
+
+def _midnight_entry_orders(engine):
+    return [
+        order for order in engine.cache.orders()
+        if any(str(tag) == "RTB-LEG:entry" for tag in (order.tags or ()))
+    ]
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize("max_daily_trades,expected", [(1, 1), (2, 2)])
+def test_intrabar_daily_limit_counts_deferred_entry_in_send_day(
+    tmp_path, mode, direction, max_daily_trades, expected,
+):
+    name = f"midnight_{mode}_{direction.lower()}_{max_daily_trades}"
+    engine, strat = _run_midnight_daily_engine(
+        tmp_path, name,
+        mode=mode, direction=direction, max_daily_trades=max_daily_trades,
+    )
+    try:
+        assert len(strat.signals) == expected
+        assert len(_midnight_entry_orders(engine)) == expected
+        assert all(
+            t.get("status") != "OPEN" for t in strat.native_trade_history
+        ), strat.native_trade_history
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["interval", "on_change"])
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_midnight_deferred_refusal_refunds_without_consuming_new_day(
+    tmp_path, mode, direction,
+):
+    name = f"midnight_refuse_{mode}_{direction.lower()}"
+    engine, strat = _run_midnight_daily_engine(
+        tmp_path, name,
+        mode=mode, direction=direction, max_daily_trades=1,
+        invalid_ohlcv_at=(_MIDNIGHT_MS + 100,),
+    )
+    try:
+        assert len(strat.signals) == 1
+        assert len(_midnight_entry_orders(engine)) == 1
+        assert all(
+            t.get("status") != "OPEN" for t in strat.native_trade_history
+        ), strat.native_trade_history
+    finally:
+        engine.dispose()
+
+
+def test_bar_close_midnight_ticks_do_not_tick_evaluate_or_defer(tmp_path):
+    engine, strat = _run_midnight_daily_engine(
+        tmp_path, "midnight_bar_close", mode="bar_close", direction="LONG",
+        max_daily_trades=1,
+    )
+    try:
+        assert strat.signals == []
+        assert _midnight_entry_orders(engine) == []
+    finally:
+        engine.dispose()
