@@ -140,6 +140,23 @@ def _run_l2_cli(args: argparse.Namespace, *, gate_evidence: dict | None = None):
         args.l2_authority_path,
         project_id=args.l2_project_id,
     )
+    loaded = getattr(context, "loaded_strategy", None)
+    tif_offenders = [
+        strategy for strategy in (getattr(loaded, "strategies", {}) or {}).values()
+        if getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+    ]
+    if tif_offenders:
+        from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
+
+        details = ", ".join(
+            f"'{strategy.name}' (execution.entry_order={strategy.execution.entry_order})"
+            for strategy in tif_offenders
+        )
+        raise IntrabarEvaluationUnsupportedError(
+            f"Strategy/ies {details} use execution.entry_order=limit_fok/limit_ioc, "
+            "which is not supported in nautilus_l2_fill; use a fresh Replay "
+            "Nautilus nautilus_trade_fill."
+        )
     _reject_bound_l2_value_indicator(getattr(context, "loaded_strategy", None))
     evidence = get_gate_status(_fidelity_summary_path(PROJECT_ROOT)) if gate_evidence is None else gate_evidence
     return run_l2_manifest_backtest(context, gate_evidence=evidence)
@@ -1526,6 +1543,11 @@ def _save_outputs(
     evaluation_metadata_fn = getattr(signal_strategy, "evaluation_result_metadata", None)
     if callable(evaluation_metadata_fn):
         metrics.update(evaluation_metadata_fn())
+    entry_execution_metadata_fn = getattr(
+        signal_strategy, "entry_execution_result_metadata", None
+    )
+    if callable(entry_execution_metadata_fn):
+        metrics.update(entry_execution_metadata_fn())
     metrics["strategy"] = strategy_name
     metrics["capital"] = capital
     metrics["leverage"] = leverage
@@ -2956,6 +2978,30 @@ def _abort_if_intrabar_evaluation_unsupported(
         except ValueError as exc:
             print(f"\nError: {exc}", file=sys.stderr)
             sys.exit(2)
+        execution = getattr(strategy, "execution", None)
+        if getattr(execution, "uses_limit_tif_entry", False):
+            entry_order = getattr(execution, "entry_order", "?")
+            if use_nautilus_cache:
+                print(
+                    "\nError: --use-nautilus-cache (Cribado) does not support "
+                    f"execution.entry_order={entry_order} for strategy '{name}' "
+                    f"(evaluation.mode={mode}).\n"
+                    "  Run a fresh Replay Nautilus without --use-nautilus-cache "
+                    "or use entry_order=market.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            if execution_mode != "nautilus_trade_fill":
+                print(
+                    "\nError: execution.entry_order="
+                    f"{entry_order} does not support execution mode "
+                    f"'{execution_mode}' for strategy '{name}' "
+                    f"(evaluation.mode={mode}).\n"
+                    "  Use --execution-mode nautilus_trade_fill; compat_fixed_slippage "
+                    "and nautilus_l2_fill are rejected.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
         if use_nautilus_cache:
             if mode == "interval":
                 print(
@@ -3038,17 +3084,94 @@ def _abort_if_intrabar_evaluation_unsupported(
             sys.exit(2)
 
 
+def _strategy_uses_limit_tif(strategy) -> bool:
+    if strategy is None:
+        return False
+    cached = getattr(strategy, "_limit_tif_feed_enabled", None)
+    if cached is not None:
+        return bool(cached)
+    strategies = getattr(strategy, "_strategies", {}) or {}
+    if not strategies:
+        cfg = getattr(strategy, "_config", None)
+        preloaded = getattr(cfg, "preloaded_strategies", None) if cfg is not None else None
+        if preloaded:
+            strategies = preloaded
+        elif (
+            cfg is not None
+            and getattr(cfg, "strategies_dir", None)
+            and getattr(cfg, "strategy_name", None)
+        ):
+            try:
+                from backend_nautilus.signals.strategy_loader import load_strategies
+
+                strategies = load_strategies(
+                    str(cfg.strategies_dir), strategy_name=cfg.strategy_name,
+                )
+            except Exception:
+                strategies = {}
+    enabled = bool(
+        getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+    ) or any(
+        getattr(getattr(item, "execution", None), "uses_limit_tif_entry", False)
+        for item in strategies.values()
+    )
+    try:
+        strategy._limit_tif_feed_enabled = enabled
+    except Exception:
+        pass
+    return enabled
+
+
+def _quotes_for_replay(ticks, instrument, *, enlarge_quote_size: bool):
+    """Paired synthetic quotes; enlarge only for FOK/IOC runs (unhashed code)."""
+    from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
+
+    quotes = quotes_from_trade_ticks(ticks, instrument)
+    if not enlarge_quote_size:
+        return quotes
+    from nautilus_trader.model.data import QuoteTick
+
+    full_size = getattr(instrument, "max_quantity", None)
+    if full_size is None:
+        return quotes
+    full_float = float(full_size)
+    enlarged = []
+    for quote in quotes:
+        bid_size = quote.bid_size if float(quote.bid_size) >= full_float else full_size
+        ask_size = quote.ask_size if float(quote.ask_size) >= full_float else full_size
+        enlarged.append(
+            QuoteTick(
+                instrument_id=quote.instrument_id,
+                bid_price=quote.bid_price,
+                ask_price=quote.ask_price,
+                bid_size=bid_size,
+                ask_size=ask_size,
+                ts_event=quote.ts_event,
+                ts_init=quote.ts_init,
+            )
+        )
+    return enlarged
+
+
 def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes,
                             maker_strategy=None, intrabar_strategy=None):
     """Add the trades (and optional quotes) to an empty replay batch."""
-    from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
     from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
     from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
 
+    enlarge_quote_size = (
+        _strategy_uses_limit_tif(maker_strategy)
+        or _strategy_uses_limit_tif(intrabar_strategy)
+    )
     if maker_strategy is None and intrabar_strategy is None:
         engine.add_data(ticks, sort=False)
         if feed_bracket_quotes:
-            engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
+            engine.add_data(
+                _quotes_for_replay(
+                    ticks, instrument, enlarge_quote_size=enlarge_quote_size,
+                ),
+                sort=False,
+            )
         return
 
     if maker_strategy is not None and not feed_bracket_quotes:
@@ -3062,7 +3185,9 @@ def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes,
     # [quote, trade] order so the venue never holds a quote older than the last
     # processed trade (S33). Alternate pairs so equal-ms trades cannot reorder
     # book updates. Trades still drive signals and the LAST price.
-    quotes = quotes_from_trade_ticks(ticks, instrument)
+    quotes = _quotes_for_replay(
+        ticks, instrument, enlarge_quote_size=enlarge_quote_size,
+    )
     batch = [event for pair in zip(quotes, ticks, strict=True) for event in pair]
     engine.add_data(batch, sort=False)
     # Confirm the engine accepted the paired feed, not just a config flag.
@@ -3899,6 +4024,10 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
             in ("interval", "on_change")
             for strategy in strategies_for_plan.values()
         ) else None
+    )
+    strat._limit_tif_feed_enabled = any(
+        getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+        for strategy in strategies_for_plan.values()
     )
     engine.add_venue(**_build_replay_venue_kwargs(args, limit_fill_rule))
     engine.add_instrument(instrument)

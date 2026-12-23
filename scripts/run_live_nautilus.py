@@ -1129,6 +1129,23 @@ def _reject_intrabar_evaluation_live(loaded_strategy: Any) -> None:
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             sys.exit(2)
+    tif_offenders = [
+        strategy for strategy in loaded_strategy.strategies.values()
+        if getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+    ]
+    if tif_offenders:
+        details = ", ".join(
+            f"'{strategy.name}' (execution.entry_order={strategy.execution.entry_order}, "
+            f"max_slippage_bps={strategy.execution.max_slippage_bps})"
+            for strategy in tif_offenders
+        )
+        print(
+            "ERROR: limit_fok/limit_ioc entry orders cannot run live yet: "
+            f"{details}. Live support for taker LIMIT FOK/IOC entries is pending; "
+            "use a fresh Replay Nautilus.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     offenders = [
         strategy for strategy in loaded_strategy.strategies.values()
         if getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")

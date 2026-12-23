@@ -28,6 +28,7 @@ from backend_nautilus.signals.strategy_validator import (
     StrategyValidationError,
     precheck_raw_strategy_shapes,
     validate_and_normalize_strategy,
+    validate_execution_evaluation_support,
     validate_intrabar_comparison_support,
 )
 from backend_nautilus.utils.logger import get_logger
@@ -678,6 +679,7 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
     )
     strategy.evaluation = evaluation_config
     validate_intrabar_comparison_support(strategy)
+    validate_execution_evaluation_support(strategy)
 
     # Unvalidated — caller runs validate_and_normalize_strategy().
     return strategy

@@ -338,7 +338,10 @@ evaluation:
   together in one engine). Reseed and gap handling are unchanged at any
   throttle. A MARKET entry
   evaluated from a snapshot is submitted on the next trade tick and fills there;
-  entry-bar clipping still starts at that fill. Stop, target, quantity and
+  entry-bar clipping still starts at that fill. With `execution.entry_order:
+  limit_fok` or `limit_ioc`, the taker LIMIT entry is submitted on the next
+  paired quote tick against its worst price from the decision event (see
+  "Taker LIMIT FOK/IOC entries" below). Stop, target, quantity and
   minimum notional are taken from the snapshot decision and are not recomputed
   on the next trade, so a price jump can open beyond a tight stop or target; if
   the next trade is already past the decision-time stop, the position is closed
@@ -369,7 +372,12 @@ evaluation:
     rejects them with exit code 2. Generator/Campaign cache callers inherit the
     Cribado rejection.
   - **No maker execution:** `execution.entry_order: limit` (and post-only
-    maker `tp_order: limit_post_only`) is rejected.
+    maker `tp_order: limit_post_only`) is rejected. Taker LIMIT
+    `execution.entry_order: limit_fok` / `limit_ioc` with mandatory
+    `max_slippage_bps` (0..1000) is supported only here, with
+    `nautilus_trade_fill`; it is rejected clearly in `bar_close`, Cribado,
+    compat, `nautilus_l2_fill`, live and mainnet (see "Taker LIMIT FOK/IOC
+    entries" below).
   - **Native bracket exits required:** `--legacy-bar-exits` (or
     `native_bracket_exits=False`) is rejected.
   - **No mixed settings in one engine:** loading a whole directory is tolerant
@@ -677,6 +685,55 @@ ahead, real cancels or actual queue priority; LIMIT amendments can reset
 simulated priority. A passive fill can be adversely selected, and a fallback
 LIMIT can rest if price moves before arrival. Do not model these runs by
 subtracting a flat maker fee from all trades. See [ADR-0016](ADR/ADR-0016-maker-limit-execution.md).
+
+### Taker LIMIT FOK/IOC entries
+
+For `evaluation.mode: interval` or `on_change`, `execution` may declare a
+taker LIMIT entry:
+
+```yaml
+evaluation: {mode: interval, interval_seconds: 1}
+execution:
+  entry_order: limit_fok   # or limit_ioc
+  max_slippage_bps: 10     # finite number, 0..1000, mandatory
+```
+
+- **Worst price.** For LONG the worst price is the decision price
+  `× (1 + bps/10,000)` rounded DOWN to the tick; for SHORT it is
+  `× (1 - bps/10,000)` rounded UP. A fill is therefore never worse than the
+  declared worst price, including after tick rounding and with venue latency
+  (`--latency-ms`, `--insert-latency-ms`, `--cancel-latency-ms`). If the price
+  moved beyond that worst price when the order arrives, FOK/IOC is canceled
+  with no fill.
+- **Submission and kills.** The order is a `post_only=False` LIMIT with TIF
+  FOK/IOC submitted on the next paired quote tick, never on the deciding event.
+  A killed order leaves no position, signal, cooldown, daily slot or tracked
+  entry state; a later event can enter again. FOK never fills partially. IOC may
+  fill partially: the accepted position, native stop/targets, fees and ledger
+  use the confirmed filled quantity exactly once, and the unfilled remainder is
+  canceled and never fills later. Protection is armed immediately on fill like
+  an intrabar MARKET entry.
+- **Replay liquidity assumption.** Only runs that use `limit_fok`/`limit_ioc`
+  enlarge the paired synthetic quote (from the trade size to the instrument's
+  `max_quantity`) so the whole order is available at the touch price; other
+  runs keep the byte-identical feed. The model covers price protection and
+  latency, not actual available size: metrics label the assumption as
+  `liquidity_assumption: "full_order_at_touch"`.
+- **Metrics.** `metrics.json` records `entry_order`, `max_slippage_bps`,
+  `liquidity_assumption`, `entries_killed` and the breakdown `limit_tif_entry`
+  (`submitted`, `filled`, `killed`). Runs without these orders gain none of
+  these keys.
+- **Fees and haircut.** Fill commission is the venue taker fee (`taker_fee`)
+  because the LIMIT crosses as taker. The existing native `execution_haircut`
+  (`--slippage-pct`) is a post-hoc fitness/ranking cost computed from trade
+  notionals; it never changes fills, fees or the ledger, so it is not added on
+  top of the fill as a second charge. `max_slippage_bps` bounds the order price
+  only.
+- **Scope.** `limit_fok`/`limit_ioc` require `interval` or `on_change` plus a
+  fresh `nautilus_trade_fill` Replay. `bar_close`, Cribado/cache, compat,
+  `nautilus_l2_fill`, live and mainnet reject them clearly. `entry_offset_bps`
+  and `entry_timeout_seconds` are rejected together with these order types, and
+  `max_slippage_bps` is rejected on `market`/`limit`.
 
 ### Funding Settlement (bar-close v1, native lane only)
 

@@ -421,9 +421,12 @@ evaluation:
   solo Replay Nautilus (`--execution-mode nautilus_trade_fill`;
   `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache
   (tampoco en batch paralelo, que rechaza todo el lote antes de abrir cache o
-  workers), no live; requiere `execution.entry_order: market` (rechaza ejecución
-  maker, incluido `tp_order: limit_post_only`) y brackets nativos
-  (`--legacy-bar-exits` rechazado). La propia estrategia rechaza el modo
+  workers), no live; admite `execution.entry_order: market`, `limit_fok` o
+  `limit_ioc` (rechaza ejecución maker `entry_order: limit` y
+  `tp_order: limit_post_only`) y exige brackets nativos
+  (`--legacy-bar-exits` rechazado). `limit_fok`/`limit_ioc` además se rechazan
+  en `bar_close`, Cribado, compat, `nautilus_l2_fill`, live y mainnet, con un
+  mensaje que nombra la estrategia y la orden. La propia estrategia rechaza el modo
   intrabar antes de cualquier evaluación si `execution_mode` no es
   `nautilus_trade_fill` o falta `backtest_config` (S27), así un caller que no
   pasa por el CLI no puede correrlo sobre otro modelo de fill. La estrategia
@@ -473,17 +476,19 @@ evaluation:
 ### execution (opcional)
 
 > Ver también los límites de `evaluation.mode: interval` y
-> `evaluation.mode: on_change` arriba: exigen entrada MARKET y brackets
-> nativos, y rechazan maker/`--legacy-bar-exits`.
+> `evaluation.mode: on_change` arriba: admiten entrada MARKET o taker LIMIT
+> `limit_fok`/`limit_ioc`, exigen brackets nativos y rechazan maker
+> (`entry_order: limit` o `tp_order: limit_post_only`) y `--legacy-bar-exits`.
 
 Configuración de órdenes del Motor Nautilus. Omitir el bloque, o usar
 `entry_order: market` y `tp_order: limit`, conserva el comportamiento estándar.
 
 | Campo | Default | Valores y efecto |
 |---|---|---|
-| `entry_order` | `market` | `market` o `limit`. `limit` siempre es LIMIT **post-only** GTC. |
-| `entry_offset_bps` | `0` | Número finito entre `0` y `1000` (inclusive; 1000 bps = 10 %). Solo con entrada `limit`: distancia pasiva en bps respecto al precio de la señal (1 bps = 0,01 %). |
-| `entry_timeout_seconds` | Sin valor | Entero de `1` a `18446744073`, obligatorio con `entry_order: limit`. Solicita cancelar el remanente al vencer el plazo del reloj de la estrategia desde el envío; no persigue el precio ni reintenta con una MARKET. |
+| `entry_order` | `market` | `market`, `limit`, `limit_fok` o `limit_ioc`. `limit` es LIMIT **post-only** GTC maker. `limit_fok` y `limit_ioc` son LIMIT taker (`post_only=False`) con TIF FOK/IOC y precio peor aceptable (`max_slippage_bps`); solo válidos con `evaluation.mode: interval` o `on_change` y `nautilus_trade_fill`. |
+| `entry_offset_bps` | `0` | Número finito entre `0` y `1000` (inclusive; 1000 bps = 10 %). Solo con entrada `limit`: distancia pasiva en bps respecto al precio de la señal (1 bps = 0,01 %). No se acepta junto a `limit_fok`/`limit_ioc`. |
+| `entry_timeout_seconds` | Sin valor | Entero de `1` a `18446744073`, obligatorio con `entry_order: limit`. Solicita cancelar el remanente al vencer el plazo del reloj de la estrategia desde el envío; no persigue el precio ni reintenta con una MARKET. No se acepta junto a `limit_fok`/`limit_ioc` (FOK/IOC son inmediatas). |
+| `max_slippage_bps` | Sin valor | Número finito entre `0` y `1000` (inclusive; 1000 bps = 10 %), obligatorio con `entry_order: limit_fok` o `limit_ioc` y rechazado en `market`/`limit`. Es el precio peor aceptable: para LONG se calcula sobre el precio de decisión `× (1 + bps/10.000)` y se redondea hacia abajo al tick; para SHORT `× (1 − bps/10.000)` y se redondea hacia arriba al tick. Así un fill nunca es peor que el peor precio declarado, tampoco tras el redondeo al tick. |
 | `tp_order` | `limit` | `limit` o `limit_post_only`. Con brackets nativos, TP1/TP2 son LIMIT reduce-only. Con salidas por vela solo `limit_post_only` coloca esos TP en el venue. Si el venue los rechaza por cruce, se reenvían una sola vez (mismo precio y cantidad) sin post-only. El stop-loss conserva el comportamiento del carril elegido. |
 
 Ejemplo LONG — con referencia `50.000,04` USDT y tick de `0,1`, compra
@@ -529,6 +534,54 @@ Una entrada rechazada por post-only no abre posición. El primer fill confirmado
 consume el cupo diario e inicia el cooldown. Si vence una orden parcialmente
 ejecutada, solo se cancela el remanente; la posición y sus salidas se dimensionan
 sobre la cantidad confirmada.
+### Entradas taker LIMIT FOK/IOC (`limit_fok`, `limit_ioc`)
+
+Ejemplo LONG con `max_slippage_bps: 10` sobre precio de decisión `50.000,0`
+y tick `0,1`: el peor precio declarado es `50.050,0` (redondeado hacia abajo) y
+la orden es LIMIT BUY FOK a ese precio. Si el precio se movió por encima al
+llegar la orden, el venue la mata sin abrir posición.
+
+```yaml
+direction: "LONG"
+evaluation: {mode: interval, interval_seconds: 1}
+execution:
+  entry_order: limit_fok
+  max_slippage_bps: 10
+```
+
+Semántica y garantías:
+
+- La orden se envía recién en la **cotización emparejada** del evento siguiente
+  (nunca contra el trade que decidió la entrada; el precio de decisión sigue
+  siendo el del evento que disparó la señal). Si al llegar la orden el precio
+  quedó más allá del peor precio, FOK o IOC se cancelan sin fill.
+- **Una entrada muerta no deja estado:** no abre posición ni deja señal,
+  cooldown, cupo diario ni tracking de entrada; la estrategia puede volver a
+  entrar en un evento posterior. Un fill parcial de IOC sí es una entrada
+  aceptada: la posición, stop, targets, comisiones y ledger usan la cantidad
+  efectivamente llenada, una sola vez, y el remanente no se llena después. FOK
+  nunca llena parcialmente (todo o nada).
+- La protección (stop nativo y targets) se arma inmediatamente después del fill,
+  igual que en una entrada MARKET intrabar. Comisiones: la orden es taker y paga
+  `taker_fee` según la liquidez real del fill. El `execution_haircut` existente
+  sigue siendo un recorte post-hoc de fitness/ranking (`--slippage-pct`) que no
+  modifica fills ni ledger y no se suma como costo al fill: `max_slippage_bps`
+  es el límite de precio de la orden, no un cargo adicional.
+- En Replay, las cotizaciones emparejadas se agrandan al `max_quantity` del
+  instrumento **solo** en corridas que usan `limit_fok`/`limit_ioc`, para ofrecer
+  la orden completa al precio de toque (supuesto etiquetado
+  `liquidity_assumption: full_order_at_touch`). Se modelan el precio de
+  protección y la latencia (`--latency-ms` etc.), no la cantidad disponible. El
+  resto de las corridas conserva la alimentación byte-idéntica. En `metrics.json`
+  se registran `entry_order`, `max_slippage_bps`, `liquidity_assumption`,
+  `entries_killed` y el desglose `limit_tif_entry` (`submitted`, `filled`,
+  `killed`).
+- Alcance fail-closed: solo `interval`/`on_change` con
+  `--execution-mode nautilus_trade_fill` y Replay fresco. Se rechazan en
+  `bar_close`, Cribado/caché, `compat_fixed_slippage`, `nautilus_l2_fill`, live y
+  mainnet (el soporte live de la entrada intrabar es una tarea posterior). No es
+  ejecución maker: `post_only=False` y no requieren `entry_timeout_seconds`.
+
 
 **Dónde se admite.**
 
@@ -556,13 +609,21 @@ campos desconocidos, enums inválidos y valores inválidos. Mensajes del parser:
 
 - `execution must be a mapping`
 - `execution has unknown keys: '...'` (enumera las claves)
-- `execution.entry_order must be 'market' or 'limit'`
+- `execution.entry_order must be 'market', 'limit', 'limit_fok' or 'limit_ioc'`
 - `execution.tp_order must be 'limit' or 'limit_post_only'`
 - `execution.entry_offset_bps must be a finite number >= 0`
 - `execution.entry_offset_bps must be <= 1000`
+- `execution.entry_offset_bps is not valid when execution.entry_order is 'limit_fok' or 'limit_ioc'`
 - `execution.entry_timeout_seconds must be an integer > 0`
 - `execution.entry_timeout_seconds must be <= 18446744073 (uint64 nanosecond clock)`
 - `execution.entry_timeout_seconds is required when execution.entry_order is 'limit'`
+- `execution.entry_timeout_seconds is not valid when execution.entry_order is 'limit_fok' or 'limit_ioc'`
+- `execution.max_slippage_bps must be a finite number >= 0`
+- `execution.max_slippage_bps must be <= 1000`
+- `execution.max_slippage_bps is required when execution.entry_order is 'limit_fok' or 'limit_ioc'`
+- `execution.max_slippage_bps is only valid when execution.entry_order is 'limit_fok' or 'limit_ioc'`
+- `Strategy '<name>': execution.entry_order=limit_fok requires evaluation.mode=interval or on_change (got bar_close)` (mismo mensaje para `limit_ioc`)
+- `ERROR: limit_fok/limit_ioc entry orders cannot run live yet: '<name>' (execution.entry_order=..., max_slippage_bps=...)...` (exit 2)
 
 ---
 

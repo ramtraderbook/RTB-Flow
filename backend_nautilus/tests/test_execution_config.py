@@ -51,8 +51,8 @@ def _refusal(lane, strategy_name, feature):
     ("[]", "execution must be a mapping"),
     ("market", "execution must be a mapping"),
     ("{unknown: 1, another: 2}", "execution has unknown keys: 'another', 'unknown'"),
-    ("{entry_order: stop}", "execution.entry_order must be 'market' or 'limit'"),
-    ("{entry_order: []}", "execution.entry_order must be 'market' or 'limit'"),
+    ("{entry_order: stop}", "execution.entry_order must be 'market', 'limit', 'limit_fok' or 'limit_ioc'"),
+    ("{entry_order: []}", "execution.entry_order must be 'market', 'limit', 'limit_fok' or 'limit_ioc'"),
     ("{tp_order: market}", "execution.tp_order must be 'limit' or 'limit_post_only'"),
     ("{tp_order: null}", "execution.tp_order must be 'limit' or 'limit_post_only'"),
     *[(f"{{entry_offset_bps: {v}}}", "execution.entry_offset_bps must be a finite number >= 0")
@@ -64,6 +64,20 @@ def _refusal(lane, strategy_name, feature):
     ("{entry_timeout_seconds: 0}", "execution.entry_timeout_seconds must be an integer > 0"),
     *[(f"{{entry_order: limit, entry_timeout_seconds: {v}}}", TIMEOUT_RANGE_ERROR)
       for v in (18446744074, 10**400)],
+    # max_slippage_bps: mandatory only for limit_fok/limit_ioc, rejected elsewhere.
+    ("{entry_order: limit_fok}", "execution.max_slippage_bps is required when execution.entry_order is 'limit_fok' or 'limit_ioc'"),
+    ("{entry_order: limit_ioc}", "execution.max_slippage_bps is required when execution.entry_order is 'limit_fok' or 'limit_ioc'"),
+    ("{max_slippage_bps: 5}", "execution.max_slippage_bps is only valid when execution.entry_order is 'limit_fok' or 'limit_ioc'"),
+    ("{entry_order: market, max_slippage_bps: 5}", "execution.max_slippage_bps is only valid when execution.entry_order is 'limit_fok' or 'limit_ioc'"),
+    ("{entry_order: limit, entry_timeout_seconds: 1, max_slippage_bps: 5}", "execution.max_slippage_bps is only valid when execution.entry_order is 'limit_fok' or 'limit_ioc'"),
+    *[(f"{{entry_order: limit_fok, max_slippage_bps: {v}}}",
+       "execution.max_slippage_bps must be a finite number >= 0")
+      for v in ("-0.01", ".nan", ".inf", "-.inf", "true", "'1.5'", "null", str(10**400))],
+    ("{entry_order: limit_fok, max_slippage_bps: 1000.0001}", "execution.max_slippage_bps must be <= 1000"),
+    ("{entry_order: limit_ioc, max_slippage_bps: 5, entry_offset_bps: 1}",
+     "execution.entry_offset_bps is not valid when execution.entry_order is 'limit_fok' or 'limit_ioc'"),
+    ("{entry_order: limit_ioc, max_slippage_bps: 5, entry_timeout_seconds: 10}",
+     "execution.entry_timeout_seconds is not valid when execution.entry_order is 'limit_fok' or 'limit_ioc'"),
 ])
 def test_loader_refuses_invalid_execution(tmp_path, block, detail):
     _save(tmp_path, block)
@@ -114,6 +128,45 @@ def test_loader_returns_typed_config(tmp_path, block, expected):
     assert isinstance(execution, ExecutionConfig)
     assert (execution.entry_order, execution.entry_offset_bps, execution.entry_timeout_seconds, execution.tp_order) == expected
     assert type(execution.entry_offset_bps) is float
+
+
+@pytest.mark.parametrize("entry_order", ["limit_fok", "limit_ioc"])
+@pytest.mark.parametrize("bps", [0, 1.25, 1000])
+def test_loader_parses_limit_tif_entry_with_max_slippage(tmp_path, entry_order, bps):
+    name = f"tif_{entry_order}_{str(bps).replace('.', '_')}"
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(
+        BASE_YAML.replace("name: candidate", f"name: {name}")
+        + "evaluation: {mode: interval, interval_seconds: 5}\n"
+        + f"execution: {{entry_order: {entry_order}, max_slippage_bps: {bps}}}\n",
+        encoding="utf-8",
+    )
+    strategy = load_strategies(str(tmp_path), strategy_name=name, strict=True)[name]
+    execution = strategy.execution
+    assert execution.entry_order == entry_order
+    assert execution.max_slippage_bps == float(bps)
+    assert type(execution.max_slippage_bps) is float
+    assert execution.uses_limit_tif_entry is True
+    assert execution.uses_maker_execution is False
+
+
+@pytest.mark.parametrize("evaluation", [..., "{mode: bar_close}"])
+def test_limit_tif_entry_requires_intrabar_evaluation(tmp_path, evaluation):
+    name = "tif_bar_close_probe"
+    path = tmp_path / f"{name}.yaml"
+    raw = (
+        BASE_YAML.replace("name: candidate", f"name: {name}")
+        + "execution: {entry_order: limit_fok, max_slippage_bps: 5}\n"
+    )
+    if evaluation is not ...:
+        raw += "evaluation: {mode: bar_close}\n"
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(StrategyValidationError) as exc:
+        load_strategies(str(tmp_path), strategy_name=name, strict=True)
+    msg = str(exc.value)
+    assert name in msg
+    assert "limit_fok" in msg
+    assert "interval" in msg and "on_change" in msg
 
 
 def test_loader_preserves_every_repo_yaml(tmp_path):

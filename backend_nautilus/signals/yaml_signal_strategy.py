@@ -74,7 +74,10 @@ from backend_nautilus.signals.execution_config import (
 )
 from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend_nautilus.signals.freshness import FreshnessTracker
-from backend_nautilus.signals.limit_entry import LegacyEntryBar, LimitEntry, LimitEntryStats, MakerDrain, passive_price
+from backend_nautilus.signals.limit_entry import (
+    LegacyEntryBar, LimitEntry, LimitEntryStats, LimitTifEntryStats, MakerDrain,
+    passive_price, worst_entry_price,
+)
 from backend_nautilus.signals.market_mode import MarketModeClassifier
 from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
@@ -410,6 +413,7 @@ class YAMLSignalStrategy(Strategy):
         self._maker_cycle_undrained_at_stop = False
         self._armed_venue_start_check = False
         self._limit_entry_stats = LimitEntryStats()
+        self._limit_tif_entry_stats = LimitTifEntryStats()
         self._tp_post_only_fallbacks = 0
         self._limit_pending_bracket_totals: dict[Any, Any] = {}
         self._maker_stop_resize_retried_id: ClientOrderId | None = None
@@ -768,6 +772,7 @@ class YAMLSignalStrategy(Strategy):
         self._last_trade_price = None
         self._last_trade_ts_ns = 0
         self._native_entry_submit_outcome = None
+        self._limit_tif_entry_stats = LimitTifEntryStats()
         self._validate_evaluation_scope(self._evaluation_config())
         self._require_maker_replay_feed(self._strategies.values())
         self._require_intrabar_replay_feed(self._evaluation_config())
@@ -813,6 +818,14 @@ class YAMLSignalStrategy(Strategy):
 
         # Subscribe to trade ticks (daily reset only)
         self.subscribe_trade_ticks(self._instrument_id)
+        # Taker LIMIT FOK/IOC entries are submitted on the paired quote tick so
+        # Nautilus matches them against quote liquidity (not the previous trade's
+        # size). Other runs subscribe to nothing extra and keep byte-identical feeds.
+        if any(
+            getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+            for strategy in (self._strategies or {}).values()
+        ):
+            self.subscribe_quote_ticks(self._instrument_id)
 
         # S18-S21: on_change strategies watching depth keys also react to the
         # book-snapshot stream that feeds those depth actors. Strategies with
@@ -2049,6 +2062,16 @@ class YAMLSignalStrategy(Strategy):
 
     def _validate_evaluation_scope(self, evaluation_cfg) -> None:
         if not getattr(evaluation_cfg, "is_intrabar", False):
+            for strategy in (getattr(self, "_strategies", {}) or {}).values():
+                execution = getattr(strategy, "execution", None)
+                if getattr(execution, "uses_limit_tif_entry", False):
+                    name = getattr(strategy, "name", "?")
+                    mode = getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+                    raise ValueError(
+                        f"execution.entry_order={getattr(execution, 'entry_order', '?')} "
+                        f"requires evaluation.mode=interval or on_change for strategy "
+                        f"'{name}' (got {mode})."
+                    )
             return
         mode = getattr(evaluation_cfg, "mode", "interval")
         label = "Interval" if mode == "interval" else "On-change" if mode == "on_change" else mode
@@ -2056,6 +2079,31 @@ class YAMLSignalStrategy(Strategy):
             name = getattr(strategy, "name", "?")
             validate_intrabar_comparison_support(strategy)
             execution = getattr(strategy, "execution", None)
+            bt_cfg = getattr(self._config, "backtest_config", None)
+            exec_mode = getattr(self._config, "execution_mode", None)
+            bt_exec_mode = (
+                getattr(bt_cfg, "execution_mode", None) if bt_cfg is not None else None
+            )
+            if getattr(execution, "uses_limit_tif_entry", False):
+                entry_order = getattr(execution, "entry_order", "?")
+                if getattr(self._config, "live_mode", False):
+                    raise ValueError(
+                        f"{label} evaluation (evaluation.mode={mode}) no soporta "
+                        f"execution.entry_order={entry_order} en live para la "
+                        f"estrategia '{name}': el soporte live llega en una tarea "
+                        "posterior; usá Replay Nautilus."
+                    )
+                if (
+                    bt_cfg is None
+                    or exec_mode != "nautilus_trade_fill"
+                    or bt_exec_mode != "nautilus_trade_fill"
+                ):
+                    raise ValueError(
+                        f"{label} evaluation (evaluation.mode={mode}) no soporta "
+                        f"execution.entry_order={entry_order} con "
+                        f"execution_mode={exec_mode!r} para la estrategia '{name}': "
+                        "solo --execution-mode nautilus_trade_fill."
+                    )
             if getattr(execution, "uses_maker_execution", False):
                 features = []
                 if getattr(execution, "entry_order", None) == "limit":
@@ -2073,7 +2121,6 @@ class YAMLSignalStrategy(Strategy):
                     f"soportada en live para la estrategia '{name}': es "
                     "backtest/Replay Nautilus únicamente."
                 )
-            bt_cfg = getattr(self._config, "backtest_config", None)
             if (
                 bt_cfg is not None
                 and not getattr(self, "_native_bracket_exits", True)
@@ -2083,10 +2130,6 @@ class YAMLSignalStrategy(Strategy):
                     "native bracket exits (no compatible con --legacy-bar-exits) "
                     f"para la estrategia '{name}'."
                 )
-            exec_mode = getattr(self._config, "execution_mode", None)
-            bt_exec_mode = (
-                getattr(bt_cfg, "execution_mode", None) if bt_cfg is not None else None
-            )
             if (
                 bt_cfg is None
                 or exec_mode != "nautilus_trade_fill"
@@ -2437,6 +2480,29 @@ class YAMLSignalStrategy(Strategy):
                 "evaluation_l2_update_ms": cfg.effective_l2_update_ms,
             }
         return {}
+
+    def entry_execution_result_metadata(self) -> dict[str, object]:
+        """Metrics for taker LIMIT FOK/IOC entries; empty for every other run."""
+        strategies = getattr(self, "_strategies", {}) or {}
+        tif = [
+            strategy for _, strategy in sorted(strategies.items())
+            if getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+        ]
+        if not tif:
+            return {}
+        execution = tif[0].execution
+        stats = getattr(self, "_limit_tif_entry_stats", None) or LimitTifEntryStats()
+        return {
+            "entry_order": execution.entry_order,
+            "max_slippage_bps": float(execution.max_slippage_bps),
+            "liquidity_assumption": "full_order_at_touch",
+            "entries_killed": int(stats.killed),
+            "limit_tif_entry": {
+                "submitted": int(stats.submitted),
+                "filled": int(stats.filled),
+                "killed": int(stats.killed),
+            },
+        }
 
     def set_signal_start_ms(self, ts_ms: int | None) -> None:
         """Set the holdout boundary; the bar closing at it is pre-roll."""
@@ -3616,6 +3682,54 @@ class YAMLSignalStrategy(Strategy):
             execution, exit_config, market_modes = limit_plan
             return self._submit_limit_entry(sig, side, qty, limit_px, execution.entry_timeout_seconds,
                                             exit_config, market_modes)
+        strategy = (getattr(self, "_strategies", {}) or {}).get(sig.strategy_name)
+        tif_execution = getattr(strategy, "execution", None)
+        if getattr(tif_execution, "uses_limit_tif_entry", False):
+            instrument = self._resolve_instrument()
+            if instrument is None:
+                self._rollback_tentative_native_entry()
+                return False
+            buy = side == OrderSide.BUY
+            rounded = worst_entry_price(
+                price,
+                float(tif_execution.max_slippage_bps),
+                instrument.price_increment.as_decimal(),
+                buy=buy,
+            )
+            if (
+                not rounded.is_finite() or rounded <= 0
+                or (instrument.min_price is not None and rounded < instrument.min_price.as_decimal())
+                or (instrument.max_price is not None and rounded > instrument.max_price.as_decimal())
+            ):
+                if _refusal_should_emit(
+                    self, sig.strategy_name, "limit_tif_invalid_price"
+                ):
+                    logger.warning(
+                        "[%s] %s entry rejected: tick-rounded worst price %s is outside "
+                        "the instrument price range",
+                        sig.strategy_name,
+                        tif_execution.entry_order,
+                        rounded,
+                    )
+                self._rollback_tentative_native_entry()
+                return False
+            limit_price = instrument.make_price(rounded)
+            self._pending_native_entry.update({
+                "entry_order": tif_execution.entry_order,
+                "max_slippage_bps": float(tif_execution.max_slippage_bps),
+                "limit_tif": True,
+                "limit_price": float(limit_price),
+            })
+            # Submit on the next paired quote tick (never on the deciding trade,
+            # and not from the trade callback where Nautilus matches a taker LIMIT
+            # against the previous trade size instead of the quote).
+            self._deferred_native_entry = {
+                "sig": sig, "side": side, "qty": qty,
+                "limit_price": limit_price,
+                "entry_order": tif_execution.entry_order,
+            }
+            self._native_entry_submit_outcome = "deferred"
+            return True
 
         if getattr(self, "_in_snapshot_evaluation", False) or getattr(
             self, "_in_intrabar_trade_evaluation", False
@@ -3632,10 +3746,16 @@ class YAMLSignalStrategy(Strategy):
         return self._submit_native_market_entry(sig, side, qty)
 
     def _flush_deferred_native_entry(
-        self, now_ms: float, ts_event: int, price: float,
+        self, now_ms: float, ts_event: int, price: float, *, quotes_event: bool = False,
     ) -> None:
         deferred = getattr(self, "_deferred_native_entry", None)
         if deferred is None:
+            return
+        is_limit_tif = deferred.get("entry_order") in ("limit_fok", "limit_ioc")
+        # Limit FOK/IOC entries are submitted on the quote tick (the paired quote
+        # before the later trade); market entries keep their existing trade-tick
+        # flush. Never consume the pending record on the wrong event type.
+        if quotes_event != is_limit_tif:
             return
         self._deferred_native_entry = None
         sig = deferred["sig"]
@@ -3669,15 +3789,35 @@ class YAMLSignalStrategy(Strategy):
         if not self._claim_deferred_entry_daily_slot(sig, now_ms):
             _refuse()
             return
-        if self._submit_native_market_entry(
-            sig, deferred["side"], deferred["qty"],
-        ):
+        if is_limit_tif:
+            submitted = self._submit_native_limit_tif_entry(
+                sig, deferred["side"], deferred["qty"],
+                deferred["limit_price"], deferred["entry_order"],
+            )
+        else:
+            submitted = self._submit_native_market_entry(
+                sig, deferred["side"], deferred["qty"],
+            )
+        if submitted:
             logger.info(
                 "[%s] native entry submitted signal=%s price=%.2f ts=%d",
                 sig.strategy_name, sig.type.value, float(sig.price), now_ms,
             )
             return
         _refuse()
+
+    def on_quote_tick(self, tick: Any) -> None:
+        """Flush a deferred taker LIMIT FOK/IOC entry on the paired quote tick."""
+        deferred = getattr(self, "_deferred_native_entry", None)
+        if deferred is None:
+            return
+        if deferred.get("entry_order") not in ("limit_fok", "limit_ioc"):
+            return
+        ts_event = int(tick.ts_event)
+        price = float(tick.bid_price) if getattr(tick, "bid_price", None) is not None else 0.0
+        self._flush_deferred_native_entry(
+            ts_event // 1_000_000, ts_event, price, quotes_event=True,
+        )
 
     def _claim_deferred_entry_daily_slot(self, sig: Signal, now_ms: float) -> bool:
         """Count a deferred intrabar entry in the UTC day in which it is sent.
@@ -3804,6 +3944,76 @@ class YAMLSignalStrategy(Strategy):
             # call again defensively in case the callback path was skipped
             # (e.g. a harness that drives status without dispatching events).
             self._rollback_tentative_native_entry()
+            return False
+        return True
+
+    def _note_limit_tif_entry_killed(self, pending: Any) -> bool:
+        """Count one unfilled limit_fok/limit_ioc entry killed by the venue once."""
+        if not isinstance(pending, dict) or not pending.get("limit_tif"):
+            return False
+        if pending.get("_killed_counted"):
+            return False
+        pending["_killed_counted"] = True
+        self._limit_tif_entry_stats.killed += 1
+        return True
+
+    def _submit_native_limit_tif_entry(
+        self, sig: Signal, side: Any, qty: Any, limit_price: Any, entry_order: str,
+    ) -> bool:
+        """Submit a taker LIMIT FOK/IOC entry (post_only=False) on the quote tick."""
+        from nautilus_trader.model.enums import OrderStatus, TimeInForce
+
+        tif = TimeInForce.FOK if entry_order == "limit_fok" else TimeInForce.IOC
+        pending = self._pending_native_entry
+        try:
+            order = self.order_factory.limit(
+                instrument_id=self._instrument_id,
+                order_side=side,
+                quantity=qty,
+                price=limit_price,
+                post_only=False,
+                time_in_force=tif,
+                tags=["RTB-LEG:entry"],
+            )
+            self._record_submitted_client_order_id(order)
+            self._record_fresh_order_role(order, "entry")
+            self._limit_tif_entry_stats.submitted += 1
+            if YAMLSignalStrategy._s37_active(self) and self._pending_native_entry is not None:
+                _cid_pre = _order_cid_text(getattr(order, "client_order_id", None))
+                if _cid_pre is not None:
+                    self._pending_native_entry["client_order_id"] = _cid_pre
+            self.submit_order(order)
+            self._native_entry_submit_outcome = "submitted"
+        except Exception as exc:
+            if _refusal_should_emit(self, sig.strategy_name, "native_submit_failed"):
+                logger.warning(
+                    "[native][%s] %s entry submit failed (%s: %s); rolling back tentative state",
+                    sig.strategy_name, entry_order, type(exc).__name__, exc,
+                )
+            self._rollback_tentative_native_entry()
+            return False
+
+        _entry_cid = getattr(order, "client_order_id", None)
+        if _entry_cid is not None and self._pending_native_entry is not None:
+            if hasattr(_entry_cid, "value"):
+                _entry_cid = _entry_cid.value
+            self._pending_native_entry["client_order_id"] = str(_entry_cid)
+
+        status = getattr(order, "status", None)
+        if status in (
+            OrderStatus.DENIED,
+            OrderStatus.REJECTED,
+            OrderStatus.CANCELED,
+            OrderStatus.EXPIRED,
+        ):
+            filled_qty = self._native_float(getattr(order, "filled_qty", 0.0))
+            if filled_qty > 0.0:
+                # IOC partial/full fill followed by cancellation of the unfilled
+                # remainder: the confirmed fill owns the position and protection.
+                return True
+            if self._pending_native_entry is pending:
+                self._note_limit_tif_entry_killed(pending)
+                self._rollback_tentative_native_entry()
             return False
         return True
 
@@ -5621,7 +5831,15 @@ class YAMLSignalStrategy(Strategy):
             # FIX R2: read intended_quantity BEFORE nulling _pending_native_entry so
             # _submit_protective_orders can size brackets to the full intended position
             # rather than the (potentially partial) first fill slice.
-            _intended_qty = None if limit_entry else (self._pending_native_entry or {}).get("intended_quantity")
+            _pending_meta = self._pending_native_entry or {}
+            _limit_tif_entry = bool(_pending_meta.get("limit_tif"))
+            _intended_qty = (
+                None if (limit_entry is not None or _limit_tif_entry)
+                else _pending_meta.get("intended_quantity")
+            )
+            if _limit_tif_entry:
+                self._limit_tif_entry_stats.filled += 1
+                self._native_open_trade["limit_tif_entry"] = True
             self._pending_native_entry = None
             # G4: the entry resolved via a genuine FILL — any in-flight
             # defensive cancel race (watchdog fired just before the fill event
@@ -5660,11 +5878,30 @@ class YAMLSignalStrategy(Strategy):
                 self._submit_protective_orders(fill)
         elif limit_entry is not None or self._is_native_entry_partial_fill(fill):
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
-            if limit_entry is None and not self._legacy_post_only_tp(self._current_position):
+            _limit_tif_entry = bool((self._native_open_trade or {}).get("limit_tif_entry"))
+            if (
+                limit_entry is None
+                and not self._legacy_post_only_tp(self._current_position)
+                and not _limit_tif_entry
+            ):
                 self._aggregate_native_entry_fill(fill)
             else:
                 self._aggregate_native_entry_fill(fill, maker=True)
-                self._native_open_trade["_maker_entry_growth"] = True
+                if limit_entry is not None or (
+                    _limit_tif_entry
+                    and getattr(self, "_pending_intrabar_protection", None) is None
+                    and getattr(self, "_pending_intrabar_stop_exit", None) is None
+                ):
+                    self._native_open_trade["_maker_entry_growth"] = True
+                else:
+                    # While an intrabar stop is waiting for venue acceptance,
+                    # keep the pending protection sizing in sync if more fills
+                    # arrive; protection is never sized below the filled qty.
+                    pending_protection = getattr(self, "_pending_intrabar_protection", None)
+                    if isinstance(pending_protection, dict):
+                        pending_protection["intended_qty"] = self._native_float(
+                            self._native_open_trade.get("opening_quantity")
+                        )
                 pos = self._current_position
                 if pos is not None:
                     pos.entry_price = self._native_float(self._native_open_trade["entry_price"])
@@ -7250,6 +7487,7 @@ class YAMLSignalStrategy(Strategy):
                         self._pending_native_entry.get("client_order_id"),
                     )
                     return
+                self._note_limit_tif_entry_killed(self._pending_native_entry)
                 logger.warning(
                     "[native] entry order %s (reason=%s); rolling back tentative state",
                     rejection_type,
