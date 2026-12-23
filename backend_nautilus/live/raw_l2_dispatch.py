@@ -100,16 +100,18 @@ class _DepthDispatchContext:
 
     __slots__ = (
         "skipped_total", "processed", "consecutive_skips", "lagging",
-        "max_skips_before_hold", "_dispatcher",
+        "max_skips_before_hold", "mark_price_ts_ms", "_dispatcher",
     )
 
     def __init__(self, dispatcher: "LiveDepthDispatcher", *, skipped_total: int,
-                 processed: int, consecutive_skips: int, lagging: bool) -> None:
+                 processed: int, consecutive_skips: int, lagging: bool,
+                 mark_price_ts_ms: int | None = None) -> None:
         self._dispatcher = dispatcher
         self.skipped_total = skipped_total
         self.processed = processed
         self.consecutive_skips = consecutive_skips
         self.lagging = lagging
+        self.mark_price_ts_ms = mark_price_ts_ms
         self.max_skips_before_hold = dispatcher._max_skips_before_hold
 
     def is_superseded(self) -> bool:
@@ -149,7 +151,7 @@ class LiveDepthDispatcher:
         self._on_failure = on_failure
         self._max_skips_before_hold = max_skips_before_hold
         self._lock = RLock()
-        self._pending: tuple[Any, float] | None = None
+        self._pending: tuple[Any, float, int | None] | None = None
         self._scheduled = False
         self._closed = False
         self._failure: str | None = None
@@ -159,7 +161,10 @@ class LiveDepthDispatcher:
         self._consecutive_skips = 0
         self._lagging = False
 
-    def submit(self, snapshot: Any, mark_price: float = 0.0) -> bool:
+    def submit(
+        self, snapshot: Any, mark_price: float = 0.0,
+        mark_price_ts_ms: int | None = None,
+    ) -> bool:
         schedule = False
         with self._lock:
             if self._closed:
@@ -169,9 +174,9 @@ class LiveDepthDispatcher:
                 self._consecutive_skips += 1
                 if self._consecutive_skips >= self._max_skips_before_hold:
                     self._lagging = True
-                self._pending = (snapshot, mark_price)
+                self._pending = (snapshot, mark_price, mark_price_ts_ms)
                 return True
-            self._pending = (snapshot, mark_price)
+            self._pending = (snapshot, mark_price, mark_price_ts_ms)
             if not self._scheduled:
                 self._scheduled = True
                 schedule = True
@@ -238,7 +243,7 @@ class LiveDepthDispatcher:
                 if self._pending is None:
                     self._scheduled = False
                     return
-                snapshot, mark_price = self._pending
+                snapshot, mark_price, mark_price_ts_ms = self._pending
                 self._pending = None
                 ctx = _DepthDispatchContext(
                     self,
@@ -246,6 +251,7 @@ class LiveDepthDispatcher:
                     processed=self._processed,
                     consecutive_skips=self._consecutive_skips,
                     lagging=self._lagging,
+                    mark_price_ts_ms=mark_price_ts_ms,
                 )
             try:
                 self._callback(snapshot, mark_price, ctx)
@@ -305,6 +311,7 @@ def create_live_depth_dispatcher(
     def deliver(snapshot: Any, mark_price: float, ctx: _DepthDispatchContext) -> None:
         session.process_snapshot(
             snapshot, mark_price,
+            mark_price_ts_ms=ctx.mark_price_ts_ms,
             lagging=ctx.lagging, superseded=ctx.is_superseded, stats=ctx.stats(),
         )
 

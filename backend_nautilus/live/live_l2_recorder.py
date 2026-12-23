@@ -94,7 +94,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Optional
 
-import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from backend_nautilus.data.depth_data import RawL2Snapshot
 
@@ -126,6 +127,18 @@ _QUEUE_GET_TIMEOUT_S = 0.5
 # the cap, rate-limited warning). A persistent write failure (disk-full,
 # permission error) must never let `_buffer` grow unbounded.
 _MAX_PENDING_FLUSH_ROWS = _QUEUE_MAXSIZE
+# T5e: convert/write the batch in bounded Arrow chunks so the periodic flush
+# never holds the GIL long enough to stall the TradingNode event loop.
+_PARQUET_WRITE_CHUNK_ROWS = 8
+_PARQUET_SCHEMA = pa.schema([
+    ("timestamp", pa.int64()),
+    ("bid_prices", pa.list_(pa.float64())),
+    ("bid_qtys", pa.list_(pa.float64())),
+    ("ask_prices", pa.list_(pa.float64())),
+    ("ask_qtys", pa.list_(pa.float64())),
+    ("gap", pa.bool_()),
+    ("no_data", pa.bool_()),
+])
 _FLUSH_FAILURE_BACKOFF_BASE_S = 1.0
 _FLUSH_FAILURE_BACKOFF_MAX_S = 30.0
 _FLUSH_DROP_WARN_INTERVAL_S = 5.0
@@ -456,7 +469,6 @@ class LiveL2Recorder:
             day_dir = os.path.join(self._capture_dir, date_str)
             os.makedirs(day_dir, exist_ok=True)
 
-            df = pd.DataFrame(date_rows, columns=_COLUMNS).astype(_DTYPES)
             first_ts = date_rows[0]["timestamp"]
             last_ts = date_rows[-1]["timestamp"]
             shard_name = f"{first_ts:013d}-{last_ts:013d}.{time.time_ns()}.parquet"
@@ -472,6 +484,30 @@ class LiveL2Recorder:
                 path = os.path.join(day_dir, shard_name)
 
             tmp_path = path + ".tmp"
-            df.to_parquet(tmp_path, compression="snappy", index=False)
-            os.replace(tmp_path, path)
-            logger.debug("LiveL2Recorder: %d rows -> new shard %s", len(df), path)
+            try:
+                writer = pq.ParquetWriter(
+                    tmp_path, _PARQUET_SCHEMA, compression="snappy",
+                )
+                try:
+                    for start in range(0, len(date_rows), _PARQUET_WRITE_CHUNK_ROWS):
+                        chunk = date_rows[start:start + _PARQUET_WRITE_CHUNK_ROWS]
+                        table = pa.Table.from_pydict(
+                            {
+                                name: [row[name] for row in chunk]
+                                for name in _COLUMNS
+                            },
+                            schema=_PARQUET_SCHEMA,
+                        )
+                        writer.write_table(table)
+                finally:
+                    writer.close()
+                os.replace(tmp_path, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            logger.debug(
+                "LiveL2Recorder: %d rows -> new shard %s", len(date_rows), path,
+            )

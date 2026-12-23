@@ -111,6 +111,13 @@ ACTOR_KEYS: dict[str, tuple[str, ...]] = {
 
 # Stated freshness limit on the exchange-event-time clock.
 DEPTH_STALE_MS = 15_000
+# A bucketed snapshot needs a present and fresh exchange mark price. Recorder
+# semantics: DepthHFRecorder samples one bucketed snapshot per exchange second
+# and stores the latest markPrice@1s value; the live lane keeps the same 10 s
+# markPrice freshness bound used by FreshnessConfig (signals/freshness.py).
+MARK_PRICE_MAX_AGE_MS = 10_000
+# One WARNING when a required feed has not delivered after this delay.
+REQUIRED_FEED_WARN_DELAY_MS = 15_000
 
 
 def required_depth_actors(loaded_strategy: Any) -> tuple[str, ...]:
@@ -280,6 +287,10 @@ class LiveDepthSession:
         self._last_snapshot_ts_ms: int | None = None
         self._last_second: int | None = None
         self._mark_price = 0.0
+        self._mark_price_ts_ms: int | None = None
+        self._mark_block_reason: str | None = None
+        self._feed_missing_since_ms: dict[str, float] = {}
+        self._warned_missing_feeds: set[str] = set()
         self._raw_snapshots = 0
         self._bucketed_snapshots = 0
         self._gap_snapshots = 0
@@ -309,24 +320,218 @@ class LiveDepthSession:
     def attach_dispatcher(self, dispatcher: Any) -> None:
         self._dispatcher = dispatcher
 
-    def _strategy_hold(self) -> None:
-        holder = getattr(self.strategy, "hold_live_depth_keys", None)
+    def _strategy_hold(self, *, only_bucketed: bool = False) -> None:
+        holder = None
+        if only_bucketed:
+            holder = getattr(self.strategy, "hold_live_bucketed_depth_keys", None)
+        if not callable(holder):
+            holder = getattr(self.strategy, "hold_live_depth_keys", None)
         if callable(holder):
             try:
                 holder()
             except Exception:
                 logger.exception("LiveDepthSession: strategy hold failed")
-        holds = getattr(self.strategy, "_on_change_depth_holds", None) or {}
-        self._held_keys = sorted(holds.keys())
+        self._held_keys = self._current_held_keys()
 
-    def _clear_actor_keys(self) -> None:
-        names = (*self.raw_actors.keys(), *self.bucketed_actors.keys())
+    def _clear_actor_keys(self, actor_names: Any = None) -> None:
+        names = (
+            tuple(actor_names)
+            if actor_names is not None
+            else (*self.raw_actors.keys(), *self.bucketed_actors.keys())
+        )
         for name in names:
             for key in ACTOR_KEYS.get(name, ()):
                 if key in ("refreshing_levels", "refreshing_active", "refreshing_side") \
                         and name == "StackingActor" and "RefreshingActor" in self.raw_actors:
                     continue
                 self.registry.set(key, None)
+
+    def _registry_get(self, key: str) -> Any:
+        try:
+            return self.registry.get(key)
+        except Exception:
+            return None
+
+    def _current_held_keys(self) -> list[str]:
+        strategy = self.strategy
+        getter = getattr(strategy, "live_depth_held_keys", None)
+        if callable(getter):
+            try:
+                value = getter()
+                return sorted(str(k) for k in value)
+            except Exception:
+                pass
+        holds = getattr(strategy, "_on_change_depth_holds", None) or {}
+        try:
+            return sorted(str(k) for k in holds.keys())
+        except Exception:
+            return []
+
+    def _depth_key_actors(self) -> dict[str, frozenset[str]]:
+        strategy = self.strategy
+        getter = getattr(strategy, "_on_change_depth_key_actors", None)
+        if callable(getter):
+            try:
+                mapping = getter()
+                if isinstance(mapping, dict):
+                    return {
+                        str(key): frozenset(actors)
+                        for key, actors in mapping.items()
+                    }
+            except Exception:
+                pass
+        mapping: dict[str, set[str]] = {}
+        for name in (*self.raw_actors.keys(), *self.bucketed_actors.keys()):
+            for key in ACTOR_KEYS.get(name, ()):
+                mapping.setdefault(key, set()).add(name)
+        return {key: frozenset(actors) for key, actors in mapping.items()}
+
+    def _bucketed_keys(self) -> set[str]:
+        bucketed_actor_names = set(BUCKETED_DEPTH_ACTOR_NAMES)
+        keys = {
+            key for key, actors in self._depth_key_actors().items()
+            if set(actors) & bucketed_actor_names
+        }
+        for name in self.bucketed_actors:
+            keys.update(ACTOR_KEYS.get(name, ()))
+        return keys
+
+    def _watched_keys_by_strategy(self) -> dict[str, frozenset[str]]:
+        strategy = self.strategy
+        getter = getattr(strategy, "live_depth_watched_keys_by_strategy", None)
+        if not callable(getter):
+            getter = getattr(strategy, "_on_change_strategy_watched_keys_map", None)
+        if callable(getter):
+            try:
+                mapping = getter()
+                if isinstance(mapping, dict):
+                    return {
+                        str(name): frozenset(keys)
+                        for name, keys in mapping.items()
+                    }
+            except Exception:
+                pass
+        keys: set[str] = set()
+        for name in (*self.raw_actors.keys(), *self.bucketed_actors.keys()):
+            keys.update(ACTOR_KEYS.get(name, ()))
+        return {"": frozenset(keys)} if keys else {}
+
+    def _required_keys_by_strategy(self) -> dict[str, frozenset[str]]:
+        strategy = self.strategy
+        getter = getattr(strategy, "live_depth_required_keys_by_strategy", None)
+        if callable(getter):
+            try:
+                mapping = getter()
+                if isinstance(mapping, dict):
+                    return {
+                        str(name): frozenset(keys)
+                        for name, keys in mapping.items()
+                    }
+            except Exception:
+                pass
+        return {}
+
+    def _strategy_reads_bucketed(self, strategy_name: str | None = None) -> bool:
+        watched = self._watched_keys_by_strategy()
+        bucketed = self._bucketed_keys()
+        if not bucketed:
+            return False
+        if strategy_name is not None:
+            return bool(watched.get(strategy_name, frozenset()) & bucketed)
+        if watched:
+            return any(keys & bucketed for keys in watched.values())
+        return bool(self.bucketed_actors)
+
+    def _any_strategy_reads_bucketed(self) -> bool:
+        return self._strategy_reads_bucketed(None)
+
+    def _mark_state_at(self, now_ms: float | None) -> str:
+        try:
+            mark = float(self._mark_price)
+        except (TypeError, ValueError):
+            return "missing"
+        if not math.isfinite(mark) or mark <= 0.0:
+            return "missing"
+        ts = self._mark_price_ts_ms
+        if ts is None or int(ts) <= 0:
+            return "missing"
+        if now_ms is None:
+            return "ok"
+        try:
+            age = float(now_ms) - float(ts)
+        except (TypeError, ValueError):
+            return "missing"
+        if not math.isfinite(age) or age > MARK_PRICE_MAX_AGE_MS:
+            return "stale"
+        return "ok"
+
+    def _required_block_reason(
+        self, now_ms: float | None, strategy_name: str | None = None,
+    ) -> str | None:
+        watched = self._watched_keys_by_strategy()
+        required = self._required_keys_by_strategy()
+        names = sorted(set(watched) | set(required))
+        if strategy_name is not None:
+            names = [strategy_name]
+        bucketed = self._bucketed_keys()
+        held = set(self._current_held_keys())
+        mark_state = self._mark_state_at(now_ms)
+        for name in names:
+            wkeys = watched.get(name, frozenset())
+            if mark_state != "ok" and self._strategy_reads_bucketed(name):
+                return f"mark_price_{mark_state}"
+            if held & wkeys:
+                return "depth_hold"
+            for key in sorted(required.get(name, frozenset())):
+                if self._registry_get(key) is None:
+                    if key in bucketed and mark_state != "ok":
+                        return f"mark_price_{mark_state}"
+                    return f"{key}_missing"
+        if not names and bucketed and self._any_strategy_reads_bucketed() and mark_state != "ok":
+            return f"mark_price_{mark_state}"
+        return None
+
+    def _required_feed_names(self) -> tuple[str, ...]:
+        feeds: list[str] = []
+        if self._any_strategy_reads_bucketed():
+            feeds.append("mark_price")
+        if self.raw_actors or self.bucketed_actors or self._watched_keys_by_strategy():
+            feeds.append("depth")
+        return tuple(feeds)
+
+    def _maybe_warn_required_feeds(self, now_ms: float | None) -> None:
+        if now_ms is None:
+            return
+        try:
+            now = float(now_ms)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(now):
+            return
+        with self._lock:
+            for feed in self._required_feed_names():
+                if feed == "mark_price":
+                    available = self._mark_state_at(now) == "ok"
+                else:
+                    available = self._last_snapshot_ts_ms is not None
+                if available:
+                    self._feed_missing_since_ms.pop(feed, None)
+                    self._warned_missing_feeds.discard(feed)
+                    continue
+                since = self._feed_missing_since_ms.get(feed)
+                if since is None or now < since:
+                    self._feed_missing_since_ms[feed] = now
+                    continue
+                if (
+                    now - since >= REQUIRED_FEED_WARN_DELAY_MS
+                    and feed not in self._warned_missing_feeds
+                ):
+                    self._warned_missing_feeds.add(feed)
+                    logger.warning(
+                        "Live depth: required feed '%s' has not delivered for "
+                        "%.0fs — entries depending on it stay blocked",
+                        feed, REQUIRED_FEED_WARN_DELAY_MS / 1000.0,
+                    )
 
     def _block(self, reason: str, *, clear_keys: bool, state: str | None = None) -> None:
         with self._lock:
@@ -361,9 +566,10 @@ class LiveDepthSession:
                 # Unknown status is retained for visibility, never clears a hold.
                 self._dispatcher_stats["last_feed_detail"] = f"{kind}: {detail}"
 
-    def entry_block_reason(self, now_ms: float) -> str | None:
+    def entry_block_reason(self, now_ms: float, strategy_name: str | None = None) -> str | None:
         """Entry guard on the exchange-event-time clock (owner loop)."""
         with self._lock:
+            self._maybe_warn_required_feeds(now_ms)
             if self._block_reason is not None:
                 return self._block_reason
             if self._last_valid_ts_ms is None:
@@ -379,7 +585,7 @@ class LiveDepthSession:
                     return "depth_stale"
             except (TypeError, ValueError):
                 return "depth_stale"
-            return None
+            return self._required_block_reason(now_ms, strategy_name)
 
     # ── snapshot processing (owner loop only) ────────────────────────────────
 
@@ -388,21 +594,34 @@ class LiveDepthSession:
         raw_snapshot: Any,
         mark_price: float = 0.0,
         *,
+        mark_price_ts_ms: int | None = None,
         lagging: bool = False,
         superseded: Any = None,
         stats: Mapping[str, Any] | None = None,
     ) -> None:
         if not isinstance(raw_snapshot, RawL2Snapshot):
             return
+        ts_ms = int(raw_snapshot.ts_event // 1_000_000)
+        try:
+            mark = float(mark_price)
+        except (TypeError, ValueError):
+            mark = 0.0
         with self._lock:
             self._raw_snapshots += 1
-            self._last_snapshot_ts_ms = int(raw_snapshot.ts_event // 1_000_000)
-            try:
-                mark = float(mark_price)
-                if math.isfinite(mark) and mark >= 0.0:
-                    self._mark_price = mark
-            except (TypeError, ValueError):
-                pass
+            self._last_snapshot_ts_ms = ts_ms
+            if math.isfinite(mark) and mark > 0.0:
+                self._mark_price = mark
+                if mark_price_ts_ms is None:
+                    self._mark_price_ts_ms = ts_ms
+                else:
+                    try:
+                        mark_ts = int(mark_price_ts_ms)
+                    except (TypeError, ValueError):
+                        mark_ts = 0
+                    self._mark_price_ts_ms = mark_ts if mark_ts > 0 else None
+            else:
+                self._mark_price = 0.0
+                self._mark_price_ts_ms = None
             if stats is not None:
                 self._dispatcher_stats = dict(stats)
                 self._report_lag(dict(stats))
@@ -418,6 +637,7 @@ class LiveDepthSession:
                 self._invalid = True
                 self._state = flag
                 self._last_second = None
+                self._mark_block_reason = None
                 self._recovery_checkpoint = depth_publication_checkpoint(self.registry)
             self._strategy_hold()
             for actor in self.raw_actors.values():
@@ -427,19 +647,33 @@ class LiveDepthSession:
                 self._clear_actor_keys()
                 self._strategy_hold()
             self._deliver_strategy(raw_snapshot)
+            self._maybe_warn_required_feeds(ts_ms)
             return
 
-        ts_ms = int(raw_snapshot.ts_event // 1_000_000)
         second = ts_ms // 1000
         with self._lock:
-            recovery = self._invalid or self._block_reason is not None
-            emit_bucketed = recovery or self._last_second != second
+            mark_state = self._mark_state_at(ts_ms)
+            mark_reason = None if mark_state == "ok" else f"mark_price_{mark_state}"
+            mark_needed = self._any_strategy_reads_bucketed()
+            mark_blocked = bool(mark_needed and mark_reason)
+            was_mark_blocked = self._mark_block_reason is not None
+            recovery = self._invalid or self._block_reason is not None or was_mark_blocked
+            emit_bucketed = (
+                (recovery or self._last_second != second)
+                and not mark_blocked
+                and bool(self.bucketed_actors)
+            )
+            self._mark_block_reason = mark_reason if mark_blocked else None
             self._feed_state = "connected"
             self._last_flag = None
         bucketed = None
         for actor in self.raw_actors.values():
             actor.on_data(raw_snapshot)
-        if emit_bucketed:
+        if mark_blocked:
+            with self._lock:
+                self._clear_actor_keys(self.bucketed_actors.keys())
+            self._strategy_hold(only_bucketed=True)
+        elif emit_bucketed:
             bucketed = bucket_live_book(raw_snapshot, self._mark_price, self.instrument_id)
             for actor in self.bucketed_actors.values():
                 actor.on_data(bucketed)
@@ -453,7 +687,7 @@ class LiveDepthSession:
         publication_pending = False
         with self._lock:
             checkpoint = self._recovery_checkpoint
-            if checkpoint is not None:
+            if checkpoint is not None and not mark_blocked:
                 sequences = depth_actor_publication_sequences(self.registry)
                 actor_names = (*self.raw_actors.keys(), *self.bucketed_actors.keys())
                 publication_pending = any(
@@ -476,8 +710,6 @@ class LiveDepthSession:
                 self._dispatcher_stats = dict(stats)
                 self._report_lag(dict(stats))
 
-        # A snapshot superseded by a newer pending book, or processing beyond
-        # the stated lag limit, updates actor state but holds the decision.
         hold_decision = bool(lagging)
         if callable(superseded):
             try:
@@ -490,15 +722,14 @@ class LiveDepthSession:
                 self._invalid = True
                 self._state = "lag"
             self._strategy_hold()
+            self._maybe_warn_required_feeds(ts_ms)
             return
 
         if publication_pending:
-            # Let on_change update remembered values/holds for the actors that
-            # did publish; the guard still blocks any decision until all have
-            # published from a valid book.
             self._deliver_strategy(raw_snapshot)
             if bucketed is not None:
                 self._deliver_strategy(bucketed)
+            self._maybe_warn_required_feeds(ts_ms)
             return
 
         with self._lock:
@@ -509,6 +740,7 @@ class LiveDepthSession:
         self._deliver_strategy(raw_snapshot)
         if bucketed is not None:
             self._deliver_strategy(bucketed)
+        self._maybe_warn_required_feeds(ts_ms)
 
     def _report_lag(self, stats: dict[str, Any]) -> None:
         skipped = int(stats.get("skipped_total", 0) or 0)
@@ -544,6 +776,7 @@ class LiveDepthSession:
 
     def status(self, now_ms: float | None = None) -> dict[str, Any]:
         with self._lock:
+            self._maybe_warn_required_feeds(now_ms)
             last_valid = self._last_valid_ts_ms
             stale = False
             if now_ms is not None and last_valid is not None:
@@ -554,26 +787,43 @@ class LiveDepthSession:
             state = self._state
             if state == "ok" and stale:
                 state = "stale"
+            required_reason = self._required_block_reason(now_ms)
+            reason = self._block_reason or ("depth_stale" if stale else required_reason)
+            if reason is None and required_reason is not None:
+                reason = required_reason
+            if state == "ok" and reason is not None:
+                state = reason
             book_valid = bool(
                 not self._invalid
                 and self._block_reason is None
                 and last_valid is not None
                 and not stale
+                and required_reason is None
             )
+            held_keys = self._current_held_keys()
+            self._held_keys = held_keys
+            required_keys = sorted({
+                key
+                for keys in self._required_keys_by_strategy().values()
+                for key in keys
+            })
             out = {
                 "state": state,
-                "entry_block_reason": self._block_reason or ("depth_stale" if stale else None),
+                "entry_block_reason": reason,
                 "book_valid": book_valid,
                 "feed_state": self._feed_state,
                 "last_flag": self._last_flag,
                 "last_snapshot_ts_ms": self._last_snapshot_ts_ms,
                 "last_valid_ts_ms": last_valid,
                 "mark_price": self._mark_price,
+                "mark_price_ts_ms": self._mark_price_ts_ms,
+                "mark_price_state": self._mark_state_at(now_ms),
+                "required_keys": required_keys,
                 "raw_snapshots": self._raw_snapshots,
                 "bucketed_snapshots": self._bucketed_snapshots,
                 "gap_snapshots": self._gap_snapshots,
                 "recovery_events": self._recovery_events,
-                "held_keys": list(self._held_keys),
+                "held_keys": held_keys,
                 "raw_actors": list(self.raw_actors),
                 "bucketed_actors": list(self.bucketed_actors),
                 "stale": stale,

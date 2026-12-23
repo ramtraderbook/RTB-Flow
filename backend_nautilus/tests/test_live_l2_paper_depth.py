@@ -514,7 +514,7 @@ def test_session_holds_depth_decision_on_lag_or_superseded_book():
     assert session.entry_block_reason(BASE_MS + 3_000) is None
 
 
-def _live_depth_entry_strategy(tmp_path, name, *, key="layering_signal", value="BULLISH", operator="=="):
+def _live_depth_entry_strategy(tmp_path, name, *, key="layering_signal", value="BULLISH", operator="==", extra_required=()):
     from backend_nautilus.backtest.config import BacktestConfig
     from backend_nautilus.live.live_depth import attach_live_depth_session
     from backend_nautilus.signals.models import SignalCondition
@@ -526,7 +526,7 @@ def _live_depth_entry_strategy(tmp_path, name, *, key="layering_signal", value="
     required = [{
         "module": "depth", "indicator": key, "operator": operator, "value": value,
         "description": "depth probe",
-    }]
+    }, *list(extra_required)]
     strat = _make_wired_strategy(
         tmp_path, name,
         evaluation={"mode": "on_change"},
@@ -923,3 +923,186 @@ def test_live_feed_tracks_mark_price_from_public_stream():
     )
     snap = bucket_live_book(raw, feed.mark_price, raw.instrument_id)
     assert snap.mark_price == pytest.approx(70123.45)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T5e — mark price presence/freshness, honest status, required-feed warning
+# and S11 guard summary naming depth blocks
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_missing_mark_price_blocks_bucketed_strategy_but_raw_only_keeps_working(tmp_path):
+    from backend_nautilus.live.live_depth import MARK_PRICE_MAX_AGE_MS
+
+    # Bucketed strategy: no mark price -> no bucketed product, held/None key.
+    strat, session, submitted, instrument = _live_depth_entry_strategy(
+        tmp_path, "mark_missing_bucket_probe", key="dom_mid_price", operator=">", value=0,
+    )
+    registry = strat._config.registry
+    session.bucketed_actors["DepthSnapshotActor"] = _DepthStateActor(
+        registry, {"dom_mid_price": 70_000.0}, name="DepthSnapshotActor",
+    )
+    registry.set("dom_mid_price", 69_999.0)
+    session.process_snapshot(
+        _raw(instrument.id, 1_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 0.0,
+    )
+    assert registry.get("dom_mid_price") is None
+    assert session.entry_block_reason(BASE_MS + 1_000) == "mark_price_missing"
+    status = session.status(BASE_MS + 1_000)
+    assert status["state"] != "ok"
+    assert status["entry_block_reason"] == "mark_price_missing"
+    assert "dom_mid_price" in status["held_keys"]
+
+    # Stale mark price (older than the stated maximum age) blocks the same way.
+    session.process_snapshot(
+        _raw(instrument.id, 2_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]),
+        70_000.0, mark_price_ts_ms=BASE_MS + 2_000 - MARK_PRICE_MAX_AGE_MS - 1,
+    )
+    assert session.entry_block_reason(BASE_MS + 2_000) == "mark_price_stale"
+    assert session.status(BASE_MS + 2_000)["state"] != "ok"
+    assert registry.get("dom_mid_price") is None
+
+    # At the age boundary the mark price is still fresh -> bucket resumes.
+    session.process_snapshot(
+        _raw(instrument.id, 3_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]),
+        70_000.0, mark_price_ts_ms=BASE_MS + 3_000 - MARK_PRICE_MAX_AGE_MS,
+    )
+    assert registry.get("dom_mid_price") == 70_000.0
+    assert session.status(BASE_MS + 3_000)["state"] == "ok"
+
+    # Raw-only strategy is never blocked by a missing mark price.
+    raw_strat, raw_session, _raw_submitted, raw_instrument = _live_depth_entry_strategy(
+        tmp_path, "mark_missing_raw_only_probe", key="layering_signal",
+        operator="==", value="BULLISH",
+    )
+    raw_registry = raw_strat._config.registry
+    raw_session.raw_actors["LayeringActor"] = _DepthStateActor(
+        raw_registry, {"layering_signal": "BULLISH"}, name="LayeringActor",
+    )
+    raw_session.bucketed_actors.clear()
+    raw_session.process_snapshot(
+        _raw(raw_instrument.id, 1_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 0.0,
+    )
+    assert raw_registry.get("layering_signal") == "BULLISH"
+    assert raw_session.entry_block_reason(BASE_MS + 1_000) is None
+    raw_status = raw_session.status(BASE_MS + 1_000)
+    assert raw_status["state"] == "ok"
+    assert raw_status["entry_block_reason"] is None
+
+
+def test_status_names_missing_required_depth_key(tmp_path):
+    strat, session, submitted, instrument = _live_depth_entry_strategy(
+        tmp_path, "required_key_none_probe", key="layering_signal",
+        operator="==", value="BULLISH",
+    )
+    registry = strat._config.registry
+    session.raw_actors["LayeringActor"] = _DepthStateActor(
+        registry, {"layering_signal": "BULLISH"}, name="LayeringActor",
+    )
+    session.process_snapshot(
+        _raw(instrument.id, 1_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 0.0,
+    )
+    assert session.status(BASE_MS + 1_000)["state"] == "ok"
+    registry.set("layering_signal", None)
+    status = session.status(BASE_MS + 1_100)
+    assert status["state"] != "ok"
+    assert status["entry_block_reason"] is not None
+    assert "layering_signal" in status["entry_block_reason"]
+
+
+def test_missing_required_mark_feed_warns_once_after_15s(tmp_path, caplog):
+    import logging
+
+    strat, session, submitted, instrument = _live_depth_entry_strategy(
+        tmp_path, "required_feed_warning_probe", key="dom_mid_price",
+        operator=">", value=0,
+    )
+    registry = strat._config.registry
+    session.bucketed_actors["DepthSnapshotActor"] = _DepthStateActor(
+        registry, {"dom_mid_price": 70_000.0}, name="DepthSnapshotActor",
+    )
+    session.process_snapshot(
+        _raw(instrument.id, 1_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 0.0,
+    )
+    with caplog.at_level(logging.WARNING, logger="live.depth"):
+        session.status(BASE_MS + 1_000)
+        assert not [r for r in caplog.records if r.name == "live.depth"]
+        session.status(BASE_MS + 16_000)
+        for extra_minute in (60_000, 120_000, 180_000):
+            session.status(BASE_MS + 16_000 + extra_minute)
+    warnings = [
+        r.getMessage() for r in caplog.records
+        if r.name == "live.depth" and r.levelno >= logging.WARNING
+        and "required feed" in r.getMessage().lower()
+    ]
+    assert len(warnings) == 1, warnings
+    assert "mark_price" in warnings[0]
+    assert "15" in warnings[0]
+
+
+def test_missing_required_depth_feed_warns_once_after_15s(tmp_path, caplog):
+    import logging
+
+    strat, session, submitted, instrument = _live_depth_entry_strategy(
+        tmp_path, "required_depth_feed_warning_probe", key="layering_signal",
+        operator="==", value="BULLISH",
+    )
+    with caplog.at_level(logging.WARNING, logger="live.depth"):
+        session.status(BASE_MS)
+        session.status(BASE_MS + 16_000)
+        session.status(BASE_MS + 76_000)
+        session.status(BASE_MS + 136_000)
+    warnings = [
+        r.getMessage() for r in caplog.records
+        if r.name == "live.depth" and r.levelno >= logging.WARNING
+        and "required feed" in r.getMessage().lower()
+    ]
+    assert len(warnings) == 1, warnings
+    assert "depth" in warnings[0]
+    assert "15" in warnings[0]
+
+
+def test_s11_guard_summary_names_depth_block_for_on_change(tmp_path, monkeypatch):
+    import backend_nautilus.signals.yaml_signal_strategy as yss
+
+    strat, session, submitted, instrument = _live_depth_entry_strategy(
+        tmp_path, "s11_depth_guard_probe", key="dom_mid_price", operator=">", value=0,
+        extra_required=[{
+            "module": "depth", "indicator": "layering_signal",
+            "operator": "!=", "value": "NONE", "description": "raw layering",
+        }],
+    )
+    registry = strat._config.registry
+    raw_actor = _DepthStateActor(
+        registry, {"layering_signal": "BULLISH"}, name="LayeringActor",
+    )
+    session.raw_actors["LayeringActor"] = raw_actor
+    session.bucketed_actors["DepthSnapshotActor"] = _DepthStateActor(
+        registry, {"dom_mid_price": 70_000.0}, name="DepthSnapshotActor",
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        yss.logger, "warning",
+        lambda msg, *args, **kw: warnings.append(msg % args if args else str(msg)),
+    )
+    strat._last_trade_price = 50_000.0
+    strat._last_trade_ts_ns = (BASE_MS + 500) * 1_000_000
+    session.process_snapshot(
+        _raw(instrument.id, 1_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 0.0,
+    )
+    raw_actor.keys_values["layering_signal"] = "BEARISH"
+    session.process_snapshot(
+        _raw(instrument.id, 62_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 0.0,
+    )
+    meta = strat.evaluation_result_metadata()
+    assert meta.get("entry_evaluations_allowed", 0) == 0
+    blocked = meta.get("entry_evaluations_blocked_by_guard", {})
+    assert blocked, meta
+    assert any(
+        key in blocked
+        for key in ("mark_price_missing", "mark_price_stale", "depth_hold")
+    ), blocked
+    assert warnings, "all-blocked guard warning must be emitted"
+    assert any(
+        token in warnings[0]
+        for token in ("mark_price_missing", "mark_price_stale", "depth_hold")
+    ), warnings[0]

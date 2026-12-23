@@ -70,12 +70,25 @@ from backend_nautilus.data.depth_data import RawL2Snapshot
 
 logger = logging.getLogger(__name__)
 
-DIFF_STREAM_URL_TEMPLATE = "wss://fstream.binance.com/ws/{symbol}@depth@100ms"
-COMBINED_STREAM_URL_TEMPLATE = (
-    "wss://fstream.binance.com/stream?streams="
-    "{symbol}@depth@100ms/{symbol}@markPrice@1s"
+PUBLIC_WS_BASE = "wss://fstream.binance.com/public"
+MARKET_WS_BASE = "wss://fstream.binance.com/market"
+# Binance USD-M splits high-frequency public streams (/public: depth) from
+# regular market streams (/market: markPrice/aggTrade/forceOrder). An unrouted
+# or /public markPrice request silently delivers no markPriceUpdate frames.
+DIFF_STREAM_URL_TEMPLATE = (
+    PUBLIC_WS_BASE + "/stream?streams={symbol}@depth@100ms"
 )
 SNAPSHOT_URL_TEMPLATE = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol_upper}&limit=1000"
+
+
+def depth_stream_url(symbol: str, base: str | None = None) -> str:
+    resolved = (base or PUBLIC_WS_BASE).rstrip("/")
+    return f"{resolved}/stream?streams={symbol.lower()}@depth@100ms"
+
+
+def mark_price_stream_url(symbol: str, base: str | None = None) -> str:
+    resolved = (base or MARKET_WS_BASE).rstrip("/")
+    return f"{resolved}/stream?streams={symbol.lower()}@markPrice@1s"
 
 # Wall-clock I/O-scheduling constants ONLY (connection retry backoff /
 # pre-sync buffer diagnostics) — never used to timestamp a `RawL2Snapshot`
@@ -345,6 +358,8 @@ class LiveL2FeedThread(threading.Thread):
         symbol: str = "btcusdt",
         testnet: bool = False,
         on_status: Optional[Callable[[str, str], None]] = None,
+        public_ws_base: str | None = None,
+        market_ws_base: str | None = None,
     ) -> None:
         super().__init__(daemon=True, name="LiveL2Feed")
         self._instrument_id = instrument_id
@@ -353,6 +368,8 @@ class LiveL2FeedThread(threading.Thread):
         self._mark_price: float = 0.0
         self._mark_price_ts_ms: int = -1
         self._symbol = symbol.lower()
+        self._public_ws_base = (public_ws_base or PUBLIC_WS_BASE).rstrip("/")
+        self._market_ws_base = (market_ws_base or MARKET_WS_BASE).rstrip("/")
         # Futures depth WS/REST are read-only public market data — same
         # rationale `_OIPollerThread` documents (G17) for always hitting
         # mainnet fapi regardless of the `--testnet` data lane: no account
@@ -364,11 +381,17 @@ class LiveL2FeedThread(threading.Thread):
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.l2_feed")
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._tasks: set[asyncio.Task] = set()
         self._last_buffer_drop_warn_wall: float = 0.0
 
     @property
     def mark_price(self) -> float:
         return float(self._mark_price)
+
+    @property
+    def mark_price_ts_ms(self) -> int:
+        """Exchange event time (ms) of the latest markPriceUpdate, or -1."""
+        return int(self._mark_price_ts_ms)
 
     def _notify_status(self, kind: str, detail: str = "") -> None:
         callback = self._on_status
@@ -390,8 +413,12 @@ class LiveL2FeedThread(threading.Thread):
         self._stop_event.set()
         loop = self._loop
         if loop is not None and loop.is_running():
+            def _cancel_tasks() -> None:
+                for task in list(self._tasks):
+                    task.cancel()
+
             try:
-                loop.call_soon_threadsafe(loop.stop)
+                loop.call_soon_threadsafe(_cancel_tasks)
             except RuntimeError:
                 pass
 
@@ -419,6 +446,8 @@ class LiveL2FeedThread(threading.Thread):
                 pass
 
     async def _main(self) -> None:
+        if self._stop_event.is_set():
+            return
         try:
             import websockets
         except ImportError:
@@ -429,7 +458,35 @@ class LiveL2FeedThread(threading.Thread):
             )
             return
 
-        diff_url = COMBINED_STREAM_URL_TEMPLATE.format(symbol=self._symbol)
+        depth_url = depth_stream_url(self._symbol, self._public_ws_base)
+        mark_url = mark_price_stream_url(self._symbol, self._market_ws_base)
+        # Two independent routed connections: depth (/public) and markPrice
+        # (/market). A stall or reconnect in one must not interrupt the other.
+        depth_task = asyncio.create_task(
+            self._depth_loop(websockets, depth_url), name="live-l2-depth",
+        )
+        mark_task = asyncio.create_task(
+            self._mark_loop(websockets, mark_url), name="live-l2-mark",
+        )
+        self._tasks = {depth_task, mark_task}
+        try:
+            done, _ = await asyncio.wait(
+                {depth_task, mark_task}, return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                if not task.cancelled():
+                    task.result()
+        except asyncio.CancelledError:
+            if not self._stop_event.is_set():
+                raise
+        finally:
+            for task in (depth_task, mark_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(depth_task, mark_task, return_exceptions=True)
+            self._tasks = set()
+
+    async def _depth_loop(self, websockets_module: Any, diff_url: str) -> None:
         reconnect_attempt = 0
         while not self._stop_event.is_set():
             # JD round2 fix W1: capture the session start so a disconnect
@@ -438,7 +495,7 @@ class LiveL2FeedThread(threading.Thread):
             # unrelated blips left behind.
             session_start = _monotonic_now()
             try:
-                await self._run_session(websockets, diff_url)
+                await self._run_session(websockets_module, diff_url)
                 # Clean return (stop requested, or the remote closed the
                 # session without raising) — not a failure, reset backoff.
                 reconnect_attempt = 0
@@ -446,9 +503,6 @@ class LiveL2FeedThread(threading.Thread):
                 self._notify_status("disconnected", f"{type(exc).__name__}: {exc}")
                 session_duration = _monotonic_now() - session_start
                 if session_duration >= RECONNECT_HEALTHY_SESSION_S:
-                    # The session ran long enough to count as healthy —
-                    # this blip is isolated, not a continuation of an
-                    # earlier reconnect storm. Back off from a low base.
                     reconnect_attempt = 0
                 reconnect_attempt += 1
                 delay = _backoff_delay_s(
@@ -461,8 +515,6 @@ class LiveL2FeedThread(threading.Thread):
                 self._reconstructor.reset()
                 if self._stop_event.is_set():
                     return
-                # Wall-clock retry backoff — I/O scheduling only, never the
-                # data path (see module docstring).
                 await asyncio.sleep(delay)
                 continue
             if not self._stop_event.is_set():
@@ -470,9 +522,49 @@ class LiveL2FeedThread(threading.Thread):
             self._reconstructor.reset()
             if self._stop_event.is_set():
                 return
-            # Clean disconnect (remote closed normally) — brief fixed pause,
-            # not a failure, so no exponential growth here.
             await asyncio.sleep(RECONNECT_DELAY_BASE_S)
+
+    async def _mark_loop(self, websockets_module: Any, mark_url: str) -> None:
+        reconnect_attempt = 0
+        loop = asyncio.get_running_loop()
+        while not self._stop_event.is_set():
+            session_start = loop.time()
+            try:
+                await self._run_mark_session(websockets_module, mark_url)
+                reconnect_attempt = 0
+            except Exception as exc:
+                session_duration = loop.time() - session_start
+                if session_duration >= RECONNECT_HEALTHY_SESSION_S:
+                    reconnect_attempt = 0
+                reconnect_attempt += 1
+                delay = _backoff_delay_s(
+                    reconnect_attempt - 1, RECONNECT_DELAY_BASE_S, RECONNECT_DELAY_MAX_S,
+                )
+                self._log.warning(
+                    "LiveL2FeedThread markPrice session error (%s) — reconnecting in %.1fs (attempt %d)",
+                    exc, delay, reconnect_attempt,
+                )
+                if self._stop_event.is_set():
+                    return
+                await asyncio.sleep(delay)
+                continue
+            if not self._stop_event.is_set():
+                self._log.warning("LiveL2FeedThread markPrice stream closed — reconnecting")
+            if self._stop_event.is_set():
+                return
+            await asyncio.sleep(RECONNECT_DELAY_BASE_S)
+
+    async def _run_mark_session(self, websockets_module: Any, mark_url: str) -> None:
+        async with websockets_module.connect(
+            mark_url, ping_interval=20, ping_timeout=20,
+        ) as ws:
+            self._log.info("LiveL2FeedThread markPrice connected: %s", mark_url)
+            async for raw in ws:
+                if self._stop_event.is_set():
+                    return
+                mark = _parse_mark_price_message(raw)
+                if mark is not None:
+                    self._apply_mark_price_message(mark)
 
     async def _run_session(self, websockets_module: Any, diff_url: str) -> None:
         # JD round1 fix #6: bounded pre-sync buffer — deque(maxlen=...)

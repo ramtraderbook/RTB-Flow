@@ -1348,3 +1348,66 @@ def test_live_stop_rejection_2021_closes_immediately_when_trade_passed_stop(tmp_
     assert len(submitted) == 1
     assert submitted[0][0] == "stop_loss"
     assert strat._pending_intrabar_stop_exit is None
+
+
+def test_intrabar_hold_lines_not_logged_info_while_bar_close_keeps_logging(tmp_path):
+    """T5e addendum: trigger_evaluator logs one INFO signal=HOLD line per
+    evaluation; in intrabar modes the strategy suppresses that per-evaluation
+    line, while bar_close keeps it exactly as before."""
+    import logging
+    from backend_nautilus.signals import trigger_evaluator as te_mod
+    from backend_nautilus.tests.test_on_change_evaluation import (
+        _make_trade_tick, _valid_context, _make_wired_strategy as _oc_wired,
+    )
+
+    logger = te_mod.logger
+    old_level = logger.level
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = _Capture()
+    handler.setLevel(logging.DEBUG)
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        # on_change live evaluation -> HOLD must not emit the INFO line.
+        on_change = _oc_wired(
+            tmp_path, "hold_log_on_change_probe",
+            evaluation={"mode": "on_change"},
+            extra={"macro_entry_gate_enabled": False},
+        )
+        on_change._config.live_mode = True
+        on_change._trigger_evaluator._backtest_mode = False
+        on_change._context = _valid_context(_BASE_MS + 1_000)
+        on_change._bridge._adapter.set("ohlcv_close", 50_000.0)
+        on_change._bridge._adapter.set("watched_key", 0)
+        on_change._evaluate(_BASE_MS + 1_000, price_override=50_000.0)
+        assert not [
+            r for r in records
+            if r.levelno == logging.INFO and "signal=HOLD" in r.getMessage()
+        ], [r.getMessage() for r in records]
+        assert not any(r.levelno >= logging.WARNING for r in records)
+
+        # bar_close keeps the existing INFO HOLD line.
+        records.clear()
+        bar_close = _oc_wired(
+            tmp_path, "hold_log_bar_close_probe",
+            evaluation={"mode": "bar_close"},
+            extra={"macro_entry_gate_enabled": False},
+        )
+        bar_close._config.live_mode = True
+        bar_close._trigger_evaluator._backtest_mode = False
+        bar_close._context = _valid_context(_BASE_MS + 1_000)
+        bar_close._bridge._adapter.set("ohlcv_close", 50_000.0)
+        bar_close._bridge._adapter.set("watched_key", 0)
+        bar_close._evaluate(_BASE_MS + 1_000)
+        assert [
+            r for r in records
+            if r.levelno == logging.INFO and "signal=HOLD" in r.getMessage()
+        ], [r.getMessage() for r in records]
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)

@@ -205,8 +205,11 @@ Cribado file is edited by this feed.
 ### One live book, two products
 
 The paper session consumes the public book stream (`@depth@100ms` plus
-`@markPrice@1s`) via `LiveL2FeedThread` and its REST seed. On the node's owning
-event loop, `LiveDepthSession` delivers:
+`@markPrice@1s`) via `LiveL2FeedThread` and its REST seed. The two WS streams
+use Binance's routed endpoints on separate connections with independent
+reconnect: depth on `wss://fstream.binance.com/public`, markPrice on
+`wss://fstream.binance.com/market`. On the node's owning event loop,
+`LiveDepthSession` delivers:
 
 1. the raw `RawL2Snapshot` at the 100 ms cadence to each required raw actor
    (`Layering`, `Pulling`, `Spoofing`, `Flipping`, `LTHT`,
@@ -216,7 +219,13 @@ event loop, `LiveDepthSession` delivers:
    `$100` bucketing (`floor(price/100)*100`), shared bid/ask bucket population,
    descending/ascending order, top-20 real buckets with zero-padding removed, and
    the latest exchange mark price, for `DepthSnapshotActor`, `WallActor`,
-   `StackingActor` and `ExhaustionActor`.
+   `StackingActor` and `ExhaustionActor`. A bucketed snapshot requires a present
+   finite positive mark price whose exchange timestamp is at most **10 s** older
+   than the snapshot timestamp (markPrice@1s recorded alongside the recorder's
+   1 s snapshot; 10 s is the stated markPrice freshness limit). Missing or stale
+   mark price suppresses the bucketed product, clears/holds only bucketed keys
+   and blocks only strategies reading bucketed keys; raw actors and raw-only
+   strategies keep working.
 
 All actors for the snapshot run first, then the strategy's `on_data` runs on the
 same loop. No actor or strategy is called from the producer thread. A
@@ -241,8 +250,17 @@ the hold and compares against the pre-gap remembered values, so a change across
 the gap evaluates once and values cleared during the gap never count as a
 change. The state is exposed in the session snapshot and API session listing
 under `depth_feed` (`state`, `entry_block_reason`, `book_valid`, `feed_state`,
-`last_valid_ts_ms`, `mark_price`, `raw_snapshots`, `bucketed_snapshots`,
-`skipped_total`, `lagging`, `held_keys`, actor lists).
+`last_valid_ts_ms`, `mark_price`, `mark_price_ts_ms`, `mark_price_state`,
+`required_keys`, `raw_snapshots`, `bucketed_snapshots`, `skipped_total`,
+`lagging`, `held_keys`, actor lists). Whenever a strategy-required key is held
+or `None`, or an entry is blocked by depth, `state` is not `ok` and
+`entry_block_reason` names it (for example `mark_price_missing`,
+`mark_price_stale`, or `<key>_missing`); one WARNING names a required feed that
+has not delivered after 15 s and is not repeated each minute. The session
+snapshot also carries `loop_lag` (`max_ms`, `p99_ms`, `samples` from a cheap
+100 ms owner-loop probe). Periodic side-car capture (`LiveL2Recorder`) writes
+parquet in bounded Arrow chunks so no flush holds the loop more than about
+50 ms.
 
 Processing uses a bounded newest-book coalescing dispatcher: at most one
 pending payload is retained; newer snapshots replace it and increment

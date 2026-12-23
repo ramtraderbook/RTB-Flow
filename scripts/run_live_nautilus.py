@@ -3207,11 +3207,13 @@ class _PublisherThread(threading.Thread):
         instrument_id: Optional[Any] = None,
         signing_key: Optional[tuple[str, bytes]] = None,
         market_data_getter: Optional[Any] = None,
+        loop_lag_monitor: Optional[Any] = None,
     ) -> None:
         super().__init__(daemon=True, name="LivePublisher")
         from backend_nautilus.native.engine_provenance import engine_provenance
         self._indicator_engine = engine_provenance()
         self._market_data_getter = market_data_getter
+        self._loop_lag_monitor = loop_lag_monitor
         self._strategy = strategy
         self._registry = registry
         self._args = args
@@ -3895,9 +3897,18 @@ class _PublisherThread(threading.Thread):
             entry_metadata.setdefault("entry_order", "market")
             entry_metadata.setdefault("entries_killed", 0)
 
+        loop_lag_stats: Optional[dict] = None
+        monitor = getattr(self, "_loop_lag_monitor", None)
+        stats_getter = getattr(monitor, "stats", None)
+        if callable(stats_getter):
+            try:
+                loop_lag_stats = dict(stats_getter())
+            except Exception:
+                loop_lag_stats = None
         snapshot = {
             **({"market_data": self._market_data_getter()} if self._market_data_getter else {}),
             **({"depth_feed": depth_feed_status} if depth_feed_status is not None else {}),
+            "loop_lag": loop_lag_stats,
             "indicator_engine": self._indicator_engine,
             "status": _status,
             "strategy": self._args.strategy,
@@ -6494,7 +6505,11 @@ def main() -> None:
                 if _live_depth_session is not None:
                     feed_obj = _l2_feed_holder.get("feed")
                     mark = feed_obj.mark_price if feed_obj is not None else 0.0
-                    _dispatch.submit(snapshot, mark)
+                    mark_ts = (
+                        getattr(feed_obj, "mark_price_ts_ms", None)
+                        if feed_obj is not None else None
+                    )
+                    _dispatch.submit(snapshot, mark, mark_ts)
                 else:
                     _dispatch.submit(snapshot)
                 try:
@@ -6644,6 +6659,17 @@ def main() -> None:
     stale_position_watchdog = _StalePositionWatchdogThread(node, strategy_inst, INSTRUMENT_ID)
     stale_position_watchdog.start()
 
+    # ── Owner-loop lag monitor (max and p99 per session for the snapshot) ─────
+    loop_lag_monitor = None
+    try:
+        from backend_nautilus.live.loop_lag import LoopLagMonitor
+        loop_lag_monitor = LoopLagMonitor(node.get_event_loop())
+        loop_lag_monitor.start()
+        log.info("Loop-lag monitor started (100ms probes; max/p99 in snapshot).")
+    except Exception as _lag_exc:
+        log.warning("Loop-lag monitor unavailable: %s", _lag_exc)
+        loop_lag_monitor = None
+
     # ── Publisher (live snapshot for FastAPI/frontend) ─────────────────────────
     # Started AFTER stale-stop cleanup so the node never advertises as stoppable
     # while a stale stop-file from a prior run is still on disk.
@@ -6659,6 +6685,7 @@ def main() -> None:
         signing_key=_init_snapshot_signing(args, log),
         market_data_getter=(lambda: _bot_market_data(data_client_factory.client, prepared_warm))
         if getattr(args, 'tape_feed', False) else None,
+        loop_lag_monitor=loop_lag_monitor,
     )
     publisher.start()
 
@@ -6762,6 +6789,8 @@ def main() -> None:
                 log.warning("LiveL2Recorder close error on shutdown: %s", _l2_rec_exc)
         publisher.stop()
         publisher.join(timeout=2.0)
+        if loop_lag_monitor is not None:
+            loop_lag_monitor.stop()
 
         # ADR-005 (SDD-3): on graceful shutdown, on_stop() closes any open native
         # position via close_all_positions() before the node disposes, which updates

@@ -481,9 +481,18 @@ same kind of snapshot events as Replay, delivered on the node's event loop after
 every required depth actor processed that snapshot. One public book produces
 both the 100 ms raw snapshot for raw-L2 actors and a once-per-second `$100`
 bucketed snapshot (recorder bucketing/order/range/mark price) for the bucketed
-actors. `now_ms` is the snapshot exchange timestamp and the price is the last
-already-processed trade; no synthetic quote is invented live (the real quote
-stream still decides venue book freshness per T5b). Flagged snapshots
+actors. Depth arrives from the routed `/public` WS and markPrice from `/market`
+on an independent connection; a bucketed snapshot requires a present mark price
+at most 10 s older than the snapshot timestamp from the recorder's `@markPrice@1s`
+semantics. Missing/stale mark price blocks only strategies reading bucketed
+keys (raw-only keeps working). `now_ms` is the snapshot exchange timestamp and
+the price is the last already-processed trade; no synthetic quote is invented
+live (the real quote stream still decides venue book freshness per T5b).
+`depth_feed.state` is not `ok` whenever a required key is held/`None` or an
+entry is blocked by depth, with `entry_block_reason` naming it (for example
+`mark_price_missing`); one WARNING fires after 15 s without a required feed and
+is not repeated each minute. Intrabar HOLD evaluations do not write an INFO
+`signal=HOLD` line (bar_close keeps it). Flagged snapshots
 (`gap`/`no_data`/`reseed`), disconnect, REST failure and stale stream hold/clear
 the depth keys in live paper (both raw and bucketed products share the book), do
 not trigger themselves, block entries until a valid book publishes, and keep

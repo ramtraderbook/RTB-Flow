@@ -439,15 +439,20 @@ evaluation:
 - **All entry evaluations blocked is loud (S11):** per-guard counters cover
   `missing_price`, `freshness_warmup`, `freshness_stale`, `signal_window`,
   `liquidation_halt`, `position_gate`, `maker_drain`, `cooldown`,
-  `daily_limit`, `disabled` and `depth_hold` across `bar_close`,
-  `interval` and `on_change`. When at least one entry evaluation was attempted
-  and none was allowed, one WARNING at stop names the dominant guard, and
+  `daily_limit`, `disabled`, `depth_hold`, `depth_*` and depth/mark-price
+  reasons such as `mark_price_missing`, `mark_price_stale` and required-key
+  `*_missing` across `bar_close`, `interval` and `on_change`. Depth holds are
+  recorded as blocking guards (not allowed HOLD evaluations), so the guard
+  summary names them too. When at least one entry evaluation was attempted and
+  none was allowed, one WARNING at stop names the dominant guard, and
   `metrics.json` gains `entry_evaluations_attempted`,
   `entry_evaluations_allowed`, `entry_evaluations_blocked_by_guard` and
   `entry_evaluation_dominant_guard` (only in that abnormal case; normal runs
   keep byte-identical metrics). Live emits the same warning once per session
   after 60 s of exchange time (or at stop if the session ends sooner) and never
-  repeats it.
+  repeats it. In intrabar (`interval`/`on_change`) modes a per-evaluation
+  `signal=HOLD` line is not written at INFO; `bar_close` keeps its existing
+  INFO HOLD logging.
 - **Limits (fail-closed, clear message naming the strategy and reason; same for
   `interval` and `on_change`):**
   - **Cribado and mainnet only are rejected.** Cribado (single and batch cache
@@ -2378,23 +2383,42 @@ message naming actors and flag); on `--testnet`/`--testnet-exec` and
 the flag (existing Layering behavior outside paper is unchanged). Depth stays
 SCREENING-only and non-promotable.
 
-The paper session uses one public book feed (`@depth@100ms` + `@markPrice@1s`
-and REST seed): raw actors receive the 100 ms snapshot; the four bucketed actors
+The paper session uses two routed Binance public feeds (plus REST depth seed):
+`@depth@100ms` from `wss://fstream.binance.com/public` and `@markPrice@1s` from
+`wss://fstream.binance.com/market`, on separate connections with independent
+reconnect (an unrouted/`/public` markPrice request silently drops markPrice
+frames). Raw actors receive the 100 ms snapshot; the four bucketed actors
 receive a once-per-exchange-second snapshot built from the same book with the
 recorder's exact `$100` bucketing, top-20 order/range and mark price (mid-bucket
-overlap preserved; no phantom padding). All depth actors run before the strategy
-on the node's event loop, so `on_change` reacts to the snapshot itself using the
-snapshot exchange timestamp and last processed trade price; live entries still
-require the T5b quote-stream freshness (quote not older than the decision,
-within 1 s event time), otherwise the entry defers to a fresh quote/trade event.
-Gaps/no_data/reseed, disconnect, REST failure and 15 s stale stream hold/clear
-depth keys to `None`, block entries, keep open-position protection/exits, and
-recover on a valid book (pre-gap values remembered; cleared values never compare
-as a change). A bounded newest-book dispatcher retains at most one pending
-payload, skips superseded snapshots (counted in `depth_feed.skipped_total`), holds
-depth decisions when lag exceeds the stated limit or the book is superseded, and
+overlap preserved; no phantom padding). A bucketed snapshot requires a present,
+finite, positive mark price with exchange timestamp at most **10 s** older than
+the snapshot timestamp (the recorder samples markPrice@1s alongside its 1 s
+snapshot; 10 s is the existing markPrice freshness bound). Missing or stale mark
+price suppresses bucketed snapshots, clears/holds only the bucketed keys and
+blocks only strategies that read bucketed keys; raw-only strategies keep
+working, and raw actors keep receiving every snapshot. All depth actors run
+before the strategy on the node's event loop, so `on_change` reacts to the
+snapshot itself using the snapshot exchange timestamp and last processed trade
+price; live entries still require the T5b quote-stream freshness (quote not
+older than the decision, within 1 s event time), otherwise the entry defers to
+a fresh quote/trade event.
+Gaps/no_data/reseed, disconnect, REST failure, 15 s stale stream and missing or
+stale mark price hold/clear the affected depth keys to `None`, block entries,
+keep open-position protection/exits, and recover on a valid book (pre-gap
+values remembered; cleared values never compare as a change). The `depth_feed`
+status is honest: whenever a key required by the strategy is held or `None`, or
+an entry is blocked by depth, `state` is not `ok` and `entry_block_reason` names
+it (for example `mark_price_missing`, `mark_price_stale`); one WARNING names a
+required feed that has not delivered after 15 s and is not repeated each minute.
+A bounded newest-book dispatcher retains at most one pending payload, skips
+superseded snapshots (counted in `depth_feed.skipped_total`), holds depth
+decisions when lag exceeds the stated limit or the book is superseded, and
 latches off on callback failure. `depth_feed` is written into the session
-snapshot and API session listing. S9 recording needs no second heavy recorder:
+snapshot and API session listing. The snapshot also carries per-session
+`loop_lag` (`max_ms`, `p99_ms`, `samples`) measured by a cheap 100 ms probe of
+the node's owning loop; the existing `LiveL2Recorder` side-car writes periodic
+parquet in bounded Arrow chunks so the flush no longer stalls the loop (measured
+below the 50 ms target). S9 recording needs no second heavy recorder:
 Data's `DepthL2RawRecorder` (raw diffs/checkpoints) and `DepthHFRecorder` (1 s
 bucketed + mark price) already cover the period; the existing session
 `LiveL2Recorder` remains a raw side-car.

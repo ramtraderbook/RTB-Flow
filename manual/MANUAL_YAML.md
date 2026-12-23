@@ -236,7 +236,12 @@ evaluation:
   nodo. Gaps/reseed/desconexión/stale/REST failure retienen o limpian las claves
   a `None`, bloquean entradas, conservan la protección/salidas de posiciones
   abiertas y recuperan con un libro válido. Sigue siendo SCREENING-only, no
-  promovible. Ejemplo mínimo de condiciones (una raw y una bucketed):
+  promovible. El snapshot bucketed exige mark price presente y fresco (edad
+  máxima 10 s respecto del timestamp del snapshot; `markPrice@1s` en la ruta
+  `/market`, depth en `/public`): si falta o está viejo, solo se bloquean las
+  estrategias que leen claves bucketed (las raw-only siguen andando) y el estado
+  `depth_feed` lo nombra (`entry_block_reason` p. ej. `mark_price_missing`).
+  Ejemplo mínimo de condiciones (una raw y una bucketed):
 
 ```yaml
 evaluation:

@@ -43,6 +43,8 @@ Execution modes:
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import logging
 import math
@@ -102,6 +104,44 @@ from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
 from backend_nautilus.utils.logger import get_logger
 
 logger = get_logger("signals.yaml_signal_strategy")
+
+# T5e addendum: trigger_evaluator logs one INFO line per evaluation in live;
+# intrabar modes must not emit a HOLD line per event (bar_close keeps it).
+_INTRABAR_HOLD_LOGS_QUIET = contextvars.ContextVar(
+    "rtb_intrabar_hold_logs_quiet", default=False,
+)
+
+
+class _IntrabarHoldLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not _INTRABAR_HOLD_LOGS_QUIET.get():
+            return True
+        if record.levelno != logging.INFO:
+            return True
+        if record.name != "signals.trigger_evaluator":
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        return "signal=HOLD" not in message
+
+
+@contextlib.contextmanager
+def _quiet_intrabar_hold_logs():
+    from backend_nautilus.signals import trigger_evaluator as _te_mod
+
+    target_logger = getattr(_te_mod, "logger", None)
+    if target_logger is not None and not any(
+        isinstance(f, _IntrabarHoldLogFilter) for f in target_logger.filters
+    ):
+        target_logger.addFilter(_IntrabarHoldLogFilter())
+    token = _INTRABAR_HOLD_LOGS_QUIET.set(True)
+    try:
+        yield
+    finally:
+        _INTRABAR_HOLD_LOGS_QUIET.reset(token)
+
 
 # Kept for backward compatibility with tests/harness that import this name.
 # Not used for throttling anymore — evaluation cadence is driven by on_bar(5min).
@@ -2467,7 +2507,14 @@ class YAMLSignalStrategy(Strategy):
 
     def _intrabar_entry_guards_reason(
         self, now_ms: float, ts_event: int, price: float | None = None,
+        strategy_name: Optional[str] = None,
     ) -> Optional[str]:
+        # Depth/required-depth-key blocks are named first so status/guard
+        # summaries report the depth reason (e.g. mark_price_missing) instead
+        # of a generic missing_price when both apply.
+        depth_reason = self.live_depth_block_reason(now_ms, strategy_name)
+        if depth_reason is not None:
+            return depth_reason
         # Same warm-up guard as on_bar's 5m entry path: ohlcv_close must be
         # published/valid before any entry evaluation.
         ohlcv_close = self._config.registry.get("ohlcv_close")
@@ -2477,9 +2524,6 @@ class YAMLSignalStrategy(Strategy):
             or ohlcv_close <= 0
         ):
             return "missing_price"
-        depth_reason = self.live_depth_block_reason(now_ms)
-        if depth_reason is not None:
-            return depth_reason
         if getattr(self, "_liq_halt_fired_this_bar", False):
             return "liquidation_halt"
         tracker = getattr(self, "_freshness_tracker", None)
@@ -2615,22 +2659,29 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_strategy_watched_keys_cache = mapping
         return mapping
 
-    def _hold_raw_depth_keys(self) -> None:
+    def _hold_raw_depth_keys(self, *, only_bucketed: bool = False) -> None:
         holds = getattr(self, "_on_change_depth_holds", None)
         if holds is None:
             holds = {}
             self._on_change_depth_holds = holds
-        from backend_nautilus.backtest.actor_planner import DEPTH_ACTORS, RAW_L2_ACTORS
+        from backend_nautilus.backtest.actor_planner import (
+            DEPTH_ACTORS, RAW_L2_ACTORS,
+        )
         from backend_nautilus.data.depth_data import depth_publication_checkpoint
 
         # In live paper one book feeds both raw and bucketed depth products, so
         # a flagged raw snapshot invalidates every depth key. Replay keeps its
-        # independent raw/bucketed feeds (S21).
+        # independent raw/bucketed feeds (S21). A missing/stale mark price
+        # invalidates only the bucketed keys; raw actors/strategies keep going.
         live_all = bool(
             getattr(self._config, "live_mode", False)
             and getattr(self, "_live_depth_session", None) is not None
         )
-        actor_filter = DEPTH_ACTORS if live_all else RAW_L2_ACTORS
+        if only_bucketed:
+            bucketed_actors = DEPTH_ACTORS - RAW_L2_ACTORS
+            actor_filter = bucketed_actors
+        else:
+            actor_filter = DEPTH_ACTORS if live_all else RAW_L2_ACTORS
         checkpoint = depth_publication_checkpoint(self._config.registry)
         for key, actors in self._on_change_depth_key_actors().items():
             key_actors = actors & actor_filter
@@ -2641,7 +2692,30 @@ class YAMLSignalStrategy(Strategy):
         """Hold watched depth keys while the live L2 book is invalid."""
         self._hold_raw_depth_keys()
 
-    def live_depth_block_reason(self, now_ms: float) -> Optional[str]:
+    def hold_live_bucketed_depth_keys(self) -> None:
+        """Hold only bucketed depth keys (missing/stale mark price)."""
+        self._hold_raw_depth_keys(only_bucketed=True)
+
+    def live_depth_held_keys(self) -> tuple[str, ...]:
+        holds = getattr(self, "_on_change_depth_holds", None) or {}
+        return tuple(sorted(str(key) for key in holds))
+
+    def live_depth_watched_keys_by_strategy(self) -> dict[str, frozenset[str]]:
+        return self._on_change_strategy_watched_keys_map()
+
+    def live_depth_required_keys_by_strategy(self) -> dict[str, frozenset[str]]:
+        depth_keys = set(self._on_change_depth_key_actors().keys())
+        mapping: dict[str, frozenset[str]] = {}
+        for name, strategy in (getattr(self, "_strategies", {}) or {}).items():
+            keys: set[str] = set()
+            for cond in getattr(strategy, "required_conditions", []) or []:
+                keys.update(_entry_condition_registry_keys(cond))
+            mapping[name] = frozenset(keys & depth_keys)
+        return mapping
+
+    def live_depth_block_reason(
+        self, now_ms: float, strategy_name: Optional[str] = None,
+    ) -> Optional[str]:
         """Entry guard reason while live L2 is unavailable/stale/held."""
         reason = getattr(self, "_live_depth_unhealthy_reason", None)
         if reason:
@@ -2650,6 +2724,11 @@ class YAMLSignalStrategy(Strategy):
         checker = getattr(session, "entry_block_reason", None)
         if callable(checker):
             try:
+                if strategy_name is not None:
+                    try:
+                        return checker(now_ms, strategy_name=strategy_name)
+                    except TypeError:
+                        pass
                 return checker(now_ms)
             except Exception:
                 return "depth_status_unavailable"
@@ -2753,6 +2832,12 @@ class YAMLSignalStrategy(Strategy):
                 # is not evaluated; its non-depth changes stay pending until the
                 # book is valid again.
                 pending.update(held_blocked)
+            depth_reason = self.live_depth_block_reason(now_ms)
+            if depth_reason is not None:
+                pending.update(target)
+                pending.update(held_blocked)
+                self._record_entry_eval_blocked(depth_reason, now_ms)
+                return
             if price is None:
                 pending.update(target)
                 self._record_entry_eval_blocked("missing_price", now_ms)
@@ -2764,11 +2849,17 @@ class YAMLSignalStrategy(Strategy):
                 return
             if not target:
                 if held_blocked:
-                    self._record_entry_eval_blocked("depth_hold", now_ms)
+                    self._record_entry_eval_blocked(
+                        self.live_depth_block_reason(now_ms) or "depth_hold", now_ms,
+                    )
                 return
             self._evaluate_on_change_target(target, now_ms, price)
             return
         if not pending:
+            return
+        depth_reason = self.live_depth_block_reason(now_ms)
+        if depth_reason is not None:
+            self._record_entry_eval_blocked(depth_reason, now_ms)
             return
         if price is None:
             self._record_entry_eval_blocked("missing_price", now_ms)
@@ -2795,7 +2886,9 @@ class YAMLSignalStrategy(Strategy):
             if not (held_keys & strategy_keys.get(name, frozenset()))
         )
         if not target:
-            self._record_entry_eval_blocked("depth_hold", now_ms)
+            self._record_entry_eval_blocked(
+                self.live_depth_block_reason(now_ms) or "depth_hold", now_ms,
+            )
             return
         self._evaluate_on_change_target(target, now_ms, price)
 
@@ -3279,9 +3372,15 @@ class YAMLSignalStrategy(Strategy):
                     continue
 
             try:
-                evaluation = self._trigger_evaluator.evaluate_strategy(
-                    strategy, self._context, now_ms
-                )
+                if getattr(self._evaluation_config(), "is_intrabar", False):
+                    with _quiet_intrabar_hold_logs():
+                        evaluation = self._trigger_evaluator.evaluate_strategy(
+                            strategy, self._context, now_ms
+                        )
+                else:
+                    evaluation = self._trigger_evaluator.evaluate_strategy(
+                        strategy, self._context, now_ms
+                    )
             except BacktestInvalidStrategyError:
                 # Propagate — caller (BacktestEngine) should abort this strategy.
                 raise
