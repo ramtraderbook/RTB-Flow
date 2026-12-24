@@ -126,6 +126,41 @@ and is NOT approved for paper or real money.
 
 - S7 Scope/non-goals: no tuning, no parameter changes, no live/paper registration, no
   Cribado cache rebuild, no dependency changes, no commits.
+- S8 Live score (T5), display only. Computes the frozen v1 score and target position live,
+  identically to the research pipeline, in the research venv. CLI under
+  `scripts/research/btc_multi_signal/live/`: `train` (monthly; fits the frozen ridge and 5-seed
+  boosted models of the month exactly as `v3.py`, only rows allowed by the 73 h purge, saved
+  with a manifest: month, training end, feature list, input hashes, library versions), `score`
+  (one shot), `parity --from --to`, `status`. No orders, no exchange keys, never reads `.env`,
+  never touches Data, Lab, node, recorders, the hourly-flow service (state read-only) or
+  cache-hashed files. Own state folder `D:/RTB-Flow/results/multi_signal/live` (`--state-dir`),
+  atomic writes; research files and `reference/` are never modified.
+- S9 Inputs. Extend the hourly arrays of `reference/data.py` and `dom.py` beyond the stored
+  files from: closed hours of the hourly-flow state (trade tiers, extremes, depth), local
+  aggTrades/klines files, Binance public REST (1m klines, funding), the service's positioning
+  files (OI, both ratios) and Binance Vision daily files (aggTrades, bookDepth) for past days
+  not covered. Day/week value areas use the reference method. Every hour records its source.
+- S10 Validity. A missing or invalid input makes the affected features missing as in research
+  (NaN; ridge 0-fill). Output states data quality: missing hours in the last 7 days, depth
+  status, positioning age. If the last closed hour lacks trades, or more than 10% of the last
+  168 h lack trades or depth, the score is `not_available`. Never fill silently. Hours with
+  frozen or inconsistent bookDepth are flagged.
+- S11 Position continuity. The 12 rules are path dependent: replay from `pred_v3.parquet`
+  through live predictions so the live position equals what research would hold. Decisions
+  only at 00/04/08/12/16/20 UTC; execution time = decision + 5 min; no order is sent.
+- S12 Output `score.json` (atomic): `generated_at`, `hour_ts`, `decision_ts`, score percentile
+  0-100 against its own previous 180 days, label (`compra fuerte` >= 90, `venta fuerte` <= 10,
+  else `neutral`), target exposure -1..1, rules long/short/flat, previous exposure, next
+  decision time, ridge contributions by group (order flow, order book, positioning,
+  price/volatility, levels), data quality, model month, `approved_for_trading: false`. One
+  line per decision appended to `history.jsonl` without duplicates on rerun.
+- S13 Parity on real data (key acceptance). With inputs available up to each time, the live
+  code path with archive inputs reproduces research for 2026-12-01..2026-12-15: prediction
+  correlation >= 0.999 and maximum position difference <= 1e-6. For hours with live service
+  data (from 2026-12-19), compare features built from live inputs versus archive inputs and
+  report differences per group, in score percentile and in position. No tuning.
+- S14 A `score` run finishes in under 2 minutes, under 4 GB RAM, below-normal priority, at
+  most 6 threads.
 
 ## Tasks
 
@@ -134,6 +169,8 @@ and is NOT approved for paper or real money.
 - T3 Nautilus replay runner with sparse-tick proof and output artifacts.
 - T4 Run T1 and T3 on real data once tests pass, low priority, one process at a time, under
   6 GB RAM; report acceptance honestly, no tuning.
+- T5 Live, display-only v1 score and target position (S8-S14): tests first, live CLI, parity,
+  one real `train` (2026-12) and one real `score`, documentation.
 
 ## Log
 
@@ -168,3 +205,19 @@ and is NOT approved for paper or real money.
   `scripts/research/btc_multi_signal/**` and `cache.py`-unhashed surfaces changed; no Cribado
   hashed file touched. Scratch outside repo left for parent: `_smoke_replay_v1` directory
   under `D:/RTB-Flow/results/multi_signal/` from development smoke (small, safe to remove).
+- L4. T5 implemented (S8-S14). Files: `scripts/research/btc_multi_signal/live/{cli,ms_core,
+  ms_inputs,ms_parity}.py`, `backend_nautilus/tests/analysis/test_multi_signal_live.py`
+  (unittest). RED: `ModuleNotFoundError: No module named 'ms_core'` in both venvs. GREEN:
+  research venv 23 passed; production venv 22 passed, 1 skipped (sklearn/lightgbm).
+- L5. Real runs: `train --month 2026-12` (and `2026-11`, needed by the 12-01 00:00 decision),
+  `parity --from 2026-12-01 --to 2026-12-15`: archive inputs min correlation
+  0.99999999999, max position difference 0.0, 90 decisions. A first run failed (0.9954)
+  because the harness assembled inputs only to 12-15 20:00, so the 12-15 bookDepth daily
+  file was not read; the harness now assembles whole days and truncates per decision.
+  Live versus archive (120 h from 12-19): combined signal correlation 0.9983, percentile
+  difference mean 0.37 / max 4.2, position identical on 30 decisions. One real `score` in
+  the default state folder: 24.7 s, 521 MB (cold cache, temporary state: 34.2 s, 676 MB).
+  The hourly-flow service on 8003 was not running for part of 18:45-19:12 UTC 2026-12-24
+  (only read, never stopped or restarted by this task; cause unknown) and was running again
+  from 19:12:24 (PID 73256). A later `score` then had the 18:00 depth: percentile 77.5 ->
+  74.07, same target.
