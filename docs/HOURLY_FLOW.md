@@ -183,9 +183,16 @@ Under `<state-root>/positioning/`:
 `exchange_ts_ms` and refreshed from
 `https://fapi.binance.com/futures/data/<endpoint>` with `period=5m`,
 `limit=500`. On first start it backfills up to 30 days (global ratio is not
-collected elsewhere); later runs fetch only after the stored max exchange
-timestamp. REST failures are isolated per endpoint, never block the hourly API,
-and preserve existing stored rows.
+collected elsewhere); the first `startTime` is clamped to Binance's accepted
+window with a 2 h margin (`now - 30 days + 2 h`) so the request is not rejected
+with HTTP 400 `-1130`. Pagination uses bounded `startTime`/`endTime` windows so
+the full accepted range fills (not only the latest 500 rows). Later runs fetch
+only after the stored max exchange timestamp (also clamped to the accepted
+window if stale). If an endpoint still returns HTTP 400 for a clamped window,
+the sync retries that endpoint once with a shorter window and records the
+retry in its status (`retried`, `initial_error`, `retry_start_ms`, `retry_days`).
+REST/400 failures are isolated per endpoint, never block other endpoints or the
+hourly API, preserve existing stored rows, and later syncs recover.
 
 ## Panel (Trading UI)
 

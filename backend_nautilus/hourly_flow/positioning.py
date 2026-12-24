@@ -9,7 +9,11 @@ import uuid
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .config import DAY_MS, POSITIONING_BASE_URL, POSITIONING_ENDPOINTS
+from .config import DAY_MS, HOUR_MS, POSITIONING_BASE_URL, POSITIONING_ENDPOINTS
+
+POSITIONING_MAX_BACKFILL_DAYS = 30
+POSITIONING_BACKFILL_MARGIN_MS = 2 * HOUR_MS
+POSITIONING_INTERVAL_MS = 300_000
 
 _ENDPOINT_SCHEMA: dict[str, list[tuple[str, pa.DataType]]] = {
     "openInterestHist": [
@@ -117,6 +121,32 @@ def load_positioning(state_root: str | Path) -> dict[str, dict[int, dict]]:
     return out
 
 
+def _oldest_accepted_start_ms(now_ms: int) -> int:
+    return int(now_ms) - POSITIONING_MAX_BACKFILL_DAYS * DAY_MS + POSITIONING_BACKFILL_MARGIN_MS
+
+
+def _backfill_start_ms(now_ms: int, days: int) -> int:
+    return max(int(now_ms) - max(0, int(days)) * DAY_MS, _oldest_accepted_start_ms(now_ms))
+
+
+def _shorter_backfill_days(days: int) -> int:
+    days = max(1, int(days))
+    if days > 29:
+        return 29
+    if days > 1:
+        return max(1, days // 2)
+    return 1
+
+
+class PositioningRestError(RuntimeError):
+    def __init__(self, endpoint: str, status_code: int, detail: str = ""):
+        self.endpoint = endpoint
+        self.status_code = int(status_code)
+        self.detail = detail
+        suffix = f" {detail}" if detail else ""
+        super().__init__(f"REST {endpoint} HTTP {status_code}{suffix}")
+
+
 def _fetch_endpoint(client, endpoint: str, start_ms: int, now_ms: int) -> list[dict]:
     url = POSITIONING_BASE_URL + endpoint
     out: list[dict] = []
@@ -131,12 +161,23 @@ def _fetch_endpoint(client, endpoint: str, start_ms: int, now_ms: int) -> list[d
             "period": "5m",
             "limit": 500,
             "startTime": cursor,
-            "endTime": int(now_ms),
+            "endTime": min(int(now_ms), cursor + 499 * POSITIONING_INTERVAL_MS),
         }
         resp = client.get(url, params=params)
         status = getattr(resp, "status_code", 200)
         if status != 200:
-            raise RuntimeError(f"REST {endpoint} HTTP {status}")
+            detail = ""
+            try:
+                body = resp.json()
+                if isinstance(body, dict):
+                    code = body.get("code")
+                    msg = body.get("msg")
+                    detail = f"{code}: {msg}" if code is not None else str(msg or "")
+                else:
+                    detail = str(body)[:200]
+            except Exception:
+                pass
+            raise PositioningRestError(endpoint, status, detail)
         data = resp.json()
         if not isinstance(data, list):
             raise RuntimeError(f"REST {endpoint} returned non-list payload")
@@ -150,7 +191,9 @@ def _fetch_endpoint(client, endpoint: str, start_ms: int, now_ms: int) -> list[d
             if parsed["exchange_ts_ms"] > max_ts:
                 max_ts = parsed["exchange_ts_ms"]
         out.extend(rows)
-        if len(data) < 500 or max_ts < 0 or max_ts >= now_ms:
+        if max_ts < 0:
+            break
+        if max_ts >= int(now_ms) or params["endTime"] >= int(now_ms):
             break
         next_cursor = max_ts + 1
         if next_cursor <= cursor:
@@ -175,30 +218,67 @@ def sync_positioning(state_root: str | Path, *, client=None, now_ms: int,
     errors: list[str] = []
     try:
         for endpoint in POSITIONING_ENDPOINTS:
+            retry_info: dict | None = None
             try:
                 existing = _read_rows(state_root, endpoint)
                 max_existing = max((int(r["exchange_ts_ms"]) for r in existing), default=None)
+                window_days: int | None = None
                 if max_existing is None:
-                    start_ms = int(now_ms) - int(backfill_days) * DAY_MS
+                    window_days = max(0, int(backfill_days))
+                    start_ms = _backfill_start_ms(now_ms, window_days)
                     mode = "backfill"
                 else:
-                    start_ms = max_existing + 1
+                    start_ms = max(max_existing + 1, _oldest_accepted_start_ms(now_ms))
                     mode = "incremental"
-                fetched = _fetch_endpoint(client, endpoint, start_ms, int(now_ms))
+                try:
+                    fetched = _fetch_endpoint(client, endpoint, start_ms, int(now_ms))
+                except PositioningRestError as exc:
+                    if exc.status_code != 400:
+                        raise
+                    if mode == "backfill":
+                        retry_days = _shorter_backfill_days(int(window_days or 0))
+                        retry_start = _backfill_start_ms(now_ms, retry_days)
+                        retry_info = {
+                            "initial_error": str(exc),
+                            "retry_start_ms": int(retry_start),
+                            "retry_days": int(retry_days),
+                        }
+                    else:
+                        retry_start = max(int(max_existing) + 1,
+                                          int(now_ms) - POSITIONING_MAX_BACKFILL_DAYS * DAY_MS
+                                          + POSITIONING_BACKFILL_MARGIN_MS)
+                        retry_info = {
+                            "initial_error": str(exc),
+                            "retry_start_ms": int(retry_start),
+                        }
+                    try:
+                        fetched = _fetch_endpoint(client, endpoint, retry_start, int(now_ms))
+                    except Exception as retry_exc:
+                        retry_info["retry_error"] = f"{type(retry_exc).__name__}: {retry_exc}"
+                        raise RuntimeError(
+                            f"{exc}; retry from {retry_start} failed: "
+                            f"{type(retry_exc).__name__}: {retry_exc}"
+                        ) from retry_exc
                 merged = {int(r["exchange_ts_ms"]): r for r in existing}
                 for r in fetched:
                     merged[int(r["exchange_ts_ms"])] = r
                 if fetched or not existing:
                     _write_rows(state_root, endpoint, list(merged.values()))
-                endpoint_status[endpoint] = {
+                entry = {
                     "status": "ok", "mode": mode, "rows": len(merged),
                     "new_rows": len(fetched),
                     "max_exchange_ts": max(merged) if merged else None,
                 }
+                if retry_info is not None:
+                    entry.update({"retried": True, **retry_info})
+                endpoint_status[endpoint] = entry
             except Exception as exc:  # REST failure is isolated
                 msg = f"{endpoint}: {type(exc).__name__}: {exc}"
                 errors.append(msg)
-                endpoint_status[endpoint] = {"status": "error", "error": msg}
+                entry = {"status": "error", "error": msg}
+                if retry_info is not None:
+                    entry.update({"retried": True, **retry_info})
+                endpoint_status[endpoint] = entry
     finally:
         if created:
             try:

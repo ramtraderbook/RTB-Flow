@@ -551,6 +551,162 @@ def test_positioning_rest_failure_isolated(tmp_path):
     assert t0 in stored["openInterestHist"]
 
 
+class _BinanceWindowClient:
+    """Fake Binance 5m endpoint enforcing a minimum accepted startTime."""
+
+    STEP_MS = 300_000
+
+    def __init__(self, now_ms: int, *, max_age_ms: int = 30 * DAY_MS,
+                 reject_endpoints: set[str] | None = None):
+        self.now_ms = int(now_ms)
+        self.max_age_ms = int(max_age_ms)
+        self.reject_endpoints = set(reject_endpoints or ())
+        self.calls: list[tuple[str, dict]] = []
+
+    def get(self, url, params=None, timeout=None):
+        params = dict(params or {})
+        self.calls.append((url, params))
+        ep = url.rsplit("/", 1)[-1]
+        if ep in self.reject_endpoints:
+            return _FakeResp({"code": -1130, "msg": "parameter 'startTime' is invalid."}, status=400)
+        start = int(params.get("startTime", 0))
+        if start < self.now_ms - self.max_age_ms:
+            return _FakeResp({"code": -1130, "msg": "parameter 'startTime' is invalid."}, status=400)
+        end = int(params.get("endTime", self.now_ms))
+        limit = int(params.get("limit", 500))
+        cursor = ((start + self.STEP_MS - 1) // self.STEP_MS) * self.STEP_MS
+        if cursor > end:
+            return _FakeResp([])
+        n = min(limit, (end - cursor) // self.STEP_MS + 1)
+        data = []
+        for i in range(n):
+            ts = cursor + i * self.STEP_MS
+            if ep == "openInterestHist":
+                data.append({"timestamp": ts, "sumOpenInterest": f"{100.0 + i * 0.1:.4f}",
+                             "sumOpenInterestValue": f"{1000.0 + i:.4f}"})
+            else:
+                data.append({"timestamp": ts, "longAccount": "0.6", "shortAccount": "0.4",
+                             "longShortRatio": "1.5"})
+        return _FakeResp(data, status=200)
+
+
+def test_positioning_clamps_thirty_day_backfill_and_increments(tmp_path):
+    from backend_nautilus.hourly_flow.positioning import sync_positioning, load_positioning
+    from backend_nautilus.hourly_flow.config import POSITIONING_ENDPOINTS
+
+    now = 1_798_000_000_000
+    c = _BinanceWindowClient(now, max_age_ms=30 * DAY_MS)
+    state = tmp_path / "state"
+    res = sync_positioning(state, client=c, now_ms=now, backfill_days=30)
+    assert res["status"] == "ok", res
+    for ep in POSITIONING_ENDPOINTS:
+        assert res["endpoints"][ep]["status"] == "ok", res["endpoints"][ep]
+        assert "HTTP 400" not in str(res["endpoints"][ep])
+    first_by_ep: dict[str, dict] = {}
+    for url, params in c.calls:
+        ep = url.rsplit("/", 1)[-1]
+        first_by_ep.setdefault(ep, params)
+        assert int(params["startTime"]) >= now - 30 * DAY_MS + 2 * 3_600_000
+    assert set(first_by_ep) == set(POSITIONING_ENDPOINTS)
+    for ep, params in first_by_ep.items():
+        assert int(params["startTime"]) == now - 30 * DAY_MS + 2 * 3_600_000
+        assert int(params["limit"]) <= 500
+
+    stored = load_positioning(state)
+    oldest_by_ep = {}
+    newest_by_ep = {}
+    for ep in POSITIONING_ENDPOINTS:
+        rows = stored[ep]
+        assert len(rows) > 1000  # multi-page 30-day series up to limit=500
+        oldest = min(rows)
+        newest = max(rows)
+        oldest_by_ep[ep] = oldest
+        newest_by_ep[ep] = newest
+        assert now - 30 * DAY_MS < oldest <= now - 29 * DAY_MS
+        assert newest >= now - 15 * 60_000
+        assert res["endpoints"][ep]["new_rows"] == len(rows)
+
+    # Later sync requests only newer than stored max per endpoint.
+    c.calls.clear()
+    now2 = now + 600_000
+    c.now_ms = now2
+    res2 = sync_positioning(state, client=c, now_ms=now2, backfill_days=30)
+    assert res2["status"] == "ok", res2
+    for ep in POSITIONING_ENDPOINTS:
+        ep_calls = [params for url, params in c.calls if url.endswith("/" + ep)]
+        assert ep_calls
+        assert all(int(p["startTime"]) >= newest_by_ep[ep] + 1 for p in ep_calls)
+        assert res2["endpoints"][ep]["mode"] == "incremental"
+        assert res2["endpoints"][ep]["status"] == "ok"
+    stored2 = load_positioning(state)
+    for ep in POSITIONING_ENDPOINTS:
+        assert oldest_by_ep[ep] in stored2[ep]
+        assert max(stored2[ep]) >= newest_by_ep[ep]
+
+
+def test_positioning_clamped_400_retries_shorter_window_and_records_status(tmp_path):
+    from backend_nautilus.hourly_flow.positioning import sync_positioning, load_positioning
+    from backend_nautilus.hourly_flow.config import POSITIONING_ENDPOINTS
+
+    now = 1_798_000_000_000
+    # 29 days back is accepted; the 2 h margin start (29d22h back) is rejected.
+    c = _BinanceWindowClient(now, max_age_ms=29 * DAY_MS)
+    state = tmp_path / "state"
+    res = sync_positioning(state, client=c, now_ms=now, backfill_days=30)
+    assert res["status"] == "ok", res
+    stored = load_positioning(state)
+    for ep in POSITIONING_ENDPOINTS:
+        st = res["endpoints"][ep]
+        assert st["status"] == "ok", st
+        assert st["retried"] is True
+        assert "400" in str(st["initial_error"])
+        assert int(st["retry_start_ms"]) >= now - 29 * DAY_MS
+        assert st["rows"] == len(stored[ep]) and stored[ep]
+    rejected = [(url, p) for url, p in c.calls
+                if int(p["startTime"]) < now - 29 * DAY_MS]
+    assert len(rejected) == len(POSITIONING_ENDPOINTS)  # exactly one retry per endpoint
+
+    c.calls.clear()
+    now2 = now + 600_000
+    c.now_ms = now2
+    res2 = sync_positioning(state, client=c, now_ms=now2, backfill_days=30)
+    assert res2["status"] == "ok", res2
+
+
+def test_positioning_400_isolated_across_endpoints_and_later_sync(tmp_path):
+    from backend_nautilus.hourly_flow.positioning import sync_positioning, load_positioning
+    from backend_nautilus.hourly_flow.config import POSITIONING_ENDPOINTS
+
+    now = 1_798_000_000_000
+    c = _BinanceWindowClient(now, reject_endpoints={"openInterestHist"})
+    state = tmp_path / "state"
+    res = sync_positioning(state, client=c, now_ms=now, backfill_days=30)
+    assert res["status"] == "error"
+    assert res["endpoints"]["openInterestHist"]["status"] == "error"
+    assert "400" in res["endpoints"]["openInterestHist"]["error"]
+    for ep in ("topLongShortPositionRatio", "globalLongShortAccountRatio"):
+        assert res["endpoints"][ep]["status"] == "ok"
+        assert res["endpoints"][ep]["rows"] > 0
+    stored = load_positioning(state)
+    assert not stored["openInterestHist"]
+    assert stored["topLongShortPositionRatio"]
+    assert stored["globalLongShortAccountRatio"]
+
+    # Endpoint recovers on a later sync; previously stored series stay populated.
+    c.reject_endpoints.clear()
+    c.calls.clear()
+    now2 = now + 600_000
+    c.now_ms = now2
+    res2 = sync_positioning(state, client=c, now_ms=now2, backfill_days=30)
+    assert res2["status"] == "ok", res2
+    stored2 = load_positioning(state)
+    for ep in POSITIONING_ENDPOINTS:
+        assert res2["endpoints"][ep]["status"] == "ok"
+        assert stored2[ep]
+    assert res2["endpoints"]["openInterestHist"]["mode"] == "backfill"
+    assert res2["endpoints"]["topLongShortPositionRatio"]["mode"] == "incremental"
+
+
 def test_live_refresh_trade_cadence_and_depth_file_watcher(tmp_path):
     from backend_nautilus.hourly_flow.service import HourlyFlowService, _depth_signature
 
