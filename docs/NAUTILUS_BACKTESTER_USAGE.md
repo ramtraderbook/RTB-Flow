@@ -2426,3 +2426,63 @@ bucketed + mark price) already cover the period; the existing session
 See [exact-price Replay scope](NAUTILUS_RAW_DEPTH_REPLAY.md) for the full
 command, sample raw+bucketed YAML conditions, status fields and measured
 per-snapshot actor timings.
+
+
+## Paper session vs fresh Replay comparison (S9 / T7a)
+
+`scripts/compare_paper_replay.py` compares one paper session (its
+`snapshot.json` + log, plus an optional trace) with a fresh
+`nautilus_trade_fill` Replay of the same period, trade by trade. It is pure
+and deterministic on its inputs; no wall-clock enters the comparison.
+
+```bash
+# 1. Assemble a private Replay data dir outside data/ (read-only source):
+#    cuts aggTrades to the span from Data's aggTrades_tape (validating
+#    aggregate-trade-id continuity, gaps fail closed) and links the read-only
+#    depth dirs (Windows directory junction / POSIX symlink).
+python -B scripts/compare_paper_replay.py prepare-data \
+  --source-data-dir <repo>/data \
+  --replay-data-dir <outside-repo>/replay_data \
+  --start-ms <span_start_ms> --end-ms <span_end_ms>
+
+# 2. Run the fresh Replay with the span-bounded trace observer, then compare.
+#    Real case evsmoke4 (paper-log/snapshot and Replay output paths are local):
+python -B scripts/compare_paper_replay.py compare \
+  --paper-log <session.log> --paper-snapshot <snapshot.json> \
+  --replay-output-dir <replay_out> --replay-trace <trace.jsonl> \
+  --output-json <compare.json> --output-md <compare.md> \
+  --decision-tolerance-ms 1000 --trade-tolerance-ms 1000
+```
+
+`compare --run-replay` runs the traced Replay in-process first (use
+`--replay-span-start-ms`/`--replay-span-end-ms` to bound depth/raw-L2 feeds to
+the session span; the private data dir must already have cut `aggTrades` for
+the two UTC dates). `run-replay` is the same step standalone. The tool sets
+Windows below-normal process priority and does not touch Cribado-hashed files.
+
+Output JSON separates:
+
+- **signals** — non-crossing nearest-time decision matching, condition state
+  and watched-key values at each matched decision instant with distance to the
+  nearest Replay watched-key change, and full-condition true intervals when
+  both sides have a condition trace (otherwise replay intervals + observed
+  paper points; interval agreement is `null`).
+- **trades** — entry-group match, exit-reason match, and per-matched-trade fill
+  differences (decision/submit/entry-fill/exit times, decision/submit/fill/
+  exit prices in bps, PnL) plus min/p50/p95/max distributions.
+- **unexplained_differences** — every non-zero divergence classified by kind
+  (missing/extra decisions/trades, timing, price, exit reason, PnL).
+- **Markdown** — short tables for the same sections.
+
+Current paper sessions only log emitted decisions/evaluator calls (HOLD logs
+are suppressed and no continuous watched-key trace is recorded); the paper
+parser therefore reports `paper_condition_trace_available: false`. For an
+**exact** next comparison the paper session should also record, with exchange
+(event) timestamps: the watched registry values/condition booleans at every
+`on_change` event (including blocked/HOLD and skipped-snapshot events), the
+session's own live quote/trade/book stream, order lifecycle with
+accepted/canceled/filled exchange times and L1 best bid/ask, and the warm-up/
+seed state of the 5m windows (or start the strategy after a 5m warm-up). Without
+that, a paper vs Replay condition interval agreement cannot be computed; only
+the observed paper decisions can be projected onto the Replay condition
+timeline.
