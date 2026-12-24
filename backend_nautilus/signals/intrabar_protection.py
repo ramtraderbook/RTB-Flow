@@ -3641,7 +3641,9 @@ class IntrabarProtection:
         now = self._now_ms(None)
         self._ensure_corrective_close(now, self._safe_last_price_fallback())
 
-    def _apply_corrective_fill(self, fill: dict) -> bool:
+    def _apply_corrective_fill(
+        self, fill: dict, *, reason: str = "reconcile_stale_fill",
+    ) -> bool:
         row = self.corrective_row
         if row is None or row.get("status") != "OPEN":
             return False
@@ -3668,7 +3670,7 @@ class IntrabarProtection:
         )
         row["exit_fill_time"] = fill.get("ts_event")
         row["exit_fill_quantity"] = new_exit_qty
-        row["exit_reason"] = "reconcile_stale_fill"
+        row["exit_reason"] = reason
         remaining = max(entry_qty - new_exit_qty, 0.0)
         row["remaining_quantity"] = remaining
         active_trade = getattr(self.s, "_native_open_trade", None)
@@ -3677,7 +3679,7 @@ class IntrabarProtection:
             and getattr(self.s, "_current_position", None) is not None
         )
         if not separate_from_active:
-            self.s._pending_native_exit_reason = "reconcile_stale_fill"
+            self.s._pending_native_exit_reason = reason
             return True
         # The active position episode owns _native_open_trade; this row is a
         # late slice of an older entry booked on its own and closed here.
@@ -3695,7 +3697,10 @@ class IntrabarProtection:
             row["exit_time"] = fill.get("ts_event")
             row["exit_price"] = _f(row.get("exit_fill_price")) or exit_px
             row["status"] = "CLOSED"
-            row["exit_source"] = "late_entry_corrective_close"
+            row["exit_source"] = (
+                "late_entry_corrective_stop" if reason == "stop_loss"
+                else "late_entry_corrective_close"
+            )
             self.corrective_close_ids.clear()
             self.corrective_retry_at_ms = None
             self.corrective_retry_count = 0
@@ -3732,6 +3737,61 @@ class IntrabarProtection:
         if row is None or row.get("status") != "OPEN":
             return False
         return self._apply_corrective_fill(fill)
+
+    def classify_corrective_exit_cid(self, cid: Any) -> bool:
+        """True when `cid` is an exit order whose fill closes the open late slice.
+
+        S18/T10 (W3): the row of a late entry slice closed by the corrective
+        close, its own corrective stop, or any stop/close that ends the slice
+        (when the active episode is already flat/closed) is booked on the
+        corrective row with its own quantity and fees.
+        """
+        text = _cid(cid)
+        row = self.corrective_row
+        if not text or row is None or row.get("status") != "OPEN":
+            return False
+        if text in self.corrective_close_ids or text in self.corrective_stop_ids:
+            return True
+        order = self._order(text)
+        if order is None or not getattr(order, "is_reduce_only", False):
+            return False
+        tags = {str(t) for t in (getattr(order, "tags", None) or ())}
+        if tags & {"RTB-LEG:corrective_stop", "RTB-LEG:reconcile_stale_fill"}:
+            return True
+        if any(tag.startswith("RTB-LEG:take_profit") for tag in tags):
+            return False
+        order_type = _order_type(getattr(order, "order_type", None))
+        if order_type not in ("STOP_MARKET", "MARKET"):
+            return False
+        # A stop/close of the active episode can only close the late slice once
+        # the active episode's own row is gone or fully closed.
+        trade = getattr(self.s, "_native_open_trade", None)
+        if trade is None or trade is row:
+            return True
+        if _cid(trade.get("entry_client_order_id")) == self.corrective_entry_cid:
+            return False
+        if str(trade.get("status")) != "OPEN":
+            return True
+        return _f(trade.get("remaining_quantity")) <= 1e-12
+
+    def on_corrective_exit_fill(self, fill: dict) -> bool:
+        """Book an exit fill (stop, close or corrective order) on the late row."""
+        if not self._live():
+            return False
+        fill = _normalise_fill(fill)
+        row = self.corrective_row
+        if row is None or row.get("status") != "OPEN":
+            return False
+        cid = _cid(fill.get("client_order_id"))
+        order = self._order(cid) if cid else None
+        tags = {str(t) for t in (getattr(order, "tags", None) or ())} if order is not None else set()
+        is_stop = (
+            _order_type(getattr(order, "order_type", None)) == "STOP_MARKET"
+            or "RTB-LEG:stop_loss" in tags
+            or "RTB-LEG:corrective_stop" in tags
+        )
+        reason = "stop_loss" if is_stop else "reconcile_stale_fill"
+        return self._apply_corrective_fill(fill, reason=reason)
 
     def is_corrective_close_cid(self, cid: Any) -> bool:
         text = _cid(cid)

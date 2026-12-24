@@ -755,8 +755,20 @@ su `ts_event` viejo), sin apilar un segundo stop; posición plana cancela todo
 reduce-only restante. Con un stop ejecutando no se redimensionan targets (solo
 se cancelan patas sobrantes) y un resize rechazado mantiene el stop viejo
 hasta el reintento cubriente. Las sesiones live intrabar testnet/mainnet usan
-reconciliación Nautilus 1.231 (open-check 5 s/60 min, position-check 30 s/60 min,
-retries 5/3); paper y `bar_close` no cambian.
+reconciliación Nautilus 1.231 con `reconciliation=True` y SIN open-check ni
+position-check (`position_check_interval_secs=None`: una consulta de posición
+fallida se traga como `[]`, Nautilus la lee como plana e inventa un fill de
+cierre; `open_check_interval_secs=None`: el only-open nunca resuelve una orden
+ausente y el modo `False` deja huérfanos con algo stops de Binance). Los
+reportes perdidos los repara un `ExecutionMassStatus` completo, acotado al
+instrumento, cada 30 s (10 s con posición/slice correctiva expuesta), solo si
+todas las consultas salieron bien (si una falla o queda parcial no cambia
+nada), serializado con el mass status del reconnect, sin bloquear el event
+loop y con peso máximo acotado (60 por pase = 120/min plano / 360/min
+expuesto, contra 2.400/min); un WARNING por pase que repara y estado
+`mass_status_reconciliation` (`last_ts`, `result`, `count`) en el snapshot. Un
+stop cuyo reporte se pierde se repone en ~10 s peor caso. Paper y `bar_close`
+no cambian.
 **Tope de órdenes y prioridad de protección (T9):** el risk engine limita a 5
 órdenes nuevas por segundo; targets y entradas gastan como máximo 2 (entrada
 más un target) y el resto queda reservado para stop protector, reemplazo de
@@ -771,7 +783,9 @@ propio a la distancia de stop de su episodio mientras el cierre se reintenta
 (cada 1–2 s); si el precio ya está más allá del stop solo se reintenta el
 cierre. Ese stop no toca el stop de otra posición abierta y la suma de stops
 reduce-only nunca excede la posición; desaparece cuando la cantidad se cierra
-por cualquier orden.
+por cualquier orden. Si la slice tardía se cierra por cualquier stop, su fila
+queda CLOSED con su cantidad, fees y PnL (`exit_reason=stop_loss`) y las
+entradas se liberan de inmediato (T10/W3).
 
 **Fallas de protección visibles (T5k):** `owner.faults` está acotado a las
 últimas 10 excepciones; se mantiene un conteo por sesión y la última falla

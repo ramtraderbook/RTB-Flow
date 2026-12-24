@@ -142,8 +142,13 @@ def test_fuzz_regressions_type_state_and_late(tmp_path, seed, late):
 def test_intrabar_real_venue_reconciliation_config():
     from scripts import run_live_nautilus as runner
     cfg = runner._intrabar_real_venue_exec_engine_config()
-    assert cfg.open_check_interval_secs == 5.0
-    assert cfg.position_check_interval_secs == 30.0
+    # T10 (W1): Nautilus' position check reads a failed/empty position answer
+    # as flat and invents a closing fill under another position id; the
+    # Binance adapter swallows the failed query into [].  Never enable it.
+    assert cfg.position_check_interval_secs is None
+    # T10 (W2 decision): the open-only check never resolves a missing order;
+    # lost reports are repaired by the periodic full execution mass status.
+    assert cfg.open_check_interval_secs is None
     assert cfg.open_check_open_only is True
     assert cfg.reconciliation is True
 

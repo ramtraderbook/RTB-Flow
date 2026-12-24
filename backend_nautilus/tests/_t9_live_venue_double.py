@@ -470,6 +470,12 @@ def make(tmp, direction="LONG", eo="limit_ioc", tp=50.0, cool=3600, **k):
     s.start()
     s._ee = ee
     v.s, v.cache, v.pf, v.inst, v.ee = s, cache, pf, inst, ee
+    # T10 (S6/S12): mirror main()'s wiring for intrabar sessions on a real
+    # venue — periodic full execution mass status (exchange-time driven by
+    # the strategy's tick handlers, serialized with the adapter's reconnect).
+    from backend_nautilus.live.mass_status import install_periodic_mass_status
+
+    install_periodic_mass_status(s, ee, cl, loop=loop, instrument_id=inst.id)
     return s, v
 
 

@@ -104,10 +104,33 @@
 > órdenes reduce-only restantes. Mientras un stop está ejecutando no se
 > modifica/redimensiona ningún target (solo se cancelan patas sobrantes), y un
 > resize rechazado conserva el stop viejo hasta que el reintento cubra el
-> remanente. En sesiones live intrabar de testnet/mainnet se habilita la
-> reconciliación continua de Nautilus 1.231 (`reconciliation=True`,
-> open-check 5 s/lookback 60 min/only-open, position-check 30 s/lookback 60 min,
-> reintentos 5/3); paper y `bar_close` mantienen la configuración estándar.
+> remanente.
+> **T10 — reportes perdidos sin reconectar (S6/S12):** en sesiones live
+> intrabar de testnet/mainnet se mantiene `reconciliation=True` pero
+> `position_check_interval_secs=None` y `open_check_interval_secs=None`: con el
+> adapter de Binance una consulta de posición fallida vuelve como lista vacía,
+> Nautilus la lee como plana e inventa un fill de cierre bajo otro position id
+> (W1); el open-check only-open nunca resuelve una orden ausente, y con
+> `open_check_open_only=False` sus consultas de orden único tratan mal los algo
+> stops de Binance (huérfanos tras un stream silencioso) además de costar
+> 500-960 de peso de requests por minuto. En su lugar corre
+> `PeriodicMassStatusReconciler` (`backend_nautilus/live/mass_status.py`) sobre
+> tiempo de exchange: un `ExecutionMassStatus` completo y acotado al
+> instrumento (los generadores del adapter, reconciliado con
+> `LiveExecutionEngine.reconcile_execution_mass_status`) cada 30 s plano y
+> cada 10 s con posición o slice correctiva expuesta. Si alguna consulta HTTP
+> lanzó excepción (el adapter traga `BinanceError` y devuelve `[]`/reportes
+> parciales) o no salieron las tres listas, el pase se descarta y no cambia
+> nada. Un solo lock serializa el pase con el mass status del reconnect (nunca
+> dos a la vez); el pase no bloquea el event loop (solo espera consultas async
+> del adapter). Peso máximo acotado: 60 por pase (120/min plano = 5 % de
+> 2.400/min; 360/min expuesto = 15 %). Un pase que repara estado (cambia estado/
+> fill de una orden o la posición neta) emite un WARNING; el snapshot lleva
+> `mass_status_reconciliation` con `last_ts`, `result`, `count`,
+> `repaired_count`, `last_repaired_ts`, `busy_skips` e intervalos. Peor tiempo
+> descubierto de un stop cuyo reporte se pierde: ~10 s más el round trip
+> (medido 10,0 s en el barrido A1). Paper (Sandbox) y `bar_close` mantienen la
+> configuración estándar y no instalan reconciliador.
 >
 > **Tope de pedidos en testnet/mainnet (T9):** el risk engine de Nautilus
 > deniega órdenes nuevas por encima de 5 por segundo: ese es el tope duro de
@@ -149,7 +172,13 @@
 > venue, y un stop correctivo en ejecución nunca se cancela. Se cancela apenas
 > la cantidad correctiva queda cerrada por la orden que sea (cierre o stop),
 > sin huérfanos; el barrido de posición plana omite stops y cierres
-> correctivos mientras una slice correctiva siga abierta.
+> correctivos mientras una slice correctiva siga abierta. Si la fila de la
+> slice tardía se cierra por cualquier stop (su stop correctivo o un stop/
+> cierre que cierra el remanente del venue cuando el episodio activo ya no
+> está), la fila se cierra con su propia cantidad, fees de entrada y salida y
+> PnL realizado (`exit_reason=stop_loss`), nunca queda OPEN ni se crea una
+> fila fantasma `nautilus_position_closed`; las entradas se aceptan de nuevo
+> de inmediato (T10/W3).
 
 
 

@@ -418,12 +418,36 @@ evaluation:
   position sweeps all remaining reduce-only orders. While a stop is executing
   no target is modified or resized (excess target legs may only be cancelled),
   and rejected stop-resize retries remain covered by the old accepted stop.
-  Real testnet/mainnet intrabar sessions use Nautilus 1.231 continuous
-  reconciliation (`LiveExecEngineConfig`: `reconciliation=True`,
-  `open_check_interval_secs=5`, `open_check_lookback_mins=60`,
-  `open_check_open_only=True`, `position_check_interval_secs=30`,
-  `position_check_lookback_mins=60`, missing retries 5/3); paper and
-  `bar_close` keep the stock venue configuration.
+  **Lost reports without a reconnect (T10/S6/S12):** real testnet/mainnet
+  intrabar sessions keep `LiveExecEngineConfig` `reconciliation=True` but
+  `position_check_interval_secs=None` and `open_check_interval_secs=None`.
+  The Nautilus position check treats a failed/empty position answer as flat
+  and invents a closing fill under another position id (the Binance adapter
+  swallows the failed query into `[]`); the open-only check never resolves a
+  missing order, and the `False` variant mis-handles Binance algo stops
+  (orphans after a silent stream) while costing 500-960 request weight/min.
+  Instead, the session runs `PeriodicMassStatusReconciler`
+  (`backend_nautilus/live/mass_status.py`) on exchange event time: a full,
+  instrument-scoped `ExecutionMassStatus` (the adapter's own report
+  generators, reconciled through the public
+  `LiveExecutionEngine.reconcile_execution_mass_status`) every 30 s while
+  flat and every 10 s while a position or a late-entry corrective slice is
+  exposed. A pass that saw any HTTP query exception (the adapter swallows
+  `BinanceError` into `[]`/partial reports) or did not produce all three
+  report lists is discarded and changes nothing. Passes and the adapter's own
+  reconnect mass status share one lock (never two at once, no overlap); the
+  pass only awaits the adapter's async queries (never blocks the event loop).
+  Worst-case request weight is bounded at 60 per pass (`3 x positionRisk` +
+  `openOrders` + `2 x allOrders` + `openAlgoOrders` + `2 x allAlgoOrders` +
+  `2 x userTrades`): 120/min flat (5 % of Binance's 2,400/min) and 360/min
+  exposed (15 %). A pass that repairs cached execution state (an order
+  status/fill or the net position changed) logs one WARNING; the snapshot
+  carries `mass_status_reconciliation` with `last_ts`, `result`, `count`,
+  `repaired_count`, `last_repaired_ts`, `busy_skips` and both intervals.
+  Worst uncovered time for a stop whose report is lost right after a pass:
+  about 10 s plus the query round trip (measured 10.0 s in the A1 sweep).
+  Paper (Sandbox) and `bar_close` keep the stock venue configuration and
+  install no reconciler.
   **Request ceiling on testnet/mainnet (T9):** the Nautilus risk engine denies
   new orders above 5 per second, which is the hard cap for new orders (at most
   50 per 10 s and 300 per minute). Cancels are capped at 4 per second, and all
@@ -455,7 +479,12 @@ evaluation:
   reduce-only STOP (`RTB-LEG:corrective_stop`) covers the corrective quantity
   at the stop distance of its own entry episode (entry price of the slice
   moved by the episode's stop distance) while the close is retried (1 s, then
-  every 2 s). While the price is already beyond that stop, only the close is
+  every 2 s). When the slice's row is closed by any stop (its corrective stop
+  or a stop/close that closes the remaining venue position once the active
+  episode is gone), the row is booked on its own quantity, entry/exit fees
+  and realized PnL with `exit_reason=stop_loss`, never left OPEN and never
+  booked as a phantom position-closed row; entries are accepted again
+  immediately afterwards (T10/W3). While the price is already beyond that stop, only the close is
   retried (no stop the venue would refuse). The corrective stop never touches,
   replaces or cancels the stop of another open position: it is sized to
   `min(corrective remaining, venue position - live active stop leaves)` so the
