@@ -33,6 +33,31 @@ Optional deterministic flags: `--null-draws` (default 5000),
 opens kline or footprint files after 2023-12-31; confirmation ends 2026-12-15
 and no position crosses either boundary (forced close at the last minute).
 
+## Result
+
+T1 implementation and the discovery run are done.
+
+- **Discovery** (code commit `3b4cf13f`, artifacts in
+  `D:/RTB-Flow/results/zone_flow/discovery_v1/`, see `SUMMARY.md`): **no
+  survivor**. A blind recomputation matched 2,420 trades and all 30 gates.
+  G0 zone-and-trend-only was -13.75 bps, equal to random entries; the
+  structural stop was hit in 73–83% of trades.
+- **Follow-up exploration** on 2020–2023 (`diagnostics/`: about 150
+  feature-horizon pairs, 5 stops, 4 flow rules) led to four rules frozen in
+  `PROTOCOL_V2.md`. An independent single run on 2024-01-01..2026-12-15
+  (`confirmation_v2/`, script sha256
+  `e77d2db12d06981d2c404b5de5f0b87eeaa706c5c120f5fa369f9d5500342d08`)
+  produced: K1 +6.1 bps (187 trades, p 0.523), K2 -20.2 bps (241 trades),
+  K3 -3.5%/yr, K4 -19.4%/yr, zone-only control -22.5 bps; **all NOT
+  CONFIRMED**. K3 had p 0.0002 on 2020–2023, a clear example of selection.
+  Minimum detectable effects were 60–90 bps per trade; 2024–2026 is now spent
+  for these rules and no study rerun or rule/gate/statistic change is allowed.
+- **Data note**: monthly Binance aggTrades archives for 2020-04, 2020-05,
+  2020-11 and 2022-08..11 are cut or duplicated; the daily archives are
+  complete (37 days were rebuilt from daily archives; see also the footprint
+  L4 update: absent minute rows in an existing day file are zero flow, not
+  missing data).
+
 ## Frozen rules (preregistered)
 
 - **Data**: 1m klines read via the existing `CompressionMarketSource`
@@ -117,7 +142,10 @@ and no position crosses either boundary (forced close at the last minute).
   funding_cost`. Any missing settlement in the hold makes net unknown/unscored.
   The 5 bps stop slip is part of the exit price/gross.
 - **Neighbours (stability only, never selectable)**: hold 24 h, hold 48 h,
-  hold 120 h, trigger window 2 h, stop buffer 0.25*ATR.
+  hold 120 h, trigger window 2 h, stop buffer 0.25*ATR. Note: G0 fires only
+  on the touch bar itself (age 0), so its 2 h trigger-window neighbour is
+  identical to its primary run and still counts as one of the five listed
+  neighbour variants.
 - **Matched random null**: per observed primary scored trade, draw a random 5m
   decision slot among stage days with the same trend direction and same
   decision-date calendar quarter, apply the observed stop distance in ATR
@@ -126,8 +154,11 @@ and no position crosses either boundary (forced close at the last minute).
   entry boundary must be strictly greater than the previous position's
   block-until: timeout open boundary or stop minute). 5000 fixed-seed draws
   per trigger; one-sided `p = (1 + #{null >= observed}) / (valid_draws + 1)`;
-  MDE = `(1.6448536269514722 + 0.8416212335729143) * null_sd`. The null uses a
-  sparse range-min/max table built once per run for fast draws under 3 GB.
+  MDE at the 5% one-sided level = `(1.6448536269514722 + 0.8416212335729143)
+  * null_sd`; MDE at the 1.25% one-sided level used by the G1–G4 discovery
+  gate = `(2.2414027276049464 + 0.8416212335729143) * null_sd` (both are
+  reported; no gate or statistic changed). The null uses a sparse
+  range-min/max table built once per run for fast draws under 3 GB.
 - **Uplift over G0**: net mean difference (trigger − G0) with paired
   month-block bootstrap over all UTC calendar months of the stage (10000
   draws, fixed seed), one-sided `p = (1 + #{draw_diff <= 0}) / (valid + 1)`.
@@ -135,7 +166,8 @@ and no position crosses either boundary (forced close at the last minute).
   (c) matched-null p <= 0.0125 for G1–G4 (G0: 0.05), (d) >=4/5 neighbours net
   >0, (e) least-favourable single-quarter-removal net mean >0, (f) >=3/4 years
   net >0. G0 is judged with the same discovery gate but reported apart as
-  "zone and trend only" and excluded from the survivor list. Confirmation
+  "zone and trend only" and excluded from the survivor list. S11 does not
+  require uplift over G0: discovery uplift is descriptive only; confirmation
   survivors only: (a) >=50, (b) net mean >0, (c) Holm rejects both matched-null
   and uplift-bootstrap p-values (alpha 0.05 across all survivors' 2k p-values),
   (d) >=4/5 neighbours, (e) quarter-removal mean >0, (f) >=2/3 years net >0.
@@ -145,7 +177,8 @@ and no position crosses either boundary (forced close at the last minute).
   R (`net_bps / stop_distance_bps`), stop rate, median hours held, MFE/MAE in
   ATR, worst trade, max drawdown, annualized return at 1x (geometric product
   of scored net returns over stage calendar days / 365.25), per zone type and
-  per direction descriptive tables, and MDE. Years/quarters use decision date.
+  per direction descriptive tables, and MDE at both the 5% and 1.25%
+  one-sided levels. Years/quarters use decision date.
 
 ## Artifacts
 
@@ -173,7 +206,8 @@ directory:
 Package: `backend_nautilus/analysis/zone_flow/` (`models.py`, `profile.py`,
 `inputs.py`, `engine.py`, `report.py`, `cli.py`) and CLI wrapper
 `scripts/research/zone_flow_study.py`. Tests are synthetic-only:
-`backend_nautilus/tests/analysis/test_zone_flow.py`.
+`backend_nautilus/tests/analysis/test_zone_flow.py` and
+`backend_nautilus/tests/analysis/test_zone_flow_causality.py`.
 
 Reused read-only helpers (never edited): `CompressionMarketSource`
 (`compression_study/source.py`), funding loader/tolerance and `holm_reject` /
@@ -188,7 +222,7 @@ hash surface was changed.
 Focused test command (one process, low priority):
 
 ```text
-D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B -m pytest backend_nautilus/tests/analysis/test_zone_flow.py -q
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B -m pytest backend_nautilus/tests/analysis/test_zone_flow.py backend_nautilus/tests/analysis/test_zone_flow_causality.py -q
 ```
 
 The suite covers value area (hand example, tie both sides, VPOC tie), trend
@@ -199,5 +233,7 @@ matching and admission, all gates on both sides, synthetic planted edge vs
 noise, completed-period zoning + missing footprint day fail-closed, poison
 after decision/exit causality, stage isolation via unreadable poison files
 after 2023-12-31, tampered-gate/no-survivor/bad-input refusals, and byte-level
-determinism. No real historical outcome is computed or inspected in T1; the
+determinism. The causality file adds the post-decision flow-poison check,
+the exact prior-2h delta window boundary and the 5/10/11 null-admission
+boundary. No real historical outcome is computed or inspected in T1; the
 parent runs the real discovery/confirmation studies.

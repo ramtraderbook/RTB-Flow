@@ -824,6 +824,7 @@ def _run_matched_null(observed_trades: Sequence[Mapping],
         'null_p05_bps': None, 'null_p95_bps': None, 'null_max_bps': None,
         'exceedances': None, 'valid_draws': 0, 'draws': int(draws),
         'seed': int(seed), 'p_value': None, 'mde_bps': None,
+        'mde_bps_1_25pct': None,
     }
     if not observed:
         return empty
@@ -979,6 +980,7 @@ def _run_matched_null(observed_trades: Sequence[Mapping],
     p_value = float((1.0 + exceed) / (valid_draws + 1.0))
     std = float(means.std(ddof=1)) if valid_draws > 1 else 0.0
     mde = float((1.6448536269514722 + 0.8416212335729143) * std)
+    mde_1_25 = float((2.2414027276049464 + 0.8416212335729143) * std)
     return {
         'observed_bps': observed_mean,
         'null_mean_bps': float(means.mean()),
@@ -989,6 +991,7 @@ def _run_matched_null(observed_trades: Sequence[Mapping],
         'exceedances': exceed, 'valid_draws': valid_draws,
         'draws': int(draws), 'seed': int(seed),
         'p_value': p_value, 'mde_bps': mde,
+        'mde_bps_1_25pct': mde_1_25,
     }
 
 
@@ -1979,6 +1982,7 @@ def run_study(paths: StudyPaths, config: Config, *,
             cost_bps=config.cost_bps, null_tables=null_tables)
         null_by_trigger[trigger] = matched
         stats['mde_bps'] = matched.get('mde_bps')
+        stats['mde_bps_1_25pct'] = matched.get('mde_bps_1_25pct')
         trigger_stats[trigger] = stats
         # Neighbours.
         positive_count = 0
@@ -2015,6 +2019,7 @@ def run_study(paths: StudyPaths, config: Config, *,
             'draws': matched.get('draws'), 'seed': matched.get('seed'),
             'p_value': matched.get('p_value'),
             'mde_bps': matched.get('mde_bps'),
+            'mde_bps_1_25pct': matched.get('mde_bps_1_25pct'),
             'bootstrap_ci_low': None, 'bootstrap_ci_high': None,
         })
         # Per-year rows for every stage year.
@@ -2097,6 +2102,7 @@ def run_study(paths: StudyPaths, config: Config, *,
             'draws': uplift.get('draws'), 'seed': uplift.get('seed'),
             'p_value': uplift.get('p_value'),
             'mde_bps': None,
+            'mde_bps_1_25pct': None,
             'bootstrap_ci_low': uplift.get('ci_low'),
             'bootstrap_ci_high': uplift.get('ci_high'),
         })

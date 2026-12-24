@@ -38,7 +38,7 @@ NULL_FIELDS = (
     'stage', 'trigger', 'name', 'statistic', 'observed', 'null_mean',
     'null_sd', 'null_p05', 'null_p95', 'null_max', 'exceedances',
     'valid_draws', 'draws', 'seed', 'p_value', 'mde_bps',
-    'bootstrap_ci_low', 'bootstrap_ci_high',
+    'mde_bps_1_25pct', 'bootstrap_ci_low', 'bootstrap_ci_high',
 )
 COVERAGE_FIELDS = (
     'stage', 'month', 'trigger', 'days_total', 'days_klines_complete',
@@ -193,9 +193,10 @@ def build_summary(result: StudyResult) -> str:
         'inclusive UTC; no position crosses the stage boundary (closed at the '
         'last minute of the stage).',
         '- Discovery reads no kline or footprint file after the discovery '
-        'cutoff 2023-12-31. Missing footprint days leave their day/week zones '
-        'and order-flow statistics missing (no silent fill). Footprint days '
-        'require both fp and sz complete 1440-minute files.',
+        'cutoff 2023-12-31. An existing fp+sz day file pair is a present day; '
+        'absent minute rows inside it are zero flow (not missing data). A '
+        'missing/invalid day file pair leaves its day/week zones and '
+        'order-flow statistics missing (no silent fill).',
         '- Trend uses completed days D-25..D-1 (SMA20(D-1) vs SMA20(D-6), '
         'strict); ATR14 uses D-15..D-1; value-area expansion ties include both '
         'sides. Trailing percentiles use 30 completed UTC days before the '
@@ -214,9 +215,10 @@ def build_summary(result: StudyResult) -> str:
         '| Trigger | Scored | Long | Short | Win rate | Avg win bps | '
         'Avg loss bps | Payoff | Profit factor | Net mean bps | '
         'Net median bps | Avg R | Stop rate | Median hours | MFE ATR | '
-        'MAE ATR | Worst bps | Max DD bps | Annualized 1x | MDE bps |',
+        'MAE ATR | Worst bps | Max DD bps | Annualized 1x | MDE bps | '
+        'MDE bps (1.25%) |',
         '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
-        '---:|---:|---:|---:|---:|---:|---:|---:|',
+        '---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ])
     matched_by_trigger = {row['trigger']: row for row in result.null_rows
                           if row['statistic'] == 'matched_null_mean_net_bps'}
@@ -242,12 +244,16 @@ def build_summary(result: StudyResult) -> str:
             f"{_number(stats.get('worst_bps'), '.2f')} | "
             f"{_number(stats.get('max_drawdown_bps'), '.2f')} | "
             f"{_number(stats.get('annualized_return'), '.4f')} | "
-            f"{_number(nrow.get('mde_bps'), '.2f')} |")
+            f"{_number(nrow.get('mde_bps'), '.2f')} | "
+            f"{_number(nrow.get('mde_bps_1_25pct'), '.2f')} |")
     lines.extend([
         '',
         'Annualized 1x compounds the scored net trade returns sequentially '
         'over the stage calendar days; median hours held and MFE/MAE are in '
-        'ATR units. Costs 8/20 bps means are in per_year.csv and trades.csv.',
+        'ATR units. MDE bps is the 5% one-sided minimum detectable effect; '
+        'MDE bps (1.25%) is the same null spread at the 1.25% one-sided '
+        'level used by the G1-G4 discovery gate. Costs 8/20 bps means are in '
+        'per_year.csv and trades.csv.',
         '',
         '## Trades per year',
         '',
@@ -358,7 +364,8 @@ def build_summary(result: StudyResult) -> str:
         '## Coverage and resource notes',
         '',
         '- Per-month data and trigger coverage is in coverage.csv '
-        '(missing footprint days are reported, never filled).',
+        '(missing footprint day files are reported, never filled; absent '
+        'minute rows in an existing day are zero flow).',
         '- Reused read-only helpers: CompressionMarketSource (1m klines), '
         'positioning funding loader/Holm, external-study min_quarter_removal, '
         'safe deterministic atomic report pattern. No Cribado cache surface '
