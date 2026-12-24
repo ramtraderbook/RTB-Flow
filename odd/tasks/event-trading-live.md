@@ -42,7 +42,7 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - [x] T5h — S16 — writer, then an independent verifier — commit: `fix(live): keep the depth that bucketed keys need`
 - [x] T5i — S6, S11, S12, S16 — writer, then the same verifier — commit: `fix(live): close the findings of the independent verifier`
 - [x] T5j — S6, S12 — writer, then the same verifier — commit: `fix(live): one owner for stops and closes under venue faults`
-- [ ] T5k — S17 — writer — commit: `fix(live): keep intrabar testnet execution closed and expose protection faults`
+- [x] T5k — S17 — writer — commit: `fix(live): keep intrabar testnet execution closed and expose protection faults`
 - [ ] T8 — S6, S12 (L36: T1, T2, T3) — next branch, opens testnet again — writer and verifier
 - [x] T6 — S8 — Judgment Day (ESCALATED, L25; remaining defect repaired in T5h)
 - [x] T7a — S9 — writer — commit: `feat(live): compare a paper session with its Replay` (branch feat/paper-replay-compare)

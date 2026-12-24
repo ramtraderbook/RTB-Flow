@@ -164,6 +164,9 @@ _SESSION_METADATA_KEYS = (
     "entries_refused",
     "entries_refused_by_reason",
     "depth_feed",
+    "protection_faults",
+    "protection_fault_count",
+    "protection_fault_last",
 )
 
 

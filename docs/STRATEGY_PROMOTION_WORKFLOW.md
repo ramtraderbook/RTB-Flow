@@ -861,19 +861,30 @@ local con env vars del operador (ningún endpoint HTTP arma mainnet), y armar el
 además de todos los defaults invertidos, evidencia sostenida de testnet más un enable manual
 multi-paso. Ver el runbook secuencial abajo.
 
-**Intrabar event strategies in paper/testnet:** `evaluation.mode: interval`
-and `on_change` (including `limit_fok`/`limit_ioc`) run in paper and testnet with
-the same strategy code; paper/testnet always enable native bracket exits for
-those modes and the runner logs it. They subscribe to the real quote stream;
+**Intrabar event strategies — available today in backtest and paper; real
+testnet and mainnet closed (T5k/S17):** `evaluation.mode: interval` and
+`on_change` (including `limit_fok`/`limit_ioc`) run in Replay Nautilus and in
+paper with the same strategy code; paper (and simulated `--testnet`, which uses
+testnet market data with Sandbox/SimulatedExchange fills; API `mode=testnet`
+appends only `--testnet`) always enables native bracket exits for those modes
+and the runner logs it. Real order submission on testnet (`--testnet-exec`,
+every argparse abbreviation and supervisor path) rejects `interval`/`on_change`
+and `limit_fok`/`limit_ioc` with exit 2 before any network or node work until
+the pending protection work (T8) is verified: "intrabar execution on testnet is
+closed until the pending protection work (T8) is verified; use paper."
+`bar_close` on `--testnet-exec` is unchanged. Protection faults are visible in
+the snapshot/API (bounded `owner.faults`, per-session count and last fault under
+`protection_faults`/`protection_fault_count`/`protection_fault_last`, one
+CRITICAL per position). They subscribe to the real quote stream;
 stops/targets never fill from a price preceding entry and FOK/IOC never wait for
 a paired quote. Intrabar paper feeds the Sandbox book from the real quote stream
 only (trades still drive the strategy but do not advance the simulated book
 clock); the strategy submits at the decision trade when that book is not older
 than the decision, never from a stale burst. After a TP1 partial the live stop
 is resized to the confirmed remainder for all intrabar entry types. Mainnet
-(`--real`/`--mainnet-exec`) rejects `interval`/
+(`--real`/`--mainnet-exec`) also rejects `interval`/
 `on_change` and `limit_fok`/`limit_ioc` with exit 2 before any network or node
-work (CLI, API and supervisor). Testnet restart with a persisted open position
+work (CLI, API and supervisor) and remains blocked/gated. Testnet restart with a persisted open position
 still refuses to arm (fail-closed reconciliation); paper Sandbox boots flat.
 Session snapshots/API listings include `evaluation_mode`,
 `evaluation_interval_seconds`, `entry_order`, `entries_killed`, and per-entry

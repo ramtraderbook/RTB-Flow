@@ -7,6 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from backend_nautilus.tests._t5k_fault_guard import (  # noqa: F401
+    _t5k_no_swallowed_protection_faults,
+    assert_no_swallowed_fault,
+    forget_strategy,
+)
+
 from backend_nautilus.tests import test_intrabar_partial_entries as h
 
 
@@ -785,6 +791,8 @@ def _random_sequence(seed, tmp_path):
     stats["max_close_1s"] = _max_window(close_times)
     stats["max_orders_1s"] = max(stats["max_stop_1s"], stats["max_close_1s"])
     stats["max_uncovered_ms"] = int(round(longest_uncovered))
+    assert_no_swallowed_fault(strat)
+    forget_strategy(strat)
     return uncovered, reversed_any, stats
 
 

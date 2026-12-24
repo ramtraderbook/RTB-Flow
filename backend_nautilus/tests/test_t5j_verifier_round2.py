@@ -1,6 +1,10 @@
 """Second verifier round: S6/S12 regressions of T5i (target: backend_nautilus/tests/)."""
 import pytest
 
+from backend_nautilus.tests._t5k_fault_guard import (  # noqa: F401
+    _t5k_no_swallowed_protection_faults,
+)
+
 from backend_nautilus.signals.exit_manager import ExitSignal
 from backend_nautilus.tests import test_intrabar_partial_entries as h
 

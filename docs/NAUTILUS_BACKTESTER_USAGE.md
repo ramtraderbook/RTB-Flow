@@ -176,7 +176,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills. It is a **fixed-slippage baseline, NOT a pessimistic floor**: `TradeSimulator` fills synchronously at the signal price with no next-tick drift, so it does not bound real execution from below — a live/real fill can still be worse than compat's number.
 
-### Intrabar entry evaluation (opt-in, Replay Nautilus and live paper/testnet)
+### Intrabar entry evaluation (opt-in: Replay Nautilus, live paper and simulated testnet)
 
 A YAML strategy may opt into tick-driven entry evaluation with the optional
 top-level `evaluation` mapping (see `manual/MANUAL_YAML.md` for field syntax and
@@ -192,11 +192,25 @@ evaluation:
 - **Default unchanged:** absent `evaluation` or `mode: bar_close` keeps today's
   5m bar-close evaluation, price source (`ohlcv_close`) and byte-identical
   `metrics.json`, `trades.json` and `equity.json` (no new result keys).
-- **Live (`paper` / `--testnet-exec`):** `interval` and `on_change` run the same
-  strategy code in paper (Sandbox) and testnet, using command/event timestamps
-  from the exchange (never wall clock). Paper/testnet always enable native
-  bracket exits for these modes (there is no bar-close alternative inside the
-  bar); the runner logs that it did so. Live intrabar strategies subscribe to
+- **Live available today — backtest and paper; closed for real testnet and
+  mainnet (S17/T5k):** `interval`/`on_change` and `limit_fok`/`limit_ioc` run
+  in Replay Nautilus and in paper (Sandbox fills). The lane modes are:
+  `--testnet` (testnet market data, still Sandbox/SimulatedExchange simulated
+  fills — same execution model as paper, so it also accepts these modes), and
+  `--testnet-exec` (real order submission to Binance testnet). Until the
+  pending protection work (T8) is verified, **real testnet order submission
+  (`--testnet-exec`, including unambiguous argparse abbreviations and the
+  supervisor/API paths that request it) with `interval`/`on_change` or
+  `limit_fok`/`limit_ioc` is rejected with exit 2 before any network or node
+  creation**: `intrabar execution on testnet is closed until the pending
+  protection work (T8) is verified; use paper.` `bar_close` on `--testnet-exec`
+  is unchanged. API `mode` only accepts `paper` or `testnet` (and `testnet`
+  appends only `--testnet`, simulated execution); it can never arm
+  `--testnet-exec`. Mainnet (`--real`/`--mainnet-exec`) likewise rejects these
+  modes/orders before any network or node work. Live intrabar strategies use
+  command/event timestamps from the exchange (never wall clock) and always
+  enable native bracket exits for these modes (there is no bar-close
+  alternative inside the bar); the runner logs that it did so. Live intrabar strategies subscribe to
   the real quote stream so the venue has a real best bid/ask, and quotes older
   than the last processed trade are ignored by the strategy. For intrabar paper
   the Sandbox book is fed by the real quote stream only (`trade_execution=False`)
@@ -467,19 +481,24 @@ evaluation:
   INFO HOLD logging.
 - **Limits (fail-closed, clear message naming the strategy and reason; same for
   `interval` and `on_change`):**
-  - **Cribado and mainnet only are rejected.** Cribado (single and batch cache
-    evaluators) rejects intrabar strategies before loading any cache; the
-    mainnet CLI lane rejects `interval`/`on_change` before any network or node
-    work (exit 2), as do the API and supervisor entry points. Paper and testnet
-    run these modes with automatic native brackets. Generator/Campaign cache
-    callers inherit the Cribado rejection.
+  - **Cribado, real testnet order submission, and mainnet are rejected.**
+    Cribado (single and batch cache evaluators) rejects intrabar strategies
+    before loading any cache. `--testnet-exec` rejects `interval`/`on_change`
+    and `limit_fok`/`limit_ioc` before any network or node work (exit 2, T8
+    closed), as do the CLI, supervisor and API entry points; plain `--testnet`
+    (testnet market data with simulated fills) and API `mode=testnet` behave
+    like paper. Mainnet (`--real`/`--mainnet-exec`) rejects these modes/orders
+    before any network or node work, as do the API and supervisor entry
+    points. Paper and simulated testnet run these modes with automatic native
+    brackets. Generator/Campaign cache callers inherit the Cribado rejection.
   - **No maker execution:** `execution.entry_order: limit` (and post-only
     maker `tp_order: limit_post_only`) is rejected. Taker LIMIT
     `execution.entry_order: limit_fok` / `limit_ioc` with mandatory
     `max_slippage_bps` (0..1000) is supported here with
-    `nautilus_trade_fill` in Replay and live paper/testnet; it is rejected
-    clearly in `bar_close`, Cribado, compat, `nautilus_l2_fill` and mainnet
-    (see "Taker LIMIT FOK/IOC entries" below).
+    `nautilus_trade_fill` in Replay and live paper (and simulated `--testnet`);
+    it is rejected clearly in `bar_close`, Cribado, compat, `nautilus_l2_fill`,
+    real testnet (`--testnet-exec`, T8 closed) and mainnet (see "Taker LIMIT
+    FOK/IOC entries" below).
   - **Native bracket exits required:** `--legacy-bar-exits` (or
     `native_bracket_exits=False`) is rejected.
   - **No mixed settings in one engine:** loading a whole directory is tolerant
@@ -809,9 +828,10 @@ execution:
   with no fill.
 - **Submission and kills.** The order is a `post_only=False` LIMIT with TIF
   FOK/IOC. In Replay it is submitted on the next paired quote tick. In live
-  intrabar paper/testnet it is submitted at the decision when the real quote
-  book is not older than the decision trade (and not more than 1 s ahead in
-  exchange time); otherwise it waits for the next fresh quote/trade.
+  intrabar paper (and simulated `--testnet`) it is submitted at the decision
+  when the real quote book is not older than the decision trade (and not more
+  than 1 s ahead in exchange time); otherwise it waits for the next fresh
+  quote/trade.
   A killed order leaves no position, signal, cooldown, daily slot or tracked
   entry state; a later event can enter again. FOK never fills partially. IOC may
   fill partially: the accepted position, native stop/targets, fees and ledger
@@ -849,11 +869,24 @@ execution:
   top of the fill as a second charge. `max_slippage_bps` bounds the order price
   only.
 - **Scope.** `limit_fok`/`limit_ioc` require `interval` or `on_change` plus
-  `nautilus_trade_fill`. Replay and live paper/testnet support them; `bar_close`,
-  Cribado/cache, compat, `nautilus_l2_fill` and mainnet reject them clearly
-  (mainnet before any network or node work). `entry_offset_bps` and
-  `entry_timeout_seconds` are rejected together with these order types, and
+  `nautilus_trade_fill`. Replay and live paper (and simulated `--testnet`)
+  support them; `bar_close`, Cribado/cache, compat, `nautilus_l2_fill`, real
+  testnet (`--testnet-exec`, T8 closed) and mainnet reject them clearly
+  (testnet-exec/mainnet before any network or node work). `entry_offset_bps`
+  and `entry_timeout_seconds` are rejected together with these order types, and
   `max_slippage_bps` is rejected on `market`/`limit`.
+
+### Live protection faults (T5k)
+
+`IntrabarProtection.faults` is bounded to the last 10 exceptions; the owner
+keeps a per-session `fault_count` and the last fault (`label`, `type`,
+`message`). A swallowed protection fault logs one CRITICAL per position (reset
+when a new position opens) and is exposed in the live session snapshot under
+`protection_faults` (`{count, last, recorded}`) plus `protection_fault_count`
+and `protection_fault_last`; the API `/live/state` returns the snapshot and
+`/live/sessions` propagates the same fields. `_service_corrective` and
+`_last_price_fallback` run under the same fault guard as the other protection
+callbacks; the fallback logic itself is unchanged until T8.
 
 ### Funding Settlement (bar-close v1, native lane only)
 

@@ -109,7 +109,7 @@ def test_cli_mainnet_rejects_limit_tif_before_network(tmp_path, monkeypatch, cap
     assert "mainnet" in err.lower() or "--real" in err
 
 
-@pytest.mark.parametrize("flags", [[], ["--testnet"], ["--testnet-exec", "--session-id", "tn-001"]])
+@pytest.mark.parametrize("flags", [[], ["--testnet"]])
 @pytest.mark.parametrize("mode,entry_order", [
     ("interval", None),
     ("interval", "limit_fok"),
@@ -131,6 +131,61 @@ def test_cli_paper_and_testnet_accept_intrabar_and_tif_to_live_boundary(
     )
     monkeypatch.setattr(sys, "argv", [
         "run_live_nautilus.py", "--strategy", name, "--strategies-dir", str(tmp_path), *flags,
+    ])
+    with pytest.raises(_BoundaryReached):
+        live_runner.main()
+
+
+@pytest.mark.parametrize("testnet_flag", ["--testnet-exec", "--testnet-e"])
+@pytest.mark.parametrize("mode,entry_order", [
+    ("interval", None),
+    ("on_change", None),
+    ("interval", "limit_fok"),
+    ("on_change", "limit_fok"),
+    ("on_change", "limit_ioc"),
+])
+def test_cli_testnet_exec_rejects_intrabar_and_tif_before_network(
+    tmp_path, monkeypatch, capsys, testnet_flag, mode, entry_order,
+):
+    import scripts.run_live_nautilus as live_runner
+
+    name = f"live_tn_closed_{mode}_{entry_order or 'market'}"
+    _write_live_probe(tmp_path, name, mode=mode, entry_order=entry_order)
+    monkeypatch.setattr(live_runner, "_load_dotenv", lambda root: None)
+    monkeypatch.setattr(
+        live_runner, "_check_live_feed_coverage",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("crossed network/startup boundary")),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "run_live_nautilus.py", "--strategy", name, "--strategies-dir", str(tmp_path),
+        testnet_flag, "--session-id", "tn-closed-001",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        live_runner.main()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert name in err
+    assert "intrabar execution on testnet is closed until the pending protection work (T8) is verified; use paper" in err
+    if entry_order:
+        assert entry_order in err
+
+
+@pytest.mark.parametrize("testnet_flag", ["--testnet-exec", "--testnet-e"])
+def test_cli_testnet_exec_allows_bar_close_market_to_live_boundary(
+    tmp_path, monkeypatch, testnet_flag,
+):
+    import scripts.run_live_nautilus as live_runner
+
+    name = "live_tn_bar_close_ok"
+    _write_live_probe(tmp_path, name, mode="bar_close")
+    monkeypatch.setattr(live_runner, "_load_dotenv", lambda root: None)
+    monkeypatch.setattr(
+        live_runner, "_check_live_feed_coverage",
+        lambda *a, **k: (_ for _ in ()).throw(_BoundaryReached("reached live boundary")),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "run_live_nautilus.py", "--strategy", name, "--strategies-dir", str(tmp_path),
+        testnet_flag, "--session-id", "tn-bc-001",
     ])
     with pytest.raises(_BoundaryReached):
         live_runner.main()
@@ -199,16 +254,50 @@ def test_supervisor_mainnet_refuses_intrabar_and_tif_before_spawn(tmp_path):
         assert strategy in msg
         assert "mainnet" in msg.lower() or "--real" in msg
 
-    # Testnet-exec is not mainnet: interval must be forwarded, not refused.
+    # Plain --testnet is testnet market data with simulated execution, so the
+    # intrabar strategy is forwarded, not refused.
     spec = ts.NodeSpec(
         name="sup_ok", strategy="sup_interval_probe", session_id="sup_ok_s",
-        venv_python="/fake/python", extra_args=["--testnet-exec"],
+        venv_python="/fake/python", extra_args=["--testnet"],
     )
     spawned = []
     node = ts.NodeSupervisor(spec, str(tmp_path), spawn_fn=lambda cmd: spawned.append(cmd) or MagicMock())
     node.start(0.0)
     assert len(spawned) == 1
     assert "--strategy" in spawned[0]
+
+
+@pytest.mark.parametrize("flag", ["--testnet-exec", "--testnet-e"])
+@pytest.mark.parametrize("strategy", ["sup_interval_probe", "sup_tif_probe"])
+def test_supervisor_testnet_exec_refuses_intrabar_and_tif_before_spawn(
+    tmp_path, flag, strategy,
+):
+    import scripts.trading_supervisor as ts
+
+    strategies_dir = tmp_path / "backend" / "signals" / "strategies"
+    strategies_dir.mkdir(parents=True)
+    _write_yaml(
+        strategies_dir, "sup_interval_probe",
+        evaluation={"mode": "interval", "interval_seconds": 0.5},
+    )
+    _write_yaml(
+        strategies_dir, "sup_tif_probe", evaluation={"mode": "on_change"},
+        extra={"execution": {"entry_order": "limit_fok", "max_slippage_bps": 10}},
+    )
+    spawned = []
+    spec = ts.NodeSpec(
+        name="sup_tn_closed", strategy=strategy, session_id="sup_tn_closed_s",
+        venv_python="/fake/python", extra_args=[flag],
+    )
+    node = ts.NodeSupervisor(
+        spec, str(tmp_path), spawn_fn=lambda cmd: spawned.append(cmd) or MagicMock(),
+    )
+    with pytest.raises(ValueError) as exc:
+        node.start(0.0)
+    assert spawned == []
+    msg = str(exc.value)
+    assert strategy in msg
+    assert "intrabar execution on testnet is closed until the pending protection work (T8) is verified; use paper" in msg
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -651,6 +740,14 @@ def test_snapshot_and_api_status_include_evaluation_and_entry_metadata(tmp_path,
             "entries_killed": 2,
             "limit_tif_entry": {"submitted": 3, "filled": 1, "killed": 2},
         },
+        protection_fault_status=lambda: {
+            "count": 2,
+            "last": {
+                "label": "on_trade_tick",
+                "type": "RuntimeError",
+                "message": "boom",
+            },
+        },
     )
     args = argparse.Namespace(strategy="meta_probe", testnet=False)
     registry = MagicMock()
@@ -666,6 +763,10 @@ def test_snapshot_and_api_status_include_evaluation_and_entry_metadata(tmp_path,
     assert snap["evaluation_interval_seconds"] == 0.5
     assert snap["entry_order"] == "limit_fok"
     assert snap["entries_killed"] == 2
+    assert snap["protection_faults"]["count"] == 2
+    assert snap["protection_faults"]["last"]["message"] == "boom"
+    assert snap["protection_fault_count"] == 2
+    assert snap["protection_fault_last"]["type"] == "RuntimeError"
     trade_out = snap["trade_history"][0]
     assert trade_out["entry_intended_time"] == _BASE_MS + 1_000
     assert trade_out["entry_submit_time"] == _BASE_MS + 1_400
@@ -688,6 +789,9 @@ def test_snapshot_and_api_status_include_evaluation_and_entry_metadata(tmp_path,
     assert row["evaluation_interval_seconds"] == 0.5
     assert row["entry_order"] == "limit_fok"
     assert row["entries_killed"] == 2
+    assert row["protection_faults"]["count"] == 2
+    assert row["protection_fault_count"] == 2
+    assert row["protection_fault_last"]["message"] == "boom"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

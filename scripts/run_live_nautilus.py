@@ -1241,21 +1241,28 @@ def _intrabar_run_requires_native_brackets(loaded_strategy: Any) -> bool:
 
 
 def _reject_intrabar_evaluation_live(
-    loaded_strategy: Any, *, mainnet: bool = False,
+    loaded_strategy: Any, *, mainnet: bool = False, testnet_exec: bool = False,
 ) -> None:
-    """Rechaza intrabar/FOK-IOC en MAINNET antes de red o nodo (exit 2).
+    """Rechaza intrabar/FOK-IOC en MAINNET o testnet real antes de red o nodo (exit 2).
 
-    Paper y testnet corren estos modos con native brackets; API nunca arma
-    mainnet y el supervisor valida el mismo criterio antes de hacer spawn.
+    Paper, --testnet (datos testnet con ejecución simulada) y API mode=testnet
+    corren estos modos con native brackets; el supervisor valida el mismo
+    criterio antes de hacer spawn.
     """
-    if not mainnet:
-        return
-    from backend_nautilus.live.live_scope import mainnet_unsupported_reason
+    if mainnet:
+        from backend_nautilus.live.live_scope import mainnet_unsupported_reason
 
-    reason = mainnet_unsupported_reason(loaded_strategy)
-    if reason:
-        print(f"ERROR: {reason}", file=sys.stderr)
-        sys.exit(2)
+        reason = mainnet_unsupported_reason(loaded_strategy)
+        if reason:
+            print(f"ERROR: {reason}", file=sys.stderr)
+            sys.exit(2)
+    if testnet_exec:
+        from backend_nautilus.live.live_scope import testnet_exec_unsupported_reason
+
+        reason = testnet_exec_unsupported_reason(loaded_strategy)
+        if reason:
+            print(f"ERROR: {reason}", file=sys.stderr)
+            sys.exit(2)
 
 def _layering_actor_needed(strategy_name: str, strategies_dir: str, *, loaded_strategy: Any = None) -> bool:
     """Phase 6 (raw-L2 depth feed pilot): does `strategy_name` reference any
@@ -3923,6 +3930,7 @@ class _PublisherThread(threading.Thread):
 
         evaluation_metadata: dict = {}
         entry_metadata: dict = {}
+        protection_faults: Optional[dict] = None
         depth_feed_status: Optional[dict] = None
         try:
             depth_provider = getattr(self._strategy, "_live_depth_status_provider", None)
@@ -3945,6 +3953,18 @@ class _PublisherThread(threading.Thread):
                 entry_metadata.update(entry_fn() or {})
         except Exception:
             entry_metadata = {}
+        try:
+            fault_fn = getattr(self._strategy, "protection_fault_status", None)
+            if callable(fault_fn):
+                raw_faults = fault_fn()
+                if isinstance(raw_faults, dict):
+                    protection_faults = {
+                        "count": int(raw_faults.get("count", 0) or 0),
+                        "last": raw_faults.get("last"),
+                        "recorded": int(raw_faults.get("recorded", 0) or 0),
+                    }
+        except Exception:
+            protection_faults = None
         if evaluation_metadata.get("evaluation_mode") in ("interval", "on_change"):
             entry_metadata.setdefault("entry_order", "market")
             entry_metadata.setdefault("entries_killed", 0)
@@ -4049,6 +4069,14 @@ class _PublisherThread(threading.Thread):
             "flatten_execution_failure_count": flatten_execution_failure_count,
             **evaluation_metadata,
             **entry_metadata,
+            **(
+                {
+                    "protection_faults": protection_faults,
+                    "protection_fault_count": protection_faults["count"],
+                    "protection_fault_last": protection_faults["last"],
+                }
+                if protection_faults is not None else {}
+            ),
         }
         # Phase 6: sanitize non-finite values before JSON serialization.
         # _atomic_write_json uses allow_nan=False as final defense; this
@@ -5673,7 +5701,9 @@ def main() -> None:
         _raw_l2_stored_limit = _raw_l2_storage_policy["max_levels_per_side"]
         _raw_l2_price_band = _raw_l2_storage_policy["price_band_per_side_usd"]
     _reject_intrabar_evaluation_live(
-        loaded_strategy, mainnet=getattr(args, "mainnet_exec", False),
+        loaded_strategy,
+        mainnet=getattr(args, "mainnet_exec", False),
+        testnet_exec=getattr(args, "testnet_exec", False),
     )
     if (
         _intrabar_run_requires_brackets

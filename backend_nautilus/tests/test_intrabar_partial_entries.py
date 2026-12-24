@@ -16,6 +16,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend_nautilus.tests._t5k_fault_guard import (  # noqa: F401
+    _t5k_no_swallowed_protection_faults,
+    assert_no_swallowed_fault,
+    forget_strategy,
+)
+
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -606,6 +612,8 @@ def _build(tmp_path: Path, name: str, *, entry_order="market", direction="LONG",
     if live:
         strat._config.live_mode = True
         strat._native_bracket_exits = True
+    from backend_nautilus.tests._t5k_fault_guard import track_strategy
+    track_strategy(strat)
     return strat, venue, instrument
 
 

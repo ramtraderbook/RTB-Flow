@@ -423,6 +423,18 @@ class YAMLSignalStrategy(Strategy):
             owner.record_fault(label, exc)
             return YAMLSignalStrategy._OWNER_FAULT
 
+    def protection_fault_status(self) -> dict[str, Any]:
+        """Per-session protection fault count and the last fault."""
+        owner = self.__dict__.get("_intrabar_protection_owner")
+        if owner is None:
+            return {"count": 0, "last": None, "recorded": 0}
+        return owner.fault_status()
+
+    def _reset_protection_fault_episode(self) -> None:
+        owner = self.__dict__.get("_intrabar_protection_owner")
+        if owner is not None:
+            owner.reset_fault_episode()
+
     def _owner_bool(self, label: str, method: str, *args, **kwargs) -> bool:
         result = self._owner_call(label, method, *args, **kwargs)
         return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
@@ -2423,16 +2435,6 @@ class YAMLSignalStrategy(Strategy):
         return status_name in {"ACCEPTED", "PENDING_UPDATE", "PENDING_CANCEL"}
 
     def _intrabar_protection_classification(self) -> dict[str, Any]:
-        if _live_intrabar_active(self):
-            result = self._owner_call(
-                "_intrabar_protection_classification",
-                "classification",
-            )
-            if result is not YAMLSignalStrategy._OWNER_FAULT:
-                return result
-            result = self._protection_owner().classification()
-            if result is not None:
-                return result
         """One classification of live intrabar protection.
 
         Every place that retries, accepts, replaces or cancels a stop, or arms
@@ -2450,6 +2452,16 @@ class YAMLSignalStrategy(Strategy):
         - A resting target (take-profit leg) covers nothing, filled in part or
           not.
         """
+        if _live_intrabar_active(self):
+            result = self._owner_call(
+                "_intrabar_protection_classification",
+                "classification",
+            )
+            if result is not YAMLSignalStrategy._OWNER_FAULT:
+                return result
+            result = self._protection_owner().classification()
+            if result is not None:
+                return result
         eps = 1e-12
         open_qty = self._intrabar_protection_open_qty(
             getattr(self, "_native_open_trade", None)
@@ -2780,7 +2792,7 @@ class YAMLSignalStrategy(Strategy):
             self._owner_call(
                 "_service_intrabar_stop_replacement_retry",
                 "_service_stop_retry", float(now_ms),
-                owner._last_price_fallback(), "event",
+                owner.safe_last_price_fallback(), "event",
             )
             return
         if not _live_intrabar_active(self):
@@ -5156,7 +5168,7 @@ class YAMLSignalStrategy(Strategy):
             owner = self._protection_owner()
             self._owner_call(
                 "_retry_pending_intrabar_protection_live", "service",
-                now_ms=float(now_ms), price=owner._last_price_fallback(),
+                now_ms=float(now_ms), price=owner.safe_last_price_fallback(),
                 source="quote",
             )
             return
@@ -7954,6 +7966,7 @@ class YAMLSignalStrategy(Strategy):
                 self._native_float(fill.get("price"))
                 * self._native_float(fill.get("quantity"))
             )
+            self._reset_protection_fault_episode()
             self._native_ledger.record_trade(self._native_open_trade)
             if self._is_intrabar_mode():
                 logger.info(
@@ -8517,6 +8530,7 @@ class YAMLSignalStrategy(Strategy):
     def on_position_opened(self, event: Any) -> None:
         """Record Nautilus PositionOpened events for native execution."""
         position = self._native_event_dict(event, "position_opened")
+        self._reset_protection_fault_episode()
         self._native_ledger.record_position_event(position)
         if self._native_open_trade is not None:
             self._native_open_trade["position_id"] = position.get("position_id")
@@ -9761,9 +9775,9 @@ class YAMLSignalStrategy(Strategy):
             owner = self._protection_owner()
             self._owner_call(
                 "_service_live_close_retry", "_service_close_retry",
-                float(now_ms), owner._last_price_fallback(),
+                float(now_ms), owner.safe_last_price_fallback(),
             )
-            owner._service_corrective(float(now_ms), owner._last_price_fallback())
+            owner.service_corrective(float(now_ms), owner.safe_last_price_fallback())
             return
         retry_at = getattr(self, "_live_close_retry_at_ms", None)
         if retry_at is None:

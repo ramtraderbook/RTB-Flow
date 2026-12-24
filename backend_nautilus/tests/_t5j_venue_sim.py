@@ -163,6 +163,12 @@ for i in range(first,first+N):
     try: o,vs=seq(i)
     except Exception as e:
         tot['EXC '+type(e).__name__]+=1; ex.setdefault('EXC',[]).append((i,traceback.format_exc()[-300:])); continue
+    from backend_nautilus.tests import _t5k_fault_guard as FG
+    for _st in list(FG._TRACKED_STRATEGIES):
+        try: FG.assert_no_swallowed_fault(_st)
+        except AssertionError as e:
+            tot['SWALLOWED_FAULT']+=1; ex.setdefault('SWALLOWED_FAULT',[]).append((i,str(e)[:300]))
+    FG.clear_tracked()
     if vs: st.update(vs)
     un.append(o.get('max_uncovered_ms',0)); cb.append(o.get('close_burst_1s',0)); sb.append(o.get('stop_burst_1s',0))
     for k,x in o.items():

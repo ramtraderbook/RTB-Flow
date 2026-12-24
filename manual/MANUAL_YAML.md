@@ -212,11 +212,18 @@ estrategias que generan demasiadas señales en condiciones de alta volatilidad.
 
 Controla **cuándo se evalúan las entradas** de la estrategia. Omitir el bloque (o
 usar `mode: bar_close`) conserva el comportamiento histórico: evaluación al cierre
-de cada vela de 5 minutos. `interval` y `on_change` funcionan en backtest/Replay
-Nautilus y en live paper/testnet (con native brackets automáticos y el stream de
-cotizaciones real; el runner avisa que los activó). Cribado y mainnet los rechazan
-fail-closed: mainnet rechaza `interval`/`on_change` y `limit_fok`/`limit_ioc` con
-exit 2 antes de cualquier red o nodo, en CLI, API y supervisor.
+de cada vela de 5 minutos. `interval` y `on_change` funcionan hoy en
+backtest/Replay Nautilus y en live paper (fills simulados Sandbox) y `--testnet`
+simulado (datos de testnet, mismos fills simulados; API `mode=testnet` agrega
+solo `--testnet`), con native brackets automáticos y el stream de cotizaciones
+real; el runner avisa que los activó. La **ejecución real en testnet**
+(`--testnet-exec`, toda abreviatura de argparse y el supervisor) está cerrada
+para `interval`/`on_change` y `limit_fok`/`limit_ioc` hasta verificar T8: exit 2
+antes de red/nodo con el mensaje "intrabar execution on testnet is closed until
+the pending protection work (T8) is verified; use paper." `bar_close` en
+testnet-exec no cambia. Cribado y mainnet los rechazan fail-closed; mainnet
+rechaza `interval`/`on_change` y `limit_fok`/`limit_ioc` con exit 2 antes de
+cualquier red o nodo, en CLI, API y supervisor.
 
 ```yaml
 evaluation:
@@ -289,7 +296,7 @@ required_conditions:
   deriva de `--to`), posición/exit in-flight, cooldown y límite diario. Una
   entrada MARKET decidida en un trade se envía en un trade posterior y nunca se
   llena contra el trade que produjo la decisión; el precio de evaluación sigue
-  siendo el del trade disparador (S24). En live paper/testnet, la estrategia se
+  siendo el del trade disparador (S24). En live paper (y `--testnet` simulado), la estrategia se
   suscribe al stream de cotizaciones real (el venue tiene best bid/ask real), usa
   solo tiempo de evento del exchange, ignora cotizaciones anteriores al último
   trade procesado, reintenta el stop pendiente en la siguiente cotización fresca
@@ -491,16 +498,18 @@ required_conditions:
   posición del venue distinta de la seguida, no se descarta en silencio: se
   reconcilia cerrando el exceso con una orden a mercado.
 - Límites fail-closed de `mode: interval` y `mode: on_change` (mismos límites):
-  Replay Nautilus y live paper/testnet (`--execution-mode nautilus_trade_fill`;
-  `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache
-  (tampoco en batch paralelo, que rechaza todo el lote antes de abrir cache o
-  workers) y no mainnet; admite `execution.entry_order: market`, `limit_fok` o
+  Replay Nautilus y live paper (`--testnet` simulado incluido;
+  `--execution-mode nautilus_trade_fill`; `compat_fixed_slippage` y
+  `nautilus_l2_fill` rechazados), no Cribado/cache (tampoco en batch paralelo,
+  que rechaza todo el lote antes de abrir cache o workers), no testnet real
+  (`--testnet-exec` cerrado hasta T8) y no mainnet; admite `execution.entry_order: market`, `limit_fok` o
   `limit_ioc` (rechaza ejecución maker `entry_order: limit` y
   `tp_order: limit_post_only`) y exige brackets nativos en Replay; en live
-  paper/testnet los native brackets se activan automáticamente y se avisa en el
-  run (`--legacy-bar-exits` rechazado). `limit_fok`/`limit_ioc` se rechazan en
-  `bar_close`, Cribado, compat, `nautilus_l2_fill` y mainnet (no en paper/testnet
-  live) con un mensaje que nombra la estrategia y la orden. La propia estrategia rechaza el modo
+  paper (y `--testnet` simulado) los native brackets se activan automáticamente
+  y se avisa en el run (`--legacy-bar-exits` rechazado). `limit_fok`/`limit_ioc`
+  se rechazan en `bar_close`, Cribado, compat, `nautilus_l2_fill`, testnet real
+  (`--testnet-exec`, cerrado hasta T8) y mainnet (no en paper ni `--testnet`
+  simulado) con un mensaje que nombra la estrategia y la orden. La propia estrategia rechaza el modo
   intrabar antes de cualquier evaluación si `execution_mode` no es
   `nautilus_trade_fill` o falta `backtest_config` (S27), así un caller que no
   pasa por el CLI no puede correrlo sobre otro modelo de fill. La estrategia
@@ -638,7 +647,7 @@ execution:
 Semántica y garantías:
 
 - La orden se envía en Replay en la **cotización emparejada** del evento
-  siguiente; en live intrabar paper/testnet se envía en la decisión cuando el
+  siguiente; en live intrabar paper (y `--testnet` simulado) se envía en la decisión cuando el
   libro real de cotizaciones no es más viejo que el trade de decisión (y no lo
   excede por más de 1 s de tiempo de exchange), y si no espera la próxima
   cotización/trade fresco. El precio de decisión sigue siendo el del evento que
@@ -705,11 +714,21 @@ Semántica y garantías:
   un mismo cambio pendiente cuentan una vez por cambio pendiente y motivo, no
   por evento/log.
 - Alcance fail-closed: solo `interval`/`on_change` con
-  `--execution-mode nautilus_trade_fill`. Replay y live paper/testnet los admiten;
-  se rechazan en `bar_close`, Cribado/caché, `compat_fixed_slippage`,
-  `nautilus_l2_fill` y mainnet (mainnet antes de cualquier red o nodo). No es
+  `--execution-mode nautilus_trade_fill`. Replay y live paper (y `--testnet`
+  simulado) los admiten; se rechazan en `bar_close`, Cribado/caché,
+  `compat_fixed_slippage`, `nautilus_l2_fill`, testnet real (`--testnet-exec`
+  cerrado hasta T8) y mainnet (testnet-exec y mainnet antes de cualquier red o
+  nodo). No es
   ejecución maker: `post_only=False` y no requieren `entry_timeout_seconds`.
 
+
+**Fallas de protección visibles (T5k):** `owner.faults` está acotado a las
+últimas 10 excepciones; se mantiene un conteo por sesión y la última falla
+(`label`, `type`, `message`), expuestos en el snapshot/API live como
+`protection_faults`, `protection_fault_count` y `protection_fault_last`. Se
+emite un CRITICAL por posición (se rearma al abrir una posición nueva), y
+`_service_corrective` y `_last_price_fallback` pasan por el mismo guard de
+fallas.
 
 **Dónde se admite.**
 

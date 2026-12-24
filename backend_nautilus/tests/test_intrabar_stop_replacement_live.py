@@ -13,6 +13,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend_nautilus.tests._t5k_fault_guard import (  # noqa: F401
+    _t5k_no_swallowed_protection_faults,
+)
+
 from backend_nautilus.tests.test_intrabar_partial_entries import (
     _accepted_stop_quantity,
     _build,

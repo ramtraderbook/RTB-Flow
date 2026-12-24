@@ -276,6 +276,15 @@ class NodeSupervisor:
                 return True
         return False
 
+    def _testnet_exec_requested(self) -> bool:
+        # Same argparse abbreviation rule as _mainnet_requested, but plain
+        # --testnet (testnet market data, simulated fills) must NOT match.
+        for arg in self.spec.extra_args:
+            name = self._option_name(arg)
+            if len(name) > len("--testnet") and "--testnet-exec".startswith(name):
+                return True
+        return False
+
     def _validate_extra_args(self) -> None:
         for arg in self.spec.extra_args:
             name = self._option_name(arg)
@@ -318,6 +327,22 @@ class NodeSupervisor:
                 f"[{self.spec.name}] mainnet launch refused before spawn: {reason}"
             )
 
+    def _validate_testnet_exec_strategy_scope(self) -> None:
+        if not self._testnet_exec_requested():
+            return
+        from backend_nautilus.live.live_scope import testnet_exec_unsupported_reason
+        from backend_nautilus.signals.strategy_loader import load_strategies
+
+        strategies = load_strategies(
+            self._strategies_dir_for_validation(),
+            strategy_name=self.spec.strategy, strict=True,
+        )
+        reason = testnet_exec_unsupported_reason(strategies)
+        if reason:
+            raise ValueError(
+                f"[{self.spec.name}] testnet launch refused before spawn: {reason}"
+            )
+
     def _build_cmd(self) -> list[str]:
         """Build the command to spawn the node.
 
@@ -328,6 +353,7 @@ class NodeSupervisor:
         """
         self._validate_extra_args()
         self._validate_mainnet_strategy_scope()
+        self._validate_testnet_exec_strategy_scope()
         cmd: list[str] = [
             self.spec.venv_python,
             os.path.join(self._project_root, "scripts", "run_live_nautilus.py"),

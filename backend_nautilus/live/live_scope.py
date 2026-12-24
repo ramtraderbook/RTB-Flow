@@ -83,3 +83,59 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
     if not problems:
         return None
     return " | ".join(problems)
+
+
+def testnet_exec_unsupported_reason(loaded_or_strategies: Any) -> str | None:
+    """Return a clear refusal for REAL testnet order submission (--testnet-exec).
+
+    Testnet market data with simulated execution (--testnet, API mode=testnet)
+    is paper-like and accepts these modes; only real testnet submission is
+    closed until the pending protection work (T8) is verified.
+    """
+    strategies = _strategies(loaded_or_strategies)
+    intrabar = []
+    for strategy in strategies:
+        evaluation = getattr(strategy, "evaluation", None)
+        mode = getattr(evaluation, "mode", "bar_close")
+        if mode in INTRABAR_MODES:
+            name = getattr(strategy, "name", "?")
+            detail = f"'{name}' (evaluation.mode={mode}"
+            if mode == "interval":
+                detail += f", interval_seconds={getattr(evaluation, 'interval_seconds', None)}"
+            detail += ")"
+            intrabar.append(detail)
+    tif = []
+    for strategy in strategies:
+        if uses_limit_tif_entry(strategy):
+            execution = getattr(strategy, "execution", None)
+            order = getattr(execution, "entry_order", None)
+            name = getattr(strategy, "name", "?")
+            tif.append(f"'{name}' (execution.entry_order={order or 'limit_tif'})")
+    problems = []
+    if intrabar:
+        problems.append(
+            "real order submission on TESTNET (--testnet-exec) is closed for "
+            "intrabar evaluation (evaluation.mode=interval/on_change): "
+            + ", ".join(intrabar)
+            + ". intrabar execution on testnet is closed until the pending "
+            "protection work (T8) is verified; use paper. Use --testnet "
+            "without --testnet-exec for simulated execution on testnet market "
+            "data, or evaluation.mode=bar_close."
+        )
+    if tif:
+        problems.append(
+            "real order submission on TESTNET (--testnet-exec) is closed for "
+            "taker LIMIT FOK/IOC entries "
+            "(execution.entry_order=limit_fok/limit_ioc): "
+            + ", ".join(tif)
+            + ". intrabar execution on testnet is closed until the pending "
+            "protection work (T8) is verified; use paper. Use --testnet "
+            "without --testnet-exec for simulated execution on testnet market "
+            "data, or execution.entry_order=market."
+        )
+    if not problems:
+        return None
+    return " | ".join(problems)
+
+
+testnet_unsupported_reason = testnet_exec_unsupported_reason

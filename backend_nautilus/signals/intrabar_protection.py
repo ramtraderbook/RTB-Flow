@@ -26,6 +26,7 @@ _STOP_RETRY_SPACING_MS = 1000.0
 _CLOSE_RETRY_BASE_MS = 1000.0
 _CLOSE_RETRY_MAX_MS = 30000.0
 _MAX_EXIT_REJECTION_RETRIES = 3
+_MAX_RECORDED_FAULTS = 10
 
 
 def _cid(value: Any) -> Optional[str]:
@@ -81,9 +82,12 @@ class IntrabarProtection:
         self.expected_target_cancels: set[str] = set()
         self.corrective_row: Optional[dict[str, Any]] = None
         self.corrective_close_ids: set[str] = set()
-        # Fault guard: report once per process/episode without hiding defects.
+        # Fault guard: report once per position without hiding defects.
         self.fault_logged = False
         self.faults: list[BaseException] = []
+        self.fault_count = 0
+        self.last_fault: Optional[dict[str, Any]] = None
+        self._handling_fault = False
         self._dispatching_close = False
 
     # ── small adapters to the strategy ────────────────────────────────────
@@ -184,6 +188,17 @@ class IntrabarProtection:
 
     def _set_sl_id(self, value: Any) -> None:
         self.s._bracket_sl_id = value
+
+    def reset_fault_episode(self) -> None:
+        """Re-arm the one CRITICAL per position; session count/last persist."""
+        self.fault_logged = False
+
+    def fault_status(self) -> dict[str, Any]:
+        return {
+            "count": int(self.fault_count),
+            "last": dict(self.last_fault) if isinstance(self.last_fault, dict) else None,
+            "recorded": len(self.faults),
+        }
 
     def _reset_stop_retry(self) -> None:
         self.stop_retry_count = 0
@@ -331,7 +346,7 @@ class IntrabarProtection:
             return
         now = self._now_ms(now_ms)
         # Late-entry corrective close (base position already flat).
-        self._service_corrective(now, price)
+        self.service_corrective(now, price)
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
         if pos is None or trade is None:
@@ -434,7 +449,7 @@ class IntrabarProtection:
             return
         stop = pending.get("stop")
         signal = ExitSignal("stop_loss", stop)
-        exit_price = price if price and price > 0 else self._last_price_fallback()
+        exit_price = price if price and price > 0 else self._safe_last_price_fallback()
         sent = self._request_close_impl(
             signal, float(exit_price), now, cancel_entry=True, from_stop=True,
         )
@@ -451,6 +466,22 @@ class IntrabarProtection:
                 pass
         trade = getattr(self.s, "_native_open_trade", None) or {}
         return _f(trade.get("entry_price"))
+
+    def _safe_last_price_fallback(self) -> float:
+        value = self.guard("_last_price_fallback", self._last_price_fallback)
+        try:
+            out = float(value) if value is not None else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+        return out if math.isfinite(out) else 0.0
+
+    def safe_last_price_fallback(self) -> float:
+        return self._safe_last_price_fallback()
+
+    def service_corrective(self, now: float, price: Optional[float] = None) -> None:
+        if price is None:
+            price = self._safe_last_price_fallback()
+        self.guard("_service_corrective", self._service_corrective, now, price)
 
     def _service_close_retry(self, now: float, price: float) -> None:
         pos = getattr(self.s, "_current_position", None)
@@ -482,7 +513,7 @@ class IntrabarProtection:
             signal = ExitSignal(reason, pending.get("exit_price"),
                                 close_pct=close_pct if close_pct is not None else 100.0)
             sent = self._request_close_impl(
-                signal, self._last_price_fallback(), now, cancel_entry=True,
+                signal, self._safe_last_price_fallback(), now, cancel_entry=True,
             )
             if sent:
                 pending.pop("_dispatch_rejected", None)
@@ -562,7 +593,7 @@ class IntrabarProtection:
             if sl is not None:
                 self.schedule_stop_close(sl, int(now_f * 1_000_000))
             if self._close_due(now_f):
-                self._dispatch_scheduled_close(now_f, self._last_price_fallback())
+                self._dispatch_scheduled_close(now_f, self._safe_last_price_fallback())
             return True
         self.stop_retry_at_ms = now_f + _STOP_RETRY_SPACING_MS
         if count >= 2:
@@ -956,7 +987,7 @@ class IntrabarProtection:
             self.pending_protection = None
             self.schedule_stop_close(sl, int(now * 1_000_000))
             if self._close_due(now):
-                self._dispatch_scheduled_close(now, self._last_price_fallback())
+                self._dispatch_scheduled_close(now, self._safe_last_price_fallback())
             return
         trigger = self._trigger_price(sl)
         if trigger is None:
@@ -1007,7 +1038,7 @@ class IntrabarProtection:
         open_qty = self._open_qty(trade)
         if open_qty <= 1e-12:
             return
-        fill_price = _f(fill.get("price"), self._last_price_fallback())
+        fill_price = _f(fill.get("price"), self._safe_last_price_fallback())
         last_price = getattr(self.s, "_last_trade_price", None)
         last_ts = int(getattr(self.s, "_last_trade_ts_ns", 0) or 0)
         passed = False
@@ -1022,7 +1053,7 @@ class IntrabarProtection:
             self.pending_protection = None
             self.schedule_stop_close(sl, fill_ts or last_ts or int(now * 1_000_000))
             if self._close_due(now):
-                self._dispatch_scheduled_close(now, fill_price or self._last_price_fallback())
+                self._dispatch_scheduled_close(now, fill_price or self._safe_last_price_fallback())
             return
         if not sl:
             self._ensure_targets(now, initial=not partial)
@@ -1299,7 +1330,7 @@ class IntrabarProtection:
     def _schedule_and_try_close(self, stop: Any, now: float) -> None:
         self.schedule_stop_close(stop, int(now * 1_000_000))
         if self._close_due(now):
-            self._dispatch_scheduled_close(now, self._last_price_fallback())
+            self._dispatch_scheduled_close(now, self._safe_last_price_fallback())
 
     def on_position_changed_event(self, position: Any = None) -> None:
         if not self._live():
@@ -1521,7 +1552,7 @@ class IntrabarProtection:
                                     close_pct=pending.get("close_pct", 100.0)
                                     if pending.get("close_pct") is not None else 100.0,
                                 ),
-                                "price": self._last_price_fallback(),
+                                "price": self._safe_last_price_fallback(),
                                 "cancel_entry": True,
                             }
 
@@ -2060,9 +2091,7 @@ class IntrabarProtection:
         self.pending_protection = self._make_pending_protection(
             trade, intended_qty=state["open_qty"],
         )
-        self._ensure_stop_cover(
-            self._now_ms(now), resize_to_open=True, force_new=True,
-        ) if False else self._submit_restored_stop(now)
+        self._submit_restored_stop(now)
 
     def _submit_restored_stop(self, now: float) -> None:
         pos = getattr(self.s, "_current_position", None)
@@ -2119,7 +2148,7 @@ class IntrabarProtection:
         if abs(net) <= 1e-12:
             return
         now = self._now_ms(None)
-        self._ensure_corrective_close(now, self._last_price_fallback())
+        self._ensure_corrective_close(now, self._safe_last_price_fallback())
 
     def on_external_fill_while_corrective(self, fill: dict) -> bool:
         if not self._live():
@@ -2224,7 +2253,7 @@ class IntrabarProtection:
         state = self.classification()
         open_qty = state["open_qty"]
         if open_qty > 1e-12:
-            price = self._last_price_fallback()
+            price = self._safe_last_price_fallback()
             signal = ExitSignal("stop_loss", getattr(self.s, "_current_position", None).current_sl
                                 if getattr(getattr(self.s, "_current_position", None), "current_sl", None)
                                 else price)
@@ -2403,17 +2432,31 @@ class IntrabarProtection:
 
     # ── exception guard for strategy callbacks ────────────────────────────
     def record_fault(self, label: str, exc: BaseException) -> None:
+        self.fault_count += 1
         self.faults.append(exc)
+        if len(self.faults) > _MAX_RECORDED_FAULTS:
+            del self.faults[:-_MAX_RECORDED_FAULTS]
+        self.last_fault = {
+            "label": str(label),
+            "type": type(exc).__name__,
+            "message": str(exc),
+        }
         if not self.fault_logged:
             self.fault_logged = True
             logger.critical(
                 "[native][bracket] live intrabar protection handler failed "
                 "(%s: %s: %s); scheduling protective close. Further faults "
-                "suppressed for this episode.",
+                "suppressed for this position.",
                 label, type(exc).__name__, exc,
                 exc_info=True,
             )
-        self._fallback_after_fault()
+        if self._handling_fault:
+            return
+        self._handling_fault = True
+        try:
+            self._fallback_after_fault()
+        finally:
+            self._handling_fault = False
 
     def guard(self, label: str, fn, *args, **kwargs):
         try:
@@ -2432,6 +2475,6 @@ class IntrabarProtection:
                 self.schedule_stop_close(sl, int(self._now_ms(None) * 1_000_000))
                 now = self._now_ms(None)
                 if self._close_due(now):
-                    self._dispatch_scheduled_close(now, self._last_price_fallback())
+                    self._dispatch_scheduled_close(now, self._safe_last_price_fallback())
         except Exception:
             pass
