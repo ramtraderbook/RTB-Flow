@@ -629,17 +629,6 @@ def test_every_discard_gate_on_both_sides_and_boundaries():
     assert evaluate_discard_gates(**no_loo)['gates']['e']['status'] == 'FAIL'
 
 
-def test_live_rule_power_estimate_from_sharpe():
-    from backend_nautilus.analysis.combo_study.stats import (
-        power_live_rule,
-    )
-    assert power_live_rule(None) is None
-    p0 = power_live_rule(0.0)
-    p1 = power_live_rule(1.0)
-    p2 = power_live_rule(2.0)
-    assert 0.0 <= p0 < p1 < p2 <= 1.0
-
-
 # ------------------------------------------------------------------ reconciliation/CLI
 
 
@@ -851,8 +840,7 @@ def test_summary_disclosure_gate_table_cells_p_resolution_and_sensitivities():
                                      '2026': -35.0}},
         },
         'component_standalone': {}, 'leave_one_out': {},
-        'component_correlation': {}, 'power_estimate': 0.16,
-        'live_evidence_rule': {},
+        'component_correlation': {},
     }
     result = StudyResult(config=Config(), gates_payload=payload, summary='')
     text = build_summary(result)
@@ -893,7 +881,6 @@ def test_cli_determinism_disclosure_artifacts_and_exit_2(tmp_path):
     assert disc != -1 and gate_table != -1 and disc < gate_table
     gates = json.loads((out1 / 'gates.json').read_text(encoding='utf-8'))
     assert gates['label'] == 'DISCARDED'
-    assert 'power_estimate' in gates
     assert gates['selection_disclosure']['c1_picked_from_rule_rows'] == 162
     assert gates['decomposition']['identity_diff_bps'] == pytest.approx(0.0)
     no_free = gates['cost_sensitivity']['no_free_rollover']

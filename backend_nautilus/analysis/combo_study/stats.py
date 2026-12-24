@@ -1,9 +1,8 @@
-"""Statistics, discard gates and approximate power for the BTC combo study."""
+"""Statistics and discard gates for the BTC combo study."""
 from __future__ import annotations
 
 from datetime import date
 import math
-from statistics import NormalDist
 from typing import Sequence
 
 import numpy as np
@@ -221,27 +220,6 @@ def evaluate_discard_gates(*, full_annualized_bps,
         'discarded': bool(discarded),
         'label': 'DISCARDED' if discarded else 'NOT DISCARDED',
     }
-
-
-def power_live_rule(sharpe_annualized, *, days: int = 180,
-                    alpha: float = 0.10) -> float | None:
-    """Normal approximation for the S8 live rule using the study's Sharpe.
-
-    Horizon T = days/365 years, expected t-stat mean = SR * sqrt(T); success
-    requires one-sided bootstrap p <= alpha (t >= z_(1-alpha), which implies
-    positive mean). Power = Phi(SR*sqrt(T) - z_(1-alpha)).
-    """
-    if not _finite_number(sharpe_annualized):
-        return None
-    if days <= 0:
-        return None
-    if not (0.0 < alpha < 1.0):
-        raise ValueError('alpha must be in (0, 1)')
-    horizon = float(days) / 365.0
-    threshold = NormalDist().inv_cdf(1.0 - alpha)
-    mu = float(sharpe_annualized) * math.sqrt(horizon)
-    power = NormalDist().cdf(mu - threshold)
-    return float(min(1.0, max(0.0, power)))
 
 
 def beta_alpha(combo_net_bps, btc_return_bps) -> dict:

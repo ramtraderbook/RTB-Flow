@@ -298,22 +298,7 @@ def build_summary(result: StudyResult) -> str:
             _number(corr.get(a, {}).get(b), '.3f')
             for b in ('C1', 'C2', 'C3', 'C4'))
         lines.append(f'| {a} | {cells} |')
-    live = p.get('live_evidence_rule', {})
     lines.extend([
-        '',
-        '## S8 live evidence rule and approximate power',
-        '',
-        f"- Rule fixed now: evaluate once after at least "
-        f"{live.get('min_calendar_days')} calendar days AND "
-        f"{live.get('min_component_trades')} component trades logged. Success "
-        f"= net annualized return > 0 and one-sided {live.get('block_days')}-day "
-        f"block bootstrap p <= {live.get('p_max')}. Intermediate looks are "
-        f"descriptive and never stop or change anything. T2 live logging "
-        f"without money is run in either case.",
-        f"- Approximate power from the study's own annualized Sharpe "
-        f"({_number(p.get('stats', {}).get('sharpe'), '.4f')}): "
-        f"{_number(p.get('power_estimate'), '.4f')} (normal approximation "
-        f"over 180 days, ignores the 120-trade floor and block dependence).",
         '',
         '## Determinism and artifacts',
         '',

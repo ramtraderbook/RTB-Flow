@@ -18,8 +18,8 @@ The authoritative preregistration is copied verbatim under `## Specs` in
 [`odd/tasks/btc-combo.md`](../odd/tasks/btc-combo.md): S1 components/admission,
 S2 sum/4 exposure and netting, S3 costs/funding/sensitivity, S4 window and
 non-out-of-sample disclosure, S5 statistics/null/beta, S6 discard gates,
-S7 live-candidate meaning, S8 fixed live evidence rule. Pre-coding ambiguous
-choices are recorded as L3 in that file.
+S7 live-candidate meaning. Pre-coding ambiguous choices are recorded as L3
+in that file.
 
 ## Result
 
@@ -28,7 +28,6 @@ choices are recorded as L3 in that file.
 - Sharpe by period: 1.53 (2021-23), 0.83 (2024 on), 0.30 (2025-26).
 - Planning Sharpe 0.3-0.5 with zero plausible (verifier's judgement, not a
   measurement).
-- S8 power of about 16% at Sharpe 0.4 versus 10% false-pass.
 
 ## Components (exact reuse, no retuning)
 
@@ -122,7 +121,7 @@ directory; `3` memory abort.
   selection disclosure), then the 4-column S6 gate table, statistics, cost
   sensitivity (2 bps maker-optimistic label and the 13 bps no-free-rollover
   sensitivity not used by gates), per year, per-component standalone/LOO
-  decomposition, correlation matrix, beta/alpha, S8 live rule + power,
+  decomposition, correlation matrix, beta/alpha,
   determinism, and reconciliation boundary-linked differences. P-values below
   1/draws print as `< 1/draws`, never 0, and both selection-unadjusted
   p-values say they do not account for selection.
@@ -130,8 +129,7 @@ directory; `3` memory abort.
   bootstrap, timing null, disclosure and selection disclosure, component
   standalone/LOO, correlation, netting and rollover savings, decomposition
   identity diff, beta/alpha, cost sensitivity including the
-  `no_free_rollover` sensitivity (`used_by_gates: false`), power estimate,
-  live evidence rule, reconciliation.
+  `no_free_rollover` sensitivity (`used_by_gates: false`), reconciliation.
 - `daily.csv`: date, gross/funding/cost/net bps, turnover, time-weighted
   exposure, abs exposure, minutes exposed, netting/rollover savings,
   standalone/raw/no-netting cost and net columns, sensitivity net columns
@@ -178,9 +176,6 @@ directory; `3` memory abort.
 - Beta/alpha regress combo daily net bps on BTC 00:00-to-00:00 open returns
   (sample covariance/variance ddof=1); alpha daily bps and annualized
   (x365); paired days reported.
-- S8 power estimate uses the study's annualized Sharpe with a normal
-  approximation over 180 days: power = Phi(SR*sqrt(180/365) - z_0.90),
-  documented as ignoring the 120-trade floor and block dependence.
 - Reconciliation maps C2->P1, C3->P4 (positioning dirs) and C4->Q1 (external
   dirs). Old `trades.csv` rows must match rebuilt stage-separated trades on
   entry time, side, status, gross and funding (with old 2024-01-01T00:00Z
@@ -194,10 +189,10 @@ directory; `3` memory abort.
   is printed as `< 1/draws`, never as 0. The bootstrap and timing-null
   p-values are explicitly labelled as not accounting for selection.
 
-## Shared pure signal function for T2 (live logger)
+## Shared pure signal function
 
 Module: `backend_nautilus/analysis/combo_study/signals.py`. The historical
-engine and T2 must call exactly this code:
+engine calls exactly this code:
 
 ```python
 evaluate_component_signal(
@@ -214,9 +209,7 @@ thresholds, side, valid, reason)` returns the feature, thresholds (p10/p90 or
 high_20/low_20), side in {-1,0,1}, validity and explicit reason
 (`signal_long`/`signal_short`/`no_signal`/`feature_missing`/
 `threshold_unavailable`/`state_not_ready`/`invalid_bar`/`not_decision_slot`).
-Missing data is always side 0 and never raises. T2 maintains causal histories
-and calls this function at the component's scheduled decision slots; it does
-not reimplement feature/threshold logic.
+Missing data is always side 0 and never raises.
 
 ## Implementation and safety
 
