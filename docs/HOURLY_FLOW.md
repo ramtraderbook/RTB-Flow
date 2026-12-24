@@ -1,0 +1,185 @@
+# Hourly aggressive and passive flow indicator
+
+Separate, loopback-only context program that aggregates, per UTC hour:
+
+- **Aggressive flow** from recorded trades: taker buy/sell BTC in USD-notional tiers,
+  $10-bucket volume and the lowest/highest 20% of the hour's price range.
+- **Passive depth** from the recorded L2 book: cumulative resting BTC within
+  1, 2, 3 and 5% of mid on each side, sampled every 30 s and averaged over the hour.
+- **Positioning** from Binance public 5m endpoints (open interest,
+  top-trader position ratio, global long/short account ratio), stored under the
+  indicator's own state folder for later model use.
+
+It is **context only, not a trading signal by itself**. It never feeds the Signal
+Engine, bots, AI-to-signals or the Cribado cache; no production Data/Lab/node/
+supervisor/recorder code is imported for execution or modified.
+
+## Start / stop
+
+The process only reads `D:/RTB-Flow` data and writes under its state root
+(default `D:/RTB-Flow/results/hourly_flow/live`). It binds loopback only
+(default `127.0.0.1:8003`) and runs with below-normal CPU priority.
+
+```bash
+# normal start (production data root, default state root, port 8003)
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/run_hourly_flow.py
+
+# spare port + temporary state folder (does not touch production state)
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B scripts/run_hourly_flow.py \
+  --data-root D:/RTB-Flow --state-root D:/Temp/hourly_flow_state \
+  --host 127.0.0.1 --port 18003 --rebuild-hours 0 --no-positioning
+
+# stop: Ctrl+C / terminate the process (no other process is affected)
+```
+
+Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--data-root` | `D:/RTB-Flow` | Recorded data root (read-only). Worktrees have no data. |
+| `--state-root` | `<data-root>/results/hourly_flow/live` | Hours, cursor and positioning state. |
+| `--host` / `--port` | `127.0.0.1` / `8003` | Loopback bind only; other hosts are refused (exit 2). |
+| `--rebuild-hours` | `24` | Closed-hour window rebuilt on startup for missing hours with recorded data (`0` disables). |
+| `--depth-provider` | `live` | `live` reads `data/btcusdt/depth_l2_raw`; `cryptohftdata` reads the historical converted root (validation only). |
+| `--no-positioning` | off | Disable Binance public positioning REST collection. |
+| `--positioning-backfill-days` | `30` | First-start backfill window for the three 5m series. |
+| `--log-level` | `warning` | Uvicorn log level. |
+
+On startup the worker computes the current developing hour and, for the recent
+closed-hour window, any missing closed hours that have recorded trade/depth data.
+Closed hours are written atomically to
+`<state-root>/hours/{YYYY-MM-DD}.parquet`; rebuilding the same inputs produces the
+same bytes. A restart reuses stored closed rows and fills missing ones.
+Hours that ended less than 10 minutes ago wait for the recorder flush before
+being finalized.
+
+## API
+
+Read-only, CORS allowed only for the local UI origins
+`http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:5174`,
+`http://127.0.0.1:5174`.
+
+- `GET /api/hourly-flow?hours=48` — contiguous UTC hours, **newest last**;
+  `hours` 1..1000, default 48. Missing/unknown hours are returned with `null`
+  numbers, `trades_complete: false`, `depth_status: "missing"`.
+- `GET /api/hourly-flow/health` — process/refresh health and positioning status.
+
+Unknown values are JSON `null`; numbers are JSON numbers, never strings.
+The current developing hour has `"closed": false` and its averages use the
+samples available so far (up to `depth_as_of`, the latest recorded depth row).
+
+### Fields
+
+| Field | Meaning |
+|---|---|
+| `ts` | UTC hour start, epoch milliseconds. |
+| `closed` | `true` for completed hours, `false` for the developing hour. |
+| `price_close` | Last trade price in the hour (`null` if unavailable, e.g. footprint-only compact history). |
+| `buy_t0`, `sell_t0` | Aggressive buy/sell BTC with trade notional `< 10,000` USD. |
+| `buy_t1`, `sell_t1` | `10,000 <= notional < 100,000` USD. |
+| `buy_t2`, `sell_t2` | `100,000 <= notional < 1,000,000` USD. |
+| `buy_t3`, `sell_t3` | `notional >= 1,000,000` USD. |
+| `large_net` | `(buy_t2 + buy_t3) - (sell_t2 + sell_t3)` BTC. |
+| `small_net` | `buy_t0 - sell_t0` BTC. |
+| `total_net` | Sum of all buy tiers minus all sell tiers (BTC). |
+| `low20_buy`, `low20_sell` | Buy/sell BTC in $10 buckets in the lowest 20% of the hour's bucket range (`bucket <= lo + 0.2*(hi-lo)`). |
+| `high20_buy`, `high20_sell` | Buy/sell BTC in buckets in the highest 20% (`bucket >= hi - 0.2*(hi-lo)`). |
+| `depth` | Object keyed `"1"`, `"2"`, `"3"`, `"5"`: each `{bid, ask, imbalance}`; cumulative resting BTC within ±1/2/3/5% of mid, hourly mean over valid 30 s samples; `imbalance = (bid-ask)/(bid+ask)`. A band with fewer than 70% valid samples is `null`. |
+| `trades_complete` | `true` when the hour's trades have no `agg_trade_id` gap (after dedupe by `agg_trade_id`). |
+| `depth_status` | `ok`, `partial`, `reseeding`, `stale` or `missing` (see below). |
+| `depth_as_of` | Epoch ms of the latest recorded L2 row used (developing hour shows flush lag). |
+| `source` | Trade source used for the hour: `tape`, `aggTrades`, `footprint_1m` or `none`. |
+
+Stored Parquet rows also include `depth_source` and the flat `depth_*` columns.
+
+### JSON example (real live call, 2026-12-24 developing hour; decimals rounded for readability)
+
+```json
+{
+  "ts": 1798128000000,
+  "closed": false,
+  "price_close": 49427.8,
+  "buy_t0": 114.312,
+  "sell_t0": 93.796,
+  "buy_t1": 346.283,
+  "sell_t1": 249.359,
+  "buy_t2": 236.205,
+  "sell_t2": 510.737,
+  "buy_t3": 50.478,
+  "sell_t3": 85.09,
+  "large_net": -309.144,
+  "small_net": 20.516,
+  "total_net": -191.704,
+  "low20_buy": 55.588,
+  "low20_sell": 75.56,
+  "high20_buy": 153.685,
+  "high20_sell": 164.876,
+  "depth": {
+    "1": {"bid": 2125.262, "ask": 2213.259, "imbalance": -0.020283},
+    "2": {"bid": 5608.861, "ask": 5743.565, "imbalance": -0.011866},
+    "3": {"bid": 6066.158, "ask": 6497.848, "imbalance": -0.034359},
+    "5": {"bid": 6850.099, "ask": 7274.073, "imbalance": -0.030018}
+  },
+  "trades_complete": true,
+  "depth_status": "ok",
+  "depth_as_of": 1798128222901,
+  "source": "tape"
+}
+```
+
+## Validity states and never-silent rules
+
+- `missing`: no usable depth data/checkpoint for the hour.
+- `stale`: latest recorded depth row is more than 10 minutes older than the
+  hour end (or now for the developing hour); a book frozen while trades occur
+  with all bands unusable is also `stale`.
+- `reseeding`: a recorded checkpoint reseed/truncation was detected: a book
+  that does not reach a percent band, or a sudden loss of most levels between
+  samples (rolling level max drops by more than 25%, latched until the book
+  recovers). Affected samples are marked invalid; points before the live
+  recorder fix (before 2026-12-18 15:26 UTC) therefore come out `reseeding` with
+  null bands rather than low fake values.
+- `partial`: some samples invalid (mid disagreement > 0.2% with the latest
+  trade price, frozen book, sequence gap, declared CryptoHFTData cut, missing
+  tail) or some bands below the 70% valid-sample floor; usable bands are still
+  reported.
+- `ok`: fresh depth, both sides reach every reported band, no affected samples,
+  and every band has at least 70% of expected samples valid.
+
+Depth samples are the 30 s grid points inside the hour. Sampling is a forward
+pass: for each point the latest checkpoint at/before the point seeds the book,
+diffs in `(checkpoint, sample]` are applied once, and only one shard table is in
+memory at a time. Files are closed right after each read; missing, corrupt or
+purged files are skipped. Recorded `aggTrades_tape` segments ignore `.tmp`
+files and are deduped by `agg_trade_id`. Older days fall back to
+`data/btcusdt/aggTrades/{date}.parquet`, then
+`results/research_data/btcusdt/footprint_1m/{date}.{fp,sz}.parquet` (the
+reference `$10` bucket and tier algorithm).
+
+## Positioning storage (S5)
+
+Under `<state-root>/positioning/`:
+`openInterestHist.parquet`, `topLongShortPositionRatio.parquet`,
+`globalLongShortAccountRatio.parquet`, each keyed by exchange
+`exchange_ts_ms` and refreshed from
+`https://fapi.binance.com/futures/data/<endpoint>` with `period=5m`,
+`limit=500`. On first start it backfills up to 30 days (global ratio is not
+collected elsewhere); later runs fetch only after the stored max exchange
+timestamp. REST failures are isolated per endpoint, never block the hourly API,
+and preserve existing stored rows.
+
+## Limits
+
+- Context only; not evidence of edge, not a signal, not promotion/paper/real
+  evidence, and never consumed by bots or the Signal Engine.
+- `price_close` is null for footprint-only compact history (no trade price in
+  the compact `.fp/.sz` files unless a 1m kline file is present).
+- Depth band nulls are intentional when <70% of the hour is valid; a zero or
+  low number is never substituted.
+- The developing hour's depth is as fresh as the recorder flush (`depth_as_of`);
+  the recorder flush cadence is several minutes and is not a live tick feed.
+- `cryptohftdata` provider output is validation/historical only and uncertified;
+  it is never mixed with live recordings.
+- Fresh start without prior state only scans the `--rebuild-hours` closed window
+  (plus the current hour); older historical hours must be backfilled explicitly
+  by increasing that window or calling the library per day.

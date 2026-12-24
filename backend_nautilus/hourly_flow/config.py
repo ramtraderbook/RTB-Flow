@@ -1,0 +1,26 @@
+"""Shared constants for the separate hourly flow indicator process."""
+from __future__ import annotations
+
+HOUR_MS = 3_600_000
+DAY_MS = 86_400_000
+SAMPLE_INTERVAL_MS = 30_000
+BANDS = (1, 2, 3, 5)
+TIER_USD = (10_000.0, 100_000.0, 1_000_000.0)
+MIN_BAND_VALID_FRACTION = 0.7
+STALE_AFTER_MS = 600_000
+FINALIZE_GRACE_MS = 600_000
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8003
+CORS_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+)
+SYMBOL = "btcusdt"
+POSITIONING_ENDPOINTS = (
+    "openInterestHist",
+    "topLongShortPositionRatio",
+    "globalLongShortAccountRatio",
+)
+POSITIONING_BASE_URL = "https://fapi.binance.com/futures/data/"
