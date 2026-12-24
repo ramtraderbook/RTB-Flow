@@ -577,7 +577,7 @@ class TestLimitTifProtection:
 
 
 class TestLimitTifFeedAndMetrics:
-    def test_quotes_are_enlarged_only_for_limit_tif_runs(self, tmp_path):
+    def test_quotes_keep_trade_size_for_limit_tif_and_other_runs(self, tmp_path):
         from nautilus_trader.model.enums import AggressorSide
 
         from backend_nautilus.data.catalog_helpers import make_instrument
@@ -614,29 +614,19 @@ class TestLimitTifFeedAndMetrics:
                 self.batches.append(list(data))
                 self.data.extend(data)
 
-        tif_strategy = load_probe("tif_feed_probe", is_tif=True)
-        engine = _FakeEngine()
-        _add_replay_trade_batch(
-            engine, instrument, [tick], feed_bracket_quotes=True,
-            intrabar_strategy=tif_strategy,
-        )
-        quotes = [item for item in engine.data if item.__class__.__name__ == "QuoteTick"]
-        assert len(quotes) == 1
-        assert float(quotes[0].bid_size) == pytest.approx(float(instrument.max_quantity))
-        assert float(quotes[0].ask_size) == pytest.approx(float(instrument.max_quantity))
-        assert float(quotes[0].bid_size) > float(tick.size)
-        assert tif_strategy._intrabar_replay_quotes_loaded is True
-
-        market_strategy = load_probe("market_feed_probe", is_tif=False)
-        engine2 = _FakeEngine()
-        _add_replay_trade_batch(
-            engine2, instrument, [tick], feed_bracket_quotes=True,
-            intrabar_strategy=market_strategy,
-        )
-        quotes2 = [item for item in engine2.data if item.__class__.__name__ == "QuoteTick"]
-        assert len(quotes2) == 1
-        assert float(quotes2[0].bid_size) == pytest.approx(float(tick.size))
-        assert float(quotes2[0].ask_size) == pytest.approx(float(tick.size))
+        # A3-009: quotes keep the real trade size in every run; entry-only
+        # taker liquidity lives in the venue FillModel, not in shared quotes.
+        for label, is_tif in (("tif_feed_probe", True), ("market_feed_probe", False)):
+            strategy = load_probe(label, is_tif=is_tif)
+            engine = _FakeEngine()
+            _add_replay_trade_batch(
+                engine, instrument, [tick], feed_bracket_quotes=True,
+                intrabar_strategy=strategy,
+            )
+            quotes = [item for item in engine.data if item.__class__.__name__ == "QuoteTick"]
+            assert len(quotes) == 1
+            assert float(quotes[0].bid_size) == pytest.approx(float(tick.size))
+            assert float(quotes[0].ask_size) == pytest.approx(float(tick.size))
 
         engine3 = _FakeEngine()
         _add_replay_trade_batch(
@@ -710,6 +700,33 @@ class TestLimitTifFeedAndMetrics:
             "entries_killed", "limit_tif_entry",
         ):
             assert key not in metrics
+
+
+def test_limit_tif_helper_does_not_swallow_strategy_load_errors(tmp_path):
+    """L20/L5: _strategy_uses_limit_tif must fail loud on a load error."""
+    from types import SimpleNamespace
+    from scripts.run_backtest_nautilus import _strategy_uses_limit_tif
+
+    (tmp_path / "broken_tif_probe.yaml").write_text("name: [unclosed\n", encoding="utf-8")
+    strategy = SimpleNamespace(
+        _strategies={},
+        _config=SimpleNamespace(
+            strategies_dir=str(tmp_path), strategy_name="broken_tif_probe",
+            preloaded_strategies=None,
+        ),
+    )
+    with pytest.raises(ValueError):
+        _strategy_uses_limit_tif(strategy)
+
+    missing = SimpleNamespace(
+        _strategies={},
+        _config=SimpleNamespace(
+            strategies_dir=str(tmp_path), strategy_name="does_not_exist",
+            preloaded_strategies=None,
+        ),
+    )
+    with pytest.raises(ValueError):
+        _strategy_uses_limit_tif(missing)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -830,3 +847,91 @@ class TestLimitTifScope:
         msg = str(exc.value)
         assert entry_order in msg
         assert execution_mode in msg
+
+
+def test_limit_tif_keeps_trade_size_quotes_and_enlarges_only_entry_matching(tmp_path):
+    """A3-009: enlargement is entry-only; quotes keep their real trade size."""
+    from argparse import Namespace
+    from nautilus_trader.core.uuid import UUID4
+    from nautilus_trader.model.enums import AggressorSide, OrderSide, TimeInForce
+    from nautilus_trader.model.identifiers import (
+        ClientOrderId, StrategyId, TraderId,
+    )
+    from nautilus_trader.model.objects import Price, Quantity
+    from nautilus_trader.model.orders import LimitOrder
+
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.signals.tif_liquidity import EntryOnlyTakerFillModel
+    from backend_nautilus.tests.test_intrabar_evaluation import _cli_batch_tick
+    from scripts.run_backtest_nautilus import (
+        _add_replay_trade_batch,
+        _parse_args,
+        _build_replay_venue_kwargs,
+    )
+
+    instrument = make_instrument(taker_fee=TAKER_FEE, maker_fee=0.0002)
+    tick = _cli_batch_tick(instrument, 1000, 50000.0, AggressorSide.BUYER, 1)
+
+    class _FakeEngine:
+        def __init__(self):
+            self.data = []
+
+        def add_data(self, data, sort=False):
+            self.data.extend(data)
+
+    _write_yaml(
+        tmp_path, "tif_fill_probe", evaluation={"mode": "on_change"},
+        extra={"execution": {"entry_order": "limit_fok", "max_slippage_bps": 10}},
+    )
+    strategy = SimpleNamespace(
+        _strategies=load_strategies(
+            str(tmp_path), strategy_name="tif_fill_probe", strict=True,
+        ),
+        _intrabar_replay_quotes_loaded=False,
+    )
+    engine = _FakeEngine()
+    _add_replay_trade_batch(
+        engine, instrument, [tick], feed_bracket_quotes=True,
+        intrabar_strategy=strategy,
+    )
+    quotes = [item for item in engine.data if item.__class__.__name__ == "QuoteTick"]
+    assert len(quotes) == 1
+    assert float(quotes[0].bid_size) == pytest.approx(float(tick.size))
+    assert float(quotes[0].ask_size) == pytest.approx(float(tick.size))
+
+    args = _parse_args(["--strategy", "tif_fill_probe"])
+    kwargs = _build_replay_venue_kwargs(args, None, include_entry_liquidity=True)
+    model = kwargs["fill_model"]
+    assert isinstance(model, EntryOnlyTakerFillModel)
+    # Non-TIF runs get no extra fill model.
+    assert "fill_model" not in _build_replay_venue_kwargs(args, None)
+
+    def _order(cid, tif, price, tags):
+        return LimitOrder(
+            trader_id=TraderId("TIF-FILL"), strategy_id=StrategyId("S-1"),
+            instrument_id=instrument.id, client_order_id=ClientOrderId(cid),
+            order_side=OrderSide.BUY, quantity=Quantity.from_str("0.100"),
+            price=instrument.make_price(price), time_in_force=tif,
+            tags=tags, init_id=UUID4(), ts_init=1_000,
+        )
+
+    best_bid = instrument.make_price(50_000.0)
+    best_ask = instrument.make_price(50_001.0)
+    entry = _order("ENTRY-1", TimeInForce.FOK, 50_050.0, ["RTB-LEG:entry"])
+    book = model.get_orderbook_for_fill_simulation(
+        instrument, entry, best_bid, best_ask,
+    )
+    assert book is not None
+    assert float(book.best_ask_size()) >= float(entry.quantity)
+    # Non-marketable entry is not granted simulated liquidity.
+    passive = _order("ENTRY-2", TimeInForce.FOK, 49_900.0, ["RTB-LEG:entry"])
+    assert model.get_orderbook_for_fill_simulation(
+        instrument, passive, best_bid, best_ask,
+    ) is None
+    # Stops, targets and market exits keep the real sheet size (default path).
+    exit_order = _order(
+        "TP-1", TimeInForce.GTC, 50_000.0, ["RTB-LEG:take_profit_1"],
+    )
+    assert model.get_orderbook_for_fill_simulation(
+        instrument, exit_order, best_bid, best_ask,
+    ) is None

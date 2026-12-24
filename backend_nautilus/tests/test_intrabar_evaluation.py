@@ -1899,6 +1899,12 @@ def _run_cli_batch_engine(
         logging=LoggingConfig(bypass_logging=True),
     ))
     venue_kwargs = {}
+    from scripts.run_backtest_nautilus import _strategy_uses_limit_tif
+
+    if _strategy_uses_limit_tif(strat):
+        from backend_nautilus.signals.tif_liquidity import EntryOnlyTakerFillModel
+
+        venue_kwargs["fill_model"] = EntryOnlyTakerFillModel()
     if latency_ms > 0.0:
         from nautilus_trader.backtest.models import LatencyModel
 

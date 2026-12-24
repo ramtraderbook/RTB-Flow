@@ -218,9 +218,11 @@ evaluation:
   and `entries_killed`; per-entry records/logs carry decision event time, submit
   time/price, and fill time/price. Testnet restarts with a persisted open position
   refuse to arm (existing fail-closed reconciliation); paper Sandbox boots flat.
-  A FOK killed in live paper may briefly log `Cannot cancel an order with
-  INITIALIZED` because Nautilus applies OrderAccepted asynchronously; the order
-  is eventually canceled with no fill, position, fee, cooldown or daily count.
+  A FOK/IOC that cannot fill in live paper is canceled at once (the sandbox
+  applies the pending acceptance before cancelling the remainder), so it never
+  rests to fill later and no `Cannot cancel an order with INITIALIZED` error is
+  logged; it leaves no fill, position, fee, cooldown or daily count. A
+  marketable worst price is still sent normally.
 - **Grid semantics:** in `mode: interval`, each evaluation runs on the first
   trade whose timestamp is at or after the next UTC grid multiple of
   `interval_seconds`, at most once per grid step; steps with no trade are
@@ -656,7 +658,7 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--data-dir PATH` | `data/` | Historical data root directory |
 | `--depth-provider {live,cryptohftdata}` | Omitted: existing source under `--data-dir` | Explicit raw-L2 source for standalone Replay only |
 | `--l2-depth-profile {full,live-like}` | `full` | Explicit profiles are standalone Replay only; `live-like` requires an explicit `--depth-provider` |
-| `--l2-depth-levels N` | 2000 with `live-like` or intrabar raw-L2 Replay | Keep at most N levels per side (1–100000). Shared option/name with live; changes the intrabar raw-L2 book view or `live-like` profile |
+| `--l2-depth-levels N` | 500 for intrabar raw-L2 Replay; 2000 with `live-like` | Keep at most N levels per side (1–100000). Shared option/name with live; changes the intrabar raw-L2 book view or `live-like` profile |
 | `--strategies-dir PATH` | `backend/signals/strategies/` | YAML strategies directory |
 | `--output DIR` | `results/nautilus_<ts>_<strat>/` | Output directory |
 | `--verbose` / `-v` | Off | Enable detailed logging and progress |
@@ -806,11 +808,12 @@ execution:
   use the confirmed filled quantity exactly once, and the unfilled remainder is
   canceled and never fills later. Protection is armed immediately on fill like
   an intrabar MARKET entry.
-- **Replay liquidity assumption.** Only runs that use `limit_fok`/`limit_ioc`
-  enlarge the paired synthetic quote (from the trade size to the instrument's
-  `max_quantity`) so the whole order is available at the touch price; other
-  runs keep the byte-identical feed. The model covers price protection and
-  latency, not actual available size: metrics label the assumption as
+- **Replay liquidity assumption.** In runs that use `limit_fok`/`limit_ioc`
+  only the entry LIMIT order gets simulated full-order liquidity at the touch
+  (`EntryOnlyTakerFillModel`); the paired synthetic quotes keep the real trade
+  size, so stops, targets and market exits see the same real-size book as other
+  runs (and other runs stay byte-identical). The model covers price protection
+  and latency, not actual available size: metrics label the assumption as
   `liquidity_assumption: "full_order_at_touch"`.
 - **Metrics.** `metrics.json` records `entry_order`, `max_slippage_bps`,
   `liquidity_assumption`, `entries_killed` and the breakdown `limit_tif_entry`
@@ -826,6 +829,9 @@ execution:
   lines; in `on_change`, retries of the same pending change/reason are counted
   once per pending change (the same gate that suppresses the duplicate log),
   while each distinct refused decision in interval/bar-close paths counts once.
+  Cooldown and daily-limit refusals count only when the strategy's entry
+  conditions were actually met (a HOLD inside cooldown/after the limit is not a
+  refused entry).
 - **Fees and haircut.** Fill commission is the venue taker fee (`taker_fee`)
   because the LIMIT crosses as taker. The existing native `execution_haircut`
   (`--slippage-pct`) is a post-hoc fitness/ranking cost computed from trade
@@ -1040,7 +1046,7 @@ In Replay `evaluation.mode: interval` / `on_change` with raw-L2 actors, the
 full loaded book is projected before any raw-L2 actor sees it to the N nearest
 touch levels per side (highest bids / lowest asks). One shared implementation
 (`backend_nautilus/indicators/depth/book_view.py`) and one shared default
-(`2000` levels per side; `--l2-depth-levels N`, 1–100000, same option/name in
+(`500` levels per side; `--l2-depth-levels N`, 1–100000, same option/name in
 Replay and live) are used by both lanes. The view is declared in
 `metrics.json` as `raw_l2_book_view` (`levels_per_side`, `default_levels`,
 `selection: nearest_touch`), and in the live session snapshot `depth_feed.book_view`.
@@ -2431,7 +2437,9 @@ decisions when lag exceeds the stated limit or the book is superseded, and
 latches off on callback failure. `depth_feed` is written into the session
 snapshot and API session listing. The snapshot also carries per-session
 `loop_lag` (`max_ms`, `p99_ms`, `samples`) measured by a cheap 100 ms probe of
-the node's owning loop; the existing `LiveL2Recorder` side-car writes periodic
+the node's owning loop (only after the node is running and the first book is
+valid; start-up seeding lag is reported separately as `loop_lag_startup`); the
+existing `LiveL2Recorder` side-car writes periodic
 parquet in bounded Arrow chunks so the flush no longer stalls the loop (measured
 below the 50 ms target). S9 recording needs no second heavy recorder:
 Data's `DepthL2RawRecorder` (raw diffs/checkpoints) and `DepthHFRecorder` (1 s

@@ -259,11 +259,36 @@ class NodeSupervisor:
 
     # ── Command construction ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _option_name(arg: Any) -> str:
+        text = str(arg)
+        return text.split("=", 1)[0] if text.startswith("--") else ""
+
     def _mainnet_requested(self) -> bool:
-        return any(
-            arg in ("--real", "--mainnet-exec") or arg.startswith("--mainnet-exec=")
-            for arg in self.spec.extra_args
-        )
+        # B3-008: argparse accepts unambiguous long-option abbreviations
+        # (--mainnet, --rea, ...), so detect any prefix of the two mainnet
+        # aliases and of --strategy duplication, not only the full spellings.
+        for arg in self.spec.extra_args:
+            name = self._option_name(arg)
+            if len(name) >= 3 and (
+                "--real".startswith(name) or "--mainnet-exec".startswith(name)
+            ):
+                return True
+        return False
+
+    def _validate_extra_args(self) -> None:
+        for arg in self.spec.extra_args:
+            name = self._option_name(arg)
+            if (
+                len(name) >= 3
+                and "--strategy".startswith(name)
+                and name != "--strategies-dir"
+            ):
+                raise ValueError(
+                    f"[{self.spec.name}] extra_args must not repeat --strategy "
+                    f"(got {arg!r}); the supervisor supplies the declared strategy "
+                    f"{self.spec.strategy!r}."
+                )
 
     def _strategies_dir_for_validation(self) -> str:
         args = self.spec.extra_args
@@ -301,6 +326,7 @@ class NodeSupervisor:
         ``extra_args``.  The child process always uses the default
         ``nautilus_trade_fill`` path.
         """
+        self._validate_extra_args()
         self._validate_mainnet_strategy_scope()
         cmd: list[str] = [
             self.spec.venv_python,

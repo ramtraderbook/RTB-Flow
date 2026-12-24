@@ -504,3 +504,58 @@ def test_live_growth_replacement_submit_failure_retries(tmp_path):
     venue.accept(pending[0], 2700)
     assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
     assert len(venue.close_orders) == 0
+
+
+def test_live_late_replacement_accept_after_cancelled_cancel_is_cancelled(tmp_path):
+    """B3-005: a late-accepted replacement after the close must not stay open."""
+    strat, venue, instrument = _build(
+        tmp_path, "late_orphan_replacement", entry_order="market",
+        direction="LONG", live=True,
+    )
+    venue.enforce_reduce_only = True
+    _entry, total, _old_stop = _open_position(strat, venue, "market", "LONG")
+    _tp1_partial(strat, venue, total, 0.5, 2000)
+    replacement = [
+        o for o in venue.tagged("RTB-LEG:stop_loss")
+        if not o.is_closed and not o._accepted
+    ][0]
+    venue.auto_cancel_ack = False
+    tp2 = [o for o in venue.active_tps() if o.tags[0] == "RTB-LEG:take_profit_2"][0]
+    venue.fill_order(tp2, abs(venue.net), float(tp2.price), 2300)
+    assert venue.net == pytest.approx(0.0, abs=1e-9)
+    # The venue rejects the cancel of the not-yet-accepted replacement
+    # ("Unknown order sent"), then accepts the replacement late while flat.
+    for order in list(venue.pending_cancels):
+        if order is replacement:
+            venue.pending_cancels.remove(order)
+            order.is_pending_cancel = False
+            strat.on_order_cancel_rejected(SimpleNamespace(
+                client_order_id=order.client_order_id,
+                reason="Unknown order sent",
+                ts_event=venue._now_ns(2310),
+            ))
+        else:
+            venue.ack_cancel(order, 2310)
+    cancel_calls_before = len(venue.cancel_calls)
+    venue.accept(replacement, 2320)
+    assert (
+        len(venue.cancel_calls) > cancel_calls_before
+        or replacement.is_pending_cancel
+        or replacement.is_closed
+    ), "late-accepted replacement was left as an orphan"
+    for order in list(venue.pending_cancels):
+        if order is replacement:
+            venue.ack_cancel(order, 2330)
+    venue.auto_cancel_ack = True
+    assert replacement.is_closed and not replacement.is_open
+    assert not any(
+        o.is_open and not o.is_closed for o in venue.tagged("RTB-LEG:stop_loss")
+    )
+    # The venue is clean, so a new entry is no longer blocked.
+    for strategy in strat._strategies.values():
+        strategy.cooldown_seconds = 0
+    strat._bridge._adapter.set("ohlcv_close", 50_001.0)
+    strat.on_trade_tick(_trade_tick(4000, 50_001.0))
+    strat.on_trade_tick(_trade_tick(4010, 50_001.0))
+    entries = venue.tagged("RTB-LEG:entry")
+    assert len(entries) == 2, [(o.status.name, float(o.quantity)) for o in entries]

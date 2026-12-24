@@ -1201,3 +1201,92 @@ def test_interval_live_depth_hold_released_after_gap(tmp_path):
     assert status["state"] == "ok"
     assert status["held_keys"] == []
     assert session.entry_block_reason(BASE_MS + 17_000) is None
+
+
+def test_live_entry_cannot_leave_after_on_stop(tmp_path):
+    """A3-006: no new entry may be submitted after the strategy stopped."""
+    from backend_nautilus.tests.test_on_change_evaluation import _make_trade_tick
+
+    strat, session, submitted, instrument = _live_depth_entry_strategy(
+        tmp_path, "t5g_stopped_entry_probe",
+    )
+    registry = strat._config.registry
+    session.raw_actors["LayeringActor"] = _DepthStateActor(
+        registry, {"layering_signal": "NONE"}, name="LayeringActor",
+    )
+    session.process_snapshot(
+        _raw(instrument.id, 1_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 50_000.0,
+    )
+    strat._last_quote_ts_ns = (BASE_MS + 1_120) * 1_000_000
+    strat.on_trade_tick(_make_trade_tick((BASE_MS + 1_050) * 1_000_000, 50_000.0))
+    assert submitted == []
+
+    strat.on_stop()
+    session.raw_actors["LayeringActor"].keys_values["layering_signal"] = "BULLISH"
+    session.process_snapshot(
+        _raw(instrument.id, 2_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 50_000.0,
+    )
+    strat.on_trade_tick(_make_trade_tick((BASE_MS + 2_100) * 1_000_000, 50_001.0))
+    assert submitted == []
+    assert strat._pending_native_entry is None
+    assert strat._deferred_native_entry is None
+
+
+def test_dispatcher_preserves_skipped_flags_when_coalescing():
+    """A3-005: coalescing a newer book must not drop gap/no_data/reseed flags."""
+    from backend_nautilus.live.raw_l2_dispatch import LiveDepthDispatcher
+
+    instrument = make_instrument()
+    loop = asyncio.new_event_loop()
+    started = threading.Event()
+    release = threading.Event()
+    delivered = []
+
+    def callback(snapshot, mark_price, ctx):
+        delivered.append((
+            snapshot.ts_event // 1_000_000,
+            bool(snapshot.gap), bool(snapshot.no_data), bool(snapshot.reseed),
+        ))
+        if len(delivered) == 1:
+            started.set()
+            release.wait(2.0)
+
+    def runner():
+        asyncio.set_event_loop(loop)
+        loop.run_forever()
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    dispatcher = LiveDepthDispatcher(
+        loop, callback, on_state=lambda *a, **k: None,
+        on_failure=lambda *a, **k: None,
+    )
+    try:
+        assert dispatcher.submit(
+            _raw(instrument.id, 1_000, [(70_000.0, 1.0)], [(70_100.0, 1.0)]), 1.0,
+        )
+        assert started.wait(2.0)
+        assert dispatcher.submit(
+            _raw(instrument.id, 1_100, [(70_000.0, 1.0)], [(70_100.0, 1.0)], gap=True), 1.0,
+        )
+        assert dispatcher.submit(
+            _raw(instrument.id, 1_200, [], [], no_data=True), 1.0,
+        )
+        assert dispatcher.submit(
+            _raw(instrument.id, 1_300, [(70_000.0, 1.0)], [(70_100.0, 1.0)], reseed=True), 1.0,
+        )
+        assert dispatcher.submit(
+            _raw(instrument.id, 1_400, [(70_000.0, 2.0)], [(70_100.0, 2.0)]), 1.0,
+        )
+        release.set()
+        deadline = time.time() + 3.0
+        while time.time() < deadline and len(delivered) < 2:
+            time.sleep(0.01)
+        assert delivered[0] == (BASE_MS + 1_000, False, False, False)
+        assert delivered[1][0] == BASE_MS + 1_400
+        assert delivered[1][1:] == (True, True, True), delivered
+    finally:
+        dispatcher.close()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2.0)
+        loop.close()

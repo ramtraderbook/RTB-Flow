@@ -1365,3 +1365,116 @@ def test_seeded_randomized_stop_replacement_delays_and_rejections(tmp_path):
         assert sum(float(t.get("exit_fill_quantity") or 0.0) for t in closed) == pytest.approx(
             total, abs=1e-9
         )
+
+
+def test_late_trade_older_than_entry_fill_does_not_trigger_stop(tmp_path):
+    """A3-007: a trade delivered late from before the entry fill is ignored."""
+    strat, venue, instrument = _build(
+        tmp_path, "late_prefill_trade", entry_order="market",
+        direction="LONG", live=True,
+    )
+    entry = _place_entry(strat, venue, entry_order="market")
+    total = float(entry.quantity)
+    venue.fill_order(entry, total, 50_000.0, 1500)
+    sl = strat._current_position.current_sl
+    assert sl is not None
+    strat.on_trade_tick(_trade_tick(1400, sl - 10.0))
+    assert venue.close_orders == []
+    assert strat._pending_native_exit is None
+    assert strat._pending_intrabar_stop_exit is None
+
+
+def test_live_scheduled_stop_close_dispatch_exception_retried_next_trade(tmp_path):
+    """A3-008/S36: a failed scheduled stop close is retried on the next trade."""
+    strat, venue, instrument = _build(
+        tmp_path, "live_sched_stop_retry", entry_order="market",
+        direction="LONG", live=True,
+    )
+    entry = _place_entry(strat, venue, entry_order="market")
+    total = float(entry.quantity)
+    venue.fill_order(entry, total, 50_000.0, 1500)
+    stop = venue.tagged("RTB-LEG:stop_loss")[0]
+    trigger = float(stop.trigger_price)
+    original_close = venue.close_all_positions
+    attempts = []
+
+    def flaky_close(instrument_id=None):
+        attempts.append((instrument_id, strat._pending_intrabar_stop_exit is not None))
+        if len(attempts) == 1:
+            raise RuntimeError("transient close dispatch failure")
+        return original_close(instrument_id)
+
+    strat.close_all_positions = flaky_close
+    for i in range(8):
+        ts = 1600 + i * 100
+        strat.on_trade_tick(_trade_tick(ts, trigger - 10.0))
+        strat.on_quote_tick(_quote(ts + 50, trigger - 10.0))
+    assert len(attempts) >= 2, attempts
+    assert len(venue.close_orders) == 1
+    assert venue.close_orders[0].tags[0] == "RTB-LEG:exit:close_all"
+    assert strat._pending_intrabar_stop_exit is None
+
+
+def test_live_full_exit_dispatch_exception_retried_next_event(tmp_path):
+    """A3-008/S36: a full close whose dispatch raises is retried in live."""
+    from backend_nautilus.signals.exit_manager import ExitSignal
+
+    strat, venue, instrument = _build(
+        tmp_path, "live_full_exit_retry", entry_order="market",
+        direction="LONG", live=True,
+    )
+    entry = _place_entry(strat, venue, entry_order="market")
+    total = float(entry.quantity)
+    venue.fill_order(entry, total, 50_000.0, 1500)
+    venue.accept_all(1500)
+    original_close = venue.close_all_positions
+    calls = []
+
+    def flaky_close(instrument_id=None):
+        calls.append(instrument_id)
+        if len(calls) == 1:
+            raise RuntimeError("dispatch failed")
+        return original_close(instrument_id)
+
+    strat.close_all_positions = flaky_close
+    submitted = strat._submit_native_exit(
+        ExitSignal("max_hold_time", 50_000.0), 50_000.0, _BASE_MS + 2_000,
+    )
+    assert submitted is False
+    for k in range(4):
+        ts = 3000 + k * 100
+        strat.on_trade_tick(_trade_tick(ts, 49_000.0))
+        strat.on_quote_tick(_quote(ts + 50, 49_000.0))
+    assert len(calls) == 2, calls
+    assert len(venue.close_orders) == 1
+    assert venue.close_orders[0].tags[0] == "RTB-LEG:exit:close_all"
+
+
+def test_entry_slice_after_earlier_exit_slice_is_not_booked_as_exit(tmp_path):
+    """B3-009: a late entry slice after an exit slice stays an entry slice."""
+    strat, venue, instrument = _build(
+        tmp_path, "entry_after_exit_slice", entry_order="limit_fok",
+        direction="LONG", live=True, tp1_close_pct=50.0,
+    )
+    entry = _place_entry(strat, venue, entry_order="limit_fok")
+    total = float(entry.quantity)
+    venue.fill_order(entry, 0.04, 50_000.0, 1500)
+    venue.accept_all(1500)
+    tp1 = [
+        o for o in venue.active_tps() if o.tags[0] == "RTB-LEG:take_profit_1"
+    ][0]
+    # A partial exit SLICE leaves the TP1 order open and the row carrying the
+    # exit identity before the later entry slice arrives.
+    venue.fill_order(tp1, 0.01, float(tp1.price), 1600)
+    trade = strat._native_open_trade
+    assert trade is not None
+    assert float(trade["exit_fill_quantity"]) == pytest.approx(0.01, abs=1e-9)
+    assert trade.get("exit_order_id") is not None
+    # Later slice of the SAME entry order arrives after the exit slice.
+    venue.fill_order(entry, round(total - 0.04, 3), 50_000.0, 1700)
+    venue.accept_all(1700)
+    assert trade is strat._native_open_trade
+    assert float(trade["entry_quantity"]) == pytest.approx(total, abs=1e-9)
+    assert float(trade.get("exit_fill_quantity") or 0.0) == pytest.approx(0.01, abs=1e-9)
+    assert str(trade.get("exit_client_order_id")) == str(tp1.client_order_id)
+    assert venue.net == pytest.approx(total - 0.01, abs=1e-9)

@@ -67,7 +67,8 @@ configure the recorder or its purge.
 For a standalone raw-L2 Replay, add `--l2-depth-profile live-like` to an explicit
 `--depth-provider`. It keeps the best bids and asks nearest the touch in each
 snapshot, before conversion and delivery to raw-L2 actors. Set the cap per
-side with `--l2-depth-levels N` (1–100000; default 2000). Gaps, missing seeds, and
+side with `--l2-depth-levels N` (1–100000; default 2000 for this live-like
+profile; the intrabar shared view below defaults to 500). Gaps, missing seeds, and
 reference boundaries are unchanged. The heatmap is unaffected.
 
 This approximates the depth available in live RTB-Flow; it is **not live
@@ -87,27 +88,51 @@ In `evaluation.mode: interval` or `on_change`, Replay and paper/testnet live
 raw-L2 actors receive the same bounded view: the N levels nearest the touch on
 each side (highest bids, lowest asks). Both lanes call the same function
 (`backend_nautilus/indicators/depth/book_view.py::apply_book_view`) before any
-raw-L2 actor sees the snapshot, with one shared default `N = 2000` per side
+raw-L2 actor sees the snapshot, with one shared default `N = 500` per side
 (`DEFAULT_BOOK_VIEW_LEVELS`). Change it with `--l2-depth-levels N`
 (1–100000) in either Replay (`run_backtest_nautilus.py`) or live
 (`run_live_nautilus.py`). `bar_close` Replay keeps the full loader feed and
 `bar_close` live Layering keeps its existing live book bound; only explicit
 `--l2-depth-profile live-like` keeps the historical Replay behavior.
 
-Choosing 2000: on the 2026-12-20 00:00 UTC recording, `$200` around the touch
-spanned about 1,435 levels per side (about 7 levels per dollar). Spoofing only
-marks candidates within `SPOOFING_NEAR_DISTANCE = $200` of mid; Pulling's
-`pulling_near_price` checks `$200` (its volume/count/zones still accumulate all
-changes); PayMovement pairs a pull and stack `$10–$200` apart (no bound from
-mid); PassiveAbsorption declares `$100` but its detector does not filter by
-price; Flipping groups by `$50`; LTHT, Layering, Refreshing and wall detection
-scan the whole book. 2000 levels therefore covers the stated `$200` spatial
-threshold with margin while bounding per-snapshot work.
+Choosing 500 (2026-12-20, streamed from the first checkpoint; 11,765 100 ms
+diffs = 20 minutes; live seed = top 1,000/side, storage = `4 * N`/side,
+reference = full recorded book):
+
+| N | range at touch (t=0, bid/ask) | missing at 0 / 5 / 20 min | samples differing | avg missing when differing | max missing (at -$136 move) |
+|---|---|---|---|---|---|
+| 250 | ~$27 / $29 | 0 / 0 / 0 | 7 / 11,765 | 7.1 | 41 |
+| 500 | ~$58 / $59 | 0 / 0 / 0 | 60 / 11,765 | 4.8 | 70 |
+| 1000 | ~$132 / $130 | 0 / 0 / 0 | 1,130 / 11,765 | 21.9 | 242 |
+
+The old default 2,000 differed on every sample (average 113.4 missing levels)
+because the top-1,000 seed does not contain levels 1,001–2,000. At N=500 the
+live view is identical to the full-book Replay view on 99.5% of samples; the
+residue is transient during rapid price moves (at a -$136 move at ~74 s, a
+one-sample peak of 70 missing bid levels; by the next sampled marks deeper
+levels refreshed by diffs brought it back to 0). N=1,000 already differs on 9.6%
+of samples, so 500 is the largest N with practically no difference. No periodic
+REST reseed or wider coverage machinery was added for large moves: the live
+status tells this truth through `seed_may_be_truncated`,
+`may_differ_from_replay: true` and source `seed_bounded_unchanged_levels`
+(and `stored_limit_pruned` if pruning occurs).
+
+Detectors at N=500 see only the nearest ~$58 per side at the 00:00 touch
+(density varies with price). Spoofing (`SPOOFING_NEAR_DISTANCE = $200`),
+Pulling (`pulling_near_price` `$200`; its volume/count/zones accumulate over the
+visible changes) and PayMovement (pull/stack pairs `$10–$200` apart) therefore
+lose their documented `$58–$200` range; Flipping (`$50` bins/tolerance) sits at
+the edge of the view and can lose flips beyond it; PassiveAbsorption
+(`ABSORPTION_NEAR_RANGE = $100` is declared though not applied by its detector)
+and the whole-view LTHT, Layering and Refreshing detectors see only the top-500
+levels rather than the full book (Layering's static `avg_qty` is computed over
+the view). Raise the shared bound with `--l2-depth-levels N` in Replay (or live)
+for any strategy that needs more spatial range; the option is unchanged.
 
 Replay projects the full loaded book and declares the view in `metrics.json`
 as `raw_l2_book_view` (`levels_per_side`, `default_levels`, `selection:
 nearest_touch`). Live keeps a deeper stored book bounded to `4 * N` levels per
-side (`live_stored_book_limit`; 8000 at the default) so levels that were
+side (`live_stored_book_limit`; 2000 at the default) so levels that were
 outside the view but inside storage remain available after price moves; it
 projects the view before raw actors and declares both the view and seed/book
 coverage in the session snapshot under `depth_feed.book_view`
@@ -125,16 +150,15 @@ both paths publish identical keys for all eight raw actors; after a real REST
 seed the live view can still differ from Replay when price brings unchanged
 levels outside the seed into the view. That condition is exposed as
 `may_differ_from_replay: true` with source `seed_bounded_unchanged_levels` (and/or
-`stored_limit_pruned`). Measured over 3000 recorded 100 ms samples on
-2026-12-20 00:00–00:05 UTC (seed = top 1000/side, view = 2000/side, storage
-limit = 8000/side; price moved ~$273): the live view differed from Replay on all
-3000 samples, missing 418.7 levels on average when differing (max 2000 at the
-first seed sample; stored book reached ~5958 bid / 5608 ask levels without
-pruning in those 5 minutes).
+`stored_limit_pruned`). The N=2,000 comparison measured over 3000 samples on
+2026-12-20 00:00–00:05 UTC found the live view differed on all 3000 samples,
+missing 418.7 levels on average when differing (max 2000 at the first seed
+sample; stored book reached ~5958 bid / 5608 ask levels without pruning).
 
 **Measured Replay cost** (same recorded 5-minute window, streamed in 20-minute
 loader sub-windows; actor timings over 120 consecutive real snapshots, per
-snapshot). Baseline full book: loader 5.05 ms, Layering+Pulling ~120.4 ms
+snapshot; measured with N=2000, above the N=500 default, so the default is
+strictly cheaper). Baseline full book: loader 5.05 ms, Layering+Pulling ~120.4 ms
 mean (~111.3 ms median), all eight ~876.7 ms mean (~851.0 ms median). With the
 shared view (`N=2000`, optimized in-place ordered projection, shared actor
 fast paths): loader 5.52 ms, projection ~0.24 ms mean (~0.21 ms median),
@@ -329,13 +353,17 @@ or `None`, or an entry is blocked by depth, `state` is not `ok` and
 `mark_price_stale`, or `<key>_missing`); one WARNING names a required feed that
 has not delivered after 15 s and is not repeated each minute. The session
 snapshot also carries `loop_lag` (`max_ms`, `p99_ms`, `samples` from a cheap
-100 ms owner-loop probe). Periodic side-car capture (`LiveL2Recorder`) writes
+100 ms owner-loop probe) measured only after the node is running and the first
+book is valid; earlier start-up seeding lag is reported separately as
+`loop_lag_startup`. Periodic side-car capture (`LiveL2Recorder`) writes
 parquet in bounded Arrow chunks so no flush holds the loop more than about
 50 ms.
 
 Processing uses a bounded newest-book coalescing dispatcher: at most one
 pending payload is retained; newer snapshots replace it and increment
-`skipped_total` (reported in status). After the stated lag limit
+`skipped_total` (reported in status), carrying forward any skipped `gap`,
+`no_data` or `reseed` flag onto the delivered newest snapshot so coalescing
+never hides a suspect book. After the stated lag limit
 (`max_skips_before_hold`, default 3) or when a snapshot is superseded by a newer
 pending book, depth decisions are held (`depth_lag`) while actors still update to
 the newest book; the decision is never made on a late book, and the hold clears

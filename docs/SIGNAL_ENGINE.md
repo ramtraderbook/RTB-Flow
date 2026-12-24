@@ -489,7 +489,7 @@ keys (raw-only keeps working). `now_ms` is the snapshot exchange timestamp and
 the price is the last already-processed trade; no synthetic quote is invented
 live (the real quote stream still decides venue book freshness per T5b).
 In intrabar modes raw-L2 actors and the strategy receive the same bounded
-nearest-touch book view used by Replay (default 2000 levels per side;
+nearest-touch book view used by Replay (default 500 levels per side;
 `--l2-depth-levels N`; declared in `depth_feed.book_view` and in the session
 snapshot's `raw_l2_book_view`), while the live stored book is bounded deeper
 (`4 * N` per side). The REST seed is limited to 1000 levels/side, so

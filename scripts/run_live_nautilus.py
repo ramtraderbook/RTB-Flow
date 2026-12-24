@@ -786,7 +786,7 @@ NOTE: Must be run with .venv-nautilus Python:
         "--l2-depth-levels", type=int, default=None, dest="depth_levels",
         help=(
             "Raw-L2 book view levels per side in intrabar paper/testnet depth "
-            "sessions (1-100000; default 2000). Same option/name as Replay; "
+            "sessions (1-100000; default 500). Same option/name as Replay; "
             "bar_close live Layering keeps its existing feed."
         ),
     )
@@ -3234,6 +3234,7 @@ class _PublisherThread(threading.Thread):
         self._indicator_engine = engine_provenance()
         self._market_data_getter = market_data_getter
         self._loop_lag_monitor = loop_lag_monitor
+        self._loop_lag_ready = False
         self._strategy = strategy
         self._registry = registry
         self._args = args
@@ -3918,17 +3919,53 @@ class _PublisherThread(threading.Thread):
             entry_metadata.setdefault("entries_killed", 0)
 
         loop_lag_stats: Optional[dict] = None
+        loop_lag_startup: Optional[dict] = None
         monitor = getattr(self, "_loop_lag_monitor", None)
+        # D (T5g): only count session lag after the node is running and the
+        # first book is valid; start-up seeding lag stays separately reported.
+        mark_ready = getattr(monitor, "mark_ready", None)
+        if (
+            not self._loop_lag_ready
+            and callable(mark_ready)
+            and self._node is not None
+            and bool(getattr(self._node, "is_running", False))
+        ):
+            first_book_valid = True
+            if depth_feed_status is not None:
+                first_book_valid = bool(
+                    isinstance(depth_feed_status, dict)
+                    and depth_feed_status.get("book_valid") is True
+                )
+            elif callable(getattr(self._strategy, "_live_depth_status_provider", None)):
+                first_book_valid = False
+            if first_book_valid:
+                try:
+                    mark_ready()
+                    self._loop_lag_ready = True
+                except Exception:
+                    pass
         stats_getter = getattr(monitor, "stats", None)
         if callable(stats_getter):
             try:
                 loop_lag_stats = dict(stats_getter())
             except Exception:
                 loop_lag_stats = None
+        startup_getter = getattr(monitor, "startup_stats", None)
+        if callable(startup_getter):
+            try:
+                startup = dict(startup_getter())
+                if startup:
+                    loop_lag_startup = startup
+            except Exception:
+                loop_lag_startup = None
         snapshot = {
             **({"market_data": self._market_data_getter()} if self._market_data_getter else {}),
             **({"depth_feed": depth_feed_status} if depth_feed_status is not None else {}),
             "loop_lag": loop_lag_stats,
+            **(
+                {"loop_lag_startup": loop_lag_startup}
+                if loop_lag_startup is not None else {}
+            ),
             "indicator_engine": self._indicator_engine,
             "status": _status,
             "strategy": self._args.strategy,

@@ -157,6 +157,46 @@ class TriggerEvaluator:
         finally:
             self._active_strategy_name = previous_strategy_name
 
+    def entry_conditions_met(
+        self,
+        strategy: Strategy,
+        context: Optional[ContextState],
+        now_ms: float,
+    ) -> bool:
+        """Whether the strategy's entry conditions would yield LONG/SHORT.
+
+        Side-effect-free pre-check used only when cooldown/daily limits guard an
+        entry (B3-006): it evaluates the same context/macro/freshness and
+        condition predicates without recording evaluation history or logging.
+        """
+        macro_enabled = getattr(strategy, "macro_entry_gate_enabled", True)
+        mode_allows = True
+        if macro_enabled:
+            if context is None or not context.is_valid(now_ms) or context.is_stale(now_ms):
+                return False
+            mode_allows = (
+                context.allows_direction(strategy.direction)
+                and context.market_mode in strategy.allowed_market_modes
+            )
+        if self._freshness_tracker is not None:
+            has_stale, _ = self._freshness_tracker.has_critical_stale(now_ms)
+            if has_stale or self._freshness_tracker.is_in_warmup_cooldown(now_ms):
+                return False
+        if not mode_allows:
+            return False
+        for condition in strategy.required_conditions:
+            if not self._evaluate_condition(condition, now_ms):
+                return False
+        optional = strategy.optional_conditions
+        if optional is not None:
+            passed = sum(
+                1 for condition in optional.conditions
+                if self._evaluate_condition(condition, now_ms, is_required=False)
+            )
+            if passed < optional.min_required:
+                return False
+        return True
+
     def _evaluate_strategy_inner(
         self,
         strategy: Strategy,

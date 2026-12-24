@@ -366,7 +366,11 @@ class LayeringActor(Actor):
         else:
             now_ms = int(data.ts_event // 1_000_000)
             last_ms = self._last_publish_ms
-            if last_ms is not None and now_ms - last_ms < throttle_ms:
+            # Exchange 100 ms sample timestamps jitter by ~1 ms per sample
+            # (99/100/101 ms); allow that accumulated rounding so a configured
+            # cadence does not silently skip every other real sample.
+            jitter_ms = throttle_ms // 100
+            if last_ms is not None and now_ms - last_ms < throttle_ms - jitter_ms:
                 return
             self._last_publish_s = now_s
             self._last_publish_ms = now_ms

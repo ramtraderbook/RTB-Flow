@@ -94,6 +94,7 @@ def test_daily_limit_and_on_change_retries_counted_once(tmp_path):
         evaluation={"mode": "on_change"},
     )
     strat._bridge._adapter.set("ohlcv_close", 50_000.0)
+    strat._bridge._adapter.set("watched_key", True)
     strat._context = _valid_context(_BASE_MS + 100_000)
     strat._daily_count["s13_daily_limit"] = 10
     # Same pending change retried on later watched-key changes logs once and is
@@ -104,6 +105,45 @@ def test_daily_limit_and_on_change_retries_counted_once(tmp_path):
     meta = strat.evaluation_result_metadata()
     assert meta["entries_refused"] == 1, meta
     assert meta["entries_refused_by_reason"] == {"daily_limit": 1}, meta
+
+
+def test_condition_hold_inside_cooldown_or_daily_limit_is_not_a_refusal(tmp_path):
+    for kind in ("daily_limit", "cooldown"):
+        name = f"s13_hold_{kind}"
+        strat = _make_wired_strategy(
+            tmp_path, name, evaluation={"mode": "on_change"},
+            extra={"required_conditions": [{
+                "module": "general", "indicator": "watched_key",
+                "operator": "==", "value": True,
+                "description": "never met (unset/False)",
+            }]},
+        )
+        strat._bridge._adapter.set("ohlcv_close", 50_000.0)
+        strat._bridge._adapter.set("watched_key", False)
+        strat._context = _valid_context(_BASE_MS + 100_000)
+        if kind == "daily_limit":
+            strat._daily_count[name] = 10
+        else:
+            strat._last_signal_time[name] = _BASE_MS + 500
+        for offset in (1_000, 2_000, 3_000):
+            strat.on_trade_tick(_make_trade_tick((_BASE_MS + offset) * 1_000_000, 50_001.0))
+        meta = strat.evaluation_result_metadata()
+        assert "entries_refused" not in meta, (kind, meta)
+        assert "entries_refused_by_reason" not in meta, (kind, meta)
+
+
+def test_cooldown_refusal_counted_when_conditions_met(tmp_path):
+    name = "s13_cooldown_met"
+    strat = _make_wired_strategy(
+        tmp_path, name, evaluation={"mode": "on_change"},
+    )
+    strat._bridge._adapter.set("ohlcv_close", 50_000.0)
+    strat._bridge._adapter.set("watched_key", True)
+    strat._context = _valid_context(_BASE_MS + 100_000)
+    strat._last_signal_time[name] = _BASE_MS + 500
+    strat.on_trade_tick(_make_trade_tick((_BASE_MS + 1_000) * 1_000_000, 50_001.0))
+    meta = strat.evaluation_result_metadata()
+    assert meta["entries_refused_by_reason"] == {"cooldown": 1}, meta
 
 
 def test_no_refusal_run_keeps_metadata_and_metrics_unchanged(tmp_path):

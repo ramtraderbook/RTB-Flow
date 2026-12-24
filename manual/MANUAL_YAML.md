@@ -352,7 +352,7 @@ required_conditions:
     el mismo mapeo. Una estrategia sin clave depth observada no se suscribe a
     nada. En modos intrabar (`interval`/`on_change`) los actores raw-L2 y la
     estrategia reciben la misma vista acotada del libro que en Replay: los N
-    niveles más cercanos al touch por lado (default 2000; opción
+    niveles más cercanos al touch por lado (default 500; opción
     `--l2-depth-levels N`, 1–100000, mismo nombre en Replay y live; declarada en
     `metrics.json` como `raw_l2_book_view` y en el snapshot live bajo
     `depth_feed.book_view`). El libro almacenado en live es más profundo y
@@ -660,9 +660,11 @@ Semántica y garantías:
   sigue siendo un recorte post-hoc de fitness/ranking (`--slippage-pct`) que no
   modifica fills ni ledger y no se suma como costo al fill: `max_slippage_bps`
   es el límite de precio de la orden, no un cargo adicional.
-- En Replay, las cotizaciones emparejadas se agrandan al `max_quantity` del
-  instrumento **solo** en corridas que usan `limit_fok`/`limit_ioc`, para ofrecer
-  la orden completa al precio de toque (supuesto etiquetado
+- En Replay, solo la orden de ENTRADA LIMIT de corridas que usan
+  `limit_fok`/`limit_ioc` recibe liquidez simulada de tamaño completo al precio de
+  toque (`EntryOnlyTakerFillModel`); las cotizaciones emparejadas conservan el
+  tamaño real del trade, de modo que stops, targets y salidas market ven el mismo
+  libro que el resto de las corridas (supuesto etiquetado
   `liquidity_assumption: full_order_at_touch`). Se modelan el precio de
   protección y la latencia (`--latency-ms` etc.), no la cantidad disponible. El
   resto de las corridas conserva la alimentación byte-idéntica. En `metrics.json`

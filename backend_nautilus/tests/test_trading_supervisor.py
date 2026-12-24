@@ -1961,3 +1961,55 @@ class TestHoldFlag:
 
         args_hold = parser.parse_args(["--node", "strategy=x", "--hold"])
         assert args_hold.hold is True
+
+
+class TestSupervisorFlagValidation:
+    @pytest.mark.parametrize("flag", [
+        "--real", "--mainnet-exec", "--mainnet", "--rea", "--mainnet-e", "--r",
+    ])
+    def test_mainnet_abbreviations_are_refused_before_spawn(self, tmp_path, flag):
+        from backend_nautilus.tests.test_intrabar_evaluation import _write_yaml
+
+        _write_yaml(
+            tmp_path, "sup_mainnet_interval_probe",
+            evaluation={"mode": "interval", "interval_seconds": 0.5},
+        )
+        spawned = []
+        spec = _make_spec(
+            name="sup_abbrev_probe", strategy="sup_mainnet_interval_probe",
+            session_id="sup_abbrev_s",
+            extra_args=["--strategies-dir", str(tmp_path), flag],
+        )
+        node = NodeSupervisor(
+            spec, str(tmp_path),
+            spawn_fn=lambda cmd: spawned.append(cmd),
+            read_snapshot_fn=lambda path: None,
+        )
+        with pytest.raises(ValueError) as exc:
+            node.start(0.0)
+        assert spawned == []
+        assert "mainnet" in str(exc.value).lower()
+        assert "sup_mainnet_interval_probe" in str(exc.value)
+
+    @pytest.mark.parametrize("dup_args", [
+        ["--strategy", "other"],
+        ["--strategy=other"],
+        ["--strat", "other"],
+    ])
+    def test_duplicate_strategy_in_extra_args_refused_before_spawn(
+        self, tmp_path, dup_args,
+    ):
+        spawned = []
+        spec = _make_spec(
+            name="sup_dup_strategy", strategy="momentum_long",
+            session_id="sup_dup_s", extra_args=list(dup_args),
+        )
+        node = NodeSupervisor(
+            spec, str(tmp_path),
+            spawn_fn=lambda cmd: spawned.append(cmd),
+            read_snapshot_fn=lambda path: None,
+        )
+        with pytest.raises(ValueError) as exc:
+            node.start(0.0)
+        assert spawned == []
+        assert "--strategy" in str(exc.value) or "strategy" in str(exc.value)

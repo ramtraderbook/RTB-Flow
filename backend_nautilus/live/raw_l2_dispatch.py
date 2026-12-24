@@ -179,6 +179,17 @@ class LiveDepthDispatcher:
                 self._consecutive_skips += 1
                 if self._consecutive_skips >= self._max_skips_before_hold:
                     self._lagging = True
+                # A3-005: newest-book coalescing must not hide a skipped gap,
+                # missing seed or reference reseed.  Carry those flags forward
+                # onto the delivered newest snapshot; one suspect sample keeps
+                # decisions held until a clean snapshot arrives.
+                previous = self._pending[0]
+                for flag in ("gap", "no_data", "reseed"):
+                    if getattr(previous, flag, False) and not getattr(snapshot, flag, False):
+                        try:
+                            setattr(snapshot, flag, True)
+                        except Exception:
+                            pass
                 self._pending = (snapshot, mark_price, mark_price_ts_ms)
                 return True
             self._pending = (snapshot, mark_price, mark_price_ts_ms)

@@ -33,13 +33,26 @@ class LoopLagMonitor:
         self._loop = loop
         self._interval_s = max(0.01, interval)
         self._max_bin_ms = max_bin_ms
+        # Before `mark_ready()` all probes belong to start-up (session/warm
+        # seeding). After it, probes measure the live session and the start-up
+        # maximum is reported separately.
+        self._ready = False
         self._bins = [0] * max_bin_ms
         self._overflow = 0
         self._samples = 0
         self._max_ms = 0.0
+        self._startup_bins = [0] * max_bin_ms
+        self._startup_overflow = 0
+        self._startup_samples = 0
+        self._startup_max_ms = 0.0
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def mark_ready(self) -> None:
+        """Start the session measurement window (start-up stays separate)."""
+        with self._lock:
+            self._ready = True
 
     def record(self, latency_ms: float) -> None:
         try:
@@ -49,7 +62,10 @@ class LoopLagMonitor:
         if not math.isfinite(value) or value < 0.0:
             return
         with self._lock:
-            self._record_locked(value)
+            if self._ready:
+                self._record_locked(value)
+            else:
+                self._record_startup_locked(value)
 
     def _record_locked(self, value: float) -> None:
         self._samples += 1
@@ -61,10 +77,23 @@ class LoopLagMonitor:
         else:
             self._bins[index] += 1
 
+    def _record_startup_locked(self, value: float) -> None:
+        self._startup_samples += 1
+        if value > self._startup_max_ms:
+            self._startup_max_ms = value
+        index = int(value)
+        if index >= self._max_bin_ms:
+            self._startup_overflow += 1
+        else:
+            self._startup_bins[index] += 1
+
     def _on_callback(self, started_perf: float, done: threading.Event) -> None:
         value = (time.perf_counter() - started_perf) * 1000.0
         with self._lock:
-            self._record_locked(max(0.0, value))
+            if self._ready:
+                self._record_locked(max(0.0, value))
+            else:
+                self._record_startup_locked(max(0.0, value))
         done.set()
 
     def _run(self) -> None:
@@ -98,12 +127,7 @@ class LoopLagMonitor:
         if thread is not None:
             thread.join(timeout=1.0)
 
-    def stats(self) -> dict[str, Any]:
-        with self._lock:
-            samples = self._samples
-            max_ms = self._max_ms
-            bins = list(self._bins)
-            overflow = self._overflow
+    def _format_stats(self, bins, max_ms, samples, overflow) -> dict[str, Any]:
         if samples <= 0:
             return {"max_ms": 0.0, "p99_ms": 0.0, "samples": 0}
         target = max(1, math.ceil(samples * 0.99))
@@ -122,3 +146,23 @@ class LoopLagMonitor:
             "p99_ms": round(float(p99_ms), 3),
             "samples": int(samples),
         }
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._ready:
+                return self._format_stats(
+                    list(self._startup_bins), self._startup_max_ms,
+                    self._startup_samples, self._startup_overflow,
+                )
+            samples = self._samples
+            max_ms = self._max_ms
+            bins = list(self._bins)
+            overflow = self._overflow
+        return self._format_stats(bins, max_ms, samples, overflow)
+
+    def startup_stats(self) -> dict[str, Any]:
+        with self._lock:
+            return self._format_stats(
+                list(self._startup_bins), self._startup_max_ms,
+                self._startup_samples, self._startup_overflow,
+            )

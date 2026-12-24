@@ -3119,14 +3119,15 @@ def _strategy_uses_limit_tif(strategy) -> bool:
             and getattr(cfg, "strategies_dir", None)
             and getattr(cfg, "strategy_name", None)
         ):
-            try:
-                from backend_nautilus.signals.strategy_loader import load_strategies
+            from backend_nautilus.signals.strategy_loader import load_strategies
 
-                strategies = load_strategies(
-                    str(cfg.strategies_dir), strategy_name=cfg.strategy_name,
-                )
-            except Exception:
-                strategies = {}
+            # L20/L5: a requested strategy that fails to load must fail loud,
+            # never silently report "no limit TIF" and skip the paired quote
+            # feed (or mask a malformed strategy as a market run).
+            strategies = load_strategies(
+                str(cfg.strategies_dir), strategy_name=cfg.strategy_name,
+                strict=True,
+            )
     enabled = bool(
         getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
     ) or any(
@@ -3140,35 +3141,17 @@ def _strategy_uses_limit_tif(strategy) -> bool:
     return enabled
 
 
-def _quotes_for_replay(ticks, instrument, *, enlarge_quote_size: bool):
-    """Paired synthetic quotes; enlarge only for FOK/IOC runs (unhashed code)."""
+def _quotes_for_replay(ticks, instrument, *, enlarge_quote_size: bool = False):
+    """Paired synthetic quotes carrying each trade's real size.
+
+    The FOK/IOC full-order-at-touch assumption is applied only to the entry
+    LIMIT order by ``EntryOnlyTakerFillModel`` (A3-009), never by inflating the
+    shared quote stream that also matches stops, targets and market exits.
+    ``enlarge_quote_size`` is kept for call-site compatibility and ignored.
+    """
     from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
 
-    quotes = quotes_from_trade_ticks(ticks, instrument)
-    if not enlarge_quote_size:
-        return quotes
-    from nautilus_trader.model.data import QuoteTick
-
-    full_size = getattr(instrument, "max_quantity", None)
-    if full_size is None:
-        return quotes
-    full_float = float(full_size)
-    enlarged = []
-    for quote in quotes:
-        bid_size = quote.bid_size if float(quote.bid_size) >= full_float else full_size
-        ask_size = quote.ask_size if float(quote.ask_size) >= full_float else full_size
-        enlarged.append(
-            QuoteTick(
-                instrument_id=quote.instrument_id,
-                bid_price=quote.bid_price,
-                ask_price=quote.ask_price,
-                bid_size=bid_size,
-                ask_size=ask_size,
-                ts_event=quote.ts_event,
-                ts_init=quote.ts_init,
-            )
-        )
-    return enlarged
+    return quotes_from_trade_ticks(ticks, instrument)
 
 
 def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes,
@@ -3177,17 +3160,11 @@ def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes,
     from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
     from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
 
-    enlarge_quote_size = (
-        _strategy_uses_limit_tif(maker_strategy)
-        or _strategy_uses_limit_tif(intrabar_strategy)
-    )
     if maker_strategy is None and intrabar_strategy is None:
         engine.add_data(ticks, sort=False)
         if feed_bracket_quotes:
             engine.add_data(
-                _quotes_for_replay(
-                    ticks, instrument, enlarge_quote_size=enlarge_quote_size,
-                ),
+                _quotes_for_replay(ticks, instrument),
                 sort=False,
             )
         return
@@ -3203,9 +3180,7 @@ def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes,
     # [quote, trade] order so the venue never holds a quote older than the last
     # processed trade (S33). Alternate pairs so equal-ms trades cannot reorder
     # book updates. Trades still drive signals and the LAST price.
-    quotes = _quotes_for_replay(
-        ticks, instrument, enlarge_quote_size=enlarge_quote_size,
-    )
+    quotes = _quotes_for_replay(ticks, instrument)
     batch = [event for pair in zip(quotes, ticks, strict=True) for event in pair]
     engine.add_data(batch, sort=False)
     # Confirm the engine accepted the paired feed, not just a config flag.
@@ -3252,7 +3227,9 @@ def _effective_limit_probability(args, limit_fill_rule: str | None) -> float | N
     return 0.0 if limit_fill_rule == "cross" else args.prob_fill_on_limit
 
 
-def _build_replay_venue_kwargs(args, limit_fill_rule: str | None) -> dict:
+def _build_replay_venue_kwargs(
+    args, limit_fill_rule: str | None, *, include_entry_liquidity: bool = False,
+) -> dict:
     """Assemble fresh replay venue options without changing market-only defaults."""
     from nautilus_trader.model.currencies import USDT
     from nautilus_trader.model.enums import AccountType, OmsType
@@ -3319,7 +3296,18 @@ def _build_replay_venue_kwargs(args, limit_fill_rule: str | None) -> dict:
         if args.execution_mode == "nautilus_trade_fill"
         else None
     )
-    if _fill_model_kwargs is not None:
+    if include_entry_liquidity and args.execution_mode == "nautilus_trade_fill":
+        from backend_nautilus.signals.tif_liquidity import EntryOnlyTakerFillModel
+
+        venue_kwargs["fill_model"] = EntryOnlyTakerFillModel(
+            **(_fill_model_kwargs or {})
+        )
+        if args.verbose:
+            print(
+                "[fill_model] entry-only FOK/IOC full-touch liquidity model "
+                "applied to replay venue; exits keep real quote size"
+            )
+    elif _fill_model_kwargs is not None:
         from nautilus_trader.backtest.models import FillModel
 
         venue_kwargs["fill_model"] = FillModel(**_fill_model_kwargs)
@@ -4077,7 +4065,10 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
         strat._raw_l2_book_view_metadata = book_view_declaration(
             raw_l2_book_view_levels
         )
-    engine.add_venue(**_build_replay_venue_kwargs(args, limit_fill_rule))
+    engine.add_venue(**_build_replay_venue_kwargs(
+        args, limit_fill_rule,
+        include_entry_liquidity=bool(getattr(strat, "_limit_tif_feed_enabled", False)),
+    ))
     engine.add_instrument(instrument)
 
     for actor in actors:

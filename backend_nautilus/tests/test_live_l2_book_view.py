@@ -40,7 +40,7 @@ def test_shared_book_view_projects_nearest_touch_and_validates():
         validate_book_view_levels,
     )
 
-    assert DEFAULT_BOOK_VIEW_LEVELS == 2000
+    assert DEFAULT_BOOK_VIEW_LEVELS == 500
     assert MAX_BOOK_VIEW_LEVELS == 100_000
     assert validate_book_view_levels("1500") == 1500
     assert validate_book_view_levels(2000) == 2000
@@ -270,7 +270,7 @@ def test_live_session_projects_raw_view_before_actors_and_declares_it(tmp_path):
     status = session.status(_DAY_START_MS + 1_000)
     view = status["book_view"]
     assert view["levels_per_side"] == 3
-    assert view["default_levels"] == 2000
+    assert view["default_levels"] == 500
     assert view["selection"] == "nearest_touch"
     assert view["stored_book_limit_per_side"] == 8000
     assert view["seed_levels_bid"] == 1000
@@ -285,12 +285,12 @@ def test_live_strategy_metadata_declares_raw_l2_book_view(tmp_path):
     strat = _make_wired_strategy(tmp_path, "view_meta_probe", evaluation={"mode": "on_change"})
     strat._raw_l2_book_view_metadata = {
         "levels_per_side": 2000,
-        "default_levels": 2000,
+        "default_levels": 500,
         "selection": "nearest_touch",
     }
     assert strat.evaluation_result_metadata()["raw_l2_book_view"] == {
         "levels_per_side": 2000,
-        "default_levels": 2000,
+        "default_levels": 500,
         "selection": "nearest_touch",
     }
 
@@ -462,7 +462,7 @@ def _run_cli():
 
 
 @pytest.mark.parametrize(("extra_args", "expected_levels"), [
-    ([], 2000),
+    ([], 500),
     (["--l2-depth-levels", "2"], 2),
 ])
 def test_intrabar_replay_metrics_declare_book_view_and_project_batch(
@@ -519,7 +519,7 @@ def test_intrabar_replay_metrics_declare_book_view_and_project_batch(
     metrics = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
     view = metrics["raw_l2_book_view"]
     assert view["levels_per_side"] == expected_levels
-    assert view["default_levels"] == 2000
+    assert view["default_levels"] == 500
     assert view["selection"] == "nearest_touch"
     assert len(batch_snapshot.bid_prices) == min(4, expected_levels)
     assert len(batch_snapshot.ask_prices) == min(4, expected_levels)

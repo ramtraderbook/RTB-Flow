@@ -14,7 +14,10 @@ from typing import Any
 
 # Same numeric default/range the historical Replay `--l2-depth-levels` option
 # already used (`backend/recorder/depth_l2_providers.py`).
-DEFAULT_BOOK_VIEW_LEVELS = 2_000
+# Measured on the 2026-12-20 recording against the live top-1,000 seed:
+# 500 nearest levels/side matched the full-book view on 99.5% of 100 ms samples
+# (residue only during rapid price moves); see docs/NAUTILUS_RAW_DEPTH_REPLAY.md.
+DEFAULT_BOOK_VIEW_LEVELS = 500
 MAX_BOOK_VIEW_LEVELS = 100_000
 MIN_BOOK_VIEW_LEVELS = 1
 SELECTION = "nearest_touch"
