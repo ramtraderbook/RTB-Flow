@@ -1,9 +1,9 @@
 """Pure, shared signal construction for the four combo components.
 
-The same pure functions are used by the historical study and must be reused
-by the live logger (T2). Inputs contain data up to T only; future entries are
-never read for a decision. Missing/invalid inputs return side 0 with an
-explicit validity reason and never raise for missing market data.
+The same pure functions are used by the historical study. Inputs contain data
+up to T only; future entries are never read for a decision. Missing/invalid
+inputs return side 0 with an explicit validity reason and never raise for
+missing market data.
 """
 from __future__ import annotations
 
@@ -203,9 +203,9 @@ def evaluate_component_signal(component: str, T_abs: int,
                               ) -> ComponentDecision:
     """Evaluate one component's pure signal decision at UTC absolute minute T.
 
-    Public shared entry point for the live logger (T2): pass only inputs up to
-    T. Returns feature, thresholds, side and a validity reason. Missing inputs
-    always return side=0 (flat) and never raise.
+    Public shared entry point: pass only inputs up to T. Returns feature,
+    thresholds, side and a validity reason. Missing inputs always return
+    side=0 (flat) and never raise.
     """
     if component not in ('C1', 'C2', 'C3', 'C4'):
         raise ValueError(f'unknown component: {component!r}')

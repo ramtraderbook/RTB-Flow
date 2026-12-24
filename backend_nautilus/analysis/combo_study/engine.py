@@ -46,7 +46,7 @@ from .signals import (
     evaluate_component_signal,
 )
 from .stats import (
-    beta_alpha, evaluate_discard_gates, power_live_rule, quarter_removal,
+    beta_alpha, evaluate_discard_gates, quarter_removal,
     safe_correlation, sensitivity_stats, summarize_daily,
 )
 
@@ -814,17 +814,6 @@ def run_study(paths: StudyPaths, config: Config, *,
         'identity': 'sum standalone net + netting savings = portfolio net',
         'identity_diff_bps': identity_diff,
     }
-    power = power_live_rule(full_stats['sharpe'])
-    live_rule = {
-        'min_calendar_days': 180,
-        'min_component_trades': 120,
-        'p_max': 0.10,
-        'block_days': 7,
-        'success_rule': 'net annualized return > 0 and one-sided 7-day '
-                        'block bootstrap p <= 0.10',
-        'intermediate_looks': 'descriptive only; never stop or change',
-    }
-
     gates_payload = {
         'schema_version': 1,
         'study': 'btc-combo',
@@ -880,8 +869,6 @@ def run_study(paths: StudyPaths, config: Config, *,
         'alpha_annualized_bps': ba['alpha_annualized_bps'],
         'beta_alpha_paired_days': ba['paired_days'],
         'cost_sensitivity': sensitivity,
-        'power_estimate': power,
-        'live_evidence_rule': live_rule,
         'reconciliation': reconciliation,
     }
 
