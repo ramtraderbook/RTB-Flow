@@ -1140,7 +1140,7 @@ class TestS15ScopeLimits:
         monkeypatch.setattr(
             sys, "argv",
             ["run_live_nautilus.py", "--strategy", "live_on_change_probe",
-             "--strategies-dir", str(tmp_path)],
+             "--strategies-dir", str(tmp_path), "--real", "--session-id", "mainnet-oc-1"],
         )
         with pytest.raises(SystemExit) as excinfo:
             live_runner.main()
@@ -1149,6 +1149,7 @@ class TestS15ScopeLimits:
         combined = captured.out + captured.err
         assert "live_on_change_probe" in combined
         assert "on_change" in combined
+        assert "MAINNET" in combined
 
     @pytest.mark.parametrize(
         "execution, expected_feature",

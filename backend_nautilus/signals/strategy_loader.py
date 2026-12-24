@@ -11,6 +11,8 @@ import yaml
 
 from backend_nautilus.signals.execution_config import parse_execution_config
 from backend_nautilus.signals.models import (
+    DEFAULT_L2_UPDATE_MS,
+    VALID_L2_UPDATE_MS,
     EvaluationConfig,
     ExitCondition,
     ExitConfig,
@@ -20,11 +22,13 @@ from backend_nautilus.signals.models import (
     StopLossConfig,
     Strategy,
     TakeProfitConfig,
+    default_cooldown_seconds_for_mode,
 )
 from backend_nautilus.signals.strategy_validator import (
     StrategyValidationError,
     precheck_raw_strategy_shapes,
     validate_and_normalize_strategy,
+    validate_execution_evaluation_support,
     validate_intrabar_comparison_support,
 )
 from backend_nautilus.utils.logger import get_logger
@@ -213,20 +217,34 @@ def uniform_evaluation_config(strategies) -> EvaluationConfig:
         ev = getattr(strategy, "evaluation", None) or EvaluationConfig()
         mode = getattr(ev, "mode", "bar_close")
         interval = getattr(ev, "interval_seconds", None) if mode == "interval" else None
-        entries.append(((mode, interval), getattr(strategy, "name", "?") or "?"))
+        l2_update_ms = None
+        if mode in ("interval", "on_change"):
+            l2_update_ms = getattr(ev, "l2_update_ms", None)
+            if l2_update_ms is None:
+                l2_update_ms = DEFAULT_L2_UPDATE_MS
+        entries.append(((mode, interval, l2_update_ms), getattr(strategy, "name", "?") or "?"))
     distinct = {setting for setting, _ in entries}
     if len(distinct) > 1:
+        def _setting_label(setting) -> str:
+            mode, interval, l2_update_ms = setting
+            label = f"interval:{interval}s" if mode == "interval" else mode
+            if l2_update_ms is not None:
+                label += f",l2_update_ms:{l2_update_ms}"
+            return label
+
         detail = ", ".join(
-            f"'{name}'=" + (f"interval:{interval}s" if mode == "interval" else mode)
-            for (mode, interval), name in entries
+            f"'{name}'=" + _setting_label(setting)
+            for setting, name in entries
         )
         raise ValueError(
             "Configuración de evaluación (evaluation) mixta en la misma corrida "
             f"(no soportada): {detail}. Usá el mismo evaluation en todas las "
             "estrategias o ejecutá una estrategia por vez."
         )
-    mode, interval = entries[0][0]
-    return EvaluationConfig(mode=mode, interval_seconds=interval)
+    mode, interval, l2_update_ms = entries[0][0]
+    return EvaluationConfig(
+        mode=mode, interval_seconds=interval, l2_update_ms=l2_update_ms,
+    )
 
 
 def reject_duplicate_evaluation_keys(raw_yaml, data, *, source: str = "?") -> None:
@@ -358,7 +376,7 @@ def _parse_evaluation_config(raw: object, strategy_name: str) -> EvaluationConfi
 
     if not isinstance(raw, dict):
         _fail(f"debe ser un mapping (dict); recibido {type(raw).__name__} ({raw!r})")
-    allowed_keys = {"mode", "interval_seconds"}
+    allowed_keys = {"mode", "interval_seconds", "l2_update_ms"}
     unknown = [key for key in raw if key not in allowed_keys]
     if unknown:
         unknown_repr = ", ".join(sorted(repr(key) for key in unknown))
@@ -373,35 +391,65 @@ def _parse_evaluation_config(raw: object, strategy_name: str) -> EvaluationConfi
         _fail(
             f"mode={mode!r} inválido; esperado 'bar_close', 'interval' o 'on_change'"
         )
+
+    def _parse_l2_update_ms() -> int:
+        if "l2_update_ms" not in raw:
+            return DEFAULT_L2_UPDATE_MS
+        value = raw["l2_update_ms"]
+        if type(value) is not int:
+            _fail(
+                f"l2_update_ms={value!r} debe ser un entero múltiplo de 100 entre "
+                "100 y 500; recibido "
+                f"{type(value).__name__}"
+            )
+        if value not in VALID_L2_UPDATE_MS:
+            _fail(
+                f"l2_update_ms={value} debe ser un entero múltiplo de 100 entre "
+                "100 y 500"
+            )
+        return value
+
     if mode == "bar_close":
         if "interval_seconds" in raw:
             _fail(
                 "interval_seconds solo es válido con mode='interval'; con "
                 "mode='bar_close' no se debe declarar"
             )
+        if "l2_update_ms" in raw:
+            _fail(
+                "l2_update_ms solo es válido con mode='interval' o "
+                "mode='on_change'; con mode='bar_close' no se debe declarar"
+            )
         return EvaluationConfig(mode="bar_close")
 
     if mode == "on_change":
         if "interval_seconds" in raw:
             _fail(
-                "mode='on_change' no acepta interval_seconds ni otras claves; "
-                "usá evaluation: {mode: on_change}"
+                "mode='on_change' no acepta interval_seconds; "
+                "usá evaluation: {mode: on_change, l2_update_ms: 100..500}"
             )
-        return EvaluationConfig(mode="on_change")
+        return EvaluationConfig(
+            mode="on_change", l2_update_ms=_parse_l2_update_ms(),
+        )
 
     if "interval_seconds" not in raw:
         _fail("con mode='interval' requiere interval_seconds (entero, divisor de 300)")
     interval = raw["interval_seconds"]
-    if type(interval) is not int:
+    if type(interval) is int:
+        if interval < 1:
+            _fail(f"interval_seconds={interval} debe ser >= 1")
+        if 300 % interval != 0:
+            _fail(f"interval_seconds={interval} debe ser divisor de 300")
+    elif not (type(interval) is float and interval == 0.5):
         _fail(
             f"interval_seconds={interval!r} debe ser un entero >= 1 divisor de 300; "
             f"recibido {type(interval).__name__}"
         )
-    if interval < 1:
-        _fail(f"interval_seconds={interval} debe ser >= 1")
-    if 300 % interval != 0:
-        _fail(f"interval_seconds={interval} debe ser divisor de 300")
-    return EvaluationConfig(mode="interval", interval_seconds=interval)
+    return EvaluationConfig(
+        mode="interval",
+        interval_seconds=interval,
+        l2_update_ms=_parse_l2_update_ms(),
+    )
 
 
 def parse_evaluation_config(raw: object, strategy_name: str = "?") -> EvaluationConfig:
@@ -618,7 +666,10 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
             if data.get("allowed_market_modes") is not None
             else ["TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE", "TRANSITION"]
         ),
-        cooldown_seconds=data.get("cooldown_seconds", 300),
+        cooldown_seconds=data.get(
+            "cooldown_seconds",
+            default_cooldown_seconds_for_mode(evaluation_config.mode),
+        ),
         max_daily_trades=data.get("max_daily_trades", 10),
         primary_timeframe=data.get("primary_timeframe", "5m"),
         tags=data.get("tags", []),
@@ -628,6 +679,7 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
     )
     strategy.evaluation = evaluation_config
     validate_intrabar_comparison_support(strategy)
+    validate_execution_evaluation_support(strategy)
 
     # Unvalidated — caller runs validate_and_normalize_strategy().
     return strategy

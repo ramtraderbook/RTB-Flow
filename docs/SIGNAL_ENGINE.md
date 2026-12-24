@@ -12,6 +12,69 @@
 > Referencia para desarrolladores que trabajan en el código del motor.
 > Para diseñar estrategias YAML, ver `manual/ENTRY_DESIGN.md`.
 > Para la visión general del sistema, ver `CLAUDE.md`.
+>
+> **Entradas intrabar del motor Nautilus (canónico):** en `evaluation.mode:
+> interval` u `on_change`, además de MARKET se admite `execution.entry_order:
+> limit_fok` o `limit_ioc` con `max_slippage_bps` obligatorio (0..1000): LIMIT
+> taker (`post_only=False`) con peor precio redondeado a favor, enviado en la
+> cotización emparejada siguiente en Replay; en live paper (y `--testnet` simulado) se envía en
+> la decisión si el libro real de cotizaciones no es más viejo que el trade de
+> decisión (y no lo excede por más de 1 s de tiempo de exchange), si no espera la
+> próxima cotización/trade fresco. El libro de paper intrabar se alimenta solo del
+> stream real de cotizaciones (`trade_execution=False`); los trades manejan la
+> estrategia pero no avanzan el reloj L1 del venue. Una orden muerta no deja
+> posición, señal, cooldown ni cupo diario; FOK no llena parcial, IOC puede
+> hacerlo usando la cantidad llenada para posición, stop, targets, fees y ledger.
+> En un venue real una orden taker (MARKET, FOK o IOC) puede llenarse en varias
+> slices: cada fill posterior re-dimensiona el stop nativo y reparte TP1/TP2
+> sobre la cantidad final llenada con la misma maquinaria de growth que las
+> entradas maker (`_grow_protective_leg` / `_resize_bracket_sl_to_remaining`);
+> si el stop ya fue aceptado se modifica o reemplaza. Una sola clasificación de
+> protección rige todos los sitios que reintentan, aceptan, reemplazan o
+> cancelan un stop o arman targets: un cierre a mercado/reduce-only despachado y
+> no terminal es salida en vuelo por su cantidad; un STOP que se disparó o
+> empezó a llenarse está ejecutando y NUNCA se cancela ni reemplaza (cubre su
+> `leaves_qty` y cualquier cantidad abierta más allá recibe su propia cobertura);
+> un stop aceptado sin disparar cubre su `leaves_qty`; un objetivo que descansa
+> en el venue (`source=bracket_fill`) no cubre nada, llenado en parte o no. Si
+> un cierre live intrabar sigue rechazado tras el techo de 4 intentos, se
+> reintenta con espaciamiento creciente acotado en tiempo de exchange
+> (1s,2s,4s... máx 30s), se restaura un stop protector si el venue lo acepta, se
+> emite un solo CRITICAL por episodio y se ve `exit_wedged`/`exit_retry` en el
+> snapshot; nunca tormenta de reintentos. En live intrabar no
+> hay modify de `STOP_MARKET` (el adapter 1.231 solo amenda LIMIT y usa
+> `new_algo_order` para el stop), así que el reemplazo se ENVÍA PRIMERO y el stop
+> viejo se cancela sólo cuando el nuevo fue aceptado; si el nuevo es rechazado
+> el viejo sigue activo, dos reducciones reduce-only simultáneas no revierten la
+> posición y el cierre no deja stops huérfanos. Tras un TP1 parcial el stop se
+> reduce al remanente confirmado para todas las entradas intrabar
+> (MARKET/FOK/IOC), nunca queda una parte de la posición sin stop, y si el stop
+> ya se disparó o un cierre está en vuelo la slice tardía se cierra a mercado
+> (sin reversión ni remanente). Un modify rechazado recupera el stop o cierra el
+> remanente; el ledger, la fee, el VWAP de entrada, el precio de stop, el cupo
+> diario y la señal se cuentan una sola vez por entrada. Replay Nautilus
+> fresco y live paper (y `--testnet` simulado) con `nautilus_trade_fill` (native brackets
+> automáticos y stream de cotizaciones real); se rechaza en `bar_close`, Cribado,
+> compat, L2 y mainnet (mainnet antes de red/nodo). Detalle y métricas (`entry_order`,
+> `max_slippage_bps`, `liquidity_assumption`, `entries_killed`,
+> `entries_refused`, `entries_refused_by_reason`) en
+> `manual/MANUAL_YAML.md` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
+
+> **Disponibilidad hoy (T5k/S17):** estos modos/órdenes corren en backtest
+> (Replay Nautilus) y en paper (fills Sandbox; `--testnet` simulado usa datos de
+> testnet con los mismos fills simulados y API `mode=testnet` agrega solo
+> `--testnet`). La **ejecución real en testnet** (`--testnet-exec`, cualquier
+> abreviatura de argparse y el supervisor) queda **cerrada** para
+> `interval`/`on_change` y `limit_fok`/`limit_ioc` hasta verificar T8: sale con
+> código 2 antes de red/nodo con el mensaje "intrabar execution on testnet is
+> closed until the pending protection work (T8) is verified; use paper."
+> `bar_close` sigue igual. **Mainnet** sigue rechazado/bloqueado. Las fallas de
+> protección se ven: `owner.faults` acotado, conteo por sesión y última falla en
+> snapshot/API (`protection_faults`, `protection_fault_count`,
+> `protection_fault_last`), un CRITICAL por posición (se resetea con posición
+> nueva), y `_service_corrective`/`_last_price_fallback` pasan por el mismo
+> guard.
+
 
 ---
 
@@ -259,6 +322,22 @@ campos opcionales (ausentes por defecto ⇒ comportamiento existente byte-idént
   `value_indicator`+`value_timeframe`, resueltos exactamente como en la evaluación), y
   las suscripciones y retenciones por gap de depth incluyen las claves depth del
   operando derecho.
+- **Actor de precio siempre planificado (S11):** la entrada compartida de planeamiento
+  (`backend_nautilus/signals/planning.py`, usada por Replay CLI single/batch, live,
+  preflight de API, Campaign, evaluador Cribado y Generator) incluye `OHLCVActor` en
+  todo plan, en todos los modos y también con `macro_entry_gate_enabled: false` y
+  condiciones solo depth/orderflow. Se ordena antes de la estrategia sin alterar los
+  conteos de cobertura (`total_required`/`mapped`/`unsupported`) ni los planes que ya
+  lo tenían.
+- **Evaluaciones de entrada bloqueadas en su totalidad (S11):** se cuentan, por guard
+  y cadencia (`bar_close`, `interval`, `on_change`), las evaluaciones bloqueadas y las
+  permitidas. Si hubo intentos y ninguna evaluación fue permitida, se emite un único
+  WARNING al detener la estrategia nombrando el guard dominante y `metrics.json`
+  registra `entry_evaluations_attempted`, `entry_evaluations_allowed`,
+  `entry_evaluations_blocked_by_guard` y `entry_evaluation_dominant_guard` solo en
+  ese caso anormal (los runs normales quedan byte-idénticos). En vivo se emite una vez
+  por sesión tras 60 s de tiempo de exchange (o al detener si termina antes), sin
+  repetirse.
 
 ### Fail-closed y validación
 
@@ -420,3 +499,54 @@ Los 4 bugs de timestamp han sido corregidos. Todos los indicadores ahora aceptan
 | `price_levels.py` | `_current_period_start()` y `update()` usaban `datetime.now()` | `_current_period_start(period, now)` ahora recibe `now` como parámetro |
 
 **Patrón aplicado:** los métodos con fallback a `time.time()` funcionan en live sin cambio. En backtest, `module.py` pasa `self._last_trade_ts_s` (timestamp del exchange) hacia los sub-calculadores.
+
+
+## Paper live L2 snapshots (T5/S7)
+
+In live paper `on_change` strategies watching Module 3.2 depth keys receive the
+same kind of snapshot events as Replay, delivered on the node's event loop after
+every required depth actor processed that snapshot. One public book produces
+both the 100 ms raw snapshot for raw-L2 actors and a once-per-second `$100`
+bucketed snapshot (recorder bucketing/order/range/mark price) for the bucketed
+actors. Depth arrives from the routed `/public` WS and markPrice from `/market`
+on an independent connection; a bucketed snapshot requires a present mark price
+at most 10 s older than the snapshot timestamp from the recorder's `@markPrice@1s`
+semantics. Missing/stale mark price blocks only strategies reading bucketed
+keys (raw-only keeps working). `now_ms` is the snapshot exchange timestamp and
+the price is the last already-processed trade; no synthetic quote is invented
+live (the real quote stream still decides venue book freshness per T5b).
+In intrabar modes raw-L2 actors and the strategy receive the same bounded
+nearest-touch book view used by Replay (default 500 levels per side;
+`--l2-depth-levels N`; declared in `depth_feed.book_view` and in the session
+snapshot's `raw_l2_book_view`). Live storage follows the session: raw-only
+intrabar keeps `4 * N` levels/side, while any bucketed actor (only or with raw)
+keeps a `$4,000`/side price band (`20 * $100` buckets + `$2,000` margin,
+anchored to the per-side extreme touch so leaving-side levels survive, plus a
+100,000-level/side pathological cap; bounded by price not level count,
+independent of N); `bar_close` stays unbounded. The REST seed is limited to
+1000 levels/side, so bucketed depth keys stay blocked for entries (`state:
+bucketed_warming_up`, `entry_block_reason: bucketed_warming_up`, progress in
+`bucketed_warmup`/`bucketed_warmup_progress`) until both sides show 20 non-empty
+buckets and 300 s of valid-book exchange time since the seed/reseed (~92% of
+full-book bucket quantity at 5 min); status is read-only and wall clock cannot
+complete it. On completion windowed history resets from the complete book;
+stacking keys then wait for the 300 s rolling window (`bucketed_window_warming_up`;
+total waits DOM/walls/exhaustion 300 s, stacking 600 s). `dom_mid_price` is
+exempt (mark price only), raw-only strategies are never blocked and open
+positions keep exits; reseed replaces the old book like the Data recorder.
+`book_view.may_differ_from_replay` still reports unchanged levels outside the
+REST seed. See
+`docs/NAUTILUS_RAW_DEPTH_REPLAY.md#shared-intrabar-book-view-raw-l2`.
+`depth_feed.state` is not `ok` whenever a required key is held/`None` or an
+entry is blocked by depth, with `entry_block_reason` naming it (for example
+`mark_price_missing`); one WARNING fires after 15 s without a required feed and
+is not repeated each minute. Intrabar HOLD evaluations do not write an INFO
+`signal=HOLD` line (bar_close keeps it). Flagged snapshots
+(`gap`/`no_data`/`reseed`), disconnect, REST failure and stale stream hold/clear
+the depth keys in live paper (both raw and bucketed products share the book), do
+not trigger themselves, block entries until a valid book publishes, and keep
+exits/protection active; recovered values compare against pre-gap remembered
+values once. Feed lag coalesces to the newest snapshot, reports skipped counts
+and holds decisions while lagging; status is visible in `depth_feed` in the
+session snapshot/API. This is paper-only behind `--allow-screening-depth-live`,
+SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.

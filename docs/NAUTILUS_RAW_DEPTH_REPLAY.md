@@ -67,7 +67,8 @@ configure the recorder or its purge.
 For a standalone raw-L2 Replay, add `--l2-depth-profile live-like` to an explicit
 `--depth-provider`. It keeps the best bids and asks nearest the touch in each
 snapshot, before conversion and delivery to raw-L2 actors. Set the cap per
-side with `--l2-depth-levels N` (1–100000; default 2000). Gaps, missing seeds, and
+side with `--l2-depth-levels N` (1–100000; default 2000 for this live-like
+profile; the intrabar shared view below defaults to 500). Gaps, missing seeds, and
 reference boundaries are unchanged. The heatmap is unaffected.
 
 This approximates the depth available in live RTB-Flow; it is **not live
@@ -81,6 +82,178 @@ accepts `depth_profile` and `depth_levels` on the same Replay endpoint.
 The default is `full` (no clipping); omitting the profile preserves the
 existing output and argv.
 
+## Shared intrabar book view (raw-L2)
+
+In `evaluation.mode: interval` or `on_change`, Replay and paper/testnet live
+raw-L2 actors receive the same bounded view: the N levels nearest the touch on
+each side (highest bids, lowest asks). Both lanes call the same function
+(`backend_nautilus/indicators/depth/book_view.py::apply_book_view`) before any
+raw-L2 actor sees the snapshot, with one shared default `N = 500` per side
+(`DEFAULT_BOOK_VIEW_LEVELS`). Change it with `--l2-depth-levels N`
+(1–100000) in either Replay (`run_backtest_nautilus.py`) or live
+(`run_live_nautilus.py`). `bar_close` Replay keeps the full loader feed and
+`bar_close` live Layering keeps its existing live book bound; only explicit
+`--l2-depth-profile live-like` keeps the historical Replay behavior.
+
+Choosing 500 (2026-12-20, streamed from the first checkpoint; 11,765 100 ms
+diffs = 20 minutes; live seed = top 1,000/side, storage = `4 * N`/side
+(raw-only; historical measurement), reference = full recorded book):
+
+| N | range at touch (t=0, bid/ask) | missing at 0 / 5 / 20 min | samples differing | avg missing when differing | max missing (at -$136 move) |
+|---|---|---|---|---|---|
+| 250 | ~$27 / $29 | 0 / 0 / 0 | 7 / 11,765 | 7.1 | 41 |
+| 500 | ~$58 / $59 | 0 / 0 / 0 | 60 / 11,765 | 4.8 | 70 |
+| 1000 | ~$132 / $130 | 0 / 0 / 0 | 1,130 / 11,765 | 21.9 | 242 |
+
+The old default 2,000 differed on every sample (average 113.4 missing levels)
+because the top-1,000 seed does not contain levels 1,001–2,000. At N=500 the
+live view is identical to the full-book Replay view on 99.5% of samples; the
+residue is transient during rapid price moves (at a -$136 move at ~74 s, a
+one-sample peak of 70 missing bid levels; by the next sampled marks deeper
+levels refreshed by diffs brought it back to 0). N=1,000 already differs on 9.6%
+of samples, so 500 is the largest N with practically no difference. No periodic
+REST reseed or wider coverage machinery was added for large moves: the live
+status tells this truth through `seed_may_be_truncated`,
+`may_differ_from_replay: true` and source `seed_bounded_unchanged_levels`
+(and `stored_limit_pruned` if pruning occurs).
+
+Detectors at N=500 see only the nearest ~$58 per side at the 00:00 touch
+(density varies with price). Spoofing (`SPOOFING_NEAR_DISTANCE = $200`),
+Pulling (`pulling_near_price` `$200`; its volume/count/zones accumulate over the
+visible changes) and PayMovement (pull/stack pairs `$10–$200` apart) therefore
+lose their documented `$58–$200` range; Flipping (`$50` bins/tolerance) sits at
+the edge of the view and can lose flips beyond it; PassiveAbsorption
+(`ABSORPTION_NEAR_RANGE = $100` is declared though not applied by its detector)
+and the whole-view LTHT, Layering and Refreshing detectors see only the top-500
+levels rather than the full book (Layering's static `avg_qty` is computed over
+the view). Raise the shared bound with `--l2-depth-levels N` in Replay (or live)
+for any strategy that needs more spatial range; the option is unchanged.
+
+Replay projects the full loaded book and declares the view in `metrics.json`
+as `raw_l2_book_view` (`levels_per_side`, `default_levels`, `selection:
+nearest_touch`). Live projects the view before raw actors and declares both the
+view and seed/book coverage in the session snapshot under
+`depth_feed.book_view` (`levels_per_side`, `default_levels`, `selection`,
+`storage_mode`, `stored_book_limit_per_side`, `price_band_per_side_usd`,
+`seed_limit_per_side`, `seed_levels_bid`, `seed_levels_ask`,
+`seed_may_be_truncated`, `stored_levels_bid`, `stored_levels_ask`,
+`pruned_ever`, `may_differ_from_replay`, `difference_sources`).
+
+### Bucketed storage and warm-up coverage (S16)
+
+Storage follows what the session needs, never the raw view size N. The pure
+choice is `book_view.live_stored_book_policy()`:
+
+| Session kind | Storage | Bound |
+|---|---|---|
+| raw-L2 actors only, intrabar | top `4 * N` levels/side (`live_stored_book_limit`) | level count, unchanged |
+| any bucketed actor (only or with raw) | price band `$4,000`/side (`20 * $100` buckets + `$2,000` move margin) | price range + 100,000-level pathological safety cap, independent of N |
+| `bar_close` | unbounded (as at `e25f022c`) | none |
+
+The band (`BUCKETED_STORAGE_BAND_USD`) is `$4,000`/side (`20 * $100` buckets +
+`$2,000` margin), chosen from recorded 2026-12-20 checkpoints whose best bid
+spans `$47,369.5 -> $45,701.4` (a `$1,668` normal-day excursion; the verifier's
+`$47,354 -> $45,935` move is `$1,419`). Pruning is anchored to the per-side
+extreme touch since the seed (lowest bid touch seen for bids, highest ask touch
+seen for asks), so it never tightens on the side the price is leaving and keeps
+the levels needed if price returns. A 100,000-level/side safety cap trims only
+pathological growth; at a `$0.1` tick the band is about 25,000-40,000
+levels/side on a normal day (the one-pass bucketing cost at 25,000/side is
+~10.7 ms once per second), bounded by price range rather than the raw view.
+Recorded 2026-12-20 replay after the band/anchor change had 0 differences
+against the unpruned book (see the `RTB_T5I_RECORDED` test). `status()` handles
+a `None` level bound without raising and is read-only. `book_view.storage_mode`,
+`price_band_per_side_usd` and the nullable `stored_book_limit_per_side` expose
+which policy is active.
+
+**Coverage / warm-up:** after the initial REST seed (1,000 levels/side) or any
+reseed/disconnect, the book needs diffs to fill the 20 `$100` buckets per side.
+Recorded diffs on 2026-12-22 after a 1,000-level seed measured the top-20
+bucket quantity relative to the full book at ~52% after 1 min, ~92% after 5 min
+and ~95% after 15 min. Bucketed depth keys therefore stay out of entries until
+both sides show 20 non-empty buckets and at least **300 s** exchange time has
+elapsed since the seed/reseed (`bucketed_warming_up`; fields
+`bucketed_warmup` with `progress`, `bid_buckets`, `ask_buckets`,
+`required_buckets`, `elapsed_ms`, `remaining_ms`, and top-level
+`bucketed_warmup_progress`). `dom_mid_price` only depends on the mark price and
+is exempt; raw-only strategies are never blocked and an open position keeps its
+exits. Completion is recorded only from a valid book snapshot's exchange event time
+inside `process_snapshot`; `status()` is read-only and a wall-clock argument
+from the publisher thread can never complete warm-up or consume feed warnings.
+On a reseed the old book is replaced (not merged) with the REST seed, matching
+the Data recorder's checkpoint reseed (`DepthL2Reconstructor`), which is closer
+to Replay than retaining levels beyond the REST range. A flagged
+(`gap`/`no_data`/`reseed`) snapshot or feed disconnect resets warm-up; the next
+clean snapshot starts a fresh 300 s window.
+**Windowed history (A5):** when coverage completes, the bucketed actors reset
+their warm-up history (`StackingActor` clears its 5-minute events and tracker
+baseline, `WallActor` clears wall age/peak memory, `ExhaustionActor` and
+`DepthSnapshotActor` are stateless) before that same complete snapshot is fed.
+Windowed keys then stay held with `entry_block_reason:
+bucketed_window_warming_up` until their rolling window is full. Total wait per
+key family after a seed/reseed: DOM 300 s, walls 300 s, exhaustion 300 s,
+stacking 600 s (300 s coverage + 300 s rolling window). The status
+`bucketed_warmup.window_holds` reports per-actor `required_ms`, `elapsed_ms`,
+`remaining_ms`, `keys` and `complete`, plus
+`total_wait_seconds_by_key_family`; a `reseed` restarts both waits.
+
+**Cost at 25,000 levels/side** (dense `$0.1` ticks, owner-loop work; 25 runs,
+new single-pass bucketing vs previous full-grouping implementation):
+
+| Operation | median | p95 | max |
+|---|---|---|---|
+| project N=500 raw view (`apply_book_view`, ordered) | 0.014 ms | 0.015 ms | 0.028 ms |
+| bucket once/second, new single pass | 10.7 ms | 15.2 ms | 22.3 ms |
+| bucket once/second, old full two-pass sort | 26.7 ms | 50.7 ms | 58.3 ms |
+
+(The occasional single-run max above 20 ms is scheduler/GC noise; median/p95
+are the steady owner-loop hold.)
+
+New bucketing was verified parity-identical to a full-sort reference at 25k
+levels/side. Recorded-style parity (`LiveL2BookReconstructor` with the band
+versus unbounded, same starting full book/diffs): 1,260 simulated seconds
+(21 min) with a `$300` move gave identical keys for all four bucketed actors
+with raw actors present and absent; recorded 2026-12-22 diffs over 20 min
+(11,763 diffs, 1,201 one-second samples) had 0 mismatches, with stored band
+books peaking at ~11.5k bid / ~10.9k ask levels versus ~25.1k / ~22.5k
+unbounded. The old `4 * N` storage could not cover those buckets (it pruned
+levels needed by the 20 buckets, changing the keys); the price band does.
+
+**Seed/storage limit (honest comparison):** the live REST seed requests only
+Binance's maximum 1000 levels per side. Live therefore knows the seed's levels
+plus levels that later appear in diffs; unchanged levels outside the seed (and
+levels pruned by the bounded store after large moves) are absent. Replay starts
+from the full recorded book. With the same diffs and the same starting book,
+both paths publish identical keys for all eight raw actors; after a real REST
+seed the live view can still differ from Replay when price brings unchanged
+levels outside the seed into the view. That condition is exposed as
+`may_differ_from_replay: true` with source `seed_bounded_unchanged_levels` (and/or
+`stored_limit_pruned`). The N=2,000 comparison measured over 3000 samples on
+2026-12-20 00:00–00:05 UTC found the live view differed on all 3000 samples,
+missing 418.7 levels on average when differing (max 2000 at the first seed
+sample; stored book reached ~5958 bid / 5608 ask levels without pruning).
+
+**Measured Replay cost** (same recorded 5-minute window, streamed in 20-minute
+loader sub-windows; actor timings over 120 consecutive real snapshots, per
+snapshot; measured with N=2000, above the N=500 default, so the default is
+strictly cheaper). Baseline full book: loader 5.05 ms, Layering+Pulling ~120.4 ms
+mean (~111.3 ms median), all eight ~876.7 ms mean (~851.0 ms median). With the
+shared view (`N=2000`, optimized in-place ordered projection, shared actor
+fast paths): loader 5.52 ms, projection ~0.24 ms mean (~0.21 ms median),
+CustomData ~0.003 ms, Layering+Pulling ~4.05 ms mean (~3.50 ms median), all
+eight ~38.7 ms mean (~33.9 ms median). Extrapolated over 864,000 samples/day:
+base loader/projection ~1.38 h; 2 actors ~2.36 h total; 8 actors ~10.67 h
+total (actors dominate at 8). The loader/reconstruction lives in
+hashed/canonical files and was not edited; the unhashed projection path was
+optimized to mutate the existing snapshot arrays in place and use the ordered
+snapshot contract, avoiding a second `CustomData`/`RawL2Snapshot` copy. The
+raw-actor fast path accepts the already-validated float book without re-scanning
+it (same validation fallback for other inputs).
+
+No empirical live/replay parity is claimed: the tests cover identical diffs
+from the same starting book across all eight actors, and the seed/storage
+difference is disclosed. Depth remains SCREENING-only and non-promotable.
+
 ## Reference replacements are not market withdrawals
 
 `RawL2Snapshot.reseed` is optional metadata (default `False`), separate from
@@ -91,6 +264,11 @@ sample seeds, and the following valid sample can publish again. Malformed flags
 fail closed. Ordinary unmarked changes retain their existing classifications.
 Layering clears its temporal block history before its publish throttle; its
 existing neutral degradation values are preserved, rather than stale blocks.
+The Layering publish throttle defaults to 500 ms and can be set per strategy
+with `evaluation.l2_update_ms` (100, 200, 300, 400 or 500 ms) in `interval`
+or `on_change` modes; `100` publishes on every 100 ms raw-L2 sample while
+reseed/gap behavior above stays intact. The other depth actors keep their fixed
+0.5 s / bucketed cadence.
 
 This does not rewrite recorder parquet, alter thresholds or authorize live
 trading. The consumer regression is `test_raw_l2_reference_boundaries.py`;
@@ -180,31 +358,149 @@ Run the test with `.venv-nautilus/Scripts/python.exe -B -m pytest -q
 backend_nautilus/tests/test_depth_strategy_replay_e2e.py` (one shell command).
 Scope and evidence: [test feature record](../odd/tasks/depth-strategy-replay-e2e.md).
 
-## Live restriction and existing Layering delivery
+## Live restriction, paper opt-in and existing Layering delivery
 
-The live CLI rejects all seven actors with exit **2**, before feed checks,
-node construction or trading. This includes required and optional references
-recognized by the dependency planner, on every live lane. The error begins
-`ERROR: replay-only depth actors cannot run live:` and names the actors.
-`--allow-screening-depth-live` remains **Layering-only** and cannot bypass this
-restriction. General feed coverage remains advisory unless
-`RTB_STRICT_LIVE_FEED_COVERAGE` enables its existing strict policy.
+For `evaluation.mode: interval` or `on_change`, all twelve depth actors can be
+required in **paper** behind the existing explicit flag
+`--allow-screening-depth-live` (extended from Layering-only). The launcher is
+fail-closed before any network or node work: without the flag it exits 2 with a
+message naming the required actors and the flag; on testnet (`--testnet`,
+`--testnet-exec`) and mainnet (`--real`/`--mainnet-exec`) the eleven
+non-Layering actors are rejected with exit 2 even with the flag. Existing
+`LayeringActor` behavior outside paper (paper/testnet/mainnet with the flag, and
+the old bar-close rejection paths) is unchanged. `bar_close` strategies keep
+their previous JSON/live behavior (the seven raw actors remain rejected with the
+old message; the missing depth feed for bar-close bucketed keys is not newly
+enabled). Depth remains **SCREENING-only, non-promotable and not VALIDATED**;
+the flag is an operator acknowledgment, never promotion evidence. No cache
+Cribado file is edited by this feed.
+
+### One live book, two products
+
+The paper session consumes the public book stream (`@depth@100ms` plus
+`@markPrice@1s`) via `LiveL2FeedThread` and its REST seed. The two WS streams
+use Binance's routed endpoints on separate connections with independent
+reconnect: depth on `wss://fstream.binance.com/public`, markPrice on
+`wss://fstream.binance.com/market`. On the node's owning event loop,
+`LiveDepthSession` delivers:
+
+1. the raw `RawL2Snapshot` at the 100 ms cadence to each required raw actor
+   (`Layering`, `Pulling`, `Spoofing`, `Flipping`, `LTHT`,
+   `PassiveAbsorption`, `PayMovement`, `Refreshing`); and
+2. once per exchange second (and on the first valid recovery sample), a
+   `BucketedDepthSnapshot` built from the SAME book with the recorder's exact
+   `$100` bucketing (`floor(price/100)*100`), shared bid/ask bucket population,
+   descending/ascending order, top-20 real buckets with zero-padding removed, and
+   the latest exchange mark price, for `DepthSnapshotActor`, `WallActor`,
+   `StackingActor` and `ExhaustionActor`. A bucketed snapshot requires a present
+   finite positive mark price whose exchange timestamp is at most **10 s** older
+   than the snapshot timestamp (markPrice@1s recorded alongside the recorder's
+   1 s snapshot; 10 s is the stated markPrice freshness limit). Missing or stale
+   mark price suppresses the bucketed product, clears/holds only bucketed keys
+   and blocks only strategies reading bucketed keys; raw actors and raw-only
+   strategies keep working.
+
+All actors for the snapshot run first, then the strategy's `on_data` runs on the
+same loop. No actor or strategy is called from the producer thread. A
+strategy with `on_change` therefore reacts to the snapshot itself without
+waiting for a trade, using the snapshot timestamp and the last already-processed
+trade price. In live intrabar paper the entry-freshness rule of T5b still
+applies: the real quote stream decides whether the venue book is fresh (a
+snapshot decision submits only when the last quote is not older than the
+decision and within the existing exchange-time bound; otherwise it is deferred
+until a fresh quote/trade event).
+
+### Gaps, failures, ordering and load
+
+A flagged raw snapshot (`gap`, `no_data`, `reseed`) is delivered to the raw
+actors and strategy, does not produce a bucketed product, clears the depth keys
+to `None` and holds the watched depth keys (in live paper one book invalidates
+both raw and bucketed keys). Disconnect, REST-failure and stale-stream states
+(15 s exchange-time staleness limit) do the same; entries are blocked while any
+depth key is held/unhealthy and the open position keeps its venue protection and
+exits. Recovery after a valid book publishes the actors' new values, releases
+the hold and compares against the pre-gap remembered values, so a change across
+the gap evaluates once and values cleared during the gap never count as a
+change. The state is exposed in the session snapshot and API session listing
+under `depth_feed` (`state`, `entry_block_reason`, `book_valid`, `feed_state`,
+`last_valid_ts_ms`, `mark_price`, `mark_price_ts_ms`, `mark_price_state`,
+`required_keys`, `raw_snapshots`, `bucketed_snapshots`, `skipped_total`,
+`lagging`, `held_keys`, actor lists). Whenever a strategy-required key is held
+or `None`, or an entry is blocked by depth, `state` is not `ok` and
+`entry_block_reason` names it (for example `mark_price_missing`,
+`mark_price_stale`, or `<key>_missing`); one WARNING names a required feed that
+has not delivered after 15 s and is not repeated each minute. The session
+snapshot also carries `loop_lag` (`max_ms`, `p99_ms`, `samples` from a cheap
+100 ms owner-loop probe) measured only after the node is running and the first
+book is valid; earlier start-up seeding lag is reported separately as
+`loop_lag_startup`. Periodic side-car capture (`LiveL2Recorder`) writes
+parquet in bounded Arrow chunks so no flush holds the loop more than about
+50 ms.
+
+Processing uses a bounded newest-book coalescing dispatcher: at most one
+pending payload is retained; newer snapshots replace it and increment
+`skipped_total` (reported in status), carrying forward any skipped `gap`,
+`no_data` or `reseed` flag onto the delivered newest snapshot so coalescing
+never hides a suspect book. After the stated lag limit
+(`max_skips_before_hold`, default 3) or when a snapshot is superseded by a newer
+pending book, depth decisions are held (`depth_lag`) while actors still update to
+the newest book; the decision is never made on a late book, and the hold clears
+after a caught-up snapshot. Callback failure latches delivery off until session
+restart and invalidates depth keys to `None`. Measured on an offline synthetic
+full book (2,000 levels per side), median time per raw snapshot is about
+1.7–22 ms per actor (max ~30 ms for `SpoofingActor`) across all eight raw actors
+on the development machine — well under 100 ms; the load test records the
+measured medians.
+
+### Recording for later comparison (S9)
+
+No second heavy recorder is added. The Data program already runs
+`DepthL2RawRecorder` (raw L2 diffs + checkpoints, reconstructable at the 100 ms
+grid) and `DepthHFRecorder` (the recorder-identical 1 s bucketed snapshots with
+`mark_price`) for the same public market and period; together they cover both
+products the paper session saw and allow rebuilding the strategy inputs and the
+fresh Replay comparison. The existing session-scoped `LiveL2Recorder` side-car
+continues to capture this session's raw snapshots next to `LiveTradeRecorder`
+and `LiveFillRecorder`; it is not a substitute for the Data recorders for
+bucketed/mark-price reconstruction, and this change adds no additional heavy
+recorder.
+
+Example paper invocation and YAML conditions (one bucketed and one raw key):
+
+```bash
+.venv-nautilus/Scripts/python.exe scripts/run_live_nautilus.py \
+  --strategy depth_paper_probe --strategies-dir <your_strategies_dir> \
+  --allow-screening-depth-live --execution-mode nautilus_trade_fill \
+  --session-id depth-paper-probe-001
+```
+
+```yaml
+evaluation:
+  mode: on_change
+required_conditions:
+  - module: depth
+    indicator: layering_signal          # raw-L2 100 ms actor key
+    operator: "!="
+    value: "NONE"
+    description: raw-L2 layering
+  - module: depth
+    indicator: dom_mid_price            # bucketed 1 s recorder-style key
+    operator: ">"
+    value: 0
+    description: bucketed DOM mid price
+```
 
 For the already-existing Layering lane, the raw producer schedules callbacks
 through `TradingNode.get_event_loop()`. Normal delivery preserves snapshot
-identity, exchange timestamps and FIFO; it skips actors not running. At most
-32 callbacks can be pending. Overflow or actor callback failure latches delivery
-off and publishes `None` for Layering keys on the owning loop, logging
-`Raw-L2 actor delivery disabled until session restart:`. This does **not** stop
-the node, flatten positions, or change optional-condition policy. Recovery
-requires a new session; a feed watchdog reconnect alone does not clear the latch.
-A closed/unavailable loop rejects delivery without off-thread registry writes.
-
-Shutdown closes the dispatcher before producer/recorder teardown, suppressing
-pending callbacks. Capture stays producer-side and best-effort: a recorded
-snapshot does not prove actor consumption. Registry writes are not globally
-atomic; unrelated producers are unchanged. This routing is not empirical
-live/replay parity, YAML execution proof, PnL validation or promotion.
+identity, exchange timestamps and FIFO; it skips actors not running. For the
+paper depth path the coalescing dispatcher above replaces the old fixed
+max-pending overflow policy; the legacy `create_layering_dispatcher` remains
+unchanged for the existing Layering-only path and its own tests. Shutdown closes
+the dispatcher before producer/recorder teardown, suppressing pending callbacks.
+Capture stays producer-side and best-effort: a recorded snapshot does not prove
+actor consumption. Registry writes are not globally atomic; unrelated producers
+are unchanged. This routing is not empirical live/replay parity, YAML execution
+proof, PnL validation or promotion.
 
 T12/T9 verification status is tracked in
 [`odd/tasks/funding-depth-validation.md`](../odd/tasks/funding-depth-validation.md).

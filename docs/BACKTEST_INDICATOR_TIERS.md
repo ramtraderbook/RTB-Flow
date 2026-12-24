@@ -1,6 +1,6 @@
 # Backtest Indicator Tiers — qué podés usar HOY sin meter las patas
 
-> **Baseline vigente:** Layering y los seis actores raw-L2 Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement están implementados para fresh Replay Nautilus, SCREENING-only y sin promoción. Los seis nuevos tienen cobertura `partial` y rechazo live incondicional (exit 2), incluso con el override exclusivo de Layering. El carril L2 de sensibilidad EXPERIMENTAL no certifica fidelidad book/queue/fill; ésta sigue pendiente. Ver [alcance y límites](NAUTILUS_RAW_DEPTH_REPLAY.md).
+> **Baseline vigente:** Layering y los seis actores raw-L2 Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement están implementados para fresh Replay Nautilus, SCREENING-only y sin promoción. En paper, `evaluation.mode: interval`/`on_change` admite los doce actores depth detrás de `--allow-screening-depth-live` (libro público único: raw 100 ms y bucketed 1 s con el bucketing del recorder y mark price; sin promoción, sigue SCREENING-only). Testnet/mainnet rechazan los once actores no-Layering con exit 2 antes de red/nodo; el bar_close previo conserva su rechazo. El carril L2 de sensibilidad EXPERIMENTAL no certifica fidelidad book/queue/fill; ésta sigue pendiente. Ver [alcance y límites](NAUTILUS_RAW_DEPTH_REPLAY.md).
 
 Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles necesitan algo previo. La pensaste para evitar el caso "0 trades silenciosos" (estrategia que el backtester aceptaba pero no podía computar sus indicadores).
 
@@ -195,7 +195,7 @@ cuántos bars ya se alimentaron. Tabla completa de umbrales por key/TF en
 | `queue-position` | 🔴 **IMPOSIBLE** | No, y no lo será | Binance no expone order IDs (stream público). Solo un modelo FIFO probabilístico (otro proyecto) |
 | `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — **sin fuente para backtest**. **NO** los desbloquea el recorder L2; necesitan su propio upgrade de captura |
 
-**Regla de oro:** los once actores listados (4 bucketed + Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement) requieren fresh Replay Nautilus. Cribado los rechaza antes de leer cache. Las familias de la tabla NO habilitan claves arbitrarias o sufijos: sólo las claves publicadas de cada actor. Los seis nuevos no se pueden lanzar live, tampoco con `--allow-screening-depth-live`.
+**Regla de oro:** los doce actores depth (4 bucketed + Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement/Refreshing) requieren fresh Replay Nautilus para validación y son SCREENING-only/non-promotables. Cribado los rechaza antes de leer cache. Las familias de la tabla NO habilitan claves arbitrarias o sufijos: sólo las claves publicadas de cada actor. En paper, una estrategia `interval`/`on_change` puede usar los doce con `--allow-screening-depth-live` sobre el libro público del feed (raw 100 ms, bucketed 1 s con bucketing del recorder); testnet/mainnet rechazan los once no-Layering y nada de esto concede promoción.
 
 **Trust tier — TODO 3.2 es SCREENING-only.** No es un modo de ejecución. Fresh Replay y el carril P1.3 de sensibilidad ya existente **NO** conceden promoción a VALIDATED/paper/testnet/real. Calibración de fills y evidencia empírica son pendientes independientes; el override de Layering tampoco promueve. Ver `docs/NAUTILUS_STATUS.md` §4.2.
 
@@ -379,7 +379,7 @@ Caso medido (2026-11-16): `value_area_state_1D` generó 46 operaciones en un Rep
 
 **Deuda remanente de Módulo 3.2:** `lthttf_*` y validación live empírica. `refreshing_*` tiene actor raw y API privada de observación, sin ejecución live ni promoción. El feed raw L2 existente no implementa esos detectores por sí solo. No confundir `lthttf_*` con las 12 claves explícitas LTHT/STHT/channeling ya portadas.
 
-Los cuatro actores bucketed y Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement ya están registrados para fresh Replay SCREENING. No se ofrecen como promoción ni como paridad live comprobada. Legacy live conserva sus detectores; su antiguo modo de backtest `full` está retirado y NO es una alternativa de ejecución.
+Los cuatro actores bucketed y Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement ya están registrados para fresh Replay SCREENING; en paper `interval`/`on_change` los doce (incluido Refreshing) corren detrás de `--allow-screening-depth-live` desde el libro público, con estado de gaps/feed visible y sin promoción. No se ofrecen como promoción ni como paridad live comprobada. Legacy live conserva sus detectores; su antiguo modo de backtest `full` está retirado y NO es una alternativa de ejecución.
 
 Estos detectores solo funcionaban en el motor Legacy (modo `full`), que está RETIRADO (ver `docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md`). El arnés `scripts/audit_indicator_coverage.py` ya no mide cobertura: es un stub de rechazo (JSON + exit 2). Para cobertura actual usá el runner Nautilus (`scripts/run_backtest_nautilus.py`, que emite `metrics["indicator_coverage"]`) y leé `docs/DEPTH_AND_SUPERVISOR.md`.
 

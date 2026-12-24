@@ -571,6 +571,12 @@ class TestReconnectBackoffResetsAfterHealthySession:
 
         feed._run_session = _fake_run_session
 
+        async def _fake_mark_session(websockets_module, mark_url):
+            while not feed._stop_event.is_set():
+                await asyncio.sleep(0.01)
+
+        feed._run_mark_session = _fake_mark_session
+
         asyncio.run(feed._main())
 
         # Two isolated/short blips climb normally (0-based attempts 0, 1).
@@ -683,3 +689,254 @@ class TestGracefulStopDoesNotLogFalseCrash:
             r.levelno >= logging.ERROR and "crashed" in r.getMessage()
             for r in caplog.records
         )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# T5e — Binance Futures route split: depth on /public, markPrice on /market,
+# separate connections with independent reconnect (local routed server).
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_feed_urls_use_public_depth_and_market_mark_routes():
+    import backend_nautilus.live.live_l2_feed as mod
+
+    depth_url = mod.DIFF_STREAM_URL_TEMPLATE.format(symbol="btcusdt")
+    assert depth_url.startswith("wss://fstream.binance.com/public/")
+    assert "btcusdt@depth@100ms" in depth_url
+    mark_url = mod.mark_price_stream_url("btcusdt")
+    assert mark_url.startswith("wss://fstream.binance.com/market/")
+    assert "btcusdt@markPrice@1s" in mark_url
+
+
+def _mark_frame(price: str, ts_ms: int) -> str:
+    import json
+
+    return json.dumps({
+        "stream": "btcusdt@markPrice@1s",
+        "data": {
+            "e": "markPriceUpdate", "E": ts_ms, "T": ts_ms + 1000,
+            "s": "BTCUSDT", "p": price, "r": "0.0001",
+        },
+    })
+
+
+def test_feed_connects_depth_and_mark_price_on_separate_routed_endpoints():
+    import asyncio
+    import time
+
+    import websockets
+
+    from backend_nautilus.live.live_l2_feed import LiveL2FeedThread
+
+    # Run the local server and the feed thread concurrently from the same loop.
+    async def run():
+        paths: list[str] = []
+        snapshots: list[RawL2Snapshot] = []
+
+        async def handler(conn):
+            path = conn.request.path
+            paths.append(path)
+            if path.startswith("/public/stream?streams=btcusdt@depth@100ms"):
+                await conn.send(_raw_diff(
+                    u=101, pu=100, ts_ms=1_000,
+                    bids=[(70_000.0, 1.0)], asks=[(70_100.0, 1.0)],
+                ))
+                await conn.send(_raw_diff(
+                    u=102, pu=101, ts_ms=1_100,
+                    bids=[(70_000.0, 2.0)], asks=[],
+                ))
+                try:
+                    await conn.wait_closed()
+                except Exception:
+                    pass
+            elif path.startswith("/market/stream?streams=btcusdt@markPrice@1s"):
+                await conn.send(_mark_frame("70123.45", 1_000))
+                try:
+                    await conn.wait_closed()
+                except Exception:
+                    pass
+            else:
+                try:
+                    await conn.wait_closed()
+                except Exception:
+                    pass
+
+        server = await websockets.serve(handler, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        feed = LiveL2FeedThread(
+            _instrument_id(), on_snapshot=snapshots.append,
+            public_ws_base=f"ws://127.0.0.1:{port}/public",
+            market_ws_base=f"ws://127.0.0.1:{port}/market",
+        )
+
+        async def fetch():
+            return (100, {70_000.0: 1.0}, {70_100.0: 1.0})
+
+        feed._fetch_snapshot = fetch
+        feed.start()
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if snapshots and feed.mark_price > 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert feed.mark_price == pytest.approx(70123.45)
+            assert feed.mark_price_ts_ms == 1_000
+            assert snapshots, "depth snapshots must arrive over the /public route"
+            assert any("btcusdt@depth@100ms" in p and p.startswith("/public/") for p in paths)
+            assert any("btcusdt@markPrice@1s" in p and p.startswith("/market/") for p in paths)
+            assert all(p.startswith(("/public/", "/market/")) for p in paths), paths
+            assert not any(
+                "depth" in p and "markPrice" in p for p in paths
+            ), paths
+        finally:
+            feed.stop()
+            await asyncio.to_thread(feed.join, 3.0)
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_depth_and_mark_connections_reconnect_independently(monkeypatch):
+    import asyncio
+    import time
+
+    import websockets
+
+    import backend_nautilus.live.live_l2_feed as mod
+    from backend_nautilus.live.live_l2_feed import LiveL2FeedThread
+
+    monkeypatch.setattr(mod, "RECONNECT_DELAY_BASE_S", 0.05)
+    monkeypatch.setattr(mod, "RECONNECT_DELAY_MAX_S", 0.05)
+
+    async def run():
+        depth_conns = {"n": 0}
+        mark_conns = {"n": 0}
+        snapshots: list[RawL2Snapshot] = []
+
+        async def handler(conn):
+            path = conn.request.path
+            if path.startswith("/public/stream?streams=btcusdt@depth@100ms"):
+                depth_conns["n"] += 1
+                try:
+                    for k in range(1, 50):
+                        await conn.send(_raw_diff(
+                            u=100 + k, pu=99 + k, ts_ms=900 + k * 100,
+                            bids=[(70_000.0, float(k))], asks=[],
+                        ))
+                        await asyncio.sleep(0.05)
+                except Exception:
+                    pass
+            elif path.startswith("/market/stream?streams=btcusdt@markPrice@1s"):
+                mark_conns["n"] += 1
+                n = mark_conns["n"]
+                price = "70100.0" if n == 1 else "70200.0"
+                await conn.send(_mark_frame(price, 1_000 + n * 1_000))
+                if n == 1:
+                    await conn.close()
+                else:
+                    try:
+                        await conn.wait_closed()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    await conn.wait_closed()
+                except Exception:
+                    pass
+
+        server = await websockets.serve(handler, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        feed = LiveL2FeedThread(
+            _instrument_id(), on_snapshot=snapshots.append,
+            public_ws_base=f"ws://127.0.0.1:{port}/public",
+            market_ws_base=f"ws://127.0.0.1:{port}/market",
+        )
+
+        async def fetch():
+            return (100, {70_000.0: 1.0}, {70_100.0: 1.0})
+
+        feed._fetch_snapshot = fetch
+        feed.start()
+        try:
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                if feed.mark_price == pytest.approx(70200.0) and len(snapshots) >= 3:
+                    break
+                await asyncio.sleep(0.03)
+            assert feed.mark_price == pytest.approx(70200.0)
+            assert mark_conns["n"] >= 2
+            assert depth_conns["n"] == 1, (
+                "the depth connection must not be torn down when markPrice reconnects"
+            )
+            before = len(snapshots)
+            deadline = time.time() + 2.0
+            while time.time() < deadline and len(snapshots) <= before:
+                await asyncio.sleep(0.02)
+            assert len(snapshots) > before, "depth snapshots must continue after mark reconnect"
+        finally:
+            feed.stop()
+            await asyncio.to_thread(feed.join, 3.0)
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+class TestBoundedLiveBook:
+    def test_live_reconstructor_keeps_only_top_levels_per_side(self):
+        r = LiveL2BookReconstructor(_instrument_id(), max_levels_per_side=3)
+        r.apply_snapshot(
+            last_update_id=100,
+            bids={90.0: 1.0, 91.0: 1.0, 92.0: 1.0, 93.0: 1.0},
+            asks={101.0: 1.0, 102.0: 1.0, 103.0: 1.0, 104.0: 1.0},
+        )
+        snap = r.process_diff(
+            first_update_id=100, final_update_id=101, prev_final_update_id=100,
+            ts_ms=1_000,
+            bids=[(94.0, 2.0)], asks=[(100.5, 2.0)],
+        )
+        assert snap.bid_prices == [94.0, 93.0, 92.0]
+        assert snap.ask_prices == [100.5, 101.0, 102.0]
+        assert len(snap.bid_prices) <= 3 and len(snap.ask_prices) <= 3
+        snap2 = r.process_diff(
+            first_update_id=101, final_update_id=102, prev_final_update_id=101,
+            ts_ms=1_100,
+            bids=[(94.0, 0.0)], asks=[],
+        )
+        assert snap2.bid_prices == [93.0, 92.0]
+
+    def test_live_reconstructor_default_is_unbounded_like_bar_close(self):
+        r = LiveL2BookReconstructor(_instrument_id())
+        bids = {70_000.0 - i: 1.0 for i in range(1005)}
+        asks = {70_100.0 + i: 1.0 for i in range(1005)}
+        r.apply_snapshot(last_update_id=1, bids=bids, asks=asks)
+        snap = r.process_diff(
+            first_update_id=1, final_update_id=2, prev_final_update_id=1,
+            ts_ms=1_000, bids=[], asks=[],
+        )
+        assert len(snap.bid_prices) == 1005
+        assert len(snap.ask_prices) == 1005
+        assert snap.bid_prices[0] == 70_000.0
+        assert snap.ask_prices[0] == 70_100.0
+        stats = r.book_stats()
+        assert stats["max_levels_per_side"] is None
+        assert stats["stored_bid_levels"] == 1005
+        assert stats["stored_ask_levels"] == 1005
+        assert stats["pruned_ever"] is False
+
+    def test_live_feed_thread_none_unbounded_and_explicit_int_bounded(self):
+        default_feed = LiveL2FeedThread(
+            _instrument_id(), on_snapshot=lambda s: None,
+        )
+        assert default_feed.book_stats()["max_levels_per_side"] is None
+        bounded = LiveL2FeedThread(
+            _instrument_id(), on_snapshot=lambda s: None, max_levels_per_side=1000,
+        )
+        assert bounded.book_stats()["max_levels_per_side"] == 1000
+        for invalid in (0, -1, True, 1.5, "1000"):
+            with pytest.raises(ValueError):
+                LiveL2FeedThread(
+                    _instrument_id(), on_snapshot=lambda s: None,
+                    max_levels_per_side=invalid,
+                )

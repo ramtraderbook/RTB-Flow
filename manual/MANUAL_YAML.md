@@ -48,7 +48,8 @@ execution:                     # Opcional; omitilo para conservar la ejecución 
   tp_order: limit
 evaluation:                    # Opcional; omitilo para evaluar al cierre de vela 5m
   mode: interval               # "interval" (con interval_seconds) o "on_change"
-  interval_seconds: 5          # solo con mode: interval
+  interval_seconds: 5          # solo con mode: interval; 0.5 o entero divisor de 300
+  l2_update_ms: 500            # opcional intrabar: 100, 200, 300, 400 o 500 (default 500)
 
 # ── CONTEXTO DE MERCADO ──
 allowed_market_modes:
@@ -192,6 +193,12 @@ otra durante este tiempo. Evita re-entradas rápidas después de un SL.
 
 **Recomendación:** 300s (5 min) para scalping 5m. 600s (10 min) para 15m.
 
+**Default por modo de evaluación:** si `cooldown_seconds` se omite, `bar_close`
+(o sin bloque `evaluation`) usa 300 s; `evaluation.mode: interval` y
+`evaluation.mode: on_change` usan 1 s (el default del ejemplo de Nautilus
+`min_seconds_between_triggers`). Un valor explícito en el YAML, incluido 0 o
+300, siempre gana. `max_daily_trades` no cambia: su default sigue siendo 10.
+
 ### max_daily_trades (obligatorio)
 ```yaml
 max_daily_trades: 10      # Máximo 10 operaciones por día
@@ -205,13 +212,58 @@ estrategias que generan demasiadas señales en condiciones de alta volatilidad.
 
 Controla **cuándo se evalúan las entradas** de la estrategia. Omitir el bloque (o
 usar `mode: bar_close`) conserva el comportamiento histórico: evaluación al cierre
-de cada vela de 5 minutos. Es solo para backtest/Replay Nautilus; Cribado y live
-la rechazan fail-closed.
+de cada vela de 5 minutos. `interval` y `on_change` funcionan hoy en
+backtest/Replay Nautilus y en live paper (fills simulados Sandbox) y `--testnet`
+simulado (datos de testnet, mismos fills simulados; API `mode=testnet` agrega
+solo `--testnet`), con native brackets automáticos y el stream de cotizaciones
+real; el runner avisa que los activó. La **ejecución real en testnet**
+(`--testnet-exec`, toda abreviatura de argparse y el supervisor) está cerrada
+para `interval`/`on_change` y `limit_fok`/`limit_ioc` hasta verificar T8: exit 2
+antes de red/nodo con el mensaje "intrabar execution on testnet is closed until
+the pending protection work (T8) is verified; use paper." `bar_close` en
+testnet-exec no cambia. Cribado y mainnet los rechazan fail-closed; mainnet
+rechaza `interval`/`on_change` y `limit_fok`/`limit_ioc` con exit 2 antes de
+cualquier red o nodo, en CLI, API y supervisor.
 
 ```yaml
 evaluation:
   mode: interval              # "bar_close" (default) | "interval" | "on_change"
-  interval_seconds: 5         # obligatorio con mode: interval; entero >= 1 divisor de 300
+  interval_seconds: 5         # obligatorio con mode: interval; 0.5 o entero >= 1 divisor de 300
+  l2_update_ms: 500           # opcional en interval/on_change; 100, 200, 300, 400 o 500 (default 500)
+```
+
+- **L2 depth en paper (S7):** una estrategia `interval`/`on_change` puede exigir
+  cualquiera de los doce actores depth del Módulo 3.2 en **paper** con
+  `--allow-screening-depth-live` (sin la flag el launcher rechaza antes de red o
+  nodo; testnet/mainnet rechazan los once actores no-Layering aunque esté la
+  flag; el comportamiento previo de Layering fuera de paper no cambia). El libro
+  público de la sesión alimenta los actores raw a 100 ms y a los bucketed con un
+  snapshot por segundo construido con el mismo bucketing `$100`/orden/rango/mark
+  price del recorder; los actores corren antes que la estrategia en el loop del
+  nodo. Gaps/reseed/desconexión/stale/REST failure retienen o limpian las claves
+  a `None`, bloquean entradas, conservan la protección/salidas de posiciones
+  abiertas y recuperan con un libro válido. Sigue siendo SCREENING-only, no
+  promovible. El snapshot bucketed exige mark price presente y fresco (edad
+  máxima 10 s respecto del timestamp del snapshot; `markPrice@1s` en la ruta
+  `/market`, depth en `/public`): si falta o está viejo, solo se bloquean las
+  estrategias que leen claves bucketed (las raw-only siguen andando) y el estado
+  `depth_feed` lo nombra (`entry_block_reason` p. ej. `mark_price_missing`).
+  Ejemplo mínimo de condiciones (una raw y una bucketed):
+
+```yaml
+evaluation:
+  mode: on_change
+required_conditions:
+  - module: depth
+    indicator: layering_signal      # raw-L2 100 ms
+    operator: "!="
+    value: "NONE"
+    description: layering raw
+  - module: depth
+    indicator: dom_mid_price        # bucketed 1 s (recorder $100 + mark price)
+    operator: ">"
+    value: 0
+    description: DOM mid price
 ```
 
 - `mode: bar_close` (o bloque ausente): evalúa solo en `on_bar(5m)`, con precio de
@@ -232,15 +284,28 @@ evaluation:
   indicadores cuya definición coincida con la intención. El funding y la
   liquidación siguen anclados a la vela de 5m; `exit_decision_ms` es un
   marcador de vela, no el timestamp del fill (`exit_fill_time_ms` es el fill).
-  El `cooldown_seconds` default de 300 s sigue aplicando en modo interval.
+  El `cooldown_seconds` default es 1 s en `interval` y `on_change`; un valor
+  explícito siempre gana y `bar_close` conserva 300 s. El límite diario mantiene
+  su default de 10. `l2_update_ms` fija el throttle de publicación de
+  `LayeringActor`: 100 publica cada muestra raw-L2 de 100 ms, 500 (default)
+  conserva el comportamiento existente byte-idéntico; 100, 200, 300, 400 y 500
+  son los únicos valores válidos y solo se aceptan en `interval`/`on_change`
+  (en `bar_close` se rechazan).
   Mantiene los mismos guards que el cierre de vela: warm-up válido de
   `ohlcv_close`, sin liquidation halt, ventana `--signal-start` (el fin se
   deriva de `--to`), posición/exit in-flight, cooldown y límite diario. Una
   entrada MARKET decidida en un trade se envía en un trade posterior y nunca se
   llena contra el trade que produjo la decisión; el precio de evaluación sigue
-  siendo el del trade disparador (S24).
+  siendo el del trade disparador (S24). En live paper (y `--testnet` simulado), la estrategia se
+  suscribe al stream de cotizaciones real (el venue tiene best bid/ask real), usa
+  solo tiempo de evento del exchange, ignora cotizaciones anteriores al último
+  trade procesado, reintenta el stop pendiente en la siguiente cotización fresca
+  y activa native brackets automáticamente (el run lo informa); una entrada MARKET
+  diferida se envía en el siguiente trade y una `limit_fok`/`limit_ioc` en la
+  siguiente cotización o trade.
 - `mode: on_change`: evalúa en el trade donde cambia alguna clave usada por las
-  condiciones de entrada. No acepta otras claves (ni `interval_seconds`).
+  condiciones de entrada. No acepta `interval_seconds`; acepta únicamente
+  `l2_update_ms` opcional (mismos valores y default 500 que `interval`).
   - **Conjunto observado (watched set):** toda clave de registry que leen las
     condiciones de entrada de la estrategia (required y optional, todos los
     lados/estrategias cargadas), **ambos operandos**: el izquierdo
@@ -292,7 +357,34 @@ evaluation:
     a mano); la suscripción y las retenciones por gap incluyen las claves depth
     del operando derecho (`value_indicator` + `value_timeframe`), resueltas con
     el mismo mapeo. Una estrategia sin clave depth observada no se suscribe a
-    nada. La
+    nada. En modos intrabar (`interval`/`on_change`) los actores raw-L2 y la
+    estrategia reciben la misma vista acotada del libro que en Replay: los N
+    niveles más cercanos al touch por lado (default 500; opción
+    `--l2-depth-levels N`, 1–100000, mismo nombre en Replay y live; declarada en
+    `metrics.json` como `raw_l2_book_view` y en el snapshot live bajo
+    `depth_feed.book_view`). El libro almacenado en live sigue lo que la sesión
+    necesita: solo actores raw en intrabar mantiene `4 * N` niveles por lado;
+    cualquier actor bucketed (solo o con raw) mantiene una banda de precio de
+    `$4,000` por lado (`20 * $100` buckets + margen de `$2,000`, anclada al
+    extremo de touch por lado para no descartar el lado que el precio deja y
+    puede necesitar al volver, con tope patológico de 100.000 niveles por lado,
+    acotada por precio y no por cantidad de niveles, independiente de N);
+    `bar_close` queda sin acotar. El seed REST trae hasta 1000 niveles por lado,
+    así que las claves bucketed de profundidad quedan bloqueadas para entradas
+    (`state: bucketed_warming_up`, `entry_block_reason: bucketed_warming_up`,
+    progreso en `bucketed_warmup` y `bucketed_warmup_progress`) hasta tener 20
+    buckets no vacíos por lado y 300 s de tiempo de exchange con libro válido
+    desde el seed o reseed (~92% de la cantidad de buckets del libro completo a
+    los 5 min); `status()` es solo lectura. Al completarse la cobertura la
+    historia de los actores con ventana se reinicia desde el libro completo y
+    las claves de stacking esperan la ventana de 300 s
+    (`bucketed_window_warming_up`; espera total DOM/walls/exhaustion 300 s,
+    stacking 600 s). `dom_mid_price` queda exento (solo mark price), las
+    estrategias solo-raw no se bloquean y una posición abierta conserva sus
+    salidas; un reseed reemplaza el libro anterior como el recorder de Data.
+    `book_view.may_differ_from_replay` declara cuándo niveles sin cambios fuera
+    del seed pueden hacer que la vista live difiera de Replay. `bar_close`
+    conserva su feed anterior. La
     comparación corre solo después de que todos los actores depth procesaron el
     mismo snapshot (Nautilus inicia actores antes que estrategias; fijado por un
     test con `BacktestEngine` real). `now_ms` es el `ts_event` del snapshot y el
@@ -392,10 +484,13 @@ evaluation:
   ejecutada conserva su estado pendiente para reintento (la posición no se trata
   como plana antes de tiempo), y un resize de stop rechazado tras un TP1 parcial
   deja el remanente en su stop con una sola salida completa y sin reversión.
-  Este camino aplica solo a `interval`/`on_change`; el modo default/bar-close,
-  maker y live no cambian.
-  **Eventos de una posición anterior (S37):** solo en `interval`/`on_change`
-  Replay (nunca en `bar_close`, live ni maker), un rechazo, denegación,
+  Este camino aplica a `interval`/`on_change` en Replay y live; el modo
+  default/bar-close y maker no cambian. En live, un stop rechazado como
+  inmediatamente disparable (p. ej. Binance -2021) cierra a mercado si un trade
+  procesado pasó el stop; si solo lo rechazaría una cotización atrasada, espera
+  una cotización fresca sin cerrar.
+  **Eventos de una posición anterior (S37):** en `interval`/`on_change` Replay y
+  live (nunca en `bar_close` ni maker), un rechazo, denegación,
   cancelación, expiración o fill de una orden de una posición anterior (entrada,
   stop, TP1, TP2 o cierre) se decide por su `client_order_id` y nunca hace
   rollback, refund, ni pierde el tracking de una entrada nueva; señales,
@@ -403,12 +498,18 @@ evaluation:
   posición del venue distinta de la seguida, no se descarta en silencio: se
   reconcilia cerrando el exceso con una orden a mercado.
 - Límites fail-closed de `mode: interval` y `mode: on_change` (mismos límites):
-  solo Replay Nautilus (`--execution-mode nautilus_trade_fill`;
-  `compat_fixed_slippage` y `nautilus_l2_fill` rechazados), no Cribado/cache
-  (tampoco en batch paralelo, que rechaza todo el lote antes de abrir cache o
-  workers), no live; requiere `execution.entry_order: market` (rechaza ejecución
-  maker, incluido `tp_order: limit_post_only`) y brackets nativos
-  (`--legacy-bar-exits` rechazado). La propia estrategia rechaza el modo
+  Replay Nautilus y live paper (`--testnet` simulado incluido;
+  `--execution-mode nautilus_trade_fill`; `compat_fixed_slippage` y
+  `nautilus_l2_fill` rechazados), no Cribado/cache (tampoco en batch paralelo,
+  que rechaza todo el lote antes de abrir cache o workers), no testnet real
+  (`--testnet-exec` cerrado hasta T8) y no mainnet; admite `execution.entry_order: market`, `limit_fok` o
+  `limit_ioc` (rechaza ejecución maker `entry_order: limit` y
+  `tp_order: limit_post_only`) y exige brackets nativos en Replay; en live
+  paper (y `--testnet` simulado) los native brackets se activan automáticamente
+  y se avisa en el run (`--legacy-bar-exits` rechazado). `limit_fok`/`limit_ioc`
+  se rechazan en `bar_close`, Cribado, compat, `nautilus_l2_fill`, testnet real
+  (`--testnet-exec`, cerrado hasta T8) y mainnet (no en paper ni `--testnet`
+  simulado) con un mensaje que nombra la estrategia y la orden. La propia estrategia rechaza el modo
   intrabar antes de cualquier evaluación si `execution_mode` no es
   `nautilus_trade_fill` o falta `backtest_config` (S27), así un caller que no
   pasa por el CLI no puede correrlo sobre otro modelo de fill. La estrategia
@@ -429,10 +530,12 @@ evaluation:
     `value_timeframe` sin esos campos sí se permiten y se evalúan dentro de la
     vela.
 - Cualquier otra forma o valor (bloque no mapping, clave desconocida, modo
-  desconocido, `interval_seconds` ausente/0/negativo/no divisor de 300/no entero,
-  `interval_seconds` u otra clave con `mode: on_change`, claves duplicadas dentro
-  de `evaluation`, `evaluation` duplicado en el nivel superior o duplicado de
-  `evaluation` o de sus claves provisto vía merge a cualquier profundidad
+  desconocido, `interval_seconds` ausente/0/negativo/no divisor de 300/no es
+  0.5 ni entero, `interval_seconds` con `mode: on_change`, `l2_update_ms`
+  fuera de 100..500 o no entero o usado con `mode: bar_close`, claves
+  duplicadas dentro de `evaluation`, `evaluation` duplicado en el nivel
+  superior o duplicado de `evaluation` o de sus claves provisto vía merge a
+  cualquier profundidad
   (incluidos merges `<<` anidados y listas de merge), o claves de merge `<<`
   dentro de `evaluation`) falla al cargar la estrategia con un error claro; nunca
   se ignora en silencio. Los aliases YAML simples que no crean duplicados siguen
@@ -446,25 +549,41 @@ evaluation:
   antes de correr, con un mensaje que nombra el modo e indica que requiere un
   fresh Replay Nautilus. Un YAML sin `evaluation` (o con `bar_close`) se comporta
   como antes.
-- Un run interval registra `evaluation_mode: interval` y
-  `evaluation_interval_seconds` en `metrics.json`; un run `on_change` registra
-  `evaluation_mode: on_change` (sin `evaluation_interval_seconds`); el path
-  default no agrega claves.
+- Un run interval registra `evaluation_mode: interval`,
+  `evaluation_interval_seconds` (0.5 se reporta como 0.5; los enteros siguen
+  siendo enteros) y `evaluation_l2_update_ms` en `metrics.json`; un run
+  `on_change` registra `evaluation_mode: on_change`,
+  `evaluation_l2_update_ms` (sin `evaluation_interval_seconds`); el path
+  default/bar_close no agrega claves y sigue byte-idéntico.
+- **Precio siempre disponible y guards ruidosos (S11):** el planeamiento compartido
+  incluye `OHLCVActor` en toda estrategia y modo, incluso con
+  `macro_entry_gate_enabled: false` y condiciones solo depth/orderflow, sin cambiar
+  los números de cobertura ni los planes existentes que ya lo tenían. Si las
+  evaluaciones de entrada se intentaron y un guard bloqueó todas (precio faltante,
+  warm-up/freshness, ventana de señal, liquidation halt, posición, cooldown, cupo
+  daily, etc.), se emite un único WARNING al detener (en vivo, una vez por
+  sesión tras 60 s de tiempo de exchange) nombrando el guard dominante y
+  `metrics.json` agrega `entry_evaluations_attempted`,
+  `entry_evaluations_allowed`, `entry_evaluations_blocked_by_guard` y
+  `entry_evaluation_dominant_guard` solo en ese caso anormal; los runs normales no
+  cambian.
 
 ### execution (opcional)
 
 > Ver también los límites de `evaluation.mode: interval` y
-> `evaluation.mode: on_change` arriba: exigen entrada MARKET y brackets
-> nativos, y rechazan maker/`--legacy-bar-exits`.
+> `evaluation.mode: on_change` arriba: admiten entrada MARKET o taker LIMIT
+> `limit_fok`/`limit_ioc`, exigen brackets nativos y rechazan maker
+> (`entry_order: limit` o `tp_order: limit_post_only`) y `--legacy-bar-exits`.
 
 Configuración de órdenes del Motor Nautilus. Omitir el bloque, o usar
 `entry_order: market` y `tp_order: limit`, conserva el comportamiento estándar.
 
 | Campo | Default | Valores y efecto |
 |---|---|---|
-| `entry_order` | `market` | `market` o `limit`. `limit` siempre es LIMIT **post-only** GTC. |
-| `entry_offset_bps` | `0` | Número finito entre `0` y `1000` (inclusive; 1000 bps = 10 %). Solo con entrada `limit`: distancia pasiva en bps respecto al precio de la señal (1 bps = 0,01 %). |
-| `entry_timeout_seconds` | Sin valor | Entero de `1` a `18446744073`, obligatorio con `entry_order: limit`. Solicita cancelar el remanente al vencer el plazo del reloj de la estrategia desde el envío; no persigue el precio ni reintenta con una MARKET. |
+| `entry_order` | `market` | `market`, `limit`, `limit_fok` o `limit_ioc`. `limit` es LIMIT **post-only** GTC maker. `limit_fok` y `limit_ioc` son LIMIT taker (`post_only=False`) con TIF FOK/IOC y precio peor aceptable (`max_slippage_bps`); solo válidos con `evaluation.mode: interval` o `on_change` y `nautilus_trade_fill`. |
+| `entry_offset_bps` | `0` | Número finito entre `0` y `1000` (inclusive; 1000 bps = 10 %). Solo con entrada `limit`: distancia pasiva en bps respecto al precio de la señal (1 bps = 0,01 %). No se acepta junto a `limit_fok`/`limit_ioc`. |
+| `entry_timeout_seconds` | Sin valor | Entero de `1` a `18446744073`, obligatorio con `entry_order: limit`. Solicita cancelar el remanente al vencer el plazo del reloj de la estrategia desde el envío; no persigue el precio ni reintenta con una MARKET. No se acepta junto a `limit_fok`/`limit_ioc` (FOK/IOC son inmediatas). |
+| `max_slippage_bps` | Sin valor | Número finito entre `0` y `1000` (inclusive; 1000 bps = 10 %), obligatorio con `entry_order: limit_fok` o `limit_ioc` y rechazado en `market`/`limit`. Es el precio peor aceptable: para LONG se calcula sobre el precio de decisión `× (1 + bps/10.000)` y se redondea hacia abajo al tick; para SHORT `× (1 − bps/10.000)` y se redondea hacia arriba al tick. Así un fill nunca es peor que el peor precio declarado, tampoco tras el redondeo al tick. |
 | `tp_order` | `limit` | `limit` o `limit_post_only`. Con brackets nativos, TP1/TP2 son LIMIT reduce-only. Con salidas por vela solo `limit_post_only` coloca esos TP en el venue. Si el venue los rechaza por cruce, se reenvían una sola vez (mismo precio y cantidad) sin post-only. El stop-loss conserva el comportamiento del carril elegido. |
 
 Ejemplo LONG — con referencia `50.000,04` USDT y tick de `0,1`, compra
@@ -510,6 +629,106 @@ Una entrada rechazada por post-only no abre posición. El primer fill confirmado
 consume el cupo diario e inicia el cooldown. Si vence una orden parcialmente
 ejecutada, solo se cancela el remanente; la posición y sus salidas se dimensionan
 sobre la cantidad confirmada.
+### Entradas taker LIMIT FOK/IOC (`limit_fok`, `limit_ioc`)
+
+Ejemplo LONG con `max_slippage_bps: 10` sobre precio de decisión `50.000,0`
+y tick `0,1`: el peor precio declarado es `50.050,0` (redondeado hacia abajo) y
+la orden es LIMIT BUY FOK a ese precio. Si el precio se movió por encima al
+llegar la orden, el venue la mata sin abrir posición.
+
+```yaml
+direction: "LONG"
+evaluation: {mode: interval, interval_seconds: 1}
+execution:
+  entry_order: limit_fok
+  max_slippage_bps: 10
+```
+
+Semántica y garantías:
+
+- La orden se envía en Replay en la **cotización emparejada** del evento
+  siguiente; en live intrabar paper (y `--testnet` simulado) se envía en la decisión cuando el
+  libro real de cotizaciones no es más viejo que el trade de decisión (y no lo
+  excede por más de 1 s de tiempo de exchange), y si no espera la próxima
+  cotización/trade fresco. El precio de decisión sigue siendo el del evento que
+  disparó la señal. Si al llegar la orden el precio quedó más allá del peor
+  precio, FOK o IOC se cancelan sin fill.
+- **Una entrada muerta no deja estado:** no abre posición ni deja señal,
+  cooldown, cupo diario ni tracking de entrada; la estrategia puede volver a
+  entrar en un evento posterior. Un fill parcial de IOC sí es una entrada
+  aceptada: la posición, stop, targets, comisiones y ledger usan la cantidad
+  efectivamente llenada, una sola vez, y el remanente no se llena después. FOK
+  nunca llena parcialmente (todo o nada).
+- La protección (stop nativo y targets) se arma inmediatamente después del fill,
+  igual que en una entrada MARKET intrabar. En un venue real MARKET, FOK e IOC
+  pueden llenarse en varias slices: cada fill posterior mantiene el stop nativo
+  cubriendo la cantidad abierta y reparte TP1/TP2 sobre la cantidad final
+  llenada, reutilizando el growth de las entradas maker (`_grow_protective_leg`,
+  `_resize_bracket_sl_to_remaining`); antes de enviar el stop se usa la cantidad
+  acumulada, entre envío y aceptación se traslada el resize pendiente. En live
+  intrabar el `STOP_MARKET` no se puede modificar (adaptador Binance 1.231 sólo
+  amenda LIMIT y envía el stop por `new_algo_order`): el stop nuevo se envía
+  primero y el viejo se cancela recién cuando el nuevo fue aceptado; si el nuevo
+  es rechazado, el viejo aceptado sigue protegiendo. Clasificación única de
+  protección: un cierre a mercado/reduce-only despachado y no terminal es
+  salida en vuelo por su cantidad; un STOP disparado o que ya empezó a llenarse
+  está ejecutando y nunca se cancela ni reemplaza (cubre sus `leaves_qty` y lo
+  abierto más allá necesita su propia cobertura); un stop aceptado sin disparar
+  cubre sus `leaves_qty`; un objetivo que descansa no cubre nada (lleno en parte
+  o no). Cierres live intrabar rechazados siguen reintentando con espaciamiento
+  creciente acotado en tiempo de exchange (1s,2s,4s... máx 30s), restauran un
+  stop protector cuando el venue lo acepta, emiten un solo CRITICAL por episodio
+  y exponen `exit_wedged`/`exit_retry` en el snapshot. Un segundo resize mientras
+  hay un reemplazo pendiente actualiza el objetivo sin abrir otro stop; los ids
+  de todos los stops se siguen para que un fill del viejo en vuelo, dos stops
+  reduce-only disparados o un cierre de posición no dejen stops huérfanos ni
+  reviertan, y cierren el ledger una sola vez. Tras un TP1 parcial, el
+  stop se reduce al remanente confirmado por el venue en todas las entradas
+  intrabar (MARKET/FOK/IOC), no solo en maker, para que el clamp reduce-only no
+  vuelva a llenar una orden sobredimensionada. Un modify rechazado
+  recupera el stop o cierra el remanente; una slice tardía que llega cuando el
+  stop ya se disparó o hay un cierre en vuelo también se cierra, sin reversión
+  ni remanente. El ledger, la fee, el VWAP de entrada, el precio de stop de
+  referencia, el cupo diario y la señal se cuentan una sola vez por entrada; las
+  asignaciones de TP por debajo del mínimo del instrumento se cancelan/omiten en
+  vez de enviarse en cero. Comisiones: la orden es taker y paga
+  `taker_fee` según la liquidez real del fill. El `execution_haircut` existente
+  sigue siendo un recorte post-hoc de fitness/ranking (`--slippage-pct`) que no
+  modifica fills ni ledger y no se suma como costo al fill: `max_slippage_bps`
+  es el límite de precio de la orden, no un cargo adicional.
+- En Replay, solo la orden de ENTRADA LIMIT de corridas que usan
+  `limit_fok`/`limit_ioc` recibe liquidez simulada de tamaño completo al precio de
+  toque (`EntryOnlyTakerFillModel`); las cotizaciones emparejadas conservan el
+  tamaño real del trade, de modo que stops, targets y salidas market ven el mismo
+  libro que el resto de las corridas (supuesto etiquetado
+  `liquidity_assumption: full_order_at_touch`). Se modelan el precio de
+  protección y la latencia (`--latency-ms` etc.), no la cantidad disponible. El
+  resto de las corridas conserva la alimentación byte-idéntica. En `metrics.json`
+  se registran `entry_order`, `max_slippage_bps`, `liquidity_assumption`,
+  `entries_killed` y el desglose `limit_tif_entry` (`submitted`, `filled`,
+  `killed`). Si hubo entradas rechazadas antes de enviarse, se agregan
+  `entries_refused` y `entries_refused_by_reason` (p. ej. `native_min_notional`,
+  `native_qty_non_positive`, `native_qty_rounded_zero`, `daily_limit`,
+  `cooldown`, `execution_gate`) en `metrics.json` y en el snapshot/listado live;
+  corridas sin rechazos no agregan esas claves. En `on_change` los reintentos de
+  un mismo cambio pendiente cuentan una vez por cambio pendiente y motivo, no
+  por evento/log.
+- Alcance fail-closed: solo `interval`/`on_change` con
+  `--execution-mode nautilus_trade_fill`. Replay y live paper (y `--testnet`
+  simulado) los admiten; se rechazan en `bar_close`, Cribado/caché,
+  `compat_fixed_slippage`, `nautilus_l2_fill`, testnet real (`--testnet-exec`
+  cerrado hasta T8) y mainnet (testnet-exec y mainnet antes de cualquier red o
+  nodo). No es
+  ejecución maker: `post_only=False` y no requieren `entry_timeout_seconds`.
+
+
+**Fallas de protección visibles (T5k):** `owner.faults` está acotado a las
+últimas 10 excepciones; se mantiene un conteo por sesión y la última falla
+(`label`, `type`, `message`), expuestos en el snapshot/API live como
+`protection_faults`, `protection_fault_count` y `protection_fault_last`. Se
+emite un CRITICAL por posición (se rearma al abrir una posición nueva), y
+`_service_corrective` y `_last_price_fallback` pasan por el mismo guard de
+fallas.
 
 **Dónde se admite.**
 
@@ -537,13 +756,21 @@ campos desconocidos, enums inválidos y valores inválidos. Mensajes del parser:
 
 - `execution must be a mapping`
 - `execution has unknown keys: '...'` (enumera las claves)
-- `execution.entry_order must be 'market' or 'limit'`
+- `execution.entry_order must be 'market', 'limit', 'limit_fok' or 'limit_ioc'`
 - `execution.tp_order must be 'limit' or 'limit_post_only'`
 - `execution.entry_offset_bps must be a finite number >= 0`
 - `execution.entry_offset_bps must be <= 1000`
+- `execution.entry_offset_bps is not valid when execution.entry_order is 'limit_fok' or 'limit_ioc'`
 - `execution.entry_timeout_seconds must be an integer > 0`
 - `execution.entry_timeout_seconds must be <= 18446744073 (uint64 nanosecond clock)`
 - `execution.entry_timeout_seconds is required when execution.entry_order is 'limit'`
+- `execution.entry_timeout_seconds is not valid when execution.entry_order is 'limit_fok' or 'limit_ioc'`
+- `execution.max_slippage_bps must be a finite number >= 0`
+- `execution.max_slippage_bps must be <= 1000`
+- `execution.max_slippage_bps is required when execution.entry_order is 'limit_fok' or 'limit_ioc'`
+- `execution.max_slippage_bps is only valid when execution.entry_order is 'limit_fok' or 'limit_ioc'`
+- `Strategy '<name>': execution.entry_order=limit_fok requires evaluation.mode=interval or on_change (got bar_close)` (mismo mensaje para `limit_ioc`)
+- `ERROR: taker LIMIT FOK/IOC entries (execution.entry_order=limit_fok/limit_ioc) are not supported on MAINNET (--real/--mainnet-exec): '<name>' (execution.entry_order=...). limit_fok/limit_ioc run in paper and testnet only; use execution.entry_order=market.` (exit 2, antes de red/nodo)
 
 ---
 

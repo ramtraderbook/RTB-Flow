@@ -355,3 +355,35 @@ class TestCloseDrainsQueueTOCTOU:
             "close() must drain rows still sitting in `_queue` (TOCTOU "
             "window), not just `_buffer`"
         )
+
+
+def test_write_sharded_bounds_arrow_row_group_chunks(tmp_path):
+    """T5e: the periodic flush must not hold the GIL in one giant conversion;
+    each parquet row group is bounded to the chunk size and all rows survive."""
+    import pyarrow.parquet as pq
+    from backend_nautilus.live import live_l2_recorder as mod
+
+    instrument = make_instrument()
+    recorder = LiveL2Recorder(
+        capture_root=str(tmp_path), symbol="btcusdt", session_id="chunkbounded",
+        buffer_size=1000, periodic_flush_s=999999,
+    )
+    base_ms = 1_783_611_141_205
+    for i in range(20):
+        recorder.on_snapshot(_snapshot(instrument, base_ms + i * 1000))
+    recorder.close()
+
+    day_dir = _day_dir(tmp_path, "chunkbounded", "btcusdt", "2026-07-09")
+    shard_paths = sorted(glob.glob(os.path.join(day_dir, "*.parquet")))
+    assert len(shard_paths) == 1
+    parquet_file = pq.ParquetFile(shard_paths[0])
+    row_counts = [
+        parquet_file.metadata.row_group(i).num_rows
+        for i in range(parquet_file.metadata.num_row_groups)
+    ]
+    limit = int(getattr(mod, "_PARQUET_WRITE_CHUNK_ROWS", 8))
+    assert limit <= 32
+    assert sum(row_counts) == 20
+    assert max(row_counts) <= limit, row_counts
+    df = _read_all_shards(day_dir)
+    assert sorted(df["timestamp"].tolist()) == [base_ms + i * 1000 for i in range(20)]

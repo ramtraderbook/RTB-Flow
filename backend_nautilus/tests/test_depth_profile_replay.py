@@ -105,9 +105,8 @@ def test_existing_provider_abbreviations_remain_full_depth(prefix, equals, capsy
      "--l2-depth-profile requires a standalone Replay without cache, catalog, or parity report"),
     (["--depth-provider", "live", "--use-nautilus-cache", "--limit-fill-rule", "touch"],
      "--depth-provider requires a standalone raw-L2 Replay without cache, catalog, or parity report"),
-    (["--l2-depth-levels", "1"], "--l2-depth-levels requires --l2-depth-profile live-like"),
     (["--l2-depth-profile", "full", "--l2-depth-levels", "2000"],
-     "--l2-depth-levels requires --l2-depth-profile live-like"),
+     "--l2-depth-levels requires --l2-depth-profile live-like or intrabar evaluation"),
     (["--depth-provider", "live", "--l2-depth-profile", "live-like", "--l2-depth-levels", "0"],
      "--l2-depth-levels must be between 1 and 100000"),
     (["--depth-provider", "live", "--l2-depth-profile", "live-like", "--l2-depth-levels", "100001"],
@@ -132,6 +131,13 @@ def test_valid_depth_levels(levels):
     if levels is not None:
         argv += ["--l2-depth-levels", str(levels)]
     assert cli._parse_args(argv).depth_levels == (2000 if levels is None else levels)
+
+
+def test_depth_levels_without_profile_is_deferred_to_intrabar_validation():
+    args = cli._parse_args(["--l2-depth-levels", "1"])
+    assert args.depth_levels == 1
+    assert args.depth_profile == "full"
+    assert args.depth_profile_explicit is False
 
 
 @pytest.mark.parametrize("provider", ["cryptohftdata", "live"])

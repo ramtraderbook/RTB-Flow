@@ -150,6 +150,25 @@ _paper_started_ts: Optional[float] = None
 # INTENTIONALLY excluded — HTTP can never arm mainnet (design "HTTP arming").
 _ALLOWED_START_MODES = frozenset({"paper", "testnet"})
 
+# Evaluation/execution metadata propagated from the session snapshot into the
+# lightweight session listing so paper sessions can be compared with Replay.
+_SESSION_METADATA_KEYS = (
+    "evaluation_mode",
+    "evaluation_interval_seconds",
+    "evaluation_l2_update_ms",
+    "entry_order",
+    "max_slippage_bps",
+    "liquidity_assumption",
+    "entries_killed",
+    "limit_tif_entry",
+    "entries_refused",
+    "entries_refused_by_reason",
+    "depth_feed",
+    "protection_faults",
+    "protection_fault_count",
+    "protection_fault_last",
+)
+
 
 class StartPaperBody(BaseModel):
     """Request body for POST /api/nautilus/live/start."""
@@ -334,7 +353,7 @@ def _discover_sessions() -> list:
             else:
                 status = "offline"
 
-            sessions.append({
+            entry = {
                 "session_id": str(gaveup.get("session_id") or session_id),
                 "strategy": snapshot.get("strategy") or gaveup.get("strategy") or session_id,
                 "status": status,
@@ -343,7 +362,11 @@ def _discover_sessions() -> list:
                 "capital": snapshot.get("capital"),
                 "pnl_pct": snapshot.get("pnl_pct"),
                 "position": snapshot.get("position"),
-            })
+            }
+            for _meta_key in _SESSION_METADATA_KEYS:
+                if _meta_key in snapshot:
+                    entry[_meta_key] = snapshot[_meta_key]
+            sessions.append(entry)
 
     # 2. Legacy singleton (logs/live_state_snapshot.json) → id="_legacy"
     if _SNAPSHOT_FILE.exists():
@@ -361,7 +384,7 @@ def _discover_sessions() -> list:
             status = declared if declared in _ALIVE_STATUSES else "running"
         else:
             status = "offline"
-        sessions.append({
+        entry = {
             "session_id": "_legacy",
             "strategy": snapshot.get("strategy", "legacy"),
             "status": status,
@@ -370,7 +393,11 @@ def _discover_sessions() -> list:
             "capital": snapshot.get("capital"),
             "pnl_pct": snapshot.get("pnl_pct"),
             "position": snapshot.get("position"),
-        })
+        }
+        for _meta_key in _SESSION_METADATA_KEYS:
+            if _meta_key in snapshot:
+                entry[_meta_key] = snapshot[_meta_key]
+        sessions.append(entry)
 
     return sessions
 

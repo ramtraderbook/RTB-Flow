@@ -91,3 +91,269 @@ def create_layering_dispatcher(node: Any, actor: Any, registry: Any, log: Any,
 
     return OwnerLoopSnapshotDispatcher(node.get_event_loop(), deliver, invalidate,
                                        max_pending=max_pending)
+
+
+# ── Live paper depth delivery: newest-book coalescing, bounded and visible ──
+
+# Overload yield between delivered snapshots (owner-loop seconds). A tiny delay
+# instead of an immediate callback lets trades, quotes and order/exit events in
+# the same ready/timer queue run before the next newest-book delivery.
+_DRAIN_YIELD_DELAY_S: float = 0.005
+
+class _DepthDispatchContext:
+    """Read-only view passed to the owner-loop depth callback."""
+
+    __slots__ = (
+        "skipped_total", "processed", "consecutive_skips", "lagging",
+        "max_skips_before_hold", "mark_price_ts_ms", "_dispatcher",
+    )
+
+    def __init__(self, dispatcher: "LiveDepthDispatcher", *, skipped_total: int,
+                 processed: int, consecutive_skips: int, lagging: bool,
+                 mark_price_ts_ms: int | None = None) -> None:
+        self._dispatcher = dispatcher
+        self.skipped_total = skipped_total
+        self.processed = processed
+        self.consecutive_skips = consecutive_skips
+        self.lagging = lagging
+        self.mark_price_ts_ms = mark_price_ts_ms
+        self.max_skips_before_hold = dispatcher._max_skips_before_hold
+
+    def is_superseded(self) -> bool:
+        return self._dispatcher.has_pending()
+
+    def stats(self) -> dict[str, Any]:
+        return self._dispatcher.stats()
+
+
+class LiveDepthDispatcher:
+    """Bounded newest-book dispatcher for live paper L2 depth.
+
+    Producer threads never call actors or write the registry.  Only one
+    pending payload is retained: a newer snapshot replaces the pending one,
+    increments the skipped counter and, past the stated lag limit, marks the
+    book lagging so the callback can hold depth decisions.  There is never an
+    unbounded queue.  Overflow is impossible; callback failure latches the
+    dispatcher off until session restart and invalidates the depth keys.
+    """
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        on_snapshot: Callable[[Any, float, _DepthDispatchContext], None],
+        *,
+        on_state: Callable[[str, str], None] | None = None,
+        on_failure: Callable[[str], None] | None = None,
+        max_skips_before_hold: int = 3,
+    ) -> None:
+        if loop is None or loop.is_closed():
+            raise ValueError("an open owning loop is required")
+        if type(max_skips_before_hold) is not int or max_skips_before_hold < 1:
+            raise ValueError("max_skips_before_hold must be a positive integer")
+        self._loop = loop
+        self._callback = on_snapshot
+        self._on_state = on_state
+        self._on_failure = on_failure
+        self._max_skips_before_hold = max_skips_before_hold
+        self._lock = RLock()
+        self._pending: tuple[Any, float, int | None] | None = None
+        self._scheduled = False
+        self._closed = False
+        self._failure: str | None = None
+        self._notified = False
+        self._processed = 0
+        self._skipped_total = 0
+        self._consecutive_skips = 0
+        self._lagging = False
+
+    def submit(
+        self, snapshot: Any, mark_price: float = 0.0,
+        mark_price_ts_ms: int | None = None,
+    ) -> bool:
+        schedule = False
+        with self._lock:
+            if self._closed:
+                return False
+            if self._pending is not None:
+                self._skipped_total += 1
+                self._consecutive_skips += 1
+                if self._consecutive_skips >= self._max_skips_before_hold:
+                    self._lagging = True
+                # A3-005: newest-book coalescing must not hide a skipped gap,
+                # missing seed or reference reseed.  Carry those flags forward
+                # onto the delivered newest snapshot; one suspect sample keeps
+                # decisions held until a clean snapshot arrives.
+                previous = self._pending[0]
+                for flag in ("gap", "no_data", "reseed"):
+                    if getattr(previous, flag, False) and not getattr(snapshot, flag, False):
+                        try:
+                            setattr(snapshot, flag, True)
+                        except Exception:
+                            pass
+                self._pending = (snapshot, mark_price, mark_price_ts_ms)
+                return True
+            self._pending = (snapshot, mark_price, mark_price_ts_ms)
+            if not self._scheduled:
+                self._scheduled = True
+                schedule = True
+        if schedule:
+            try:
+                self._loop.call_soon_threadsafe(self._drain)
+            except RuntimeError:
+                with self._lock:
+                    self._pending = None
+                    self._scheduled = False
+                    self._closed = True
+                    self._failure = "raw L2 owning loop unavailable"
+                self._notify_failure()
+                return False
+        return True
+
+    def submit_feed_state(self, kind: str, detail: str = "") -> bool:
+        """Schedule a feed status transition on the owner loop (bounded)."""
+        with self._lock:
+            if self._closed:
+                return False
+        try:
+            self._loop.call_soon_threadsafe(self._run_feed_state, kind, detail)
+        except RuntimeError:
+            return False
+        return True
+
+    def _run_feed_state(self, kind: str, detail: str) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            callback = self._on_state
+        if callback is not None:
+            try:
+                callback(kind, detail)
+            except Exception:
+                self._latch_failure(f"raw L2 state callback failed: {kind}")
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return self._pending is not None
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "processed": self._processed,
+                "skipped_total": self._skipped_total,
+                "consecutive_skips": self._consecutive_skips,
+                "pending": 1 if self._pending is not None else 0,
+                "lagging": self._lagging,
+                "max_skips_before_hold": self._max_skips_before_hold,
+                "closed": self._closed,
+                "failure": self._failure,
+            }
+
+    def _drain(self) -> None:
+        with self._lock:
+            if self._closed:
+                self._scheduled = False
+                self._pending = None
+                self._notify_failure()
+                return
+            if self._pending is None:
+                self._scheduled = False
+                return
+            snapshot, mark_price, mark_price_ts_ms = self._pending
+            self._pending = None
+            ctx = _DepthDispatchContext(
+                self,
+                skipped_total=self._skipped_total,
+                processed=self._processed,
+                consecutive_skips=self._consecutive_skips,
+                lagging=self._lagging,
+                mark_price_ts_ms=mark_price_ts_ms,
+            )
+        try:
+            self._callback(snapshot, mark_price, ctx)
+        except Exception as exc:
+            self._latch_failure(f"raw L2 callback failed: {type(exc).__name__}")
+            return
+        notify_lag_clear = False
+        has_pending = False
+        with self._lock:
+            self._processed += 1
+            if self._pending is None:
+                self._consecutive_skips = 0
+                if self._lagging:
+                    self._lagging = False
+                    notify_lag_clear = True
+                self._scheduled = False
+            else:
+                has_pending = True
+        if notify_lag_clear and self._on_state is not None:
+            try:
+                self._on_state("lag_cleared", "")
+            except Exception:
+                self._latch_failure("raw L2 state callback failed: lag_cleared")
+                return
+        if has_pending:
+            # Give the owner loop a turn between snapshots so trades, quotes and
+            # order/exit events are served before the next newest-book delivery.
+            try:
+                self._loop.call_later(_DRAIN_YIELD_DELAY_S, self._drain)
+            except RuntimeError:
+                self._latch_failure("raw L2 owning loop unavailable")
+
+    def _latch_failure(self, reason: str) -> None:
+        with self._lock:
+            self._closed = True
+            self._scheduled = False
+            self._pending = None
+            self._failure = reason
+        self._notify_failure()
+
+    def _notify_failure(self) -> None:
+        with self._lock:
+            reason = self._failure
+            should = reason is not None and not self._notified
+            if should:
+                self._notified = True
+            callback = self._on_failure
+        if should and callback is not None:
+            try:
+                callback(reason)
+            except Exception:
+                logging.getLogger("live.raw_l2_dispatch").exception(
+                    "raw L2 failure callback failed",
+                )
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._pending = None
+            self._failure = None
+
+
+def create_live_depth_dispatcher(
+    node: Any, session: Any, registry: Any, log: Any, *,
+    max_skips_before_hold: int = 3,
+) -> LiveDepthDispatcher:
+    """Create the owner-loop dispatcher for a live paper depth session."""
+    def deliver(snapshot: Any, mark_price: float, ctx: _DepthDispatchContext) -> None:
+        session.process_snapshot(
+            snapshot, mark_price,
+            mark_price_ts_ms=ctx.mark_price_ts_ms,
+            lagging=ctx.lagging, superseded=ctx.is_superseded, stats=ctx.stats(),
+        )
+
+    def on_state(kind: str, detail: str) -> None:
+        session.on_feed_state(kind, detail)
+
+    def on_failure(reason: str) -> None:
+        log.error("Raw-L2 actor delivery disabled until session restart: %s", reason)
+        session.on_feed_state("failure", reason)
+
+    dispatcher = LiveDepthDispatcher(
+        node.get_event_loop(), deliver, on_state=on_state, on_failure=on_failure,
+        max_skips_before_hold=max_skips_before_hold,
+    )
+    try:
+        session.attach_dispatcher(dispatcher)
+    except Exception:
+        pass
+    return dispatcher

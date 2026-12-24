@@ -65,34 +65,72 @@ def _entry_fill(
 
 # ── A1 — venue fill-config parity (config level) ─────────────────────────────
 
-def _code_only(src: str) -> str:
-    """Drop whole-line comments so a token that appears ONLY in an explanatory
-    comment cannot satisfy an assertion (JD A1 de-tautologization: deleting the
-    kwarg while keeping the comment must FAIL)."""
-    return "\n".join(
-        line for line in src.splitlines() if not line.lstrip().startswith("#")
+def _paper_sandbox_kwargs(source: str, *, intrabar: bool) -> dict[str, Any]:
+    """Evaluate the paper ``SandboxExecutionClientConfig`` kwargs from the
+    launcher's AST. Comments cannot satisfy the assertion, and the
+    ``trade_execution`` expression is evaluated for both a bar_close run and
+    an intrabar run."""
+    import ast
+
+    tree = ast.parse(source)
+    assignments = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "paper_exec_cfg"
+            for target in node.targets
+        )
+    ]
+    assert len(assignments) == 1, "expected exactly one paper_exec_cfg assignment"
+    call = assignments[0]
+    assert isinstance(call, ast.Call), "paper_exec_cfg must be built by a call"
+    func = call.func
+    func_name = (
+        func.id if isinstance(func, ast.Name)
+        else func.attr if isinstance(func, ast.Attribute)
+        else None
     )
+    assert func_name == "SandboxExecutionClientConfig", (
+        "paper_exec_cfg must be a SandboxExecutionClientConfig"
+    )
+    keywords = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+    required = ("bar_execution", "trade_execution")
+    missing = [name for name in required if name not in keywords]
+    assert not missing, f"paper Sandbox config missing keywords: {missing}"
+    scope = {
+        "__builtins__": {},
+        "_intrabar_run_requires_brackets": intrabar,
+    }
+    result: dict[str, Any] = {}
+    for name in required:
+        expression = ast.Expression(body=keywords[name])
+        ast.fix_missing_locations(expression)
+        result[name] = eval(
+            compile(expression, "<paper_exec_cfg>", "eval"), scope, {}
+        )
+    return result
 
 
 def test_a1_backtest_venue_matches_paper_sandbox_fill_config() -> None:
-    """The backtest replay venue must set the SAME fill flags as the paper
-    Sandbox venue (bar_execution=False, trade_execution=True) so a MARKET entry
-    fills against a real TRADE tick, not the just-closed bar.
+    """For bar_close strategies, the paper Sandbox fill flags must equal the
+    Replay venue's (bar_execution=False, trade_execution=True) so a MARKET
+    entry fills against a real TRADE tick, not the just-closed bar. Intrabar
+    paper feeds the Sandbox book with real quotes only, so trade_execution is
+    False there.
 
-    The backtest venue kwargs now live in ``_build_replay_venue_kwargs`` (the
-    source-text grep is gone). This asserts the real market-only venue dict so
-    removing either flag fails the test regardless of comments.
+    The paper Sandbox kwargs are read from the launcher AST (not source text)
+    and the trade_execution expression is evaluated for both cases; the
+    backtest replay venue kwargs live in ``_build_replay_venue_kwargs``.
     """
-    paper_src = _code_only(
-        (_REPO_ROOT / "scripts" / "run_live_nautilus.py").read_text(encoding="utf-8")
-    )
-
-    # Paper Sandbox (reference config the backtest must match) — actual kwargs.
-    assert "bar_execution=False" in paper_src
-    assert "trade_execution=True" in paper_src
+    paper_source = (
+        _REPO_ROOT / "scripts" / "run_live_nautilus.py"
+    ).read_text(encoding="utf-8")
+    bar_close_paper = _paper_sandbox_kwargs(paper_source, intrabar=False)
+    intrabar_paper = _paper_sandbox_kwargs(paper_source, intrabar=True)
 
     # Backtest replay venue (market-only default: limit_fill_rule=None) must
-    # carry the identical fill flags as real keyword arguments.
+    # carry the identical fill flags as the bar_close paper Sandbox venue.
     from scripts import run_backtest_nautilus as cli
 
     venue_kwargs = cli._build_replay_venue_kwargs(cli._parse_args([]), None)
@@ -103,10 +141,22 @@ def test_a1_backtest_venue_matches_paper_sandbox_fill_config() -> None:
         "market-only backtest venue must set trade_execution=True to match paper"
     )
 
+    assert bar_close_paper["bar_execution"] is False
+    assert bar_close_paper["trade_execution"] is True
+    assert bar_close_paper == {
+        "bar_execution": venue_kwargs["bar_execution"],
+        "trade_execution": venue_kwargs["trade_execution"],
+    }
+
+    assert intrabar_paper["bar_execution"] is False
+    assert intrabar_paper["trade_execution"] is False, (
+        "intrabar paper feeds the venue with quotes only (trade_execution=False)"
+    )
+
 
 def test_g1_market_entry_fills_at_real_trade_price_not_bar_close() -> None:
-    """Behavioral anti-look-ahead guard (G1) — the grep test above only proves
-    the production kwargs are TEXTUALLY present; it cannot catch a regression
+    """Behavioral anti-look-ahead guard (G1) — the config test above only proves
+    the production kwargs are PRESENT in the config; it cannot catch a regression
     where the kwargs stop actually mattering (e.g. a Nautilus version change,
     or a copy-paste that drops them from a NEW call site). This test drives a
     REAL BacktestEngine with the production venue kwargs

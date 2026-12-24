@@ -43,6 +43,8 @@ Execution modes:
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import logging
 import math
@@ -74,7 +76,11 @@ from backend_nautilus.signals.execution_config import (
 )
 from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend_nautilus.signals.freshness import FreshnessTracker
-from backend_nautilus.signals.limit_entry import LegacyEntryBar, LimitEntry, LimitEntryStats, MakerDrain, passive_price
+from backend_nautilus.signals.intrabar_protection import IntrabarProtection
+from backend_nautilus.signals.limit_entry import (
+    LegacyEntryBar, LimitEntry, LimitEntryStats, LimitTifEntryStats, MakerDrain,
+    passive_price, worst_entry_price,
+)
 from backend_nautilus.signals.market_mode import MarketModeClassifier
 from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
@@ -100,6 +106,55 @@ from backend_nautilus.utils.logger import get_logger
 
 logger = get_logger("signals.yaml_signal_strategy")
 
+
+def _live_intrabar_active(strategy: object) -> bool:
+    """Safe live-intrabar check for lightweight test doubles and real strategies."""
+    fn = getattr(type(strategy), "_live_intrabar_protection_active", None)
+    if fn is None:
+        return False
+    try:
+        return bool(fn(strategy))
+    except Exception:
+        return False
+
+# T5e addendum: trigger_evaluator logs one INFO line per evaluation in live;
+# intrabar modes must not emit a HOLD line per event (bar_close keeps it).
+_INTRABAR_HOLD_LOGS_QUIET = contextvars.ContextVar(
+    "rtb_intrabar_hold_logs_quiet", default=False,
+)
+
+
+class _IntrabarHoldLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not _INTRABAR_HOLD_LOGS_QUIET.get():
+            return True
+        if record.levelno != logging.INFO:
+            return True
+        if record.name != "signals.trigger_evaluator":
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        return "signal=HOLD" not in message
+
+
+@contextlib.contextmanager
+def _quiet_intrabar_hold_logs():
+    from backend_nautilus.signals import trigger_evaluator as _te_mod
+
+    target_logger = getattr(_te_mod, "logger", None)
+    if target_logger is not None and not any(
+        isinstance(f, _IntrabarHoldLogFilter) for f in target_logger.filters
+    ):
+        target_logger.addFilter(_IntrabarHoldLogFilter())
+    token = _INTRABAR_HOLD_LOGS_QUIET.set(True)
+    try:
+        yield
+    finally:
+        _INTRABAR_HOLD_LOGS_QUIET.reset(token)
+
+
 # Kept for backward compatibility with tests/harness that import this name.
 # Not used for throttling anymore — evaluation cadence is driven by on_bar(5min).
 _EVAL_THROTTLE_MS: float = 5_000.0
@@ -113,6 +168,16 @@ _EVAL_THROTTLE_MS: float = 5_000.0
 # those consumers when the tuple was hand-maintained per site; keeping it here
 # means a FUTURE SL-terminal reason (e.g. "breakeven_stop") is added in ONE place.
 _SL_TERMINAL_REASONS = ("stop_loss", "trailing_stop")
+
+# T5b — live intrabar entry submission uses the real quote book when it is not
+# older than the decision trade. The venue book may be slightly NEWER than a
+# trade tick because Binance futures quote/trade streams carry independent
+# exchange timestamps (measured ~120 ms cross-stream skew in the first paper
+# session); a lead above this fixed event-time bound is a stale trade burst,
+# not a fresh decision. Fixed (no YAML field): it is a safety bound on exchange
+# time, not a strategy parameter, and stays below FreshnessTracker's 30 s gap
+# cool-down that already blocks replay bursts after a WS disconnect.
+_LIVE_ENTRY_MAX_BOOK_LEAD_NS = 1_000_000_000  # 1 s
 
 
 def _order_cid_text(value):
@@ -159,11 +224,20 @@ def _registry_values_equal(previous, current) -> bool:
 
 
 def _refusal_should_emit(strategy: Any, name: str, kind: str) -> bool:
-    """Resolve the refusal gate; lightweight harnesses without one emit as before."""
+    """Resolve the refusal gate; lightweight harnesses without one emit as before.
+
+    Single refusal gate: the same resolved boolean both emits the refusal log
+    and counts one distinct refused entry decision by reason (S13). In
+    on_change the existing gate returns True once per pending change/reason, so
+    repeated retries of the same pending change are counted once, not per event.
+    """
     gate = getattr(strategy, "_on_change_refusal_should_emit", None)
-    if gate is None:
-        return True
-    return gate(name, kind)
+    should_emit = True if gate is None else gate(name, kind)
+    if should_emit:
+        record = getattr(strategy, "_record_entry_refusal", None)
+        if callable(record):
+            record(kind)
+    return should_emit
 
 # One-time warning guard for the A3 naked-SL downgrade (keyed by strategy name),
 # mirroring trigger_evaluator._ORDERING_TYPE_WARNED. Without it, a strategy that
@@ -171,6 +245,10 @@ def _refusal_should_emit(strategy: Any, name: str, kind: str) -> bool:
 # (a real config error should already have been caught at load, but this guard
 # keeps the hot eval path quiet if one slips through). Reset in tests as needed.
 _A3_NAKED_SL_WARNED: set[str] = set()
+
+# Live loud-warning delay (exchange event time, ms) before reporting an
+# all-blocked entry-evaluation session. Backtest waits for on_stop.
+_LIVE_ALL_BLOCKED_WARN_MS = 60_000.0
 
 # 4H bar step
 _4H_STEP = 4
@@ -209,6 +287,16 @@ _FUNDING_GRID_MS = funding_rates.FUNDING_GRID_MS
 # Tras agotar este límite se emite CRITICAL y el flag se mantiene activo (la posición
 # sigue abierta) para que un supervisor/operador pueda actuar manualmente.
 _MAX_EXIT_REJECTION_RETRIES: int = 3
+
+# Live intrabar protection recovery: bounded retries spaced in exchange event
+# time before closing the uncovered exposure at market.
+_MAX_INTRABAR_STOP_RETRIES: int = 3
+_INTRABAR_STOP_RETRY_SPACING_MS: float = 1000.0
+# A3 (live intrabar close rejections): keep retrying after the legacy retry
+# ceiling with bounded, increasing event-time spacing (never wall-clock and
+# never a per-event storm). One CRITICAL per episode, visible in the snapshot.
+_LIVE_CLOSE_RETRY_BASE_SPACING_MS: float = 1000.0
+_LIVE_CLOSE_RETRY_MAX_SPACING_MS: float = 30_000.0
 
 # G5 fix: conservative buffer added on TOP of the raw min_notional at the
 # pre-submit entry guard. The pre-submit check uses the SIGNAL (bar-close)
@@ -317,6 +405,135 @@ class YAMLSignalStrategy(Strategy):
     # sentinel (and a malformed None position_id no longer collides with a tentative
     # None), so a same-bar re-entered position can never be wrongly wiped.
     _TENTATIVE_POSITION_ID = object()
+    _OWNER_FAULT = object()
+
+    # ── Live intrabar protection owner (T5j) ──────────────────────────────
+    def _protection_owner(self) -> IntrabarProtection:
+        owner = self.__dict__.get("_intrabar_protection_owner")
+        if owner is None:
+            owner = IntrabarProtection(self)
+            self.__dict__["_intrabar_protection_owner"] = owner
+        return owner
+
+    def _owner_call(self, label: str, method: str, *args, **kwargs):
+        owner = self._protection_owner()
+        try:
+            return getattr(owner, method)(*args, **kwargs)
+        except Exception as exc:
+            owner.record_fault(label, exc)
+            return YAMLSignalStrategy._OWNER_FAULT
+
+    def protection_fault_status(self) -> dict[str, Any]:
+        """Per-session protection fault count and the last fault."""
+        owner = self.__dict__.get("_intrabar_protection_owner")
+        if owner is None:
+            return {"count": 0, "last": None, "recorded": 0}
+        return owner.fault_status()
+
+    def _reset_protection_fault_episode(self) -> None:
+        owner = self.__dict__.get("_intrabar_protection_owner")
+        if owner is not None:
+            owner.reset_fault_episode()
+
+    def _owner_bool(self, label: str, method: str, *args, **kwargs) -> bool:
+        result = self._owner_call(label, method, *args, **kwargs)
+        return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
+
+    @property
+    def _pending_intrabar_protection(self):
+        return self._protection_owner().pending_protection
+
+    @_pending_intrabar_protection.setter
+    def _pending_intrabar_protection(self, value):
+        self._protection_owner().pending_protection = value
+
+    @property
+    def _pending_intrabar_stop_exit(self):
+        return self._protection_owner().pending_stop_exit
+
+    @_pending_intrabar_stop_exit.setter
+    def _pending_intrabar_stop_exit(self, value):
+        self._protection_owner().pending_stop_exit = value
+
+    @property
+    def _intrabar_stop_order_ids(self):
+        return self._protection_owner().stop_ids
+
+    @_intrabar_stop_order_ids.setter
+    def _intrabar_stop_order_ids(self, value):
+        self._protection_owner().stop_ids = value
+
+    @property
+    def _intrabar_stop_replacement(self):
+        return self._protection_owner().stop_replacement
+
+    @_intrabar_stop_replacement.setter
+    def _intrabar_stop_replacement(self, value):
+        self._protection_owner().stop_replacement = value
+
+    @property
+    def _intrabar_stop_queued_target(self):
+        return self._protection_owner().stop_queued_target
+
+    @_intrabar_stop_queued_target.setter
+    def _intrabar_stop_queued_target(self, value):
+        self._protection_owner().stop_queued_target = value
+
+    @property
+    def _intrabar_stop_retry_count(self):
+        return self._protection_owner().stop_retry_count
+
+    @_intrabar_stop_retry_count.setter
+    def _intrabar_stop_retry_count(self, value):
+        self._protection_owner().stop_retry_count = value
+
+    @property
+    def _intrabar_stop_retry_at_ms(self):
+        return self._protection_owner().stop_retry_at_ms
+
+    @_intrabar_stop_retry_at_ms.setter
+    def _intrabar_stop_retry_at_ms(self, value):
+        self._protection_owner().stop_retry_at_ms = value
+
+    @property
+    def _intrabar_stop_retry_logged(self):
+        return self._protection_owner().stop_retry_logged
+
+    @_intrabar_stop_retry_logged.setter
+    def _intrabar_stop_retry_logged(self, value):
+        self._protection_owner().stop_retry_logged = value
+
+    @property
+    def _live_close_retry_at_ms(self):
+        return self._protection_owner().close_retry_at_ms
+
+    @_live_close_retry_at_ms.setter
+    def _live_close_retry_at_ms(self, value):
+        self._protection_owner().close_retry_at_ms = value
+
+    @property
+    def _live_close_retry_notified(self):
+        return self._protection_owner().close_retry_notified
+
+    @_live_close_retry_notified.setter
+    def _live_close_retry_notified(self, value):
+        self._protection_owner().close_retry_notified = value
+
+    @property
+    def _live_close_retry_reason(self):
+        return self._protection_owner().close_retry_reason
+
+    @_live_close_retry_reason.setter
+    def _live_close_retry_reason(self, value):
+        self._protection_owner().close_retry_reason = value
+
+    @property
+    def _live_close_retry_count(self):
+        return self._protection_owner().close_retry_count
+
+    @_live_close_retry_count.setter
+    def _live_close_retry_count(self, value):
+        self._protection_owner().close_retry_count = value
 
     def __init__(self, config: YAMLSignalStrategyConfig) -> None:
         super().__init__()
@@ -345,6 +562,12 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_depth_key_actors_cache: Optional[dict[str, frozenset[str]]] = None
         self._on_change_depth_holds: dict[str, tuple[frozenset[str], int]] = {}
         self._on_change_strategy_watched_keys_cache: Optional[dict[str, frozenset[str]]] = None
+        self._entry_eval_attempted: int = 0
+        self._entry_eval_allowed: int = 0
+        self._entry_eval_blocked_by_guard: dict[str, int] = {}
+        self._entry_eval_first_blocked_ms: Optional[float] = None
+        self._entry_eval_blocked_all_warned: bool = False
+        self._entry_refusals_by_reason: dict[str, int] = {}
         self._on_change_depth_subscribed: tuple[type, ...] = ()
         self._in_snapshot_evaluation: bool = False
         self._in_intrabar_trade_evaluation: bool = False
@@ -357,6 +580,11 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_refusal_emitted: dict[str, set[str]] = {}
         self._last_trade_price: Optional[float] = None
         self._last_trade_ts_ns: int = 0
+        self._last_quote_ts_ns: int = 0
+        self._last_snapshot_ts_ns: int = 0
+        self._live_depth_session: Any = None
+        self._live_depth_status_provider: Any = None
+        self._live_depth_unhealthy_reason: Optional[str] = None
         self._native_entry_submit_outcome: Optional[str] = None
 
         # Context state
@@ -410,10 +638,16 @@ class YAMLSignalStrategy(Strategy):
         self._maker_cycle_undrained_at_stop = False
         self._armed_venue_start_check = False
         self._limit_entry_stats = LimitEntryStats()
+        self._limit_tif_entry_stats = LimitTifEntryStats()
         self._tp_post_only_fallbacks = 0
         self._limit_pending_bracket_totals: dict[Any, Any] = {}
         self._maker_stop_resize_retried_id: ClientOrderId | None = None
         self._pending_native_exit: Optional[dict] = None
+        self._pending_exit_dispatch_retry: Optional[dict] = None
+        self._live_close_retry_at_ms: Optional[float] = None
+        self._live_close_retry_notified: bool = False
+        self._live_close_retry_reason: Optional[str] = None
+        self._live_close_retry_count: int = 0
         self._native_submitted_client_ids: set[str] = set()
         self._intrabar_replay_quotes_loaded = False
         self._fresh_order_roles: dict[str, str] = {}
@@ -479,6 +713,16 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
+        # S12 live intrabar STOP_MARKET replacement: Binance has no amend for
+        # conditional/algo STOP_MARKET (adapter only amends LIMIT orders), so a
+        # replacement is submitted FIRST and the old stop is cancelled only
+        # after the new one is accepted. Tracks all stop ids for fill routing.
+        self._intrabar_stop_order_ids: set[str] = set()
+        self._intrabar_stop_replacement: Optional[dict] = None
+        self._intrabar_stop_queued_target: Optional[float] = None
+        self._intrabar_stop_retry_count: int = 0
+        self._intrabar_stop_retry_at_ms: Optional[float] = None
+        self._intrabar_stop_retry_logged: bool = False
         # FIX G R2 (on-fill lane label parity): True once the trailing logic has
         # RAISED the native SL trigger away from its initial placement (toward
         # profit). Consumed in `on_order_filled`: a bracket-SL fill is booked as
@@ -686,8 +930,29 @@ class YAMLSignalStrategy(Strategy):
         self.liquidation_flatten_failed = 0
         self._native_liquidated_position_id = None
 
+    def _needs_quote_subscription(self) -> bool:
+        """Whether the strategy needs quote ticks subscribed.
+
+        Taker LIMIT FOK/IOC entries need quotes in replay (paired feed) and
+        live.  Live intrabar runs also subscribe to the real quote stream so
+        the Sandbox/venue has a real best bid/ask for stops/targets.  Bar-close
+        live strategies and backtest intrabar market runs keep no quote
+        subscription (byte-identical legacy feed).
+        """
+        strategies = (getattr(self, "_strategies", {}) or {}).values()
+        if any(
+            getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+            for strategy in strategies
+        ):
+            return True
+        if not getattr(getattr(self, "_config", None), "live_mode", False):
+            return False
+        return bool(getattr(self._evaluation_config(), "is_intrabar", False))
+
     def on_start(self) -> None:
         """Initialize all sub-components and subscribe to data."""
+        self._stopped = False
+        self._pending_exit_dispatch_retry = None
         cfg = self._config
 
         # JA2-001 fix: reset liquidation-halt-scoped per-run state HERE (at the
@@ -706,6 +971,7 @@ class YAMLSignalStrategy(Strategy):
         # funding-settlement-scoped per-run state HERE (on_start), never in
         # on_stop (which runs before the runner reads these counters).
         self._reset_funding_run_state()
+        self._reset_entry_eval_guard_run_state()
 
         # In live_mode, sub-components emit INFO logs (not suppressed to DEBUG).
         # In backtest, they are silenced to DEBUG to reduce noise.
@@ -759,18 +1025,35 @@ class YAMLSignalStrategy(Strategy):
         self._in_snapshot_evaluation = False
         self._in_intrabar_trade_evaluation = False
         self._deferred_native_entry = None
+        self._stopped = False
         self._pending_intrabar_protection = None
         self._pending_intrabar_stop_exit = None
+        self._intrabar_stop_order_ids = set()
+        self._intrabar_stop_replacement = None
+        self._intrabar_stop_queued_target = None
+        self._intrabar_stop_retry_reset()
         self._on_change_snapshot = None
         self._on_change_pending = set()
         self._on_change_eval_target = None
         self._on_change_refusal_emitted = {}
         self._last_trade_price = None
         self._last_trade_ts_ns = 0
+        self._last_quote_ts_ns = 0
+        self._last_snapshot_ts_ns = 0
+        self._live_depth_unhealthy_reason = None
         self._native_entry_submit_outcome = None
+        self._limit_tif_entry_stats = LimitTifEntryStats()
         self._validate_evaluation_scope(self._evaluation_config())
         self._require_maker_replay_feed(self._strategies.values())
         self._require_intrabar_replay_feed(self._evaluation_config())
+        evaluation_cfg = self._evaluation_config()
+        if getattr(evaluation_cfg, "is_intrabar", False):
+            from backend_nautilus.indicators.depth.layering_actor import (
+                configure_layering_update_ms,
+            )
+            configure_layering_update_ms(
+                self._config.registry, evaluation_cfg.effective_l2_update_ms,
+            )
         logger.info(
             "YAMLSignalStrategy: %d estrategia(s) cargadas desde %s",
             len(self._strategies), cfg.strategies_dir,
@@ -805,6 +1088,13 @@ class YAMLSignalStrategy(Strategy):
 
         # Subscribe to trade ticks (daily reset only)
         self.subscribe_trade_ticks(self._instrument_id)
+        # Taker LIMIT FOK/IOC entries are submitted on the paired quote tick so
+        # Nautilus matches them against quote liquidity (not the previous trade's
+        # size). Live intrabar runs also subscribe to the real venue quote stream
+        # so the venue has a real best bid/ask. Other runs subscribe to nothing
+        # extra and keep byte-identical feeds.
+        if self._needs_quote_subscription():
+            self.subscribe_quote_ticks(self._instrument_id)
 
         # S18-S21: on_change strategies watching depth keys also react to the
         # book-snapshot stream that feeds those depth actors. Strategies with
@@ -873,6 +1163,128 @@ class YAMLSignalStrategy(Strategy):
             trade['_replay_eod_close_requested'] = True
             self._stamp_eod_exit_decision(trade)
 
+    # ── Entry-evaluation guard diagnostics (S11) ─────────────────────────────
+
+    def _reset_entry_eval_guard_run_state(self) -> None:
+        """Reset per-run guard counters in on_start (never on_stop)."""
+        self._entry_eval_attempted = 0
+        self._entry_eval_allowed = 0
+        self._entry_eval_blocked_by_guard = {}
+        self._entry_eval_first_blocked_ms = None
+        self._entry_eval_blocked_all_warned = False
+        self._entry_refusals_by_reason = {}
+
+    def _record_entry_refusal(self, reason: str) -> None:
+        reason = str(reason or "unknown")
+        counts = getattr(self, "_entry_refusals_by_reason", None)
+        if not isinstance(counts, dict):
+            counts = {}
+            self._entry_refusals_by_reason = counts
+        counts[reason] = int(counts.get(reason, 0)) + 1
+
+    def _entry_refusal_metadata(self) -> dict[str, object]:
+        counts = getattr(self, "_entry_refusals_by_reason", None)
+        if not isinstance(counts, dict) or not counts:
+            return {}
+        ordered = {reason: int(counts[reason]) for reason in sorted(counts)}
+        return {
+            "entries_refused": sum(ordered.values()),
+            "entries_refused_by_reason": ordered,
+        }
+
+    def _entry_eval_dominant_guard(self) -> Optional[str]:
+        counts = getattr(self, "_entry_eval_blocked_by_guard", None) or {}
+        if not counts:
+            return None
+        return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+    def _entry_eval_guard_summary(self) -> dict[str, object]:
+        counts = getattr(self, "_entry_eval_blocked_by_guard", None) or {}
+        total = sum(int(value) for value in counts.values())
+        attempted = int(getattr(self, "_entry_eval_attempted", 0) or 0)
+        if attempted < total:
+            attempted = total
+        return {
+            "attempted": attempted,
+            "allowed": int(getattr(self, "_entry_eval_allowed", 0) or 0),
+            "blocked_by_guard": {
+                guard: int(counts[guard]) for guard in sorted(counts)
+            },
+            "dominant_guard": self._entry_eval_dominant_guard(),
+        }
+
+    def _record_entry_eval_allowed(self) -> None:
+        self._entry_eval_attempted = int(getattr(self, "_entry_eval_attempted", 0) or 0) + 1
+        self._entry_eval_allowed = int(getattr(self, "_entry_eval_allowed", 0) or 0) + 1
+
+    def _record_entry_eval_blocked(self, guard: str, now_ms: Optional[float] = None) -> None:
+        guard = str(guard or "unknown")
+        self._entry_eval_attempted = int(getattr(self, "_entry_eval_attempted", 0) or 0) + 1
+        counts = getattr(self, "_entry_eval_blocked_by_guard", None)
+        if not isinstance(counts, dict):
+            counts = {}
+            self._entry_eval_blocked_by_guard = counts
+        counts[guard] = int(counts.get(guard, 0)) + 1
+        if now_ms is not None and not isinstance(now_ms, bool):
+            try:
+                stamp = float(now_ms)
+            except (TypeError, ValueError):
+                stamp = None
+            if (stamp is not None and math.isfinite(stamp)
+                    and getattr(self, "_entry_eval_first_blocked_ms", None) is None):
+                self._entry_eval_first_blocked_ms = stamp
+        self._maybe_warn_entry_eval_all_blocked(now_ms, at_stop=False)
+
+    def _maybe_warn_entry_eval_all_blocked(
+        self, now_ms: Optional[float] = None, *, at_stop: bool = False,
+    ) -> bool:
+        if int(getattr(self, "_entry_eval_attempted", 0) or 0) <= 0:
+            return False
+        if int(getattr(self, "_entry_eval_allowed", 0) or 0) > 0:
+            return False
+        if getattr(self, "_entry_eval_blocked_all_warned", False):
+            return False
+        if not at_stop:
+            live_mode = bool(getattr(getattr(self, "_config", None), "live_mode", False))
+            if not live_mode:
+                return False
+            first = getattr(self, "_entry_eval_first_blocked_ms", None)
+            if first is None or now_ms is None:
+                return False
+            try:
+                elapsed = float(now_ms) - float(first)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(elapsed) or elapsed < _LIVE_ALL_BLOCKED_WARN_MS:
+                return False
+        summary = self._entry_eval_guard_summary()
+        counts = summary["blocked_by_guard"]
+        counts_text = ", ".join(
+            f"{guard}={counts[guard]}" for guard in sorted(counts)
+        ) or "none"
+        self._entry_eval_blocked_all_warned = True
+        logger.warning(
+            "Entry evaluations were attempted %d time(s) but ALL were blocked "
+            "by guards (allowed=0, dominant guard: %s; per guard: %s). "
+            "No entry evaluation was ever allowed — this is NOT a run without "
+            "signals.",
+            summary["attempted"], summary["dominant_guard"], counts_text,
+        )
+        return True
+
+    def _entry_eval_guard_metadata(self) -> dict[str, object]:
+        attempted = int(getattr(self, "_entry_eval_attempted", 0) or 0)
+        allowed = int(getattr(self, "_entry_eval_allowed", 0) or 0)
+        if attempted <= 0 or allowed > 0:
+            return {}
+        summary = self._entry_eval_guard_summary()
+        return {
+            "entry_evaluations_attempted": attempted,
+            "entry_evaluations_allowed": allowed,
+            "entry_evaluations_blocked_by_guard": summary["blocked_by_guard"],
+            "entry_evaluation_dominant_guard": summary["dominant_guard"],
+        }
+
     def _warn_unavailable_value_indicators(self) -> None:
         """Log one WARNING at strategy stop for never-available RHS operands."""
         if getattr(self, "_value_indicator_absence_warned", False):
@@ -896,14 +1308,19 @@ class YAMLSignalStrategy(Strategy):
 
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
+        self._stopped = True
         for data_type_cls in getattr(self, "_on_change_depth_subscribed", ()):
             self.unsubscribe_data(
                 DataType(data_type_cls), instrument_id=self._instrument_id,
             )
         self._on_change_depth_subscribed = ()
         self._deferred_native_entry = None
+        self._pending_exit_dispatch_retry = None
         self._pending_intrabar_protection = None
         self._pending_intrabar_stop_exit = None
+        self._intrabar_stop_replacement = None
+        self._intrabar_stop_queued_target = None
+        self._intrabar_stop_retry_reset()
         self._maker_replay_quotes_loaded = False
         self._intrabar_replay_quotes_loaded = False
         if getattr(self, "_maker_drain", None) is not None:
@@ -1040,6 +1457,17 @@ class YAMLSignalStrategy(Strategy):
             try:
                 logger.warning(
                     "value_indicator absence diagnostic failed at strategy stop: %s",
+                    exc,
+                    exc_info=True,
+                )
+            except Exception:
+                pass
+        try:
+            self._maybe_warn_entry_eval_all_blocked(at_stop=True)
+        except Exception as exc:
+            try:
+                logger.warning(
+                    "entry-evaluation guard diagnostic failed at strategy stop: %s",
                     exc,
                     exc_info=True,
                 )
@@ -1352,6 +1780,14 @@ class YAMLSignalStrategy(Strategy):
                         "funding_quantity_after_exit": trade["funding_quantity_after_exit"]}
                        if "funding_quantity_before_exit" in trade else {}),
                     "entry_intended_price": trade.get("entry_intended_price"),
+                    **(
+                        {
+                            "entry_intended_time": trade.get("entry_intended_time"),
+                            "entry_submit_time": trade.get("entry_submit_time"),
+                            "entry_submit_price": trade.get("entry_submit_price"),
+                        }
+                        if YAMLSignalStrategy._is_intrabar_mode(self) else {}
+                    ),
                     "entry_fill_delta": self._native_price_delta(
                         trade.get("entry_price"), trade.get("entry_intended_price")
                     ),
@@ -1463,7 +1899,18 @@ class YAMLSignalStrategy(Strategy):
         knows the stream is alive. If no tick arrives for >30s, next _evaluate()
         call will degrade to HOLD until ticks resume.
         """
+        if getattr(self, "_stopped", False):
+            return
+        # A3-007: a late trade whose exchange time precedes the entry fill
+        # belongs to the pre-entry book; never let it trigger the new stop.
+        if getattr(self, "_native_open_trade", None) is not None and self._is_intrabar_mode():
+            entry_ts = int(self._native_open_trade.get("entry_time") or 0)
+            if entry_ts and int(tick.ts_event) < entry_ts:
+                return
         now_ms: float = tick.ts_event // 1_000_000
+        if getattr(self._config, "live_mode", False):
+            self._retry_pending_exit_dispatch(now_ms, float(tick.price))
+            self._service_live_close_retry(now_ms)
         entry_bar = getattr(self, "_legacy_limit_bar", None)
         if entry_bar is not None:
             entry_bar.observe(tick.ts_event, float(tick.price))
@@ -1507,9 +1954,8 @@ class YAMLSignalStrategy(Strategy):
             return False
 
     def _s37_active(self) -> bool:
-        cfg = getattr(self, "_config", None)
-        if getattr(cfg, "live_mode", False):
-            return False
+        # S37 lifecycle guards apply to intrabar runs in backtest AND live;
+        # bar_close live keeps its historical byte-identical path (inactive).
         cached = getattr(self, "_evaluation_config_cache", None)
         if cached is not None:
             return bool(getattr(cached, "is_intrabar", False))
@@ -1666,6 +2112,14 @@ class YAMLSignalStrategy(Strategy):
             _add(value)
         for value in getattr(self, "_native_compensating_close_ids", set()):
             _add(value)
+        try:
+            owner = self._protection_owner()
+            for value in getattr(owner, "active_close_ids", set()):
+                _add(value)
+            for value in getattr(owner, "corrective_close_ids", set()):
+                _add(value)
+        except Exception:
+            pass
         if not current:
             return False
         if fill_cid in current:
@@ -1802,6 +2256,13 @@ class YAMLSignalStrategy(Strategy):
         return price >= stop_f
 
     def _schedule_intrabar_stop_exit(self, stop, ts_event: int = 0) -> None:
+        if _live_intrabar_active(self):
+            self._pending_intrabar_protection = None
+            self._owner_call(
+                "_schedule_intrabar_stop_exit", "schedule_stop_close",
+                stop, ts_event,
+            )
+            return
         self._pending_intrabar_protection = None
         trigger = self._stop_trigger_price(stop) if stop is not None else None
         self._pending_intrabar_stop_exit = {
@@ -1809,7 +2270,16 @@ class YAMLSignalStrategy(Strategy):
             "ts_event": int(ts_event or 0),
         }
 
-    def _submit_intrabar_protection_now(self, pending: dict) -> None:
+    def _submit_intrabar_protection_now(
+        self, pending: dict, *, now_ms: Optional[float] = None,
+    ) -> None:
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            self._owner_call(
+                "_submit_intrabar_protection_now", "_submit_stop_for_pending",
+                pending, owner._now_ms(now_ms),
+            )
+            return
         pos = self._current_position
         if pos is None or getattr(self, "_native_open_trade", None) is None:
             self._pending_intrabar_protection = None
@@ -1845,32 +2315,528 @@ class YAMLSignalStrategy(Strategy):
                 self._pending_intrabar_protection = None
             elif self._pending_intrabar_protection is pending:
                 pending["stage"] = "waiting"
+                if _live_intrabar_active(self):
+                    if now_ms is None:
+                        raw_ts = int(pending["fill"].get("ts_event", 0) or 0)
+                        now_ms = (raw_ts // 1_000_000 if raw_ts > 0
+                                  else self._intrabar_event_now_ms())
+                    self._note_intrabar_stop_failure(
+                        now_ms, "initial/stop protection submit failed",
+                    )
 
     def _submit_intrabar_protective_orders(self, fill: dict, intended_qty) -> None:
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "_submit_intrabar_protective_orders", "on_entry_fill",
+                fill, intended_qty,
+            )
+            return
         pos = self._current_position
         if pos is None:
             return
+        YAMLSignalStrategy._intrabar_stop_retry_reset(self)
         sl = getattr(pos, "current_sl", None)
         direction = getattr(pos, "direction", None)
         fill_price = self._native_float(fill.get("price"))
         if sl and self._intrabar_stop_passed(direction, sl, fill_price):
             self._schedule_intrabar_stop_exit(sl, int(fill.get("ts_event", 0) or 0))
+            self._flush_live_intrabar_stop_exit_now(int(fill.get("ts_event", 0) or 0), fill_price)
             return
         if sl:
             fill_qty = self._native_float(fill.get("quantity"))
             full_qty = intended_qty if (intended_qty is not None and intended_qty > 0) else fill_qty
             if full_qty <= 0 or self._safe_native_quantity(full_qty) is None:
                 self._schedule_intrabar_stop_exit(sl, int(fill.get("ts_event", 0) or 0))
+                self._flush_live_intrabar_stop_exit_now(int(fill.get("ts_event", 0) or 0), fill_price)
                 return
+        raw_fill_ts = int(fill.get("ts_event", 0) or 0)
         self._submit_intrabar_protection_now({
             "fill": dict(fill),
             "intended_qty": intended_qty,
             "stage": "waiting",
-        })
+        }, now_ms=(raw_fill_ts // 1_000_000 if raw_fill_ts > 0 else None))
+
+    def _intrabar_protection_open_qty(self, trade: Optional[dict]) -> float:
+        """Current venue-confirmed open quantity for an intrabar entry."""
+        instrument_id = getattr(self, "_instrument_id", None)
+        portfolio = getattr(self, "portfolio", None)
+        if instrument_id is not None and portfolio is not None:
+            try:
+                net = float(portfolio.net_position(instrument_id))
+            except Exception:
+                net = None
+            if net is not None and abs(net) > 1e-12:
+                return abs(net)
+        if trade is not None:
+            remaining = trade.get("remaining_quantity")
+            if remaining is not None:
+                qty = self._native_float(remaining)
+                if qty > 0.0:
+                    return qty
+            for key in ("opening_quantity", "entry_quantity"):
+                qty = self._native_float(trade.get(key))
+                if qty > 0.0:
+                    return qty
+        return 0.0
+
+    def _intrabar_stop_order_is_executing(self, order: Any) -> bool:
+        """True for a live intrabar STOP that has triggered or begun to fill.
+
+        Executing stops are never cancelled nor replaced; they cover their
+        remaining ``leaves_qty`` and any open quantity beyond them needs its
+        own cover.
+        """
+        if order is None:
+            return False
+        tags = getattr(order, "tags", None) or ()
+        order_type = getattr(order, "order_type", None)
+        order_type_name = getattr(order_type, "name", str(order_type or "")).upper()
+        if "RTB-LEG:stop_loss" not in tags and order_type_name != "STOP_MARKET":
+            return False
+        try:
+            if getattr(order, "is_closed", False):
+                return False
+        except Exception:
+            return False
+        status = getattr(order, "status", None)
+        status_name = getattr(status, "name", str(status or "")).upper()
+        if status_name in {"CANCELED", "REJECTED", "EXPIRED", "DENIED", "FILLED"}:
+            return False
+        if status_name in {"TRIGGERED", "PARTIALLY_FILLED"}:
+            return True
+        if bool(getattr(order, "is_triggered", False)):
+            return True
+        try:
+            filled = float(getattr(order, "filled_qty", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            filled = 0.0
+        return math.isfinite(filled) and filled > 1e-12
+
+    def _intrabar_stop_order_is_accepted(self, order: Any) -> bool:
+        """True for an accepted, still-working (not terminal) stop order."""
+        if order is None:
+            return False
+        try:
+            if getattr(order, "is_closed", False):
+                return False
+        except Exception:
+            return False
+        status = getattr(order, "status", None)
+        status_name = getattr(status, "name", str(status or "")).upper()
+        if status_name in {"INITIALIZED", "SUBMITTED", "DENIED", "REJECTED",
+                           "CANCELED", "EXPIRED", "VOIDED"}:
+            return False
+        if "TRIGGER" in status_name or "PARTIALLY" in status_name:
+            return True
+        if bool(getattr(order, "_accepted", False)):
+            return True
+        if getattr(order, "venue_order_id", None) is not None:
+            return True
+        return status_name in {"ACCEPTED", "PENDING_UPDATE", "PENDING_CANCEL"}
+
+    def _intrabar_protection_classification(self) -> dict[str, Any]:
+        """One classification of live intrabar protection.
+
+        Every place that retries, accepts, replaces or cancels a stop, or arms
+        targets, uses this single model:
+
+        - A market or reduce-only close this strategy dispatched and whose
+          order is not terminal is an *exit in flight* for its quantity (the
+          open quantity for a full close without a recorded quantity).
+        - A STOP that has triggered or has begun to fill and is not terminal
+          is *executing*: it is never cancelled nor replaced; it covers its
+          remaining ``leaves_qty``, and any open quantity beyond it needs its
+          own cover.
+        - An accepted, untriggered stop that is still working covers its
+          ``leaves_qty``.
+        - A resting target (take-profit leg) covers nothing, filled in part or
+          not.
+        """
+        if _live_intrabar_active(self):
+            result = self._owner_call(
+                "_intrabar_protection_classification",
+                "classification",
+            )
+            if result is not YAMLSignalStrategy._OWNER_FAULT:
+                return result
+            result = self._protection_owner().classification()
+            if result is not None:
+                return result
+        eps = 1e-12
+        open_qty = self._intrabar_protection_open_qty(
+            getattr(self, "_native_open_trade", None)
+        )
+        if not math.isfinite(open_qty) or open_qty <= eps:
+            open_qty = 0.0
+        stop_ids: set[str] = set(YAMLSignalStrategy._intrabar_stop_ids(self))
+        primary = getattr(self, "_bracket_sl_id", None)
+        if primary is not None:
+            stop_ids.add(str(primary))
+        executing_stops: list[dict[str, Any]] = []
+        accepted_stops: list[dict[str, Any]] = []
+        pending_stops: list[dict[str, Any]] = []
+        for oid in sorted(stop_ids):
+            order = YAMLSignalStrategy._cached_order(self, oid)
+            if order is None:
+                continue
+            try:
+                if getattr(order, "is_closed", False):
+                    continue
+            except Exception:
+                continue
+            try:
+                leaves = float(getattr(order, "leaves_qty", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                leaves = 0.0
+            if not math.isfinite(leaves) or leaves <= eps:
+                continue
+            entry = {
+                "client_order_id": oid,
+                "leaves_qty": leaves,
+                "order": order,
+            }
+            if YAMLSignalStrategy._intrabar_stop_order_is_executing(self, order):
+                executing_stops.append(entry)
+            elif YAMLSignalStrategy._intrabar_stop_order_is_accepted(self, order):
+                accepted_stops.append(entry)
+            else:
+                pending_stops.append(entry)
+
+        close_in_flight = False
+        close_qty = 0.0
+        pending_exit = getattr(self, "_pending_native_exit", None)
+        if (
+            isinstance(pending_exit, dict)
+            and pending_exit.get("source") != "bracket_fill"
+            and not pending_exit.get("_dispatch_rejected", False)
+        ):
+            in_flight = True
+            exit_cid = pending_exit.get("exit_client_order_id")
+            if exit_cid is not None:
+                exit_order = YAMLSignalStrategy._cached_order(self, exit_cid)
+                if exit_order is not None:
+                    exit_status = getattr(
+                        getattr(exit_order, "status", None), "name",
+                        str(getattr(exit_order, "status", "") or ""),
+                    ).upper()
+                    if getattr(exit_order, "is_closed", False) or exit_status in {
+                        "CANCELED", "REJECTED", "EXPIRED", "DENIED", "FILLED",
+                    }:
+                        in_flight = False
+            if in_flight:
+                close_in_flight = True
+                recorded_qty = pending_exit.get("quantity")
+                try:
+                    q = float(recorded_qty) if recorded_qty is not None else 0.0
+                except (TypeError, ValueError):
+                    q = 0.0
+                if math.isfinite(q) and q > eps:
+                    close_qty = q
+                else:
+                    close_qty = open_qty
+
+        executing_qty = sum(item["leaves_qty"] for item in executing_stops)
+        accepted_qty = sum(item["leaves_qty"] for item in accepted_stops)
+        covered_qty = close_qty + executing_qty + accepted_qty
+        uncovered_qty = max(open_qty - covered_qty, 0.0)
+        return {
+            "open_qty": open_qty,
+            "close_in_flight": close_in_flight,
+            "close_in_flight_qty": close_qty,
+            "dispatched_close_covers_open": bool(
+                close_in_flight and close_qty + 1e-9 >= open_qty
+            ),
+            "stop_close_scheduled": getattr(
+                self, "_pending_intrabar_stop_exit", None,
+            ) is not None,
+            "executing_stops": executing_stops,
+            "accepted_stops": accepted_stops,
+            "pending_stops": pending_stops,
+            "executing_qty": executing_qty,
+            "accepted_qty": accepted_qty,
+            "covered_qty": covered_qty,
+            "uncovered_qty": uncovered_qty,
+        }
+
+    def _intrabar_close_in_flight(self) -> bool:
+        """True when a dispatched market/reduce-only close covers the open qty."""
+        state = self._intrabar_protection_classification()
+        if state["open_qty"] <= 1e-12:
+            return bool(state["close_in_flight_qty"] > 1e-12)
+        return bool(state["close_in_flight_qty"] + 1e-9 >= state["open_qty"])
+
+    def _handle_intrabar_entry_partial_fill(self, fill: dict) -> None:
+        """Keep every later entry slice protected through the maker grow path (T5a)."""
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "_handle_intrabar_entry_partial_fill",
+                "handle_entry_partial_fill", fill,
+            )
+            return
+        trade = getattr(self, "_native_open_trade", None)
+        if trade is None:
+            return
+        open_qty = self._intrabar_protection_open_qty(trade)
+        if open_qty <= 0.0:
+            return
+        pos = getattr(self, "_current_position", None)
+        sl = getattr(pos, "current_sl", None) if pos is not None else None
+        direction = getattr(pos, "direction", None) if pos is not None else None
+        pending_exit = getattr(self, "_pending_native_exit", None)
+        stop_exit = getattr(self, "_pending_intrabar_stop_exit", None)
+
+        triggered = stop_exit is not None
+        if isinstance(pending_exit, dict):
+            source = pending_exit.get("source")
+            reason = pending_exit.get("reason")
+            close_pct = pending_exit.get("close_pct")
+            close_pct_f = 100.0 if close_pct is None else float(close_pct)
+            if source != "bracket_fill" and close_pct_f >= 100.0:
+                # A dispatched market/reduce-only close is an exit in flight.
+                # A partial bracket leg that has filled is an executing STOP
+                # (it covers its leaves); a resting target covers nothing.
+                triggered = True
+        last_price = getattr(self, "_last_trade_price", None)
+        last_ts = int(getattr(self, "_last_trade_ts_ns", 0) or 0)
+        fill_ts = int(fill.get("ts_event") or 0)
+        if (
+            sl is not None
+            and not triggered
+            and last_price is not None
+            and (not fill_ts or last_ts >= fill_ts)
+            and self._intrabar_stop_passed(direction, sl, float(last_price))
+        ):
+            triggered = True
+        if triggered:
+            self._pending_intrabar_protection = None
+            if sl is not None and getattr(self, "_pending_intrabar_stop_exit", None) is None:
+                self._schedule_intrabar_stop_exit(sl, fill_ts)
+            self._flush_live_intrabar_stop_exit_now(
+                fill_ts, self._native_float(fill.get("price")),
+            )
+            return
+
+        pending_protection = getattr(self, "_pending_intrabar_protection", None)
+        if isinstance(pending_protection, dict):
+            pending_protection["intended_qty"] = open_qty
+            if (
+                pending_protection.get("stage") == "stop_submitted"
+                and getattr(self, "_bracket_sl_id", None) is not None
+            ):
+                self._submit_protective_orders(
+                    {}, intended_qty=open_qty, grow=True, stop_only=True,
+                )
+            return
+
+        if pos is not None and (
+            getattr(self, "_native_bracket_exits", False)
+            or self._legacy_post_only_tp(pos)
+        ):
+            self._submit_protective_orders(
+                {}, intended_qty=open_qty, grow=True,
+            )
+
+    def _live_intrabar_protection_active(self) -> bool:
+        try:
+            return bool(
+                getattr(getattr(self, "_config", None), "live_mode", False)
+                and self._is_intrabar_mode()
+            )
+        except Exception:
+            return False
+
+    def _intrabar_stop_retry_reset(self) -> None:
+        if _live_intrabar_active(self):
+            self._protection_owner()._reset_stop_retry()
+        self._intrabar_stop_retry_count = 0
+        self._intrabar_stop_retry_at_ms = None
+        self._intrabar_stop_retry_logged = False
+
+    def _intrabar_event_now_ms(self) -> float:
+        candidates = []
+        for attr in ("_last_trade_ts_ns", "_last_quote_ts_ns", "_last_snapshot_ts_ns"):
+            value = int(getattr(self, attr, 0) or 0)
+            if value > 0:
+                candidates.append(value / 1_000_000.0)
+        eval_ms = getattr(self, "_last_eval_ms", None)
+        if eval_ms:
+            try:
+                candidates.append(float(eval_ms))
+            except (TypeError, ValueError):
+                pass
+        return max(candidates) if candidates else 0.0
+
+    def _intrabar_accepted_stop_coverage(self) -> float:
+        accepted = 0.0
+        ids = set(YAMLSignalStrategy._intrabar_stop_ids(self))
+        primary = getattr(self, "_bracket_sl_id", None)
+        if primary is not None:
+            ids.add(str(primary))
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            return 0.0
+        for oid in ids:
+            try:
+                order = cache.order(ClientOrderId(str(oid)))
+            except Exception:
+                order = None
+            if order is None or getattr(order, "is_closed", False):
+                continue
+            accepted_flag = getattr(order, "_accepted", None)
+            if accepted_flag is None:
+                accepted_flag = getattr(order, "venue_order_id", None) is not None
+            if not accepted_flag:
+                continue
+            try:
+                leaves = float(getattr(order, "leaves_qty", getattr(order, "quantity", 0.0)))
+            except (TypeError, ValueError):
+                leaves = 0.0
+            if leaves > 0 and math.isfinite(leaves):
+                accepted += leaves
+        return accepted
+
+    def _intrabar_live_stop_deficit(self) -> tuple[float, float]:
+        state = self._intrabar_protection_classification()
+        open_qty = state["open_qty"]
+        if open_qty <= 0.0:
+            return 0.0, 0.0
+        return open_qty, state["uncovered_qty"]
+
+    def _log_intrabar_stop_episode(self, message: str, *args) -> None:
+        if getattr(self, "_intrabar_stop_retry_logged", False):
+            return
+        self._intrabar_stop_retry_logged = True
+        logger.warning(message, *args)
+
+    def _close_intrabar_unprotected_position(self, now_ms: float, reason: str) -> None:
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            self._owner_call(
+                "_close_intrabar_unprotected_position",
+                "_schedule_and_try_close",
+                getattr(getattr(self, "_current_position", None), "current_sl", None),
+                float(now_ms),
+            )
+            return
+        pos = getattr(self, "_current_position", None)
+        trade = getattr(self, "_native_open_trade", None)
+        if pos is None or trade is None:
+            self._pending_intrabar_protection = None
+            return
+        sl = getattr(pos, "current_sl", None)
+        self._pending_intrabar_protection = None
+        self._intrabar_stop_retry_at_ms = None
+        if sl is not None:
+            self._schedule_intrabar_stop_exit(sl, int(now_ms * 1_000_000))
+        else:
+            self._pending_intrabar_stop_exit = {
+                "stop": None, "ts_event": int(now_ms * 1_000_000),
+            }
+        price = getattr(self, "_last_trade_price", None)
+        if price is None or price <= 0:
+            price = self._native_float(trade.get("entry_price")) or 0.0
+        self._flush_live_intrabar_stop_exit_now(
+            int(now_ms * 1_000_000), float(price),
+        )
+
+    def _note_intrabar_stop_failure(self, now_ms: Optional[float], reason: str) -> bool:
+        """Track a live-intrabar stop failure; retry bounded or close market."""
+        if _live_intrabar_active(self):
+            result = self._owner_call(
+                "_note_intrabar_stop_failure", "note_stop_failure", now_ms, reason,
+            )
+            return bool(result) if result is not YAMLSignalStrategy._OWNER_FAULT else False
+        if not _live_intrabar_active(self):
+            return False
+        if getattr(self, "_current_position", None) is None or getattr(
+            self, "_native_open_trade", None
+        ) is None:
+            return False
+        state = self._intrabar_protection_classification()
+        if state["dispatched_close_covers_open"]:
+            return False
+        if state["stop_close_scheduled"]:
+            return False
+        open_qty, deficit = state["open_qty"], state["uncovered_qty"]
+        if open_qty <= 0.0 or deficit <= 1e-9:
+            return False
+        if now_ms is None:
+            now_ms = self._intrabar_event_now_ms()
+        try:
+            now_ms_f = float(now_ms)
+        except (TypeError, ValueError):
+            now_ms_f = self._intrabar_event_now_ms()
+        count = int(getattr(self, "_intrabar_stop_retry_count", 0) or 0) + 1
+        self._intrabar_stop_retry_count = count
+        if count > _MAX_INTRABAR_STOP_RETRIES:
+            self._log_intrabar_stop_episode(
+                "[native][bracket] live intrabar stop still under-covering "
+                "%.6f of %.6f after %d attempts (%s) — closing position at market",
+                deficit, open_qty, count, reason,
+            )
+            self._close_intrabar_unprotected_position(now_ms_f, reason)
+            return True
+        self._intrabar_stop_retry_at_ms = now_ms_f + _INTRABAR_STOP_RETRY_SPACING_MS
+        self._log_intrabar_stop_episode(
+            "[native][bracket] live intrabar stop missing/under-covering "
+            "%.6f of %.6f (%s); retry %d/%d in %.0f ms exchange time, "
+            "close at market if unresolved",
+            deficit, open_qty, reason, count, _MAX_INTRABAR_STOP_RETRIES,
+            _INTRABAR_STOP_RETRY_SPACING_MS,
+        )
+        return True
+
+    def _service_intrabar_stop_replacement_retry(self, now_ms: float) -> None:
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            self._owner_call(
+                "_service_intrabar_stop_replacement_retry",
+                "_service_stop_retry", float(now_ms),
+                owner.safe_last_price_fallback(), "event",
+            )
+            return
+        if not _live_intrabar_active(self):
+            return
+        retry_at = getattr(self, "_intrabar_stop_retry_at_ms", None)
+        if retry_at is None:
+            return
+        try:
+            now = float(now_ms)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(now) or now < float(retry_at):
+            return
+        state = self._intrabar_protection_classification()
+        if state["stop_close_scheduled"]:
+            return
+        if state["dispatched_close_covers_open"]:
+            return
+        if isinstance(getattr(self, "_intrabar_stop_replacement", None), dict):
+            return
+        if self._current_position is None or getattr(self, "_native_open_trade", None) is None:
+            self._intrabar_stop_retry_reset()
+            return
+        open_qty, deficit = state["open_qty"], state["uncovered_qty"]
+        if open_qty <= 0.0 or deficit <= 1e-9:
+            self._intrabar_stop_retry_reset()
+            return
+        self._intrabar_stop_retry_at_ms = None
+        ok = self._submit_protective_orders(
+            {}, intended_qty=open_qty, grow=True, stop_only=True,
+        )
+        if not ok and getattr(self, "_intrabar_stop_retry_at_ms", None) is None:
+            self._note_intrabar_stop_failure(now, "replacement retry submit failed")
 
     def _flush_pending_intrabar_protection(self, now_ms: float, price: float) -> None:
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "_flush_pending_intrabar_protection", "service",
+                now_ms=now_ms, price=price, source="trade",
+            )
+            return
         pending = getattr(self, "_pending_intrabar_protection", None)
         if pending is None:
+            self._service_intrabar_stop_replacement_retry(now_ms)
             return
         if not self._is_intrabar_mode():
             self._pending_intrabar_protection = None
@@ -1887,12 +2853,24 @@ class YAMLSignalStrategy(Strategy):
         # targets were touched (a price touch is not a fill).
         if sl and self._intrabar_stop_passed(direction, sl, price):
             self._schedule_intrabar_stop_exit(sl, int(now_ms * 1_000_000))
+            self._flush_live_intrabar_stop_exit_now(int(now_ms * 1_000_000), price)
             return
         if stage != "waiting":
             return
-        self._submit_intrabar_protection_now(pending)
+        if _live_intrabar_active(self):
+            retry_at = getattr(self, "_intrabar_stop_retry_at_ms", None)
+            if retry_at is not None and float(now_ms) < float(retry_at):
+                return
+        self._submit_intrabar_protection_now(pending, now_ms=now_ms)
 
     def _handle_intrabar_pending_stop_event(self, event: Any, cid: Any) -> bool:
+        if _live_intrabar_active(self):
+            result = self._owner_call(
+                "_handle_intrabar_pending_stop_event", "on_stop_terminal",
+                cid, "terminal",
+                getattr(event, "ts_event", None), getattr(event, "reason", None),
+            )
+            return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
         if not self._is_intrabar_mode():
             return False
         if cid is None:
@@ -1900,10 +2878,19 @@ class YAMLSignalStrategy(Strategy):
         if str(cid) in getattr(self, "_native_routine_cancel_ids", set()):
             # S28: a protective leg we already canceled because an intrabar
             # close was scheduled/submitted must not be misrouted as a failed
-            # pending exit (which would submit a duplicate close).
+            # pending exit (which would submit a duplicate close). A routine
+            # cancel issued to RESIZE the stop after a partial TP1 fills while
+            # the pending bracket_fill is still partial: let on_order_canceled
+            # replace the stop instead of swallowing the ack.
+            pending_exit = getattr(self, "_pending_native_exit", None)
+            partial_bracket_fill = (
+                isinstance(pending_exit, dict)
+                and pending_exit.get("source") == "bracket_fill"
+                and float(pending_exit.get("close_pct") or 100.0) < 100.0
+            )
             if (
                 getattr(self, "_pending_intrabar_stop_exit", None) is not None
-                or getattr(self, "_pending_native_exit", None) is not None
+                or (pending_exit is not None and not partial_bracket_fill)
             ):
                 return True
             return False
@@ -1917,6 +2904,13 @@ class YAMLSignalStrategy(Strategy):
         return self._handle_intrabar_stop_rejected(event, cid)
 
     def _handle_intrabar_stop_rejected(self, event: Any, cid: Any) -> bool:
+        if _live_intrabar_active(self):
+            result = self._owner_call(
+                "_handle_intrabar_stop_rejected", "on_stop_terminal",
+                cid, "rejected",
+                getattr(event, "ts_event", None), getattr(event, "reason", None),
+            )
+            return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
         self._limit_pending_bracket_totals.pop(cid, None)
         YAMLSignalStrategy._retire_order_ids(self, cid)
         self._bracket_sl_id = None
@@ -1965,17 +2959,40 @@ class YAMLSignalStrategy(Strategy):
         pending["stage"] = "waiting"
         if stop_passed:
             self._pending_intrabar_protection = None
+            YAMLSignalStrategy._intrabar_stop_retry_reset(self)
             self._pending_intrabar_stop_exit = {
                 "stop": float(self._stop_trigger_price(sl)) if sl is not None else None,
                 "ts_event": int(getattr(event, "ts_event", 0) or 0),
             }
+            self._flush_live_intrabar_stop_exit_now(
+                int(getattr(event, "ts_event", 0) or 0),
+                float(getattr(self, "_last_trade_price", None) or 0.0),
+            )
+            return True
+        state = self._intrabar_protection_classification()
+        if state["open_qty"] > 0.0 and state["uncovered_qty"] <= 1e-9:
+            # Another (e.g. executing) stop already covers the open quantity.
+            self._pending_intrabar_protection = None
+            YAMLSignalStrategy._intrabar_stop_retry_reset(self)
             return True
         self._pending_intrabar_protection = pending
+        raw_ts = int(getattr(event, "ts_event", 0) or 0)
+        now_ms = raw_ts // 1_000_000 if raw_ts > 0 else self._intrabar_event_now_ms()
+        self._note_intrabar_stop_failure(
+            now_ms,
+            f"stop rejected: {getattr(event, 'reason', 'unknown')}",
+        )
         return True
 
     def _flush_pending_intrabar_stop_exit(
         self, now_ms: float, ts_event: int, price: float,
     ) -> None:
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "_flush_pending_intrabar_stop_exit", "_service_pending_stop_close",
+                float(now_ms), float(price),
+            )
+            return
         pending = getattr(self, "_pending_intrabar_stop_exit", None)
         if pending is None:
             return
@@ -1985,9 +3002,11 @@ class YAMLSignalStrategy(Strategy):
         if self._current_position is None or getattr(self, "_native_open_trade", None) is None:
             self._pending_intrabar_stop_exit = None
             return
-        if self._pending_native_exit is not None:
-            # Another exit is already in flight; keep this scheduled stop close
-            # pending so it is retried on the next trade (never silently lost).
+        state = self._intrabar_protection_classification()
+        if state["dispatched_close_covers_open"]:
+            # A dispatched close already covers the whole open quantity; keep
+            # this scheduled stop close pending so it is retried later (never
+            # silently lost) without stacking a duplicate close now.
             return
         stop = pending.get("stop")
         if not self._submit_native_exit(
@@ -1997,6 +3016,31 @@ class YAMLSignalStrategy(Strategy):
             return
         self._pending_intrabar_stop_exit = None
 
+    def _flush_live_intrabar_stop_exit_now(self, ts_event: int = 0, price: float = 0.0) -> None:
+        """Live: try the scheduled stop close immediately (never wait unprotected)."""
+        if not getattr(self._config, "live_mode", False):
+            return
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            now = (int(ts_event) // 1_000_000 if ts_event else owner._now_ms(
+                getattr(self, "_last_eval_ms", None),
+            ))
+            self._owner_call(
+                "_flush_live_intrabar_stop_exit_now", "service",
+                now_ms=float(now), price=float(price or 0.0),
+                ts_event=int(ts_event or 0), source="trade",
+            )
+            return
+        pending = getattr(self, "_pending_intrabar_stop_exit", None)
+        if pending is None:
+            return
+        raw_ts = int(ts_event or 0) or int(getattr(self, "_last_trade_ts_ns", 0) or 0)
+        now_ms = raw_ts // 1_000_000 if raw_ts else float(getattr(self, "_last_eval_ms", 0.0) or 0.0)
+        fallback = price if price and price > 0 else getattr(self, "_last_trade_price", None)
+        if fallback is None or fallback <= 0:
+            fallback = self._native_float((self._native_open_trade or {}).get("entry_price")) or 0.0
+        self._flush_pending_intrabar_stop_exit(now_ms, raw_ts, float(fallback))
+
     def on_data(self, data: Any) -> None:
         """S18-S21 snapshot-driven comparison for on_change depth strategies.
 
@@ -2005,6 +3049,8 @@ class YAMLSignalStrategy(Strategy):
         `now_ms` and the last already-processed trade price; before the first
         trade there is no evaluation and a change stays pending.
         """
+        if getattr(self, "_stopped", False):
+            return
         cfg = self._evaluation_config()
         if not getattr(cfg, "is_on_change", False):
             return
@@ -2015,7 +3061,10 @@ class YAMLSignalStrategy(Strategy):
         if not isinstance(data, (RawL2Snapshot, BucketedDepthSnapshot)):
             return
         ts_event = int(data.ts_event)
+        self._last_snapshot_ts_ns = ts_event
         self._maybe_daily_reset(ts_event // 1_000_000)
+        if getattr(getattr(self, "_config", None), "live_mode", False):
+            self._service_live_close_retry(ts_event / 1_000_000.0)
         previous_in_snapshot = getattr(self, "_in_snapshot_evaluation", False)
         self._in_snapshot_evaluation = True
         try:
@@ -2041,6 +3090,16 @@ class YAMLSignalStrategy(Strategy):
 
     def _validate_evaluation_scope(self, evaluation_cfg) -> None:
         if not getattr(evaluation_cfg, "is_intrabar", False):
+            for strategy in (getattr(self, "_strategies", {}) or {}).values():
+                execution = getattr(strategy, "execution", None)
+                if getattr(execution, "uses_limit_tif_entry", False):
+                    name = getattr(strategy, "name", "?")
+                    mode = getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+                    raise ValueError(
+                        f"execution.entry_order={getattr(execution, 'entry_order', '?')} "
+                        f"requires evaluation.mode=interval or on_change for strategy "
+                        f"'{name}' (got {mode})."
+                    )
             return
         mode = getattr(evaluation_cfg, "mode", "interval")
         label = "Interval" if mode == "interval" else "On-change" if mode == "on_change" else mode
@@ -2048,6 +3107,24 @@ class YAMLSignalStrategy(Strategy):
             name = getattr(strategy, "name", "?")
             validate_intrabar_comparison_support(strategy)
             execution = getattr(strategy, "execution", None)
+            bt_cfg = getattr(self._config, "backtest_config", None)
+            exec_mode = getattr(self._config, "execution_mode", None)
+            bt_exec_mode = (
+                getattr(bt_cfg, "execution_mode", None) if bt_cfg is not None else None
+            )
+            if getattr(execution, "uses_limit_tif_entry", False):
+                entry_order = getattr(execution, "entry_order", "?")
+                if (
+                    bt_cfg is None
+                    or exec_mode != "nautilus_trade_fill"
+                    or bt_exec_mode != "nautilus_trade_fill"
+                ):
+                    raise ValueError(
+                        f"{label} evaluation (evaluation.mode={mode}) no soporta "
+                        f"execution.entry_order={entry_order} con "
+                        f"execution_mode={exec_mode!r} para la estrategia '{name}': "
+                        "solo --execution-mode nautilus_trade_fill."
+                    )
             if getattr(execution, "uses_maker_execution", False):
                 features = []
                 if getattr(execution, "entry_order", None) == "limit":
@@ -2060,13 +3137,14 @@ class YAMLSignalStrategy(Strategy):
                     f"({', '.join(features)}). Usá entrada MARKET."
                 )
             if getattr(self._config, "live_mode", False):
-                raise ValueError(
-                    f"{label} evaluation (evaluation.mode={mode}) no está "
-                    f"soportada en live para la estrategia '{name}': es "
-                    "backtest/Replay Nautilus únicamente."
-                )
-            bt_cfg = getattr(self._config, "backtest_config", None)
-            if (
+                if not getattr(self, "_native_bracket_exits", False):
+                    raise ValueError(
+                        f"{label} evaluation (evaluation.mode={mode}) requiere "
+                        "native bracket exits en live para la estrategia "
+                        f"'{name}': las salidas por vela no existen dentro de la "
+                        "barra (paper/testnet usan native brackets)."
+                    )
+            elif (
                 bt_cfg is not None
                 and not getattr(self, "_native_bracket_exits", True)
             ):
@@ -2075,10 +3153,6 @@ class YAMLSignalStrategy(Strategy):
                     "native bracket exits (no compatible con --legacy-bar-exits) "
                     f"para la estrategia '{name}'."
                 )
-            exec_mode = getattr(self._config, "execution_mode", None)
-            bt_exec_mode = (
-                getattr(bt_cfg, "execution_mode", None) if bt_cfg is not None else None
-            )
             if (
                 bt_cfg is None
                 or exec_mode != "nautilus_trade_fill"
@@ -2092,9 +3166,16 @@ class YAMLSignalStrategy(Strategy):
                 )
         self._evaluation_scope_validated = True
 
-    def _intrabar_entry_guards_allow(
-        self, now_ms: float, ts_event: int, price: float,
-    ) -> bool:
+    def _intrabar_entry_guards_reason(
+        self, now_ms: float, ts_event: int, price: float | None = None,
+        strategy_name: Optional[str] = None,
+    ) -> Optional[str]:
+        # Depth/required-depth-key blocks are named first so status/guard
+        # summaries report the depth reason (e.g. mark_price_missing) instead
+        # of a generic missing_price when both apply.
+        depth_reason = self.live_depth_block_reason(now_ms, strategy_name)
+        if depth_reason is not None:
+            return depth_reason
         # Same warm-up guard as on_bar's 5m entry path: ohlcv_close must be
         # published/valid before any entry evaluation.
         ohlcv_close = self._config.registry.get("ohlcv_close")
@@ -2103,30 +3184,49 @@ class YAMLSignalStrategy(Strategy):
             or not isinstance(ohlcv_close, (int, float))
             or ohlcv_close <= 0
         ):
-            return False
+            return "missing_price"
         if getattr(self, "_liq_halt_fired_this_bar", False):
-            return False
+            return "liquidation_halt"
+        tracker = getattr(self, "_freshness_tracker", None)
+        if tracker is not None:
+            if tracker.is_in_warmup_cooldown(now_ms):
+                return "freshness_warmup"
+            has_stale, _ = tracker.has_critical_stale(now_ms)
+            if has_stale:
+                return "freshness_stale"
         signal_start = getattr(self, "_signal_start_ms", None)
         signal_end = getattr(self, "_signal_end_ms", None)
         if signal_start is not None and ts_event <= signal_start * 1_000_000:
-            return False
+            return "signal_window"
         if signal_end is not None and ts_event >= signal_end * 1_000_000:
-            return False
-        return True
+            return "signal_window"
+        return None
+
+    def _intrabar_entry_guards_allow(
+        self, now_ms: float, ts_event: int, price: float,
+    ) -> bool:
+        return self._intrabar_entry_guards_reason(now_ms, ts_event, price) is None
 
     def _maybe_evaluate_interval(self, now_ms: float, tick: TradeTick) -> None:
         cfg = self._evaluation_config()
         if not getattr(self, "_evaluation_scope_validated", False):
             self._validate_evaluation_scope(cfg)
-        interval_ms = int(cfg.interval_seconds) * 1000
+        # Live paper depth holds are set by the session in both intrabar modes;
+        # release them here too (on_change releases inside its own path).
+        self._release_depth_holds()
+        interval_ms = cfg.interval_ms
+        if not interval_ms:
+            return
         step_index = int(now_ms // interval_ms)
         last_step = getattr(self, "_last_intrabar_step_index", None)
         if last_step is not None and step_index <= last_step:
             return
         self._last_intrabar_step_index = step_index
-        if not self._intrabar_entry_guards_allow(
+        guard = self._intrabar_entry_guards_reason(
             now_ms, tick.ts_event, float(tick.price),
-        ):
+        )
+        if guard is not None:
+            self._record_entry_eval_blocked(guard, now_ms)
             return
         self._evaluate(now_ms, price_override=float(tick.price))
 
@@ -2223,19 +3323,80 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_strategy_watched_keys_cache = mapping
         return mapping
 
-    def _hold_raw_depth_keys(self) -> None:
+    def _hold_raw_depth_keys(self, *, only_bucketed: bool = False) -> None:
         holds = getattr(self, "_on_change_depth_holds", None)
         if holds is None:
             holds = {}
             self._on_change_depth_holds = holds
-        from backend_nautilus.backtest.actor_planner import RAW_L2_ACTORS
+        from backend_nautilus.backtest.actor_planner import (
+            DEPTH_ACTORS, RAW_L2_ACTORS,
+        )
         from backend_nautilus.data.depth_data import depth_publication_checkpoint
 
+        # In live paper one book feeds both raw and bucketed depth products, so
+        # a flagged raw snapshot invalidates every depth key. Replay keeps its
+        # independent raw/bucketed feeds (S21). A missing/stale mark price
+        # invalidates only the bucketed keys; raw actors/strategies keep going.
+        live_all = bool(
+            getattr(self._config, "live_mode", False)
+            and getattr(self, "_live_depth_session", None) is not None
+        )
+        if only_bucketed:
+            bucketed_actors = DEPTH_ACTORS - RAW_L2_ACTORS
+            actor_filter = bucketed_actors
+        else:
+            actor_filter = DEPTH_ACTORS if live_all else RAW_L2_ACTORS
         checkpoint = depth_publication_checkpoint(self._config.registry)
         for key, actors in self._on_change_depth_key_actors().items():
-            key_actors = actors & RAW_L2_ACTORS
+            key_actors = actors & actor_filter
             if key_actors:
                 holds[key] = (frozenset(key_actors), checkpoint)
+
+    def hold_live_depth_keys(self) -> None:
+        """Hold watched depth keys while the live L2 book is invalid."""
+        self._hold_raw_depth_keys()
+
+    def hold_live_bucketed_depth_keys(self) -> None:
+        """Hold only bucketed depth keys (missing/stale mark price)."""
+        self._hold_raw_depth_keys(only_bucketed=True)
+
+    def live_depth_held_keys(self) -> tuple[str, ...]:
+        holds = getattr(self, "_on_change_depth_holds", None) or {}
+        return tuple(sorted(str(key) for key in holds))
+
+    def live_depth_watched_keys_by_strategy(self) -> dict[str, frozenset[str]]:
+        return self._on_change_strategy_watched_keys_map()
+
+    def live_depth_required_keys_by_strategy(self) -> dict[str, frozenset[str]]:
+        depth_keys = set(self._on_change_depth_key_actors().keys())
+        mapping: dict[str, frozenset[str]] = {}
+        for name, strategy in (getattr(self, "_strategies", {}) or {}).items():
+            keys: set[str] = set()
+            for cond in getattr(strategy, "required_conditions", []) or []:
+                keys.update(_entry_condition_registry_keys(cond))
+            mapping[name] = frozenset(keys & depth_keys)
+        return mapping
+
+    def live_depth_block_reason(
+        self, now_ms: float, strategy_name: Optional[str] = None,
+    ) -> Optional[str]:
+        """Entry guard reason while live L2 is unavailable/stale/held."""
+        reason = getattr(self, "_live_depth_unhealthy_reason", None)
+        if reason:
+            return reason
+        session = getattr(self, "_live_depth_session", None)
+        checker = getattr(session, "entry_block_reason", None)
+        if callable(checker):
+            try:
+                if strategy_name is not None:
+                    try:
+                        return checker(now_ms, strategy_name=strategy_name)
+                    except TypeError:
+                        pass
+                return checker(now_ms)
+            except Exception:
+                return "depth_status_unavailable"
+        return None
 
     def _release_depth_holds(self) -> None:
         holds = getattr(self, "_on_change_depth_holds", None)
@@ -2335,21 +3496,41 @@ class YAMLSignalStrategy(Strategy):
                 # is not evaluated; its non-depth changes stay pending until the
                 # book is valid again.
                 pending.update(held_blocked)
+            depth_reason = self.live_depth_block_reason(now_ms)
+            if depth_reason is not None:
+                pending.update(target)
+                pending.update(held_blocked)
+                self._record_entry_eval_blocked(depth_reason, now_ms)
+                return
             if price is None:
                 pending.update(target)
+                self._record_entry_eval_blocked("missing_price", now_ms)
                 return
-            if not self._intrabar_entry_guards_allow(now_ms, ts_event, price):
+            guard = self._intrabar_entry_guards_reason(now_ms, ts_event, price)
+            if guard is not None:
                 pending.update(target)
+                self._record_entry_eval_blocked(guard, now_ms)
                 return
             if not target:
+                if held_blocked:
+                    self._record_entry_eval_blocked(
+                        self.live_depth_block_reason(now_ms) or "depth_hold", now_ms,
+                    )
                 return
             self._evaluate_on_change_target(target, now_ms, price)
             return
         if not pending:
             return
-        if price is None:
+        depth_reason = self.live_depth_block_reason(now_ms)
+        if depth_reason is not None:
+            self._record_entry_eval_blocked(depth_reason, now_ms)
             return
-        if not self._intrabar_entry_guards_allow(now_ms, ts_event, price):
+        if price is None:
+            self._record_entry_eval_blocked("missing_price", now_ms)
+            return
+        guard = self._intrabar_entry_guards_reason(now_ms, ts_event, price)
+        if guard is not None:
+            self._record_entry_eval_blocked(guard, now_ms)
             return
         strategy_keys = self._on_change_strategy_watched_keys_map()
         held_keys = set(holds.keys())
@@ -2362,12 +3543,16 @@ class YAMLSignalStrategy(Strategy):
             emitted = getattr(self, "_on_change_refusal_emitted", None)
             if emitted is not None:
                 emitted.clear()
+            self._record_entry_eval_blocked("disabled", now_ms)
             return
         target = frozenset(
             name for name in pending_enabled
             if not (held_keys & strategy_keys.get(name, frozenset()))
         )
         if not target:
+            self._record_entry_eval_blocked(
+                self.live_depth_block_reason(now_ms) or "depth_hold", now_ms,
+            )
             return
         self._evaluate_on_change_target(target, now_ms, price)
 
@@ -2416,13 +3601,47 @@ class YAMLSignalStrategy(Strategy):
     def evaluation_result_metadata(self) -> dict[str, object]:
         cfg = self._evaluation_config()
         if cfg.is_interval:
-            return {
+            metadata = {
                 "evaluation_mode": "interval",
-                "evaluation_interval_seconds": int(cfg.interval_seconds),
+                "evaluation_interval_seconds": cfg.interval_seconds,
+                "evaluation_l2_update_ms": cfg.effective_l2_update_ms,
             }
-        if cfg.is_on_change:
-            return {"evaluation_mode": "on_change"}
-        return {}
+        elif cfg.is_on_change:
+            metadata = {
+                "evaluation_mode": "on_change",
+                "evaluation_l2_update_ms": cfg.effective_l2_update_ms,
+            }
+        else:
+            metadata = {}
+        metadata.update(self._entry_eval_guard_metadata())
+        metadata.update(self._entry_refusal_metadata())
+        view = getattr(self, "_raw_l2_book_view_metadata", None)
+        if view:
+            metadata["raw_l2_book_view"] = dict(view)
+        return metadata
+
+    def entry_execution_result_metadata(self) -> dict[str, object]:
+        """Metrics for taker LIMIT FOK/IOC entries; empty for every other run."""
+        strategies = getattr(self, "_strategies", {}) or {}
+        tif = [
+            strategy for _, strategy in sorted(strategies.items())
+            if getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+        ]
+        if not tif:
+            return {}
+        execution = tif[0].execution
+        stats = getattr(self, "_limit_tif_entry_stats", None) or LimitTifEntryStats()
+        return {
+            "entry_order": execution.entry_order,
+            "max_slippage_bps": float(execution.max_slippage_bps),
+            "liquidity_assumption": "full_order_at_touch",
+            "entries_killed": int(stats.killed),
+            "limit_tif_entry": {
+                "submitted": int(stats.submitted),
+                "filled": int(stats.filled),
+                "killed": int(stats.killed),
+            },
+        }
 
     def set_signal_start_ms(self, ts_ms: int | None) -> None:
         """Set the holdout boundary; the bar closing at it is pre-roll."""
@@ -2443,6 +3662,8 @@ class YAMLSignalStrategy(Strategy):
         the bar close for this period. The registry state here is identical to
         master's state at ts_last of the completed 5-min segment.
         """
+        if getattr(self, "_stopped", False):
+            return
         now_ms: float = bar.ts_event // 1_000_000
 
         if bar.bar_type == self._bar_type_5m:
@@ -2456,6 +3677,15 @@ class YAMLSignalStrategy(Strategy):
             if price is None or not isinstance(price, (int, float)) or price <= 0:
                 # ohlcv_close not yet available (should not happen after first bar,
                 # but guard defensively — mirrors master's startup behavior).
+                try:
+                    _bar_close_mode = (
+                        getattr(self._evaluation_config(), "mode", "bar_close")
+                        == "bar_close"
+                    )
+                except Exception:
+                    _bar_close_mode = True
+                if _bar_close_mode:
+                    self._record_entry_eval_blocked("missing_price", now_ms)
                 return
             self._last_eval_ms = now_ms
             # Track last bar close for deterministic END_OF_DATA synthetic close.
@@ -2659,16 +3889,17 @@ class YAMLSignalStrategy(Strategy):
 
             signal_start = getattr(self, "_signal_start_ms", None)
             signal_end = getattr(self, "_signal_end_ms", None)
-            if (
-                self._evaluation_config().mode == "bar_close"
-                and not self._liq_halt_fired_this_bar
-                and (signal_start is None or bar.ts_event > signal_start * 1_000_000)
-                and (signal_end is None or bar.ts_event < signal_end * 1_000_000)
-            ):
-                self._evaluate(now_ms)
-            # else: interval/on_change modes evaluate from on_trade_tick; or
-            # Post-Halt Order Suppression / signal window blocks new-entry
-            # evaluation.
+            if self._evaluation_config().mode == "bar_close":
+                if self._liq_halt_fired_this_bar:
+                    self._record_entry_eval_blocked("liquidation_halt", now_ms)
+                elif (
+                    (signal_start is None or bar.ts_event > signal_start * 1_000_000)
+                    and (signal_end is None or bar.ts_event < signal_end * 1_000_000)
+                ):
+                    self._evaluate(now_ms)
+                else:
+                    self._record_entry_eval_blocked("signal_window", now_ms)
+            # else: interval/on_change modes evaluate from on_trade_tick.
 
         elif bar.bar_type == self._bar_type_4h:
             self._update_context(now_ms)
@@ -2719,6 +3950,12 @@ class YAMLSignalStrategy(Strategy):
             if pending is not None:
                 pending.update(names)
 
+        depth_reason = self.live_depth_block_reason(now_ms)
+        if depth_reason is not None:
+            _mark_blocked(remaining_target)
+            self._record_entry_eval_blocked(depth_reason, now_ms)
+            return
+
         # FR-POS-1: position gate — no new signals while position is open OR a
         # native exit is in-flight.  Mode-agnostic: the same two conditions
         # gate backtest and paper/live identically.  In backtest, the
@@ -2732,6 +3969,7 @@ class YAMLSignalStrategy(Strategy):
         if not position_gate_blocked and getattr(self, "_limit_entry", None) is None:
             if self._maker_drain_issue(log_block=True) is not None:
                 _mark_blocked(remaining_target)
+                self._record_entry_eval_blocked("maker_drain", now_ms)
                 return
         if position_gate_blocked and getattr(self, "_limit_entry", None) is None:
             if self._current_position is None and self._pending_native_exit is not None:
@@ -2739,6 +3977,7 @@ class YAMLSignalStrategy(Strategy):
                     "_evaluate blocked: native exit in-flight (_pending_native_exit set)"
                 )
             _mark_blocked(remaining_target)
+            self._record_entry_eval_blocked("position_gate", now_ms)
             return
 
         # Price from registry (FR — PRICE SOURCE rule), or the triggering trade
@@ -2749,6 +3988,7 @@ class YAMLSignalStrategy(Strategy):
             price = float(price_override)
         if not price or price <= 0:
             _mark_blocked(remaining_target)
+            self._record_entry_eval_blocked("missing_price", now_ms)
             return
 
         # Context validity check (replica engine.py:362-367)
@@ -2759,6 +3999,8 @@ class YAMLSignalStrategy(Strategy):
             self._update_context(now_ms)
 
         # CAPA 2: per-strategy triggers
+        evaluated_any = False
+        blocked_guard: Optional[str] = None
         for name, strategy in self._strategies.items():
             if on_change_target is not None and name not in on_change_target:
                 continue
@@ -2773,28 +4015,56 @@ class YAMLSignalStrategy(Strategy):
             )
             resting = getattr(self, "_limit_entry", None) is not None
             if not resting and (in_loop_blocked or self._maker_drain_issue(log_block=True) is not None):
+                if blocked_guard is None:
+                    blocked_guard = "position_gate" if in_loop_blocked else "maker_drain"
                 _mark_blocked([name, *remaining_target])
                 break
             if not strategy.enabled:
                 if pending is not None:
                     pending.discard(name)
                     self._clear_on_change_refusal_state(name)
+                if blocked_guard is None:
+                    blocked_guard = "disabled"
                 continue
             if not resting:
+                _conditions_met = getattr(
+                    self._trigger_evaluator, "entry_conditions_met", None,
+                )
                 if not self._check_cooldown(name, strategy.cooldown_seconds, now_ms):
+                    if blocked_guard is None:
+                        blocked_guard = "cooldown"
+                    # B3-006: only a met entry decision is a refused entry;
+                    # a HOLD inside cooldown adds no refusal counter.
+                    if not callable(_conditions_met) or _conditions_met(
+                        strategy, self._context, now_ms
+                    ):
+                        _refusal_should_emit(self, name, "cooldown")
                     _mark_blocked([name])
                     continue
                 if not self._check_daily_limit(name, strategy.max_daily_trades):
+                    if blocked_guard is None:
+                        blocked_guard = "daily_limit"
+                    if not callable(_conditions_met) or _conditions_met(
+                        strategy, self._context, now_ms
+                    ):
+                        _refusal_should_emit(self, name, "daily_limit")
                     _mark_blocked([name])
                     continue
 
             try:
-                evaluation = self._trigger_evaluator.evaluate_strategy(
-                    strategy, self._context, now_ms
-                )
+                if getattr(self._evaluation_config(), "is_intrabar", False):
+                    with _quiet_intrabar_hold_logs():
+                        evaluation = self._trigger_evaluator.evaluate_strategy(
+                            strategy, self._context, now_ms
+                        )
+                else:
+                    evaluation = self._trigger_evaluator.evaluate_strategy(
+                        strategy, self._context, now_ms
+                    )
             except BacktestInvalidStrategyError:
                 # Propagate — caller (BacktestEngine) should abort this strategy.
                 raise
+            evaluated_any = True
 
             if price_override is not None:
                 self._apply_interval_evaluation_price(strategy, evaluation, price)
@@ -2804,6 +4074,8 @@ class YAMLSignalStrategy(Strategy):
             if not macro_entry_decision_allows_entry(getattr(
                 evaluation, "macro_entry_decision", MacroEntryDecision.ENFORCED_ALLOWED
             )):
+                if evaluation.signal in ("LONG", "SHORT"):
+                    _refusal_should_emit(self, name, "macro_entry_blocked")
                 _mark_blocked([name])
                 continue
 
@@ -2837,6 +4109,7 @@ class YAMLSignalStrategy(Strategy):
                         emit_a3_warning = name not in _A3_NAKED_SL_WARNED
                         if emit_a3_warning:
                             _A3_NAKED_SL_WARNED.add(name)
+                        self._record_entry_refusal("a3_naked_sl")
                     if emit_a3_warning:
                         logger.warning(
                             "[%s] entry signal=%s DOWNGRADED to HOLD — stop_loss_price is "
@@ -2991,6 +4264,12 @@ class YAMLSignalStrategy(Strategy):
                     else:
                         self._pending_entry_refund = None
                     self._record_consumed_signal(name, sig, now_ms)
+        if evaluated_any:
+            self._record_entry_eval_allowed()
+        else:
+            self._record_entry_eval_blocked(
+                blocked_guard or "no_evaluable_strategy", now_ms,
+            )
 
     def _apply_interval_evaluation_price(
         self, strategy: SignalStrategy, evaluation: EvaluationResult, price: float
@@ -3421,14 +4700,23 @@ class YAMLSignalStrategy(Strategy):
             return False
 
         side = OrderSide.BUY if sig.type == SignalType.LONG else OrderSide.SELL
+        if getattr(self, "_in_intrabar_trade_evaluation", False):
+            intrabar_decision_ts_ns = int(getattr(self, "_last_trade_ts_ns", 0) or 0)
+        elif getattr(self, "_in_snapshot_evaluation", False):
+            intrabar_decision_ts_ns = int(getattr(self, "_last_snapshot_ts_ns", 0) or 0)
+        else:
+            intrabar_decision_ts_ns = 0
         self._pending_native_entry = {
             "strategy_name": sig.strategy_name,
             "signal_type": sig.type.value if hasattr(sig.type, "value") else str(sig.type),
             "intended_price": price,
             "intended_time": now_ms,
+            "submit_time": now_ms,
+            "submit_price": float(price),
             "convergence_score": sig.convergence_score,
             "market_mode": sig.market_mode,
             "macro_entry_decision": sig.macro_entry_decision,
+            "intrabar_decision_ts_ns": intrabar_decision_ts_ns,
         }
         if YAMLSignalStrategy._s37_active(self):
             self._pending_native_entry["native_entry_flow"] = True
@@ -3585,6 +4873,10 @@ class YAMLSignalStrategy(Strategy):
                 )),
                 current_equity=self._native_current_equity,
             ):
+                _refusal_should_emit(
+                    self, sig.strategy_name,
+                    getattr(gate, "last_block_reason", None) or "execution_gate",
+                )
                 # Release position locks so future entries can proceed
                 self._current_position = None
                 self._pending_native_entry = None
@@ -3602,31 +4894,105 @@ class YAMLSignalStrategy(Strategy):
             execution, exit_config, market_modes = limit_plan
             return self._submit_limit_entry(sig, side, qty, limit_px, execution.entry_timeout_seconds,
                                             exit_config, market_modes)
+        strategy = (getattr(self, "_strategies", {}) or {}).get(sig.strategy_name)
+        tif_execution = getattr(strategy, "execution", None)
+        if getattr(tif_execution, "uses_limit_tif_entry", False):
+            instrument = self._resolve_instrument()
+            if instrument is None:
+                self._rollback_tentative_native_entry()
+                return False
+            buy = side == OrderSide.BUY
+            rounded = worst_entry_price(
+                price,
+                float(tif_execution.max_slippage_bps),
+                instrument.price_increment.as_decimal(),
+                buy=buy,
+            )
+            if (
+                not rounded.is_finite() or rounded <= 0
+                or (instrument.min_price is not None and rounded < instrument.min_price.as_decimal())
+                or (instrument.max_price is not None and rounded > instrument.max_price.as_decimal())
+            ):
+                if _refusal_should_emit(
+                    self, sig.strategy_name, "limit_tif_invalid_price"
+                ):
+                    logger.warning(
+                        "[%s] %s entry rejected: tick-rounded worst price %s is outside "
+                        "the instrument price range",
+                        sig.strategy_name,
+                        tif_execution.entry_order,
+                        rounded,
+                    )
+                self._rollback_tentative_native_entry()
+                return False
+            limit_price = instrument.make_price(rounded)
+            self._pending_native_entry.update({
+                "entry_order": tif_execution.entry_order,
+                "max_slippage_bps": float(tif_execution.max_slippage_bps),
+                "limit_tif": True,
+                "limit_price": float(limit_price),
+            })
+            if self._live_intrabar_book_ready(intrabar_decision_ts_ns):
+                # Live intrabar: the venue has a real quote book at least as
+                # fresh as this decision trade. Submit now (no later-event wait).
+                return self._submit_native_limit_tif_entry(
+                    sig, side, qty, limit_price, tif_execution.entry_order,
+                )
+            # Submit on the next paired quote tick (never on the deciding trade,
+            # and not from the trade callback where Nautilus matches a taker LIMIT
+            # against the previous trade size instead of the quote).
+            self._deferred_native_entry = {
+                "sig": sig, "side": side, "qty": qty,
+                "limit_price": limit_price,
+                "entry_order": tif_execution.entry_order,
+            }
+            self._native_entry_submit_outcome = "deferred"
+            return True
 
-        if getattr(self, "_in_snapshot_evaluation", False) or getattr(
+        if (getattr(self, "_in_snapshot_evaluation", False) or getattr(
             self, "_in_intrabar_trade_evaluation", False
-        ):
+        )) and not self._live_intrabar_book_ready(intrabar_decision_ts_ns):
             # S20/S24: a MARKET entry evaluated on a snapshot or on an intrabar
             # trade must fill on a later trade, never against the trade/tape
-            # that produced the decision. Defer the venue submission to the
-            # next trade tick; validations above ran at decision time. The
-            # evaluation consumes its signal/change as accepted and the flush
-            # refunds them if the deferred submission is refused.
+            # that produced the decision. Live intrabar bypasses this only when
+            # the real quote book is not older than the decision trade (T5b).
+            # The evaluation consumes its signal/change as accepted and the
+            # flush refunds them if the deferred submission is refused.
             self._deferred_native_entry = {"sig": sig, "side": side, "qty": qty}
             self._native_entry_submit_outcome = "deferred"
             return True
         return self._submit_native_market_entry(sig, side, qty)
 
+    def _live_intrabar_book_ready(self, decision_ts_ns: int) -> bool:
+        """True when live intrabar can submit at decision without a stale book."""
+        cfg = getattr(self, "_config", None)
+        if not getattr(cfg, "live_mode", False):
+            return False
+        if not self._is_intrabar_mode():
+            return False
+        decision_ts = int(decision_ts_ns or 0)
+        quote_ts = int(getattr(self, "_last_quote_ts_ns", 0) or 0)
+        if decision_ts <= 0 or quote_ts <= 0:
+            return False
+        if quote_ts < decision_ts:
+            return False
+        return (quote_ts - decision_ts) <= _LIVE_ENTRY_MAX_BOOK_LEAD_NS
+
     def _flush_deferred_native_entry(
-        self, now_ms: float, ts_event: int, price: float,
+        self, now_ms: float, ts_event: int, price: float, *, quotes_event: bool = False,
     ) -> None:
+        if getattr(self, "_stopped", False):
+            self._deferred_native_entry = None
+            return
         deferred = getattr(self, "_deferred_native_entry", None)
         if deferred is None:
             return
-        self._deferred_native_entry = None
+        self._release_depth_holds()
         sig = deferred["sig"]
 
-        def _refuse() -> None:
+        def _refuse(reason: Optional[str] = None) -> None:
+            if reason is not None:
+                _refusal_should_emit(self, sig.strategy_name, reason)
             outcome = getattr(self, "_native_entry_submit_outcome", None)
             self._rollback_tentative_native_entry()
             self._refund_tentative_entry_counters()
@@ -3637,11 +5003,46 @@ class YAMLSignalStrategy(Strategy):
                 if pending is not None:
                     pending.add(sig.strategy_name)
 
+        is_limit_tif = deferred.get("entry_order") in ("limit_fok", "limit_ioc")
+        # Replay: LIMIT FOK/IOC entries are submitted on the quote tick (the
+        # paired quote before the later trade); market entries keep their
+        # trade-tick flush. Live has no paired quote: a FOK/IOC entry may also
+        # flush on the next trade so it never waits forever for a quote that
+        # does not arrive, and a live intrabar deferred market entry may flush
+        # on the fresh quote that confirms the book. Never consume the pending
+        # record on a wrong event.
+        live_mode = bool(getattr(self._config, "live_mode", False))
+        if quotes_event != is_limit_tif:
+            if not (
+                (live_mode and is_limit_tif and not quotes_event)
+                or (live_mode and self._is_intrabar_mode() and quotes_event and not is_limit_tif)
+            ):
+                return
+        pending_meta = getattr(self, "_pending_native_entry", None)
+        decision_ts = (
+            int(pending_meta.get("intrabar_decision_ts_ns", 0) or 0)
+            if isinstance(pending_meta, dict) else 0
+        )
+        if live_mode and self._is_intrabar_mode() and decision_ts:
+            now_ts = int(ts_event or 0)
+            quote_ts = int(getattr(self, "_last_quote_ts_ns", 0) or 0)
+            if now_ts and (now_ts - decision_ts) > _LIVE_ENTRY_MAX_BOOK_LEAD_NS:
+                # Stale decision burst: consume and refuse, never act late.
+                self._deferred_native_entry = None
+                _refuse("stale_decision_burst")
+                return
+            if quote_ts > 0 and quote_ts < decision_ts:
+                # The known venue book is older than the decision trade; keep
+                # the entry pending for the next event (never fill on it).
+                return
+        self._deferred_native_entry = None
+
+        guard_reason = self._intrabar_entry_guards_reason(now_ms, ts_event, price)
         if (
             getattr(self, "_pending_native_exit", None) is not None
-            or not self._intrabar_entry_guards_allow(now_ms, ts_event, price)
+            or guard_reason is not None
         ):
-            _refuse()
+            _refuse(guard_reason if guard_reason is not None else "position_gate")
             return
         if getattr(self._evaluation_config(), "is_on_change", False):
             holds = getattr(self, "_on_change_depth_holds", None) or {}
@@ -3650,20 +5051,152 @@ class YAMLSignalStrategy(Strategy):
                     sig.strategy_name, frozenset(),
                 )
                 if watched & set(holds):
-                    _refuse()
+                    _refuse("depth_hold")
                     return
+        # Live gate re-check at send time: the execution gate (kill switch /
+        # daily loss / caps) may have changed between the decision event and
+        # this deferred send. Gate is None in backtest, so replay is unchanged.
+        gate = getattr(self._config, "execution_gate", None)
+        pending_meta = getattr(self, "_pending_native_entry", None)
+        if gate is not None:
+            qty_meta = None
+            if isinstance(pending_meta, dict):
+                qty_meta = pending_meta.get("intended_quantity")
+            if qty_meta is None:
+                qty_meta = 0.0
+            try:
+                qty_meta = float(qty_meta)
+            except (TypeError, ValueError):
+                qty_meta = 0.0
+            gate_price = float(
+                (pending_meta or {}).get("limit_price", price)
+                if isinstance(pending_meta, dict) else price
+            )
+            notional = qty_meta * gate_price
+            leverage = int(getattr(
+                self._config.backtest_config
+                or type("_", (), {"leverage": 5})(),
+                "leverage", 5,
+            ))
+            if not gate.allow_entry(
+                symbol=INSTRUMENT_ID_STR,
+                notional_usdt=notional,
+                leverage=leverage,
+                current_equity=self._native_current_equity,
+            ):
+                _refuse(getattr(gate, "last_block_reason", None) or "execution_gate")
+                return
         if not self._claim_deferred_entry_daily_slot(sig, now_ms):
-            _refuse()
+            _refuse("daily_limit")
             return
-        if self._submit_native_market_entry(
-            sig, deferred["side"], deferred["qty"],
-        ):
+        if isinstance(pending_meta, dict):
+            pending_meta["submit_time"] = now_ms
+            pending_meta["submit_price"] = float(price)
+        if is_limit_tif:
+            submitted = self._submit_native_limit_tif_entry(
+                sig, deferred["side"], deferred["qty"],
+                deferred["limit_price"], deferred["entry_order"],
+            )
+        else:
+            submitted = self._submit_native_market_entry(
+                sig, deferred["side"], deferred["qty"],
+            )
+        if submitted:
             logger.info(
                 "[%s] native entry submitted signal=%s price=%.2f ts=%d",
                 sig.strategy_name, sig.type.value, float(sig.price), now_ms,
             )
             return
         _refuse()
+
+    def on_quote_tick(self, tick: Any) -> None:
+        """Live intrabar quote actions + deferred entry flush."""
+        if getattr(self, "_stopped", False):
+            return
+        ts_event = int(tick.ts_event)
+        now_ms = ts_event // 1_000_000
+        live_mode = bool(getattr(self._config, "live_mode", False))
+        intrabar_live = live_mode and self._is_intrabar_mode()
+        if intrabar_live:
+            self._last_quote_ts_ns = max(
+                int(getattr(self, "_last_quote_ts_ns", 0) or 0), ts_event,
+            )
+        # A quote that preceded the last processed trade is stale for live
+        # decisions: never use it to submit an entry or retry protection.
+        stale_quote = (
+            intrabar_live
+            and getattr(self, "_last_trade_ts_ns", 0)
+            and ts_event < int(getattr(self, "_last_trade_ts_ns", 0))
+        )
+        if live_mode and not stale_quote:
+            last_price = getattr(self, "_last_trade_price", None)
+            quote_price = float(last_price) if last_price is not None else (
+                float(tick.bid_price) if getattr(tick, "bid_price", None) is not None else 0.0
+            )
+            self._retry_pending_exit_dispatch(now_ms, quote_price)
+            self._service_live_close_retry(now_ms)
+        if intrabar_live and not stale_quote:
+            last_price = getattr(self, "_last_trade_price", None)
+            flush_price = float(last_price) if last_price is not None else (
+                float(tick.bid_price) if getattr(tick, "bid_price", None) is not None else 0.0
+            )
+            # A scheduled stop close was decided from processed trades; send it
+            # on this next possible event rather than waiting for another trade.
+            self._flush_pending_intrabar_stop_exit(now_ms, ts_event, flush_price)
+            self._retry_pending_intrabar_protection_live(now_ms)
+        deferred = getattr(self, "_deferred_native_entry", None)
+        if deferred is None:
+            return
+        is_limit_tif = deferred.get("entry_order") in ("limit_fok", "limit_ioc")
+        if not is_limit_tif and not (live_mode and self._is_intrabar_mode()):
+            return
+        if stale_quote:
+            return
+        price = float(tick.bid_price) if getattr(tick, "bid_price", None) is not None else 0.0
+        self._flush_deferred_native_entry(
+            now_ms, ts_event, price, quotes_event=True,
+        )
+
+    def _retry_pending_intrabar_protection_live(self, now_ms: float) -> None:
+        """Retry a waiting intrabar stop on a fresh quote (live only).
+
+        The stop-passed decision uses only processed trade prices, never the
+        quote; a fresh quote merely lets the venue accept the pending stop so
+        the position does not stay unprotected waiting for another trade.
+        """
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            self._owner_call(
+                "_retry_pending_intrabar_protection_live", "service",
+                now_ms=float(now_ms), price=owner.safe_last_price_fallback(),
+                source="quote",
+            )
+            return
+        pending = getattr(self, "_pending_intrabar_protection", None)
+        if not isinstance(pending, dict):
+            self._service_intrabar_stop_replacement_retry(now_ms)
+            return
+        if pending.get("stage", "waiting") != "waiting":
+            return
+        if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
+            return
+        pos = self._current_position
+        if pos is None or getattr(self, "_native_open_trade", None) is None:
+            self._pending_intrabar_protection = None
+            return
+        sl = getattr(pos, "current_sl", None)
+        direction = getattr(pos, "direction", None)
+        price = getattr(self, "_last_trade_price", None)
+        if price is None:
+            price = self._native_float((pending.get("fill") or {}).get("price"))
+        if sl and price is not None and self._intrabar_stop_passed(direction, sl, float(price)):
+            self._schedule_intrabar_stop_exit(sl, int(now_ms * 1_000_000))
+            return
+        if _live_intrabar_active(self):
+            retry_at = getattr(self, "_intrabar_stop_retry_at_ms", None)
+            if retry_at is not None and float(now_ms) < float(retry_at):
+                return
+        self._submit_intrabar_protection_now(pending, now_ms=now_ms)
 
     def _claim_deferred_entry_daily_slot(self, sig: Signal, now_ms: float) -> bool:
         """Count a deferred intrabar entry in the UTC day in which it is sent.
@@ -3790,6 +5323,76 @@ class YAMLSignalStrategy(Strategy):
             # call again defensively in case the callback path was skipped
             # (e.g. a harness that drives status without dispatching events).
             self._rollback_tentative_native_entry()
+            return False
+        return True
+
+    def _note_limit_tif_entry_killed(self, pending: Any) -> bool:
+        """Count one unfilled limit_fok/limit_ioc entry killed by the venue once."""
+        if not isinstance(pending, dict) or not pending.get("limit_tif"):
+            return False
+        if pending.get("_killed_counted"):
+            return False
+        pending["_killed_counted"] = True
+        self._limit_tif_entry_stats.killed += 1
+        return True
+
+    def _submit_native_limit_tif_entry(
+        self, sig: Signal, side: Any, qty: Any, limit_price: Any, entry_order: str,
+    ) -> bool:
+        """Submit a taker LIMIT FOK/IOC entry (post_only=False) on the quote tick."""
+        from nautilus_trader.model.enums import OrderStatus, TimeInForce
+
+        tif = TimeInForce.FOK if entry_order == "limit_fok" else TimeInForce.IOC
+        pending = self._pending_native_entry
+        try:
+            order = self.order_factory.limit(
+                instrument_id=self._instrument_id,
+                order_side=side,
+                quantity=qty,
+                price=limit_price,
+                post_only=False,
+                time_in_force=tif,
+                tags=["RTB-LEG:entry"],
+            )
+            self._record_submitted_client_order_id(order)
+            self._record_fresh_order_role(order, "entry")
+            self._limit_tif_entry_stats.submitted += 1
+            if YAMLSignalStrategy._s37_active(self) and self._pending_native_entry is not None:
+                _cid_pre = _order_cid_text(getattr(order, "client_order_id", None))
+                if _cid_pre is not None:
+                    self._pending_native_entry["client_order_id"] = _cid_pre
+            self.submit_order(order)
+            self._native_entry_submit_outcome = "submitted"
+        except Exception as exc:
+            if _refusal_should_emit(self, sig.strategy_name, "native_submit_failed"):
+                logger.warning(
+                    "[native][%s] %s entry submit failed (%s: %s); rolling back tentative state",
+                    sig.strategy_name, entry_order, type(exc).__name__, exc,
+                )
+            self._rollback_tentative_native_entry()
+            return False
+
+        _entry_cid = getattr(order, "client_order_id", None)
+        if _entry_cid is not None and self._pending_native_entry is not None:
+            if hasattr(_entry_cid, "value"):
+                _entry_cid = _entry_cid.value
+            self._pending_native_entry["client_order_id"] = str(_entry_cid)
+
+        status = getattr(order, "status", None)
+        if status in (
+            OrderStatus.DENIED,
+            OrderStatus.REJECTED,
+            OrderStatus.CANCELED,
+            OrderStatus.EXPIRED,
+        ):
+            filled_qty = self._native_float(getattr(order, "filled_qty", 0.0))
+            if filled_qty > 0.0:
+                # IOC partial/full fill followed by cancellation of the unfilled
+                # remainder: the confirmed fill owns the position and protection.
+                return True
+            if self._pending_native_entry is pending:
+                self._note_limit_tif_entry_killed(pending)
+                self._rollback_tentative_native_entry()
             return False
         return True
 
@@ -3984,18 +5587,38 @@ class YAMLSignalStrategy(Strategy):
         cid = event.client_order_id
         if entry is not None and entry.cancel_requested and entry.order.client_order_id == cid:
             self._cancel_limit_entry()
+        if _live_intrabar_active(self):
+            res = self._owner_call(
+                "on_order_accepted", "on_order_accepted_event", cid, event,
+            )
+            if res is YAMLSignalStrategy._OWNER_FAULT or res:
+                return
+        if YAMLSignalStrategy._handle_intrabar_stop_replacement_accepted(self, cid):
+            return
+        if YAMLSignalStrategy._cancel_late_orphan_intrabar_stop(self, cid):
+            return
         self._apply_pending_protective_resize(cid)
         self._arm_intrabar_take_profits_after_stop_accepted(cid)
 
     def _arm_intrabar_take_profits_after_stop_accepted(self, cid) -> None:
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "_arm_intrabar_take_profits_after_stop_accepted",
+                "on_stop_accepted", cid,
+            )
+            return
         if not self._is_intrabar_mode():
             return
         if cid is None or cid != getattr(self, "_bracket_sl_id", None):
             return
+        YAMLSignalStrategy._intrabar_stop_retry_reset(self)
         pending = getattr(self, "_pending_intrabar_protection", None)
+        protection = self._intrabar_protection_classification()
+        # Only a dispatched close (or a scheduled stop close) is close-pending.
+        # A resting target bracket_fill covers nothing, filled in part or not.
         close_pending = (
-            getattr(self, "_pending_intrabar_stop_exit", None) is not None
-            or getattr(self, "_pending_native_exit", None) is not None
+            protection["stop_close_scheduled"]
+            or protection["close_in_flight_qty"] > 1e-12
         )
         if pending is None:
             if close_pending or self._current_position is None:
@@ -4005,6 +5628,17 @@ class YAMLSignalStrategy(Strategy):
             return
         if pending.get("stage") != "stop_submitted":
             return
+        open_qty = self._intrabar_protection_open_qty(
+            getattr(self, "_native_open_trade", None)
+        )
+        if open_qty > 0.0:
+            pending["intended_qty"] = open_qty
+        elif pending.get("intended_qty") is None or self._native_float(
+            pending.get("intended_qty")
+        ) <= 0.0:
+            pending["intended_qty"] = self._native_float(
+                (self._native_open_trade or {}).get("opening_quantity")
+            )
         self._pending_intrabar_protection = None
         if close_pending:
             self._cancel_bracket_orders()
@@ -4336,6 +5970,10 @@ class YAMLSignalStrategy(Strategy):
         remaining protective orders and close the remainder (reduce-only market);
         on an already-flat venue the close is a no-op. Backtest is unchanged.
         """
+        if _live_intrabar_active(self):
+            return self._owner_bool(
+                "_live_partial_bracket_stop", "on_stop_partial_bracket",
+            )
         pending = self._pending_native_exit or {}
         if not (self._config.live_mode and getattr(self, "_native_bracket_exits", False)
                 and pending.get("source") == "bracket_fill"):
@@ -4414,29 +6052,468 @@ class YAMLSignalStrategy(Strategy):
         order = self.cache.order(cid)
         if order is None or order.is_closed:
             return False
+        if _live_intrabar_active(self):
+            tags = getattr(order, "tags", None) or ()
+            if "RTB-LEG:stop_loss" in tags:
+                self._owner_call(
+                    "_grow_protective_leg", "_ensure_stop_cover",
+                    self._protection_owner()._now_ms(None),
+                    resize_to_open=True,
+                )
+                return True
+            if any("take_profit" in str(t) for t in tags):
+                self._protection_owner().apply_target_total(order, leaves_qty)
+                return True
+        if YAMLSignalStrategy._intrabar_stop_order_is_executing(self, order):
+            # Executing stops are never cancelled, modified or replaced. Their
+            # leaves stay as cover; any open quantity beyond them is covered by
+            # a separate stop (see `_submit_protective_orders`).
+            return True
         total_qty = (self._safe_native_quantity(float(order.filled_qty) + float(leaves_qty))
                      if leaves_qty else order.filled_qty)
         if total_qty is not None:
             self._set_protective_leg_total(order, total_qty)
         return True
 
+    def _intrabar_stop_ids(self) -> set[str]:
+        ids = getattr(self, "_intrabar_stop_order_ids", None)
+        if not isinstance(ids, set):
+            ids = set()
+            self._intrabar_stop_order_ids = ids
+        return ids
+
+    def _is_intrabar_stop_cid(self, cid) -> bool:
+        if cid is None:
+            return False
+        text = str(cid)
+        if text == str(getattr(self, "_bracket_sl_id", None)):
+            return True
+        return text in YAMLSignalStrategy._intrabar_stop_ids(self)
+
+    def _intrabar_live_stop_replace_active(self) -> bool:
+        try:
+            return bool(
+                self._is_intrabar_mode() and self._live_native_brackets_active()
+            )
+        except Exception:
+            return False
+
+    def _cached_order(self, cid):
+        if cid is None:
+            return None
+        try:
+            return self.cache.order(ClientOrderId(str(cid)))
+        except Exception:
+            return None
+
     def _set_protective_leg_total(self, order, total_qty) -> None:
+        from nautilus_trader.model.enums import OrderType
+
+        if _live_intrabar_active(self):
+            tags = getattr(order, "tags", None) or ()
+            if "RTB-LEG:stop_loss" in tags:
+                self._owner_call(
+                    "_set_protective_leg_total", "request_stop_resize",
+                    order, total_qty,
+                )
+                return
+            if any("take_profit" in str(t) for t in tags):
+                self._protection_owner().apply_target_total(order, total_qty)
+                return
+        if YAMLSignalStrategy._intrabar_stop_order_is_executing(self, order):
+            # Never cancel/modify/replace a stop that has triggered or begun to
+            # fill, even when its old total now exceeds the open quantity.
+            return
         if order.venue_order_id is None or order.is_pending_update or order.is_pending_cancel:
             # Persist the total at sizing time. Any fill before the command is
             # acknowledged consumes this allocation; it must not increase it.
             self._limit_pending_bracket_totals[order.client_order_id] = total_qty
-        elif total_qty <= order.filled_qty:
-            self._cancel_routine_bracket_order(order)
-        elif total_qty != order.quantity:
-            from nautilus_trader.model.enums import OrderType
-
+            return
+        try:
+            if float(total_qty) <= float(order.filled_qty):
+                self._cancel_routine_bracket_order(order)
+                return
+            same_total = abs(float(total_qty) - float(order.quantity)) <= 1e-9
+        except (TypeError, ValueError):
+            same_total = total_qty == order.quantity
+        if not same_total:
             if (order.order_type == OrderType.STOP_MARKET
-                    and getattr(self._config, "maker_stop_requires_replace", False)):
+                    and YAMLSignalStrategy._intrabar_live_stop_replace_active(self)):
+                YAMLSignalStrategy._replace_intrabar_stop(self, order, total_qty)
+            elif (order.order_type == OrderType.STOP_MARKET
+                    and self._stop_resize_requires_replace()):
                 self._limit_pending_bracket_totals[order.client_order_id] = total_qty
                 if not self._cancel_routine_bracket_order(order):
                     self._recover_maker_stop_resize(order.client_order_id)
             else:
                 self.modify_order(order, quantity=total_qty)
+
+    def _replace_intrabar_stop(self, order, total_qty) -> None:
+        """S12: submit replacement first; old stop stays until it is accepted."""
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "_replace_intrabar_stop", "request_stop_resize",
+                order, total_qty,
+            )
+            return
+        if YAMLSignalStrategy._intrabar_stop_order_is_executing(self, order):
+            return
+        state = self._intrabar_protection_classification()
+        executing_other = sum(
+            item["leaves_qty"] for item in state["executing_stops"]
+            if str(item["client_order_id"]) != str(order.client_order_id)
+        )
+        needed_total = max(state["open_qty"] - executing_other, 0.0)
+        if needed_total > 0.0:
+            total_qty = min(float(total_qty), needed_total)
+        else:
+            total_qty = 0.0
+        desired = self._remaining_protective_qty(order, total_qty)
+        if total_qty <= order.filled_qty or desired is None:
+            # No remaining exposure to protect; cancel the stop cleanly.
+            pending = getattr(self, "_intrabar_stop_replacement", None)
+            if isinstance(pending, dict) and str(pending.get("old_order_id")) == str(
+                order.client_order_id
+            ):
+                pending["target_quantity"] = 0.0
+            elif not order.is_closed and not order.is_pending_cancel:
+                self._cancel_routine_bracket_order(order)
+            return
+        desired_qty = float(desired)
+        pending = getattr(self, "_intrabar_stop_replacement", None)
+        if isinstance(pending, dict):
+            # A second resize while one replacement is in flight updates the
+            # target; no third stop order is submitted in this window.
+            pending["target_quantity"] = desired_qty
+            return
+        YAMLSignalStrategy._submit_intrabar_stop_replacement(self, order, desired_qty)
+
+    def _submit_intrabar_stop_replacement(self, base_order, desired_qty: float) -> bool:
+        from nautilus_trader.model.enums import TriggerType
+
+        if _live_intrabar_active(self):
+            result = self._owner_call(
+                "_submit_intrabar_stop_replacement",
+                "_submit_replacement_stop", base_order, desired_qty,
+            )
+            return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
+        quantity = self._safe_native_quantity(float(desired_qty))
+        if quantity is None:
+            if _live_intrabar_active(self):
+                self._note_intrabar_stop_failure(
+                    self._intrabar_event_now_ms(), "stop replacement qty rounded zero",
+                )
+            return False
+        pending_record = None
+        cid = None
+        try:
+            order = self.order_factory.stop_market(
+                instrument_id=self._instrument_id,
+                order_side=base_order.side,
+                quantity=quantity,
+                trigger_price=base_order.trigger_price,
+                trigger_type=TriggerType.LAST_PRICE,
+                reduce_only=True,
+                tags=["RTB-LEG:stop_loss"],
+            )
+            self._record_fresh_order_role(order, "exit")
+            cid = str(order.client_order_id)
+            # Pre-bind BEFORE submit: a real kernel/BacktestEngine can dispatch
+            # OrderAccepted/Rejected synchronously inside submit_order().
+            YAMLSignalStrategy._intrabar_stop_ids(self).add(cid)
+            pending_record = {
+                "client_order_id": cid,
+                "target_quantity": float(quantity),
+                "old_order_id": str(base_order.client_order_id),
+            }
+            self._intrabar_stop_replacement = pending_record
+            self._intrabar_stop_queued_target = None
+            self._record_submitted_client_order_id(order)
+            if self.submit_order(order) is False:
+                raise RuntimeError("STOP_MARKET replacement dispatch refused")
+            logger.info(
+                "[native][bracket] stop replacement %s submitted for %s (old stays until accepted)",
+                cid, base_order.client_order_id,
+            )
+            return True
+        except Exception as exc:
+            # The old accepted stop remains active; never create a cancel gap.
+            if pending_record is not None and self._intrabar_stop_replacement is pending_record:
+                self._intrabar_stop_replacement = None
+            if cid is not None:
+                YAMLSignalStrategy._intrabar_stop_ids(self).discard(cid)
+            handled = False
+            if _live_intrabar_active(self):
+                handled = self._note_intrabar_stop_failure(
+                    self._intrabar_event_now_ms(),
+                    f"stop replacement submit failed ({type(exc).__name__}: {exc})",
+                )
+            if not handled:
+                logger.warning(
+                    "[native][bracket] stop replacement submit failed (old stop %s stays): %s: %s",
+                    getattr(base_order, "client_order_id", None), type(exc).__name__, exc,
+                )
+            return False
+
+    def _maybe_continue_intrabar_stop_resize(self) -> None:
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            self._owner_call(
+                "_maybe_continue_intrabar_stop_resize", "_ensure_stop_cover",
+                owner._now_ms(None), resize_to_open=True,
+            )
+            return
+        target = getattr(self, "_intrabar_stop_queued_target", None)
+        if target is None:
+            return
+        primary = getattr(self, "_bracket_sl_id", None)
+        if primary is None:
+            self._intrabar_stop_queued_target = None
+            return
+        if isinstance(getattr(self, "_intrabar_stop_replacement", None), dict):
+            return
+        for oid in list(YAMLSignalStrategy._intrabar_stop_ids(self)):
+            if oid == str(primary):
+                continue
+            other = YAMLSignalStrategy._cached_order(self, oid)
+            if other is not None and not other.is_closed:
+                return
+            YAMLSignalStrategy._intrabar_stop_ids(self).discard(oid)
+        self._intrabar_stop_queued_target = None
+        order = YAMLSignalStrategy._cached_order(self, primary)
+        if order is None or order.is_closed:
+            return
+        if abs(float(order.leaves_qty) - float(target)) <= 1e-9:
+            return
+        YAMLSignalStrategy._submit_intrabar_stop_replacement(self, order, float(target))
+
+    def _handle_intrabar_stop_replacement_accepted(self, cid) -> bool:
+        if _live_intrabar_active(self):
+            result = self._owner_call(
+                "_handle_intrabar_stop_replacement_accepted",
+                "on_stop_accepted", cid,
+            )
+            return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
+        pending = getattr(self, "_intrabar_stop_replacement", None)
+        if not isinstance(pending, dict) or str(cid) != str(pending.get("client_order_id")):
+            return False
+        self._intrabar_stop_replacement = None
+        cid_str = str(cid)
+        pos = self._current_position
+        trade = getattr(self, "_native_open_trade", None)
+        state = self._intrabar_protection_classification()
+        if (
+            pos is None or trade is None
+            or state["stop_close_scheduled"]
+            or state["dispatched_close_covers_open"]
+        ):
+            order = YAMLSignalStrategy._cached_order(self, cid_str)
+            if order is not None and not order.is_closed:
+                self._cancel_routine_bracket_order(order)
+            return True
+        new_order = YAMLSignalStrategy._cached_order(self, cid_str)
+        if new_order is None:
+            YAMLSignalStrategy._intrabar_stop_ids(self).discard(cid_str)
+            return True
+        others = [
+            oid for oid in list(YAMLSignalStrategy._intrabar_stop_ids(self))
+            if oid != cid_str
+        ]
+        self._bracket_sl_id = new_order.client_order_id
+        desired = float(pending.get("target_quantity") or 0.0)
+        new_qty = float(getattr(new_order, "leaves_qty", getattr(new_order, "quantity", 0.0)))
+        state_after = self._intrabar_protection_classification()
+        executing_other = sum(
+            item["leaves_qty"] for item in state_after["executing_stops"]
+            if str(item["client_order_id"]) != cid_str
+        )
+        need_without_new = max(
+            state_after["open_qty"]
+            - state_after["close_in_flight_qty"]
+            - executing_other,
+            0.0,
+        )
+        if need_without_new <= 1e-9:
+            # Existing (executing) cover already covers everything; the newly
+            # accepted untriggered replacement is redundant and can be canceled.
+            if not getattr(new_order, "is_pending_cancel", False):
+                self._cancel_routine_bracket_order(new_order)
+            YAMLSignalStrategy._intrabar_stop_ids(self).discard(cid_str)
+            exec_ids = [
+                item["client_order_id"] for item in state_after["executing_stops"]
+                if str(item["client_order_id"]) != cid_str
+            ]
+            if exec_ids:
+                self._bracket_sl_id = exec_ids[-1]
+            YAMLSignalStrategy._intrabar_stop_retry_reset(self)
+            return True
+        coverage_ok = (
+            state_after["uncovered_qty"] <= 1e-9
+            or new_qty + 1e-9 >= need_without_new
+        )
+        if coverage_ok:
+            YAMLSignalStrategy._intrabar_stop_retry_reset(self)
+            desired_changed = desired > 1e-12 and abs(desired - new_qty) > 1e-9
+            if desired_changed:
+                self._intrabar_stop_queued_target = desired
+            # Cancel older stops only after the new stop covers the open
+            # quantity. Executing stops are NEVER cancelled.
+            for oid in others:
+                order = YAMLSignalStrategy._cached_order(self, oid)
+                if order is None or order.is_closed:
+                    YAMLSignalStrategy._intrabar_stop_ids(self).discard(oid)
+                    continue
+                if YAMLSignalStrategy._intrabar_stop_order_is_executing(self, order):
+                    continue
+                if not order.is_pending_cancel:
+                    self._cancel_routine_bracket_order(order)
+            YAMLSignalStrategy._maybe_continue_intrabar_stop_resize(self)
+        else:
+            # Growth raced the acceptance: keep older stops covering and start
+            # the next replacement for the quantity still needed beyond executing.
+            if need_without_new > new_qty + 1e-9:
+                YAMLSignalStrategy._submit_intrabar_stop_replacement(
+                    self, new_order, need_without_new,
+                )
+        return True
+
+    def _cancel_late_orphan_intrabar_stop(self, cid) -> bool:
+        """B3-005: cancel a stop accepted after its position/lifecycle ended.
+
+        A replacement cancel can be rejected by the venue while the order is
+        not yet accepted; the position may then close and the replacement is
+        accepted later.  Without this cleanup the accepted stop stays working
+        as an orphan and blocks/corrupts the next entry.
+        """
+        if cid is None or not self._is_intrabar_mode():
+            return False
+        if _live_intrabar_active(self):
+            result = self._owner_call(
+                "_cancel_late_orphan_intrabar_stop", "late_orphan_stop", cid,
+            )
+            return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
+        text = str(cid)
+        stop_ids = getattr(self, "_intrabar_stop_order_ids", None)
+        if not isinstance(stop_ids, set) or text not in stop_ids:
+            return False
+        primary = getattr(self, "_bracket_sl_id", None)
+        pos = getattr(self, "_current_position", None)
+        trade = getattr(self, "_native_open_trade", None)
+        if (
+            pos is not None and trade is not None
+            and primary is not None and text == str(primary)
+        ):
+            return False
+        order = YAMLSignalStrategy._cached_order(self, text)
+        if order is None or order.is_closed:
+            stop_ids.discard(text)
+            return True
+        if not getattr(order, "is_pending_cancel", False):
+            self._cancel_routine_bracket_order(order)
+        return True
+
+    def _handle_intrabar_stop_replacement_terminal(
+        self, cid, kind: str, ts_event: Any = None, reason: Any = None,
+    ) -> bool:
+        if cid is None:
+            return False
+        if _live_intrabar_active(self):
+            result = self._owner_call(
+                "_handle_intrabar_stop_replacement_terminal", "on_stop_terminal",
+                cid, kind, ts_event, reason,
+            )
+            return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
+        text = str(cid)
+        pending = getattr(self, "_intrabar_stop_replacement", None)
+        if isinstance(pending, dict) and text == str(pending.get("client_order_id")):
+            self._intrabar_stop_replacement = None
+            YAMLSignalStrategy._intrabar_stop_ids(self).discard(text)
+            YAMLSignalStrategy._retire_order_ids(self, text)
+            handled = False
+            if _live_intrabar_active(self):
+                now_ms = None
+                if ts_event is not None:
+                    try:
+                        now_ms = float(ts_event) / 1_000_000.0
+                    except (TypeError, ValueError):
+                        now_ms = None
+                if now_ms is None:
+                    now_ms = self._intrabar_event_now_ms()
+                detail = f"stop replacement {text} {kind}"
+                if reason not in (None, ""):
+                    detail = f"{detail}: {reason}"
+                handled = self._note_intrabar_stop_failure(now_ms, detail)
+            if not handled:
+                logger.warning(
+                    "[native][bracket] stop replacement %s %s; existing stop %s stays active",
+                    text, kind, getattr(self, "_bracket_sl_id", None),
+                )
+            return True
+        ids = getattr(self, "_intrabar_stop_order_ids", None)
+        if (isinstance(ids, set) and text in ids
+                and text != str(getattr(self, "_bracket_sl_id", None))):
+            ids.discard(text)
+            YAMLSignalStrategy._retire_order_ids(self, text)
+            if (
+                _live_intrabar_active(self)
+                and self._current_position is not None
+                and getattr(self, "_native_open_trade", None) is not None
+            ):
+                state = self._intrabar_protection_classification()
+                if (
+                    state["open_qty"] > 0.0
+                    and state["uncovered_qty"] > 1e-9
+                    and not state["dispatched_close_covers_open"]
+                    and not state["stop_close_scheduled"]
+                ):
+                    trade = self._native_open_trade or {}
+                    if not isinstance(
+                        getattr(self, "_pending_intrabar_protection", None), dict,
+                    ):
+                        self._pending_intrabar_protection = {
+                            "fill": {
+                                "price": trade.get("entry_price"),
+                                "ts_event": trade.get("entry_time"),
+                                "quantity": (
+                                    trade.get("opening_quantity")
+                                    or trade.get("entry_quantity")
+                                ),
+                            },
+                            "intended_qty": (
+                                trade.get("opening_quantity")
+                                or trade.get("entry_quantity")
+                            ),
+                            "stage": "waiting",
+                        }
+                    now_ms = None
+                    if ts_event is not None:
+                        try:
+                            now_ms = float(ts_event) / 1_000_000.0
+                        except (TypeError, ValueError):
+                            now_ms = None
+                    if now_ms is None:
+                        now_ms = self._intrabar_event_now_ms()
+                    detail = f"stop {text} {kind} terminal"
+                    if reason not in (None, ""):
+                        detail = f"{detail}: {reason}"
+                    self._note_intrabar_stop_failure(now_ms, detail)
+            YAMLSignalStrategy._maybe_continue_intrabar_stop_resize(self)
+            return True
+        return False
+
+    def _stop_resize_requires_replace(self) -> bool:
+        if getattr(getattr(self, "_config", None), "maker_stop_requires_replace", False):
+            return True
+        try:
+            intrabar = bool(self._is_intrabar_mode())
+        except Exception:
+            intrabar = False
+        if not intrabar:
+            return False
+        try:
+            return bool(self._live_native_brackets_active())
+        except Exception:
+            return False
 
     def _submit_bracket_sl(self, side, quantity, trigger_price) -> bool:
         from nautilus_trader.model.enums import TriggerType
@@ -4453,12 +6530,21 @@ class YAMLSignalStrategy(Strategy):
                 raise RuntimeError("STOP_MARKET dispatch refused")
             self._bracket_sl_id = sl.client_order_id
             self._record_submitted_client_order_id(sl)
+            if self._is_intrabar_mode():
+                YAMLSignalStrategy._intrabar_stop_ids(self).add(str(sl.client_order_id))
             return True
         except Exception as exc:
-            logger.critical(
-                "[native][bracket] SL submit failed: %s: %s; "
-                "position protection incomplete", type(exc).__name__, exc,
-            )
+            if YAMLSignalStrategy._live_intrabar_protection_active(self):
+                logger.debug(
+                    "[native][bracket] SL submit failed: %s: %s "
+                    "(live intrabar retry handles escalation)",
+                    type(exc).__name__, exc,
+                )
+            else:
+                logger.critical(
+                    "[native][bracket] SL submit failed: %s: %s; "
+                    "position protection incomplete", type(exc).__name__, exc,
+                )
             self._bracket_sl_id = None
             return False
 
@@ -4536,6 +6622,65 @@ class YAMLSignalStrategy(Strategy):
             or getattr(self, "_bracket_tp2_id", None)
         )
 
+    def _ensure_live_intrabar_stop_cover(
+        self, sl_trigger, full_qty, exit_side,
+    ) -> bool:
+        """Ensure live intrabar open quantity is covered per the one model.
+
+        Executing stops are left untouched (they cover their own leaves); an
+        accepted untriggered stop is resized/replaced in place via S12; a
+        pending (not yet accepted) stop keeps its target updated; any open
+        quantity beyond executing stops gets its own new stop order.
+        """
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            self._owner_call(
+                "_ensure_live_intrabar_stop_cover", "_ensure_stop_cover",
+                owner._now_ms(None), resize_to_open=True,
+            )
+            return True
+        state = self._intrabar_protection_classification()
+        open_qty = state["open_qty"]
+        try:
+            target = max(float(full_qty), open_qty)
+        except (TypeError, ValueError):
+            target = open_qty
+        if state["close_in_flight"]:
+            target = max(target - state["close_in_flight_qty"], 0.0)
+        if target <= 1e-12:
+            return True
+        if state["pending_stops"]:
+            order = state["pending_stops"][-1]["order"]
+            desired_total = max(target - state["executing_qty"], 0.0)
+            if desired_total <= 1e-12:
+                return True
+            self._set_protective_leg_total(order, desired_total)
+            return True
+        if state["accepted_stops"]:
+            primary = state["accepted_stops"][0]
+            primary_cid = str(getattr(self, "_bracket_sl_id", None))
+            for item in state["accepted_stops"]:
+                if str(item["client_order_id"]) == primary_cid:
+                    primary = item
+                    break
+            order = primary["order"]
+            desired_total = max(target - state["executing_qty"], 0.0)
+            if desired_total <= 1e-12:
+                if not getattr(order, "is_pending_cancel", False):
+                    self._cancel_routine_bracket_order(order)
+                return True
+            if abs(desired_total - float(order.quantity)) <= 1e-9:
+                return True
+            self._set_protective_leg_total(order, desired_total)
+            return True
+        needed = max(target - state["executing_qty"], 0.0)
+        if needed <= 1e-12:
+            return True
+        sl_qty = self._safe_native_quantity(needed)
+        if sl_qty is None:
+            return False
+        return bool(self._submit_bracket_sl(exit_side, sl_qty, sl_trigger))
+
     def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None,
                                   *, grow: bool = False, stop_only: bool = False,
                                   take_profits_only: bool = False) -> bool:
@@ -4570,6 +6715,36 @@ class YAMLSignalStrategy(Strategy):
         resized to the exchange-confirmed remainder on the TP1 partial close (see
         `_resize_bracket_sl_to_remaining`), not because reduce_only would cap it.
         """
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            now = owner._now_ms(None)
+            if grow:
+                if not take_profits_only:
+                    self._owner_call(
+                        "_submit_protective_orders_grow", "_ensure_stop_cover",
+                        now, resize_to_open=True,
+                    )
+                if not stop_only:
+                    self._owner_call(
+                        "_submit_protective_orders_grow_targets", "_ensure_targets",
+                        now, grow=True, resize_down=True,
+                    )
+            elif take_profits_only:
+                self._owner_call(
+                    "_submit_protective_orders_tp", "_ensure_targets",
+                    now, initial=True,
+                )
+            elif stop_only:
+                self._owner_call(
+                    "_submit_protective_orders_stop", "_ensure_stop_cover",
+                    now, resize_to_open=True,
+                )
+            else:
+                self._owner_call(
+                    "_submit_protective_orders_entry", "on_entry_fill",
+                    entry_fill, intended_qty,
+                )
+            return True
         from nautilus_trader.model.enums import OrderSide
 
         pos = self._current_position
@@ -4602,6 +6777,11 @@ class YAMLSignalStrategy(Strategy):
             self._bracket_sl_id = None
             self._bracket_tp1_id = None
             self._bracket_tp2_id = None
+            self._intrabar_stop_order_ids = set()
+            self._intrabar_stop_replacement = None
+            self._intrabar_stop_queued_target = None
+            if not stop_only:
+                YAMLSignalStrategy._intrabar_stop_retry_reset(self)
             # New bracket armed for a fresh entry → the SL sits at its INITIAL level;
             # any prior trailing-raise flag must not leak into this position's on-fill
             # labeling (FIX G R2).
@@ -4611,6 +6791,10 @@ class YAMLSignalStrategy(Strategy):
         if stop_only:
             if not sl_level:
                 return False
+            if _live_intrabar_active(self):
+                return self._ensure_live_intrabar_stop_cover(
+                    sl_trigger, full_qty, exit_side,
+                )
             sl_qty = self._safe_native_quantity(full_qty)
             if sl_qty is None:
                 return False
@@ -4626,9 +6810,14 @@ class YAMLSignalStrategy(Strategy):
         # cap it (stale-clamp overfill+flip, mem #2558).
         if not take_profits_only:
             if sl_level:
-                sl_qty = self._safe_native_quantity(full_qty)
-                if sl_qty is not None and not (grow and self._grow_protective_leg(self._bracket_sl_id, sl_qty)):
-                    self._submit_bracket_sl(exit_side, sl_qty, sl_trigger)
+                if _live_intrabar_active(self):
+                    self._ensure_live_intrabar_stop_cover(
+                        sl_trigger, full_qty, exit_side,
+                    )
+                else:
+                    sl_qty = self._safe_native_quantity(full_qty)
+                    if sl_qty is not None and not (grow and self._grow_protective_leg(self._bracket_sl_id, sl_qty)):
+                        self._submit_bracket_sl(exit_side, sl_qty, sl_trigger)
                 if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
                     return False
 
@@ -4826,7 +7015,30 @@ class YAMLSignalStrategy(Strategy):
         # trigger (booked as stop_loss) and the strategy level is enforced by the
         # bar-close backstop. reduce-only caps an oversized SL quantity.
         if self._live_native_brackets_active():
-            if (getattr(self, "_native_open_trade", None) or {}).get("limit_entry"):
+            if _live_intrabar_active(self):
+                owner = self._protection_owner()
+                now = owner._now_ms(None)
+                self._owner_call(
+                    "_resize_bracket_sl_to_remaining", "_ensure_stop_cover",
+                    now, resize_to_open=True,
+                )
+                self._owner_call(
+                    "_resize_bracket_sl_to_remaining_targets",
+                    "_ensure_targets", now, grow=True, resize_down=True,
+                )
+                return
+            trade = getattr(self, "_native_open_trade", None) or {}
+            try:
+                _intrabar = bool(self._is_intrabar_mode())
+            except Exception:
+                _intrabar = False
+            if trade.get("limit_entry") or _intrabar:
+                # T5b: every intrabar entry (MARKET, FOK, IOC and maker LIMIT)
+                # must shrink its stop to the TP1-confirmed remainder. Skipping
+                # this for taker entries left a full-size reduce-only stop on
+                # the venue; after the clamped TP1 remainder filled, the venue
+                # refilled the surviving order on the next tick and the engine
+                # rejected the duplicate fills as overfills.
                 qty = self._safe_native_quantity(self._native_float(remaining_qty))
                 self._grow_protective_leg(self._bracket_sl_id, qty)
             else:
@@ -4907,14 +7119,36 @@ class YAMLSignalStrategy(Strategy):
         fill can truncate the fill once a ``LatencyModel`` (``--cancel-latency-ms``)
         lets the cancel win the race against the fill. The filling leg finalizes on
         its own and closes the position; its id is cleared below regardless."""
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "_cancel_bracket_orders", "cancel_brackets", exclude_cid,
+            )
+            return
         _exclude = str(exclude_cid) if exclude_cid is not None else None
+        # While a position is still open, an executing stop is never cancelled;
+        # once flat (position closed) a leftover reduce-only stop may be cleaned
+        # up as a terminal orphan without truncating any live protection.
+        _skip_executing_stops = getattr(self, "_current_position", None) is not None
         # Live T6: an id whose cancel FAILED is kept so a later pass retries it
         # (forgetting it left a resting order the strategy no longer tracked).
         _failed: set = set()
+        _extra_stop_ids = [
+            oid for oid in list(YAMLSignalStrategy._intrabar_stop_ids(self))
+            if oid != str(getattr(self, "_bracket_sl_id", None))
+            and oid not in {
+                str(getattr(self, "_bracket_tp1_id", None)),
+                str(getattr(self, "_bracket_tp2_id", None)),
+            }
+        ]
         for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
             cid = getattr(self, _attr, None)
             if cid is None:
                 continue
+            if _attr == "_bracket_sl_id" and _skip_executing_stops:
+                _pre = YAMLSignalStrategy._cached_order(self, cid)
+                if _pre is not None and YAMLSignalStrategy._intrabar_stop_order_is_executing(self, _pre):
+                    # Executing stops are never cancelled while protecting.
+                    continue
             YAMLSignalStrategy._note_canceled_bracket_id(self, cid)
             if _exclude is not None and str(cid) == _exclude:
                 # BUG 2: never cancel the leg that is currently filling.
@@ -4951,6 +7185,18 @@ class YAMLSignalStrategy(Strategy):
                 # _handle_exit_rejection's retry/refund machinery.
                 if not self._cancel_routine_bracket_order(order):
                     _failed.add(_attr)
+        for _oid in _extra_stop_ids:
+            if _exclude is not None and _oid == _exclude:
+                continue
+            _o = YAMLSignalStrategy._cached_order(self, _oid)
+            if _o is None or _o.is_closed:
+                YAMLSignalStrategy._intrabar_stop_ids(self).discard(_oid)
+                continue
+            if _skip_executing_stops and YAMLSignalStrategy._intrabar_stop_order_is_executing(self, _o):
+                continue
+            if not _o.is_pending_cancel:
+                YAMLSignalStrategy._note_canceled_bracket_id(self, _oid)
+                self._cancel_routine_bracket_order(_o)
         _live = self._live_native_brackets_active()
         for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
             if not _live:
@@ -4967,6 +7213,10 @@ class YAMLSignalStrategy(Strategy):
                 continue  # unknown state: keep the id (fail closed)
             if _o is not None and _o.is_closed:
                 setattr(self, _attr, None)  # live: clear only once observed terminal
+        for _oid in _extra_stop_ids:
+            _o = YAMLSignalStrategy._cached_order(self, _oid)
+            if _o is None or _o.is_closed:
+                YAMLSignalStrategy._intrabar_stop_ids(self).discard(_oid)
 
     def _cancel_routine_bracket_order(self, order: Any) -> bool:
         cid = str(order.client_order_id)
@@ -5048,7 +7298,47 @@ class YAMLSignalStrategy(Strategy):
         if not self._submit_native_exit(exit_signal, price, now_ms, cancel_entry=cancel_entry):
             raise RuntimeError("Maker flatten was not submitted; verify exposure on the venue.")
 
+    def _retry_pending_exit_dispatch(self, now_ms: float, price: float) -> None:
+        """A3-008/S36: retry a live close whose previous dispatch raised."""
+        pending = getattr(self, "_pending_exit_dispatch_retry", None)
+        if not isinstance(pending, dict):
+            return
+        if self._current_position is None or getattr(self, "_native_open_trade", None) is None:
+            self._pending_exit_dispatch_retry = None
+            return
+        if getattr(self, "_pending_native_exit", None) is not None:
+            return
+        self._pending_exit_dispatch_retry = None
+        self._submit_native_exit(
+            pending["exit_signal"], pending.get("price", price), now_ms,
+            cancel_entry=pending.get("cancel_entry", True),
+        )
+
     def _submit_native_exit(
+        self, exit_signal: ExitSignal, price: float, now_ms: float, *, cancel_entry: bool = True,
+    ) -> bool:
+        """Route every live-intrabar close through the single protection owner."""
+        raw = getattr(self, "_submit_native_exit_raw", None)
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            if getattr(owner, "_dispatching_close", False):
+                if raw is not None:
+                    return raw(exit_signal, price, now_ms, cancel_entry=cancel_entry)
+                return YAMLSignalStrategy._submit_native_exit_raw(
+                    self, exit_signal, price, now_ms, cancel_entry=cancel_entry,
+                )
+            result = self._owner_call(
+                "_submit_native_exit", "request_close",
+                exit_signal, price, now_ms, cancel_entry=cancel_entry,
+            )
+            return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
+        if raw is not None:
+            return raw(exit_signal, price, now_ms, cancel_entry=cancel_entry)
+        return YAMLSignalStrategy._submit_native_exit_raw(
+            self, exit_signal, price, now_ms, cancel_entry=cancel_entry,
+        )
+
+    def _submit_native_exit_raw(
         self, exit_signal: ExitSignal, price: float, now_ms: float, *, cancel_entry: bool = True,
     ) -> bool:
         """Submit a native reduce-only exit order for the current position."""
@@ -5150,21 +7440,35 @@ class YAMLSignalStrategy(Strategy):
                 **({"source": "limit_full_exit"} if maker_cycle else {}),
                 **({"preceding_partial": preceding_partial} if preceding_partial is not None else {}),
             }
+            _live_mode = bool(getattr(self._config, "live_mode", False))
+            _retryable_dispatch = bool(maker_cycle or _intrabar_retry or _live_mode)
             try:
                 if (
                     self.close_all_positions(self._instrument_id) is False
-                    and (maker_cycle or _intrabar_retry)
+                    and _retryable_dispatch
                 ):
                     raise RuntimeError("close dispatch refused")
             except Exception as exc:
-                if (maker_cycle or _intrabar_retry) and self._pending_native_exit is pending_full_exit:
+                if _retryable_dispatch and self._pending_native_exit is pending_full_exit:
                     self._pending_native_exit = prior_pending
                     self._pending_native_exit_reason = prior_reason
+                if (
+                    _live_mode
+                    and not maker_cycle
+                    and prior_pending is None
+                    and getattr(self, "_pending_intrabar_stop_exit", None) is None
+                ):
+                    self._pending_exit_dispatch_retry = {
+                        "exit_signal": exit_signal,
+                        "price": price,
+                        "now_ms": now_ms,
+                        "cancel_entry": cancel_entry,
+                    }
                 logger.critical(
                     "[native] full exit close_all_positions initial call failed: %s: %s; %s",
                     type(exc).__name__, exc,
                     ("failed dispatch is retryable. Verify exposure on the venue."
-                     if (maker_cycle or _intrabar_retry) else
+                     if _retryable_dispatch else
                      "pending gate preserved. Manual intervention required."),
                 )
                 return False
@@ -5285,14 +7589,29 @@ class YAMLSignalStrategy(Strategy):
                     _exit_cid.value if hasattr(_exit_cid, "value") else str(_exit_cid)
                 )
         except Exception as exc:
-            if _intrabar_retry and self._pending_native_exit is pending_partial_exit:
+            _live_mode = bool(getattr(self._config, "live_mode", False))
+            if (_intrabar_retry or _live_mode) and self._pending_native_exit is pending_partial_exit:
                 self._pending_native_exit = prior_pending
                 self._pending_native_exit_reason = prior_reason
+            if (
+                _live_mode
+                and prior_pending is None
+                and getattr(self, "_pending_intrabar_stop_exit", None) is None
+            ):
+                self._pending_exit_dispatch_retry = {
+                    "exit_signal": exit_signal,
+                    "price": price,
+                    "now_ms": now_ms,
+                    "cancel_entry": True,
+                }
             logger.critical(
                 "[native] partial exit order initial submission failed: %s: %s; "
-                "pending gate preserved. Manual intervention required.",
+                "%s",
                 type(exc).__name__,
                 exc,
+                ("failed dispatch is retryable. Verify exposure on the venue."
+                 if (_intrabar_retry or _live_mode) else
+                 "pending gate preserved. Manual intervention required."),
             )
             return False
         return True
@@ -5397,6 +7716,10 @@ class YAMLSignalStrategy(Strategy):
             record_commission = getattr(self._native_ledger, "record_commission", None)
             if record_commission is not None:
                 record_commission(fill)
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "on_order_filled_event", "on_order_filled_event", fill,
+            )
 
         # Finding A: a DEFENSIVE flatten fill (see `_guard_bracket_overfill_flip`)
         # unwinds a naked reverse the stale reduce_only clamp opened under latency.
@@ -5410,7 +7733,36 @@ class YAMLSignalStrategy(Strategy):
             self._native_overfill_flatten_in_flight = False
             return
 
+        if cid is not None and _live_intrabar_active(self):
+            owner = self._protection_owner()
+            if owner.corrective_row is not None:
+                try:
+                    _fill_order = self.cache.order(ClientOrderId(str(cid)))
+                except Exception:
+                    _fill_order = None
+                _fill_tags = getattr(_fill_order, "tags", None) or ()
+                if any(str(tag) == "RTB-LEG:entry" for tag in _fill_tags):
+                    late = self._owner_call(
+                        "on_order_filled_late_entry_active",
+                        "on_late_entry_fill", fill, event,
+                    )
+                    if late is not YAMLSignalStrategy._OWNER_FAULT and late:
+                        return
         if cid is not None and YAMLSignalStrategy._is_retired_order_id(self, cid):
+            if _live_intrabar_active(self):
+                owner = self._protection_owner()
+                if owner.corrective_row is not None:
+                    external = self._owner_call(
+                        "on_order_filled_external_corrective",
+                        "on_external_fill_while_corrective", fill,
+                    )
+                    if external is not YAMLSignalStrategy._OWNER_FAULT and external:
+                        return
+                late = self._owner_call(
+                    "on_order_filled_late_entry", "on_late_entry_fill", fill, event,
+                )
+                if late is not YAMLSignalStrategy._OWNER_FAULT and late:
+                    return
             logger.debug(
                 "[native] OrderFilled for retired order %s — ignoring stale event",
                 cid,
@@ -5421,6 +7773,15 @@ class YAMLSignalStrategy(Strategy):
             return
 
         if YAMLSignalStrategy._intrabar_fill_is_stale(self, fill):
+            if _live_intrabar_active(self):
+                owner = self._protection_owner()
+                if owner.corrective_row is not None and YAMLSignalStrategy._fill_is_reduce_only_order(self, cid):
+                    external = self._owner_call(
+                        "on_order_filled_external_corrective",
+                        "on_external_fill_while_corrective", fill,
+                    )
+                    if external is not YAMLSignalStrategy._OWNER_FAULT and external:
+                        return
             logger.warning(
                 "[native] OrderFilled cid=%s does not belong to the current "
                 "position lifecycle — ignoring stale previous-position fill",
@@ -5551,6 +7912,8 @@ class YAMLSignalStrategy(Strategy):
                 "entry_price": fill.get("price"),
                 "entry_intended_price": metadata.get("intended_price"),
                 "entry_intended_time": metadata.get("intended_time"),
+                "entry_submit_time": metadata.get("submit_time"),
+                "entry_submit_price": metadata.get("submit_price"),
                 "entry_quantity": fill.get("quantity"),
                 "opening_quantity": fill.get("quantity"),
                 "entry_fee": fill.get("commission"),
@@ -5603,11 +7966,34 @@ class YAMLSignalStrategy(Strategy):
                 self._native_float(fill.get("price"))
                 * self._native_float(fill.get("quantity"))
             )
+            self._reset_protection_fault_episode()
             self._native_ledger.record_trade(self._native_open_trade)
+            if self._is_intrabar_mode():
+                logger.info(
+                    "[native][%s] entry fill cid=%s decision_time=%s decision_price=%s "
+                    "submit_time=%s submit_price=%s fill_time=%s fill_price=%s",
+                    self._native_open_trade.get("strategy_name"),
+                    self._native_open_trade.get("entry_client_order_id"),
+                    self._native_open_trade.get("entry_intended_time"),
+                    self._native_open_trade.get("entry_intended_price"),
+                    self._native_open_trade.get("entry_submit_time"),
+                    self._native_open_trade.get("entry_submit_price"),
+                    (int(fill.get("ts_event") or 0) // 1_000_000)
+                    if fill.get("ts_event") is not None else None,
+                    fill.get("price"),
+                )
             # FIX R2: read intended_quantity BEFORE nulling _pending_native_entry so
             # _submit_protective_orders can size brackets to the full intended position
             # rather than the (potentially partial) first fill slice.
-            _intended_qty = None if limit_entry else (self._pending_native_entry or {}).get("intended_quantity")
+            _pending_meta = self._pending_native_entry or {}
+            _limit_tif_entry = bool(_pending_meta.get("limit_tif"))
+            _intended_qty = (
+                None if (limit_entry is not None or _limit_tif_entry)
+                else _pending_meta.get("intended_quantity")
+            )
+            if _limit_tif_entry:
+                self._limit_tif_entry_stats.filled += 1
+                self._native_open_trade["limit_tif_entry"] = True
             self._pending_native_entry = None
             # G4: the entry resolved via a genuine FILL — any in-flight
             # defensive cancel race (watchdog fired just before the fill event
@@ -5646,11 +8032,34 @@ class YAMLSignalStrategy(Strategy):
                 self._submit_protective_orders(fill)
         elif limit_entry is not None or self._is_native_entry_partial_fill(fill):
             YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
-            if limit_entry is None and not self._legacy_post_only_tp(self._current_position):
+            _limit_tif_entry = bool((self._native_open_trade or {}).get("limit_tif_entry"))
+            _intrabar_native_entry = bool(
+                self._is_intrabar_mode()
+                and getattr(self, "_native_bracket_exits", False)
+                and self._sim is None
+            )
+            if (
+                limit_entry is None
+                and not self._legacy_post_only_tp(self._current_position)
+                and not _limit_tif_entry
+                and not _intrabar_native_entry
+            ):
                 self._aggregate_native_entry_fill(fill)
             else:
                 self._aggregate_native_entry_fill(fill, maker=True)
-                self._native_open_trade["_maker_entry_growth"] = True
+                if _intrabar_native_entry or _limit_tif_entry:
+                    self._handle_intrabar_entry_partial_fill(fill)
+                elif limit_entry is not None or self._legacy_post_only_tp(self._current_position):
+                    self._native_open_trade["_maker_entry_growth"] = True
+                else:
+                    # While an intrabar stop is waiting for venue acceptance,
+                    # keep the pending protection sizing in sync if more fills
+                    # arrive; protection is never sized below the filled qty.
+                    pending_protection = getattr(self, "_pending_intrabar_protection", None)
+                    if isinstance(pending_protection, dict):
+                        pending_protection["intended_qty"] = self._native_float(
+                            self._native_open_trade.get("opening_quantity")
+                        )
                 pos = self._current_position
                 if pos is not None:
                     pos.entry_price = self._native_float(self._native_open_trade["entry_price"])
@@ -5686,7 +8095,13 @@ class YAMLSignalStrategy(Strategy):
             if self._has_venue_protection():
                 _cid = fill.get("client_order_id")
                 _bracket_reason = None
-                if _cid is not None and str(_cid) == str(getattr(self, "_bracket_sl_id", None)):
+                if _cid is not None and (
+                    str(_cid) == str(getattr(self, "_bracket_sl_id", None))
+                    or (
+                        YAMLSignalStrategy._intrabar_live_stop_replace_active(self)
+                        and YAMLSignalStrategy._is_intrabar_stop_cid(self, _cid)
+                    )
+                ):
                     # FIX G R2: a trailing-RAISED SL that fills intrabar is
                     # economically a trailing_stop, not the initial stop_loss. The
                     # trailing modify reuses the SAME _bracket_sl_id (in-place trigger
@@ -5860,6 +8275,7 @@ class YAMLSignalStrategy(Strategy):
                         if (
                             not self._native_open_trade.get("limit_entry")
                             and _bracket_close_pct >= 100.0 and self._bracket_leg_order_is_closed(_cid)
+                            and not _live_intrabar_active(self)
                         ):
                             self._cancel_bracket_orders(exclude_cid=_cid)
                     elif (
@@ -6114,6 +8530,7 @@ class YAMLSignalStrategy(Strategy):
     def on_position_opened(self, event: Any) -> None:
         """Record Nautilus PositionOpened events for native execution."""
         position = self._native_event_dict(event, "position_opened")
+        self._reset_protection_fault_episode()
         self._native_ledger.record_position_event(position)
         if self._native_open_trade is not None:
             self._native_open_trade["position_id"] = position.get("position_id")
@@ -6150,6 +8567,16 @@ class YAMLSignalStrategy(Strategy):
             event_pid or self._native_open_trade.get("position_id")
         )
         trade = self._native_open_trade
+        if (
+            _live_intrabar_active(self)
+            and self._current_position is None
+            and self._protection_owner().corrective_row is trade
+        ):
+            self._owner_call(
+                "on_corrective_position_changed",
+                "on_corrective_position_changed", position,
+            )
+            return
         if trade.pop("_maker_entry_growth", False):
             # Nautilus delivers PositionChanged immediately after its OrderFilled.
             # Use that fill's identity, not a comparison against accumulated size.
@@ -6159,6 +8586,10 @@ class YAMLSignalStrategy(Strategy):
                 pending is None or pending.get("source") == "bracket_fill"
             ):
                 self._submit_protective_orders({}, intended_qty=self._native_float(position["quantity"]), grow=True)
+            if _live_intrabar_active(self):
+                self._owner_call(
+                    "on_position_changed", "on_position_changed_event", position,
+                )
             return
         if trade.get("exit_fill_quantity") is not None and self._pending_native_exit_reason is not None:
             pending = self._pending_native_exit or {}
@@ -6173,27 +8604,63 @@ class YAMLSignalStrategy(Strategy):
                 # already in flight. Do not retry the full close here.
                 self._pending_native_exit = pending
                 self._pending_native_exit_reason = pending["reason"]
+                if _live_intrabar_active(self):
+                    self._owner_call(
+                        "on_position_changed", "on_position_changed_event", position,
+                    )
                 return
             if trade.pop("_stale_bracket_fill", False):
                 self._record_native_partial_close(position, force=True)
                 self._pending_native_exit = pending
                 self._pending_native_exit_reason = pending["reason"]
+                if _live_intrabar_active(self):
+                    self._owner_call(
+                        "on_position_changed", "on_position_changed_event", position,
+                    )
                 return
             self._record_native_partial_close(position)
+            _intrabar_trade = bool(
+                self._is_intrabar_mode()
+                and getattr(self, "_native_bracket_exits", False)
+                and self._native_open_trade is not None
+            )
             if (
-                (trade.get("limit_entry") or (pending.get("source") == "limit_full_exit"
-                                              and getattr(getattr(self, "_maker_drain", None),
-                                                          "market_full_exit", None) is not None))
+                (trade.get("limit_entry") or _intrabar_trade
+                 or (pending.get("source") == "limit_full_exit"
+                     and getattr(getattr(self, "_maker_drain", None),
+                                 "market_full_exit", None) is not None))
                 and pending.get("close_pct") == 100.0
                 and (self._native_open_trade is not trade
                      or (pending.get("source") == "bracket_fill" and pending.get("reason") in _SL_TERMINAL_REASONS))
             ):
                 if pending.get("source") == "bracket_fill":
-                    # A stop slice changes the TP split even if the SL remains
-                    # open. A terminal leg can also beat its queued growth amend.
-                    self._submit_protective_orders(
-                        {}, intended_qty=self._native_float(position.get("quantity")), grow=True,
-                    )
+                    if _intrabar_trade and pending.get("reason") in _SL_TERMINAL_REASONS:
+                        exit_cid = pending.get("exit_client_order_id")
+                        leg_closed = self._bracket_leg_order_is_closed(exit_cid)
+                        if leg_closed:
+                            pos = self._current_position
+                            sl = getattr(pos, "current_sl", None) if pos is not None else None
+                            if sl is not None and self._pending_intrabar_stop_exit is None:
+                                self._schedule_intrabar_stop_exit(
+                                    sl, int(getattr(event, "ts_event", 0) or 0),
+                                )
+                            self._flush_live_intrabar_stop_exit_now(
+                                int(getattr(event, "ts_event", 0) or 0),
+                                self._native_float(position.get("last_px"))
+                                or self._native_float(position.get("price")),
+                            )
+                        else:
+                            self._submit_protective_orders(
+                                {},
+                                intended_qty=self._native_float(position.get("quantity")),
+                                grow=True, stop_only=True,
+                            )
+                    else:
+                        # A stop slice changes the TP split even if the SL remains
+                        # open. A terminal leg can also beat its queued growth amend.
+                        self._submit_protective_orders(
+                            {}, intended_qty=self._native_float(position.get("quantity")), grow=True,
+                        )
                 else:
                     # A full MARKET exit was sized before the late entry fill.
                     # Its terminal fill left exposure; finish the original exit.
@@ -6202,9 +8669,17 @@ class YAMLSignalStrategy(Strategy):
                         ExitSignal(pending["reason"], pending["exit_price"]), price,
                         event.ts_event // 1_000_000,
                     )
+            if _live_intrabar_active(self):
+                self._owner_call(
+                    "on_position_changed", "on_position_changed_event", position,
+                )
             return
         if position.get("quantity") is not None:
             self._native_open_trade["remaining_quantity"] = position.get("quantity")
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "on_position_changed", "on_position_changed_event", position,
+            )
 
     def _record_native_partial_close(self, position: dict, *, force: bool = False) -> None:
         """Close the filled leg of a partial exit and reopen the remainder.
@@ -6328,7 +8803,9 @@ class YAMLSignalStrategy(Strategy):
         # mis-classify a later leg as "first" if a prior breakeven partial netted to
         # exactly 0.0 (the codebase already retired that anti-pattern for F-1).
         _first_close = open_trade.get("_partial_pnl_baseline") is None
-        partial_entry_fee = original_entry_fee if (_first_close or open_trade.get("limit_entry")) else 0.0
+        partial_entry_fee = original_entry_fee if (
+            _first_close or open_trade.get("limit_entry") or original_entry_fee > 0.0
+        ) else 0.0
         remaining_entry_fee = 0.0
 
         # New OPEN leg for the surviving quantity (entry-side fields copied from the
@@ -6341,6 +8818,8 @@ class YAMLSignalStrategy(Strategy):
             "entry_price": open_trade.get("entry_price"),
             "entry_intended_price": open_trade.get("entry_intended_price"),
             "entry_intended_time": open_trade.get("entry_intended_time"),
+            "entry_submit_time": open_trade.get("entry_submit_time"),
+            "entry_submit_price": open_trade.get("entry_submit_price"),
             "entry_quantity": remaining_qty,
             "opening_quantity": open_trade.get("opening_quantity"),
             "entry_fee": remaining_entry_fee,
@@ -6416,7 +8895,12 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_exit_reason = None
         self._pending_native_exit = None
         # Resetear el contador de reintentos: cierre parcial confirmado.
-        self._native_exit_rejection_count = 0
+        if not (
+            _live_intrabar_active(self)
+            and self._live_close_retry_at_ms is not None
+        ):
+            self._native_exit_rejection_count = 0
+            self._reset_live_close_retry_episode()
 
     def _finalize_deferred_partial_leg_before_full_close(
         self,
@@ -6539,7 +9023,9 @@ class YAMLSignalStrategy(Strategy):
         # per leg. Display-only; see the twin note in _record_native_partial_close.
         # EXACT first-close discriminator via key-presence (RA-B-002).
         _first_close = open_trade.get("_partial_pnl_baseline") is None
-        partial_entry_fee = original_entry_fee if (_first_close or open_trade.get("limit_entry")) else 0.0
+        partial_entry_fee = original_entry_fee if (
+            _first_close or open_trade.get("limit_entry") or original_entry_fee > 0.0
+        ) else 0.0
         remaining_entry_fee = 0.0
 
         # Leg PnL from the strategy-tracked cumulative realized (pre-full-close),
@@ -6557,6 +9043,8 @@ class YAMLSignalStrategy(Strategy):
             "entry_price": open_trade.get("entry_price"),
             "entry_intended_price": open_trade.get("entry_intended_price"),
             "entry_intended_time": open_trade.get("entry_intended_time"),
+            "entry_submit_time": open_trade.get("entry_submit_time"),
+            "entry_submit_price": open_trade.get("entry_submit_price"),
             "entry_quantity": remaining_qty,
             "opening_quantity": open_trade.get("opening_quantity"),
             "entry_fee": remaining_entry_fee,
@@ -6619,7 +9107,12 @@ class YAMLSignalStrategy(Strategy):
         # pending-exit intent is preserved (established fresh, not clobbered).
         self._pending_native_exit_reason = None
         self._pending_native_exit = None
-        self._native_exit_rejection_count = 0
+        if not (
+            _live_intrabar_active(self)
+            and self._live_close_retry_at_ms is not None
+        ):
+            self._native_exit_rejection_count = 0
+            self._reset_live_close_retry_episode()
 
     def _apply_confirmed_native_partial_exit_to_position(self) -> None:
         """Apply confirmed Nautilus partial-close intent to logical position state."""
@@ -6653,6 +9146,11 @@ class YAMLSignalStrategy(Strategy):
             self._pending_native_exit = None
             self._pending_native_exit_reason = None
             self._native_exit_rejection_count = 0
+            self._reset_live_close_retry_episode()
+            if _live_intrabar_active(self):
+                self._owner_call(
+                    "on_position_closed_liquidation", "on_position_closed",
+                )
             # G9 defensive fix: this is a genuine terminal close (liquidation
             # echo) — flush here too, this path returns before the flush at
             # the end of the function.
@@ -6785,10 +9283,19 @@ class YAMLSignalStrategy(Strategy):
         if _close_applies:
             self._pending_native_exit_reason = None
             self._pending_native_exit = None
+            self._pending_exit_dispatch_retry = None
             self._native_exit_rejection_count = 0
+            self._reset_live_close_retry_episode()
             self._pending_intrabar_protection = None
             self._pending_intrabar_stop_exit = None
+            self._intrabar_stop_replacement = None
+            self._intrabar_stop_queued_target = None
+            YAMLSignalStrategy._intrabar_stop_retry_reset(self)
 
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "on_position_closed", "on_position_closed",
+            )
         # G9 defensive fix: synchronous flush so a crash before the next 500ms
         # publisher tick still leaves this closed-flat state persisted on disk.
         self._flush_live_snapshot_now()
@@ -6824,6 +9331,19 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
+        if _live_intrabar_active(self):
+            res = self._owner_call(
+                "on_order_rejected", "on_order_event", "rejected",
+                client_order_id, reason, getattr(event, "ts_event", None),
+                due_post_only=getattr(event, "due_post_only", False),
+            )
+            if res is YAMLSignalStrategy._OWNER_FAULT or res:
+                return
+        if YAMLSignalStrategy._handle_intrabar_stop_replacement_terminal(
+            self, client_order_id, "rejected",
+            getattr(event, "ts_event", None), getattr(event, "reason", None),
+        ):
+            return
         if getattr(self, "_limit_entry", None) is not None and self._limit_entry_terminal(event, "rejected"):
             return
         if getattr(event, "due_post_only", False) and self._fallback_post_only_tp(client_order_id):
@@ -6855,7 +9375,10 @@ class YAMLSignalStrategy(Strategy):
                 # processed trade really passed the stop; otherwise wait).
                 self._handle_intrabar_stop_rejected(event, client_order_id)
                 return
-        self._handle_exit_rejection("rejected", reason, client_order_id=client_order_id)
+        self._handle_exit_rejection(
+            "rejected", reason, client_order_id=client_order_id,
+            ts_event=getattr(event, "ts_event", None),
+        )
 
     def on_order_denied(self, event: Any) -> None:
         """Maneja OrderDenied de Nautilus para órdenes de salida en vuelo.
@@ -6865,18 +9388,80 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
+        if _live_intrabar_active(self):
+            res = self._owner_call(
+                "on_order_denied", "on_order_event", "denied",
+                client_order_id, reason, getattr(event, "ts_event", None),
+                due_post_only=getattr(event, "due_post_only", False),
+            )
+            if res is YAMLSignalStrategy._OWNER_FAULT or res:
+                return
+        if YAMLSignalStrategy._handle_intrabar_stop_replacement_terminal(
+            self, client_order_id, "denied",
+            getattr(event, "ts_event", None), getattr(event, "reason", None),
+        ):
+            return
         if self._handle_intrabar_pending_stop_event(event, client_order_id):
             return
         if getattr(self, "_limit_entry", None) is None or not self._limit_entry_terminal(event, "denied"):
-            self._handle_exit_rejection("denied", reason, client_order_id=client_order_id)
+            self._handle_exit_rejection(
+                "denied", reason, client_order_id=client_order_id,
+                ts_event=getattr(event, "ts_event", None),
+            )
 
     def on_order_modify_rejected(self, event: Any) -> None:
         """Live T9: the venue refused to move the native SL (Binance rejects
         STOP_MARKET modifies). Its trigger stays at the last accepted level, so a
         later venue fill is a plain stop_loss; the trailed level is enforced by
         the bar-close backstop (``_live_bracket_sl_backstop``).
+
+        T5a: if the rejected modify was a QUANTITY growth of the intrabar stop
+        and the order now under-covers the open position, reuse the maker
+        cancel/replace recovery (or the existing reduce-only close fallback)
+        instead of leaving part of the position naked.
         """
         cid = getattr(event, "client_order_id", None)
+        if _live_intrabar_active(self):
+            res = self._owner_call(
+                "on_order_modify_rejected", "on_order_modify_rejected_event",
+                cid, event,
+            )
+            if res is YAMLSignalStrategy._OWNER_FAULT or res:
+                return
+        try:
+            _intrabar = bool(self._is_intrabar_mode())
+        except Exception:
+            _intrabar = False
+        if cid is not None and _intrabar and str(cid) == str(
+            getattr(self, "_bracket_sl_id", None)
+        ):
+            order = None
+            try:
+                order = self.cache.order(ClientOrderId(str(cid)))
+            except Exception:
+                order = None
+            pending = getattr(self, "_limit_pending_bracket_totals", None) or {}
+            pending_total = pending.get(cid)
+            trade = getattr(self, "_native_open_trade", None)
+            open_qty = self._intrabar_protection_open_qty(trade) if trade else 0.0
+            desired = max(
+                open_qty,
+                self._native_float(pending_total) if pending_total is not None else 0.0,
+            )
+            if (
+                order is not None
+                and not order.is_closed
+                and desired is not None
+                and float(desired) > float(order.quantity) + 1e-12
+            ):
+                self._limit_pending_bracket_totals[cid] = self._safe_native_quantity(
+                    float(desired)
+                ) or desired
+                self._bracket_sl_venue_stale = True
+                self._recover_maker_stop_resize(
+                    cid, getattr(event, "ts_event", None),
+                )
+                return
         self._apply_pending_protective_resize(cid)
         if cid is None or str(cid) != str(getattr(self, "_bracket_sl_id", None)):
             return
@@ -6889,12 +9474,19 @@ class YAMLSignalStrategy(Strategy):
     def on_order_cancel_rejected(self, event: Any) -> None:
         entry = getattr(self, "_limit_entry", None)
         cid = event.client_order_id
+        if _live_intrabar_active(self):
+            res = self._owner_call(
+                "on_order_cancel_rejected", "on_cancel_rejected_event",
+                cid, event,
+            )
+            if res is YAMLSignalStrategy._OWNER_FAULT or res:
+                return
         if entry is not None and cid == entry.order.client_order_id and entry.cancel_requested:
             logger.critical("[maker] LIMIT entry cancel refused (%s); drain remains locked. "
                             "Verify and cancel the resting order on the venue.", cid)
         elif (cid == getattr(self, "_bracket_sl_id", None)
               and cid in getattr(self, "_limit_pending_bracket_totals", ())
-              and getattr(self._config, "maker_stop_requires_replace", False)):
+              and self._stop_resize_requires_replace()):
             self._recover_maker_stop_resize(cid, getattr(event, "ts_event", None))
 
     def _recover_maker_stop_resize(self, cid: Any, ts_event: int | None = None) -> None:
@@ -6915,6 +9507,12 @@ class YAMLSignalStrategy(Strategy):
         self._close_after_maker_stop_resize_failure("stop_resize_cancel_rejected", ts_event)
 
     def _close_after_maker_stop_resize_failure(self, reason: str, ts_event: int | None) -> None:
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "_close_after_maker_stop_resize_failure",
+                "close_after_stop_resize_failure", reason, ts_event,
+            )
+            return
         pos = self._current_position
         if pos is None or (self._pending_native_exit or {}).get("source") == "limit_full_exit":
             return
@@ -6951,14 +9549,33 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
+        if _live_intrabar_active(self):
+            res = self._owner_call(
+                "on_order_canceled", "on_order_event", "canceled",
+                client_order_id, reason, getattr(event, "ts_event", None),
+            )
+            if res is YAMLSignalStrategy._OWNER_FAULT or res:
+                return
+        if YAMLSignalStrategy._handle_intrabar_stop_replacement_terminal(
+            self, client_order_id, "canceled",
+            getattr(event, "ts_event", None), getattr(event, "reason", None),
+        ):
+            return
         if self._handle_intrabar_pending_stop_event(event, client_order_id):
             return
         if getattr(self, "_limit_entry", None) is None or not self._limit_entry_terminal(event, "canceled"):
             pending = getattr(self, "_limit_pending_bracket_totals", None)
             total_qty = pending.pop(client_order_id, None) if pending else None
             routine = total_qty is not None and str(client_order_id) in self._native_routine_cancel_ids
-            self._handle_exit_rejection("canceled", reason, client_order_id=client_order_id)
-            if routine and (self._native_open_trade or {}).get("limit_entry"):
+            self._handle_exit_rejection(
+                "canceled", reason, client_order_id=client_order_id,
+                ts_event=getattr(event, "ts_event", None),
+            )
+            _active_trade = self._native_open_trade or {}
+            if routine and (
+                _active_trade.get("limit_entry")
+                or (self._is_intrabar_mode() and bool(_active_trade))
+            ):
                 if client_order_id == self._bracket_sl_id:
                     # No amend endpoint for a Binance STOP_MARKET. Replace only
                     # after a terminal cancel ACK, never during a full flatten.
@@ -6997,10 +9614,25 @@ class YAMLSignalStrategy(Strategy):
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
+        if _live_intrabar_active(self):
+            res = self._owner_call(
+                "on_order_expired", "on_order_event", "expired",
+                client_order_id, reason, getattr(event, "ts_event", None),
+            )
+            if res is YAMLSignalStrategy._OWNER_FAULT or res:
+                return
+        if YAMLSignalStrategy._handle_intrabar_stop_replacement_terminal(
+            self, client_order_id, "expired",
+            getattr(event, "ts_event", None), getattr(event, "reason", None),
+        ):
+            return
         if self._handle_intrabar_pending_stop_event(event, client_order_id):
             return
         if getattr(self, "_limit_entry", None) is None or not self._limit_entry_terminal(event, "expired"):
-            self._handle_exit_rejection("expired", reason, client_order_id=client_order_id)
+            self._handle_exit_rejection(
+                "expired", reason, client_order_id=client_order_id,
+                ts_event=getattr(event, "ts_event", None),
+            )
 
     def _pending_exit_is_this_terminal_leg(self, cid_str: str) -> bool:
         """JD PROMPT B r3 round-2 (W1 helper): True only when the currently
@@ -7025,8 +9657,170 @@ class YAMLSignalStrategy(Strategy):
         _close_pct = float(pending.get("close_pct") or 100.0)
         return _close_pct >= 100.0
 
+    def _reset_live_close_retry_episode(self) -> None:
+        self._live_close_retry_at_ms = None
+        self._live_close_retry_notified = False
+        self._live_close_retry_reason = None
+        self._live_close_retry_count = 0
+
+    def _live_close_retry_spacing_ms(self, count: int) -> float:
+        exponent = max(0, min(int(count) - 1, 16))
+        return min(
+            _LIVE_CLOSE_RETRY_MAX_SPACING_MS,
+            _LIVE_CLOSE_RETRY_BASE_SPACING_MS * (2 ** exponent),
+        )
+
+    def live_close_retry_status(self) -> Optional[dict[str, Any]]:
+        """Read-only snapshot of the current live intrabar close-retry episode."""
+        if (
+            self._live_close_retry_at_ms is None
+            and not self._live_close_retry_notified
+            and self._native_exit_rejection_count <= _MAX_EXIT_REJECTION_RETRIES
+        ):
+            return None
+        return {
+            "active": self._pending_native_exit is not None,
+            "rejections": int(self._native_exit_rejection_count),
+            "attempts": int(self._live_close_retry_count),
+            "next_retry_ts_ms": self._live_close_retry_at_ms,
+            "spacing_ms": self._live_close_retry_spacing_ms(
+                max(1, int(self._native_exit_rejection_count)),
+            ),
+            "notified": bool(self._live_close_retry_notified),
+            "reason": self._live_close_retry_reason,
+        }
+
+    def _restore_live_intrabar_stop_after_close_rejection(self, now_ms: float) -> None:
+        if _live_intrabar_active(self):
+            self._owner_call(
+                "_restore_live_intrabar_stop_after_close_rejection",
+                "restore_stop_after_close_rejection", now_ms,
+            )
+            return
+        pos = getattr(self, "_current_position", None)
+        trade = getattr(self, "_native_open_trade", None)
+        if pos is None or trade is None:
+            return
+        state = self._intrabar_protection_classification()
+        if state["open_qty"] <= 1e-12:
+            return
+        if state["executing_qty"] > 1e-12 or state["accepted_qty"] > 1e-12:
+            return
+        if state["pending_stops"]:
+            return
+        sl = getattr(pos, "current_sl", None)
+        if not sl:
+            return
+        open_qty = state["open_qty"]
+        self._pending_intrabar_protection = None
+        self._submit_protective_orders(
+            {}, intended_qty=open_qty, grow=True, stop_only=True,
+        )
+
+    def _handle_live_intrabar_close_rejection(
+        self, rejection_type: str, reason: Any, ts_event: Any = None,
+    ) -> bool:
+        if _live_intrabar_active(self):
+            res = self._owner_call(
+                "_handle_live_intrabar_close_rejection_owner",
+                "_on_close_rejection_event", rejection_type, reason, ts_event,
+            )
+            return bool(res) if res is not YAMLSignalStrategy._OWNER_FAULT else True
+        if (
+            not _live_intrabar_active(self)
+            or self._current_position is None
+            or getattr(self, "_native_open_trade", None) is None
+            or self._pending_native_exit is None
+        ):
+            return False
+        try:
+            now_ms = float(ts_event) / 1_000_000.0 if ts_event is not None else 0.0
+        except (TypeError, ValueError):
+            now_ms = 0.0
+        if not math.isfinite(now_ms) or now_ms <= 0.0:
+            now_ms = self._intrabar_event_now_ms()
+        count = int(self._native_exit_rejection_count)
+        self._live_close_retry_count = max(self._live_close_retry_count, count)
+        spacing = self._live_close_retry_spacing_ms(count)
+        self._live_close_retry_at_ms = now_ms + spacing
+        self._live_close_retry_reason = f"{rejection_type}: {reason}"
+        pending = self._pending_native_exit
+        if isinstance(pending, dict):
+            pending["_dispatch_rejected"] = True
+        if count > _MAX_EXIT_REJECTION_RETRIES and not self._live_close_retry_notified:
+            self._live_close_retry_notified = True
+            logger.critical(
+                "[native][bracket] live intrabar close still rejected after %d "
+                "attempts (%s); keeping position protected and retrying with "
+                "bounded increasing event-time spacing (max %.0f ms). "
+                "One CRITICAL for this episode; snapshot reports exit_wedged.",
+                count, self._live_close_retry_reason,
+                _LIVE_CLOSE_RETRY_MAX_SPACING_MS,
+            )
+            try:
+                self._flush_live_snapshot_now()
+            except Exception:
+                pass
+        else:
+            logger.warning(
+                "[native][bracket] live intrabar close %s (%s) - retry %d "
+                "scheduled in %.0f ms exchange time",
+                rejection_type, reason, count, spacing,
+            )
+        self._restore_live_intrabar_stop_after_close_rejection(now_ms)
+        return True
+
+    def _service_live_close_retry(self, now_ms: float) -> None:
+        if _live_intrabar_active(self):
+            owner = self._protection_owner()
+            self._owner_call(
+                "_service_live_close_retry", "_service_close_retry",
+                float(now_ms), owner.safe_last_price_fallback(),
+            )
+            owner.service_corrective(float(now_ms), owner.safe_last_price_fallback())
+            return
+        retry_at = getattr(self, "_live_close_retry_at_ms", None)
+        if retry_at is None:
+            return
+        if not _live_intrabar_active(self):
+            self._reset_live_close_retry_episode()
+            return
+        try:
+            now = float(now_ms)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(now) or now < float(retry_at):
+            return
+        pending = getattr(self, "_pending_native_exit", None)
+        if (
+            not isinstance(pending, dict)
+            or self._current_position is None
+            or getattr(self, "_native_open_trade", None) is None
+        ):
+            self._reset_live_close_retry_episode()
+            return
+        if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
+            return
+        self._live_close_retry_at_ms = None
+        self._live_close_retry_count += 1
+        price = getattr(self, "_last_trade_price", None)
+        if price is None or float(price) <= 0:
+            price = pending.get("intended_price")
+        if price is None or float(price) <= 0:
+            price = self._native_float(
+                (getattr(self, "_native_open_trade", None) or {}).get("entry_price")
+            )
+        exit_signal = ExitSignal(
+            pending.get("reason") or "stop_loss",
+            pending.get("exit_price"),
+        )
+        self._submit_native_exit(
+            exit_signal, float(price or 0.0), now,
+        )
+
     def _handle_exit_rejection(
-        self, rejection_type: str, reason: Any, *, client_order_id: Any = None
+        self, rejection_type: str, reason: Any, *, client_order_id: Any = None,
+        ts_event: Any = None,
     ) -> None:
         """Lógica común para rechazo/denegación de orden de salida nativa.
 
@@ -7040,6 +9834,15 @@ class YAMLSignalStrategy(Strategy):
         ``_pending_native_exit`` aquí. Sólo ``on_position_closed`` y
         ``_record_native_partial_close`` son los sitios de limpieza legítimos.
         """
+        if _live_intrabar_active(self) and rejection_type in (
+            "rejected", "denied", "canceled", "expired",
+        ):
+            res = self._owner_call(
+                "_handle_exit_rejection_live", "on_close_terminal",
+                rejection_type, client_order_id, reason, ts_event,
+            )
+            if res is not YAMLSignalStrategy._OWNER_FAULT and res:
+                return
         # Finding A (r3 gap): the compensating overfill-flatten
         # (`_guard_bracket_overfill_flip`) sets `_native_overfill_flatten_in_flight`
         # on submit and clears it ONLY on the flatten's FILL. If that flatten is
@@ -7236,6 +10039,7 @@ class YAMLSignalStrategy(Strategy):
                         self._pending_native_entry.get("client_order_id"),
                     )
                     return
+                self._note_limit_tif_entry_killed(self._pending_native_entry)
                 logger.warning(
                     "[native] entry order %s (reason=%s); rolling back tentative state",
                     rejection_type,
@@ -7314,6 +10118,11 @@ class YAMLSignalStrategy(Strategy):
                 return
 
         self._native_exit_rejection_count += 1
+
+        if self._handle_live_intrabar_close_rejection(
+            rejection_type, reason, ts_event,
+        ):
+            return
 
         if self._native_exit_rejection_count > self._MAX_EXIT_REJECTION_RETRIES:
             logger.critical(
@@ -7558,11 +10367,25 @@ class YAMLSignalStrategy(Strategy):
         return position.get("ts_event")
 
     def _is_native_entry_partial_fill(self, fill: dict) -> bool:
-        if self._native_open_trade is None or self._pending_native_exit is not None:
+        if self._native_open_trade is None:
+            return False
+        try:
+            _intrabar = bool(self._is_intrabar_mode())
+        except Exception:
+            _intrabar = False
+        if fill.get("order_side") != self._native_open_trade.get("entry_side"):
+            return False
+        # B3-009: an entry slice carrying the entry order's own client id is an
+        # ENTRY slice even when an earlier exit slice already stamped
+        # exit_order_id / pending exit on the open trade; never re-book it as
+        # an exit (which could also trigger the overfill-flatten guard).
+        entry_cid = self._native_open_trade.get("entry_client_order_id")
+        fill_cid = fill.get("client_order_id")
+        if entry_cid is not None and fill_cid is not None:
+            return str(entry_cid) == str(fill_cid)
+        if self._pending_native_exit is not None and not _intrabar:
             return False
         if self._native_open_trade.get("exit_order_id") is not None:
-            return False
-        if fill.get("order_side") != self._native_open_trade.get("entry_side"):
             return False
         entry_position_id = self._native_open_trade.get(
             "entry_position_id"
