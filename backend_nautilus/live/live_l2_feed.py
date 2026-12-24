@@ -78,7 +78,8 @@ MARKET_WS_BASE = "wss://fstream.binance.com/market"
 DIFF_STREAM_URL_TEMPLATE = (
     PUBLIC_WS_BASE + "/stream?streams={symbol}@depth@100ms"
 )
-SNAPSHOT_URL_TEMPLATE = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol_upper}&limit=1000"
+SNAPSHOT_URL_TEMPLATE = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol_upper}&limit={limit}"
+SEED_LEVELS_PER_SIDE = 1000
 # REST depth seed limit is 1000/side; keep the live reconstructed book bounded
 # to the same top-of-book depth so per-snapshot actor work stays constant.
 MAX_BOOK_LEVELS_PER_SIDE = 1000
@@ -176,15 +177,36 @@ class LiveL2BookReconstructor:
         # buffering/REST-refetch branch instead of silently chaining
         # `gap=False` over a book that is still corrupted.
         self._desynced = False
+        self._seed_bid_levels = 0
+        self._seed_ask_levels = 0
+        self._pruned_ever = False
 
     def _prune_book(self) -> None:
         limit = self._max_levels_per_side
         if len(self._bids) > limit:
             keep = sorted(self._bids, reverse=True)[:limit]
             self._bids = {price: self._bids[price] for price in keep}
+            self._pruned_ever = True
         if len(self._asks) > limit:
             keep = sorted(self._asks)[:limit]
             self._asks = {price: self._asks[price] for price in keep}
+            self._pruned_ever = True
+
+    def book_stats(self) -> dict[str, Any]:
+        """Expose stored depth and seed coverage for the live status."""
+        return {
+            "max_levels_per_side": self._max_levels_per_side,
+            "seed_limit_per_side": SEED_LEVELS_PER_SIDE,
+            "seed_bid_levels": self._seed_bid_levels,
+            "seed_ask_levels": self._seed_ask_levels,
+            "seed_may_be_truncated": (
+                self._seed_bid_levels >= SEED_LEVELS_PER_SIDE
+                or self._seed_ask_levels >= SEED_LEVELS_PER_SIDE
+            ),
+            "stored_bid_levels": len(self._bids),
+            "stored_ask_levels": len(self._asks),
+            "pruned_ever": self._pruned_ever,
+        }
 
     @property
     def synced(self) -> bool:
@@ -201,6 +223,9 @@ class LiveL2BookReconstructor:
         self._last_update_id = -1
         self._prev_u = None
         self._desynced = False
+        self._seed_bid_levels = 0
+        self._seed_ask_levels = 0
+        self._pruned_ever = False
 
     def apply_snapshot(self, last_update_id: int, bids: dict[float, float], asks: dict[float, float]) -> None:
         """Seed the local book from a REST snapshot. Must be called before
@@ -211,6 +236,8 @@ class LiveL2BookReconstructor:
         self._pending_reseed = self._has_emitted
         self._bids = {float(p): float(q) for p, q in bids.items() if float(q) > 0}
         self._asks = {float(p): float(q) for p, q in asks.items() if float(q) > 0}
+        self._seed_bid_levels = len(self._bids)
+        self._seed_ask_levels = len(self._asks)
         self._prune_book()
         self._last_update_id = int(last_update_id)
         self._synced = True
@@ -389,6 +416,7 @@ class LiveL2FeedThread(threading.Thread):
         on_status: Optional[Callable[[str, str], None]] = None,
         public_ws_base: str | None = None,
         market_ws_base: str | None = None,
+        max_levels_per_side: int | None = None,
     ) -> None:
         super().__init__(daemon=True, name="LiveL2Feed")
         self._instrument_id = instrument_id
@@ -406,7 +434,13 @@ class LiveL2FeedThread(threading.Thread):
         # testnet WS/REST depth endpoints are not reliably available.
         # `testnet` kept for call-site symmetry, intentionally unused here.
         self._testnet = testnet
-        self._reconstructor = LiveL2BookReconstructor(instrument_id)
+        self._reconstructor = LiveL2BookReconstructor(
+            instrument_id,
+            max_levels_per_side=(
+                MAX_BOOK_LEVELS_PER_SIDE if max_levels_per_side is None
+                else max_levels_per_side
+            ),
+        )
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.l2_feed")
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -416,6 +450,9 @@ class LiveL2FeedThread(threading.Thread):
     @property
     def mark_price(self) -> float:
         return float(self._mark_price)
+
+    def book_stats(self) -> dict[str, Any]:
+        return self._reconstructor.book_stats()
 
     @property
     def mark_price_ts_ms(self) -> int:
@@ -775,7 +812,9 @@ class LiveL2FeedThread(threading.Thread):
             self._log.warning("LiveL2FeedThread: on_snapshot callback error: %s", exc)
 
     async def _fetch_snapshot(self) -> Optional[tuple]:
-        url = SNAPSHOT_URL_TEMPLATE.format(symbol_upper=self._symbol.upper())
+        url = SNAPSHOT_URL_TEMPLATE.format(
+            symbol_upper=self._symbol.upper(), limit=SEED_LEVELS_PER_SIDE,
+        )
         loop = asyncio.get_running_loop()
 
         def _do_fetch() -> dict:

@@ -10,7 +10,9 @@ from nautilus_trader.model.identifiers import InstrumentId
 
 from backend_nautilus.data.depth_data import RawL2Snapshot, record_depth_publication
 from backend_nautilus.indicators.depth.pulling_detector import RawPullingDetector
-from backend_nautilus.indicators.depth.raw_book_tracker import RawBookTracker, valid_number
+from backend_nautilus.indicators.depth.raw_book_tracker import (
+    RawBookTracker, _OwnedFloatBook, valid_number,
+)
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 PULLING_KEYS = (
@@ -27,6 +29,9 @@ def _book(prices, quantities):
         raise ValueError('invalid book arrays')
     if not prices or len(prices) != len(quantities):
         raise ValueError('invalid book arrays')
+    owned = _OwnedFloatBook.from_arrays(prices, quantities)
+    if owned is not None:
+        return owned
     book = {}
     for price, quantity in zip(prices, quantities):
         if (not valid_number(price, positive=True) or not valid_number(quantity, positive=True)

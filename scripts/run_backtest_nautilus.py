@@ -458,7 +458,11 @@ NOTE: Must be run with .venv-nautilus Python:
     )
     parser.add_argument(
         "--l2-depth-levels", dest="depth_levels", type=int, action=_SingleDepthProvider,
-        help=f"Levels per side for live-like only (1..{MAX_DEPTH_LEVELS}; default: {DEFAULT_DEPTH_LEVELS}).",
+        help=(
+            f"Levels per side for the intrabar raw-L2 book view "
+            f"(1..{MAX_DEPTH_LEVELS}; default: {DEFAULT_DEPTH_LEVELS}), and for "
+            "--l2-depth-profile live-like. Same option/name as live."
+        ),
     )
     parser.add_argument(
         "--data-quality-report", default=None,
@@ -667,15 +671,18 @@ NOTE: Must be run with .venv-nautilus Python:
     )
 
     args = parser.parse_args(argv)
-    if args.depth_levels is not None and args.depth_profile != "live-like":
-        parser.error("--l2-depth-levels requires --l2-depth-profile live-like")
+    if args.depth_levels is not None:
+        if not 1 <= args.depth_levels <= MAX_DEPTH_LEVELS:
+            parser.error(f"--l2-depth-levels must be between 1 and {MAX_DEPTH_LEVELS}")
+        if args.depth_profile is not None and args.depth_profile != "live-like":
+            parser.error(
+                "--l2-depth-levels requires --l2-depth-profile live-like or intrabar evaluation"
+            )
     if args.depth_profile == "live-like":
         if args.depth_provider is None:
             parser.error("--l2-depth-profile live-like requires --depth-provider")
         if args.depth_levels is None:
             args.depth_levels = DEFAULT_DEPTH_LEVELS
-        if not 1 <= args.depth_levels <= MAX_DEPTH_LEVELS:
-            parser.error(f"--l2-depth-levels must be between 1 and {MAX_DEPTH_LEVELS}")
     nonstandalone = args.info or args.use_nautilus_cache or args.use_catalog or args.parity_report
     if args.depth_provider is not None and (nonstandalone or args.execution_mode == "nautilus_l2_fill"):
         parser.error("--depth-provider requires a standalone raw-L2 Replay without cache, catalog, or parity report")
@@ -1190,6 +1197,7 @@ def _run_day_chunked_by_subwindow(
     raw_l2_data_dir: str | None = None,
     maker_strategy=None,
     intrabar_strategy=None,
+    raw_l2_view_levels: int | None = None,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1337,6 +1345,16 @@ def _run_day_chunked_by_subwindow(
         if raw_l2_active:
             batch = next(raw_l2_batches, None)
             if batch:
+                if raw_l2_view_levels is not None:
+                    from backend_nautilus.indicators.depth.book_view import apply_book_view
+
+                    for item in batch:
+                        snapshot = getattr(item, "data", None)
+                        if snapshot is not None:
+                            apply_book_view(
+                                snapshot, raw_l2_view_levels, inplace=True,
+                                assume_ordered=True,
+                            )
                 engine.add_data(batch, client_id=client_id, sort=False)
                 added_anything = True
             # After clear_data(), the previous batch must not overlap the next
@@ -3626,6 +3644,30 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
         set(plan.actors) & RAW_L2_ACTORS
     )
 
+    _intrabar_evaluation_active = any(
+        getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+        in ("interval", "on_change")
+        for strategy in strategies_for_plan.values()
+    )
+    raw_l2_book_view_levels = None
+    if _intrabar_evaluation_active and _raw_l2_actor_active:
+        from backend_nautilus.indicators.depth.book_view import (
+            DEFAULT_BOOK_VIEW_LEVELS,
+            validate_book_view_levels,
+        )
+
+        raw_l2_book_view_levels = validate_book_view_levels(
+            DEFAULT_BOOK_VIEW_LEVELS
+            if args.depth_levels is None else args.depth_levels
+        )
+    elif args.depth_levels is not None and args.depth_profile != "live-like":
+        print(
+            "Error: --l2-depth-levels requires --l2-depth-profile live-like "
+            "or an intrabar raw-L2 Replay",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     # Fail-closed --use-catalog/depth guard (JD round2 fix W5) — must run
     # BEFORE the catalog-vs-non-catalog branch below; the catalog lane is not
     # chunked, so it must never silently run a heavy depth/raw-L2 backtest.
@@ -4029,6 +4071,12 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
         getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
         for strategy in strategies_for_plan.values()
     )
+    if raw_l2_book_view_levels is not None:
+        from backend_nautilus.indicators.depth.book_view import book_view_declaration
+
+        strat._raw_l2_book_view_metadata = book_view_declaration(
+            raw_l2_book_view_levels
+        )
     engine.add_venue(**_build_replay_venue_kwargs(args, limit_fill_rule))
     engine.add_instrument(instrument)
 
@@ -4261,6 +4309,7 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
                         replay_end_ns=replay_end_ns,
                         maker_strategy=maker_strategy,
                         intrabar_strategy=intrabar_strategy,
+                        raw_l2_view_levels=raw_l2_book_view_levels,
                     )
                 if truncated:
                     # The unobserved remainder cannot seed a later day's empty bars.

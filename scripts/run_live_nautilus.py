@@ -783,6 +783,14 @@ NOTE: Must be run with .venv-nautilus Python:
         ),
     )
     parser.add_argument(
+        "--l2-depth-levels", type=int, default=None, dest="depth_levels",
+        help=(
+            "Raw-L2 book view levels per side in intrabar paper/testnet depth "
+            "sessions (1-100000; default 2000). Same option/name as Replay; "
+            "bar_close live Layering keeps its existing feed."
+        ),
+    )
+    parser.add_argument(
         "--allow-screening-depth-live", action="store_true", dest="allow_screening_depth_live",
         help=(
             "Acknowledge the SCREENING-only depth override. In paper, extends "
@@ -877,6 +885,18 @@ NOTE: Must be run with .venv-nautilus Python:
         parser.error(
             f"--capital must be a finite number > 0 (got {args.capital!r})."
         )
+    if args.depth_levels is not None:
+        from backend_nautilus.indicators.depth.book_view import (
+            MAX_BOOK_VIEW_LEVELS,
+            validate_book_view_levels,
+        )
+
+        try:
+            args.depth_levels = validate_book_view_levels(args.depth_levels)
+        except ValueError:
+            parser.error(
+                f"--l2-depth-levels must be between 1 and {MAX_BOOK_VIEW_LEVELS}"
+            )
     return args
 
 
@@ -5523,6 +5543,40 @@ def main() -> None:
         _required_depth_actors_live(loaded_strategy)
         if _intrabar_run_requires_brackets else ()
     )
+    _intrabar_raw_depth_actor_names = tuple(
+        name for name in _intrabar_depth_actor_names
+        if name in {
+            "LayeringActor", "PullingActor", "SpoofingActor", "FlippingActor",
+            "LTHTActor", "PassiveAbsorptionActor", "PayMovementActor",
+            "RefreshingActor",
+        }
+    )
+    _raw_l2_view_levels = None
+    _raw_l2_stored_limit = None
+    if _intrabar_raw_depth_actor_names:
+        from backend_nautilus.indicators.depth.book_view import (
+            DEFAULT_BOOK_VIEW_LEVELS,
+            live_stored_book_limit,
+            validate_book_view_levels,
+        )
+
+        try:
+            _raw_l2_view_levels = validate_book_view_levels(
+                DEFAULT_BOOK_VIEW_LEVELS
+                if getattr(args, "depth_levels", None) is None
+                else args.depth_levels
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
+        _raw_l2_stored_limit = live_stored_book_limit(_raw_l2_view_levels)
+    elif getattr(args, "depth_levels", None) is not None:
+        print(
+            "ERROR: --l2-depth-levels requires an intrabar paper/testnet "
+            "raw-L2 depth strategy.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     _reject_intrabar_evaluation_live(
         loaded_strategy, mainnet=getattr(args, "mainnet_exec", False),
     )
@@ -5930,6 +5984,12 @@ def main() -> None:
     except Exception as exc:
         log.error("Failed to build actors/strategy: %s", exc, exc_info=True)
         sys.exit(1)
+    if _raw_l2_view_levels is not None:
+        from backend_nautilus.indicators.depth.book_view import book_view_declaration
+
+        strategy_inst._raw_l2_book_view_metadata = book_view_declaration(
+            _raw_l2_view_levels
+        )
 
     # ── Paper live depth actors/session (T5/S7) ───────────────────────────────
     _live_depth_session = None
@@ -5939,6 +5999,7 @@ def main() -> None:
             LiveDepthSession,
             build_live_depth_actors,
         )
+        from backend_nautilus.indicators.depth.book_view import DEFAULT_BOOK_VIEW_LEVELS
         _live_depth_instances = build_live_depth_actors(
             _intrabar_depth_actors, registry, INSTRUMENT_ID,
         )
@@ -5956,6 +6017,10 @@ def main() -> None:
             raw_actors=_raw_depth_actors,
             bucketed_actors=_bucketed_depth_actors,
             strategy=strategy_inst,
+            book_view_levels=(
+                _raw_l2_view_levels
+                if _raw_l2_view_levels is not None else DEFAULT_BOOK_VIEW_LEVELS
+            ),
         )
         log.info(
             "Live paper depth actors enabled (SCREENING-only): %s — raw=%s bucketed=%s",
@@ -6532,8 +6597,16 @@ def main() -> None:
                     symbol="btcusdt",
                     testnet=args.testnet,
                     on_status=_l2_on_feed_state if _live_depth_session is not None else None,
+                    max_levels_per_side=_raw_l2_stored_limit,
                 )
                 _l2_feed_holder["feed"] = feed
+                if _live_depth_session is not None:
+                    _live_depth_session.set_feed_stats_provider(
+                        lambda: (
+                            _l2_feed_holder["feed"].book_stats()
+                            if _l2_feed_holder.get("feed") is not None else None
+                        )
+                    )
                 feed.start()
                 return feed
 

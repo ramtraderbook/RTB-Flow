@@ -3160,6 +3160,9 @@ class YAMLSignalStrategy(Strategy):
             metadata = {}
         metadata.update(self._entry_eval_guard_metadata())
         metadata.update(self._entry_refusal_metadata())
+        view = getattr(self, "_raw_l2_book_view_metadata", None)
+        if view:
+            metadata["raw_l2_book_view"] = dict(view)
         return metadata
 
     def entry_execution_result_metadata(self) -> dict[str, object]:

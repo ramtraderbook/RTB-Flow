@@ -9,7 +9,7 @@ from typing import Literal
 from backend.indicators.depth.walls import (
     WALL_REAPPEAR_WINDOW, WALL_THRESHOLD_ABS, WALL_THRESHOLD_SIGMA,
 )
-from backend_nautilus.indicators.depth.raw_book_tracker import valid_number
+from backend_nautilus.indicators.depth.raw_book_tracker import valid_number, _OwnedFloatBook
 
 Side = Literal['bid', 'ask']
 Status = Literal['seed', 'ready', 'gap', 'no_data', 'invalid']
@@ -73,9 +73,10 @@ class RawWallTracker:
     def update(self, timestamp_ms: float, bids: dict[float, float], asks: dict[float, float],
                *, gap: bool = False, no_data: bool = False) -> WallResult:
         def valid_book(book: dict[float, float]) -> bool:
-            return (isinstance(book, dict) and bool(book) and
-                    all(valid_number(p, positive=True) and valid_number(q, positive=True)
-                        for p, q in book.items()))
+            return (type(book) is _OwnedFloatBook or
+                    (isinstance(book, dict) and bool(book) and
+                     all(valid_number(p, positive=True) and valid_number(q, positive=True)
+                         for p, q in book.items())))
 
         status: Status | None = None
         if gap:

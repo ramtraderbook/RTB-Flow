@@ -27,6 +27,12 @@ from backend_nautilus.data.depth_data import (
     depth_actor_publication_sequences,
     depth_publication_checkpoint,
 )
+from backend_nautilus.indicators.depth.book_view import (
+    DEFAULT_BOOK_VIEW_LEVELS,
+    apply_book_view,
+    live_book_view_status,
+    validate_book_view_levels,
+)
 
 logger = logging.getLogger("live.depth")
 
@@ -271,6 +277,8 @@ class LiveDepthSession:
         bucketed_actors: Mapping[str, Any] | None = None,
         strategy: Any = None,
         stale_ms: int = DEPTH_STALE_MS,
+        book_view_levels: int = DEFAULT_BOOK_VIEW_LEVELS,
+        feed_stats_provider: Any = None,
     ) -> None:
         self.instrument_id = instrument_id
         self.registry = registry
@@ -278,6 +286,8 @@ class LiveDepthSession:
         self.bucketed_actors = dict(bucketed_actors or {})
         self.strategy = strategy
         self.stale_ms = int(stale_ms)
+        self._book_view_levels = validate_book_view_levels(book_view_levels)
+        self._feed_stats_provider = feed_stats_provider
         self._lock = threading.RLock()
         self._block_reason: str | None = "depth_no_data"
         self._feed_state = "connecting"
@@ -319,6 +329,9 @@ class LiveDepthSession:
 
     def attach_dispatcher(self, dispatcher: Any) -> None:
         self._dispatcher = dispatcher
+
+    def set_feed_stats_provider(self, provider: Any) -> None:
+        self._feed_stats_provider = provider
 
     def _strategy_hold(self, *, only_bucketed: bool = False) -> None:
         holder = None
@@ -601,6 +614,9 @@ class LiveDepthSession:
     ) -> None:
         if not isinstance(raw_snapshot, RawL2Snapshot):
             return
+        view_snapshot = apply_book_view(
+            raw_snapshot, self._book_view_levels, assume_ordered=True,
+        )
         ts_ms = int(raw_snapshot.ts_event // 1_000_000)
         try:
             mark = float(mark_price)
@@ -641,12 +657,12 @@ class LiveDepthSession:
                 self._recovery_checkpoint = depth_publication_checkpoint(self.registry)
             self._strategy_hold()
             for actor in self.raw_actors.values():
-                actor.on_data(raw_snapshot)
+                actor.on_data(view_snapshot)
             # Bucketed product is not produced from a suspect book.
             with self._lock:
                 self._clear_actor_keys()
                 self._strategy_hold()
-            self._deliver_strategy(raw_snapshot)
+            self._deliver_strategy(view_snapshot)
             self._maybe_warn_required_feeds(ts_ms)
             return
 
@@ -668,7 +684,7 @@ class LiveDepthSession:
             self._last_flag = None
         bucketed = None
         for actor in self.raw_actors.values():
-            actor.on_data(raw_snapshot)
+            actor.on_data(view_snapshot)
         if mark_blocked:
             with self._lock:
                 self._clear_actor_keys(self.bucketed_actors.keys())
@@ -726,7 +742,7 @@ class LiveDepthSession:
             return
 
         if publication_pending:
-            self._deliver_strategy(raw_snapshot)
+            self._deliver_strategy(view_snapshot)
             if bucketed is not None:
                 self._deliver_strategy(bucketed)
             self._maybe_warn_required_feeds(ts_ms)
@@ -737,7 +753,7 @@ class LiveDepthSession:
             self._invalid = False
             self._state = "ok"
             self._feed_state = "connected"
-        self._deliver_strategy(raw_snapshot)
+        self._deliver_strategy(view_snapshot)
         if bucketed is not None:
             self._deliver_strategy(bucketed)
         self._maybe_warn_required_feeds(ts_ms)
@@ -828,6 +844,16 @@ class LiveDepthSession:
                 "bucketed_actors": list(self.bucketed_actors),
                 "stale": stale,
             }
+            feed_stats = None
+            provider = self._feed_stats_provider
+            if callable(provider):
+                try:
+                    feed_stats = provider()
+                except Exception:
+                    feed_stats = None
+            out["book_view"] = live_book_view_status(
+                self._book_view_levels, feed_stats,
+            )
             out.update(self._dispatcher_stats)
             dispatcher = self._dispatcher
             stats_fn = getattr(dispatcher, "stats", None)

@@ -81,6 +81,77 @@ accepts `depth_profile` and `depth_levels` on the same Replay endpoint.
 The default is `full` (no clipping); omitting the profile preserves the
 existing output and argv.
 
+## Shared intrabar book view (raw-L2)
+
+In `evaluation.mode: interval` or `on_change`, Replay and paper/testnet live
+raw-L2 actors receive the same bounded view: the N levels nearest the touch on
+each side (highest bids, lowest asks). Both lanes call the same function
+(`backend_nautilus/indicators/depth/book_view.py::apply_book_view`) before any
+raw-L2 actor sees the snapshot, with one shared default `N = 2000` per side
+(`DEFAULT_BOOK_VIEW_LEVELS`). Change it with `--l2-depth-levels N`
+(1–100000) in either Replay (`run_backtest_nautilus.py`) or live
+(`run_live_nautilus.py`). `bar_close` Replay keeps the full loader feed and
+`bar_close` live Layering keeps its existing live book bound; only explicit
+`--l2-depth-profile live-like` keeps the historical Replay behavior.
+
+Choosing 2000: on the 2026-12-20 00:00 UTC recording, `$200` around the touch
+spanned about 1,435 levels per side (about 7 levels per dollar). Spoofing only
+marks candidates within `SPOOFING_NEAR_DISTANCE = $200` of mid; Pulling's
+`pulling_near_price` checks `$200` (its volume/count/zones still accumulate all
+changes); PayMovement pairs a pull and stack `$10–$200` apart (no bound from
+mid); PassiveAbsorption declares `$100` but its detector does not filter by
+price; Flipping groups by `$50`; LTHT, Layering, Refreshing and wall detection
+scan the whole book. 2000 levels therefore covers the stated `$200` spatial
+threshold with margin while bounding per-snapshot work.
+
+Replay projects the full loaded book and declares the view in `metrics.json`
+as `raw_l2_book_view` (`levels_per_side`, `default_levels`, `selection:
+nearest_touch`). Live keeps a deeper stored book bounded to `4 * N` levels per
+side (`live_stored_book_limit`; 8000 at the default) so levels that were
+outside the view but inside storage remain available after price moves; it
+projects the view before raw actors and declares both the view and seed/book
+coverage in the session snapshot under `depth_feed.book_view`
+(`levels_per_side`, `default_levels`, `selection`, `stored_book_limit_per_side`,
+`seed_limit_per_side`, `seed_levels_bid`, `seed_levels_ask`,
+`seed_may_be_truncated`, `stored_levels_bid`, `stored_levels_ask`,
+`pruned_ever`, `may_differ_from_replay`, `difference_sources`).
+
+**Seed/storage limit (honest comparison):** the live REST seed requests only
+Binance's maximum 1000 levels per side. Live therefore knows the seed's levels
+plus levels that later appear in diffs; unchanged levels outside the seed (and
+levels pruned by the bounded store after large moves) are absent. Replay starts
+from the full recorded book. With the same diffs and the same starting book,
+both paths publish identical keys for all eight raw actors; after a real REST
+seed the live view can still differ from Replay when price brings unchanged
+levels outside the seed into the view. That condition is exposed as
+`may_differ_from_replay: true` with source `seed_bounded_unchanged_levels` (and/or
+`stored_limit_pruned`). Measured over 3000 recorded 100 ms samples on
+2026-12-20 00:00–00:05 UTC (seed = top 1000/side, view = 2000/side, storage
+limit = 8000/side; price moved ~$273): the live view differed from Replay on all
+3000 samples, missing 418.7 levels on average when differing (max 2000 at the
+first seed sample; stored book reached ~5958 bid / 5608 ask levels without
+pruning in those 5 minutes).
+
+**Measured Replay cost** (same recorded 5-minute window, streamed in 20-minute
+loader sub-windows; actor timings over 120 consecutive real snapshots, per
+snapshot). Baseline full book: loader 5.05 ms, Layering+Pulling ~120.4 ms
+mean (~111.3 ms median), all eight ~876.7 ms mean (~851.0 ms median). With the
+shared view (`N=2000`, optimized in-place ordered projection, shared actor
+fast paths): loader 5.52 ms, projection ~0.24 ms mean (~0.21 ms median),
+CustomData ~0.003 ms, Layering+Pulling ~4.05 ms mean (~3.50 ms median), all
+eight ~38.7 ms mean (~33.9 ms median). Extrapolated over 864,000 samples/day:
+base loader/projection ~1.38 h; 2 actors ~2.36 h total; 8 actors ~10.67 h
+total (actors dominate at 8). The loader/reconstruction lives in
+hashed/canonical files and was not edited; the unhashed projection path was
+optimized to mutate the existing snapshot arrays in place and use the ordered
+snapshot contract, avoiding a second `CustomData`/`RawL2Snapshot` copy. The
+raw-actor fast path accepts the already-validated float book without re-scanning
+it (same validation fallback for other inputs).
+
+No empirical live/replay parity is claimed: the tests cover identical diffs
+from the same starting book across all eight actors, and the seed/storage
+difference is disclosed. Depth remains SCREENING-only and non-promotable.
+
 ## Reference replacements are not market withdrawals
 
 `RawL2Snapshot.reseed` is optional metadata (default `False`), separate from

@@ -350,7 +350,16 @@ required_conditions:
     a mano); la suscripción y las retenciones por gap incluyen las claves depth
     del operando derecho (`value_indicator` + `value_timeframe`), resueltas con
     el mismo mapeo. Una estrategia sin clave depth observada no se suscribe a
-    nada. La
+    nada. En modos intrabar (`interval`/`on_change`) los actores raw-L2 y la
+    estrategia reciben la misma vista acotada del libro que en Replay: los N
+    niveles más cercanos al touch por lado (default 2000; opción
+    `--l2-depth-levels N`, 1–100000, mismo nombre en Replay y live; declarada en
+    `metrics.json` como `raw_l2_book_view` y en el snapshot live bajo
+    `depth_feed.book_view`). El libro almacenado en live es más profundo y
+    acotado (`4 * N` por lado); el seed REST trae hasta 1000 niveles por lado,
+    así que `book_view.may_differ_from_replay` declara cuándo niveles sin
+    cambios fuera del seed/almacenamiento pueden hacer que la vista live difiera
+    de Replay. `bar_close` conserva su feed anterior. La
     comparación corre solo después de que todos los actores depth procesaron el
     mismo snapshot (Nautilus inicia actores antes que estrategias; fijado por un
     test con `BacktestEngine` real). `now_ms` es el `ts_event` del snapshot y el

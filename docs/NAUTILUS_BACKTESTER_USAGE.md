@@ -656,7 +656,7 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--data-dir PATH` | `data/` | Historical data root directory |
 | `--depth-provider {live,cryptohftdata}` | Omitted: existing source under `--data-dir` | Explicit raw-L2 source for standalone Replay only |
 | `--l2-depth-profile {full,live-like}` | `full` | Explicit profiles are standalone Replay only; `live-like` requires an explicit `--depth-provider` |
-| `--l2-depth-levels N` | 2000 with `live-like` | Keep at most N levels per side (1–100000); invalid outside `live-like` |
+| `--l2-depth-levels N` | 2000 with `live-like` or intrabar raw-L2 Replay | Keep at most N levels per side (1–100000). Shared option/name with live; changes the intrabar raw-L2 book view or `live-like` profile |
 | `--strategies-dir PATH` | `backend/signals/strategies/` | YAML strategies directory |
 | `--output DIR` | `results/nautilus_<ts>_<strat>/` | Output directory |
 | `--verbose` / `-v` | Off | Enable detailed logging and progress |
@@ -1033,6 +1033,21 @@ unchanged when the flags are omitted.
 
 Explicit depth selectors (including an explicit `full` profile) are rejected
 in Cribado, parity comparisons, and bound or Generator-associated Replay.
+
+#### Intrabar raw-L2 book view (S14)
+
+In Replay `evaluation.mode: interval` / `on_change` with raw-L2 actors, the
+full loaded book is projected before any raw-L2 actor sees it to the N nearest
+touch levels per side (highest bids / lowest asks). One shared implementation
+(`backend_nautilus/indicators/depth/book_view.py`) and one shared default
+(`2000` levels per side; `--l2-depth-levels N`, 1–100000, same option/name in
+Replay and live) are used by both lanes. The view is declared in
+`metrics.json` as `raw_l2_book_view` (`levels_per_side`, `default_levels`,
+`selection: nearest_touch`), and in the live session snapshot `depth_feed.book_view`.
+`bar_close` Replay keeps its existing feed; existing `--l2-depth-profile
+live-like` behavior and labels are unchanged. See
+[raw-L2 Replay](NAUTILUS_RAW_DEPTH_REPLAY.md#shared-intrabar-book-view-raw-l2)
+for actor thresholds, live storage/seed limits and measured cost.
 They are not Campaign inputs: Campaign action bodies and CLI parsers reject
 unknown controls (the sensitivity wrapper forwards extra arguments to the
 robustness CLI, which rejects these flags). Generator's strict LLM and
