@@ -68,6 +68,9 @@ from collections import deque
 from typing import Any, Callable, Optional
 
 from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.indicators.depth.book_view import (
+    BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +189,14 @@ class LiveL2BookReconstructor:
         self._pending_reseed = False
         self._bids: dict[float, float] = {}
         self._asks: dict[float, float] = {}
+        # Per-side extreme touch anchors since the last seed.  Pruning must
+        # never tighten on the side the price is leaving: when price rises,
+        # the bid anchor stays at the lowest bid touch seen (so lower bids
+        # needed on a return stay), and when price falls, the ask anchor stays
+        # at the highest ask touch seen.  Anchors move only toward new price
+        # extremes (expanding the retained band), never back inward.
+        self._bid_anchor: Optional[float] = None
+        self._ask_anchor: Optional[float] = None
         self._synced = False
         self._last_update_id = -1
         self._prev_u: Optional[int] = None
@@ -203,26 +214,44 @@ class LiveL2BookReconstructor:
     def _prune_book(self) -> None:
         band = self._price_band_per_side_usd
         if band is not None:
-            # Price-band retention: keep every level within the recorder's
-            # top-20 $100 buckets range plus the configured margin around the
-            # current touch.  Bounded memory by price range, not level count.
+            # Price-band retention anchored to the per-side extreme touch
+            # since the seed (never to the current touch alone): keeping the
+            # extreme anchor ensures a normal move never discards levels on
+            # the side the price is leaving that it may need when it returns.
+            # A high safety cap trims only pathological growth.
             if self._bids:
                 best_bid = max(self._bids)
-                cutoff_bid = best_bid - band
+                if self._bid_anchor is None or best_bid < self._bid_anchor:
+                    self._bid_anchor = best_bid
+                cutoff_bid = self._bid_anchor - band
                 if min(self._bids) < cutoff_bid:
                     self._bids = {
                         price: qty for price, qty in self._bids.items()
                         if price >= cutoff_bid
                     }
                     self._pruned_ever = True
+                if len(self._bids) > BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE:
+                    keep = sorted(self._bids, reverse=True)[
+                        :BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE
+                    ]
+                    self._bids = {price: self._bids[price] for price in keep}
+                    self._pruned_ever = True
             if self._asks:
                 best_ask = min(self._asks)
-                cutoff_ask = best_ask + band
+                if self._ask_anchor is None or best_ask > self._ask_anchor:
+                    self._ask_anchor = best_ask
+                cutoff_ask = self._ask_anchor + band
                 if max(self._asks) > cutoff_ask:
                     self._asks = {
                         price: qty for price, qty in self._asks.items()
                         if price <= cutoff_ask
                     }
+                    self._pruned_ever = True
+                if len(self._asks) > BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE:
+                    keep = sorted(self._asks)[
+                        :BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE
+                    ]
+                    self._asks = {price: self._asks[price] for price in keep}
                     self._pruned_ever = True
             return
         limit = self._max_levels_per_side
@@ -272,6 +301,8 @@ class LiveL2BookReconstructor:
         diffs from a dropped connection can never be trusted to bridge)."""
         self._bids = {}
         self._asks = {}
+        self._bid_anchor = None
+        self._ask_anchor = None
         self._synced = False
         self._last_update_id = -1
         self._prev_u = None
@@ -289,6 +320,8 @@ class LiveL2BookReconstructor:
         self._pending_reseed = self._has_emitted
         self._bids = {float(p): float(q) for p, q in bids.items() if float(q) > 0}
         self._asks = {float(p): float(q) for p, q in asks.items() if float(q) > 0}
+        self._bid_anchor = None
+        self._ask_anchor = None
         self._seed_bid_levels = len(self._bids)
         self._seed_ask_levels = len(self._asks)
         self._prune_book()

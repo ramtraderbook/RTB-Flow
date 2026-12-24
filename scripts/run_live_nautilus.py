@@ -1027,10 +1027,9 @@ def _check_live_feed_coverage(
 
     fed_depth_keys: set[str] = set()
     if live_depth_actors:
-        from backend_nautilus.live.live_depth import ACTOR_KEYS
+        from backend_nautilus.live.live_depth import fed_depth_keys_for_actors
 
-        for actor in live_depth_actors:
-            fed_depth_keys.update(ACTOR_KEYS.get(str(actor), ()))
+        fed_depth_keys.update(fed_depth_keys_for_actors(live_depth_actors))
 
     def _unfed_names(names: tuple[str, ...]) -> list[tuple[str, str]]:
         unfed = find_unfed_condition_sources(list(names))
@@ -3693,9 +3692,13 @@ class _PublisherThread(threading.Thread):
         # When native exit rejection retries exceed the ceiling, report
         # "exit_wedged" so consumers (frontend, supervisor) can alert.
         _status = "running"
+        _exit_retry = None
         try:
             if getattr(self._strategy, "is_exit_wedged", lambda: False)():
                 _status = "exit_wedged"
+            getter = getattr(self._strategy, "live_close_retry_status", None)
+            if callable(getter):
+                _exit_retry = getter()
         except Exception:
             pass
 
@@ -3996,6 +3999,7 @@ class _PublisherThread(threading.Thread):
             ),
             "indicator_engine": self._indicator_engine,
             "status": _status,
+            **({"exit_retry": _exit_retry} if _exit_retry is not None else {}),
             "strategy": self._args.strategy,
             "symbol": "BTCUSDT-PERP",
             "mode": _mode,
@@ -5604,9 +5608,18 @@ def main() -> None:
     _intrabar_run_requires_brackets = _intrabar_run_requires_native_brackets(loaded_strategy)
     _reject_replay_only_depth_live(loaded_strategy)
     _reject_intrabar_depth_lane_live(loaded_strategy, args)
+    _required_depth_actor_names = _required_depth_actors_live(loaded_strategy)
     _intrabar_depth_actor_names = (
-        _required_depth_actors_live(loaded_strategy)
+        _required_depth_actor_names
         if _intrabar_run_requires_brackets else ()
+    )
+    # bar_close has no LiveDepthSession, but LayeringActor is still built and
+    # fed by LiveL2FeedThread (all other depth actors are rejected for it), so
+    # coverage must count Layering as fed for bar_close too.
+    _coverage_depth_actor_names = (
+        _intrabar_depth_actor_names
+        if _intrabar_run_requires_brackets
+        else tuple(name for name in _required_depth_actor_names if name == "LayeringActor")
     )
     _intrabar_raw_depth_actor_names = tuple(
         name for name in _intrabar_depth_actor_names
@@ -5675,7 +5688,7 @@ def main() -> None:
         sys.exit(2)
     _check_live_feed_coverage(
         args.strategy, args.strategies_dir, loaded_strategy=loaded_strategy,
-        live_depth_actors=_intrabar_depth_actor_names,
+        live_depth_actors=_coverage_depth_actor_names,
     )
 
     # ── M1 (fill-fidelity R2/R4): paper + testnet-exec latency-receipt gate ────

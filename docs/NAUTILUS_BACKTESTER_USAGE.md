@@ -336,7 +336,17 @@ evaluation:
   STOP_LIMIT) orders; the Algo Order API exposes POST/DELETE/GET with no amend.
   So in live intrabar modes a resize submits the NEW replace-only stop FIRST
   and cancels the old stop only after the new one is accepted; if the new stop
-  is rejected the old accepted stop stays. A second resize while a replacement
+  is rejected the old accepted stop stays. One protection classification is
+  used by every retry/accept/replace/cancel/arm site: a dispatched market or
+  reduce-only close covers its quantity while not terminal; a STOP that has
+  triggered or begun to fill is executing and is never cancelled or replaced
+  (it covers its leaves, and open quantity beyond it gets its own cover); an
+  accepted untriggered stop covers its leaves; a resting target covers nothing,
+  filled in part or not. Live intrabar close rejections keep retrying after the
+  old four-attempt ceiling with bounded increasing event-time spacing (1s, 2s,
+  4s ... capped at 30s), restore a protective stop when the venue accepts one,
+  log one CRITICAL per episode and surface `exit_wedged`/`exit_retry` in the
+  snapshot without a per-event retry storm. A second resize while a replacement
   is pending updates its target (no extra stop emitted in that window); all
   stop ids are tracked so a fill of the old stop while the new one is in flight,
   both reduce-only stops triggering, and a position close all end with no
@@ -1053,11 +1063,16 @@ Replay and live) are used by both lanes. The view is declared in
 `bar_close` Replay keeps its existing feed; existing `--l2-depth-profile
 live-like` behavior and labels are unchanged. Live storage follows the session:
 raw-only intrabar keeps `4 * N` levels/side; any bucketed actor keeps the
-`$2,500`/side price band (`20 * $100` buckets + `$500` margin, bounded by price
-not level count); `bar_close` stays unbounded. Bucketed depth keys stay blocked
-for entries (`bucketed_warming_up`, progress in `bucketed_warmup`) until both
-sides show 20 non-empty buckets and 300 s since seed/reseed; `dom_mid_price` is
-exempt and raw-only strategies are not blocked. See
+`$4,000`/side price band (`20 * $100` buckets + `$2,000` margin, monotonic
+per-side extreme-touch anchor so leaving-side levels survive a normal move,
+100,000-level/side pathological safety cap; bounded by price not level count);
+`bar_close` stays unbounded. Bucketed depth keys stay blocked for entries
+(`bucketed_warming_up`, progress in `bucketed_warmup`) until both sides show 20
+non-empty buckets and 300 s of valid-book exchange time since seed/reseed;
+`dom_mid_price` is exempt and raw-only strategies are not blocked. At coverage
+completion windowed history restarts from the complete book and stacking keys
+wait another 300 s (`bucketed_window_warming_up`), for 600 s total for the
+stacking family (DOM/walls/exhaustion 300 s). `status()` is read-only. See
 [raw-L2 Replay](NAUTILUS_RAW_DEPTH_REPLAY.md#shared-intrabar-book-view-raw-l2)
 for actor thresholds, coverage criterion, live storage/seed limits, cost and
 parity measurements.
@@ -2437,10 +2452,14 @@ values remembered; cleared values never compare as a change). After a seed or
 reseed, depth-dependent bucketed keys also wait for coverage (`state` and
 `entry_block_reason`: `bucketed_warming_up`; progress in `bucketed_warmup` and
 `bucketed_warmup_progress`) until both sides show 20 non-empty `$100` buckets
-and 300 s of exchange time elapsed (recorded diffs: ~92% of full-book bucket
-quantity at 5 min); `dom_mid_price` is exempt, raw-only strategies are not
-blocked and exits keep working, and a reseed replaces the old book like the
-Data recorder. The `depth_feed`
+and 300 s of valid-book exchange time elapsed (recorded diffs: ~92% of
+full-book bucket quantity at 5 min); `dom_mid_price` is exempt, raw-only
+strategies are not blocked and exits keep working, and a reseed replaces the
+old book like the Data recorder. On completion the windowed actors reset their
+history from the complete book and stacking keys wait until the 300 s window is
+full (`bucketed_window_warming_up`; total waits DOM/walls/exhaustion 300 s,
+stacking 600 s). Status is read-only; only exchange-time valid-book snapshots
+advance completion. The `depth_feed`
 status is honest: whenever a key required by the strategy is held or `None`, or
 an entry is blocked by depth, `state` is not `ok` and `entry_block_reason` names
 it (for example `mark_price_missing`, `mark_price_stale`,

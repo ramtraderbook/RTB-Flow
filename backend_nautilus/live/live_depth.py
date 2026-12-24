@@ -118,6 +118,28 @@ ACTOR_KEYS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Keys an actor's exact published key set includes but which this feed can
+# never fill (published as explicit None).  Coverage must not treat them as
+# fed merely because their actor is built.  StackingActor's refreshing_* keys
+# are only real when RefreshingActor (which owns them) is also built.
+ACTOR_NEVER_FILLED_KEYS: dict[str, frozenset[str]] = {
+    "DepthSnapshotActor": frozenset({"dom_best_bid", "dom_spread", "dom_spread_ticks"}),
+    "StackingActor": frozenset({
+        "refreshing_levels", "refreshing_active", "refreshing_side",
+    }),
+}
+
+
+def fed_depth_keys_for_actors(actor_names: Any) -> frozenset[str]:
+    """Keys actually fillable by the built/feed depth actors in this lane."""
+    keys: set[str] = set()
+    for name in actor_names or ():
+        actor_name = str(name)
+        keys.update(ACTOR_KEYS.get(actor_name, ()))
+        keys.difference_update(ACTOR_NEVER_FILLED_KEYS.get(actor_name, ()))
+    return frozenset(keys)
+
+
 # Stated freshness limit on the exchange-event-time clock.
 DEPTH_STALE_MS = 15_000
 # A bucketed snapshot needs a present and fresh exchange mark price. Recorder
@@ -127,6 +149,35 @@ DEPTH_STALE_MS = 15_000
 MARK_PRICE_MAX_AGE_MS = 10_000
 # One WARNING when a required feed has not delivered after this delay.
 REQUIRED_FEED_WARN_DELAY_MS = 15_000
+
+# A5: windowed bucketed actors must start their history from the complete
+# book when coverage completes, then wait until that history window is full.
+# DOM/walls/exhaustion have no rolling history window (walls reset their
+# age/peak memory at release); stacking carries the 5-minute rolling window.
+BUCKETED_HISTORY_WINDOW_DEFAULT_S: dict[str, float] = {
+    "StackingActor": 300.0,
+}
+BUCKETED_KEY_FAMILY_WAITS_S: dict[str, float] = {
+    "dom": 300.0,
+    "walls": 300.0,
+    "exhaustion": 300.0,
+    "stacking": 300.0 + BUCKETED_HISTORY_WINDOW_DEFAULT_S["StackingActor"],
+}
+BUCKETED_ACTOR_KEY_FAMILY: dict[str, str] = {
+    "DepthSnapshotActor": "dom",
+    "WallActor": "walls",
+    "ExhaustionActor": "exhaustion",
+    "StackingActor": "stacking",
+}
+BUCKETED_WINDOWED_KEYS: dict[str, frozenset[str]] = {
+    "StackingActor": frozenset({
+        "stacking_bid_volume_5m", "stacking_ask_volume_5m",
+        "stacking_bid_count_5m", "stacking_ask_count_5m",
+        "stacking_dominant", "stacking_significant_last",
+        "stacking_near_price", "stacking_zones",
+        "stacking_direction_signal", "sat_on_bid", "sat_on_offer",
+    }),
+}
 
 
 def required_depth_actors(loaded_strategy: Any) -> tuple[str, ...]:
@@ -349,6 +400,7 @@ class LiveDepthSession:
         self._bucketed_warmup_bid_buckets = 0
         self._bucketed_warmup_ask_buckets = 0
         self._bucketed_warmup_complete = False
+        self._bucketed_warmup_completed_ts_ms: int | None = None
         if strategy is not None:
             try:
                 cfg = getattr(strategy, "_config", None)
@@ -478,10 +530,58 @@ class LiveDepthSession:
         self._bucketed_warmup_bid_buckets = 0
         self._bucketed_warmup_ask_buckets = 0
         self._bucketed_warmup_complete = False
+        self._bucketed_warmup_completed_ts_ms = None
+        self._reset_bucketed_actor_history()
+
+    def _reset_bucketed_actor_history(self) -> None:
+        """Reset per-actor book history before a new complete-book window."""
+        for actor in self.bucketed_actors.values():
+            reset = getattr(actor, "reset_book_history", None)
+            if not callable(reset):
+                continue
+            try:
+                reset()
+            except Exception:
+                logger.exception("LiveDepthSession: actor history reset failed")
+
+    def _actor_history_window_ms(self, name: str, actor: Any) -> int:
+        getter = getattr(actor, "book_history_window_seconds", None)
+        seconds = BUCKETED_HISTORY_WINDOW_DEFAULT_S.get(name, 0.0)
+        if callable(getter):
+            try:
+                seconds = float(getter())
+            except Exception:
+                pass
+        try:
+            return max(0, int(float(seconds) * 1000))
+        except (TypeError, ValueError):
+            return 0
+
+    def _windowed_actor_families(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for name, actor in self.bucketed_actors.items():
+            window_ms = self._actor_history_window_ms(name, actor)
+            if window_ms <= 0:
+                continue
+            keys = BUCKETED_WINDOWED_KEYS.get(
+                name, frozenset(ACTOR_KEYS.get(name, ())),
+            )
+            out[name] = {
+                "keys": keys,
+                "required_ms": window_ms,
+                "family": BUCKETED_ACTOR_KEY_FAMILY.get(name, name),
+            }
+        return out
 
     def _bucketed_warmup_progress_at(
         self, now_ms: float | None,
     ) -> dict[str, Any]:
+        """Pure view of warm-up/window progress (never mutates state).
+
+        Completion is recorded only from a valid book snapshot's exchange
+        event time in `process_snapshot`; `status()` may pass wall-clock or
+        stale time and must not advance or complete anything.
+        """
         required_ms = max(1, int(BUCKETED_WARMUP_MIN_SECONDS * 1000))
         required_buckets = int(BUCKETED_WARMUP_REQUIRED_BUCKETS)
         start = self._bucketed_warmup_start_ts_ms
@@ -510,23 +610,43 @@ class LiveDepthSession:
             min(1.0, elapsed_ms / required_ms)
             if start is not None and now_value is not None else 0.0
         )
-        covered = bool(
-            self._bucketed_warmup_complete
-            or (
-                start is not None
-                and elapsed_ms >= required_ms
-                and bid_buckets >= required_buckets
-                and ask_buckets >= required_buckets
-            )
-        )
-        if covered:
-            self._bucketed_warmup_complete = True
+        covered = bool(self._bucketed_warmup_complete)
         progress = 1.0 if covered else min(bucket_fraction, time_fraction)
+        if not covered and progress >= 1.0:
+            # Wall-clock callers must never observe a completed progress bar
+            # before a valid exchange-time snapshot completes the warm-up.
+            progress = 0.999999
         remaining_ms = (
             max(0, required_ms - elapsed_ms) if start is not None else required_ms
         )
+
+        completed_ts = self._bucketed_warmup_completed_ts_ms
+        window_holds: dict[str, dict[str, Any]] = {}
+        window_remaining_ms = 0
+        window_complete = True
+        for name, family in self._windowed_actor_families().items():
+            required_window = int(family["required_ms"])
+            if covered and completed_ts is not None and now_value is not None:
+                window_elapsed = max(0, int(now_value - float(completed_ts)))
+            else:
+                window_elapsed = 0
+            remaining_window = max(0, required_window - window_elapsed)
+            actor_complete = bool(covered and remaining_window == 0)
+            if not actor_complete:
+                window_complete = False
+            window_remaining_ms = max(window_remaining_ms, remaining_window)
+            window_holds[name] = {
+                "family": family["family"],
+                "keys": sorted(family["keys"]),
+                "required_ms": required_window,
+                "elapsed_ms": window_elapsed,
+                "remaining_ms": remaining_window,
+                "complete": actor_complete,
+            }
+        if not window_holds:
+            window_complete = True
         return {
-            "active": bool(self.bucketed_actors) and not covered,
+            "active": bool(self.bucketed_actors) and not (covered and window_complete),
             "covered": covered,
             "progress": progress,
             "required_seconds": BUCKETED_WARMUP_MIN_SECONDS,
@@ -537,7 +657,24 @@ class LiveDepthSession:
             "ask_buckets": ask_buckets,
             "required_buckets": required_buckets,
             "started_ts_ms": start,
+            "completed_ts_ms": completed_ts,
+            "window_required_ms": max(
+                (info["required_ms"] for info in window_holds.values()),
+                default=0,
+            ),
+            "window_remaining_ms": window_remaining_ms,
+            "window_complete": window_complete,
+            "window_holds": window_holds,
+            "total_wait_seconds_by_key_family": dict(BUCKETED_KEY_FAMILY_WAITS_S),
         }
+
+    def _complete_bucketed_warmup(self, ts_ms: int) -> None:
+        """Record coverage completion from a valid exchange-time snapshot."""
+        self._bucketed_warmup_complete = True
+        self._bucketed_warmup_completed_ts_ms = int(ts_ms)
+        # Start windowed history from the complete book: reset before feeding
+        # this same complete snapshot to the actors.
+        self._reset_bucketed_actor_history()
 
     def _bucketed_warmup_block_reason(
         self, now_ms: float | None, strategy_name: str | None = None,
@@ -545,9 +682,29 @@ class LiveDepthSession:
         if not self._strategy_needs_bucketed_warmup(strategy_name):
             return None
         warmup = self._bucketed_warmup_progress_at(now_ms)
-        if warmup["covered"]:
-            return None
-        return "bucketed_warming_up"
+        if not warmup["covered"]:
+            return "bucketed_warming_up"
+        watched = self._watched_keys_by_strategy()
+        required = self._required_keys_by_strategy()
+        if strategy_name is not None:
+            relevant = watched.get(strategy_name, frozenset()) | required.get(
+                strategy_name, frozenset(),
+            )
+        else:
+            names = set(watched) | set(required)
+            if names:
+                relevant = frozenset().union(*(
+                    watched.get(name, frozenset()) | required.get(name, frozenset())
+                    for name in names
+                ))
+            else:
+                relevant = self._bucketed_keys()
+        for name, info in warmup["window_holds"].items():
+            if not (set(info["keys"]) & set(relevant)):
+                continue
+            if not info["complete"]:
+                return "bucketed_window_warming_up"
+        return None
 
     def _watched_keys_by_strategy(self) -> dict[str, frozenset[str]]:
         strategy = self.strategy
@@ -845,14 +1002,29 @@ class LiveDepthSession:
             self._strategy_hold(only_bucketed=True)
         elif emit_bucketed:
             bucketed = bucket_live_book(raw_snapshot, self._mark_price, self.instrument_id)
+            bid_buckets = len(bucketed.bid_prices)
+            ask_buckets = len(bucketed.ask_prices)
+            with self._lock:
+                self._bucketed_warmup_bid_buckets = bid_buckets
+                self._bucketed_warmup_ask_buckets = ask_buckets
+                start = self._bucketed_warmup_start_ts_ms
+                required_ms = max(
+                    1, int(BUCKETED_WARMUP_MIN_SECONDS * 1000),
+                )
+                required_buckets = int(BUCKETED_WARMUP_REQUIRED_BUCKETS)
+                if (
+                    not self._bucketed_warmup_complete
+                    and start is not None
+                    and int(ts_ms) - int(start) >= required_ms
+                    and bid_buckets >= required_buckets
+                    and ask_buckets >= required_buckets
+                ):
+                    self._complete_bucketed_warmup(int(ts_ms))
             for actor in self.bucketed_actors.values():
                 actor.on_data(bucketed)
             with self._lock:
                 self._bucketed_snapshots += 1
                 self._last_second = second
-                self._bucketed_warmup_bid_buckets = len(bucketed.bid_prices)
-                self._bucketed_warmup_ask_buckets = len(bucketed.ask_prices)
-                self._bucketed_warmup_progress_at(ts_ms)
         else:
             with self._lock:
                 self._last_second = self._last_second if self._last_second is not None else second
@@ -948,8 +1120,8 @@ class LiveDepthSession:
     # ── status ───────────────────────────────────────────────────────────────
 
     def status(self, now_ms: float | None = None) -> dict[str, Any]:
+        """Read-only status view (safe to call from the publisher thread)."""
         with self._lock:
-            self._maybe_warn_required_feeds(now_ms)
             last_valid = self._last_valid_ts_ms
             stale = False
             if now_ms is not None and last_valid is not None:
@@ -974,7 +1146,6 @@ class LiveDepthSession:
                 and required_reason is None
             )
             held_keys = self._current_held_keys()
-            self._held_keys = held_keys
             required_keys = sorted({
                 key
                 for keys in self._required_keys_by_strategy().values()

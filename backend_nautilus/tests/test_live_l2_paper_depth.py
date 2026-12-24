@@ -1029,11 +1029,11 @@ def test_missing_required_mark_feed_warns_once_after_15s(tmp_path, caplog):
         _raw(instrument.id, 1_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 0.0,
     )
     with caplog.at_level(logging.WARNING, logger="live.depth"):
-        session.status(BASE_MS + 1_000)
+        session.entry_block_reason(BASE_MS + 1_000)
         assert not [r for r in caplog.records if r.name == "live.depth"]
-        session.status(BASE_MS + 16_000)
+        session.entry_block_reason(BASE_MS + 16_000)
         for extra_minute in (60_000, 120_000, 180_000):
-            session.status(BASE_MS + 16_000 + extra_minute)
+            session.entry_block_reason(BASE_MS + 16_000 + extra_minute)
     warnings = [
         r.getMessage() for r in caplog.records
         if r.name == "live.depth" and r.levelno >= logging.WARNING
@@ -1052,10 +1052,10 @@ def test_missing_required_depth_feed_warns_once_after_15s(tmp_path, caplog):
         operator="==", value="BULLISH",
     )
     with caplog.at_level(logging.WARNING, logger="live.depth"):
-        session.status(BASE_MS)
-        session.status(BASE_MS + 16_000)
-        session.status(BASE_MS + 76_000)
-        session.status(BASE_MS + 136_000)
+        session.entry_block_reason(BASE_MS)
+        session.entry_block_reason(BASE_MS + 16_000)
+        session.entry_block_reason(BASE_MS + 76_000)
+        session.entry_block_reason(BASE_MS + 136_000)
     warnings = [
         r.getMessage() for r in caplog.records
         if r.name == "live.depth" and r.levelno >= logging.WARNING

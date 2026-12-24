@@ -358,17 +358,23 @@ required_conditions:
     `depth_feed.book_view`). El libro almacenado en live sigue lo que la sesión
     necesita: solo actores raw en intrabar mantiene `4 * N` niveles por lado;
     cualquier actor bucketed (solo o con raw) mantiene una banda de precio de
-    `$2,500` por lado (`20 * $100` buckets + margen de `$500`, acotada por
-    precio y no por cantidad de niveles, independiente de N); `bar_close`
-    queda sin acotar. El seed REST trae hasta 1000 niveles por lado, así que las
-    claves bucketed de profundidad quedan bloqueadas para entradas
+    `$4,000` por lado (`20 * $100` buckets + margen de `$2,000`, anclada al
+    extremo de touch por lado para no descartar el lado que el precio deja y
+    puede necesitar al volver, con tope patológico de 100.000 niveles por lado,
+    acotada por precio y no por cantidad de niveles, independiente de N);
+    `bar_close` queda sin acotar. El seed REST trae hasta 1000 niveles por lado,
+    así que las claves bucketed de profundidad quedan bloqueadas para entradas
     (`state: bucketed_warming_up`, `entry_block_reason: bucketed_warming_up`,
     progreso en `bucketed_warmup` y `bucketed_warmup_progress`) hasta tener 20
-    buckets no vacíos por lado y 300 s de tiempo de exchange desde el seed o
-    reseed (~92% de la cantidad de buckets del libro completo a los 5 min).
-    `dom_mid_price` queda exento (solo mark price), las estrategias solo-raw no
-    se bloquean y una posición abierta conserva sus salidas; un reseed
-    reemplaza el libro anterior como el recorder de Data.
+    buckets no vacíos por lado y 300 s de tiempo de exchange con libro válido
+    desde el seed o reseed (~92% de la cantidad de buckets del libro completo a
+    los 5 min); `status()` es solo lectura. Al completarse la cobertura la
+    historia de los actores con ventana se reinicia desde el libro completo y
+    las claves de stacking esperan la ventana de 300 s
+    (`bucketed_window_warming_up`; espera total DOM/walls/exhaustion 300 s,
+    stacking 600 s). `dom_mid_price` queda exento (solo mark price), las
+    estrategias solo-raw no se bloquean y una posición abierta conserva sus
+    salidas; un reseed reemplaza el libro anterior como el recorder de Data.
     `book_view.may_differ_from_replay` declara cuándo niveles sin cambios fuera
     del seed pueden hacer que la vista live difiera de Replay. `bar_close`
     conserva su feed anterior. La
@@ -654,7 +660,16 @@ Semántica y garantías:
   intrabar el `STOP_MARKET` no se puede modificar (adaptador Binance 1.231 sólo
   amenda LIMIT y envía el stop por `new_algo_order`): el stop nuevo se envía
   primero y el viejo se cancela recién cuando el nuevo fue aceptado; si el nuevo
-  es rechazado, el viejo aceptado sigue protegiendo. Un segundo resize mientras
+  es rechazado, el viejo aceptado sigue protegiendo. Clasificación única de
+  protección: un cierre a mercado/reduce-only despachado y no terminal es
+  salida en vuelo por su cantidad; un STOP disparado o que ya empezó a llenarse
+  está ejecutando y nunca se cancela ni reemplaza (cubre sus `leaves_qty` y lo
+  abierto más allá necesita su propia cobertura); un stop aceptado sin disparar
+  cubre sus `leaves_qty`; un objetivo que descansa no cubre nada (lleno en parte
+  o no). Cierres live intrabar rechazados siguen reintentando con espaciamiento
+  creciente acotado en tiempo de exchange (1s,2s,4s... máx 30s), restauran un
+  stop protector cuando el venue lo acepta, emiten un solo CRITICAL por episodio
+  y exponen `exit_wedged`/`exit_retry` en el snapshot. Un segundo resize mientras
   hay un reemplazo pendiente actualiza el objetivo sin abrir otro stop; los ids
   de todos los stops se siguen para que un fill del viejo en vuelo, dos stops
   reduce-only disparados o un cierre de posición no dejen stops huérfanos ni

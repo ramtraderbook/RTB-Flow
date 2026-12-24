@@ -1701,12 +1701,15 @@ def test_live_depth_feed_coverage_only_fed_keys_use_built_actor(
     assert dom_name in err and "dom_mid_price" in err
     assert "NEVER generate" in err
 
-    # Without a depth session (the other lanes) the message stays as before.
+    # A depth key whose actor is not built in this lane still flags (this is
+    # the truly-unfed direction, not bar_close Layering which IS built/fed).
+    pulling_name = "live_coverage_pulling_probe"
+    _write_depth_condition_strategy(tmp_path, pulling_name, ["pulling_dominant"])
     with pytest.raises(SystemExit) as exc:
         live_runner._check_live_feed_coverage(
-            layering_name, str(tmp_path), live_depth_actors=(),
+            pulling_name, str(tmp_path), live_depth_actors=(),
         )
     assert exc.value.code == 2
     err = capsys.readouterr().err
-    assert "layering_signal" in err
+    assert "pulling_dominant" in err
     assert "NEVER generate" in err

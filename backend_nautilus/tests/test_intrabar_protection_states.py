@@ -142,7 +142,8 @@ def test_s28_scheduled_stop_close_is_not_lost_to_an_in_flight_exit(tmp_path):
     strat._native_open_trade = {"entry_price": 50_500.0}
     strat._pending_intrabar_stop_exit = {"stop": 50_400.0, "ts_event": 0}
     strat._pending_native_exit = {
-        "reason": "take_profit_1", "close_pct": 50.0, "source": "bracket_fill",
+        "reason": "take_profit_1", "close_pct": 100.0,
+        "source": "limit_full_exit",
     }
     submitted = []
     strat._submit_native_exit = lambda signal, price, now_ms: submitted.append(
@@ -153,6 +154,29 @@ def test_s28_scheduled_stop_close_is_not_lost_to_an_in_flight_exit(tmp_path):
     )
     assert submitted == []
     assert strat._pending_intrabar_stop_exit is not None
+
+
+def test_s28_partial_target_pending_does_not_block_scheduled_stop_close(tmp_path):
+    """A resting target covers nothing, filled in part or not."""
+    strat = _make_wired_strategy(
+        tmp_path, "s28_sched_bracket_fill_probe", evaluation={"mode": "on_change"},
+    )
+    strat._native_bracket_exits = True
+    strat._current_position = SimpleNamespace(direction="LONG", current_sl=50_400.0)
+    strat._native_open_trade = {"entry_price": 50_500.0}
+    strat._pending_intrabar_stop_exit = {"stop": 50_400.0, "ts_event": 0}
+    strat._pending_native_exit = {
+        "reason": "take_profit_1", "close_pct": 50.0, "source": "bracket_fill",
+    }
+    submitted = []
+    strat._submit_native_exit = lambda signal, price, now_ms: submitted.append(
+        (signal.reason, price, now_ms)
+    ) or True
+    strat._flush_pending_intrabar_stop_exit(
+        _BASE_MS + 2_000.0, (_BASE_MS + 2_000) * 1_000_000, 50_390.0,
+    )
+    assert len(submitted) == 1
+    assert strat._pending_intrabar_stop_exit is None
 
 
 def test_s28_failed_stop_close_submission_stays_scheduled(tmp_path):

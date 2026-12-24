@@ -127,6 +127,14 @@ class ExhaustionActor(Actor):
         # cause, PR1).
         self.subscribe_data(DataType(BucketedDepthSnapshot), instrument_id=self._instrument_id)
 
+    def book_history_window_seconds(self) -> float:
+        """Exhaustion is stateless per snapshot."""
+        return 0.0
+
+    def reset_book_history(self) -> None:
+        """Stateless; reset publish throttle so the release snapshot is read."""
+        self._last_publish_s = float("-inf")
+
     # ------------------------------------------------------------------
     # Data handler
     # ------------------------------------------------------------------

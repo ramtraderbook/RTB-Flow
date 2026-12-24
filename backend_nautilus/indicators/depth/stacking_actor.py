@@ -185,6 +185,17 @@ class StackingActor(Actor):
         # cause, PR1).
         self.subscribe_data(DataType(BucketedDepthSnapshot), instrument_id=self._instrument_id)
 
+    # -- live book-history boundary (S16/A5) -------------------------------
+    def book_history_window_seconds(self) -> float:
+        """Rolling stacking window length; history starts from a complete book."""
+        return float(WINDOW_SECONDS)
+
+    def reset_book_history(self) -> None:
+        """Drop warm-up/partial-book history; next snapshot seeds a fresh baseline."""
+        self._tracker = BucketDeltaTracker()
+        self._events.clear()
+        self._last_publish_s = float("-inf")
+
     # ------------------------------------------------------------------
     # Data handler
     # ------------------------------------------------------------------

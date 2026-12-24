@@ -163,6 +163,16 @@ class WallActor(Actor):
         # cause, PR1).
         self.subscribe_data(DataType(BucketedDepthSnapshot), instrument_id=self._instrument_id)
 
+    def book_history_window_seconds(self) -> float:
+        """Wall membership is per-snapshot; only age/peak history resets."""
+        return 0.0
+
+    def reset_book_history(self) -> None:
+        """Drop warm-up wall age/peak memory; next snapshot starts fresh."""
+        self._bid_walls = {}
+        self._ask_walls = {}
+        self._last_publish_s = float("-inf")
+
     # ------------------------------------------------------------------
     # Data handler
     # ------------------------------------------------------------------

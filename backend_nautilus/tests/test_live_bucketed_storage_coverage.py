@@ -64,17 +64,17 @@ def test_storage_policy_four_session_kinds_uses_band_only_for_bucketed():
     bucketed = live_stored_book_policy(500, has_bucketed_actors=True)
     assert bucketed["mode"] == "bucketed_price_band"
     assert bucketed["max_levels_per_side"] is None
-    assert bucketed["price_band_per_side_usd"] == 2500.0
+    assert bucketed["price_band_per_side_usd"] == 4000.0
     assert bucketed["bucket_size_usd"] == 100.0
     assert bucketed["bucket_count_per_side"] == 20
-    assert bucketed["margin_usd"] == 500.0
+    assert bucketed["margin_usd"] == 2000.0
 
     both = live_stored_book_policy(
         2000, has_raw_actors=True, has_bucketed_actors=True,
     )
     assert both["mode"] == "bucketed_price_band"
     assert both["max_levels_per_side"] is None
-    assert both["price_band_per_side_usd"] == 2500.0
+    assert both["price_band_per_side_usd"] == 4000.0
 
     bar_close = live_stored_book_policy(
         500, bar_close=True, has_raw_actors=True, has_bucketed_actors=True,

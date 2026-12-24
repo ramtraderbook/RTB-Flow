@@ -24,19 +24,29 @@ SELECTION = "nearest_touch"
 
 # Intrabar live storage with raw-L2 actors only must be deeper than the view
 # so levels that were outside the view but inside the stored book remain
-# available when price moves toward them.  Bucketed actors need a different
+# available when price moves toward them.  Bucketed actors need a wider
 # bound: a price band covering the recorder's top-20 $100 buckets per side plus
-# a $500 margin for price moves (20 * $100 + $500 = $2,500 per side, about
-# 25,000 tick levels/side at a $0.1 tick).  Memory is bounded by price range,
-# never by a level count or by the raw view size.
+# a margin for normal-day moves.  Recorded 2026-12-20 checkpoints span
+# $47,369.5 -> $45,701.4 (a $1,668 move, including the $47,354 -> $45,935
+# move used by the verifier); the old $500 margin lost levels on most days.
+# The $2,000 margin covers that recorded excursion plus gaps/rounding, and
+# `LiveL2BookReconstructor` anchors each side to the extreme touch seen since
+# the seed so pruning never tightens on the side the price is leaving (levels
+# needed when it returns stay in memory).  At a $0.1 tick this is about
+# 40,000 levels/side worst case, bounded by price range rather than a level
+# count; a separate high safety cap only trims pathological growth.
 LIVE_STORED_BOOK_MULTIPLIER = 4
 DEPTH_BUCKET_SIZE_USD = 100.0
 DEPTH_BUCKET_COUNT_PER_SIDE = 20
-BUCKETED_STORAGE_MARGIN_USD = 500.0
+BUCKETED_STORAGE_MARGIN_USD = 2000.0
 BUCKETED_STORAGE_BAND_USD = (
     DEPTH_BUCKET_SIZE_USD * DEPTH_BUCKET_COUNT_PER_SIDE
     + BUCKETED_STORAGE_MARGIN_USD
 )
+# Safety cap for pathological growth only (e.g. a multi-day price trend while
+# the same session stays alive).  Normal recorded days peak around ~25k
+# levels/side unbounded, well below this cap.
+BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE = 100_000
 # Bucketed keys depend on the book having filled the recorder's top-20 $100
 # buckets per side, not just the top-of-book.  Recorded diffs after a 1,000-
 # level REST seed reached ~52% of the full-book top-20 quantity at 1 min,
@@ -113,6 +123,7 @@ def live_stored_book_policy(
             "bucket_count_per_side": DEPTH_BUCKET_COUNT_PER_SIDE,
             "margin_usd": BUCKETED_STORAGE_MARGIN_USD,
             "band_usd": BUCKETED_STORAGE_BAND_USD,
+            "safety_max_levels_per_side": BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE,
         }
     if has_raw_actors:
         return {

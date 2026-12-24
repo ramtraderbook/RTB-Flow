@@ -147,15 +147,24 @@ choice is `book_view.live_stored_book_policy()`:
 | Session kind | Storage | Bound |
 |---|---|---|
 | raw-L2 actors only, intrabar | top `4 * N` levels/side (`live_stored_book_limit`) | level count, unchanged |
-| any bucketed actor (only or with raw) | price band `$2,500`/side (`20 * $100` buckets + `$500` move margin) | price range, independent of N |
+| any bucketed actor (only or with raw) | price band `$4,000`/side (`20 * $100` buckets + `$2,000` move margin) | price range + 100,000-level pathological safety cap, independent of N |
 | `bar_close` | unbounded (as at `e25f022c`) | none |
 
-The band (`BUCKETED_STORAGE_BAND_USD`) keeps every level inside the recorder's
-20 non-empty `$100` buckets per side plus a `$500` margin for price moves; at a
-`$0.1` tick that is about 25,000 levels/side, bounded by price band rather than
-by a level count or the raw view. `status()` handles a `None` level bound
-without raising. `book_view.storage_mode`, `price_band_per_side_usd` and the
-nullable `stored_book_limit_per_side` expose which policy is active.
+The band (`BUCKETED_STORAGE_BAND_USD`) is `$4,000`/side (`20 * $100` buckets +
+`$2,000` margin), chosen from recorded 2026-12-20 checkpoints whose best bid
+spans `$47,369.5 -> $45,701.4` (a `$1,668` normal-day excursion; the verifier's
+`$47,354 -> $45,935` move is `$1,419`). Pruning is anchored to the per-side
+extreme touch since the seed (lowest bid touch seen for bids, highest ask touch
+seen for asks), so it never tightens on the side the price is leaving and keeps
+the levels needed if price returns. A 100,000-level/side safety cap trims only
+pathological growth; at a `$0.1` tick the band is about 25,000-40,000
+levels/side on a normal day (the one-pass bucketing cost at 25,000/side is
+~10.7 ms once per second), bounded by price range rather than the raw view.
+Recorded 2026-12-20 replay after the band/anchor change had 0 differences
+against the unpruned book (see the `RTB_T5I_RECORDED` test). `status()` handles
+a `None` level bound without raising and is read-only. `book_view.storage_mode`,
+`price_band_per_side_usd` and the nullable `stored_book_limit_per_side` expose
+which policy is active.
 
 **Coverage / warm-up:** after the initial REST seed (1,000 levels/side) or any
 reseed/disconnect, the book needs diffs to fill the 20 `$100` buckets per side.
@@ -168,11 +177,25 @@ elapsed since the seed/reseed (`bucketed_warming_up`; fields
 `required_buckets`, `elapsed_ms`, `remaining_ms`, and top-level
 `bucketed_warmup_progress`). `dom_mid_price` only depends on the mark price and
 is exempt; raw-only strategies are never blocked and an open position keeps its
-exits. On a reseed the old book is replaced (not merged) with the REST seed,
-matching the Data recorder's checkpoint reseed (`DepthL2Reconstructor`), which
-is closer to Replay than retaining levels beyond the REST range. A flagged
-(`gap`/`no_data`/`reseed`) snapshot or feed disconnect resets warm-up; the
-next clean snapshot starts a fresh 300 s window.
+exits. Completion is recorded only from a valid book snapshot's exchange event time
+inside `process_snapshot`; `status()` is read-only and a wall-clock argument
+from the publisher thread can never complete warm-up or consume feed warnings.
+On a reseed the old book is replaced (not merged) with the REST seed, matching
+the Data recorder's checkpoint reseed (`DepthL2Reconstructor`), which is closer
+to Replay than retaining levels beyond the REST range. A flagged
+(`gap`/`no_data`/`reseed`) snapshot or feed disconnect resets warm-up; the next
+clean snapshot starts a fresh 300 s window.
+**Windowed history (A5):** when coverage completes, the bucketed actors reset
+their warm-up history (`StackingActor` clears its 5-minute events and tracker
+baseline, `WallActor` clears wall age/peak memory, `ExhaustionActor` and
+`DepthSnapshotActor` are stateless) before that same complete snapshot is fed.
+Windowed keys then stay held with `entry_block_reason:
+bucketed_window_warming_up` until their rolling window is full. Total wait per
+key family after a seed/reseed: DOM 300 s, walls 300 s, exhaustion 300 s,
+stacking 600 s (300 s coverage + 300 s rolling window). The status
+`bucketed_warmup.window_holds` reports per-actor `required_ms`, `elapsed_ms`,
+`remaining_ms`, `keys` and `complete`, plus
+`total_wait_seconds_by_key_family`; a `reseed` restarts both waits.
 
 **Cost at 25,000 levels/side** (dense `$0.1` ticks, owner-loop work; 25 runs,
 new single-pass bucketing vs previous full-grouping implementation):

@@ -29,12 +29,19 @@
 > slices: cada fill posterior re-dimensiona el stop nativo y reparte TP1/TP2
 > sobre la cantidad final llenada con la misma maquinaria de growth que las
 > entradas maker (`_grow_protective_leg` / `_resize_bracket_sl_to_remaining`);
-> si el stop ya fue aceptado se modifica o reemplaza. Un objetivo/stop de
-> bracket que descansa en el venue y se llenó en parte (`source=bracket_fill`,
-> aunque sea una pata de cierre total como TP1 al 100% o TP2) no cuenta como
-> cierre en vuelo: no protege nada y no cancela ni bloquea el
-> reemplazo/reintento del stop; sólo un cierre a mercado o reduce-only despachado
-> que cubra la cantidad abierta se considera salida en vuelo. En live intrabar no
+> si el stop ya fue aceptado se modifica o reemplaza. Una sola clasificación de
+> protección rige todos los sitios que reintentan, aceptan, reemplazan o
+> cancelan un stop o arman targets: un cierre a mercado/reduce-only despachado y
+> no terminal es salida en vuelo por su cantidad; un STOP que se disparó o
+> empezó a llenarse está ejecutando y NUNCA se cancela ni reemplaza (cubre su
+> `leaves_qty` y cualquier cantidad abierta más allá recibe su propia cobertura);
+> un stop aceptado sin disparar cubre su `leaves_qty`; un objetivo que descansa
+> en el venue (`source=bracket_fill`) no cubre nada, llenado en parte o no. Si
+> un cierre live intrabar sigue rechazado tras el techo de 4 intentos, se
+> reintenta con espaciamiento creciente acotado en tiempo de exchange
+> (1s,2s,4s... máx 30s), se restaura un stop protector si el venue lo acepta, se
+> emite un solo CRITICAL por episodio y se ve `exit_wedged`/`exit_retry` en el
+> snapshot; nunca tormenta de reintentos. En live intrabar no
 > hay modify de `STOP_MARKET` (el adapter 1.231 solo amenda LIMIT y usa
 > `new_algo_order` para el stop), así que el reemplazo se ENVÍA PRIMERO y el stop
 > viejo se cancela sólo cuando el nuevo fue aceptado; si el nuevo es rechazado
@@ -498,13 +505,18 @@ nearest-touch book view used by Replay (default 500 levels per side;
 `--l2-depth-levels N`; declared in `depth_feed.book_view` and in the session
 snapshot's `raw_l2_book_view`). Live storage follows the session: raw-only
 intrabar keeps `4 * N` levels/side, while any bucketed actor (only or with raw)
-keeps a `$2,500`/side price band (`20 * $100` buckets + `$500` margin, bounded
-by price not level count, independent of N); `bar_close` stays unbounded. The
-REST seed is limited to 1000 levels/side, so bucketed depth keys stay blocked
-for entries (`state: bucketed_warming_up`, `entry_block_reason:
-bucketed_warming_up`, progress in `bucketed_warmup`/`bucketed_warmup_progress`)
-until both sides show 20 non-empty buckets and 300 s of exchange time since the
-seed/reseed (~92% of full-book bucket quantity at 5 min). `dom_mid_price` is
+keeps a `$4,000`/side price band (`20 * $100` buckets + `$2,000` margin,
+anchored to the per-side extreme touch so leaving-side levels survive, plus a
+100,000-level/side pathological cap; bounded by price not level count,
+independent of N); `bar_close` stays unbounded. The REST seed is limited to
+1000 levels/side, so bucketed depth keys stay blocked for entries (`state:
+bucketed_warming_up`, `entry_block_reason: bucketed_warming_up`, progress in
+`bucketed_warmup`/`bucketed_warmup_progress`) until both sides show 20 non-empty
+buckets and 300 s of valid-book exchange time since the seed/reseed (~92% of
+full-book bucket quantity at 5 min); status is read-only and wall clock cannot
+complete it. On completion windowed history resets from the complete book;
+stacking keys then wait for the 300 s rolling window (`bucketed_window_warming_up`;
+total waits DOM/walls/exhaustion 300 s, stacking 600 s). `dom_mid_price` is
 exempt (mark price only), raw-only strategies are never blocked and open
 positions keep exits; reseed replaces the old book like the Data recorder.
 `book_view.may_differ_from_replay` still reports unchanged levels outside the
