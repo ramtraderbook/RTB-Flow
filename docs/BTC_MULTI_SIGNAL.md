@@ -217,6 +217,65 @@ Full numbers, per-variant predictions and the run log are in
 `D:/RTB-Flow/results/multi_signal/stress/` (`stress_results.json`, `variants/*.parquet`,
 `run.log`, `DECISIONS.md`).
 
+## Pre-registered drought overlay study (V6, 2026-12-24)
+
+**Still NOT approved for paper or real money.** This study tested whether simple
+risk/trading overlays could reduce losses in bad stretches without retraining the frozen
+model. The protocol was sealed before any overlay result (sha256
+`8dd3c1539fe9c5dfb18c605e1a744f607e8c2cff5cb8db3fd949e0a78344ebfe`, verified and copied
+byte-identical to `scripts/research/btc_multi_signal/reference/PROTOCOL_V6_DROUGHT.md`).
+Every ambiguous reading was written before the numbers in
+`scripts/research/btc_multi_signal/drought/DECISIONS.md` (copied to the output folder).
+
+**Diagnosis.** In the bad stretch 2025-04..2026-07 the frozen signal lost its predictive
+power: its rank correlation with the next 72 h return was -0.002, versus 0.136 before and
+0.176 after. The stretch lost -8.8%/yr net, about half of it trading cost (-4.6), with
+turnover of 71 units/yr versus 41-45 in good stretches. Losses concentrated when 10-day
+trend efficiency was low. Because 2024-2026 was used during development, that stretch can
+reject an idea but cannot prove one; the six fixed overlays were therefore selected on
+2021-2023 (window A) first, and only then looked at on 2024-2026 (window B).
+
+**Bases reproduced** (tolerance 0.01; both match): A 2021-01-01..2024-01-01 +21.837%/yr,
+Sharpe 1.469, drawdown 15.276%; B 2024-01-01..2026-12-15 +19.321%/yr, Sharpe 1.3163,
+drawdown 26.291%. Same frozen 12-rule position, 6.5 bps per unit plus funding; every
+overlay's own extra turnover is charged.
+
+| Overlay | A annual | A Sharpe | A drawdown | A turnover | Eligible on A | B annual | B Sharpe | B drawdown | B turnover |
+|---|---:|---:|---:|---:|:---:|---:|---:|---:|---:|
+| Frozen base | 21.84% | 1.469 | 15.28% | 39.5 | — | 19.32% | 1.316 | 26.29% | 55.9 |
+| O1 quiet-market half size | 19.68% | 1.462 | 13.16% | 40.9 | no | 16.65% | 1.237 | 23.65% | 54.9 |
+| O2 no new entries in quiet market | 19.74% | 1.424 | 11.91% | 31.2 | no | 19.23% | 1.392 | 23.96% | 45.4 |
+| O3 less trading (0.10 band) | 19.34% | 1.384 | 14.26% | 33.4 | no | 17.58% | 1.223 | 26.57% | 51.8 |
+| O4 skill brake | 13.32% | 1.060 | 11.76% | 33.7 | no | 18.47% | 1.500 | 16.82% | 43.6 |
+| O5 loss brake (10 points) | 19.99% | 1.385 | 16.48% | 37.9 | no | 16.61% | 1.293 | 19.90% | 47.7 |
+| O6 = O1 then O3 | 17.70% | 1.365 | 12.75% | 33.8 | no | 14.43% | 1.093 | 23.67% | 50.1 |
+
+**Selection and gates.** On A, eligibility required Sharpe not lower than A's base
+(1.469), drawdown at least 15% smaller and annual return at least 80% of base. Every
+overlay had a lower Sharpe than A's base, so **none was eligible** and the selection file
+(marked `chosen: null`, timestamped 2026-12-24T23:40:53Z, written before any B overlay was
+computed) selects nothing. Per protocol, gates D1-D5 were therefore **not evaluated**
+(B is descriptive only): there is no chosen overlay to test for the 2025-04..2026-07 loss
+threshold, whole-window Sharpe/return, drawdown, circular-shift luck p-value or
+four-neighbour robustness. **Verdict: NO IMPROVEMENT.** The frozen model stays as is.
+
+Descriptives (never used to choose): matched-volatility scaling keeps each overlay's
+Sharpe unchanged and still shows smaller scaled drawdowns for most; the frozen B base at
+costs 2 / 3.25 / 4.5 bps per unit gives +21.83 / +21.14 / +20.44%/yr (Sharpe 1.49 / 1.44 /
+1.39), illustrating what cheaper execution could add, with no claim about fills. B's
+2025-04..2026-07 subwindow loses -8.82%/yr for the base.
+
+**Limits that weaken the null.** All six overlays lowered A's Sharpe, but several did
+reduce A's drawdown (O1/O2/O4/O6), so the strict Sharpe eligibility rule was the binding
+one. On B, descriptively, O2 and O4 had higher Sharpe and lower drawdown than B's base;
+that is not a confirmation (no B gate, B is contaminated by development and strongly
+negative in the drought), but it means this result does not prove such overlays can never
+help. It proves only that under the preregistered selection on 2021-2023, none qualified
+and no overlay is adopted. One run, no parameter search, no retraining, flat 6.5 bps plus
+funding, no live or fill evidence; full numbers and log are in
+`D:/RTB-Flow/results/multi_signal/drought/v6/` (`results.json`, `selection.json`,
+`run.log`, `DECISIONS.md`).
+
 ## What is missing before paper trading
 
 - A supervised, continuously running collector and scorer with alerts; today the score is a
