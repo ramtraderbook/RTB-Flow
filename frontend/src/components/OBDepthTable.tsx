@@ -2,6 +2,7 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
+import { INCOMPLETE_BOOK_TOOLTIP } from '../utils/obDepth'
 
 const DEPTHS = [
   { key: '1pct', label: '1%' },
@@ -65,6 +66,9 @@ export default function OBDepthTable() {
   const depth = useStore(useShallow((s) => s.indicators?.depth ?? {}))
 
   const globalPressure = fmtGlobalPressure(depth['ob_depth_pressure'])
+  const globalPressureMissing =
+    Object.prototype.hasOwnProperty.call(depth, 'ob_depth_pressure') &&
+    depth['ob_depth_pressure'] == null
 
   return (
     <div className="rounded bg-panel-alt border border-border">
@@ -75,7 +79,7 @@ export default function OBDepthTable() {
         <span className="text-[10px] text-fg-dim">
           <InfoTooltip label="?" content={TOOLTIP_OB_DEPTH} align="left" />
         </span>
-        {globalPressure && (
+        {globalPressure ? (
           <span
             className="ml-auto text-xs font-bold"
             style={{
@@ -87,7 +91,20 @@ export default function OBDepthTable() {
           >
             {globalPressure.text}
           </span>
-        )}
+        ) : globalPressureMissing ? (
+          <span
+            className="ml-auto text-xs font-bold"
+            title={INCOMPLETE_BOOK_TOOLTIP}
+            style={{
+              backgroundColor: 'var(--color-surface-2)',
+              color: 'var(--color-text-muted)',
+              borderRadius: '4px',
+              padding: '1px 6px',
+            }}
+          >
+            —
+          </span>
+        ) : null}
       </div>
 
       {/* Table */}
@@ -132,15 +149,34 @@ export default function OBDepthTable() {
               }}
             >
               <span style={{ color: '#38bdf8', fontWeight: 600 }}>{label}</span>
-              <span className="text-right pr-2" style={{ color: '#94a3b8' }}>{fmtBTC(bid)}</span>
-              <span className="text-right pr-2" style={{ color: '#94a3b8' }}>{fmtBTC(ask)}</span>
+              <span
+                className="text-right pr-2"
+                style={{ color: '#94a3b8' }}
+                title={bid == null ? INCOMPLETE_BOOK_TOOLTIP : undefined}
+              >
+                {fmtBTC(bid)}
+              </span>
+              <span
+                className="text-right pr-2"
+                style={{ color: '#94a3b8' }}
+                title={ask == null ? INCOMPLETE_BOOK_TOOLTIP : undefined}
+              >
+                {fmtBTC(ask)}
+              </span>
               <span
                 className="text-center font-semibold"
                 style={{ color: ratioFmt.color }}
+                title={ratio == null ? INCOMPLETE_BOOK_TOOLTIP : undefined}
               >
                 {ratioFmt.text}
               </span>
-              <span className="text-center" style={{ color: pressureFmt.color }}>{pressureFmt.text}</span>
+              <span
+                className="text-center"
+                style={{ color: pressureFmt.color }}
+                title={pressureVal == null ? INCOMPLETE_BOOK_TOOLTIP : undefined}
+              >
+                {pressureFmt.text}
+              </span>
             </div>
           )
         })}

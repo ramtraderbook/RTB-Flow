@@ -255,7 +255,16 @@ level_cap=0`); solo refina esos defaults post-deployment.
 - Los dos recorders son INDEPENDIENTES y pueden correr simultáneamente
 - BookTracker es el CORE del Módulo 3.2: compara snapshots consecutivos del orderbook
 - `BookTracker.process_depth(depth)` acepta `{"bids": [[p,q],...], "asks": [[p,q],...]}` — formato usado tanto en live como en replay
-- `DepthModule.initialize_for_backtest()` skippea la tarea periódica `_periodic_ob_depth_refresh`
+- **OB Depth (Módulo 3.2) ya no hace polling REST.** `OBDepthCalculator` calcula 1/2/5/10% desde el libro live completo (WS `depth@100ms` mantenido por diffs); el snapshot REST `limit=1000` fue retirado porque se truncaba en ~0.25-0.30% del precio. Una banda solo se publica si se cumplen AMBAS: (a) **time-gate** desde el último seed/swap — 1%/2%: 5 min, 5%: 30 min, 10%: 60 min — y (b) **reach** (≥2 niveles en cada lado más allá del borde). El time-gate usa el timestamp de evento del exchange; `DepthModule` detecta nuevos seeds por el cambio de `generation` aditiva expuesta en el snapshot (`copy_book_raw`/`materialize_snapshot`), y sin esa clave cuenta desde el primer snapshot visto. Mientras no hay cobertura, `bid/ask/ratio/total` son `None` y `ob_depth_pressure` es `None`. La freshness `ob_depth` se toca desde el timestamp del evento depth live, no desde un poller de 30s. Si el libro live queda inválido (gap de secuencia o pérdida de transporte), el scheduler limpia las 17 keys de OB Depth a `None` en su ciclo de cómputo (sin tocar freshness) y descarta snapshots encolados previos a la invalidación; vuelven solo tras un nuevo seed con age y reach. El reach solo no bastaba: tras el reseed real del 2026-12-23 02:55:34 UTC, el ratio live/Binance (bid/ask) era ~0.48-0.65 a los 0.2 min pese a tener niveles lejanos; recién ~5 min (1%/2%), ~30 min (5%) y ~60 min (10%, sin referencia Binance más allá de 5%) estabiliza:
+
+  | min desde seed | 1% bid/ask | 2% bid/ask | 5% bid/ask |
+  |---:|---|---|---|
+  | 0.2 | 0.65/0.48 | 0.52/0.49 | 0.48/0.44 |
+  | 2 | 0.99/0.79 | 0.85/0.82 | 0.77/0.74 |
+  | 5 | 0.97/0.95 | 0.99/0.97 | 0.96/0.89 |
+  | 30 | 1.00/1.02 | 1.00/1.00 | 0.97/0.96 |
+  | 60 | 1.03/1.00 | 1.00/0.99 | 0.97/0.97 |
+- `DepthModule.initialize_for_backtest()` no tiene tareas periódicas de OB depth (no hay poller REST que saltar). Binance publica bandas de referencia de profundidad solo hasta 5%; el 10% es cálculo honesto sobre el mismo libro live, con time-gate conservador de 60 min, no una banda de referencia oficial.
 
 ---
 
@@ -1114,8 +1123,10 @@ python -m pytest backend/tests/test_depth_hf_recorder.py -v
 - **H9 — Instrumentación: monitoreo de pollers implementado; otros hallazgos históricos.**
   El punto (b) de la auditoría original ya está resuelto: `backend/utils/poller_health.py`
   registra resultados por poller y `GET /api/health/pollers` (`backend/api/routes.py`)
-  expone `oi_tracker_general` (OI 60 s), `top_traders` (5 min) y `ob_depth` (30 s), con
+  expone `oi_tracker_general` (OI 60 s) y `top_traders` (5 min), con
   contadores, último éxito/error, mensaje de error acotado y fallos consecutivos.
+  El antiguo poller REST `ob_depth` (30 s) fue retirado: OB Depth se calcula
+  desde el libro live, por lo que ya no aparece en `/api/health/pollers`.
   La cobertura está probada en `backend/tests/test_poller_health.py`; no incluye el poller
   OI separado de `backend/engine/open_interest.py` ni reemplaza el tracking de freshness.
   No hace falta volver a implementar este monitoreo ni buscarlo en `/api/health/hot-path`.

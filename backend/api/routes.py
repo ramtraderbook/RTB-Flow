@@ -262,9 +262,10 @@ async def get_hot_path_health() -> dict:
 
 @router.get("/health/pollers")
 async def get_poller_health() -> dict:
-    """H9.2: salud por-poller REST (OI, top-traders, OB depth) — antes solo
+    """H9.2: salud por-poller REST (OI, top-traders) — antes solo
     era inferible de la edad de freshness. Snapshot liviano, no cambia
-    cadencia ni lógica de ninguno de los pollers.
+    cadencia ni lógica de ninguno de los pollers. El antiguo poller REST de
+    OB Depth fue retirado (sus bandas salen del libro live, sin poller).
 
     OJO (C3): `oi_tracker_general` mide el OITracker del GeneralModule; la
     fuente de freshness `open_interest` la alimenta el tracker legacy
@@ -288,12 +289,6 @@ async def get_poller_health() -> dict:
     net_tracker = getattr(general_module, "net_positions", None) if general_module else None
     if net_tracker and hasattr(net_tracker, "health"):
         pollers["top_traders"] = net_tracker.health.snapshot()
-
-    depth_module = getattr(_app_state, "depth_module", None)
-    ob_depth_calc = getattr(depth_module, "ob_depth", None) if depth_module else None
-    ob_depth_health = getattr(ob_depth_calc, "health", None) if ob_depth_calc else None
-    if ob_depth_health:
-        pollers["ob_depth"] = ob_depth_health.snapshot()
 
     return {"pollers": pollers}
 
@@ -1140,13 +1135,15 @@ async def get_ob_depth() -> dict:
         return {}
     result = {}
     for pct in ("1pct", "2pct", "5pct", "10pct"):
+        # None es una banda NO cubierta (libro rellenándose): se devuelve
+        # null, nunca un 0/BALANCED fabricado.
         result[pct] = {
-            "bid": module.get_value(f"ob_depth_bid_{pct}") or 0,
-            "ask": module.get_value(f"ob_depth_ask_{pct}") or 0,
-            "ratio": module.get_value(f"ob_depth_ratio_{pct}") or 0,
-            "total": module.get_value(f"ob_depth_total_{pct}") or 0,
+            "bid": module.get_value(f"ob_depth_bid_{pct}"),
+            "ask": module.get_value(f"ob_depth_ask_{pct}"),
+            "ratio": module.get_value(f"ob_depth_ratio_{pct}"),
+            "total": module.get_value(f"ob_depth_total_{pct}"),
         }
-    result["pressure"] = module.get_value("ob_depth_pressure") or "BALANCED"
+    result["pressure"] = module.get_value("ob_depth_pressure")
     return result
 
 

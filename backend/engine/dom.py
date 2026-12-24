@@ -186,6 +186,7 @@ class DOMProcessor:
             "bids": dict(self._bids),
             "asks": dict(self._asks),
             "timestamp": self._last_depth_timestamp,
+            "generation": self._book_generation,
         }
 
     @staticmethod
@@ -201,6 +202,7 @@ class DOMProcessor:
             "bids": [[price, round(qty, 4)] for price, qty in raw["bids"].items() if qty > 0],
             "asks": [[price, round(qty, 4)] for price, qty in raw["asks"].items() if qty > 0],
             "timestamp": raw["timestamp"],
+            "generation": raw.get("generation", 0),
         }
 
     def get_book_snapshot(self) -> dict:

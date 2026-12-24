@@ -129,9 +129,14 @@ class TestBookSnapshotBitExact:
         materialized = DOMProcessor.materialize_snapshot(raw)
 
         # == anidado sobre floats = bit-exact; == de listas = orden incluido.
-        assert materialized == frozen_legacy
+        # `generation` es la clave aditiva del snapshot (no forma parte del
+        # payload legacy del book): se compara aparte.
+        assert {k: v for k, v in materialized.items() if k != "generation"} == frozen_legacy
+        assert materialized["generation"] == proc._book_generation
         # La API síncrona sigue siendo el oráculo de referencia (fallback legacy).
-        assert proc.get_book_snapshot() == frozen_legacy
+        legacy_snapshot = proc.get_book_snapshot()
+        assert {k: v for k, v in legacy_snapshot.items() if k != "generation"} == frozen_legacy
+        assert legacy_snapshot["generation"] == proc._book_generation
 
     def test_raw_copy_is_frozen_against_later_book_mutations(self) -> None:
         """La copia cruda no debe ver mutaciones posteriores del book vivo."""

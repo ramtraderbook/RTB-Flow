@@ -1,7 +1,7 @@
 """Health tracking liviano para pollers REST (H9.2).
 
 Antes de esto, la salud de los pollers REST (Open Interest 60s, Top Trader
-Ratios 5min, OB Depth 30s) solo podía inferirse indirectamente de la edad de
+Ratios 5min) solo podía inferirse indirectamente de la edad de
 freshness — no había `last_success`/`last_error`/`consecutive_failures` por
 poller, así que diagnosticar un poller que viene fallando silenciosamente
 (el `except Exception: pass`/`logger.warning` de cada loop no deja rastro
