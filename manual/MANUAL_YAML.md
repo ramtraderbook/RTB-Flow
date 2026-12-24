@@ -757,6 +757,21 @@ se cancelan patas sobrantes) y un resize rechazado mantiene el stop viejo
 hasta el reintento cubriente. Las sesiones live intrabar testnet/mainnet usan
 reconciliación Nautilus 1.231 (open-check 5 s/60 min, position-check 30 s/60 min,
 retries 5/3); paper y `bar_close` no cambian.
+**Tope de órdenes y prioridad de protección (T9):** el risk engine limita a 5
+órdenes nuevas por segundo; targets y entradas gastan como máximo 2 (entrada
+más un target) y el resto queda reservado para stop protector, reemplazo de
+stop, stop correctivo y cierre, así que un segundo target o una entrada nueva
+se difieren al siguiente lugar (≤1 s) en vez de desplazar a la protección.
+Todos los pedidos de protección caben en 12 por segundo y 4 cancels por
+segundo (muy por debajo de 300 órdenes/10 s y 1.200/min de Binance); el
+fallback tras un fault cuenta su stop y su cierre en ese presupuesto.
+**Slice tardía tras posición cerrada (S18):** el cierre a mercado se envía de
+inmediato; si se rechaza o no se acepta en 1 s, recibe un stop reduce-only
+propio a la distancia de stop de su episodio mientras el cierre se reintenta
+(cada 1–2 s); si el precio ya está más allá del stop solo se reintenta el
+cierre. Ese stop no toca el stop de otra posición abierta y la suma de stops
+reduce-only nunca excede la posición; desaparece cuando la cantidad se cierra
+por cualquier orden.
 
 **Fallas de protección visibles (T5k):** `owner.faults` está acotado a las
 últimas 10 excepciones; se mantiene un conteo por sesión y la última falla

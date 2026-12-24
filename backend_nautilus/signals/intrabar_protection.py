@@ -40,6 +40,15 @@ _CANCEL_RETRY_BASE_MS = 1000.0
 _CANCEL_RETRY_MAX_MS = 8000.0
 _VENUE_THROTTLE_BASE_MS = 1000.0
 _VENUE_THROTTLE_MAX_MS = 5000.0
+# Risk-engine ceiling on submitted (new) orders per rolling second. Targets and
+# entries may spend at most _NON_PROTECTIVE_NEW_ORDERS_PER_SECOND of them so a
+# protective stop, corrective stop or close always finds a free slot.
+_RISK_MAX_NEW_ORDERS_PER_SECOND = 5
+_PROTECTIVE_NEW_ORDER_RESERVE = 3
+_NON_PROTECTIVE_NEW_ORDERS_PER_SECOND = (
+    _RISK_MAX_NEW_ORDERS_PER_SECOND - _PROTECTIVE_NEW_ORDER_RESERVE
+)
+_MAX_EPISODE_STOPS = 16
 
 
 def _cid(value: Any) -> Optional[str]:
@@ -210,6 +219,14 @@ class IntrabarProtection:
         self.corrective_retry_at_ms: Optional[float] = None
         self.corrective_retry_count = 0
         self.corrective_notified = False
+        self.corrective_close_submit_ms: Optional[float] = None
+        self.corrective_close_unaccepted = False
+        self.corrective_stop_ids: set[str] = set()
+        self.corrective_stop_retry_at_ms: Optional[float] = None
+        self.corrective_stop_beyond = False
+        # Episode stop levels (entry order cid -> stop distance) so a late
+        # entry slice can carry the stop distance of its own episode (S18).
+        self.episode_stops: dict[str, dict[str, Any]] = {}
         # Episode identity: protection state belongs to one entry order.
         self.episode_entry_cid: Optional[str] = None
         self.episode_intended_qty = 0.0
@@ -218,6 +235,8 @@ class IntrabarProtection:
         # T9 rate / cancellation / reconciliation schedules (exchange time).
         self.request_times: list[float] = []
         self.cancel_request_times: list[float] = []
+        self.protective_new_order_times: list[float] = []
+        self.non_protective_new_order_times: list[float] = []
         self.cancel_attempts: dict[str, dict[str, Any]] = {}
         self.pending_cancels: dict[str, dict[str, Any]] = {}
         self.venue_throttle_at_ms: Optional[float] = None
@@ -285,9 +304,62 @@ class IntrabarProtection:
             t for t in self.cancel_request_times if now - t < 1000.0
         ]
 
+    def _prune_new_orders(self, now: float) -> None:
+        now = float(now)
+        self.protective_new_order_times = [
+            t for t in self.protective_new_order_times if now - t < 1000.0
+        ]
+        self.non_protective_new_order_times = [
+            t for t in self.non_protective_new_order_times if now - t < 1000.0
+        ]
+
+    def new_order_allowed(self, now: float, *, protective: bool) -> bool:
+        """Risk-engine submit budget: keep slots free for protection."""
+        now = float(now)
+        self._prune_new_orders(now)
+        total = (
+            len(self.protective_new_order_times)
+            + len(self.non_protective_new_order_times)
+        )
+        if total >= _RISK_MAX_NEW_ORDERS_PER_SECOND:
+            return False
+        if not protective and len(self.non_protective_new_order_times) >= (
+            _NON_PROTECTIVE_NEW_ORDERS_PER_SECOND
+        ):
+            return False
+        return True
+
+    def next_new_order_slot(self, now: float, *, protective: bool) -> float:
+        now = float(now)
+        self._prune_new_orders(now)
+        slots = [now]
+        if self.new_order_allowed(now, protective=protective):
+            return now
+        if not protective and len(self.non_protective_new_order_times) >= (
+            _NON_PROTECTIVE_NEW_ORDERS_PER_SECOND
+        ):
+            ordered = sorted(self.non_protective_new_order_times)
+            slots.append(ordered[-_NON_PROTECTIVE_NEW_ORDERS_PER_SECOND] + 1000.0)
+        total = sorted(
+            self.protective_new_order_times + self.non_protective_new_order_times
+        )
+        if len(total) >= _RISK_MAX_NEW_ORDERS_PER_SECOND:
+            slots.append(total[-_RISK_MAX_NEW_ORDERS_PER_SECOND] + 1000.0)
+        return max(slots)
+
+    def _record_new_order(self, now: float, *, protective: bool) -> None:
+        now = float(now)
+        bucket = (
+            self.protective_new_order_times
+            if protective else self.non_protective_new_order_times
+        )
+        bucket.append(now)
+        if len(bucket) > 64:
+            del bucket[:-64]
+
     def _next_request_slot(
         self, now: float, *, first_uncovered: bool = False, cancel: bool = False,
-        essential: bool = False,
+        essential: bool = False, new_order: Optional[bool] = None,
     ) -> float:
         now = float(now)
         self._prune_request_windows(now)
@@ -306,19 +378,23 @@ class IntrabarProtection:
             slots.append(float(self.venue_throttle_at_ms))
         if cancel and len(self.cancel_request_times) >= _MAX_CANCELS_PER_SECOND:
             slots.append(min(self.cancel_request_times) + 1000.0)
+        if new_order is not None:
+            slots.append(self.next_new_order_slot(now, protective=bool(new_order)))
         return max(slots)
 
     def _request_allowed(
         self, now: float, *, first_uncovered: bool = False, cancel: bool = False,
-        essential: bool = False,
+        essential: bool = False, new_order: Optional[bool] = None,
     ) -> bool:
         now = float(now)
         return self._next_request_slot(
             now, first_uncovered=first_uncovered, cancel=cancel,
-            essential=essential or first_uncovered,
+            essential=essential or first_uncovered, new_order=new_order,
         ) <= now
 
-    def _record_request(self, now: float, *, cancel: bool = False) -> None:
+    def _record_request(
+        self, now: float, *, cancel: bool = False, new_order: Optional[bool] = None,
+    ) -> None:
         now = float(now)
         self.request_times.append(now)
         if len(self.request_times) > 64:
@@ -327,6 +403,8 @@ class IntrabarProtection:
             self.cancel_request_times.append(now)
             if len(self.cancel_request_times) > 32:
                 self.cancel_request_times = self.cancel_request_times[-32:]
+        if new_order is not None:
+            self._record_new_order(now, protective=bool(new_order))
 
     def _note_venue_error(self, now: float, reason: Any) -> bool:
         text = str(reason or "")
@@ -352,8 +430,21 @@ class IntrabarProtection:
     def _note_venue_ok(self) -> None:
         self.venue_throttle_step = 0
 
-    def note_external_request(self, now_ms: Optional[float] = None) -> None:
+    def note_external_request(
+        self, now_ms: Optional[float] = None, *, new_order: bool = True,
+    ) -> None:
         """Include a live-intrabar entry HTTP request in the per-second budget."""
+        if not self._live():
+            return
+        now = self._now_ms(now_ms)
+        if now > 0:
+            if new_order:
+                self._record_request(now, new_order=False)
+            else:
+                self._record_request(now)
+
+    def note_external_cancel(self, now_ms: Optional[float] = None) -> None:
+        """Include a live-intrabar watchdog/entry cancel in the request budget."""
         if not self._live():
             return
         now = self._now_ms(now_ms)
@@ -421,6 +512,9 @@ class IntrabarProtection:
             self._clear_cancel_tracking(text, terminal=True)
             if is_stop:
                 self.stop_ids.discard(text)
+            return False
+        if text in self.corrective_stop_ids and self._executing(order):
+            # An executing corrective stop is closing the corrective quantity.
             return False
         if (
             is_stop
@@ -815,6 +909,7 @@ class IntrabarProtection:
         if not self._live():
             return
         now = self._now_ms(now_ms)
+        self._capture_episode_stop()
         # Cancels and the flat-position sweep run even after the position closes.
         self._service_pending_cancels(now)
         # Late-entry corrective close (base position already flat or alongside
@@ -1226,15 +1321,17 @@ class IntrabarProtection:
         )
         if not self._request_allowed(
             submitted_at, first_uncovered=first_uncovered, essential=essential,
+            new_order=True,
         ):
             next_at = self._next_request_slot(
                 submitted_at, first_uncovered=first_uncovered, essential=essential,
+                new_order=True,
             )
             self.stop_retry_at_ms = max(
                 float(self.stop_retry_at_ms or 0.0), float(next_at),
             )
             return None
-        self._record_request(submitted_at)
+        self._record_request(submitted_at, new_order=True)
         if first_uncovered:
             self.uncovered_attempted = True
         cid = None
@@ -1974,6 +2071,19 @@ class IntrabarProtection:
         )
         order = self._order(text)
         # Our own cancel confirmation is never a lost stop.
+        if text in self.corrective_stop_ids:
+            self._remember_terminal(text)
+            self._note_venue_error(now, reason)
+            self._clear_cancel_tracking(text, terminal=True)
+            order = self._order(text)
+            if order is None or _order_is_closed(order):
+                self.corrective_stop_ids.discard(text)
+            if is_2021:
+                self.corrective_stop_beyond = True
+                self.corrective_stop_retry_at_ms = None
+            else:
+                self.corrective_stop_retry_at_ms = float(now) + _STOP_RETRY_SPACING_MS
+            return True
         if text in self.expected_stop_cancels:
             self.expected_stop_cancels.discard(text)
             self._clear_cancel_tracking(text, terminal=True)
@@ -2146,6 +2256,15 @@ class IntrabarProtection:
         if not text or not self._live():
             return False
         if text in self.handled_terminal_ids:
+            return True
+        if text in self.corrective_stop_ids:
+            order_ev = self._order(text)
+            if order_ev is not None and _order_is_closed(order_ev):
+                self.corrective_stop_ids.discard(text)
+                return True
+            self.reconciled_missing_ids.discard(text)
+            self.processed_stop_accepts.add(text)
+            self._note_venue_ok()
             return True
         order_ev = self._order(text)
         if order_ev is not None and not _order_is_closed(order_ev):
@@ -2339,6 +2458,7 @@ class IntrabarProtection:
         ))
         is_stop = (
             text in self.stop_ids
+            or text in self.corrective_stop_ids
             or text == _cid(getattr(self.s, "_bracket_sl_id", None))
             or text in self.expected_stop_cancels
             or (isinstance(self.stop_replacement, dict)
@@ -2360,6 +2480,9 @@ class IntrabarProtection:
             self.reconciled_missing_ids.add(text)
             self._clear_cancel_tracking(text, terminal=True)
             self.stop_ids.discard(text)
+            if text in self.corrective_stop_ids:
+                self.corrective_stop_ids.discard(text)
+                self.corrective_stop_retry_at_ms = float(now) + _STOP_RETRY_SPACING_MS
             if is_stop and _cid(getattr(self.s, "_bracket_sl_id", None)) == text:
                 self.s._bracket_sl_id = None
             if isinstance(self.stop_replacement, dict) and text == _cid(
@@ -2425,6 +2548,9 @@ class IntrabarProtection:
             return
         fill = _normalise_fill(fill)
         cid = _cid(fill.get("client_order_id"))
+        if cid and cid in self.corrective_stop_ids:
+            self.corrective_stop_ids.discard(cid)
+            self._clear_cancel_tracking(cid, terminal=True)
         if cid and cid in self.corrective_close_ids:
             order = self._order(cid)
             if order is None or _order_is_closed(order):
@@ -2717,7 +2843,9 @@ class IntrabarProtection:
             inst = None
         if inst is None:
             return
-        allow_new = not self.targets_armed
+        # A leg deferred by the request budget still has to be created when
+        # its slot opens (grow=True); an armed target is never replaced.
+        allow_new = (not self.targets_armed) or bool(grow)
         self._apply_target_leg(
             1, tp1_order, tp1_leaves_val, tp1_level, exit_side, inst, post_only,
             allow_new=allow_new, now=now,
@@ -2828,13 +2956,13 @@ class IntrabarProtection:
         else:
             return
         now = self._now_ms(now)
-        if not self._request_allowed(now):
+        if not self._request_allowed(now, new_order=False):
             self.deferred_target_creation = True
-            self.target_retry_at_ms = self._next_request_slot(now)
+            self.target_retry_at_ms = self._next_request_slot(now, new_order=False)
             return
         self.targets_armed = True
         self.deferred_target_creation = False
-        self._record_request(now)
+        self._record_request(now, new_order=False)
         price = inst.make_price(float(level)) if inst is not None else level
         try:
             order = self.s.order_factory.limit(
@@ -2889,14 +3017,271 @@ class IntrabarProtection:
                 continue
             self.apply_target_total(order, total, now_ms=now)
         if self.deferred_target_creation:
-            if not self._request_allowed(now):
-                self.target_retry_at_ms = self._next_request_slot(now)
+            if not self._request_allowed(now, new_order=False):
+                self.target_retry_at_ms = self._next_request_slot(now, new_order=False)
                 return
             self._ensure_targets(now, grow=True, resize_down=True)
         if not self.deferred_target_totals and not self.deferred_target_creation:
             self.target_retry_at_ms = None
         else:
-            self.target_retry_at_ms = self._next_request_slot(now)
+            self.target_retry_at_ms = self._next_request_slot(now, new_order=False)
+
+    # ── episode stop levels and corrective stop (S18) ─────────────────────
+    def _capture_episode_stop(self) -> None:
+        """Remember the active episode's stop distance for its late slices."""
+        try:
+            pos = getattr(self.s, "_current_position", None)
+            trade = getattr(self.s, "_native_open_trade", None)
+            if pos is None or not isinstance(trade, dict):
+                return
+            sl = getattr(pos, "current_sl", None)
+            entry = _f(trade.get("entry_price"))
+            if sl is None or entry <= 0:
+                return
+            sl_f = float(sl)
+            if not math.isfinite(sl_f) or sl_f <= 0:
+                return
+            cid = _cid(trade.get("entry_client_order_id")) or "__active__"
+            self._remember_episode_stop(
+                cid, sl_f, entry, getattr(pos, "direction", None),
+            )
+        except Exception:
+            pass
+
+    def _remember_episode_stop(
+        self, cid: str, sl: float, entry: float, direction: Any,
+    ) -> None:
+        rec = {
+            "sl": float(sl), "entry": float(entry), "direction": direction,
+        }
+        self.episode_stops.pop(cid, None)
+        self.episode_stops[cid] = rec
+        while len(self.episode_stops) > _MAX_EPISODE_STOPS:
+            self.episode_stops.pop(next(iter(self.episode_stops)))
+
+    def _corrective_stop_trigger(self, row: Optional[dict] = None) -> Optional[float]:
+        """Stop level at the distance of the corrective slice's own episode."""
+        row = row if row is not None else self.corrective_row
+        if not isinstance(row, dict):
+            return None
+        direction = self._row_direction(row)
+        if direction not in ("LONG", "SHORT"):
+            return None
+        entry_cid = _cid(row.get("entry_client_order_id"))
+        rec = self.episode_stops.get(entry_cid) if entry_cid else None
+        if rec is None or rec.get("direction") not in (None, direction):
+            rec = None
+            for candidate in reversed(list(self.episode_stops.values())):
+                if candidate.get("direction") == direction:
+                    rec = candidate
+                    break
+        if rec is None:
+            return None
+        sl = _f(rec.get("sl"))
+        ep = _f(rec.get("entry"))
+        price = _f(row.get("entry_price"))
+        if sl <= 0 or ep <= 0 or price <= 0:
+            return None
+        distance = abs(ep - sl)
+        if distance <= 1e-9:
+            return None
+        trigger = price - distance if direction == "LONG" else price + distance
+        return trigger if trigger > 0 else None
+
+    def _track_corrective_close_acceptance(self, now: float) -> None:
+        if not self.corrective_close_ids:
+            return
+        accepted = False
+        unaccepted = False
+        for cid in list(self.corrective_close_ids):
+            order = self._order(cid)
+            if order is None:
+                continue
+            if _order_is_closed(order):
+                self.corrective_close_ids.discard(cid)
+                continue
+            status_name = getattr(
+                getattr(order, "status", None), "name", "",
+            ).upper()
+            if getattr(order, "venue_order_id", None) is not None and status_name not in (
+                "SUBMITTED", "INITIALIZED", "PENDING_NEW",
+            ):
+                accepted = True
+            else:
+                unaccepted = True
+        if accepted:
+            self.corrective_close_unaccepted = False
+        elif (
+            unaccepted
+            and self.corrective_close_submit_ms is not None
+            and float(now) - float(self.corrective_close_submit_ms) >= _CLOSE_RETRY_BASE_MS - 1e-9
+        ):
+            # The close was not accepted within its spacing: protect now.
+            self.corrective_close_unaccepted = True
+
+    def _cancel_corrective_stops(self, now: float) -> None:
+        for cid in list(self.corrective_stop_ids):
+            order = self._order(cid)
+            if order is None:
+                continue
+            if _order_is_closed(order):
+                self.corrective_stop_ids.discard(cid)
+                continue
+            if self._executing(order):
+                continue
+            self._cancel_order_cid(cid, is_stop=False, order=order)
+        if self._corrective_desired_qty() <= 1e-12:
+            self.corrective_stop_retry_at_ms = None
+            self.corrective_stop_beyond = False
+
+    def _service_corrective_stop(self, now: float, price: float) -> None:
+        row = self.corrective_row
+        if row is None or row.get("status") != "OPEN":
+            return
+        now = float(now)
+        desired = self._corrective_desired_qty()
+        if desired <= 1e-12:
+            self._cancel_corrective_stops(now)
+            return
+        if not self.corrective_close_unaccepted:
+            return
+        trigger = self._corrective_stop_trigger(row)
+        if trigger is None:
+            return
+        direction = self._row_direction(row)
+        last_price = price if price and price > 0 else self._safe_last_price_fallback()
+        if last_price and last_price > 0 and self._stop_passed(
+            direction, trigger, float(last_price),
+        ):
+            # The price is already beyond the corrective stop: only the close
+            # is retried; no stop that the venue would refuse is sent.
+            self.corrective_stop_beyond = True
+            return
+        self.corrective_stop_beyond = False
+        covered = 0.0
+        for cid in list(self.corrective_stop_ids):
+            order = self._order(cid)
+            if order is None:
+                continue
+            if _order_is_closed(order):
+                self.corrective_stop_ids.discard(cid)
+                continue
+            if self._executing(order):
+                return
+            if self._accepted(order):
+                covered += _f(getattr(order, "leaves_qty", 0.0))
+            else:
+                # A pending corrective stop covers when accepted.
+                return
+        net = self._venue_net()
+        net_abs = abs(float(net)) if net is not None else desired
+        state = self.classification()
+        active_leaves = state["accepted_qty"] + state["executing_qty"]
+        for item in state["pending_stops"]:
+            if not item.get("pending_cancel"):
+                active_leaves += item["leaves_qty"]
+        # The sum of reduce-only stops never exceeds the venue position (the
+        # active episode keeps its own stop untouched; the corrective stop is
+        # capped to what its own quantity can cover).
+        qty_wanted = min(desired, max(net_abs - active_leaves, 0.0))
+        need = qty_wanted - covered
+        if need <= 1e-9:
+            return
+        if (
+            self.corrective_stop_retry_at_ms is not None
+            and now < float(self.corrective_stop_retry_at_ms) - 1e-9
+        ):
+            return
+        if not self._request_allowed(
+            now, first_uncovered=True, essential=True, new_order=True,
+        ):
+            self.corrective_stop_retry_at_ms = self._next_request_slot(
+                now, first_uncovered=True, essential=True, new_order=True,
+            )
+            return
+        qty = self.s._safe_native_quantity(need)
+        if qty is None:
+            return
+        try:
+            trigger_price = self._trigger_price(trigger)
+        except Exception:
+            trigger_price = trigger
+        side = OrderSide.SELL if direction == "LONG" else OrderSide.BUY
+        cid = None
+        try:
+            order = self.s.order_factory.stop_market(
+                instrument_id=self.s._instrument_id,
+                order_side=side,
+                quantity=qty,
+                trigger_price=trigger_price,
+                trigger_type=TriggerType.LAST_PRICE,
+                reduce_only=True,
+                tags=["RTB-LEG:corrective_stop"],
+            )
+            cid = _cid(order.client_order_id)
+            self.s._record_fresh_order_role(order, "exit")
+            self.s._record_submitted_client_order_id(order)
+            if cid:
+                self.corrective_stop_ids.add(cid)
+            self._record_request(now, new_order=True)
+            if self.s.submit_order(order) is False:
+                raise RuntimeError("corrective stop dispatch refused")
+            self._note_venue_ok()
+        except Exception as exc:
+            if cid:
+                self.corrective_stop_ids.discard(cid)
+            self._note_venue_error(now, exc)
+            logger.critical(
+                "[native] late entry slice corrective stop failed: %s: %s",
+                type(exc).__name__, exc,
+            )
+        self.corrective_stop_retry_at_ms = now + _STOP_RETRY_SPACING_MS
+
+    def sweep_orphan_orders(self) -> None:
+        """Flat-position sweep of leftover reduce-only orders (budgeted).
+
+        Routes every cancel through the owner schedule and never touches a
+        corrective stop or close while a corrective slice is still open.
+        """
+        if not self._live():
+            return
+        if self.has_pending_corrective():
+            return
+        if getattr(self.s, "_current_position", None) is not None:
+            return
+        if getattr(self.s, "_pending_native_exit", None) is not None:
+            return
+        if getattr(self.s, "_pending_native_entry", None) is not None:
+            return
+        now = self._now_ms(None)
+        cache = self._cache()
+        iid = getattr(self.s, "_instrument_id", None)
+        orders = []
+        if cache is not None:
+            try:
+                orders = cache.orders_open(instrument_id=iid) or []
+            except Exception:
+                try:
+                    orders = cache.orders_open() or []
+                except Exception:
+                    orders = []
+        for order in orders:
+            if order is None or _order_is_closed(order):
+                continue
+            if not getattr(order, "is_reduce_only", False):
+                continue
+            text = _cid(getattr(order, "client_order_id", None))
+            if not text:
+                continue
+            tags = getattr(order, "tags", None) or ()
+            is_stop = (
+                _order_type(getattr(order, "order_type", None)) == "STOP_MARKET"
+                or "RTB-LEG:stop_loss" in tags
+                or text in self.corrective_stop_ids
+            )
+            if not self._cancel_ready(now, text):
+                continue
+            self._cancel_order_cid(text, is_stop=is_stop, order=order)
 
     # ── close scheduling / dispatch ───────────────────────────────────────
     def request_close(
@@ -2971,11 +3356,11 @@ class IntrabarProtection:
             not state["close_in_flight"] and self._lasting_uncovered(state)
         )
         if not self._request_allowed(
-            now, first_uncovered=first_uncovered,
+            now, first_uncovered=first_uncovered, essential=True, new_order=True,
         ):
             next_at = self._next_request_slot(
                 now, first_uncovered=first_uncovered,
-                essential=first_uncovered,
+                essential=True, new_order=True,
             )
             self.close_retry_at_ms = max(
                 float(self.close_retry_at_ms or 0.0), float(next_at),
@@ -2992,7 +3377,7 @@ class IntrabarProtection:
                     "cancel_entry": bool(cancel_entry),
                 }
             return False
-        self._record_request(now)
+        self._record_request(now, new_order=True)
         if first_uncovered:
             self.uncovered_attempted = True
         before = self._open_market_reduce_ids()
@@ -3120,6 +3505,7 @@ class IntrabarProtection:
             self._close_spacing(count), _CLOSE_UNCOVERED_MAX_MS,
         )
         self.corrective_retry_at_ms = float(now) + spacing
+        self.corrective_close_unaccepted = True
         if count >= 1 and not self.corrective_notified:
             self.corrective_notified = True
             logger.warning(
@@ -3314,6 +3700,10 @@ class IntrabarProtection:
             self.corrective_retry_at_ms = None
             self.corrective_retry_count = 0
             self.corrective_notified = False
+            self.corrective_close_unaccepted = False
+            self.corrective_close_submit_ms = None
+            now = self._event_ms(fill.get("ts_event"), self._now_ms(None))
+            self._cancel_corrective_stops(now)
             self.corrective_row = None
             self.corrective_entry_cid = None
         return True
@@ -3392,10 +3782,17 @@ class IntrabarProtection:
             t for t in self.cancel_request_times
             if t > 0
         ][-32:]
+        self.protective_new_order_times = [
+            t for t in self.protective_new_order_times if t > 0
+        ][-32:]
+        self.non_protective_new_order_times = [
+            t for t in self.non_protective_new_order_times if t > 0
+        ][-32:]
 
     def on_position_closed(self) -> None:
         if not self._live():
             return
+        self._capture_episode_stop()
         # Cancel any still-working protection/target/close order that is not
         # already canceling; once flat nothing may stay active.
         self.cancel_brackets()
@@ -3423,6 +3820,11 @@ class IntrabarProtection:
                 text = _cid(getattr(order, "client_order_id", None))
                 if not text or _order_type(getattr(order, "order_type", None)) == "MARKET":
                     continue
+                if (
+                    text in self.corrective_stop_ids
+                    and self._corrective_desired_qty() > 1e-12
+                ):
+                    continue
                 if _order_type(getattr(order, "order_type", None)) == "STOP_MARKET" or any(
                     str(tag) == "RTB-LEG:stop_loss"
                     for tag in (getattr(order, "tags", None) or ())
@@ -3435,6 +3837,8 @@ class IntrabarProtection:
         if self.corrective_row is not None and self.corrective_row.get("status") == "CLOSED":
             self.corrective_row = None
             self.corrective_close_ids.clear()
+        if self._corrective_desired_qty() <= 1e-12:
+            self._cancel_corrective_stops(self._now_ms(None))
         self.reset()
         try:
             self.s._pending_intrabar_protection = None
@@ -3520,6 +3924,7 @@ class IntrabarProtection:
             and active_trade is not self.corrective_row
         ):
             return False  # normal slice of the current position episode
+        self._capture_episode_stop()
         now = self._event_ms(fill.get("ts_event"), self._now_ms(None))
         commission = _f(fill.get("commission"))
         qty = _f(fill.get("quantity"))
@@ -3634,7 +4039,24 @@ class IntrabarProtection:
         if qty_wanted <= 1e-12:
             return
         if self.corrective_close_ids:
-            return
+            working = False
+            for cid in list(self.corrective_close_ids):
+                order = self._order(cid)
+                if order is None:
+                    continue
+                if _order_is_closed(order):
+                    self.corrective_close_ids.discard(cid)
+                    continue
+                if getattr(order, "venue_order_id", None) is not None:
+                    working = True
+            if working:
+                return
+            if (
+                self.corrective_close_submit_ms is not None
+                and float(now) - float(self.corrective_close_submit_ms)
+                < _CLOSE_RETRY_BASE_MS - 1e-9
+            ):
+                return
         other_live = self._open_market_reduce_ids() - set(self.corrective_close_ids)
         for sid in list(self.stale_close_ids):
             if sid in other_live:
@@ -3669,12 +4091,14 @@ class IntrabarProtection:
             return
         # A late slice has no stop of its own, so its close never waits for the
         # venue throttle; corrective_retry_at_ms already spaces the retries.
-        if not self._request_allowed(now, first_uncovered=True):
+        if not self._request_allowed(
+            now, first_uncovered=True, essential=True, new_order=True,
+        ):
             self.corrective_retry_at_ms = self._next_request_slot(
-                now, first_uncovered=True, essential=True,
+                now, first_uncovered=True, essential=True, new_order=True,
             )
             return
-        self._record_request(now)
+        self._record_request(now, new_order=True)
         cid = None
         try:
             order = self.s.order_factory.market(
@@ -3692,6 +4116,8 @@ class IntrabarProtection:
             if self.s.submit_order(order) is False:
                 raise RuntimeError("corrective close dispatch refused")
             self.corrective_retry_at_ms = None
+            self.corrective_close_submit_ms = float(now)
+            self.corrective_close_unaccepted = False
         except Exception as exc:
             if cid:
                 self.corrective_close_ids.discard(cid)
@@ -3711,8 +4137,11 @@ class IntrabarProtection:
             self.corrective_retry_at_ms = None
             return
         if self._corrective_desired_qty() <= 1e-12:
+            self._cancel_corrective_stops(now)
             return
+        self._track_corrective_close_acceptance(now)
         self._ensure_corrective_close(now, price)
+        self._service_corrective_stop(now, price)
 
     def on_corrective_filled(self, cid: Any) -> bool:
         text = _cid(cid)
@@ -3892,7 +4321,17 @@ class IntrabarProtection:
                 stop_interval_ok = (
                     now - last_stop_at >= _STOP_RETRY_SPACING_MS - 1e-9
                 )
-                if stop_due and stop_interval_ok and len(recent_stops) < 4:
+                budget_ok = self._request_allowed(
+                    now, first_uncovered=True, essential=True, new_order=True,
+                )
+                if not budget_ok:
+                    self.stop_retry_at_ms = self._next_request_slot(
+                        now, first_uncovered=True, essential=True, new_order=True,
+                    )
+                if (
+                    stop_due and stop_interval_ok and len(recent_stops) < 4
+                    and budget_ok
+                ):
                     try:
                         _qty = s._safe_native_quantity(float(stop_needed))
                         if _qty is not None:
@@ -3928,6 +4367,7 @@ class IntrabarProtection:
                             if s.submit_order(_order) is not False:
                                 if stop_cid:
                                     s._bracket_sl_id = stop_cid
+                                self._record_request(float(now), new_order=True)
                                 self.stop_submit_times.append(float(now))
                                 if len(self.stop_submit_times) > 32:
                                     self.stop_submit_times = self.stop_submit_times[-32:]
@@ -3954,7 +4394,10 @@ class IntrabarProtection:
                 if self.close_retry_at_ms is None:
                     self.close_retry_at_ms = max(recent_closes) + _CLOSE_RETRY_BASE_MS
             stop_covers = live_stop_qty + 1e-9 >= open_qty
-            if due and not stop_covers:
+            close_budget_ok = self._request_allowed(
+                now, first_uncovered=True, essential=True, new_order=True,
+            )
+            if due and not stop_covers and close_budget_ok:
                 try:
                     sent = bool(s._submit_native_exit_raw(
                         ExitSignal(
@@ -3968,6 +4411,7 @@ class IntrabarProtection:
                 except Exception:
                     sent = False
                 if sent:
+                    self._record_request(float(now), new_order=True)
                     self.pending_stop_exit = None
                     self.close_in_flight = True
                     self.close_next_allowed_ms = max(

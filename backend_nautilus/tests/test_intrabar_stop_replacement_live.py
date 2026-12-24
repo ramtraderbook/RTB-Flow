@@ -21,6 +21,7 @@ from backend_nautilus.tests.test_intrabar_partial_entries import (
     _accepted_stop_quantity,
     _build,
     _place_entry,
+    _settle_deferred_targets,
     _quote,
     _trade_tick,
 )
@@ -32,6 +33,7 @@ def _open_position(strat, venue, entry_order, direction, *, live=True):
     total = float(entry.quantity)
     venue.fill_order(entry, total, 50_000.0, 1500)
     venue.accept_all(1500)
+    _settle_deferred_targets(venue, strat, 2100)
     stops = venue.active_stops()
     assert len(stops) == 1
     return entry, total, stops[0]
@@ -557,7 +559,8 @@ def _open_full_position(strat, venue, entry_order, target_tag):
     venue.fill_order(entry, total, 50_000.0, 1500)
     venue.accept_all(1500)
     assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
-    return entry, total, total, 1590, total
+    _settle_deferred_targets(venue, strat, 2100)
+    return entry, total, total, 2190, total
 
 
 @pytest.mark.parametrize("entry_order", ["market", "limit_ioc", "limit_fok"])

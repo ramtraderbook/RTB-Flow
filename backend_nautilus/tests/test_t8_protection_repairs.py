@@ -333,16 +333,17 @@ def test_tp2_never_exceeds_open_quantity_after_tp1_fills(tmp_path):
     )
     v.fill_order(entry, 0.021, 50_000.0, 1500)
     v.accept_all(1500)
+    h._settle_deferred_targets(v, s, 2100)
     tp1 = [o for o in v.active_tps() if o.tags[0] == "RTB-LEG:take_profit_1"][0]
     tp2 = [o for o in v.active_tps() if o.tags[0] == "RTB-LEG:take_profit_2"][0]
     # First TP1 slice leaves 0.011 open while TP1 still holds 0.001.
     v.modify_calls.clear()
-    v.fill_order(tp1, 0.010, float(tp1.price), 1600)
+    v.fill_order(tp1, 0.010, float(tp1.price), 2200)
     open_now = abs(v.net)
     assert float(tp2.leaves_qty) <= open_now + 1e-9
     assert sum(float(o.leaves_qty) for o in v.active_tps()) <= open_now + 1e-9
     # Second TP1 slice leaves 0.010 open; TP2 must never have been raised to 0.011.
-    v.fill_order(tp1, 0.001, float(tp1.price), 1610)
+    v.fill_order(tp1, 0.001, float(tp1.price), 2210)
     open_now = abs(v.net)
     assert float(tp2.leaves_qty) <= open_now + 1e-9
     assert sum(float(o.leaves_qty) for o in v.active_tps()) <= open_now + 1e-9
@@ -361,6 +362,7 @@ def test_no_modification_sent_for_target_already_being_cancelled(tmp_path):
     s, v, entry = _open_episode(tmp_path, "t8_tp_cancel", "LONG")
     v.fill_order(entry, 0.1, 50_000.0, 1500)
     v.accept_all(1500)
+    h._settle_deferred_targets(v, s, 2100)
     tp2 = [o for o in v.active_tps() if o.tags[0] == "RTB-LEG:take_profit_2"][0]
     owner = s._protection_owner()
     v.auto_cancel_ack = False

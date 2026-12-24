@@ -307,6 +307,9 @@ class _Venue:
         while self.accept_queue and guard < 50:
             guard += 1
             order = self.accept_queue[0]
+            if order.is_closed or getattr(order, "_accepted", False):
+                self.accept_queue.remove(order)
+                continue
             self.accept(order, ts_ms)
 
     def modify_order(self, order, quantity=None, trigger_price=None):
@@ -813,6 +816,13 @@ def _build(tmp_path: Path, name: str, *, entry_order="market", direction="LONG",
     return strat, venue, instrument
 
 
+def _settle_deferred_targets(venue, strat, ts_ms: int = 2100,
+                             price: float = 50_000.0):
+    """Advance past the request-budget slot that defers the second target."""
+    strat.on_trade_tick(_trade_tick(ts_ms, price))
+    venue.accept_all(ts_ms + 10)
+
+
 def _trade_tick(ts_ms: int, price: float):
     return _make_trade_tick((_BASE_MS + ts_ms) * 1_000_000, price)
 
@@ -984,6 +994,7 @@ def test_entry_slices_between_submission_and_acceptance_resize_stop(
         else:
             venue.accept_all(ts)
     venue.accept_all(3500)
+    _settle_deferred_targets(venue, strat, 3600)
     stops = venue.active_stops()
     assert len(stops) == 1, [o for o in venue.tagged("RTB-LEG:stop_loss")]
     assert float(stops[0].quantity) == pytest.approx(total, abs=1e-9)
@@ -1717,10 +1728,11 @@ def test_seeded_randomized_partial_target_fills_with_stop_growth_and_rejections(
             if not o.is_closed and not o._accepted
         ]
         assert pending == []
+        _settle_deferred_targets(venue, strat, 2100)
         target = [
             o for o in venue.active_tps() if o.tags[0] == target_tag
         ][0]
-        ts = 1600
+        ts = 2200
         if pending and rng.random() < 0.5:
             venue.reject_order(pending[0], ts, "growth rejected")
             ts += 50

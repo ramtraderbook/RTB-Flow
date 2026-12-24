@@ -113,14 +113,43 @@
 > deniega órdenes nuevas por encima de 5 por segundo: ese es el tope duro de
 > órdenes nuevas (50 cada 10 s, 300 por minuto). Cancels hasta 4/s y todos los
 > pedidos de protección juntos hasta 12 en cualquier segundo móvil (el
-> fallback tras un fault espacia su stop y su cierre 1 s). Aun 12/s sostenidos
-> (120 cada 10 s, 720 por minuto) quedan bajo los límites de Binance de 300
-> órdenes cada 10 s y 1.200 por minuto. Un trade rápido normal puede mandar 8
-> pedidos en un segundo (entrada, stop, dos targets, un modify o cancel del
-> stop, dos cancels, cierre); cinco son órdenes nuevas, justo el límite del
-> risk engine, así que una sexta en ese segundo se deniega y se reintenta. Una
-> slice tardía de entrada que llega con su posición ya cerrada no tiene stop
-> propio: solo se reintenta su cierre a mercado (1 s y luego cada 2 s).
+> fallback tras un fault espacia su stop y su cierre 1 s y ambos cuentan en el
+> presupuesto de pedidos y de órdenes nuevas; son esenciales, así que los
+> pedidos no esenciales nunca ocupan sus lugares). Aun 12/s sostenidos (120
+> cada 10 s, 720 por minuto) quedan bajo los límites de Binance de 300 órdenes
+> cada 10 s y 1.200 por minuto. **Protección primero:** los targets y las
+> entradas pueden gastar como máximo 2 de los 5 lugares de órdenes nuevas de
+> cada segundo móvil (entrada más un target); los otros 3 quedan para un stop
+> protector, un reemplazo/resize de stop, un stop correctivo y un cierre. El
+> segundo target que exceda ese presupuesto se difiere al siguiente lugar
+> (como máximo 1 s); una entrada nueva se difiere igual y se reintenta en el
+> siguiente evento (nunca se cuenta como rechazada). Por eso un stop o cierre
+> protector nunca es la orden que el risk engine deniega por targets o por una
+> entrada. El techo es 5 órdenes nuevas más hasta 4 cancels y los modifies de
+> targets en reposo, nunca más de 12 pedidos en cualquier segundo móvil (pico
+> observado en el barrido de 300 semillas: 9 = entrada, stop, un target, dos
+> modifies de target, dos cancels y un cierre/reemplazo de stop; el máximo de
+> órdenes nuevas en un segundo fue 5). En el techo son 50 órdenes nuevas cada
+> 10 s y 300 por minuto, 6x por debajo de las 300 órdenes/10 s de Binance, y
+> como máximo 120 pedidos/10 s y 720/minuto aunque todos los segundos estén
+> saturados (2,5x por debajo de 300 órdenes/10 s y 1,7x por debajo de 1.200 por
+> minuto).
+> **Slice tardía tras posición cerrada (S18):** es cantidad abierta como
+> cualquier otra: el cierre a mercado reduce-only se envía de inmediato y, si
+> ese cierre es rechazado o no es aceptado dentro de su espaciamiento de 1 s,
+> un STOP reduce-only propio (`RTB-LEG:corrective_stop`) cubre la cantidad
+> correctiva a la distancia de stop de su propia episodio (precio de entrada
+> de la slice movido por la distancia de stop del episodio) mientras el cierre
+> se reintenta (1 s y luego cada 2 s). Si el precio ya está más allá de ese
+> stop, solo se reintenta el cierre (no se manda un stop que el venue
+> rechazaría). El stop correctivo nunca toca, reemplaza ni cancela el stop de
+> otra posición abierta: se dimensiona a
+> `min(remanente correctivo, posición en el venue - hojas del stop activo
+> vivo)` para que la suma de stops reduce-only nunca exceda la posición del
+> venue, y un stop correctivo en ejecución nunca se cancela. Se cancela apenas
+> la cantidad correctiva queda cerrada por la orden que sea (cierre o stop),
+> sin huérfanos; el barrido de posición plana omite stops y cierres
+> correctivos mientras una slice correctiva siga abierta.
 
 
 

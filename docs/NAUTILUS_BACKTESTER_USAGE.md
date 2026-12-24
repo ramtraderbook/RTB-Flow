@@ -428,14 +428,42 @@ evaluation:
   new orders above 5 per second, which is the hard cap for new orders (at most
   50 per 10 s and 300 per minute). Cancels are capped at 4 per second, and all
   protection requests together at 12 in any rolling second (the fault fallback
-  spaces its own stop and close 1 s apart). Even 12 per second sustained
-  (120 per 10 s, 720 per minute) stays under Binance's 300 orders per 10 s and
-  1,200 per minute. A normal fast trade can send 8 requests in one second
-  (entry, stop, two targets, one modify or stop cancel, two cancels, close);
-  five of them are new orders, which is the risk-engine limit, so a sixth in
-  that second is denied and retried on the next slot. A late entry slice that
-  arrives after its position is closed has no stop of its own: only its market
-  close is retried (1 s, then every 2 s).
+  spaces its own stop and close 1 s apart and counts both in the request and
+  new-order budgets; they are essential, so non-essential requests can never
+  take their slots). Even 12 per second sustained (120 per 10 s, 720 per
+  minute) stays under Binance's 300 orders per 10 s and 1,200 per minute.
+  **Protection first:** targets and entries may spend at most 2 of the 5
+  new-order slots of any rolling second (entry plus one target); the other 3
+  are kept for a protective stop, a stop replacement or resize, a corrective
+  stop and a close. A second target that would exceed that budget is deferred
+  to the next slot (at most 1 s); a new entry is deferred the same way and is
+  retried on the next event, never counted as refused. Consequently a
+  protective stop or close is never the order the risk engine denies because
+  of targets or an entry. The ceiling is therefore 5 new orders plus at most
+  4 cancels and the modifies of resting targets, never more than 12 requests
+  in any rolling second (observed peak in the 300-seed sweep: 9 = entry, stop,
+  one target, two target modifies, two cancels and a close/replacement stop;
+  the most new orders in one second was 5). At the ceiling that is 50 new
+  orders per 10 s and 300 per minute, a 6x margin below Binance's 300 orders
+  per 10 s, and at most 120 requests per 10 s and 720 per minute even when
+  every second is saturated (2.5x below 300 orders per 10 s and 1.7x below
+  1,200 per minute). A late entry slice that arrives after its position was
+  closed has its own corrective stop (below).
+  **Late entry slice after its position was closed (S18):** it is an open
+  quantity like any other: the market reduce-only close is sent at once and,
+  if that close is rejected or not accepted within its 1 s spacing, a separate
+  reduce-only STOP (`RTB-LEG:corrective_stop`) covers the corrective quantity
+  at the stop distance of its own entry episode (entry price of the slice
+  moved by the episode's stop distance) while the close is retried (1 s, then
+  every 2 s). While the price is already beyond that stop, only the close is
+  retried (no stop the venue would refuse). The corrective stop never touches,
+  replaces or cancels the stop of another open position: it is sized to
+  `min(corrective remaining, venue position - live active stop leaves)` so the
+  sum of reduce-only stops never exceeds the venue position, and an executing
+  corrective stop is never cancelled. It is cancelled as soon as the
+  corrective quantity is closed by whichever order (close or stop), leaving no
+  orphan; the flat-position sweep skips corrective stops and closes while a
+  corrective slice is still open.
   **Previous-position events (S37):** in `interval`/`on_change` Replay and live
   (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or

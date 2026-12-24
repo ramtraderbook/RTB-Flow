@@ -480,6 +480,52 @@ class YAMLSignalStrategy(Strategy):
             return
         self._owner_call("_note_live_intrabar_request", "note_external_request", None)
 
+    def _note_live_intrabar_cancel(self) -> None:
+        if not _live_intrabar_active(self):
+            return
+        self._owner_call(
+            "_note_live_intrabar_cancel", "note_external_cancel", None,
+        )
+
+    def _live_intrabar_reserve_protective(self, now_ms: Optional[float]) -> bool:
+        """Reserve one protective request/new-order slot for a direct submit."""
+        if not _live_intrabar_active(self):
+            return True
+        try:
+            owner = self._protection_owner()
+            now = self._owner_now_ms(now_ms)
+            if not owner._request_allowed(
+                now, first_uncovered=True, essential=True, new_order=True,
+            ):
+                return False
+            owner._record_request(now, new_order=True)
+            return True
+        except Exception:
+            return True
+
+    def _live_intrabar_record_protective(self, now_ms: Optional[float]) -> None:
+        """Emergency flatten: count the request but never refuse it."""
+        if not _live_intrabar_active(self):
+            return
+        try:
+            owner = self._protection_owner()
+            now = self._owner_now_ms(now_ms)
+            if now > 0:
+                owner._record_request(now, new_order=True)
+        except Exception:
+            pass
+
+    def _live_intrabar_new_order_allowed(self, now_ms: float) -> bool:
+        """Targets and entries leave the risk-engine slots protection needs."""
+        if not _live_intrabar_active(self):
+            return True
+        try:
+            owner = self._protection_owner()
+            now = self._owner_now_ms(now_ms)
+            return bool(owner.new_order_allowed(now, protective=False))
+        except Exception:
+            return True
+
     def _owner_now_ms(self, supplied: Optional[float] = None) -> float:
         result = self._owner_call("_owner_now_ms", "_now_ms", supplied)
         if result is not YAMLSignalStrategy._OWNER_FAULT:
@@ -2319,6 +2365,12 @@ class YAMLSignalStrategy(Strategy):
         if order_factory is None:
             logger.critical(
                 "[native] cannot reconcile stale-fill exposure: no order_factory"
+            )
+            return
+        if not self._live_intrabar_reserve_protective(None):
+            logger.critical(
+                "[native] stale-fill exposure reconciliation deferred: protective "
+                "request budget exhausted for this second"
             )
             return
         from nautilus_trader.model.enums import OrderSide
@@ -4976,6 +5028,16 @@ class YAMLSignalStrategy(Strategy):
                 "limit_tif": True,
                 "limit_price": float(limit_price),
             })
+            if not self._live_intrabar_new_order_allowed(self._owner_now_ms(now_ms)):
+                # Fast trade: protection owns the risk-engine submit slots it
+                # needs; this entry waits for the next event.
+                self._deferred_native_entry = {
+                    "sig": sig, "side": side, "qty": qty,
+                    "limit_price": limit_price,
+                    "entry_order": tif_execution.entry_order,
+                }
+                self._native_entry_submit_outcome = "deferred"
+                return True
             if self._live_intrabar_book_ready(intrabar_decision_ts_ns):
                 # Live intrabar: the venue has a real quote book at least as
                 # fresh as this decision trade. Submit now (no later-event wait).
@@ -5002,6 +5064,10 @@ class YAMLSignalStrategy(Strategy):
             # the real quote book is not older than the decision trade (T5b).
             # The evaluation consumes its signal/change as accepted and the
             # flush refunds them if the deferred submission is refused.
+            self._deferred_native_entry = {"sig": sig, "side": side, "qty": qty}
+            self._native_entry_submit_outcome = "deferred"
+            return True
+        if not self._live_intrabar_new_order_allowed(self._owner_now_ms(now_ms)):
             self._deferred_native_entry = {"sig": sig, "side": side, "qty": qty}
             self._native_entry_submit_outcome = "deferred"
             return True
@@ -5079,6 +5145,13 @@ class YAMLSignalStrategy(Strategy):
                 # The known venue book is older than the decision trade; keep
                 # the entry pending for the next event (never fill on it).
                 return
+        if (
+            live_mode and self._is_intrabar_mode() and _live_intrabar_active(self)
+            and not self._live_intrabar_new_order_allowed(now_ms)
+        ):
+            # Keep the deferred entry pending for the next event; protection
+            # submits first and targets/entries never take its slots.
+            return
         self._deferred_native_entry = None
 
         guard_reason = self._intrabar_entry_guards_reason(now_ms, ts_event, price)
@@ -5605,6 +5678,7 @@ class YAMLSignalStrategy(Strategy):
         # A delayed insert can reach the venue *after* the cancel. Wait for
         # acceptance in that case, then cancel without releasing the fill lock.
         if entry.order.venue_order_id is not None and not entry.order.is_pending_cancel:
+            self._note_live_intrabar_cancel()
             self.cancel_order(entry.order)
             return True
         return False
@@ -5901,6 +5975,7 @@ class YAMLSignalStrategy(Strategy):
             return False
         self._pending_entry_cancel_in_flight = True
         try:
+            self._note_live_intrabar_cancel()
             self.cancel_order(order)
         except Exception as exc:
             self._pending_entry_cancel_in_flight = False
@@ -7103,6 +7178,13 @@ class YAMLSignalStrategy(Strategy):
         venue events) is the source of truth, not the strategy's bracket ids.
         """
         if not (self._config.live_mode and getattr(self, "_native_bracket_exits", False)):
+            return
+        if _live_intrabar_active(self):
+            # Live intrabar: the protection owner budgets every cancel and
+            # never sweeps a corrective stop while its slice is still open.
+            self._owner_call(
+                "_live_sweep_orphan_protective_orders", "sweep_orphan_orders",
+            )
             return
         if (self._current_position is not None or self._pending_native_exit is not None
                 or self._pending_native_entry is not None):
@@ -8350,6 +8432,7 @@ class YAMLSignalStrategy(Strategy):
         self._record_submitted_client_order_id(order)
         self._record_fresh_order_role(order, "exit")
         self._native_overfill_flatten_in_flight = True
+        self._live_intrabar_record_protective(None)
         try:
             self.submit_order(order)
         except Exception as exc:  # pragma: no cover - defensive
@@ -10143,6 +10226,15 @@ class YAMLSignalStrategy(Strategy):
                 reduce_only=True,
                 tags=[f"RTB-LEG:exit:{pending.get('reason')}"],
             )
+            if not self._live_intrabar_reserve_protective(
+                self._pending_native_exit.get("intended_time")
+                if isinstance(self._pending_native_exit, dict) else None
+            ):
+                logger.warning(
+                    "[native] partial exit retry deferred: protective request "
+                    "budget exhausted for this second"
+                )
+                return
             self._record_submitted_client_order_id(order)
             self._record_fresh_order_role(order, "exit")
             # REDESIGN: re-stamp exit_client_order_id to THIS retry's own
@@ -11542,6 +11634,7 @@ class YAMLSignalStrategy(Strategy):
                 self._native_compensating_close_ids.add(cid)
                 self._record_submitted_client_order_id(order)
                 self._record_fresh_order_role(order, "exit")
+                self._live_intrabar_record_protective(None)
                 try:
                     self.submit_order(order)
                 except Exception as exc:  # pragma: no cover - defensive
