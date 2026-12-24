@@ -65,7 +65,7 @@ function IndicatorPanel({ id, style, children }: { id: string, style: React.CSSP
 }
 
 // Memoized wrapper so an unrelated parent re-render (e.g. header state) does not
-// cascade into all 15 table components. `t` comes from the module-level constant
+// cascade into all 16 table components. `t` comes from the module-level constant
 // so its reference is always stable — shallow comparison always short-circuits.
 const Col5TableCell = memo(function Col5TableCell({ t }: { t: any }) {
   const Cmp = t.Component
@@ -127,8 +127,8 @@ const DragOverlayGhost = memo(function DragOverlayGhost({ panelId }: { panelId: 
   )
 })
 
-const DEFAULT_VISIBLE = { levels: true, vwap: true, vp: true, delta: true }
-const STORAGE_KEY = 'rtb.column5.visibleTables.v2'
+const DEFAULT_VISIBLE = { levels: true, vwap: true, vp: true, delta: true, hourly_flow: true }
+const STORAGE_KEY = 'rtb.column5.visibleTables.v3'
 
 function loadVisibleTables() {
   try {
@@ -242,7 +242,7 @@ const pickerBtn = {
 }
 
 // Number of col5 panels to reveal per animation frame when newly visible panels appear.
-// At 3 per frame (~16ms each) all 15 panels mount within ~5 frames (~83ms), well
+// At 3 per frame (~16ms each) all 16 panels mount within ~5 frames (~83ms), well
 // before the 150ms deep-link scroll timeout, so document.getElementById(panelId)
 // is always present when the scroll fires.
 const COL5_REVEAL_BATCH = 3
@@ -608,7 +608,7 @@ export default function TradingPage() {
   // Staggered reveal: track which col5 panel IDs are currently mounted.
   // Previously-visible panels stay mounted (no remount on sibling addition).
   // Newly visible panels are added COL5_REVEAL_BATCH per animation frame to
-  // prevent blocking the main thread when "Mostrar todo" mounts all 15 at once.
+  // prevent blocking the main thread when "Mostrar todo" mounts all 16 at once.
   const [revealedIds, setRevealedIds] = useState(
     () => new Set(COLUMN5_TABLES.filter((t) => visibleTables[t.id]).map((t) => t.id))
   )

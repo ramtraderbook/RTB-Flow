@@ -1,0 +1,58 @@
+# Research-validation YAML only — NOT for paper/live.
+# Preregistered in docs/research/L2_SECOND_LEVEL_IMBALANCE.md.
+# Configuration: short_t15_fast (threshold 15, profile fast).
+name: research_l2_second_level_imbalance_short
+version: '2.0'
+description: 'Research-validation YAML only — NOT for paper/live. Preregistered SHORT
+  DOM imbalance + symmetric rolling-flow study: dom_imbalance_pct <= 15 (15 percentage
+  points) AND aggressive_rolling_5m.sell_vol > aggressive_rolling_5m.buy_vol, profile
+  fast (SL 20 bps, TP 30 bps, max hold 300 s), cooldown 60 s, max 100 trades/day,
+  evaluation on_change.'
+direction: SHORT
+enabled: true
+macro_entry_gate_enabled: false
+primary_timeframe: 5m
+cooldown_seconds: 60
+max_daily_trades: 100
+allowed_market_modes:
+- TRENDING_BULLISH
+- TRENDING_BEARISH
+- RANGE
+- TRANSITION
+evaluation:
+  mode: on_change
+required_conditions:
+- module: depth
+  indicator: dom_imbalance_pct
+  operator: <=
+  value: -15.0
+  description: DOM imbalance beyond 15 percentage points (ask-heavy)
+- module: orderflow
+  indicator: aggressive_rolling_5m.sell_vol
+  operator: '>'
+  value_indicator: aggressive_rolling_5m.buy_vol
+  description: Aggressive 5m rolling volume favours sellers
+optional_conditions:
+  min_required: 0
+  conditions: []
+exit_conditions: []
+stop_loss:
+  type: fixed_pct
+  value: 0.2
+take_profit:
+  type: fixed_pct
+  value: 0.3
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 100.0
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: false
+  max_hold_seconds: 300
+  exit_on_exhaustion: false
+tags:
+- research-validation
+- l2-second-level
+- not-for-paper-live
