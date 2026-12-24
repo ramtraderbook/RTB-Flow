@@ -58,7 +58,7 @@ describe('indicadores del nodo', () => {
     expect(screen.queryByText(/Indicadores sin actualizar/)).not.toBeInTheDocument()
   })
   it.each(['fixed', 'dockable'] as const)('dims indicators but not depth in %s layout only for stale node', (mode) => {
-    localStorage.setItem('rtb.column5.visibleTables.v2', JSON.stringify({ levels: true, 'depth-alerts': true }))
+    localStorage.setItem('rtb.column5.visibleTables.v3', JSON.stringify({ levels: true, 'depth-alerts': true }))
     useUiStore.setState({ workspaceMode: mode })
     useStore.setState({ connected: true, indicatorSource: source(false) } as any)
     render(<MemoryRouter><TradingPage /></MemoryRouter>)

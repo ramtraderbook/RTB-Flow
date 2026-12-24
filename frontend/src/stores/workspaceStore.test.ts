@@ -321,16 +321,16 @@ describe('workspaceStore — isolation from colVisible / table visibility', () =
   it('mutating placement never touches colVisible or column5.visibleTables keys', async () => {
     const useWorkspaceStore = await freshStore()
     localStorage.setItem('rtb.dashboard.colVisible.v1', JSON.stringify({ 1: true, 2: false, 3: true, 4: true, 5: true }))
-    localStorage.setItem('rtb.column5.visibleTables.v2', JSON.stringify({ levels: true }))
+    localStorage.setItem('rtb.column5.visibleTables.v3', JSON.stringify({ levels: true }))
     const before1 = localStorage.getItem('rtb.dashboard.colVisible.v1')
-    const before2 = localStorage.getItem('rtb.column5.visibleTables.v2')
+    const before2 = localStorage.getItem('rtb.column5.visibleTables.v3')
 
     useWorkspaceStore.getState().movePanel('panel-dom', 1, 0)
     useWorkspaceStore.getState().setSize('panel-dom', 400)
     useWorkspaceStore.getState().reset()
 
     expect(localStorage.getItem('rtb.dashboard.colVisible.v1')).toBe(before1)
-    expect(localStorage.getItem('rtb.column5.visibleTables.v2')).toBe(before2)
+    expect(localStorage.getItem('rtb.column5.visibleTables.v3')).toBe(before2)
   })
 })
 

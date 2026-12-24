@@ -187,6 +187,34 @@ collected elsewhere); later runs fetch only after the stored max exchange
 timestamp. REST failures are isolated per endpoint, never block the hourly API,
 and preserve existing stored rows.
 
+## Panel (Trading UI)
+
+The Trading page exposes the compact **Flujo por hora** panel (column 5 picker,
+`⚙ Tablas`, enabled by default), registered as `hourly_flow`. It requests
+`GET /api/hourly-flow?hours=72` plus `/api/hourly-flow/health` every 10 s and
+renders one row per UTC hour, **newest first**, with the open hour labelled
+`LIVE` and a scroll area sized for about 24 rows.
+
+Columns: **Hora UTC**; **Grandes** (`large_net` BTC, green/red); **Chicos**
+(`small_net`); **Delta total** (`total_net`); **DOM** (2 % and 5 % imbalance
+with a tiny bar/arrow, bid/ask BTC and imbalance in the hover title); and a
+plain **Lectura** cell comparing the sign of `large_net` against the DOM
+imbalance ("Grandes compran · DOM apoya" / "Grandes venden · DOM en contra").
+Numbers use the app's European/latino format helpers. The service base URL
+defaults to `http://127.0.0.1:8003` and can be overridden with
+`VITE_HOURLY_FLOW_URL`.
+
+Validity is never silent: `depth_status` other than `ok` greys the DOM cell and
+shows a short reason tooltip; `partial` keeps usable bands, renders null bands
+as `—`; `reseeding`/`stale`/`missing` show no numeric imbalance; a row with
+`trades_complete: false` is marked `incompleto`; and a failed fetch or
+`health.status !== "ok"` shows a small **Desconectado** badge while keeping the
+last rows dimmed (the same disconnected treatment as the live WS panels).
+
+Panel limits: DOM depth is the recorded book average and can lag up to about
+5 minutes behind the current hour (`depth_as_of` flush cadence); it is context
+only, never a standalone trading signal or model score.
+
 ## Limits
 
 - Context only; not evidence of edge, not a signal, not promotion/paper/real
