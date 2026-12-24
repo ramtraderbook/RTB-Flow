@@ -97,6 +97,7 @@ class _FakeOrder:
     def __init__(self, instrument, *, order_type, side, quantity,
                  price=None, trigger_price=None, reduce_only=False,
                  post_only=False, time_in_force=TimeInForce.GTC, tags=None):
+        assert isinstance(side, OrderSide), f"order double needs OrderSide, got {side!r}"
         self.client_order_id = ClientOrderId(f"O-{next(self._seq)}")
         self.venue_order_id = None
         self.order_type = order_type

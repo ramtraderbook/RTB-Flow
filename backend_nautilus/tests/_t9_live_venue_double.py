@@ -34,7 +34,17 @@ from nautilus_trader.model.identifiers import TraderId
 from nautilus_trader.model.objects import AccountBalance, MarginBalance, Money
 from nautilus_trader.portfolio.portfolio import Portfolio
 
+import msgspec
+
 import nautilus_trader.adapters.binance.execution as _BX
+from nautilus_trader.adapters.binance.common.schemas.account import (
+    BinanceOrder,
+    BinanceUserTrade,
+)
+from nautilus_trader.adapters.binance.futures.schemas.account import (
+    BinanceFuturesAlgoOrder,
+    BinanceFuturesPositionRisk,
+)
 from backend_nautilus.signals.exit_manager import ExitSignal
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
 from backend_nautilus.tests import test_intrabar_partial_entries as H
@@ -74,6 +84,7 @@ class Venue:
         self.reqt = []
         self.hist = []
         self.fill_log = []
+        self.trades = []
         self.exc = []
         self.drop = None
         self.fees = 0.0
@@ -213,7 +224,9 @@ class Venue:
         done = o["z"] >= o["q"] - 1e-9
         if done:
             o["live"] = False
-        self.otu(o, "TRADE", "FILLED" if done else "PARTIALLY_FILLED", q, self.px, next(self.tid))
+        trade_id = next(self.tid)
+        self.trades.append((trade_id, self.t, o, q, self.px))
+        self.otu(o, "TRADE", "FILLED" if done else "PARTIALLY_FILLED", q, self.px, trade_id)
 
     def beyond(self, o):
         return self.px <= o["sp"] if o["S"] == "SELL" else self.px >= o["sp"]
@@ -264,6 +277,74 @@ class Venue:
             o["q"] = float(quantity)
             self.otu(o, "AMENDMENT", "NEW")
         return await self.call("modify", o and o["c"], f)
+
+    # -- REST queries used by the adapter's reconciliation --
+    def _order_report(self, o):
+        if o["live"]:
+            status = "PARTIALLY_FILLED" if o["z"] else "NEW"
+        else:
+            status = "FILLED" if o["z"] >= o["q"] - 1e-9 else "CANCELED"
+        return msgspec.convert(dict(
+            symbol="BTCUSDT", orderId=o["oid"], clientOrderId=o["c"],
+            price="%.1f" % (o.get("p") or 0), origQty="%.3f" % o["q"],
+            executedQty="%.3f" % o["z"], status=status, timeInForce=o.get("f", "GTC"),
+            type="MARKET" if o.get("algo") else o["k"], origType=o["k"], side=o["S"],
+            stopPrice="0", time=B + 1000, updateTime=B + self.t,
+            avgPrice="%.1f" % (o.get("avg") or 0), reduceOnly=o["r"],
+            positionSide="BOTH", closePosition=False, workingType="CONTRACT_PRICE",
+            priceProtect=False,
+        ), BinanceOrder)
+
+    def _algo_report(self, o):
+        status = "NEW" if o["live"] else ("FINISHED" if o.get("oid") else "CANCELED")
+        return msgspec.convert(dict(
+            algoId=o["aid"], clientAlgoId=o["c"], algoType="CONDITIONAL",
+            orderType="STOP_MARKET", symbol="BTCUSDT", side=o["S"],
+            positionSide="BOTH", timeInForce="GTC", quantity="%.3f" % o["q0"],
+            algoStatus=status, triggerPrice="%.1f" % o["sp"], price="0",
+            workingType="CONTRACT_PRICE", reduceOnly=True, createTime=B + 1000,
+            updateTime=B + self.t,
+            actualOrderId=str(o["oid"]) if o.get("oid") else "",
+        ), BinanceFuturesAlgoOrder)
+
+    async def query_open_orders(self, symbol=None, **k):
+        return [self._order_report(o) for o in self.o.values() if o.get("oid") and o["live"]]
+
+    async def query_all_orders(self, symbol=None, **k):
+        return [self._order_report(o) for o in self.o.values() if o.get("oid")]
+
+    async def query_futures_position_risk(self, symbol=None, **k):
+        return [msgspec.convert(dict(
+            symbol="BTCUSDT", positionSide="BOTH", positionAmt="%.3f" % self.pos,
+            entryPrice="50000", markPrice="50000", unRealizedProfit="0",
+            liquidationPrice="0", isolatedMargin="0", updateTime=B + self.t,
+        ), BinanceFuturesPositionRisk)]
+
+    async def query_open_algo_orders(self, symbol=None, **k):
+        return [
+            self._algo_report(o) for o in self.o.values()
+            if o.get("algo") and o["live"] and not o.get("oid")
+        ]
+
+    async def query_all_algo_orders(self, symbol=None, **k):
+        return [self._algo_report(o) for o in self.o.values() if o.get("algo") and o.get("aid")]
+
+    async def query_user_trades(self, symbol=None, **k):
+        return [
+            msgspec.convert(dict(
+                symbol="BTCUSDT", id=tid, orderId=o["oid"],
+                commission="%.6f" % (q * px * .0005), commissionAsset="USDT",
+                price="%.1f" % px, qty="%.3f" % q, time=B + t,
+                buyer=o["S"] == "BUY", maker=False, side=o["S"], positionSide="BOTH",
+            ), BinanceUserTrade)
+            for tid, t, o, q, px in self.trades
+        ]
+
+    def reconnect(self):
+        """The adapter's own reconciliation after a user-stream resubscribe."""
+        self.loop.run_until_complete(self.client._reconcile_after_resubscribe())
+        for _ in range(5):
+            self.pump()
 
     def price(self, p):
         self.px = p

@@ -424,6 +424,18 @@ evaluation:
   `open_check_open_only=True`, `position_check_interval_secs=30`,
   `position_check_lookback_mins=60`, missing retries 5/3); paper and
   `bar_close` keep the stock venue configuration.
+  **Request ceiling on testnet/mainnet (T9):** the Nautilus risk engine denies
+  new orders above 5 per second, which is the hard cap for new orders (at most
+  50 per 10 s and 300 per minute). Cancels are capped at 4 per second, and all
+  protection requests together at 12 in any rolling second (the fault fallback
+  spaces its own stop and close 1 s apart). Even 12 per second sustained
+  (120 per 10 s, 720 per minute) stays under Binance's 300 orders per 10 s and
+  1,200 per minute. A normal fast trade can send 8 requests in one second
+  (entry, stop, two targets, one modify or stop cancel, two cancels, close);
+  five of them are new orders, which is the risk-engine limit, so a sixth in
+  that second is denied and retried on the next slot. A late entry slice that
+  arrives after its position is closed has no stop of its own: only its market
+  close is retried (1 s, then every 2 s).
   **Previous-position events (S37):** in `interval`/`on_change` Replay and live
   (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or

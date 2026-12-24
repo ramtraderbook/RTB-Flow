@@ -108,6 +108,19 @@
 > reconciliación continua de Nautilus 1.231 (`reconciliation=True`,
 > open-check 5 s/lookback 60 min/only-open, position-check 30 s/lookback 60 min,
 > reintentos 5/3); paper y `bar_close` mantienen la configuración estándar.
+>
+> **Tope de pedidos en testnet/mainnet (T9):** el risk engine de Nautilus
+> deniega órdenes nuevas por encima de 5 por segundo: ese es el tope duro de
+> órdenes nuevas (50 cada 10 s, 300 por minuto). Cancels hasta 4/s y todos los
+> pedidos de protección juntos hasta 12 en cualquier segundo móvil (el
+> fallback tras un fault espacia su stop y su cierre 1 s). Aun 12/s sostenidos
+> (120 cada 10 s, 720 por minuto) quedan bajo los límites de Binance de 300
+> órdenes cada 10 s y 1.200 por minuto. Un trade rápido normal puede mandar 8
+> pedidos en un segundo (entrada, stop, dos targets, un modify o cancel del
+> stop, dos cancels, cierre); cinco son órdenes nuevas, justo el límite del
+> risk engine, así que una sexta en ese segundo se deniega y se reintenta. Una
+> slice tardía de entrada que llega con su posición ya cerrada no tiene stop
+> propio: solo se reintenta su cierre a mercado (1 s y luego cada 2 s).
 
 
 

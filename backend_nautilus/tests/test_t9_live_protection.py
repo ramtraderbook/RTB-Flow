@@ -146,6 +146,101 @@ def test_intrabar_real_venue_reconciliation_config():
     assert cfg.reconciliation is True
 
 
+def _live_orders(v):
+    return [(o["k"], round(o["q"] - o["z"], 3)) for o in v.o.values() if o["live"]]
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_rejected_cancels_leave_no_order_once_the_venue_recovers(tmp_path, direction):
+    sg = 1 if direction == "LONG" else -1
+    s, v = make(tmp_path / direction, direction, cool=1)
+    for kind in ("cancel", "cancel_stop"):
+        v.fail[kind] = lambda c: bd.err(-1008, "overloaded") if v.t < 10_000 else None
+    enter(s, v)
+    run(s, v, 1010, 2000, 50000.0)
+    run(s, v, 2000, 2200, 50000 + sg * 760)
+    run(s, v, 2200, 3400, 50000.0)
+    assert abs(v.pos) < 1e-9, v.log[-10:]
+    s._last_signal_time.clear()
+    enter(s, v, 3500)
+    run(s, v, 3510, 30_000, 50000.0)
+    assert not problems(s, v), (problems(s, v), v.log[-10:])
+    if abs(v.pos) < 1e-9:
+        assert not _live_orders(v)
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_entry_unseen_until_reconciliation_gets_one_stop_and_one_target_set(
+    tmp_path, direction,
+):
+    s, v = make(tmp_path / direction, direction)
+    v.drop = lambda m: True
+    enter(s, v)
+    run(s, v, 1010, 3000, 50000.0)
+    v.drop = None
+    v.reconnect()
+    run(s, v, 3010, 12_000, 50000.0)
+    assert not problems(s, v), (problems(s, v), v.log[-10:])
+    assert v.req["stop"] == 1 and v.req["target"] == 2, v.req
+    assert v.stops() == pytest.approx(abs(v.pos), abs=1e-9)
+    targets = [q for kind, q in _live_orders(v) if kind == "LIMIT"]
+    assert len(targets) == 2 and sum(targets) == pytest.approx(abs(v.pos), abs=1e-9)
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_executing_stop_does_not_resize_targets(tmp_path, direction):
+    sg = 1 if direction == "LONG" else -1
+    s, v = make(
+        tmp_path / direction, direction,
+        stop=lambda q: [(4, .03), (500, .03), (900, round(q - .06, 3))],
+    )
+    enter(s, v)
+    run(s, v, 1010, 2000, 50000.0)
+    assert v.req["target"] == 2
+    modifies = v.req["modify"]
+    run(s, v, 2000, 6000, 50000 - sg * 300)
+    assert v.req["modify"] == modifies and v.req["target"] == 2, v.reqt
+    assert abs(v.pos) < 1e-9
+    assert not problems(s, v), (problems(s, v), v.log[-10:])
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_fault_fallback_places_the_missing_stop(tmp_path, direction):
+    s, v = make(tmp_path / direction, direction)
+    v.fail["stop"] = lambda c: bd.err(-1008, "overloaded") if v.t < 2000 else None
+    enter(s, v)
+    run(s, v, 1010, 1100, 50000.0)
+    assert abs(v.pos) > 1e-9 and v.stops() == 0
+    v.run_to(2500)
+    owner = s._protection_owner()
+    owner.stop_submit_times = []
+    owner.stop_retry_at_ms = None
+    s._last_trade_ts_ns = (bd.B + 2500) * 1_000_000
+    stops_before = v.req["stop"]
+    owner.record_fault("t9", RuntimeError("injected"))
+    v.pump()
+    v.run_to(2600)
+    assert v.req["stop"] == stops_before + 1, v.reqt
+    assert v.stops() == pytest.approx(abs(v.pos), abs=1e-9)
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_fault_fallback_does_not_duplicate_a_working_close(tmp_path, direction):
+    s, v = make(tmp_path / direction, direction, close=[(8000, .1)])
+    enter(s, v)
+    run(s, v, 1010, 2000, 50000.0)
+    s._submit_native_exit(bd.ExitSignal("max_hold_time", 50000.0), 50000.0, bd.B + 2000)
+    v.pump()
+    run(s, v, 2000, 4000, 50000.0)
+    assert v.closes() == pytest.approx(abs(v.pos), abs=1e-9)
+    owner = s._protection_owner()
+    owner.record_fault("t9", RuntimeError("injected"))
+    v.pump()
+    v.run_to(4500)
+    assert v.req["close"] == 1, v.reqt
+    assert owner.close_in_flight and len(owner.active_close_ids) == 1
+
+
 def _throttled_position(tmp_path, direction):
     """Accepted stop and targets, cancel acks deferred, venue errors -1008."""
     s, v, _ = h._build(

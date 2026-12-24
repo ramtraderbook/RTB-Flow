@@ -3900,44 +3900,41 @@ class IntrabarProtection:
                                 _trigger = s._stop_trigger_price(sl)
                             except Exception:
                                 _trigger = sl
-                            _side = (
+                            stop_side = (
                                 OrderSide.SELL
                                 if getattr(pos, "direction", None) == "LONG"
                                 else OrderSide.BUY
                             )
                             _order = s.order_factory.stop_market(
                                 instrument_id=iid or getattr(s, "_instrument_id", None),
-                                order_side=_side,
+                                order_side=stop_side,
                                 quantity=_qty,
                                 trigger_price=_trigger,
                                 trigger_type=TriggerType.LAST_PRICE,
                                 reduce_only=True,
                                 tags=["RTB-LEG:stop_loss"],
                             )
-                            _cid = _cid(getattr(_order, "client_order_id", None))
+                            stop_cid = _cid(getattr(_order, "client_order_id", None))
                             try:
                                 s._record_fresh_order_role(_order, "exit")
                             except Exception:
                                 pass
-                            if _cid:
-                                self.stop_ids.add(_cid)
+                            if stop_cid:
+                                self.stop_ids.add(stop_cid)
                             try:
                                 s._record_submitted_client_order_id(_order)
                             except Exception:
                                 pass
                             if s.submit_order(_order) is not False:
-                                if _cid:
-                                    try:
-                                        s._bracket_sl_id = _cid
-                                    except Exception:
-                                        s._bracket_sl_id = _cid
+                                if stop_cid:
+                                    s._bracket_sl_id = stop_cid
                                 self.stop_submit_times.append(float(now))
                                 if len(self.stop_submit_times) > 32:
                                     self.stop_submit_times = self.stop_submit_times[-32:]
                                 self.stop_retry_at_ms = float(now) + _STOP_RETRY_SPACING_MS
                             else:
-                                if _cid:
-                                    self.stop_ids.discard(_cid)
+                                if stop_cid:
+                                    self.stop_ids.discard(stop_cid)
                                 self.stop_retry_at_ms = float(now) + _STOP_RETRY_SPACING_MS
                     except Exception:
                         self.stop_retry_at_ms = float(now) + _STOP_RETRY_SPACING_MS
