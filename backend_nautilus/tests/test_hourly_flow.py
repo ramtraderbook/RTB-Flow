@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -417,7 +419,7 @@ def test_storage_idempotence_source_column_and_restart_rebuild(tmp_path):
     for i in range(2):
         _make_hour_sources(data_root, DAY_START + i * HOUR_MS)
     svc = HourlyFlowService(data_root, state_root, clock=lambda: now, rebuild_hours=24,
-                            positioning_enabled=False)
+                            positioning_enabled=False, background_rebuild=False)
     svc.refresh(now)
     day_dir = state_root / "hours"
     files = list(day_dir.glob("*.parquet"))
@@ -431,7 +433,7 @@ def test_storage_idempotence_source_column_and_restart_rebuild(tmp_path):
     # Idempotent rebuild in a separate state root -> same bytes
     state2 = tmp_path / "state2"
     svc2 = HourlyFlowService(data_root, state2, clock=lambda: now, rebuild_hours=24,
-                             positioning_enabled=False)
+                             positioning_enabled=False, background_rebuild=False)
     svc2.refresh(now)
     b2 = (state2 / "hours" / files[0].name).read_bytes()
     assert b1 == b2
@@ -440,7 +442,7 @@ def test_storage_idempotence_source_column_and_restart_rebuild(tmp_path):
     _make_hour_sources(data_root, DAY_START + 2 * HOUR_MS)
     now2 = DAY_START + 12 * HOUR_MS + 120_000
     svc3 = HourlyFlowService(data_root, state_root, clock=lambda: now2, rebuild_hours=24,
-                             positioning_enabled=False)
+                             positioning_enabled=False, background_rebuild=False)
     svc3.refresh(now2)
     df2 = pd.read_parquet(day_dir / files[0].name)
     assert {DAY_START, DAY_START + HOUR_MS, DAY_START + 2 * HOUR_MS} <= set(df2["ts"])
@@ -461,7 +463,7 @@ def test_partial_tape_tmp_ignored_and_no_writes_outside_state(tmp_path):
     _make_hour_sources(data_root, h)
     before = {str(p.relative_to(data_root)): p.stat().st_mtime_ns for p in data_root.rglob("*") if p.is_file()}
     svc = HourlyFlowService(data_root, state_root, clock=lambda: h + 2 * HOUR_MS, rebuild_hours=24,
-                            positioning_enabled=False)
+                            positioning_enabled=False, background_rebuild=False)
     svc.refresh(h + 2 * HOUR_MS)
     after = {str(p.relative_to(data_root)): p.stat().st_mtime_ns for p in data_root.rglob("*") if p.is_file()}
     assert before == after
@@ -561,7 +563,7 @@ def test_live_refresh_trade_cadence_and_depth_file_watcher(tmp_path):
     _setup_depth(data_root, h, diffs=_keepalive_diffs(h))
     now = h + 35_000
     svc = HourlyFlowService(data_root, state_root, clock=lambda: now, rebuild_hours=0,
-                            positioning_enabled=False)
+                            positioning_enabled=False, background_rebuild=False)
     svc.refresh(now)
     first_close = svc.current_row["price_close"]
     assert first_close == pytest.approx(100.0)
@@ -584,3 +586,230 @@ def test_live_refresh_trade_cadence_and_depth_file_watcher(tmp_path):
     # After >= 10 s since last trade refresh, new trade is picked up
     svc.refresh(h + 50_000)
     assert svc.current_row["price_close"] == pytest.approx(105.0)
+
+
+# ── S6-S8 background closed-hour rebuild ────────────────────────────────────
+
+def _shutdown_quiet(svc):
+    shutdown = getattr(svc, "shutdown", None)
+    if callable(shutdown):
+        shutdown(timeout=5.0)
+
+
+def test_background_refresh_returns_before_slow_build_and_fills_newest_first(tmp_path, monkeypatch):
+    import backend_nautilus.hourly_flow.service as svc_mod
+    from backend_nautilus.hourly_flow.service import HourlyFlowService
+
+    data_root = tmp_path / "data_root"
+    state_root = tmp_path / "state"
+    closed_hours = [DAY_START + i * HOUR_MS for i in (1, 2, 3)]
+    live_hour = DAY_START + 4 * HOUR_MS
+    for h in closed_hours + [live_hour]:
+        _make_hour_sources(data_root, h)
+    now = live_hour + 720_000
+
+    real_build = svc_mod.build_hour
+    lock = threading.Lock()
+    started: list[int] = []
+    finished: list[int] = []
+
+    def slow_build(root, ts, **kwargs):
+        with lock:
+            started.append(int(ts))
+        time.sleep(0.3)
+        row = real_build(root, ts, **kwargs)
+        with lock:
+            finished.append(int(ts))
+        return row
+
+    monkeypatch.setattr(svc_mod, "build_hour", slow_build)
+    svc = HourlyFlowService(data_root, state_root, clock=lambda: now, rebuild_hours=3,
+                            positioning_enabled=False)
+    try:
+        t0 = time.monotonic()
+        svc.refresh(now)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.25  # one fake build alone is 0.3 s
+
+        live = svc.get_hours(4, now_ms=now)["hours"][-1]
+        assert live["ts"] == live_hour
+        assert live["closed"] is False
+        assert live["price_close"] is not None
+        assert live["depth_as_of"] is not None
+
+        seen_at: dict[int, float] = {}
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            rows = svc.get_hours(4, now_ms=now)["hours"]
+            for row in rows:
+                ts = int(row["ts"])
+                if ts in closed_hours and row["price_close"] is not None:
+                    seen_at.setdefault(ts, time.monotonic())
+            if len(seen_at) == len(closed_hours):
+                break
+            time.sleep(0.01)
+        assert set(seen_at) == set(closed_hours)
+        seen_order = [ts for ts, _ in sorted(seen_at.items(), key=lambda item: item[1])]
+        assert seen_order == sorted(closed_hours, reverse=True)
+        assert finished == sorted(closed_hours, reverse=True)
+        assert started == sorted(closed_hours, reverse=True)
+
+        rb = svc.health()["rebuild"]
+        assert rb["pending"] == 0
+        assert rb["last_built_ts"] == closed_hours[0]  # oldest is built last
+        assert rb["current_build_ts"] is None
+        assert rb["errors"] == []
+    finally:
+        _shutdown_quiet(svc)
+
+
+def test_background_stored_hour_not_rebuilt_and_older_gaps_fill(tmp_path, monkeypatch):
+    import backend_nautilus.hourly_flow.service as svc_mod
+    from backend_nautilus.hourly_flow.service import HourlyFlowService
+
+    data_root = tmp_path / "data_root"
+    state_root = tmp_path / "state"
+    hours = [DAY_START + i * HOUR_MS for i in range(1, 5)]
+    for h in hours:
+        _make_hour_sources(data_root, h)
+    now = DAY_START + 5 * HOUR_MS + 720_000
+
+    # Pre-store hours 3 and 4 synchronously; hours 1 and 2 remain missing and
+    # hour 1 is not adjacent to any stored hour.
+    pre = HourlyFlowService(data_root, state_root, clock=lambda: now, rebuild_hours=2,
+                            positioning_enabled=False, background_rebuild=False)
+    pre.refresh(now)
+    stored_before = set(pre.store.stored_ts())
+    assert stored_before == {hours[2], hours[3]}
+    before_rows = {r["ts"]: r for r in pre.store.read_day("2026-12-20")}
+
+    real_build = svc_mod.build_hour
+    lock = threading.Lock()
+    calls: list[int] = []
+
+    def recording_build(root, ts, **kwargs):
+        with lock:
+            calls.append(int(ts))
+        time.sleep(0.02)
+        return real_build(root, ts, **kwargs)
+
+    monkeypatch.setattr(svc_mod, "build_hour", recording_build)
+    data_before = {str(p.relative_to(data_root)): p.stat().st_mtime_ns
+                   for p in data_root.rglob("*") if p.is_file()}
+    svc = HourlyFlowService(data_root, state_root, clock=lambda: now, rebuild_hours=4,
+                            positioning_enabled=False)
+    try:
+        svc.refresh(now)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if svc.health()["rebuild"]["pending"] == 0:
+                break
+            time.sleep(0.02)
+        rb = svc.health()["rebuild"]
+        assert rb["pending"] == 0
+        assert calls == [hours[1], hours[0]]  # newest missing first; stored never called
+        assert not set(calls) & stored_before
+        after_rows = {r["ts"]: r for r in svc.store.read_day("2026-12-20")}
+        assert set(after_rows) == set(hours)
+        for ts in stored_before:
+            assert after_rows[ts] == before_rows[ts]
+        assert not list((state_root / "hours").glob("*.tmp"))
+        assert not list((state_root / "hours").glob(".*.tmp"))
+        data_after = {str(p.relative_to(data_root)): p.stat().st_mtime_ns
+                      for p in data_root.rglob("*") if p.is_file()}
+        assert data_before == data_after
+    finally:
+        _shutdown_quiet(svc)
+
+
+def test_background_failure_retries_with_backoff_and_caps(tmp_path, monkeypatch, caplog):
+    import backend_nautilus.hourly_flow.service as svc_mod
+    from backend_nautilus.hourly_flow.service import HourlyFlowService
+
+    data_root = tmp_path / "data_root"
+    state_root = tmp_path / "state"
+    h = DAY_START + 1 * HOUR_MS
+    _make_hour_sources(data_root, h)
+    now = DAY_START + 2 * HOUR_MS + 720_000
+
+    lock = threading.Lock()
+    call_times: list[float] = []
+
+    def failing_build(root, ts, **kwargs):
+        with lock:
+            call_times.append(time.monotonic())
+        raise RuntimeError("boom-build")
+
+    monkeypatch.setattr(svc_mod, "build_hour", failing_build)
+    svc = HourlyFlowService(
+        data_root, state_root, clock=lambda: now, rebuild_hours=1,
+        positioning_enabled=False, rebuild_max_attempts=3,
+        rebuild_backoff_base_s=0.05, rebuild_backoff_max_s=0.2,
+    )
+    try:
+        with caplog.at_level(logging.WARNING):
+            svc.refresh(now)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with lock:
+                    n = len(call_times)
+                if n >= 3 and svc.health()["rebuild"]["errors"]:
+                    break
+                time.sleep(0.01)
+            with lock:
+                assert len(call_times) == 3
+                calls_at_cap = list(call_times)
+            time.sleep(0.3)
+            with lock:
+                assert len(call_times) == 3  # capped, no tight-looping
+            delays = [b - a for a, b in zip(calls_at_cap, calls_at_cap[1:])]
+            assert all(d >= 0.035 for d in delays)
+            assert delays[1] >= delays[0] * 0.8  # backoff grows, not constant spin
+            rb = svc.health()["rebuild"]
+            assert rb["pending"] == 0
+            assert rb["current_build_ts"] is None
+            assert rb["errors"] and any("boom-build" in e for e in rb["errors"])
+            live = svc.get_hours(2, now_ms=now)["hours"][-1]
+            assert live["ts"] == now // HOUR_MS * HOUR_MS
+            assert svc.health()["last_refresh_ms"] == now
+        assert any("boom-build" in rec.getMessage() for rec in caplog.records)
+    finally:
+        _shutdown_quiet(svc)
+
+
+def test_background_thread_stops_cleanly_on_shutdown(tmp_path, monkeypatch):
+    import backend_nautilus.hourly_flow.service as svc_mod
+    from backend_nautilus.hourly_flow.service import HourlyFlowService
+
+    data_root = tmp_path / "data_root"
+    state_root = tmp_path / "state"
+    for i in (1, 2, 3):
+        _make_hour_sources(data_root, DAY_START + i * HOUR_MS)
+    now = DAY_START + 4 * HOUR_MS + 720_000
+
+    real_build = svc_mod.build_hour
+    started = threading.Event()
+
+    def slow_build(root, ts, **kwargs):
+        started.set()
+        time.sleep(0.25)
+        return real_build(root, ts, **kwargs)
+
+    monkeypatch.setattr(svc_mod, "build_hour", slow_build)
+    svc = HourlyFlowService(data_root, state_root, clock=lambda: now, rebuild_hours=3,
+                            positioning_enabled=False)
+    try:
+        svc.refresh(now)
+        assert started.wait(1.0)
+        alive = [t for t in threading.enumerate()
+                 if t.is_alive() and t.name == "hourly-flow-rebuild"]
+        assert len(alive) == 1
+        t0 = time.monotonic()
+        svc.shutdown(timeout=3.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5
+        assert not [t for t in threading.enumerate()
+                    if t.is_alive() and t.name == "hourly-flow-rebuild"]
+    finally:
+        _shutdown_quiet(svc)
+

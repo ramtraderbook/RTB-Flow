@@ -39,17 +39,30 @@ Options:
 | `--data-root` | `D:/RTB-Flow` | Recorded data root (read-only). Worktrees have no data. |
 | `--state-root` | `<data-root>/results/hourly_flow/live` | Hours, cursor and positioning state. |
 | `--host` / `--port` | `127.0.0.1` / `8003` | Loopback bind only; other hosts are refused (exit 2). |
-| `--rebuild-hours` | `24` | Closed-hour window rebuilt on startup for missing hours with recorded data (`0` disables). |
+| `--rebuild-hours` | `24` | Closed-hour window scanned for missing hours with recorded data (`0` disables). |
+| `--no-background-rebuild` | off | Build missing closed hours synchronously on refresh instead of in the background (opt-out/rollback). |
 | `--depth-provider` | `live` | `live` reads `data/btcusdt/depth_l2_raw`; `cryptohftdata` reads the historical converted root (validation only). |
 | `--no-positioning` | off | Disable Binance public positioning REST collection. |
 | `--positioning-backfill-days` | `30` | First-start backfill window for the three 5m series. |
 | `--log-level` | `warning` | Uvicorn log level. |
 
 On startup the worker computes the current developing hour and, for the recent
-closed-hour window, any missing closed hours that have recorded trade/depth data.
-Closed hours are written atomically to
-`<state-root>/hours/{YYYY-MM-DD}.parquet`; rebuilding the same inputs produces the
-same bytes. A restart reuses stored closed rows and fills missing ones.
+closed-hour window, fills missing closed hours with recorded trade/depth data.
+By default this history is built incrementally in one background thread,
+newest missing hour first, so a 24 h panel fills top-down while the live hour,
+API and positioning stay responsive. Each completed hour is written atomically
+immediately (`fsync` + replace) to `<state-root>/hours/{YYYY-MM-DD}.parquet`,
+so a crash loses at most the hour in progress and never leaves a partial file.
+Rebuilding the same inputs produces the same bytes. A restart reuses already
+stored closed rows and only fills missing ones (including older gaps not
+adjacent to stored hours).
+
+Real closed-hour builds take roughly 10–25 s each depending on concurrent
+live refreshes, so a fresh 24 h history takes several minutes in the
+background; the hour currently developing is still refreshed independently. A failed hour is
+logged and retried with exponential backoff up to a capped attempt count, then
+left reported in health `rebuild.errors`. Pass `--no-background-rebuild` to
+restore the synchronous on-refresh rebuild (no background thread).
 Hours that ended less than 10 minutes ago wait for the recorder flush before
 being finalized.
 
@@ -63,6 +76,12 @@ Read-only, CORS allowed only for the local UI origins
   `hours` 1..1000, default 48. Missing/unknown hours are returned with `null`
   numbers, `trades_complete: false`, `depth_status: "missing"`.
 - `GET /api/hourly-flow/health` — process/refresh health and positioning status.
+  Includes a `rebuild` object: `enabled` (window > 0), `background` (background
+  mode on/off), `pending` (missing eligible closed hours still to build,
+  newest-first; permanently failed hours are excluded), `last_built_ts` (UTC
+  hour start ms of the last hour written), `current_build_ts` (hour currently
+  being built, or `null`) and `errors` (recent failed-hour messages, newest
+  last, capped).
 
 Unknown values are JSON `null`; numbers are JSON numbers, never strings.
 The current developing hour has `"closed": false` and its averages use the
@@ -182,4 +201,7 @@ and preserve existing stored rows.
   it is never mixed with live recordings.
 - Fresh start without prior state only scans the `--rebuild-hours` closed window
   (plus the current hour); older historical hours must be backfilled explicitly
-  by increasing that window or calling the library per day.
+  by increasing that window or calling the library per day. The first 24 h
+  history takes several minutes in the background (newest hour first); health
+  `rebuild.pending` / `current_build_ts` / `last_built_ts` show progress while
+  the live hour and API continue responding.

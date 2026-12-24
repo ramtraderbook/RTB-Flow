@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import math
 import os
+import time
 import uuid
 
 import pyarrow as pa
@@ -130,6 +131,33 @@ def _parquet_bytes(rows: list[dict]) -> bytes:
     return sink.getvalue().to_pybytes()
 
 
+def _write_bytes_durable(tmp: Path, data: bytes) -> None:
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+
+
+def _replace_with_retry(tmp: Path, path: Path, attempts: int = 50) -> None:
+    """Atomic replace; retries brief Windows sharing violations from concurrent readers."""
+    last: OSError | None = None
+    for _ in range(max(1, attempts)):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            last = exc
+            transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)
+            if not transient:
+                raise
+            time.sleep(0.01)
+    assert last is not None
+    raise last
+
+
 class HourlyFlowStore:
     def __init__(self, state_root: str | Path):
         self.root = Path(state_root)
@@ -141,11 +169,17 @@ class HourlyFlowStore:
 
     def read_day(self, date_str: str) -> list[dict]:
         path = self.day_path(date_str)
-        if not path.is_file():
-            return []
-        try:
-            table = pq.read_table(path)
-        except Exception:
+        table = None
+        for attempt in range(5):
+            if not path.is_file():
+                return []
+            try:
+                table = pq.read_table(path)
+                break
+            except Exception:
+                table = None
+                time.sleep(0.005 * (attempt + 1))
+        if table is None:
             return []
         rows = table.to_pylist()
         return [normalize_row(r) for r in rows]
@@ -186,8 +220,8 @@ class HourlyFlowStore:
                     pass
             tmp = self.hours_dir / f".{date_str}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
             try:
-                tmp.write_bytes(data)
-                os.replace(tmp, path)
+                _write_bytes_durable(tmp, data)
+                _replace_with_retry(tmp, path)
             finally:
                 if tmp.exists():
                     try:
@@ -202,8 +236,8 @@ class HourlyFlowStore:
         tmp = self.root / f".cursor.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         try:
-            tmp.write_bytes(data)
-            os.replace(tmp, path)
+            _write_bytes_durable(tmp, data)
+            _replace_with_retry(tmp, path)
         finally:
             if tmp.exists():
                 try:

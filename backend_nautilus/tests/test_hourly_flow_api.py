@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,7 +57,8 @@ def _write_hour_sources(root: Path, hour_start: int):
     date = datetime.fromtimestamp(hour_start / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
     day_dir = root / "data" / "btcusdt" / "aggTrades_tape" / date
     day_dir.mkdir(parents=True, exist_ok=True)
-    rows = [_trade(1 + i, hour_start + i * 1000, 100.0, 1.0, i % 2 == 0) for i in range(60)]
+    rows = [_trade(1_000_000 + (hour_start // HOUR_MS) * 1000 + i,
+                   hour_start + i * 1000, 100.0, 1.0, i % 2 == 0) for i in range(60)]
     pd.DataFrame(rows).to_parquet(day_dir / f"seg-{rows[0]['agg_trade_id']}-{rows[-1]['agg_trade_id']}.parquet", index=False)
     _write_depth(root, hour_start)
 
@@ -68,7 +71,7 @@ def _make_service(tmp_path, *, now=None):
     for i in range(2):
         _write_hour_sources(data_root, DAY_START + i * HOUR_MS)
     svc = HourlyFlowService(data_root, state_root, clock=lambda: now, rebuild_hours=24,
-                            positioning_enabled=False)
+                            positioning_enabled=False, background_rebuild=False)
     return svc, data_root, state_root, now
 
 
@@ -161,6 +164,19 @@ def test_loopback_binding_validation():
         validate_bind("127.0.0.1", 0)
 
 
+def test_cli_flags_rebuild_and_no_background_rebuild():
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "run_hourly_flow.py"
+    spec = importlib.util.spec_from_file_location("run_hourly_flow_cli_test", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    args = mod.parse_args(["--rebuild-hours", "3", "--no-background-rebuild"])
+    assert args.rebuild_hours == 3
+    assert args.no_background_rebuild is True
+    assert mod.parse_args([]).no_background_rebuild is False
+
+
 def test_rest_failure_does_not_break_api_or_hours(tmp_path):
     from backend_nautilus.hourly_flow.service import HourlyFlowService, create_app
     data_root = tmp_path / "data_root"
@@ -173,7 +189,7 @@ def test_rest_failure_does_not_break_api_or_hours(tmp_path):
             raise RuntimeError("rest down")
 
     svc = HourlyFlowService(data_root, state_root, clock=lambda: now, rebuild_hours=24,
-                            positioning_enabled=True)
+                            positioning_enabled=True, background_rebuild=False)
     svc.positioning_client_factory = lambda: BadClient()
     svc.refresh(now)
     client = TestClient(create_app(svc))
@@ -183,3 +199,76 @@ def test_rest_failure_does_not_break_api_or_hours(tmp_path):
     h = client.get("/api/hourly-flow/health").json()
     assert h["status"] in ("ok", "degraded")
     assert h["positioning"]["status"] in ("error", "ok", "disabled")
+
+
+def test_api_not_blocked_and_live_refresh_while_background_builds(tmp_path, monkeypatch):
+    import backend_nautilus.hourly_flow.service as svc_mod
+    from backend_nautilus.hourly_flow.service import HourlyFlowService, create_app
+
+    data_root = tmp_path / "data_root"
+    state_root = tmp_path / "state"
+    closed_hours = [DAY_START + i * HOUR_MS for i in (1, 2, 3)]
+    live_hour = DAY_START + 4 * HOUR_MS
+    for h in closed_hours + [live_hour]:
+        _write_hour_sources(data_root, h)
+    now = live_hour + 720_000
+
+    real_build = svc_mod.build_hour
+    started = threading.Event()
+
+    def slow_build(root, ts, **kwargs):
+        started.set()
+        time.sleep(0.3)
+        return real_build(root, ts, **kwargs)
+
+    monkeypatch.setattr(svc_mod, "build_hour", slow_build)
+    svc = HourlyFlowService(data_root, state_root, clock=lambda: now, rebuild_hours=3,
+                            positioning_enabled=False)
+    try:
+        t0 = time.monotonic()
+        svc.refresh(now)
+        assert time.monotonic() - t0 < 0.25
+        assert started.wait(1.0)
+        client = TestClient(create_app(svc))
+
+        t1 = time.monotonic()
+        hr = client.get("/api/hourly-flow/health")
+        elapsed_health = time.monotonic() - t1
+        assert hr.status_code == 200
+        assert elapsed_health < 0.25
+        body = hr.json()
+        rb = body["rebuild"]
+        assert rb["pending"] >= 1
+        assert rb["current_build_ts"] in closed_hours
+        assert body["last_refresh_ms"] == now
+
+        t2 = time.monotonic()
+        ho = client.get("/api/hourly-flow?hours=4")
+        elapsed_hours = time.monotonic() - t2
+        assert ho.status_code == 200
+        assert elapsed_hours < 0.25
+        live = ho.json()["hours"][-1]
+        assert live["ts"] == live_hour
+        assert live["closed"] is False
+        assert live["price_close"] is not None
+
+        # live refresh keeps working while the background build continues
+        for step in range(2):
+            t3 = time.monotonic()
+            svc.refresh(now + (step + 1) * 10_000)
+            assert time.monotonic() - t3 < 0.25
+        assert svc.health()["last_refresh_ms"] == now + 20_000
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if client.get("/api/hourly-flow/health").json()["rebuild"]["pending"] == 0:
+                break
+            time.sleep(0.02)
+        assert client.get("/api/hourly-flow/health").json()["rebuild"]["pending"] == 0
+        rows = client.get("/api/hourly-flow?hours=4").json()["hours"]
+        assert [r["ts"] for r in rows if r["ts"] in closed_hours] == closed_hours
+        assert all(r["price_close"] is not None for r in rows if r["ts"] in closed_hours)
+    finally:
+        shutdown = getattr(svc, "shutdown", None)
+        if callable(shutdown):
+            shutdown(timeout=5.0)
