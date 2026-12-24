@@ -218,9 +218,77 @@ def test_live_book_keeps_deeper_bounded_store_and_reports_seed_limit():
     assert stats["stored_bid_levels"] == 8 and stats["stored_ask_levels"] == 8
     assert stats["pruned_ever"] is True
 
-    # Default remains the bar_close live feed bound (1000 per side).
+    # Default is unbounded, matching the bar_close live feed at ba7f557e.
     r_default = LiveL2BookReconstructor(iid)
-    assert r_default.book_stats()["max_levels_per_side"] == MAX_BOOK_LEVELS_PER_SIDE
+    assert r_default.book_stats()["max_levels_per_side"] is None
+
+
+def test_bar_close_default_feed_keeps_unbounded_book_and_layering_keys():
+    """JD-A3-001 round 2: bar_close Layering passes max_levels_per_side=None
+    and must keep the unbounded book of ba7f557e over more than 1,000 levels.
+    The default feed's Layering keys must match an unbounded reference book
+    on the same diffs."""
+    from backend_nautilus.indicators.depth.layering_actor import LayeringActor
+    from backend_nautilus.live.live_l2_feed import (
+        LiveL2BookReconstructor,
+        LiveL2FeedThread,
+    )
+
+    layering_keys = (
+        "layering_static_bid", "layering_static_ask",
+        "layering_static_bid_levels", "layering_static_ask_levels",
+        "layering_static_bid_qty", "layering_static_ask_qty",
+        "layering_dynamic_active", "layering_dynamic_side",
+        "layering_dynamic_direction", "layering_dynamic_moves",
+        "layering_signal",
+    )
+    instrument = make_instrument()
+    iid = instrument.id
+    seed_bids = {50_000.0 - i * 0.1: 1.0 for i in range(1000)}
+    seed_asks = {50_001.0 + i * 0.1: 1.0 for i in range(1000)}
+    # Five consecutive deep levels per side beyond the 1,000-level seed with
+    # quantity large enough to trigger static layering only when retained.
+    deep_bids = [(50_000.0 - (1000 + j) * 0.1, 25.0) for j in range(5)]
+    deep_asks = [(50_001.0 + (1000 + j) * 0.1, 25.0) for j in range(5)]
+
+    live_registry = RegistryAdapter()
+    live_actor = LayeringActor(registry=live_registry, instrument_id=iid)
+    # bar_close live Layering passes None (scripts/run_live_nautilus.py).
+    feed = LiveL2FeedThread(
+        iid, on_snapshot=live_actor.on_data, max_levels_per_side=None,
+    )
+
+    ref_registry = RegistryAdapter()
+    ref_actor = LayeringActor(registry=ref_registry, instrument_id=iid)
+    unbounded = LiveL2BookReconstructor(iid, max_levels_per_side=100_000)
+
+    feed._reconstructor.apply_snapshot(100, seed_bids, seed_asks)
+    unbounded.apply_snapshot(100, seed_bids, seed_asks)
+
+    msgs = [
+        {
+            "U": 100, "u": 101, "pu": 100, "ts_ms": 1_000,
+            "bids": deep_bids, "asks": deep_asks,
+        },
+        {
+            "U": 101, "u": 102, "pu": 101, "ts_ms": 2_000,
+            "bids": [(deep_bids[0][0], 30.0)], "asks": [(deep_asks[0][0], 30.0)],
+        },
+    ]
+    for msg in msgs:
+        feed._apply_and_emit(msg)
+        ref_snap = unbounded.process_diff(
+            first_update_id=msg["U"], final_update_id=msg["u"],
+            prev_final_update_id=msg["pu"], ts_ms=msg["ts_ms"],
+            bids=msg["bids"], asks=msg["asks"],
+        )
+        assert ref_snap is not None
+        ref_actor.on_data(ref_snap)
+        live_keys = {key: live_registry.get(key) for key in layering_keys}
+        ref_keys = {key: ref_registry.get(key) for key in layering_keys}
+        assert len(feed._reconstructor._bids) > 1000
+        assert len(feed._reconstructor._asks) > 1000
+        assert live_keys == ref_keys
 
 
 def test_live_session_projects_raw_view_before_actors_and_declares_it(tmp_path):

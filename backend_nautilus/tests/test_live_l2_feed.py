@@ -906,9 +906,7 @@ class TestBoundedLiveBook:
         )
         assert snap2.bid_prices == [93.0, 92.0]
 
-    def test_live_reconstructor_default_bound_is_rest_depth(self):
-        from backend_nautilus.live.live_l2_feed import MAX_BOOK_LEVELS_PER_SIDE
-        assert MAX_BOOK_LEVELS_PER_SIDE == 1000
+    def test_live_reconstructor_default_is_unbounded_like_bar_close(self):
         r = LiveL2BookReconstructor(_instrument_id())
         bids = {70_000.0 - i: 1.0 for i in range(1005)}
         asks = {70_100.0 + i: 1.0 for i in range(1005)}
@@ -917,7 +915,28 @@ class TestBoundedLiveBook:
             first_update_id=1, final_update_id=2, prev_final_update_id=1,
             ts_ms=1_000, bids=[], asks=[],
         )
-        assert len(snap.bid_prices) == 1000
-        assert len(snap.ask_prices) == 1000
+        assert len(snap.bid_prices) == 1005
+        assert len(snap.ask_prices) == 1005
         assert snap.bid_prices[0] == 70_000.0
         assert snap.ask_prices[0] == 70_100.0
+        stats = r.book_stats()
+        assert stats["max_levels_per_side"] is None
+        assert stats["stored_bid_levels"] == 1005
+        assert stats["stored_ask_levels"] == 1005
+        assert stats["pruned_ever"] is False
+
+    def test_live_feed_thread_none_unbounded_and_explicit_int_bounded(self):
+        default_feed = LiveL2FeedThread(
+            _instrument_id(), on_snapshot=lambda s: None,
+        )
+        assert default_feed.book_stats()["max_levels_per_side"] is None
+        bounded = LiveL2FeedThread(
+            _instrument_id(), on_snapshot=lambda s: None, max_levels_per_side=1000,
+        )
+        assert bounded.book_stats()["max_levels_per_side"] == 1000
+        for invalid in (0, -1, True, 1.5, "1000"):
+            with pytest.raises(ValueError):
+                LiveL2FeedThread(
+                    _instrument_id(), on_snapshot=lambda s: None,
+                    max_levels_per_side=invalid,
+                )

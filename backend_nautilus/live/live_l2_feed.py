@@ -80,8 +80,9 @@ DIFF_STREAM_URL_TEMPLATE = (
 )
 SNAPSHOT_URL_TEMPLATE = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol_upper}&limit={limit}"
 SEED_LEVELS_PER_SIDE = 1000
-# REST depth seed limit is 1000/side; keep the live reconstructed book bounded
-# to the same top-of-book depth so per-snapshot actor work stays constant.
+# Legacy bounded depth for callers that explicitly opt into a top-of-book cap
+# (intrabar paper/testnet live runs). Bar_close live Layering keeps the
+# unbounded ba7f557e book: max_levels_per_side=None means no pruning.
 MAX_BOOK_LEVELS_PER_SIDE = 1000
 
 
@@ -146,21 +147,22 @@ class LiveL2BookReconstructor:
     `ts_init` comes from the caller-supplied `ts_ms` (the diff message's own
     embedded exchange timestamp).
 
-    Live book retention is bounded to the top ``max_levels_per_side`` prices
-    per side (highest bids / lowest asks).  The REST seed is requested with
-    Binance's maximum ``limit=1000`` and later diffs can reference levels far
-    outside that seed; without pruning those levels accumulate for the whole
-    session and make every actor's per-snapshot work grow without bound.
+    When ``max_levels_per_side`` is an int, live book retention is bounded to
+    the top ``max_levels_per_side`` prices per side (highest bids / lowest
+    asks).  ``None`` (the default, used by bar_close live Layering) means no
+    bound, preserving ba7f557e behaviour for the whole session.
     """
 
     def __init__(
         self, instrument_id: Any, *,
-        max_levels_per_side: int = MAX_BOOK_LEVELS_PER_SIDE,
+        max_levels_per_side: int | None = None,
     ) -> None:
-        if (type(max_levels_per_side) is not int
-                or isinstance(max_levels_per_side, bool)
-                or max_levels_per_side <= 0):
-            raise ValueError("max_levels_per_side must be a positive integer")
+        if max_levels_per_side is not None and (
+            type(max_levels_per_side) is not int
+            or isinstance(max_levels_per_side, bool)
+            or max_levels_per_side <= 0
+        ):
+            raise ValueError("max_levels_per_side must be a positive integer or None")
         self._instrument_id = instrument_id
         self._max_levels_per_side = max_levels_per_side
         self._has_emitted = False
@@ -183,6 +185,8 @@ class LiveL2BookReconstructor:
 
     def _prune_book(self) -> None:
         limit = self._max_levels_per_side
+        if limit is None:
+            return
         if len(self._bids) > limit:
             keep = sorted(self._bids, reverse=True)[:limit]
             self._bids = {price: self._bids[price] for price in keep}
@@ -436,10 +440,7 @@ class LiveL2FeedThread(threading.Thread):
         self._testnet = testnet
         self._reconstructor = LiveL2BookReconstructor(
             instrument_id,
-            max_levels_per_side=(
-                MAX_BOOK_LEVELS_PER_SIDE if max_levels_per_side is None
-                else max_levels_per_side
-            ),
+            max_levels_per_side=max_levels_per_side,
         )
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.l2_feed")
