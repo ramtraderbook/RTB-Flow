@@ -17,6 +17,7 @@ CORS_ORIGINS = (
     "http://localhost:5174",
     "http://127.0.0.1:5174",
 )
+CORS_ORIGIN_REGEX = r"^http://(?:localhost|127\.0\.0\.1)(?::\d+)?$"
 SYMBOL = "btcusdt"
 POSITIONING_ENDPOINTS = (
     "openInterestHist",

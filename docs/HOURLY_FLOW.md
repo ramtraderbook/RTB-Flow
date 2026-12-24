@@ -68,9 +68,13 @@ being finalized.
 
 ## API
 
-Read-only, CORS allowed only for the local UI origins
-`http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:5174`,
-`http://127.0.0.1:5174`.
+Read-only, CORS allowed for loopback HTTP origins only: any
+`http://localhost:<port>` or `http://127.0.0.1:<port>` (also the no-port
+variants, and the original `5173`/`5174` UI ports). Any port is accepted,
+including `5175` for a copied/preview Vite UI. All non-loopback origins,
+`https://` origins, malformed suffixes (`localhost.evil.com`,
+`127.0.0.1.evil.example`), `null` and empty origins are refused; CORS
+preflight (`OPTIONS`) follows the same rule.
 
 - `GET /api/hourly-flow?hours=48` — contiguous UTC hours, **newest last**;
   `hours` 1..1000, default 48. Missing/unknown hours are returned with `null`
