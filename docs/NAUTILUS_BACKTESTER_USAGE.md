@@ -402,6 +402,28 @@ evaluation:
   without this path. Bar-close live/maker paths keep the prior cancel-first
   replacement for maker runs (`maker_stop_requires_replace`) and bar-close
   non-intrabar SLs do not resize after TP1.
+  **Live protection boundary and reconciliation (T9):** every order callback
+  normalizes `ClientOrderId`, `OrderSide` (including numeric 1/2), `OrderType`
+  and quantity/price values once at the boundary, so a real Binance fill/event
+  can never compare a string id or numeric side with a Nautilus object. Stop
+  and close state is derived from cache order state on every decision, and
+  duplicate or late reports are idempotent (a terminal stop/close id is booked
+  once). Cancels are scheduled in exchange time with bounded spacing; cancels
+  rejected with `-2011`/`-2013` (unknown/absent order) are marked missing and
+  reconciled instead of retried. Automatic retries and cancels are rate-capped
+  (normal retry budget 5 requests/s, first attempts of an action bounded by 12,
+  cancels 4/s; stops 4/s and closes 3/s remain the protection limits). An entry
+  fill reported late by reconciliation is scheduled from the latest live event
+  time, not its older `ts_event`, so it cannot stack a second full stop; a flat
+  position sweeps all remaining reduce-only orders. While a stop is executing
+  no target is modified or resized (excess target legs may only be cancelled),
+  and rejected stop-resize retries remain covered by the old accepted stop.
+  Real testnet/mainnet intrabar sessions use Nautilus 1.231 continuous
+  reconciliation (`LiveExecEngineConfig`: `reconciliation=True`,
+  `open_check_interval_secs=5`, `open_check_lookback_mins=60`,
+  `open_check_open_only=True`, `position_check_interval_secs=30`,
+  `position_check_lookback_mins=60`, missing retries 5/3); paper and
+  `bar_close` keep the stock venue configuration.
   **Previous-position events (S37):** in `interval`/`on_change` Replay and live
   (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or

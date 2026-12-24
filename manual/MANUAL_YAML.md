@@ -743,6 +743,21 @@ Semántica y garantías:
   ejecución maker: `post_only=False` y no requieren `entry_timeout_seconds`.
 
 
+**Protección live con eventos reales (T9):** los callbacks normalizan en una
+sola frontera `ClientOrderId`, `OrderSide` (enum o 1/2), `OrderType` y
+cantidades; stops/cierres se clasifican desde el cache y reportes duplicados o
+tardíos son idempotentes. Reintentos y cancelaciones se espacian en tiempo de
+exchange y tienen presupuesto por segundo (5 reintentos normales/s, primera
+intentona hasta 12, cancels 4/s; stops 4/s y cierres 3/s); un cancel rechazado
+por orden inexistente (`-2011`/`-2013`) se reconcilia sin repetirlo. Un fill de
+entrada tardío de reconciliación programa desde el evento vivo más reciente (no
+su `ts_event` viejo), sin apilar un segundo stop; posición plana cancela todo
+reduce-only restante. Con un stop ejecutando no se redimensionan targets (solo
+se cancelan patas sobrantes) y un resize rechazado mantiene el stop viejo
+hasta el reintento cubriente. Las sesiones live intrabar testnet/mainnet usan
+reconciliación Nautilus 1.231 (open-check 5 s/60 min, position-check 30 s/60 min,
+retries 5/3); paper y `bar_close` no cambian.
+
 **Fallas de protección visibles (T5k):** `owner.faults` está acotado a las
 últimas 10 excepciones; se mantiene un conteo por sesión y la última falla
 (`label`, `type`, `message`), expuestos en el snapshot/API live como

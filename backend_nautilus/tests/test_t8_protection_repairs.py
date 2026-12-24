@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from nautilus_trader.model.enums import OrderSide
+
 from backend_nautilus.signals.exit_manager import ExitSignal
 from backend_nautilus.tests import test_intrabar_partial_entries as h
 from backend_nautilus.tests._t5k_fault_guard import (  # noqa: F401
@@ -383,7 +385,7 @@ def test_partial_close_keeps_entry_fee_on_every_lane(tmp_path, mode, live):
         "id": 1, "strategy_name": "t8", "entry_time": 1,
         "entry_price": 50_000.0, "entry_quantity": 0.1,
         "opening_quantity": 0.1, "entry_fee": 0.05,
-        "entry_side": "BUY", "position_id": "POS-1",
+        "entry_side": OrderSide.BUY, "position_id": "POS-1",
         "entry_client_order_id": "CID-ENTRY",
         "remaining_quantity": 0.1, "status": "OPEN", "source": "test",
         "exit_fill_quantity": 0.05, "exit_fill_price": 50_100.0,

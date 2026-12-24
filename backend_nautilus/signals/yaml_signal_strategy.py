@@ -183,10 +183,59 @@ _LIVE_ENTRY_MAX_BOOK_LEAD_NS = 1_000_000_000  # 1 s
 def _order_cid_text(value):
     if value is None:
         return None
-    if hasattr(value, "value"):
+    if isinstance(value, ClientOrderId):
+        value = value.value
+    elif hasattr(value, "value") and not isinstance(value, (str, int)):
         value = value.value
     text = str(value)
+    if text.startswith("ClientOrderId('") and text.endswith("')"):
+        return text[len("ClientOrderId('"):-2] or None
     return text or None
+
+
+def _order_side_text(value):
+    if value is None or isinstance(value, bool):
+        return None
+    from nautilus_trader.model.enums import OrderSide
+    if isinstance(value, OrderSide):
+        return value.name
+    name = getattr(value, "name", None)
+    if name is not None and not callable(name):
+        text = str(name).upper()
+        if text in ("BUY", "SELL"):
+            return text
+    raw = getattr(value, "value", value)
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return {1: "BUY", 2: "SELL"}.get(raw)
+    text = str(raw).strip().upper()
+    if text.startswith("ORDERSIDE."):
+        text = text.rsplit(".", 1)[-1]
+    if text in ("1", "BUY", "LONG"):
+        return "BUY"
+    if text in ("2", "SELL", "SHORT"):
+        return "SELL"
+    return None
+
+
+def _order_type_text(value):
+    if value is None:
+        return ""
+    name = getattr(value, "name", None)
+    if name is not None and not callable(name):
+        return str(name).upper()
+    raw = getattr(value, "value", value)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        from nautilus_trader.model.enums import OrderType
+        try:
+            return OrderType(raw).name.upper()
+        except Exception:
+            return ""
+    text = str(raw).strip().upper()
+    if text.startswith("ORDERTYPE."):
+        text = text.rsplit(".", 1)[-1]
+    return text
 
 
 def _entry_condition_registry_keys(condition) -> tuple[str, ...]:
@@ -425,6 +474,11 @@ class YAMLSignalStrategy(Strategy):
             except Exception:
                 pass
             return YAMLSignalStrategy._OWNER_FAULT
+
+    def _note_live_intrabar_request(self) -> None:
+        if not _live_intrabar_active(self):
+            return
+        self._owner_call("_note_live_intrabar_request", "note_external_request", None)
 
     def _owner_now_ms(self, supplied: Optional[float] = None) -> float:
         result = self._owner_call("_owner_now_ms", "_now_ms", supplied)
@@ -2181,6 +2235,31 @@ class YAMLSignalStrategy(Strategy):
         )
         return not full_close_unknown
 
+    def _remember_flat_exit_fill_for_pending_entry(self, fill: dict) -> None:
+        cid = _order_cid_text((fill or {}).get("client_order_id"))
+        if not cid or not YAMLSignalStrategy._fill_is_reduce_only_order(self, cid):
+            return
+        try:
+            orders = list(self.cache.orders_open(
+                instrument_id=getattr(self, "_instrument_id", None),
+            ) or [])
+        except Exception:
+            return
+        for order in orders:
+            try:
+                tags = getattr(order, "tags", None) or ()
+                if not any(str(tag) == "RTB-LEG:entry" for tag in tags):
+                    continue
+                if self._native_float(getattr(order, "leaves_qty", 0.0)) <= 1e-12:
+                    continue
+                entry_cid = _order_cid_text(getattr(order, "client_order_id", None))
+                self._owner_call(
+                    "_remember_flat_exit_fill_for_pending_entry",
+                    "record_flat_exit_fill", entry_cid, fill,
+                )
+            except Exception:
+                continue
+
     def _reconcile_ignored_intrabar_fill(self, cid, reason: str) -> None:
         if not YAMLSignalStrategy._s37_active(self):
             return
@@ -2685,6 +2764,20 @@ class YAMLSignalStrategy(Strategy):
         except Exception:
             return False
 
+    def _stamp_native_event_time(self, event: Any) -> None:
+        ts = getattr(event, "ts_event", None)
+        if ts is None:
+            return
+        try:
+            ts_int = int(ts)
+        except (TypeError, ValueError):
+            return
+        if ts_int > 0:
+            self._last_native_event_ts_ns = max(
+                int(getattr(self, "_last_native_event_ts_ns", 0) or 0),
+                ts_int,
+            )
+
     def _intrabar_stop_retry_reset(self) -> None:
         if _live_intrabar_active(self):
             self._owner_call(
@@ -2699,13 +2792,16 @@ class YAMLSignalStrategy(Strategy):
         for attr in ("_last_trade_ts_ns", "_last_quote_ts_ns", "_last_snapshot_ts_ns"):
             value = int(getattr(self, attr, 0) or 0)
             if value > 0:
-                candidates.append(value / 1_000_000.0)
+                candidates.append(float(value // 1_000_000))
         eval_ms = getattr(self, "_last_eval_ms", None)
         if eval_ms:
             try:
                 candidates.append(float(eval_ms))
             except (TypeError, ValueError):
                 pass
+        last_native_event = int(getattr(self, "_last_native_event_ts_ns", 0) or 0)
+        if last_native_event > 0:
+            candidates.append(float(last_native_event // 1_000_000))
         return max(candidates) if candidates else 0.0
 
     def _intrabar_accepted_stop_coverage(self) -> float:
@@ -2840,7 +2936,7 @@ class YAMLSignalStrategy(Strategy):
             ):
                 return True
             return False
-        if cid != getattr(self, "_bracket_sl_id", None):
+        if _order_cid_text(cid) != _order_cid_text(getattr(self, "_bracket_sl_id", None)):
             return False
         pending_exit = getattr(self, "_pending_native_exit", None)
         if pending_exit is not None and pending_exit.get("source") != "bracket_fill":
@@ -2857,7 +2953,7 @@ class YAMLSignalStrategy(Strategy):
                 getattr(event, "ts_event", None), getattr(event, "reason", None),
             )
             return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
-        self._limit_pending_bracket_totals.pop(cid, None)
+        self._limit_pending_bracket_totals.pop(_order_cid_text(cid), None)
         YAMLSignalStrategy._retire_order_ids(self, cid)
         self._bracket_sl_id = None
         if self._has_venue_protection():
@@ -5176,6 +5272,7 @@ class YAMLSignalStrategy(Strategy):
                 _cid_pre = _order_cid_text(getattr(order, "client_order_id", None))
                 if _cid_pre is not None:
                     self._pending_native_entry["client_order_id"] = _cid_pre
+            YAMLSignalStrategy._note_live_intrabar_request(self)
             self.submit_order(order)
             self._native_entry_submit_outcome = "submitted"
         except Exception as exc:
@@ -5289,6 +5386,7 @@ class YAMLSignalStrategy(Strategy):
                 _cid_pre = _order_cid_text(getattr(order, "client_order_id", None))
                 if _cid_pre is not None:
                     self._pending_native_entry["client_order_id"] = _cid_pre
+            YAMLSignalStrategy._note_live_intrabar_request(self)
             self.submit_order(order)
             self._native_entry_submit_outcome = "submitted"
         except Exception as exc:
@@ -5357,10 +5455,10 @@ class YAMLSignalStrategy(Strategy):
         if (self._native_open_trade is not None or self._native_ledger_trade_pending_close is not None
                 or self.portfolio.net_position(self._instrument_id) != 0):
             return "maker entry or exposure still open"
-        entry = self.cache.order(drain.entry_id)
+        entry = YAMLSignalStrategy._cached_order(self, drain.entry_id)
         if entry is None or not entry.is_closed:
             return "maker entry missing or not terminal"
-        exits = [self.cache.order(cid) for cid in sorted(drain.exit_ids, key=str)]
+        exits = [YAMLSignalStrategy._cached_order(self, cid) for cid in sorted(drain.exit_ids, key=str)]
         eof_orders = []
         if at_replay_end and drain.eof_close_tag is not None:
             eof_orders = [order for order in self.cache.orders(strategy_id=self.id, instrument_id=self._instrument_id)
@@ -5442,6 +5540,7 @@ class YAMLSignalStrategy(Strategy):
         self._record_submitted_client_order_id(order)
         self._record_fresh_order_role(order, "entry")
         self._limit_entry_stats.submitted += 1
+        YAMLSignalStrategy._note_live_intrabar_request(self)
         self.submit_order(order)
         self._native_entry_submit_outcome = "submitted"
         return True
@@ -5511,9 +5610,11 @@ class YAMLSignalStrategy(Strategy):
         return False
 
     def on_order_accepted(self, event: Any) -> None:
+        YAMLSignalStrategy._stamp_native_event_time(self, event)
         entry = getattr(self, "_limit_entry", None)
-        cid = event.client_order_id
-        if entry is not None and entry.cancel_requested and entry.order.client_order_id == cid:
+        raw_cid = event.client_order_id
+        cid = _order_cid_text(raw_cid)
+        if entry is not None and entry.cancel_requested and _order_cid_text(entry.order.client_order_id) == cid:
             self._cancel_limit_entry()
         if _live_intrabar_active(self):
             res = self._owner_call(
@@ -5537,7 +5638,7 @@ class YAMLSignalStrategy(Strategy):
             return
         if not self._is_intrabar_mode():
             return
-        if cid is None or cid != getattr(self, "_bracket_sl_id", None):
+        if cid is None or _order_cid_text(cid) != _order_cid_text(getattr(self, "_bracket_sl_id", None)):
             return
         pending = getattr(self, "_pending_intrabar_protection", None)
         close_pending = (
@@ -5575,15 +5676,22 @@ class YAMLSignalStrategy(Strategy):
         )
 
     def on_order_updated(self, event: Any) -> None:
+        YAMLSignalStrategy._stamp_native_event_time(self, event)
         self._apply_pending_protective_resize(event.client_order_id)
 
     def _apply_pending_protective_resize(self, cid) -> None:
         pending = getattr(self, "_limit_pending_bracket_totals", None)
-        if not pending or cid not in pending:
+        text = _order_cid_text(cid)
+        if not pending or text not in pending:
             return
-        total_qty = pending.pop(cid)
-        if cid in (self._bracket_sl_id, self._bracket_tp1_id, self._bracket_tp2_id):
-            order = self.cache.order(cid)
+        total_qty = pending.pop(text)
+        bracket_ids = (
+            _order_cid_text(self._bracket_sl_id),
+            _order_cid_text(self._bracket_tp1_id),
+            _order_cid_text(self._bracket_tp2_id),
+        )
+        if text in bracket_ids:
+            order = YAMLSignalStrategy._cached_order(self, text)
             if order is not None and not order.is_closed:
                 self._set_protective_leg_total(order, total_qty)
 
@@ -5987,9 +6095,10 @@ class YAMLSignalStrategy(Strategy):
         Replay 1.231.0 changes total quantity, not leaves quantity. The venue
         may reset LIMIT queue priority; no priority preservation is assumed.
         """
+        cid = _order_cid_text(cid)
         if cid is None:
             return False
-        order = self.cache.order(cid)
+        order = YAMLSignalStrategy._cached_order(self, cid)
         if order is None or order.is_closed:
             return False
         if _live_intrabar_active(self):
@@ -6028,8 +6137,8 @@ class YAMLSignalStrategy(Strategy):
     def _is_intrabar_stop_cid(self, cid) -> bool:
         if cid is None:
             return False
-        text = str(cid)
-        if text == str(getattr(self, "_bracket_sl_id", None)):
+        text = _order_cid_text(cid)
+        if text == _order_cid_text(getattr(self, "_bracket_sl_id", None)):
             return True
         return text in YAMLSignalStrategy._intrabar_stop_ids(self)
 
@@ -6073,7 +6182,7 @@ class YAMLSignalStrategy(Strategy):
         if order.venue_order_id is None or order.is_pending_update or order.is_pending_cancel:
             # Persist the total at sizing time. Any fill before the command is
             # acknowledged consumes this allocation; it must not increase it.
-            self._limit_pending_bracket_totals[order.client_order_id] = total_qty
+            self._limit_pending_bracket_totals[_order_cid_text(order.client_order_id)] = total_qty
             return
         if total_qty <= order.filled_qty:
             self._cancel_routine_bracket_order(order)
@@ -6084,7 +6193,7 @@ class YAMLSignalStrategy(Strategy):
                 YAMLSignalStrategy._replace_intrabar_stop(self, order, total_qty)
             elif (order.order_type == OrderType.STOP_MARKET
                     and self._stop_resize_requires_replace()):
-                self._limit_pending_bracket_totals[order.client_order_id] = total_qty
+                self._limit_pending_bracket_totals[_order_cid_text(order.client_order_id)] = total_qty
                 if not self._cancel_routine_bracket_order(order):
                     self._recover_maker_stop_resize(order.client_order_id)
             else:
@@ -6143,14 +6252,14 @@ class YAMLSignalStrategy(Strategy):
                 tags=["RTB-LEG:stop_loss"],
             )
             self._record_fresh_order_role(order, "exit")
-            cid = str(order.client_order_id)
+            cid = _order_cid_text(order.client_order_id)
             # Pre-bind BEFORE submit: a real kernel/BacktestEngine can dispatch
             # OrderAccepted/Rejected synchronously inside submit_order().
             YAMLSignalStrategy._intrabar_stop_ids(self).add(cid)
             pending_record = {
                 "client_order_id": cid,
                 "target_quantity": float(quantity),
-                "old_order_id": str(base_order.client_order_id),
+                "old_order_id": _order_cid_text(base_order.client_order_id),
             }
             self._intrabar_stop_replacement = pending_record
             self._intrabar_stop_queued_target = None
@@ -6191,7 +6300,7 @@ class YAMLSignalStrategy(Strategy):
         if isinstance(getattr(self, "_intrabar_stop_replacement", None), dict):
             return
         for oid in list(YAMLSignalStrategy._intrabar_stop_ids(self)):
-            if oid == str(primary):
+            if oid == _order_cid_text(primary):
                 continue
             other = YAMLSignalStrategy._cached_order(self, oid)
             if other is not None and not other.is_closed:
@@ -6213,10 +6322,10 @@ class YAMLSignalStrategy(Strategy):
             )
             return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
         pending = getattr(self, "_intrabar_stop_replacement", None)
-        if not isinstance(pending, dict) or str(cid) != str(pending.get("client_order_id")):
+        cid_str = _order_cid_text(cid)
+        if not isinstance(pending, dict) or cid_str != _order_cid_text(pending.get("client_order_id")):
             return False
         self._intrabar_stop_replacement = None
-        cid_str = str(cid)
         pos = self._current_position
         trade = getattr(self, "_native_open_trade", None)
         pending_exit = getattr(self, "_pending_native_exit", None)
@@ -6256,7 +6365,7 @@ class YAMLSignalStrategy(Strategy):
             # Cancel every older stop only after the new stop is accepted and
             # itself covers the open quantity.
             for oid in others:
-                if oid == str(new_order.client_order_id):
+                if oid == _order_cid_text(new_order.client_order_id):
                     continue
                 order = YAMLSignalStrategy._cached_order(self, oid)
                 if order is None or order.is_closed:
@@ -6286,7 +6395,7 @@ class YAMLSignalStrategy(Strategy):
                 "_cancel_late_orphan_intrabar_stop", "late_orphan_stop", cid,
             )
             return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
-        text = str(cid)
+        text = _order_cid_text(cid)
         stop_ids = getattr(self, "_intrabar_stop_order_ids", None)
         if not isinstance(stop_ids, set) or text not in stop_ids:
             return False
@@ -6295,7 +6404,7 @@ class YAMLSignalStrategy(Strategy):
         trade = getattr(self, "_native_open_trade", None)
         if (
             pos is not None and trade is not None
-            and primary is not None and text == str(primary)
+            and primary is not None and text == _order_cid_text(primary)
         ):
             return False
         order = YAMLSignalStrategy._cached_order(self, text)
@@ -6317,9 +6426,9 @@ class YAMLSignalStrategy(Strategy):
                 cid, kind, ts_event, reason,
             )
             return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
-        text = str(cid)
+        text = _order_cid_text(cid)
         pending = getattr(self, "_intrabar_stop_replacement", None)
-        if isinstance(pending, dict) and text == str(pending.get("client_order_id")):
+        if isinstance(pending, dict) and text == _order_cid_text(pending.get("client_order_id")):
             self._intrabar_stop_replacement = None
             YAMLSignalStrategy._intrabar_stop_ids(self).discard(text)
             YAMLSignalStrategy._retire_order_ids(self, text)
@@ -6330,7 +6439,7 @@ class YAMLSignalStrategy(Strategy):
             return True
         ids = getattr(self, "_intrabar_stop_order_ids", None)
         if (isinstance(ids, set) and text in ids
-                and text != str(getattr(self, "_bracket_sl_id", None))):
+                and text != _order_cid_text(getattr(self, "_bracket_sl_id", None))):
             ids.discard(text)
             YAMLSignalStrategy._retire_order_ids(self, text)
             YAMLSignalStrategy._maybe_continue_intrabar_stop_resize(self)
@@ -6367,7 +6476,7 @@ class YAMLSignalStrategy(Strategy):
             self._bracket_sl_id = sl.client_order_id
             self._record_submitted_client_order_id(sl)
             if self._is_intrabar_mode():
-                YAMLSignalStrategy._intrabar_stop_ids(self).add(str(sl.client_order_id))
+                YAMLSignalStrategy._intrabar_stop_ids(self).add(_order_cid_text(sl.client_order_id))
             return True
         except Exception as exc:
             if YAMLSignalStrategy._live_intrabar_protection_active(self):
@@ -6419,18 +6528,19 @@ class YAMLSignalStrategy(Strategy):
                 setattr(self, id_attr, None)
 
     def _fallback_post_only_tp(self, cid: Any) -> bool:
-        if cid is None or self._current_position is None:
+        text = _order_cid_text(cid)
+        if text is None or self._current_position is None:
             return False
         for leg in (1, 2):
-            if cid != getattr(self, f"_bracket_tp{leg}_id", None):
+            if text != _order_cid_text(getattr(self, f"_bracket_tp{leg}_id", None)):
                 continue
-            order = self.cache.order(cid)
+            order = YAMLSignalStrategy._cached_order(self, text)
             if order is None or not order.is_post_only:
                 return False
             # Reuse the same native leg slot and tag, not the general exit
             # rejection path (which can clear the leg or flatten the position).
             # A delayed rejection of an old/superseded leg cannot match this ID.
-            total_qty = self._limit_pending_bracket_totals.pop(cid, None)
+            total_qty = self._limit_pending_bracket_totals.pop(text, None)
             qty = (order.quantity if total_qty is None
                    else self._remaining_protective_qty(order, total_qty))
             if qty is None:
@@ -6606,7 +6716,7 @@ class YAMLSignalStrategy(Strategy):
             partial = tp1_close_pct < 100.0
             tp1_qty_val = full_qty * (tp1_close_pct / 100.0) if partial else full_qty
             if grow and partial and self._bracket_tp1_id is not None:
-                tp1_order = self.cache.order(self._bracket_tp1_id)
+                tp1_order = YAMLSignalStrategy._cached_order(self, self._bracket_tp1_id)
                 if tp1_order is not None:
                     # TP1's confirmed exits are no longer in full_qty. Allocate
                     # against the pre-TP1 size, then subtract those actual fills.
@@ -6890,16 +7000,16 @@ class YAMLSignalStrategy(Strategy):
                 "_cancel_bracket_orders", "cancel_brackets", exclude_cid,
             )
             return
-        _exclude = str(exclude_cid) if exclude_cid is not None else None
+        _exclude = _order_cid_text(exclude_cid) if exclude_cid is not None else None
         # Live T6: an id whose cancel FAILED is kept so a later pass retries it
         # (forgetting it left a resting order the strategy no longer tracked).
         _failed: set = set()
         _extra_stop_ids = [
             oid for oid in list(YAMLSignalStrategy._intrabar_stop_ids(self))
-            if oid != str(getattr(self, "_bracket_sl_id", None))
+            if oid != _order_cid_text(getattr(self, "_bracket_sl_id", None))
             and oid not in {
-                str(getattr(self, "_bracket_tp1_id", None)),
-                str(getattr(self, "_bracket_tp2_id", None)),
+                _order_cid_text(getattr(self, "_bracket_tp1_id", None)),
+                _order_cid_text(getattr(self, "_bracket_tp2_id", None)),
             }
         ]
         for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
@@ -6907,19 +7017,11 @@ class YAMLSignalStrategy(Strategy):
             if cid is None:
                 continue
             YAMLSignalStrategy._note_canceled_bracket_id(self, cid)
-            if _exclude is not None and str(cid) == _exclude:
+            if _exclude is not None and _order_cid_text(cid) == _exclude:
                 # BUG 2: never cancel the leg that is currently filling.
                 continue
             try:
-                # H1 hardening: wrap in ClientOrderId for uniformity with every
-                # other cache.order() call site in this file (2168/2504/3531/
-                # 4362) — Cache.order() is Cython-typed and raises TypeError for
-                # a bare str (cache.pyx:4632). Today `cid` is always a real
-                # ClientOrderId (sl/tp1/tp2.client_order_id, see the assignment
-                # sites in _submit_protective_orders), so this is a no-op on the
-                # success path; the wrap only guards against a FUTURE str-stamped
-                # id silently breaking this lookup.
-                order = self.cache.order(ClientOrderId(str(cid)))
+                order = YAMLSignalStrategy._cached_order(self, cid)
             except Exception:
                 order = None
             if order is not None and not order.is_closed:
@@ -6963,7 +7065,7 @@ class YAMLSignalStrategy(Strategy):
             if _cid is None:
                 continue
             try:
-                _o = self.cache.order(ClientOrderId(str(_cid)))
+                _o = YAMLSignalStrategy._cached_order(self, _cid)
             except Exception:
                 continue  # unknown state: keep the id (fail closed)
             if _o is not None and _o.is_closed:
@@ -6974,7 +7076,7 @@ class YAMLSignalStrategy(Strategy):
                 YAMLSignalStrategy._intrabar_stop_ids(self).discard(_oid)
 
     def _cancel_routine_bracket_order(self, order: Any) -> bool:
-        cid = str(order.client_order_id)
+        cid = _order_cid_text(order.client_order_id)
         if not hasattr(self, "_native_routine_cancel_ids"):
             self._native_routine_cancel_ids = set()
         self._native_routine_cancel_ids.add(cid)
@@ -7343,9 +7445,7 @@ class YAMLSignalStrategy(Strategy):
             self.submit_order(order)
             _exit_cid = getattr(order, "client_order_id", None)
             if _exit_cid is not None:
-                self._pending_native_exit["exit_client_order_id"] = (
-                    _exit_cid.value if hasattr(_exit_cid, "value") else str(_exit_cid)
-                )
+                self._pending_native_exit["exit_client_order_id"] = _order_cid_text(_exit_cid)
         except Exception as exc:
             _live_mode = bool(getattr(self._config, "live_mode", False))
             _live_intrabar = _live_intrabar_active(self)
@@ -7449,6 +7549,8 @@ class YAMLSignalStrategy(Strategy):
         metrics yet; it only captures fills without involving TradeSimulator.
         """
         fill = self._native_event_dict(event, "order_filled")
+        if _live_intrabar_active(self) and self._native_open_trade is None:
+            self._remember_flat_exit_fill_for_pending_entry(fill)
         if getattr(getattr(self, "_config", None), "live_mode", False) and not self._native_float(fill.get("commission")):
             side = getattr(event, "liquidity_side", None)
             maker = str(getattr(side, "name", side)).upper().endswith("MAKER")
@@ -7630,7 +7732,7 @@ class YAMLSignalStrategy(Strategy):
                 and stash is not None
                 and getattr(self, "_pending_native_exit_reason", None) is not None
                 and self._position_event_matches_trade(fill.get("position_id"), stash)
-                and fill.get("order_side") != stash.get("entry_side")
+                and _order_side_text(fill.get("order_side")) != _order_side_text(stash.get("entry_side"))
             ):
                 stash.update(
                     {
@@ -7883,7 +7985,7 @@ class YAMLSignalStrategy(Strategy):
                 _cid = fill.get("client_order_id")
                 _bracket_reason = None
                 if _cid is not None and (
-                    str(_cid) == str(getattr(self, "_bracket_sl_id", None))
+                    _order_cid_text(_cid) == _order_cid_text(getattr(self, "_bracket_sl_id", None))
                     or (
                         YAMLSignalStrategy._intrabar_live_stop_replace_active(self)
                         and YAMLSignalStrategy._is_intrabar_stop_cid(self, _cid)
@@ -7902,9 +8004,9 @@ class YAMLSignalStrategy(Strategy):
                         and not getattr(self, "_bracket_sl_venue_stale", False)
                         else "stop_loss"
                     )
-                elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp1_id", None)):
+                elif _cid is not None and _order_cid_text(_cid) == _order_cid_text(getattr(self, "_bracket_tp1_id", None)):
                     _bracket_reason = "take_profit_1"
-                elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp2_id", None)):
+                elif _cid is not None and _order_cid_text(_cid) == _order_cid_text(getattr(self, "_bracket_tp2_id", None)):
                     _bracket_reason = "take_profit_2"
                 if _bracket_reason is not None:
                     # Funding-settlement stamp (R2-004): record the entry_time
@@ -8097,7 +8199,7 @@ class YAMLSignalStrategy(Strategy):
             audit = {} if stale_leg else (self._pending_native_exit or {})
             partial = audit.get("preceding_partial")
             if partial is not None:
-                if fill.get("client_order_id") == partial["exit_client_order_id"]:
+                if _order_cid_text(fill.get("client_order_id")) == _order_cid_text(partial.get("exit_client_order_id")):
                     audit = partial
                 else:
                     # If the partial filled only some of its order, split
@@ -8206,10 +8308,9 @@ class YAMLSignalStrategy(Strategy):
         # both the int and any string form so the guard is representation-proof.
         from nautilus_trader.model.enums import OrderSide
 
-        raw_side = fill.get("order_side")
-        side_txt = str(raw_side).upper()
-        is_sell_exit = raw_side == OrderSide.SELL.value or side_txt.endswith("SELL")
-        is_buy_exit = raw_side == OrderSide.BUY.value or side_txt.endswith("BUY")
+        side_name = _order_side_text(fill.get("order_side"))
+        is_sell_exit = side_name == "SELL"
+        is_buy_exit = side_name == "BUY"
 
         _TOL = 1e-9
         close_side = None
@@ -8397,7 +8498,7 @@ class YAMLSignalStrategy(Strategy):
         if trade.get("exit_fill_quantity") is not None and self._pending_native_exit_reason is not None:
             pending = self._pending_native_exit or {}
             partial = pending.get("preceding_partial")
-            if partial is not None and trade.get("exit_client_order_id") == partial["exit_client_order_id"]:
+            if partial is not None and _order_cid_text(trade.get("exit_client_order_id")) == _order_cid_text(partial.get("exit_client_order_id")):
                 self._pending_native_exit = partial
                 self._pending_native_exit_reason = partial["reason"]
                 self._record_native_partial_close(position)
@@ -8814,7 +8915,7 @@ class YAMLSignalStrategy(Strategy):
         # of a stashed LONG must be a SELL (and of a SHORT a BUY). A same-side
         # exit_side would be a corrupted/entry-continuation artefact, not a close.
         _exit_side = open_trade.get("exit_side")
-        if _exit_side is not None and _exit_side == open_trade.get("entry_side"):
+        if _exit_side is not None and _order_side_text(_exit_side) == _order_side_text(open_trade.get("entry_side")):
             return
 
         original_entry_qty = self._native_float(open_trade.get("entry_quantity"))
@@ -8933,9 +9034,21 @@ class YAMLSignalStrategy(Strategy):
     def on_position_closed(self, event: Any) -> None:
         """Record Nautilus PositionClosed events and close the native ledger row."""
         position = self._native_event_dict(event, "position_closed")
-        self._native_ledger.record_position_event(position)
-
         closing_pid = position.get("position_id")
+        if _live_intrabar_active(self):
+            try:
+                _iid = getattr(self, "_instrument_id", None)
+                _pf = getattr(self, "portfolio", None)
+                _net = float(_pf.net_position(_iid)) if _iid is not None and _pf is not None else None
+            except Exception:
+                _net = None
+            if _net is not None and math.isfinite(_net) and abs(_net) > 1e-9:
+                logger.warning(
+                    "[native] ignoring stale PositionClosed for %s: portfolio net=%s",
+                    closing_pid, _net,
+                )
+                return
+        self._native_ledger.record_position_event(position)
 
         # Liquidation-halt guard (D-008, position-id-scoped): this event is the
         # echo of the reduce-only flatten `_fire_liquidation_halt` submitted —
@@ -8980,7 +9093,7 @@ class YAMLSignalStrategy(Strategy):
             _baseline = self._native_float(trade_to_close.get("_partial_pnl_baseline"))
             partial = (self._pending_native_exit or {}).get("preceding_partial")
             exit_reason = self._pending_native_exit_reason
-            if partial is not None and trade_to_close.get("exit_client_order_id") == partial["exit_client_order_id"]:
+            if partial is not None and _order_cid_text(trade_to_close.get("exit_client_order_id")) == _order_cid_text(partial.get("exit_client_order_id")):
                 exit_reason = partial["reason"]
             trade_to_close.update(
                 {
@@ -9124,6 +9237,7 @@ class YAMLSignalStrategy(Strategy):
         return self._native_exit_rejection_count > self._MAX_EXIT_REJECTION_RETRIES
 
     def on_order_rejected(self, event: Any) -> None:
+        YAMLSignalStrategy._stamp_native_event_time(self, event)
         """Maneja OrderRejected de Nautilus para órdenes de salida en vuelo.
 
         Si hay una orden de salida en vuelo (``_pending_native_exit`` set), re-afirma
@@ -9133,7 +9247,7 @@ class YAMLSignalStrategy(Strategy):
         Sin wall-clock, sin rama backtest/live — código único.
         """
         reason = getattr(event, "reason", "unknown")
-        client_order_id = getattr(event, "client_order_id", None)
+        client_order_id = _order_cid_text(getattr(event, "client_order_id", None))
         if _live_intrabar_active(self):
             res = self._owner_call(
                 "on_order_rejected", "on_order_event", "rejected",
@@ -9155,8 +9269,8 @@ class YAMLSignalStrategy(Strategy):
             return
         trade = getattr(self, "_native_open_trade", None)
         if (
-            trade and getattr(event, "client_order_id", None) is not None
-            and event.client_order_id == getattr(self, "_bracket_sl_id", None)
+            trade and client_order_id is not None
+            and client_order_id == _order_cid_text(getattr(self, "_bracket_sl_id", None))
             and self._current_position is not None
             and (
                 "was in the market" in str(reason)
@@ -9184,13 +9298,14 @@ class YAMLSignalStrategy(Strategy):
         )
 
     def on_order_denied(self, event: Any) -> None:
+        YAMLSignalStrategy._stamp_native_event_time(self, event)
         """Maneja OrderDenied de Nautilus para órdenes de salida en vuelo.
 
         Idéntica semántica a ``on_order_rejected``. Algunos exchanges emiten Denied
         (validación pre-submit) en lugar de Rejected (respuesta de venue).
         """
         reason = getattr(event, "reason", "unknown")
-        client_order_id = getattr(event, "client_order_id", None)
+        client_order_id = _order_cid_text(getattr(event, "client_order_id", None))
         if _live_intrabar_active(self):
             res = self._owner_call(
                 "on_order_denied", "on_order_event", "denied",
@@ -9213,6 +9328,7 @@ class YAMLSignalStrategy(Strategy):
             )
 
     def on_order_modify_rejected(self, event: Any) -> None:
+        YAMLSignalStrategy._stamp_native_event_time(self, event)
         """Live T9: the venue refused to move the native SL (Binance rejects
         STOP_MARKET modifies). Its trigger stays at the last accepted level, so a
         later venue fill is a plain stop_loss; the trailed level is enforced by
@@ -9223,7 +9339,7 @@ class YAMLSignalStrategy(Strategy):
         cancel/replace recovery (or the existing reduce-only close fallback)
         instead of leaving part of the position naked.
         """
-        cid = getattr(event, "client_order_id", None)
+        cid = _order_cid_text(getattr(event, "client_order_id", None))
         if _live_intrabar_active(self):
             res = self._owner_call(
                 "on_order_modify_rejected", "on_order_modify_rejected_event",
@@ -9235,7 +9351,7 @@ class YAMLSignalStrategy(Strategy):
             _intrabar = bool(self._is_intrabar_mode())
         except Exception:
             _intrabar = False
-        if cid is not None and _intrabar and str(cid) == str(
+        if cid is not None and _intrabar and cid == _order_cid_text(
             getattr(self, "_bracket_sl_id", None)
         ):
             order = None
@@ -9266,7 +9382,7 @@ class YAMLSignalStrategy(Strategy):
                 )
                 return
         self._apply_pending_protective_resize(cid)
-        if cid is None or str(cid) != str(getattr(self, "_bracket_sl_id", None)):
+        if cid is None or cid != _order_cid_text(getattr(self, "_bracket_sl_id", None)):
             return
         self._bracket_sl_venue_stale = True
         logger.warning(
@@ -9275,8 +9391,9 @@ class YAMLSignalStrategy(Strategy):
         )
 
     def on_order_cancel_rejected(self, event: Any) -> None:
+        YAMLSignalStrategy._stamp_native_event_time(self, event)
         entry = getattr(self, "_limit_entry", None)
-        cid = event.client_order_id
+        cid = _order_cid_text(event.client_order_id)
         if _live_intrabar_active(self):
             res = self._owner_call(
                 "on_order_cancel_rejected", "on_cancel_rejected_event",
@@ -9284,22 +9401,23 @@ class YAMLSignalStrategy(Strategy):
             )
             if res is YAMLSignalStrategy._OWNER_FAULT or res:
                 return
-        if entry is not None and cid == entry.order.client_order_id and entry.cancel_requested:
+        if entry is not None and cid == _order_cid_text(entry.order.client_order_id) and entry.cancel_requested:
             logger.critical("[maker] LIMIT entry cancel refused (%s); drain remains locked. "
                             "Verify and cancel the resting order on the venue.", cid)
-        elif (cid == getattr(self, "_bracket_sl_id", None)
+        elif (cid == _order_cid_text(getattr(self, "_bracket_sl_id", None))
               and cid in getattr(self, "_limit_pending_bracket_totals", ())
               and self._stop_resize_requires_replace()):
             self._recover_maker_stop_resize(cid, getattr(event, "ts_event", None))
 
     def _recover_maker_stop_resize(self, cid: Any, ts_event: int | None = None) -> None:
+        cid = _order_cid_text(cid)
         # Reconcile the current order after the venue reject has been applied
         # to the cache. Retry the cancel once; only a terminal cancel ACK may
         # submit a replacement. If retry is unavailable/refused, take the
         # existing reduce-only full-exit path rather than add a second stop
         # or keep trading with only partial coverage.
         self._bracket_sl_venue_stale = True
-        order = self.cache.order(cid)
+        order = YAMLSignalStrategy._cached_order(self, cid)
         if (order is not None and order.is_open and not order.is_pending_cancel
                 and self._maker_stop_resize_retried_id != cid):
             self._maker_stop_resize_retried_id = cid
@@ -9326,6 +9444,7 @@ class YAMLSignalStrategy(Strategy):
             logger.critical("[maker] Defensive close not dispatched; verify exposure and retry flatten.")
 
     def on_order_canceled(self, event: Any) -> None:
+        YAMLSignalStrategy._stamp_native_event_time(self, event)
         """Maneja OrderCanceled de Nautilus para órdenes en vuelo (entrada o salida).
 
         Group 1b fix: without this handler a live/paper entry MARKET order that
@@ -9351,7 +9470,7 @@ class YAMLSignalStrategy(Strategy):
         refunds + rolls back.
         """
         reason = getattr(event, "reason", "unknown")
-        client_order_id = getattr(event, "client_order_id", None)
+        client_order_id = _order_cid_text(getattr(event, "client_order_id", None))
         if _live_intrabar_active(self):
             res = self._owner_call(
                 "on_order_canceled", "on_order_event", "canceled",
@@ -9369,7 +9488,7 @@ class YAMLSignalStrategy(Strategy):
         if getattr(self, "_limit_entry", None) is None or not self._limit_entry_terminal(event, "canceled"):
             pending = getattr(self, "_limit_pending_bracket_totals", None)
             total_qty = pending.pop(client_order_id, None) if pending else None
-            routine = total_qty is not None and str(client_order_id) in self._native_routine_cancel_ids
+            routine = total_qty is not None and client_order_id in self._native_routine_cancel_ids
             self._handle_exit_rejection(
                 "canceled", reason, client_order_id=client_order_id,
                 ts_event=getattr(event, "ts_event", None),
@@ -9379,13 +9498,13 @@ class YAMLSignalStrategy(Strategy):
                 _active_trade.get("limit_entry")
                 or (self._is_intrabar_mode() and bool(_active_trade))
             ):
-                if client_order_id == self._bracket_sl_id:
+                if client_order_id == _order_cid_text(self._bracket_sl_id):
                     # No amend endpoint for a Binance STOP_MARKET. Replace only
                     # after a terminal cancel ACK, never during a full flatten.
                     self._bracket_sl_id = None
                     pending_exit = self._pending_native_exit
                     if pending_exit is None or pending_exit.get("source") == "bracket_fill":
-                        order = self.cache.order(client_order_id)
+                        order = YAMLSignalStrategy._cached_order(self, client_order_id)
                         qty = self._remaining_protective_qty(order, total_qty) if order is not None else None
                         if qty is not None and not self._submit_bracket_sl(order.side, qty, order.trigger_price):
                             self._close_after_maker_stop_resize_failure(
@@ -9395,8 +9514,8 @@ class YAMLSignalStrategy(Strategy):
                 # A zero-sized TP was canceling when exposure grew again.
                 # Wait for the terminal ack before restoring that TP slot.
                 for leg, active_cid in ((1, self._bracket_tp1_id), (2, self._bracket_tp2_id)):
-                    if client_order_id == active_cid:
-                        order = self.cache.order(client_order_id)
+                    if client_order_id == _order_cid_text(active_cid):
+                        order = YAMLSignalStrategy._cached_order(self, client_order_id)
                         if order is not None:
                             qty = self._remaining_protective_qty(order, total_qty)
                             if qty is not None:
@@ -9405,6 +9524,7 @@ class YAMLSignalStrategy(Strategy):
                         break
 
     def on_order_expired(self, event: Any) -> None:
+        YAMLSignalStrategy._stamp_native_event_time(self, event)
         """Maneja OrderExpired de Nautilus para órdenes en vuelo (entrada o salida).
 
         Same rationale/routing safety as ``on_order_canceled`` (Group 1b fix +
@@ -9416,7 +9536,7 @@ class YAMLSignalStrategy(Strategy):
         venue-provided reason), hence the "unknown" default.
         """
         reason = getattr(event, "reason", "unknown")
-        client_order_id = getattr(event, "client_order_id", None)
+        client_order_id = _order_cid_text(getattr(event, "client_order_id", None))
         if _live_intrabar_active(self):
             res = self._owner_call(
                 "on_order_expired", "on_order_event", "expired",
@@ -9455,7 +9575,7 @@ class YAMLSignalStrategy(Strategy):
         if pending is None:
             return False
         _pending_cid = pending.get("exit_client_order_id")
-        if _pending_cid is None or str(_pending_cid) != cid_str:
+        if _pending_cid is None or _order_cid_text(_pending_cid) != _order_cid_text(cid_str):
             return False
         _close_pct = float(pending.get("close_pct") or 100.0)
         return _close_pct >= 100.0
@@ -9684,10 +9804,10 @@ class YAMLSignalStrategy(Strategy):
         # unrelated leg, or one whose pending's own cid is absent/differs,
         # still returns immediately exactly as before, preserving N2).
         if client_order_id is not None:
-            _cid_str = str(client_order_id)
+            _cid_str = _order_cid_text(client_order_id)
             _matched_bracket_leg = False
             _sl_id = getattr(self, "_bracket_sl_id", None)
-            if _sl_id is not None and str(_sl_id) == _cid_str:
+            if _sl_id is not None and _order_cid_text(_sl_id) == _cid_str:
                 # JD PROMPT B F2: the venue killed the SL — clear the id so
                 # the "id is non-None iff a working SL order exists"
                 # invariant holds. `_liq_bracket_sl_stands_down` gates on
@@ -9710,7 +9830,7 @@ class YAMLSignalStrategy(Strategy):
                     ("_bracket_tp2_id", "TP2"),
                 ):
                     _tp_id = getattr(self, _tp_attr, None)
-                    if _tp_id is not None and str(_tp_id) == _cid_str:
+                    if _tp_id is not None and _order_cid_text(_tp_id) == _cid_str:
                         # JD PROMPT B F2: same invariant for TP legs — a dead
                         # TP order must not leave a stale working id behind.
                         setattr(self, _tp_attr, None)
@@ -9806,12 +9926,12 @@ class YAMLSignalStrategy(Strategy):
         #     touching the retry budget.
         if client_order_id is not None:
             partial = self._pending_native_exit.get("preceding_partial")
-            if partial is not None and str(client_order_id) == partial["exit_client_order_id"]:
+            if partial is not None and _order_cid_text(client_order_id) == _order_cid_text(partial.get("exit_client_order_id")):
                 # The full reduce-only order already covers any unfilled TP
                 # quantity. Retain the partial intent for ledger attribution.
                 return
             _pending_own_cid = self._pending_native_exit.get("exit_client_order_id")
-            if _pending_own_cid is not None and str(_pending_own_cid) != str(client_order_id):
+            if _pending_own_cid is not None and _order_cid_text(_pending_own_cid) != _order_cid_text(client_order_id):
                 logger.warning(
                     "[native] on_order_%s (reason=%s) for cid=%s does not "
                     "match the in-flight pending exit's own order (cid=%s) "
@@ -10041,9 +10161,7 @@ class YAMLSignalStrategy(Strategy):
             self.submit_order(order)
             _retry_cid = getattr(order, "client_order_id", None)
             if _retry_cid is not None:
-                pending["exit_client_order_id"] = (
-                    _retry_cid.value if hasattr(_retry_cid, "value") else str(_retry_cid)
-                )
+                pending["exit_client_order_id"] = _order_cid_text(_retry_cid)
         except Exception as exc:
             logger.critical(
                 "[native] partial exit order %s (reason=%s) retry failed during submission: "
@@ -10081,7 +10199,7 @@ class YAMLSignalStrategy(Strategy):
         except Exception:
             _intrabar = False
         if _live_intrabar_active(self):
-            if fill.get("order_side") != self._native_open_trade.get("entry_side"):
+            if _order_side_text(fill.get("order_side")) != _order_side_text(self._native_open_trade.get("entry_side")):
                 return False
             entry_cid = self._native_open_trade.get("entry_client_order_id")
             fill_cid = fill.get("client_order_id")
@@ -10091,7 +10209,7 @@ class YAMLSignalStrategy(Strategy):
             return False
         if self._native_open_trade.get("exit_order_id") is not None:
             return False
-        if fill.get("order_side") != self._native_open_trade.get("entry_side"):
+        if _order_side_text(fill.get("order_side")) != _order_side_text(self._native_open_trade.get("entry_side")):
             return False
         if _intrabar:
             entry_cid = self._native_open_trade.get("entry_client_order_id")
@@ -10105,7 +10223,7 @@ class YAMLSignalStrategy(Strategy):
         fill_position_id = fill.get("position_id")
         if entry_position_id and fill_position_id:
             return str(entry_position_id) == str(fill_position_id)
-        return fill.get("client_order_id") == self._native_open_trade.get("entry_client_order_id")
+        return _order_cid_text(fill.get("client_order_id")) == _order_cid_text(self._native_open_trade.get("entry_client_order_id"))
 
     def _aggregate_native_entry_fill(self, fill: dict, *, maker: bool = False) -> None:
         if self._native_open_trade is None:
@@ -10350,9 +10468,20 @@ class YAMLSignalStrategy(Strategy):
             quantity = self._event_value(event, "quantity", "last_qty", "signed_qty")
         else:
             quantity = self._event_value(event, "last_qty", "quantity", "signed_qty")
+        _ts_event = self._event_value(event, "ts_event")
+        if _ts_event is not None:
+            try:
+                _ts_int = int(_ts_event)
+                if _ts_int > 0:
+                    self._last_native_event_ts_ns = max(
+                        int(getattr(self, "_last_native_event_ts_ns", 0) or 0),
+                        _ts_int,
+                    )
+            except (TypeError, ValueError):
+                pass
         return {
             "event_type": event_type,
-            "ts_event": self._event_value(event, "ts_event"),
+            "ts_event": _ts_event,
             "client_order_id": self._event_value(event, "client_order_id"),
             "order_id": self._event_value(event, "order_id", "venue_order_id"),
             "position_id": self._event_value(event, "position_id"),
@@ -10633,7 +10762,7 @@ class YAMLSignalStrategy(Strategy):
         cid = getattr(event, "client_order_id", None)
         if cid is None or str(cid) in self._fresh_order_roles:
             return
-        order = self.cache.order(cid)
+        order = YAMLSignalStrategy._cached_order(self, cid)
         if order is not None and order.is_reduce_only:
             self._record_fresh_order_role(order, "exit")
 

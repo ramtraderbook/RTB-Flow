@@ -1240,6 +1240,32 @@ def _intrabar_run_requires_native_brackets(loaded_strategy: Any) -> bool:
     return requires_intrabar_native_brackets(loaded_strategy)
 
 
+# T9 (S6/S12, lost reports): Nautilus 1.231 continuous reconciliation for
+# intrabar sessions on a real venue.  A lost stop report is repaired by
+# querying open orders/positions without waiting for a WebSocket reconnect.
+# Paper (Sandbox) and bar_close keep the stock node configuration.
+_INTRABAR_OPEN_CHECK_INTERVAL_SECS = 5.0
+_INTRABAR_POSITION_CHECK_INTERVAL_SECS = 30.0
+
+
+def _intrabar_real_venue_exec_engine_config():
+    """Return the LiveExecEngineConfig for intrabar real-venue sessions."""
+    from nautilus_trader.live.config import LiveExecEngineConfig
+
+    return LiveExecEngineConfig(
+        reconciliation=True,
+        open_check_interval_secs=_INTRABAR_OPEN_CHECK_INTERVAL_SECS,
+        open_check_open_only=True,
+        open_check_lookback_mins=60,
+        open_check_threshold_ms=5000,
+        open_check_missing_retries=5,
+        position_check_interval_secs=_INTRABAR_POSITION_CHECK_INTERVAL_SECS,
+        position_check_lookback_mins=60,
+        position_check_threshold_ms=5000,
+        position_check_retries=3,
+    )
+
+
 def _reject_intrabar_evaluation_live(
     loaded_strategy: Any, *, mainnet: bool = False, testnet_exec: bool = False,
 ) -> None:
@@ -6223,13 +6249,16 @@ def main() -> None:
             },
         )
 
-        node_config = TradingNodeConfig(
+        _testnet_node_kwargs = dict(
             trader_id=TraderId("TESTNET-EXEC-001"),
             data_clients={"BINANCE": data_client_config},
             exec_clients={"BINANCE": testnet_exec_cfg},
             risk_engine=risk_engine_cfg,
             logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
         )
+        if _intrabar_run_requires_brackets:
+            _testnet_node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
+        node_config = TradingNodeConfig(**_testnet_node_kwargs)
 
         log.info("Building TradingNode for testnet execution (env=TESTNET)...")
         try:
@@ -6372,13 +6401,16 @@ def main() -> None:
             },
         )
 
-        node_config = TradingNodeConfig(
+        _mainnet_node_kwargs = dict(
             trader_id=TraderId("MAINNET-EXEC-001"),
             data_clients={"BINANCE": data_client_config},
             exec_clients={"BINANCE": mainnet_exec_cfg},
             risk_engine=mainnet_risk_engine_cfg,
             logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
         )
+        if _intrabar_run_requires_brackets:
+            _mainnet_node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
+        node_config = TradingNodeConfig(**_mainnet_node_kwargs)
 
         log.info("Building TradingNode for MAINNET execution (env=LIVE, real capital)...")
         try:

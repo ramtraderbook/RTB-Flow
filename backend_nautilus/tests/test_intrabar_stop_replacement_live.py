@@ -655,12 +655,26 @@ def test_live_partial_target_fill_keeps_old_stop_when_replacement_rejected(
     )
     open_qty = abs(venue.net)
     assert _accepted_stop_quantity(venue) + 1e-9 >= open_qty
-    for t in range(reject_ts + 100, reject_ts + 1000, 100):
+    retry_due = reject_ts + 1000
+    for t in range(reject_ts + 100, retry_due, 100):
         strat.on_trade_tick(_trade_tick(t, 50_000.0))
         strat.on_quote_tick(_quote(t + 5, 50_000.0))
-    assert not any(
-        not o.is_closed and not o._accepted
-        for o in venue.tagged("RTB-LEG:stop_loss")
-    ), venue.lifecycle
+        assert not any(
+            not o.is_closed and not o._accepted
+            for o in venue.tagged("RTB-LEG:stop_loss")
+        ), venue.lifecycle
     assert _accepted_stop_quantity(venue) + 1e-9 >= open_qty
+    assert venue.close_orders == []
+    strat.on_trade_tick(_trade_tick(retry_due, 50_000.0))
+    strat.on_quote_tick(_quote(retry_due + 5, 50_000.0))
+    pending = [
+        o for o in venue.tagged("RTB-LEG:stop_loss")
+        if not o.is_closed and not o._accepted
+    ]
+    assert len(pending) == 1, venue.lifecycle
+    retry = pending[0]
+    assert float(retry.quantity) == pytest.approx(open_qty, abs=1e-9)
+    venue.accept(retry, retry_due + 100)
+    assert str(strat._bracket_sl_id) == str(retry.client_order_id)
+    assert _accepted_stop_quantity(venue) == pytest.approx(open_qty, abs=1e-9)
     assert venue.close_orders == []

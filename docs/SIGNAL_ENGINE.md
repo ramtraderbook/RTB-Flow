@@ -90,6 +90,25 @@
 > `protection_fault_last`), un CRITICAL por posición (se resetea con posición
 > nueva), y `_service_corrective`/`_last_price_fallback` pasan por el mismo
 > guard.
+> **T9 — protección con eventos reales de Nautilus/Binance:** la frontera de
+> callbacks normaliza una sola vez ids (`ClientOrderId`), lados (enum/NUMÉRICO
+> 1/2), tipos y cantidades; la clasificación de stops/cierres se deriva del
+> estado de las órdenes en cache y los reportes duplicados o tardíos son
+> idempotentes. Los reintentos/cancelaciones usan tiempo de exchange con
+> espaciamiento acotado y presupuesto por segundo (reintentos normales 5/s,
+> primera intentona de una acción hasta 12, cancels 4/s; stops 4/s y cierres
+> 3/s); un cancel rechazado con `-2011`/`-2013` se reconcilia como orden
+> ausente en vez de repetirse. Un fill de entrada reportado tarde por
+> reconciliación programa desde el último evento vivo (no desde su `ts_event`
+> viejo), evitando un segundo stop completo; una posición plana barre todas las
+> órdenes reduce-only restantes. Mientras un stop está ejecutando no se
+> modifica/redimensiona ningún target (solo se cancelan patas sobrantes), y un
+> resize rechazado conserva el stop viejo hasta que el reintento cubra el
+> remanente. En sesiones live intrabar de testnet/mainnet se habilita la
+> reconciliación continua de Nautilus 1.231 (`reconciliation=True`,
+> open-check 5 s/lookback 60 min/only-open, position-check 30 s/lookback 60 min,
+> reintentos 5/3); paper y `bar_close` mantienen la configuración estándar.
+
 
 
 ---
