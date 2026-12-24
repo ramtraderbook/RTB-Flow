@@ -54,6 +54,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-positioning", action="store_true",
                    help="Disable Binance public positioning REST collection")
     p.add_argument("--positioning-backfill-days", type=int, default=30)
+    p.add_argument("--model-score-file", default=None,
+                   help="Live model score JSON (read-only); default <data-root>/results/multi_signal/live/score.json")
     p.add_argument("--log-level", default="warning")
     return p.parse_args(argv)
 
@@ -86,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         depth_provider=args.depth_provider,
         positioning_enabled=not args.no_positioning,
         positioning_backfill_days=args.positioning_backfill_days,
+        model_score_file=args.model_score_file,
         background_rebuild=not args.no_background_rebuild,
     )
     stop = threading.Event()

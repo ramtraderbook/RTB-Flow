@@ -15,10 +15,11 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import (
     BANDS, CORS_ORIGIN_REGEX, CORS_ORIGINS, DAY_MS, DEFAULT_HOST, DEFAULT_PORT, FINALIZE_GRACE_MS,
-    HOUR_MS, STALE_AFTER_MS, SYMBOL,
+    HOUR_MS, MODEL_SCORE_RELATIVE_PATH, STALE_AFTER_MS, SYMBOL,
 )
 from .depth import compute_depth_hour
 from .hour import assemble_row, build_hour
+from .model_score import empty_model_score, load_model_score
 from .positioning import sync_positioning
 from .store import HourlyFlowStore, missing_row, normalize_row, row_to_api
 from .trades import compute_trade_hour_result
@@ -117,6 +118,7 @@ class HourlyFlowService:
                  depth_provider: str = "live", positioning_enabled: bool = True,
                  positioning_client_factory=None, positioning_backfill_days: int = 30,
                  finalize_grace_ms: int = FINALIZE_GRACE_MS,
+                 model_score_file: str | Path | None = None,
                  background_rebuild: bool = True,
                  rebuild_max_attempts: int = REBUILD_MAX_ATTEMPTS,
                  rebuild_backoff_base_s: float = REBUILD_BACKOFF_BASE_S,
@@ -130,6 +132,10 @@ class HourlyFlowService:
         self.positioning_client_factory = positioning_client_factory
         self.positioning_backfill_days = int(positioning_backfill_days)
         self.finalize_grace_ms = int(finalize_grace_ms)
+        self.model_score_file = (
+            Path(model_score_file) if model_score_file is not None
+            else self.data_root.joinpath(*MODEL_SCORE_RELATIVE_PATH)
+        )
         self.background_rebuild = bool(background_rebuild)
         self.rebuild_max_attempts = max(1, int(rebuild_max_attempts))
         self.rebuild_backoff_base_s = max(0.01, float(rebuild_backoff_base_s))
@@ -458,6 +464,14 @@ class HourlyFlowService:
             out.append(row_to_api(row))
         return {"hours": out}
 
+    def model_score(self, now_ms: int | None = None) -> dict:
+        """Read-only reduced live model score; read per request, never raises."""
+        now = int(now_ms if now_ms is not None else self.clock())
+        try:
+            return load_model_score(self.model_score_file, now)
+        except Exception:
+            return empty_model_score("error")
+
     def health(self) -> dict:
         now_ms = int(self.clock())
         with self._state_lock:
@@ -512,5 +526,9 @@ def create_app(service: HourlyFlowService) -> FastAPI:
     @app.get("/api/hourly-flow/health")
     async def get_hourly_flow_health():
         return service.health()
+
+    @app.get("/api/hourly-flow/model-score")
+    async def get_hourly_flow_model_score():
+        return service.model_score()
 
     return app

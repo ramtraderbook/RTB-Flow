@@ -41,6 +41,32 @@ function makeRow(ts, overrides = {}) {
   }
 }
 
+function makeModelScore(overrides = {}) {
+  return {
+    status: 'ok',
+    generated_at: '2026-12-24T19:15:44Z',
+    hour_ts: '2026-12-24T19:00:00Z',
+    score_percentile: 74.0741,
+    label: 'neutral',
+    decision_ts: '2026-12-24T16:00:00Z',
+    decision_score_percentile: 80.0926,
+    target_exposure: 0.063285,
+    previous_exposure: 0.020792,
+    rules: { long: 3, short: 0, flat: 9 },
+    next_decision_ts: '2026-12-24T20:00:00Z',
+    contributions_ridge: {
+      order_flow: -0.0032,
+      order_book: -0.3403,
+      positioning: 0.4651,
+      price_volatility: -0.0712,
+      levels: 0.0908,
+    },
+    data_quality: { not_available_reasons: [] },
+    approved_for_trading: false,
+    ...overrides,
+  }
+}
+
 function setupFetch(initial = {}) {
   const controls = {
     hours: [],
@@ -52,14 +78,32 @@ function setupFetch(initial = {}) {
       positioning: { status: 'ok' },
       error: null,
     },
+    modelScore: null,
     hoursError: null,
     healthError: null,
+    modelScoreError: null,
     hoursHttp: null,
     healthHttp: null,
+    modelScoreHttp: null,
     ...initial,
   }
   const fetchMock = vi.fn(async (url) => {
     const u = String(url)
+    if (u.includes('/api/hourly-flow/model-score')) {
+      if (controls.modelScoreError) throw new Error(controls.modelScoreError)
+      if (controls.modelScoreHttp) {
+        return {
+          ok: false,
+          status: controls.modelScoreHttp.status,
+          json: async () => controls.modelScoreHttp.body,
+        }
+      }
+      if (controls.modelScore === null) {
+        // Older service without the endpoint hides the strip.
+        return { ok: false, status: 404, json: async () => ({ detail: 'Not Found' }) }
+      }
+      return { ok: true, status: 200, json: async () => controls.modelScore }
+    }
     if (u.includes('/api/hourly-flow/health')) {
       if (controls.healthError) throw new Error(controls.healthError)
       if (controls.healthHttp) {
@@ -301,5 +345,177 @@ describe('HourlyFlowPanel', () => {
     await screen.findByTestId('hourly-flow-row')
     expect(c.fetchMock).toHaveBeenCalledWith('http://127.0.0.1:9103/api/hourly-flow?hours=72')
     expect(c.fetchMock).toHaveBeenCalledWith('http://127.0.0.1:9103/api/hourly-flow/health')
+    expect(c.fetchMock).toHaveBeenCalledWith('http://127.0.0.1:9103/api/hourly-flow/model-score')
+  })
+
+  it('shows the live model score strip above the table with gauge, posture, pushes and notice', async () => {
+    const c = setupFetch({ hours: [makeRow(T0)], modelScore: makeModelScore() })
+    const { container } = render(<HourlyFlowPanel />)
+    await screen.findByTestId('hourly-flow-row')
+
+    expect(c.fetchMock).toHaveBeenCalledWith('http://127.0.0.1:8003/api/hourly-flow/model-score')
+    const strip = screen.getByTestId('model-score-strip')
+    const data = screen.getByTestId('hourly-flow-data')
+    expect(strip.compareDocumentPosition(data) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    expect(within(strip).getByText('Modelo')).toBeInTheDocument()
+    expect(screen.getByTestId('model-score-value')).toHaveTextContent('74,1')
+    expect(screen.getByTestId('model-score-label')).toHaveTextContent('neutral')
+    expect(screen.getByTestId('model-score-gauge')).toBeInTheDocument()
+    expect(screen.getByTestId('model-score-mark-10').style.left).toBe('10%')
+    expect(screen.getByTestId('model-score-mark-50').style.left).toBe('50%')
+    expect(screen.getByTestId('model-score-mark-90').style.left).toBe('90%')
+    expect(screen.getByTestId('model-score-fill').style.width).toBe('74.0741%')
+    expect(screen.getByTestId('model-score-fill').style.backgroundColor).toBe('rgb(148, 163, 184)')
+
+    expect(screen.getByTestId('model-score-position')).toHaveTextContent('Largo 6 %')
+    expect(screen.getByTestId('model-score-next-decision')).toHaveTextContent('próxima decisión 20:00 UTC')
+    expect(screen.getByTestId('model-score-pushes')).toHaveTextContent('▲ posicionamiento · ▼ DOM')
+
+    const info = screen.getByTestId('model-score-info')
+    expect(info).toHaveTextContent('Informativo · no opera')
+    expect(info.tagName).toBe('SPAN')
+    expect(info.closest('button')).toBeNull()
+    expect(within(strip).queryByRole('button')).toBeNull()
+    // compact strip wraps instead of overflowing narrow columns
+    expect(strip.style.flexWrap).toBe('wrap')
+    expect(strip.style.maxWidth).toBe('100%')
+    expect(strip.style.minWidth).toBe('0px')
+    expect(strip.style.boxSizing).toBe('border-box')
+    // table still renders below
+    expect(container.querySelectorAll('[data-testid="hourly-flow-row"]')).toHaveLength(1)
+  })
+
+  it('colours the gauge and words by label', async () => {
+    const expected = [
+      ['compra fuerte', 'rgb(34, 197, 94)'],
+      ['venta fuerte', 'rgb(239, 68, 68)'],
+      ['neutral', 'rgb(148, 163, 184)'],
+    ]
+    for (const [label, color] of expected) {
+      cleanup()
+      setupFetch({ hours: [makeRow(T0)], modelScore: makeModelScore({ label }) })
+      render(<HourlyFlowPanel />)
+      await screen.findByTestId('model-score-strip')
+      expect(screen.getByTestId('model-score-fill').style.backgroundColor).toBe(color)
+      expect(screen.getByTestId('model-score-label')).toHaveTextContent(label)
+    }
+  })
+
+  it('formats posture from target_exposure in European format and handles no position', async () => {
+    const cases = [
+      [-0.1234, 'Corto 12 %'],
+      [0.0049, 'Sin posición'],
+      [-0.0049, 'Sin posición'],
+      [0, 'Sin posición'],
+      [0.005, 'Largo 1 %'],
+    ]
+    for (const [target_exposure, text] of cases) {
+      cleanup()
+      setupFetch({
+        hours: [makeRow(T0)],
+        modelScore: makeModelScore({ target_exposure, next_decision_ts: '2026-12-25T04:05:00Z' }),
+      })
+      render(<HourlyFlowPanel />)
+      await screen.findByTestId('model-score-strip')
+      expect(screen.getByTestId('model-score-position')).toHaveTextContent(text)
+      expect(screen.getByTestId('model-score-next-decision')).toHaveTextContent('próxima decisión 04:05 UTC')
+    }
+  })
+
+  it('maps the two strongest ridge contributions to plain Spanish with signs', async () => {
+    setupFetch({
+      hours: [makeRow(T0)],
+      modelScore: makeModelScore({
+        contributions_ridge: {
+          order_flow: 0.2,
+          order_book: -0.9,
+          positioning: 0.1,
+          price_volatility: 0.5,
+          levels: -0.05,
+        },
+      }),
+    })
+    render(<HourlyFlowPanel />)
+    await screen.findByTestId('model-score-strip')
+    expect(screen.getByTestId('model-score-pushes')).toHaveTextContent('▼ DOM · ▲ precio')
+  })
+
+  it('shows greyed Sin puntaje with plain Spanish reasons and keeps the table working', async () => {
+    const cases = [
+      [
+        makeModelScore({
+          status: 'not_available',
+          score_percentile: null,
+          label: null,
+          contributions_ridge: null,
+          data_quality: {
+            not_available_reasons: [
+              'last_hour_lacks_trades',
+              'more_than_10pct_of_168h_lack_trades_or_depth',
+            ],
+          },
+        }),
+        /la última hora no tiene trades/i,
+      ],
+      [makeModelScore({ status: 'stale', score_percentile: null, label: null }), /desactualizada/i],
+      [makeModelScore({ status: 'missing' }), /sin archivo/i],
+      [makeModelScore({ status: 'error' }), /no se pudo leer/i],
+    ]
+    for (const [modelScore, reasonRe] of cases) {
+      cleanup()
+      setupFetch({ hours: [makeRow(T0)], modelScore })
+      render(<HourlyFlowPanel />)
+      await screen.findByTestId('hourly-flow-row')
+      const strip = screen.getByTestId('model-score-strip')
+      expect(strip.style.color).toBe('var(--color-text-muted)')
+      expect(strip).toHaveTextContent('Sin puntaje')
+      expect(screen.getByTestId('model-score-reason')).toHaveTextContent(reasonRe)
+      expect(screen.queryByTestId('model-score-gauge')).toBeNull()
+      expect(screen.queryByTestId('model-score-position')).toBeNull()
+      expect(screen.getByTestId('model-score-info')).toHaveTextContent('Informativo · no opera')
+      expect(screen.getByTestId('hourly-flow-row')).toBeInTheDocument()
+    }
+  })
+
+  it('hides the strip when an older service responds 404', async () => {
+    setupFetch({
+      hours: [makeRow(T0)],
+      modelScoreHttp: { status: 404, body: { detail: 'Not Found' } },
+    })
+    render(<HourlyFlowPanel />)
+    await screen.findByTestId('hourly-flow-row')
+    expect(screen.queryByTestId('model-score-strip')).toBeNull()
+    expect(screen.getByTestId('hourly-flow-row')).toBeInTheDocument()
+  })
+
+  it('fetches model score in the same 10 s poll with one render and updates in place', async () => {
+    vi.useFakeTimers()
+    const c = setupFetch({ hours: [makeRow(T0)], modelScore: makeModelScore() })
+    const onRender = vi.fn()
+    render(
+      <Profiler id="hourly-flow" onRender={onRender}>
+        <HourlyFlowPanel />
+      </Profiler>,
+    )
+    await flushFake(0)
+    expect(screen.getByTestId('model-score-value')).toHaveTextContent('74,1')
+    const scoreCalls = () => c.fetchMock.mock.calls.filter(([u]) => String(u).includes('/model-score')).length
+    expect(scoreCalls()).toBe(1)
+    const before = onRender.mock.calls.length
+    await flushFake(10_000)
+    expect(scoreCalls()).toBe(2)
+    expect(onRender.mock.calls.length - before).toBe(1)
+
+    c.modelScore = makeModelScore({
+      score_percentile: 95.2,
+      label: 'compra fuerte',
+      target_exposure: -0.12,
+    })
+    await flushFake(10_000)
+    expect(onRender.mock.calls.length - before).toBe(2)
+    expect(screen.getByTestId('model-score-value')).toHaveTextContent('95,2')
+    expect(screen.getByTestId('model-score-label')).toHaveTextContent('compra fuerte')
+    expect(screen.getByTestId('model-score-position')).toHaveTextContent('Corto 12 %')
   })
 })

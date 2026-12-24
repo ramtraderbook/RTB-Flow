@@ -44,6 +44,7 @@ Options:
 | `--depth-provider` | `live` | `live` reads `data/btcusdt/depth_l2_raw`; `cryptohftdata` reads the historical converted root (validation only). |
 | `--no-positioning` | off | Disable Binance public positioning REST collection. |
 | `--positioning-backfill-days` | `30` | First-start backfill window for the three 5m series. |
+| `--model-score-file` | `<data-root>/results/multi_signal/live/score.json` | Read-only live model score JSON shown by `/api/hourly-flow/model-score` (default `D:/RTB-Flow/results/multi_signal/live/score.json`). |
 | `--log-level` | `warning` | Uvicorn log level. |
 
 On startup the worker computes the current developing hour and, for the recent
@@ -86,6 +87,17 @@ preflight (`OPTIONS`) follows the same rule.
   hour start ms of the last hour written), `current_build_ts` (hour currently
   being built, or `null`) and `errors` (recent failed-hour messages, newest
   last, capped).
+- `GET /api/hourly-flow/model-score` — read-only, always HTTP 200, reads the
+  live model score file per request and returns it reduced to `status` (`ok`,
+  `not_available`, `stale`, `missing` or `error`), `generated_at`, `hour_ts`,
+  `score_percentile`, `label`, `decision_ts`, `decision_score_percentile`,
+  `target_exposure`, `previous_exposure`, `rules`, `next_decision_ts`,
+  `contributions_ridge`, `data_quality.not_available_reasons` and
+  `approved_for_trading`. `stale` means `hour_ts` is more than 2 h 30 min old;
+  then `score_percentile` and `label` are `null`. `not_available` keeps
+  `data_quality.not_available_reasons`; a missing, unreadable or partially
+  written file returns `missing`/`error` with null fields and never affects the
+  hours or health endpoints. Only GET is allowed.
 
 Unknown values are JSON `null`; numbers are JSON numbers, never strings.
 The current developing hour has `"closed": false` and its averages use the
@@ -222,9 +234,37 @@ as `—`; `reseeding`/`stale`/`missing` show no numeric imbalance; a row with
 `health.status !== "ok"` shows a small **Desconectado** badge while keeping the
 last rows dimmed (the same disconnected treatment as the live WS panels).
 
+### Live model score strip (T3)
+
+Above the table the panel shows a compact read-only strip from
+`GET /api/hourly-flow/model-score`, fetched in the same 10 s poll as the hours
+and health (one render per poll):
+
+- **Modelo**: score 0–100 (European decimal format) on a thin horizontal gauge
+  with marks at 10, 50 and 90, coloured by label (`compra fuerte` green
+  `#22c55e`, `venta fuerte` red `#ef4444`, `neutral` grey `#94a3b8`), plus the
+  label in words.
+- **Postura**: from `target_exposure` — `Largo 6 %`, `Corto 12 %` or
+  `Sin posición` when the absolute exposure is below 0.5 % — plus
+  `próxima decisión HH:MM UTC` from `next_decision_ts`.
+- **Qué empuja**: up to two strongest `contributions_ridge` groups with sign,
+  translated to plain Spanish (`order_flow` flujo, `order_book` DOM,
+  `positioning` posicionamiento, `price_volatility` precio, `levels` niveles),
+  e.g. `▲ posicionamiento · ▼ DOM`.
+- Always visible small text `Informativo · no opera` (plain text, never a
+  button).
+
+When the endpoint reports `not_available`, `stale`, `missing` or `error` the
+strip is greyed with `Sin puntaje` and a plain-Spanish reason (mapped from
+`data_quality.not_available_reasons` when present), and the table keeps
+working. An older service without the endpoint (`404`) hides the strip. The
+strip wraps (`flex-wrap`, `min-width: 0`, `max-width: 100%`) so it does not
+overflow the column at 755 px or 520 px widths.
+
 Panel limits: DOM depth is the recorded book average and can lag up to about
 5 minutes behind the current hour (`depth_as_of` flush cadence); it is context
-only, never a standalone trading signal or model score.
+only, never a standalone trading signal or model score. The model score is
+informational only and never places orders or gives advice.
 
 ## Limits
 
