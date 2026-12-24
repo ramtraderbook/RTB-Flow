@@ -105,32 +105,42 @@
 > modifica/redimensiona ningún target (solo se cancelan patas sobrantes), y un
 > resize rechazado conserva el stop viejo hasta que el reintento cubra el
 > remanente.
-> **T10 — reportes perdidos sin reconectar (S6/S12):** en sesiones live
-> intrabar de testnet/mainnet se mantiene `reconciliation=True` pero
-> `position_check_interval_secs=None` y `open_check_interval_secs=None`: con el
-> adapter de Binance una consulta de posición fallida vuelve como lista vacía,
-> Nautilus la lee como plana e inventa un fill de cierre bajo otro position id
-> (W1); el open-check only-open nunca resuelve una orden ausente, y con
-> `open_check_open_only=False` sus consultas de orden único tratan mal los algo
-> stops de Binance (huérfanos tras un stream silencioso) además de costar
-> 500-960 de peso de requests por minuto. En su lugar corre
-> `PeriodicMassStatusReconciler` (`backend_nautilus/live/mass_status.py`) sobre
-> tiempo de exchange: un `ExecutionMassStatus` completo y acotado al
-> instrumento (los generadores del adapter, reconciliado con
-> `LiveExecutionEngine.reconcile_execution_mass_status`) cada 30 s plano y
-> cada 10 s con posición o slice correctiva expuesta. Si alguna consulta HTTP
-> lanzó excepción (el adapter traga `BinanceError` y devuelve `[]`/reportes
-> parciales) o no salieron las tres listas, el pase se descarta y no cambia
-> nada. Un solo lock serializa el pase con el mass status del reconnect (nunca
-> dos a la vez); el pase no bloquea el event loop (solo espera consultas async
-> del adapter). Peso máximo acotado: 60 por pase (120/min plano = 5 % de
-> 2.400/min; 360/min expuesto = 15 %). Un pase que repara estado (cambia estado/
-> fill de una orden o la posición neta) emite un WARNING; el snapshot lleva
-> `mass_status_reconciliation` con `last_ts`, `result`, `count`,
-> `repaired_count`, `last_repaired_ts`, `busy_skips` e intervalos. Peor tiempo
-> descubierto de un stop cuyo reporte se pierde: ~10 s más el round trip
-> (medido 10,0 s en el barrido A1). Paper (Sandbox) y `bar_close` mantienen la
-> configuración estándar y no instalan reconciliador.
+> **T11 — detección primero, reportes perdidos sin reconectar (S6/S12/S19/S20):**
+> en sesiones live intrabar de testnet/mainnet se mantiene `reconciliation=True`
+> con `position_check_interval_secs=None` y `open_check_interval_secs=None`
+> (W1/L43). `PeriodicMassStatusReconciler`
+> (`backend_nautilus/live/mass_status.py`) corre sobre tiempo de exchange cada
+> 30 s plano y cada 10 s con posición o alguna orden viva. Cada lectura consulta
+> solo la posición del símbolo, las órdenes algo abiertas y las órdenes normales
+> abiertas (peso 11: 5 + ≤5 + 1; 22/min plano, 66/min expuesto) y no escribe
+> nada. Una lectura cuenta solo si las tres consultas salieron bien y no hubo
+> evento de orden, submit, cancel, modify ni fill de la sesión desde antes de la
+> primera consulta hasta después de la última respuesta; si se descarta (falla
+> o actividad) se reintenta a 1 s (máximo continuo 660/min = 27,5 % de
+> 2.400/min). Solo una diferencia (orden viva de la sesión ausente en el venue o
+> posición neta distinta) vista por dos lecturas contadas seguidas y no
+> explicada por una orden en vuelo se repara, y solo eso: cada orden ausente se
+> resuelve con su reporte de orden único y sus propios trades (cada trade una
+> vez, sin fills inferidos) vía la reconciliación pública por reporte de
+> Nautilus; una diferencia de posición restante se aplica en la dirección del
+> venue sobre el position id existente, sin inventar un segundo id. Un solo
+> lock serializa las reparaciones con el mass status del reconnect; el pase no
+> bloquea el event loop. Un WARNING por reparación; el snapshot
+> `mass_status_reconciliation` conserva `last_ts`, `result`, `count`,
+> `repaired_count`, `last_repaired_ts`, `busy_skips` e intervalos y añade
+> `reads`, `discarded_reads`, `discarded_by_reason`, `differences`,
+> `confirmed_differences`, `repairs`, `last_difference`, `next_due_ts`,
+> `read_weight` y `retry_interval_s`. Peor tiempo descubierto de un stop cuyo
+> reporte se pierde: 11,2 s medidos en A1. En el cliente Binance de nuestras
+> sesiones (`backend_nautilus/live/binance_exec_client.py`, subclase del
+> adapter) un ALGO FINISHED que llega antes de sus trades retiene el fill
+> sintético hasta 1 s: los trades reales llegan primero y se contabiliza una
+> sola vez (también si el stop es mayor que la cantidad ejecutada); si no
+> llegan, el fill se registra igual. Tras `-2011` al cancelar un stop no se
+> hace `query_order` (evita el fill inferido); lo resuelve la detección. Los
+> stops pendientes cuentan como cobertura antes de cualquier reintento forzado
+> (trade tick y quote siguiente no envían dos). Paper (Sandbox) y `bar_close`
+> mantienen la configuración estándar y no instalan reconciliador.
 >
 > **Tope de pedidos en testnet/mainnet (T9):** el risk engine de Nautilus
 > deniega órdenes nuevas por encima de 5 por segundo: ese es el tope duro de

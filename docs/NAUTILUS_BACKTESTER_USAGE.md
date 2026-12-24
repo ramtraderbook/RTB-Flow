@@ -418,36 +418,43 @@ evaluation:
   position sweeps all remaining reduce-only orders. While a stop is executing
   no target is modified or resized (excess target legs may only be cancelled),
   and rejected stop-resize retries remain covered by the old accepted stop.
-  **Lost reports without a reconnect (T10/S6/S12):** real testnet/mainnet
-  intrabar sessions keep `LiveExecEngineConfig` `reconciliation=True` but
-  `position_check_interval_secs=None` and `open_check_interval_secs=None`.
-  The Nautilus position check treats a failed/empty position answer as flat
-  and invents a closing fill under another position id (the Binance adapter
-  swallows the failed query into `[]`); the open-only check never resolves a
-  missing order, and the `False` variant mis-handles Binance algo stops
-  (orphans after a silent stream) while costing 500-960 request weight/min.
-  Instead, the session runs `PeriodicMassStatusReconciler`
-  (`backend_nautilus/live/mass_status.py`) on exchange event time: a full,
-  instrument-scoped `ExecutionMassStatus` (the adapter's own report
-  generators, reconciled through the public
-  `LiveExecutionEngine.reconcile_execution_mass_status`) every 30 s while
-  flat and every 10 s while a position or a late-entry corrective slice is
-  exposed. A pass that saw any HTTP query exception (the adapter swallows
-  `BinanceError` into `[]`/partial reports) or did not produce all three
-  report lists is discarded and changes nothing. Passes and the adapter's own
-  reconnect mass status share one lock (never two at once, no overlap); the
-  pass only awaits the adapter's async queries (never blocks the event loop).
-  Worst-case request weight is bounded at 60 per pass (`3 x positionRisk` +
-  `openOrders` + `2 x allOrders` + `openAlgoOrders` + `2 x allAlgoOrders` +
-  `2 x userTrades`): 120/min flat (5 % of Binance's 2,400/min) and 360/min
-  exposed (15 %). A pass that repairs cached execution state (an order
-  status/fill or the net position changed) logs one WARNING; the snapshot
-  carries `mass_status_reconciliation` with `last_ts`, `result`, `count`,
-  `repaired_count`, `last_repaired_ts`, `busy_skips` and both intervals.
-  Worst uncovered time for a stop whose report is lost right after a pass:
-  about 10 s plus the query round trip (measured 10.0 s in the A1 sweep).
-  Paper (Sandbox) and `bar_close` keep the stock venue configuration and
-  install no reconciler.
+  **Lost reports without a reconnect (T11/S6/S12/S19/S20):** real
+  testnet/mainnet intrabar sessions keep `LiveExecEngineConfig`
+  `reconciliation=True` but `position_check_interval_secs=None` and
+  `open_check_interval_secs=None` (the Nautilus position check treats a
+  failed/empty answer as flat and invents a closing fill under another position
+  id; the open-only check never resolves a missing order and the `False`
+  variant mis-handles Binance algo stops while costing 500-960 request
+  weight/min). Instead, `PeriodicMassStatusReconciler`
+  (`backend_nautilus/live/mass_status.py`) runs detection first on exchange
+  event time every 30 s while flat and every 10 s with a position or live
+  order. One read queries only the symbol position, open algo orders and open
+  normal orders (request weight 11: 22/min flat, 66/min exposed) and writes
+  nothing. A read counts only when all three queries succeeded and no order
+  event, submit, cancel, modify or fill of the session happened from before
+  the first query to after the last answer; a discarded read (failure or
+  activity) is retried after 1 s (continuous worst case 660/min, 27.5 % of
+  Binance's 2,400/min). Only a difference (a live session order missing at the
+  venue or a net position difference) shown by two counted reads in a row and
+  not explained by an order in flight is repaired, and only that order or
+  position: each missing order is resolved from its own single-order report
+  and its own trades (each trade once, no inferred fills) through the engine's
+  public per-report reconciliation; a remaining position difference is applied
+  in the venue's direction on the existing position id without inventing a
+  second one. Repair reconciliation shares one lock with the adapter's own
+  reconnect mass status and never blocks the event loop. One WARNING per
+  repair; `mass_status_reconciliation` keeps the previous fields and adds
+  `reads`, `discarded_reads`, `discarded_by_reason`, `differences`,
+  `confirmed_differences`, `repairs`, `last_difference`, `next_due_ts`,
+  `read_weight` and `retry_interval_s`. Measured worst uncovered time for a
+  stop whose report is lost: 11.2 s (A1 sweep). The Binance client subclass
+  (`backend_nautilus/live/binance_exec_client.py`) holds a synthetic ALGO
+  FINISHED fill up to 1 s for the real trades, booking the fill once in total
+  (also when the stop exceeds the executed quantity), and still books it if no
+  trades arrive. A `-2011` cancel rejection no longer queries the order; the
+  detection pass resolves it. Pending stops count as cover before any forced
+  retry. Paper (Sandbox) and `bar_close` keep the stock venue configuration
+  and install no reconciler.
   **Request ceiling on testnet/mainnet (T9):** the Nautilus risk engine denies
   new orders above 5 per second, which is the hard cap for new orders (at most
   50 per 10 s and 300 per minute). Cancels are capped at 4 per second, and all

@@ -6344,10 +6344,15 @@ def main() -> None:
 
         log.info("Building TradingNode for testnet execution (env=TESTNET)...")
         _captured_exec_clients: list = []
-        _exec_factory = (
-            _capturing_exec_client_factory(BinanceLiveExecClientFactory, _captured_exec_clients)
-            if _intrabar_run_requires_brackets else BinanceLiveExecClientFactory
-        )
+        if _intrabar_run_requires_brackets:
+            from backend_nautilus.live.binance_exec_client import (
+                RTBBinanceExecClientFactory,
+            )
+            _exec_factory = _capturing_exec_client_factory(
+                RTBBinanceExecClientFactory, _captured_exec_clients,
+            )
+        else:
+            _exec_factory = BinanceLiveExecClientFactory
         try:
             node = TradingNode(config=node_config)
             node.add_data_client_factory("BINANCE", data_client_factory)
@@ -6505,10 +6510,15 @@ def main() -> None:
 
         log.info("Building TradingNode for MAINNET execution (env=LIVE, real capital)...")
         _captured_exec_clients = []
-        _exec_factory = (
-            _capturing_exec_client_factory(BinanceLiveExecClientFactory, _captured_exec_clients)
-            if _intrabar_run_requires_brackets else BinanceLiveExecClientFactory
-        )
+        if _intrabar_run_requires_brackets:
+            from backend_nautilus.live.binance_exec_client import (
+                RTBBinanceExecClientFactory,
+            )
+            _exec_factory = _capturing_exec_client_factory(
+                RTBBinanceExecClientFactory, _captured_exec_clients,
+            )
+        else:
+            _exec_factory = BinanceLiveExecClientFactory
         try:
             node = TradingNode(config=node_config)
             node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)

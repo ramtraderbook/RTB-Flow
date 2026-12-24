@@ -19,8 +19,8 @@ from nautilus_trader.adapters.binance.common.enums import (
     BinanceKeyType,
 )
 from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
-from nautilus_trader.adapters.binance.futures.execution import (
-    BinanceFuturesExecutionClient,
+from backend_nautilus.live.binance_exec_client import (
+    RTBBinanceFuturesExecutionClient as BinanceFuturesExecutionClient,
 )
 from nautilus_trader.adapters.binance.http.error import BinanceClientError
 from nautilus_trader.cache.cache import Cache
@@ -307,6 +307,29 @@ class Venue:
             actualOrderId=str(o["oid"]) if o.get("oid") else "",
         ), BinanceFuturesAlgoOrder)
 
+    async def query_order(self, symbol=None, order_id=None, orig_client_order_id=None, **k):
+        o = next((
+            x for x in self.o.values()
+            if x.get("oid") and (
+                x["oid"] == order_id
+                or (order_id is None and x["c"] == orig_client_order_id)
+            )
+        ), None)
+        if o is None:
+            raise err(-2013, "Order does not exist.")
+        return self._order_report(o)
+
+    async def query_algo_order(self, algo_id=None, client_algo_id=None, **k):
+        o = next((
+            x for x in self.o.values()
+            if x.get("aid") and (
+                x["aid"] == algo_id or x["c"] == client_algo_id
+            )
+        ), None)
+        if o is None:
+            raise err(-2013, "Order does not exist.")
+        return self._algo_report(o)
+
     async def query_open_orders(self, symbol=None, **k):
         return [self._order_report(o) for o in self.o.values() if o.get("oid") and o["live"]]
 
@@ -342,7 +365,20 @@ class Venue:
 
     def reconnect(self):
         """The adapter's own reconciliation after a user-stream resubscribe."""
-        self.loop.run_until_complete(self.client._reconcile_after_resubscribe())
+        task = self.loop.create_task(self.client._reconcile_after_resubscribe())
+        guard = 0
+        while not task.done() and guard < 100_000:
+            guard += 1
+            self.pump()
+            if task.done():
+                break
+            if self.q:
+                # Slow-query doubles await futures scheduled on the simulation
+                # queue; advance the queue instead of deadlocking the loop.
+                self.run_to(max(self.t, self.q[0][0]))
+            else:
+                break
+        self.loop.run_until_complete(task)
         for _ in range(5):
             self.pump()
 
@@ -380,6 +416,25 @@ class Venue:
             o["live"] = False
             o["oid"] = None
             self.algo(o, "REJECTED", 2)
+        elif self.trig_order == "expired":
+            o["live"] = False
+            o["oid"] = None
+            self.algo(o, "EXPIRED", 2)
+        elif self.trig_order == "trades_first":
+            self.otu(o, "NEW", "NEW", dt=1)
+            self.fills(o, plan, False)
+            self.at(end + 3, lambda: (
+                self.algo(o, "TRIGGERING"), self.algo(o, "TRIGGERED", 2),
+            ))
+            self.at(end + 8, fin)
+        elif self.trig_order == "finished_first":
+            # FINISHED overtakes the real trades (they arrive 200 ms later).
+            original_otu = self.otu
+            self.otu = lambda *a, dt=1, **k: original_otu(*a, dt=dt + 200, **k)
+            self.algo(o, "TRIGGERED", 2)
+            self.fills(o, plan, False)
+            self.at(end + 3, fin)
+            self.at(end + 4, lambda: setattr(self, "otu", original_otu))
         else:
             self.otu(o, "NEW", "NEW", dt=1)
             self.fills(o, plan, False)

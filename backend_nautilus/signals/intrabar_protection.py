@@ -1121,10 +1121,21 @@ class IntrabarProtection:
         state = self.classification()
         if state["open_qty"] <= 1e-12:
             return False
+        pending_qty = sum(
+            item["leaves_qty"] for item in state["pending_stops"]
+            if not item.get("pending_cancel")
+        )
         cover = state["executing_qty"] + sum(
             item["leaves_qty"] for item in state["accepted_stops"]
             if not item.get("pending_cancel")
         )
+        if pending_qty > 1e-12:
+            # X3a (S20): a pending stop counts before a forced retry; the
+            # trade tick that submitted it and the next quote must not stack a
+            # second stop of our own.
+            recent = self._recent_stop_times(now)
+            if recent and cover + pending_qty + 1e-9 >= state["open_qty"]:
+                return False
         if cover + 1e-9 >= state["open_qty"]:
             self.stop_beyond_rejected = False
             return False
@@ -1178,7 +1189,11 @@ class IntrabarProtection:
             item["leaves_qty"] for item in state["accepted_stops"]
             if not item.get("pending_cancel")
         )
-        if stop_cover + 1e-9 >= state["open_qty"]:
+        pending_cover = sum(
+            item["leaves_qty"] for item in state["pending_stops"]
+            if not item.get("pending_cancel")
+        )
+        if stop_cover + pending_cover + 1e-9 >= state["open_qty"]:
             if self.stop_queued_target is None:
                 self.stop_retry_at_ms = None
             return
@@ -1200,21 +1215,12 @@ class IntrabarProtection:
                 pending, now, ignore_passed=True, ignore_close=force_now,
             )
         elif state["pending_stops"]:
-            need_total = max(
-                state["open_qty"]
-                - state["close_in_flight_qty"]
-                - state["executing_qty"]
-                - state["accepted_qty"],
-                0.0,
-            )
-            if need_total > 1e-9 and not state["dispatched_close_covers_open"]:
-                pending = self._make_pending_protection(
-                    trade, intended_qty=need_total,
-                )
-                pending["stage"] = "waiting"
-                self.pending_protection = pending
-                self._submit_stop_for_pending(
-                    pending, now, ignore_passed=True, ignore_close=force_now,
+            # X3a (S20): a pending stop already in flight owns the cover; resize
+            # its eventual total instead of stacking a second stop.
+            if not state["dispatched_close_covers_open"]:
+                self._ensure_stop_cover(
+                    now, resize_to_open=True, ignore_passed=True,
+                    ignore_close=force_now,
                 )
         else:
             self._ensure_stop_cover(
@@ -2495,14 +2501,11 @@ class IntrabarProtection:
                         setattr(self.s, attr, None)
             if is_close:
                 self.active_close_ids.discard(text)
-            # Reconcile the order from the venue instead of repeating the cancel.
-            if order is not None and not _order_is_closed(order):
-                try:
-                    query = getattr(self.s, "query_order", None)
-                    if callable(query):
-                        query(order)
-                except Exception:
-                    pass
+            # X3b (S20): never query a single order after -2011 here.  The
+            # adapter's query_order reports filled_qty as an inferred fill when
+            # the stop already triggered, doubling the real trades.  The
+            # detection-first reconciliation resolves the order from the venue
+            # with its own report and trades.
             return True
         rec = self.cancel_attempts.get(text)
         if rec is None:

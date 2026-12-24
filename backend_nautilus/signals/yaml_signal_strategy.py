@@ -7658,6 +7658,11 @@ class YAMLSignalStrategy(Strategy):
                 logger.warning("[live] missing or zero fill commission; imputing instrument fees in strategy ledger")
                 self._commission_imputation_warned = True
         cid = fill.get("client_order_id")
+        if cid and str(cid).startswith("RTB-RECON-POS-"):
+            # Detection-first position repair (T11/S19): the engine already
+            # aligned the cached position with the venue; this synthetic fill
+            # is not a strategy trade and must not trigger a trade-back.
+            return
         if cid and str(cid) not in self._native_submitted_client_ids:
             self.native_orphan_fills.append(fill)
         self._native_ledger.record_order_event(fill)
@@ -9750,9 +9755,20 @@ class YAMLSignalStrategy(Strategy):
             return
         try:
             owner = self._protection_owner()
+            live_orders = False
+            cache = getattr(self, "cache", None)
+            if cache is not None:
+                try:
+                    for order in cache.orders_open(instrument_id=self._instrument_id) or []:
+                        if str(getattr(order, "strategy_id", "")) != "EXTERNAL":
+                            live_orders = True
+                            break
+                except Exception:
+                    live_orders = False
             exposed = (
                 getattr(self, "_current_position", None) is not None
                 or owner.has_pending_corrective()
+                or live_orders
             )
             reconciler.poll(float(now_ms), exposed=exposed)
         except Exception as exc:
