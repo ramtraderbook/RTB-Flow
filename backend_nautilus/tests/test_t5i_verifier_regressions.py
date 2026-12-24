@@ -2,6 +2,7 @@
 import logging
 import os
 import random
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -521,9 +522,92 @@ def _random_sequence(seed, tmp_path):
         live=True, tp1_close_pct=tp1_pct,
     )
     venue.enforce_reduce_only = True
+    stats = Counter()
+    stop_times = []
+    close_times = []
+    owner = strat._protection_owner()
+
+    def _order_time():
+        try:
+            value = float(owner._now_ms(None))
+            if value > 0:
+                return value
+        except Exception:
+            pass
+        return float(ts)
+
+    _orig_submit = venue.submit_order
+
+    def _submit(order):
+        ok = _orig_submit(order)
+        if ok:
+            tags = list(getattr(order, "tags", None) or ())
+            otype = getattr(getattr(order, "order_type", None), "name",
+                            str(getattr(order, "order_type", ""))).upper()
+            if "RTB-LEG:stop_loss" in tags or otype == "STOP_MARKET":
+                stop_times.append(_order_time())
+            elif (
+                getattr(order, "is_reduce_only", False)
+                and otype == "MARKET"
+                and any("exit" in str(t) or "reconcile_stale_fill" in str(t) for t in tags)
+            ):
+                close_times.append(_order_time())
+        return ok
+
+    venue.submit_order = _submit
+    strat.submit_order = _submit
+    _orig_close_all = venue.close_all_positions
+
+    def _close_all(instrument_id=None):
+        before = len(venue.close_orders)
+        result = _orig_close_all(instrument_id)
+        if len(venue.close_orders) > before:
+            close_times.append(_order_time())
+        return result
+
+    venue.close_all_positions = _close_all
+    strat.close_all_positions = _close_all
     entry = h._place_entry(strat, venue, entry_order=entry_order)
     total = float(entry.quantity)
     reversed_any = False
+    longest_uncovered = 0.0
+    uncovered_since = None
+
+    def _check(ts_ms):
+        nonlocal longest_uncovered, uncovered_since
+        _open = abs(venue.net)
+        live_closes = [
+            o for o in venue.close_orders if o.is_open and not o.is_closed
+        ]
+        if len(live_closes) > 1:
+            stats["two_market_closes_live"] += 1
+        if _open > 1e-9:
+            accepted = sum(
+                float(o.leaves_qty) for o in venue.tagged("RTB-LEG:stop_loss")
+                if o._accepted and not o.is_closed
+            )
+            closing = bool(live_closes)
+            state = strat._intrabar_protection_classification()
+            uncovered_now = (
+                (not closing and accepted + 1e-9 < _open)
+                or (
+                    state["uncovered_qty"] > 1e-9
+                    and state["close_in_flight_qty"] + 1e-9 < _open
+                )
+            )
+            if uncovered_now:
+                if uncovered_since is None:
+                    uncovered_since = ts_ms
+                longest_uncovered = max(longest_uncovered, ts_ms - uncovered_since)
+            else:
+                uncovered_since = None
+        else:
+            uncovered_since = None
+        if direction == "LONG" and any(n < -1e-9 for n in venue.net_history):
+            stats["REVERSED"] += 1
+        if direction == "SHORT" and any(n > 1e-9 for n in venue.net_history):
+            stats["REVERSED"] += 1
+
     n_entry_slices = rng.choice([1, 2, 3])
     qty_left = total
     ts = 1500
@@ -617,6 +701,7 @@ def _random_sequence(seed, tmp_path):
             reversed_any = True
         if direction == "SHORT" and any(n > 1e-9 for n in venue.net_history):
             reversed_any = True
+        _check(ts)
 
     for _ in range(6):
         ts += 500
@@ -642,17 +727,89 @@ def _random_sequence(seed, tmp_path):
         reversed_any = True
     if direction == "SHORT" and any(n > 1e-9 for n in venue.net_history):
         reversed_any = True
-    return uncovered, reversed_any
+    _check(ts + 60)
+    if uncovered:
+        stats["UNCOVERED_END"] += 1
+    if reversed_any:
+        stats["REVERSED"] += 1
+    if abs(venue.net) <= 1e-9:
+        if (
+            strat._current_position is not None
+            or strat._native_open_trade is not None
+            or strat._pending_native_exit is not None
+            or strat._pending_intrabar_stop_exit is not None
+        ):
+            stats["STUCK_STATE_FLAT"] += 1
+        active = [
+            o for o in venue._orders.values()
+            if o.is_open and not o.is_closed and not o.is_pending_cancel
+        ]
+        if active:
+            stats["ORPHAN_ORDER"] += 1
+        ent = sum(f["qty"] for f in venue.fills if f["is_entry"])
+        ext = sum(f["qty"] for f in venue.fills if not f["is_entry"])
+        fee = sum(f["commission"] for f in venue.fills)
+        tr = strat.native_trade_history
+        le = sum(float(t.get("entry_quantity") or 0.0) for t in tr)
+        lx = sum(float(t.get("exit_fill_quantity") or 0.0) for t in tr)
+        lf = sum(
+            float(t.get("entry_fee") or 0.0) + float(t.get("exit_fee") or 0.0)
+            for t in tr
+        )
+        if abs(le - ent) > 1e-9 or abs(lx - ext) > 1e-9:
+            stats["LEDGER_QTY"] += 1
+        if abs(lf - fee) > 1e-6:
+            stats["LEDGER_FEE"] += 1
+        if any(t.get("status") != "CLOSED" for t in tr):
+            stats["LEDGER_OPEN_ROW"] += 1
+    else:
+        state = strat._intrabar_protection_classification()
+        pending = strat._pending_native_exit
+        live_closes = [
+            o for o in venue.close_orders if o.is_open and not o.is_closed
+        ]
+        if (
+            pending is not None and pending.get("source") != "bracket_fill"
+            and not live_closes
+        ):
+            stats["STUCK_PENDING"] += 1
+    # Stop-loss and market-close orders per rolling second in this sequence.
+    def _max_window(times):
+        ordered = sorted(times)
+        best = 0
+        for idx, start in enumerate(ordered):
+            best = max(best, sum(1 for value in ordered[idx:] if value - start < 1000.0))
+        return best
+
+    stats["max_stop_1s"] = _max_window(stop_times)
+    stats["max_close_1s"] = _max_window(close_times)
+    stats["max_orders_1s"] = max(stats["max_stop_1s"], stats["max_close_1s"])
+    stats["max_uncovered_ms"] = int(round(longest_uncovered))
+    return uncovered, reversed_any, stats
 
 
 def test_random_sequences_fast_subset(tmp_path):
     uncovered = reversed_ = 0
+    totals = Counter()
+    max_orders = 0
+    longest_close = 0
     for seed in range(32):
-        u, r = _random_sequence(seed, tmp_path)
+        u, r, stats = _random_sequence(seed, tmp_path)
         uncovered += int(u)
         reversed_ += int(r)
+        max_orders = max(max_orders, int(stats.get("max_stop_1s", 0)))
+        longest_close = max(longest_close, int(stats.get("max_close_1s", 0)))
+        for key, value in stats.items():
+            if key not in ("max_orders_1s", "max_stop_1s", "max_close_1s", "max_uncovered_ms"):
+                totals[key] += int(value)
     assert uncovered == 0
     assert reversed_ == 0
+    for key in (
+        "UNCOVERED_END", "ORPHAN_ORDER", "STUCK_PENDING", "STUCK_STATE_FLAT",
+        "LEDGER_QTY", "LEDGER_FEE", "LEDGER_OPEN_ROW",
+        "two_market_closes_live", "double_close", "REVERSED",
+    ):
+        assert totals.get(key, 0) == 0, (key, totals)
 
 
 @pytest.mark.skipif(
@@ -661,10 +818,41 @@ def test_random_sequences_fast_subset(tmp_path):
 )
 def test_random_sequences_3000_once(tmp_path):
     uncovered = reversed_ = 0
+    totals = Counter()
+    max_orders = 0
+    longest = 0
+    longest_close = 0
+    exceptions = 0
     for seed in range(3000):
-        u, r = _random_sequence(seed, tmp_path)
+        try:
+            u, r, stats = _random_sequence(seed, tmp_path)
+        except Exception as exc:  # counted for the acceptance sweep report
+            exceptions += 1
+            totals[f"EXC:{type(exc).__name__}"] += 1
+            continue
         uncovered += int(u)
         reversed_ += int(r)
-    print("T5I_RANDOM_3000", {"uncovered": uncovered, "reversed": reversed_})
+        longest = max(longest, int(stats.get("max_uncovered_ms", 0)))
+        max_orders = max(max_orders, int(stats.get("max_stop_1s", 0)))
+        longest_close = max(longest_close, int(stats.get("max_close_1s", 0)))
+        for key, value in stats.items():
+            if key not in ("max_orders_1s", "max_stop_1s", "max_close_1s", "max_uncovered_ms"):
+                totals[key] += int(value)
+    print("T5I_RANDOM_3000", {
+        "uncovered": uncovered,
+        "reversed": reversed_,
+        "exceptions": exceptions,
+        "longest_uncovered_ms": longest,
+        "max_stop_1s": max_orders,
+        "max_close_1s": longest_close,
+        "totals": dict(totals),
+    })
+    assert exceptions == 0
     assert uncovered == 0
     assert reversed_ == 0
+    for key in (
+        "UNCOVERED_END", "ORPHAN_ORDER", "STUCK_PENDING", "STUCK_STATE_FLAT",
+        "LEDGER_QTY", "LEDGER_FEE", "LEDGER_OPEN_ROW",
+        "two_market_closes_live", "double_close", "REVERSED",
+    ):
+        assert totals.get(key, 0) == 0, (key, totals)
