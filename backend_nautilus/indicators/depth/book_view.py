@@ -22,10 +22,32 @@ MAX_BOOK_VIEW_LEVELS = 100_000
 MIN_BOOK_VIEW_LEVELS = 1
 SELECTION = "nearest_touch"
 
-# Intrabar live storage must be deeper than the view so levels that were
-# outside the view but inside the stored book remain available when price
-# moves toward them (they only return on a diff if they were discarded).
+# Intrabar live storage with raw-L2 actors only must be deeper than the view
+# so levels that were outside the view but inside the stored book remain
+# available when price moves toward them.  Bucketed actors need a different
+# bound: a price band covering the recorder's top-20 $100 buckets per side plus
+# a $500 margin for price moves (20 * $100 + $500 = $2,500 per side, about
+# 25,000 tick levels/side at a $0.1 tick).  Memory is bounded by price range,
+# never by a level count or by the raw view size.
 LIVE_STORED_BOOK_MULTIPLIER = 4
+DEPTH_BUCKET_SIZE_USD = 100.0
+DEPTH_BUCKET_COUNT_PER_SIDE = 20
+BUCKETED_STORAGE_MARGIN_USD = 500.0
+BUCKETED_STORAGE_BAND_USD = (
+    DEPTH_BUCKET_SIZE_USD * DEPTH_BUCKET_COUNT_PER_SIDE
+    + BUCKETED_STORAGE_MARGIN_USD
+)
+# Bucketed keys depend on the book having filled the recorder's top-20 $100
+# buckets per side, not just the top-of-book.  Recorded diffs after a 1,000-
+# level REST seed reached ~52% of the full-book top-20 quantity at 1 min,
+# ~92% at 5 min and ~95% at 15 min; use the 5 min knee (+ both sides showing
+# 20 non-empty buckets) as the release criterion.  See docs/NAUTILUS_RAW_DEPTH_REPLAY.md.
+BUCKETED_WARMUP_MIN_SECONDS = 300.0
+BUCKETED_WARMUP_REQUIRED_BUCKETS = DEPTH_BUCKET_COUNT_PER_SIDE
+# Bucketed keys that do not depend on depth coverage (exempt from the
+# bucketed warm-up gate).  dom_mid_price is the recorded mark price; the
+# unrecoverable touch keys are always None from BucketedDepthSnapshot.
+BUCKETED_DEPTH_INDEPENDENT_KEYS = frozenset({"dom_mid_price"})
 
 
 def validate_book_view_levels(levels: Any) -> int:
@@ -49,9 +71,70 @@ def validate_book_view_levels(levels: Any) -> int:
 
 
 def live_stored_book_limit(levels: int) -> int:
-    """Bounded stored-book depth for an intrabar live view."""
+    """Raw-only intrabar live stored-book level count bound."""
     validated = validate_book_view_levels(levels)
     return validated * LIVE_STORED_BOOK_MULTIPLIER
+
+
+def live_stored_book_policy(
+    levels: Any,
+    *,
+    bar_close: bool = False,
+    has_raw_actors: bool = False,
+    has_bucketed_actors: bool = False,
+) -> dict[str, Any]:
+    """Pure storage policy for the four live session kinds.
+
+    * bar_close: unbounded (matches e25f022c) regardless of actors.
+    * any bucketed actor: price band ``20 * $100 + $500`` per side, bounded by
+      price range not level count; independent of the raw view size N.
+    * raw actors only: the existing ``4 * N`` level-count bound.
+    * no depth actors: unbounded.
+    """
+    validated = validate_book_view_levels(levels)
+    if bar_close:
+        return {
+            "mode": "unbounded",
+            "levels_per_side": validated,
+            "max_levels_per_side": None,
+            "price_band_per_side_usd": None,
+            "bucket_size_usd": None,
+            "bucket_count_per_side": None,
+            "margin_usd": None,
+            "band_usd": None,
+        }
+    if has_bucketed_actors:
+        return {
+            "mode": "bucketed_price_band",
+            "levels_per_side": validated,
+            "max_levels_per_side": None,
+            "price_band_per_side_usd": BUCKETED_STORAGE_BAND_USD,
+            "bucket_size_usd": DEPTH_BUCKET_SIZE_USD,
+            "bucket_count_per_side": DEPTH_BUCKET_COUNT_PER_SIDE,
+            "margin_usd": BUCKETED_STORAGE_MARGIN_USD,
+            "band_usd": BUCKETED_STORAGE_BAND_USD,
+        }
+    if has_raw_actors:
+        return {
+            "mode": "raw_level_limit",
+            "levels_per_side": validated,
+            "max_levels_per_side": validated * LIVE_STORED_BOOK_MULTIPLIER,
+            "price_band_per_side_usd": None,
+            "bucket_size_usd": None,
+            "bucket_count_per_side": None,
+            "margin_usd": None,
+            "band_usd": None,
+        }
+    return {
+        "mode": "unbounded",
+        "levels_per_side": validated,
+        "max_levels_per_side": None,
+        "price_band_per_side_usd": None,
+        "bucket_size_usd": None,
+        "bucket_count_per_side": None,
+        "margin_usd": None,
+        "band_usd": None,
+    }
 
 
 def book_view_declaration(levels: int) -> dict[str, int | str]:
@@ -170,7 +253,22 @@ def live_book_view_status(
     stored_limit = _stat(
         stats, "max_levels_per_side", default=live_stored_book_limit(validated),
     )
-    out["stored_book_limit_per_side"] = int(stored_limit)
+    out["stored_book_limit_per_side"] = (
+        None if stored_limit is None else int(stored_limit)
+    )
+    price_band = _stat(stats, "price_band_per_side_usd", default=None)
+    out["price_band_per_side_usd"] = (
+        None if price_band is None else float(price_band)
+    )
+    storage_mode = _stat(stats, "storage_mode", default=None)
+    if storage_mode is None:
+        if price_band is not None:
+            storage_mode = "bucketed_price_band"
+        elif stored_limit is None:
+            storage_mode = "unbounded"
+        else:
+            storage_mode = "raw_level_limit"
+    out["storage_mode"] = storage_mode
     if not isinstance(stats, dict):
         out["may_differ_from_replay"] = None
         out["difference_sources"] = []
@@ -189,7 +287,7 @@ def live_book_view_status(
         sources.append("seed_bounded_unchanged_levels")
     if pruned:
         sources.append("stored_limit_pruned")
-    if int(stored_limit) < validated:
+    if stored_limit is not None and int(stored_limit) < validated:
         sources.append("stored_limit_below_view")
     out.update({
         "seed_limit_per_side": seed_limit,

@@ -369,6 +369,11 @@ class _FakeStrategy:
     def hold_live_depth_keys(self):
         self.held = True
 
+    def live_depth_watched_keys_by_strategy(self):
+        # This fake only watches a raw-L2 key (S16 bucketed warm-up does not
+        # apply); the session still delivers both raw and bucketed products.
+        return {"": frozenset({"layering_signal"})}
+
 
 def test_session_delivers_raw_actors_then_bucketed_actors_then_strategy():
     from backend_nautilus.live.live_depth import LiveDepthSession

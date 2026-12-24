@@ -1051,9 +1051,16 @@ Replay and live) are used by both lanes. The view is declared in
 `metrics.json` as `raw_l2_book_view` (`levels_per_side`, `default_levels`,
 `selection: nearest_touch`), and in the live session snapshot `depth_feed.book_view`.
 `bar_close` Replay keeps its existing feed; existing `--l2-depth-profile
-live-like` behavior and labels are unchanged. See
+live-like` behavior and labels are unchanged. Live storage follows the session:
+raw-only intrabar keeps `4 * N` levels/side; any bucketed actor keeps the
+`$2,500`/side price band (`20 * $100` buckets + `$500` margin, bounded by price
+not level count); `bar_close` stays unbounded. Bucketed depth keys stay blocked
+for entries (`bucketed_warming_up`, progress in `bucketed_warmup`) until both
+sides show 20 non-empty buckets and 300 s since seed/reseed; `dom_mid_price` is
+exempt and raw-only strategies are not blocked. See
 [raw-L2 Replay](NAUTILUS_RAW_DEPTH_REPLAY.md#shared-intrabar-book-view-raw-l2)
-for actor thresholds, live storage/seed limits and measured cost.
+for actor thresholds, coverage criterion, live storage/seed limits, cost and
+parity measurements.
 They are not Campaign inputs: Campaign action bodies and CLI parsers reject
 unknown controls (the sensitivity wrapper forwards extra arguments to the
 robustness CLI, which rejects these flags). Generator's strict LLM and
@@ -2426,11 +2433,19 @@ a fresh quote/trade event.
 Gaps/no_data/reseed, disconnect, REST failure, 15 s stale stream and missing or
 stale mark price hold/clear the affected depth keys to `None`, block entries,
 keep open-position protection/exits, and recover on a valid book (pre-gap
-values remembered; cleared values never compare as a change). The `depth_feed`
+values remembered; cleared values never compare as a change). After a seed or
+reseed, depth-dependent bucketed keys also wait for coverage (`state` and
+`entry_block_reason`: `bucketed_warming_up`; progress in `bucketed_warmup` and
+`bucketed_warmup_progress`) until both sides show 20 non-empty `$100` buckets
+and 300 s of exchange time elapsed (recorded diffs: ~92% of full-book bucket
+quantity at 5 min); `dom_mid_price` is exempt, raw-only strategies are not
+blocked and exits keep working, and a reseed replaces the old book like the
+Data recorder. The `depth_feed`
 status is honest: whenever a key required by the strategy is held or `None`, or
 an entry is blocked by depth, `state` is not `ok` and `entry_block_reason` names
-it (for example `mark_price_missing`, `mark_price_stale`); one WARNING names a
-required feed that has not delivered after 15 s and is not repeated each minute.
+it (for example `mark_price_missing`, `mark_price_stale`,
+`bucketed_warming_up`); one WARNING names
+a required feed that has not delivered after 15 s and is not repeated each minute.
 A bounded newest-book dispatcher retains at most one pending payload, skips
 superseded snapshots (counted in `depth_feed.skipped_total`), holds depth
 decisions when lag exceeds the stated limit or the book is superseded, and

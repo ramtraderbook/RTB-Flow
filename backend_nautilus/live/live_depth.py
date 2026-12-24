@@ -28,6 +28,9 @@ from backend_nautilus.data.depth_data import (
     depth_publication_checkpoint,
 )
 from backend_nautilus.indicators.depth.book_view import (
+    BUCKETED_DEPTH_INDEPENDENT_KEYS,
+    BUCKETED_WARMUP_MIN_SECONDS,
+    BUCKETED_WARMUP_REQUIRED_BUCKETS,
     DEFAULT_BOOK_VIEW_LEVELS,
     apply_book_view,
     live_book_view_status,
@@ -216,6 +219,41 @@ def _as_positive_book(prices: Any, qtys: Any) -> dict[float, float]:
     return book
 
 
+def _bucket_qty_sums(
+    prices: Any, qtys: Any, floor: Any, inf: float,
+) -> dict[float, float]:
+    out: dict[float, float] = {}
+    get = out.get
+    try:
+        for price, qty in zip(prices, qtys):
+            if 0.0 < price < inf and 0.0 < qty < inf:
+                key = floor(price / 100.0) * 100.0
+                prev = get(key)
+                out[key] = qty if prev is None else prev + qty
+            elif price is not None and qty is not None:
+                pf = float(price)
+                qf = float(qty)
+                if 0.0 < pf < inf and 0.0 < qf < inf:
+                    key = floor(pf / 100.0) * 100.0
+                    prev = get(key)
+                    out[key] = qf if prev is None else prev + qf
+    except TypeError:
+        # Non-numeric comparable inputs (e.g. numeric strings/Decimals):
+        # fall back to the conversion path over the whole side.
+        out = {}
+        get = out.get
+        for price, qty in zip(prices, qtys):
+            if price is None or qty is None:
+                continue
+            pf = float(price)
+            qf = float(qty)
+            if 0.0 < pf < inf and 0.0 < qf < inf:
+                key = floor(pf / 100.0) * 100.0
+                prev = get(key)
+                out[key] = qf if prev is None else prev + qf
+    return out
+
+
 def bucket_live_book(
     raw: RawL2Snapshot, mark_price: float, instrument_id: Any,
 ) -> BucketedDepthSnapshot:
@@ -223,31 +261,26 @@ def bucket_live_book(
 
     Matches ``DOMProcessor._build_levels`` + ``DepthHFRecorder._capture_snapshot``:
     all raw levels are bucketed by ``floor(price / 100) * 100`` (both sides
-    share buckets), buckets are sorted descending, then the recorder keeps up to
-    20 bid buckets with bid_qty > 0 (descending) and 20 ask buckets with
-    ask_qty > 0 (ascending), without padding or phantom buckets.
+    share bucket prices, additive qty per bucket), buckets are sorted
+    descending for bids/ascending for asks, then the recorder keeps up to 20 bid
+    buckets with bid_qty > 0 (descending) and 20 ask buckets with ask_qty > 0
+    (ascending), without padding or phantom buckets.
+
+    Single-pass grouping directly into per-side bucket sums (no intermediate
+    per-price dict or combined two-pass copy): with 25,000 levels/side stored
+    this stays well under the 20 ms owner-loop budget per once-per-second
+    bucketed snapshot and is parity-identical to the full-sort reference.
     """
-    bids = _as_positive_book(raw.bid_prices, raw.bid_qtys)
-    asks = _as_positive_book(raw.ask_prices, raw.ask_qtys)
-    grouped: dict[float, dict[str, float]] = {}
-    for price, qty in bids.items():
-        key = math.floor(price / 100.0) * 100.0
-        entry = grouped.setdefault(key, {"bid_qty": 0.0, "ask_qty": 0.0})
-        entry["bid_qty"] += qty
-    for price, qty in asks.items():
-        key = math.floor(price / 100.0) * 100.0
-        entry = grouped.setdefault(key, {"bid_qty": 0.0, "ask_qty": 0.0})
-        entry["ask_qty"] += qty
-    levels = [
-        {"price": key, "bid_qty": value["bid_qty"], "ask_qty": value["ask_qty"]}
-        for key, value in sorted(grouped.items(), reverse=True)
-    ]
+    floor = math.floor
+    inf = math.inf
+    bid_buckets = _bucket_qty_sums(raw.bid_prices, raw.bid_qtys, floor, inf)
+    ask_buckets = _bucket_qty_sums(raw.ask_prices, raw.ask_qtys, floor, inf)
     bid_levels = sorted(
-        [(lvl["price"], lvl["bid_qty"]) for lvl in levels if lvl["bid_qty"] > 0.0],
+        ((key, value) for key, value in bid_buckets.items() if value > 0.0),
         key=lambda item: item[0], reverse=True,
     )[:20]
     ask_levels = sorted(
-        [(lvl["price"], lvl["ask_qty"]) for lvl in levels if lvl["ask_qty"] > 0.0],
+        ((key, value) for key, value in ask_buckets.items() if value > 0.0),
         key=lambda item: item[0],
     )[:20]
     mark = float(mark_price) if mark_price is not None else 0.0
@@ -255,10 +288,10 @@ def bucket_live_book(
         mark = 0.0
     return BucketedDepthSnapshot(
         instrument_id=instrument_id,
-        bid_prices=[p for p, _ in bid_levels],
-        bid_qtys=[q for _, q in bid_levels],
-        ask_prices=[p for p, _ in ask_levels],
-        ask_qtys=[q for _, q in ask_levels],
+        bid_prices=[float(p) for p, _ in bid_levels],
+        bid_qtys=[float(q) for _, q in bid_levels],
+        ask_prices=[float(p) for p, _ in ask_levels],
+        ask_qtys=[float(q) for _, q in ask_levels],
         mark_price=mark,
         ts_event=raw.ts_event,
         ts_init=raw.ts_event,
@@ -312,6 +345,10 @@ class LiveDepthSession:
         self._held_keys: list[str] = []
         self._logged_lagging = False
         self._next_skip_log = 10
+        self._bucketed_warmup_start_ts_ms: int | None = None
+        self._bucketed_warmup_bid_buckets = 0
+        self._bucketed_warmup_ask_buckets = 0
+        self._bucketed_warmup_complete = False
         if strategy is not None:
             try:
                 cfg = getattr(strategy, "_config", None)
@@ -409,6 +446,109 @@ class LiveDepthSession:
             keys.update(ACTOR_KEYS.get(name, ()))
         return keys
 
+    def _bucketed_depth_keys(self) -> set[str]:
+        return self._bucketed_keys() - BUCKETED_DEPTH_INDEPENDENT_KEYS
+
+    def _strategy_needs_bucketed_warmup(
+        self, strategy_name: str | None = None,
+    ) -> bool:
+        depth_keys = self._bucketed_depth_keys()
+        if not depth_keys:
+            return False
+        watched = self._watched_keys_by_strategy()
+        required = self._required_keys_by_strategy()
+        if strategy_name is not None:
+            keys = watched.get(strategy_name, frozenset()) | required.get(
+                strategy_name, frozenset(),
+            )
+            return bool(keys & depth_keys)
+        names = set(watched) | set(required)
+        if names:
+            for name in names:
+                keys = watched.get(name, frozenset()) | required.get(
+                    name, frozenset(),
+                )
+                if keys & depth_keys:
+                    return True
+            return False
+        return bool(self.bucketed_actors)
+
+    def _reset_bucketed_warmup(self) -> None:
+        self._bucketed_warmup_start_ts_ms = None
+        self._bucketed_warmup_bid_buckets = 0
+        self._bucketed_warmup_ask_buckets = 0
+        self._bucketed_warmup_complete = False
+
+    def _bucketed_warmup_progress_at(
+        self, now_ms: float | None,
+    ) -> dict[str, Any]:
+        required_ms = max(1, int(BUCKETED_WARMUP_MIN_SECONDS * 1000))
+        required_buckets = int(BUCKETED_WARMUP_REQUIRED_BUCKETS)
+        start = self._bucketed_warmup_start_ts_ms
+        bid_buckets = int(self._bucketed_warmup_bid_buckets)
+        ask_buckets = int(self._bucketed_warmup_ask_buckets)
+        now_value: float | None
+        if now_ms is not None:
+            try:
+                now_value = float(now_ms)
+            except (TypeError, ValueError):
+                now_value = None
+        else:
+            now_value = None
+        if now_value is None and self._last_snapshot_ts_ms is not None:
+            now_value = float(self._last_snapshot_ts_ms)
+        if start is not None and now_value is not None:
+            elapsed_ms = max(0, int(now_value - float(start)))
+        else:
+            elapsed_ms = 0
+        bucket_fraction = min(
+            1.0,
+            bid_buckets / required_buckets if required_buckets else 1.0,
+            ask_buckets / required_buckets if required_buckets else 1.0,
+        )
+        time_fraction = (
+            min(1.0, elapsed_ms / required_ms)
+            if start is not None and now_value is not None else 0.0
+        )
+        covered = bool(
+            self._bucketed_warmup_complete
+            or (
+                start is not None
+                and elapsed_ms >= required_ms
+                and bid_buckets >= required_buckets
+                and ask_buckets >= required_buckets
+            )
+        )
+        if covered:
+            self._bucketed_warmup_complete = True
+        progress = 1.0 if covered else min(bucket_fraction, time_fraction)
+        remaining_ms = (
+            max(0, required_ms - elapsed_ms) if start is not None else required_ms
+        )
+        return {
+            "active": bool(self.bucketed_actors) and not covered,
+            "covered": covered,
+            "progress": progress,
+            "required_seconds": BUCKETED_WARMUP_MIN_SECONDS,
+            "required_ms": required_ms,
+            "elapsed_ms": elapsed_ms,
+            "remaining_ms": remaining_ms,
+            "bid_buckets": bid_buckets,
+            "ask_buckets": ask_buckets,
+            "required_buckets": required_buckets,
+            "started_ts_ms": start,
+        }
+
+    def _bucketed_warmup_block_reason(
+        self, now_ms: float | None, strategy_name: str | None = None,
+    ) -> str | None:
+        if not self._strategy_needs_bucketed_warmup(strategy_name):
+            return None
+        warmup = self._bucketed_warmup_progress_at(now_ms)
+        if warmup["covered"]:
+            return None
+        return "bucketed_warming_up"
+
     def _watched_keys_by_strategy(self) -> dict[str, frozenset[str]]:
         strategy = self.strategy
         getter = getattr(strategy, "live_depth_watched_keys_by_strategy", None)
@@ -493,6 +633,9 @@ class LiveDepthSession:
             wkeys = watched.get(name, frozenset())
             if mark_state != "ok" and self._strategy_reads_bucketed(name):
                 return f"mark_price_{mark_state}"
+            warmup_reason = self._bucketed_warmup_block_reason(now_ms, name)
+            if warmup_reason is not None:
+                return warmup_reason
             if held & wkeys:
                 return "depth_hold"
             for key in sorted(required.get(name, frozenset())):
@@ -502,6 +645,10 @@ class LiveDepthSession:
                     return f"{key}_missing"
         if not names and bucketed and self._any_strategy_reads_bucketed() and mark_state != "ok":
             return f"mark_price_{mark_state}"
+        if not names:
+            warmup_reason = self._bucketed_warmup_block_reason(now_ms, None)
+            if warmup_reason is not None:
+                return warmup_reason
         return None
 
     def _required_feed_names(self) -> tuple[str, ...]:
@@ -565,6 +712,7 @@ class LiveDepthSession:
                 self._invalid = True
                 self._state = kind
                 self._recovery_checkpoint = depth_publication_checkpoint(self.registry)
+                self._reset_bucketed_warmup()
                 self._clear_actor_keys()
                 self._strategy_hold()
             elif kind == "connected":
@@ -655,6 +803,7 @@ class LiveDepthSession:
                 self._last_second = None
                 self._mark_block_reason = None
                 self._recovery_checkpoint = depth_publication_checkpoint(self.registry)
+                self._reset_bucketed_warmup()
             self._strategy_hold()
             for actor in self.raw_actors.values():
                 actor.on_data(view_snapshot)
@@ -682,6 +831,11 @@ class LiveDepthSession:
             self._mark_block_reason = mark_reason if mark_blocked else None
             self._feed_state = "connected"
             self._last_flag = None
+            if (
+                self.bucketed_actors
+                and self._bucketed_warmup_start_ts_ms is None
+            ):
+                self._bucketed_warmup_start_ts_ms = ts_ms
         bucketed = None
         for actor in self.raw_actors.values():
             actor.on_data(view_snapshot)
@@ -696,6 +850,9 @@ class LiveDepthSession:
             with self._lock:
                 self._bucketed_snapshots += 1
                 self._last_second = second
+                self._bucketed_warmup_bid_buckets = len(bucketed.bid_prices)
+                self._bucketed_warmup_ask_buckets = len(bucketed.ask_prices)
+                self._bucketed_warmup_progress_at(ts_ms)
         else:
             with self._lock:
                 self._last_second = self._last_second if self._last_second is not None else second
@@ -851,6 +1008,9 @@ class LiveDepthSession:
                     feed_stats = provider()
                 except Exception:
                     feed_stats = None
+            warmup = self._bucketed_warmup_progress_at(now_ms)
+            out["bucketed_warmup"] = warmup
+            out["bucketed_warmup_progress"] = warmup["progress"]
             out["book_view"] = live_book_view_status(
                 self._book_view_levels, feed_stats,
             )

@@ -5618,10 +5618,10 @@ def main() -> None:
     )
     _raw_l2_view_levels = None
     _raw_l2_stored_limit = None
+    _raw_l2_price_band = None
     if _intrabar_raw_depth_actor_names:
         from backend_nautilus.indicators.depth.book_view import (
             DEFAULT_BOOK_VIEW_LEVELS,
-            live_stored_book_limit,
             validate_book_view_levels,
         )
 
@@ -5634,7 +5634,6 @@ def main() -> None:
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             sys.exit(2)
-        _raw_l2_stored_limit = live_stored_book_limit(_raw_l2_view_levels)
     elif getattr(args, "depth_levels", None) is not None:
         print(
             "ERROR: --l2-depth-levels requires an intrabar paper/testnet "
@@ -5642,6 +5641,24 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(2)
+    if _intrabar_depth_actor_names:
+        from backend_nautilus.indicators.depth.book_view import (
+            DEFAULT_BOOK_VIEW_LEVELS,
+            live_stored_book_policy,
+        )
+
+        _raw_l2_storage_policy = live_stored_book_policy(
+            _raw_l2_view_levels
+            if _raw_l2_view_levels is not None else DEFAULT_BOOK_VIEW_LEVELS,
+            bar_close=False,
+            has_raw_actors=bool(_intrabar_raw_depth_actor_names),
+            has_bucketed_actors=(
+                len(_intrabar_raw_depth_actor_names)
+                < len(_intrabar_depth_actor_names)
+            ),
+        )
+        _raw_l2_stored_limit = _raw_l2_storage_policy["max_levels_per_side"]
+        _raw_l2_price_band = _raw_l2_storage_policy["price_band_per_side_usd"]
     _reject_intrabar_evaluation_live(
         loaded_strategy, mainnet=getattr(args, "mainnet_exec", False),
     )
@@ -6664,6 +6681,7 @@ def main() -> None:
                     testnet=args.testnet,
                     on_status=_l2_on_feed_state if _live_depth_session is not None else None,
                     max_levels_per_side=_raw_l2_stored_limit,
+                    price_band_per_side_usd=_raw_l2_price_band,
                 )
                 _l2_feed_holder["feed"] = feed
                 if _live_depth_session is not None:

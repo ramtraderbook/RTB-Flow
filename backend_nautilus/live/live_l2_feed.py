@@ -58,6 +58,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import threading
 import time
@@ -156,6 +157,7 @@ class LiveL2BookReconstructor:
     def __init__(
         self, instrument_id: Any, *,
         max_levels_per_side: int | None = None,
+        price_band_per_side_usd: float | None = None,
     ) -> None:
         if max_levels_per_side is not None and (
             type(max_levels_per_side) is not int
@@ -163,8 +165,23 @@ class LiveL2BookReconstructor:
             or max_levels_per_side <= 0
         ):
             raise ValueError("max_levels_per_side must be a positive integer or None")
+        if price_band_per_side_usd is not None:
+            try:
+                band = float(price_band_per_side_usd)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "price_band_per_side_usd must be a positive finite number or None"
+                ) from exc
+            if isinstance(price_band_per_side_usd, bool) or not (
+                math.isfinite(band) and band > 0.0
+            ):
+                raise ValueError(
+                    "price_band_per_side_usd must be a positive finite number or None"
+                )
+            price_band_per_side_usd = band
         self._instrument_id = instrument_id
         self._max_levels_per_side = max_levels_per_side
+        self._price_band_per_side_usd = price_band_per_side_usd
         self._has_emitted = False
         self._pending_reseed = False
         self._bids: dict[float, float] = {}
@@ -184,6 +201,30 @@ class LiveL2BookReconstructor:
         self._pruned_ever = False
 
     def _prune_book(self) -> None:
+        band = self._price_band_per_side_usd
+        if band is not None:
+            # Price-band retention: keep every level within the recorder's
+            # top-20 $100 buckets range plus the configured margin around the
+            # current touch.  Bounded memory by price range, not level count.
+            if self._bids:
+                best_bid = max(self._bids)
+                cutoff_bid = best_bid - band
+                if min(self._bids) < cutoff_bid:
+                    self._bids = {
+                        price: qty for price, qty in self._bids.items()
+                        if price >= cutoff_bid
+                    }
+                    self._pruned_ever = True
+            if self._asks:
+                best_ask = min(self._asks)
+                cutoff_ask = best_ask + band
+                if max(self._asks) > cutoff_ask:
+                    self._asks = {
+                        price: qty for price, qty in self._asks.items()
+                        if price <= cutoff_ask
+                    }
+                    self._pruned_ever = True
+            return
         limit = self._max_levels_per_side
         if limit is None:
             return
@@ -198,8 +239,16 @@ class LiveL2BookReconstructor:
 
     def book_stats(self) -> dict[str, Any]:
         """Expose stored depth and seed coverage for the live status."""
+        if self._price_band_per_side_usd is not None:
+            storage_mode = "bucketed_price_band"
+        elif self._max_levels_per_side is None:
+            storage_mode = "unbounded"
+        else:
+            storage_mode = "raw_level_limit"
         return {
             "max_levels_per_side": self._max_levels_per_side,
+            "price_band_per_side_usd": self._price_band_per_side_usd,
+            "storage_mode": storage_mode,
             "seed_limit_per_side": SEED_LEVELS_PER_SIDE,
             "seed_bid_levels": self._seed_bid_levels,
             "seed_ask_levels": self._seed_ask_levels,
@@ -421,6 +470,7 @@ class LiveL2FeedThread(threading.Thread):
         public_ws_base: str | None = None,
         market_ws_base: str | None = None,
         max_levels_per_side: int | None = None,
+        price_band_per_side_usd: float | None = None,
     ) -> None:
         super().__init__(daemon=True, name="LiveL2Feed")
         self._instrument_id = instrument_id
@@ -441,6 +491,7 @@ class LiveL2FeedThread(threading.Thread):
         self._reconstructor = LiveL2BookReconstructor(
             instrument_id,
             max_levels_per_side=max_levels_per_side,
+            price_band_per_side_usd=price_band_per_side_usd,
         )
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.l2_feed")

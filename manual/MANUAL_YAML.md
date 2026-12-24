@@ -355,11 +355,23 @@ required_conditions:
     niveles más cercanos al touch por lado (default 500; opción
     `--l2-depth-levels N`, 1–100000, mismo nombre en Replay y live; declarada en
     `metrics.json` como `raw_l2_book_view` y en el snapshot live bajo
-    `depth_feed.book_view`). El libro almacenado en live es más profundo y
-    acotado (`4 * N` por lado); el seed REST trae hasta 1000 niveles por lado,
-    así que `book_view.may_differ_from_replay` declara cuándo niveles sin
-    cambios fuera del seed/almacenamiento pueden hacer que la vista live difiera
-    de Replay. `bar_close` conserva su feed anterior. La
+    `depth_feed.book_view`). El libro almacenado en live sigue lo que la sesión
+    necesita: solo actores raw en intrabar mantiene `4 * N` niveles por lado;
+    cualquier actor bucketed (solo o con raw) mantiene una banda de precio de
+    `$2,500` por lado (`20 * $100` buckets + margen de `$500`, acotada por
+    precio y no por cantidad de niveles, independiente de N); `bar_close`
+    queda sin acotar. El seed REST trae hasta 1000 niveles por lado, así que las
+    claves bucketed de profundidad quedan bloqueadas para entradas
+    (`state: bucketed_warming_up`, `entry_block_reason: bucketed_warming_up`,
+    progreso en `bucketed_warmup` y `bucketed_warmup_progress`) hasta tener 20
+    buckets no vacíos por lado y 300 s de tiempo de exchange desde el seed o
+    reseed (~92% de la cantidad de buckets del libro completo a los 5 min).
+    `dom_mid_price` queda exento (solo mark price), las estrategias solo-raw no
+    se bloquean y una posición abierta conserva sus salidas; un reseed
+    reemplaza el libro anterior como el recorder de Data.
+    `book_view.may_differ_from_replay` declara cuándo niveles sin cambios fuera
+    del seed pueden hacer que la vista live difiera de Replay. `bar_close`
+    conserva su feed anterior. La
     comparación corre solo después de que todos los actores depth procesaron el
     mismo snapshot (Nautilus inicia actores antes que estrategias; fijado por un
     test con `BacktestEngine` real). `now_ms` es el `ts_event` del snapshot y el

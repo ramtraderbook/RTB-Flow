@@ -496,10 +496,19 @@ live (the real quote stream still decides venue book freshness per T5b).
 In intrabar modes raw-L2 actors and the strategy receive the same bounded
 nearest-touch book view used by Replay (default 500 levels per side;
 `--l2-depth-levels N`; declared in `depth_feed.book_view` and in the session
-snapshot's `raw_l2_book_view`), while the live stored book is bounded deeper
-(`4 * N` per side). The REST seed is limited to 1000 levels/side, so
-`book_view.may_differ_from_replay` reports when unchanged levels outside the
-seed/storage can make the live view differ from Replay. See
+snapshot's `raw_l2_book_view`). Live storage follows the session: raw-only
+intrabar keeps `4 * N` levels/side, while any bucketed actor (only or with raw)
+keeps a `$2,500`/side price band (`20 * $100` buckets + `$500` margin, bounded
+by price not level count, independent of N); `bar_close` stays unbounded. The
+REST seed is limited to 1000 levels/side, so bucketed depth keys stay blocked
+for entries (`state: bucketed_warming_up`, `entry_block_reason:
+bucketed_warming_up`, progress in `bucketed_warmup`/`bucketed_warmup_progress`)
+until both sides show 20 non-empty buckets and 300 s of exchange time since the
+seed/reseed (~92% of full-book bucket quantity at 5 min). `dom_mid_price` is
+exempt (mark price only), raw-only strategies are never blocked and open
+positions keep exits; reseed replaces the old book like the Data recorder.
+`book_view.may_differ_from_replay` still reports unchanged levels outside the
+REST seed. See
 `docs/NAUTILUS_RAW_DEPTH_REPLAY.md#shared-intrabar-book-view-raw-l2`.
 `depth_feed.state` is not `ok` whenever a required key is held/`None` or an
 entry is blocked by depth, with `entry_block_reason` naming it (for example

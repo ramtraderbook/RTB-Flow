@@ -96,8 +96,8 @@ raw-L2 actor sees the snapshot, with one shared default `N = 500` per side
 `--l2-depth-profile live-like` keeps the historical Replay behavior.
 
 Choosing 500 (2026-12-20, streamed from the first checkpoint; 11,765 100 ms
-diffs = 20 minutes; live seed = top 1,000/side, storage = `4 * N`/side,
-reference = full recorded book):
+diffs = 20 minutes; live seed = top 1,000/side, storage = `4 * N`/side
+(raw-only; historical measurement), reference = full recorded book):
 
 | N | range at touch (t=0, bid/ask) | missing at 0 / 5 / 20 min | samples differing | avg missing when differing | max missing (at -$136 move) |
 |---|---|---|---|---|---|
@@ -131,15 +131,70 @@ for any strategy that needs more spatial range; the option is unchanged.
 
 Replay projects the full loaded book and declares the view in `metrics.json`
 as `raw_l2_book_view` (`levels_per_side`, `default_levels`, `selection:
-nearest_touch`). Live keeps a deeper stored book bounded to `4 * N` levels per
-side (`live_stored_book_limit`; 2000 at the default) so levels that were
-outside the view but inside storage remain available after price moves; it
-projects the view before raw actors and declares both the view and seed/book
-coverage in the session snapshot under `depth_feed.book_view`
-(`levels_per_side`, `default_levels`, `selection`, `stored_book_limit_per_side`,
+nearest_touch`). Live projects the view before raw actors and declares both the
+view and seed/book coverage in the session snapshot under
+`depth_feed.book_view` (`levels_per_side`, `default_levels`, `selection`,
+`storage_mode`, `stored_book_limit_per_side`, `price_band_per_side_usd`,
 `seed_limit_per_side`, `seed_levels_bid`, `seed_levels_ask`,
 `seed_may_be_truncated`, `stored_levels_bid`, `stored_levels_ask`,
 `pruned_ever`, `may_differ_from_replay`, `difference_sources`).
+
+### Bucketed storage and warm-up coverage (S16)
+
+Storage follows what the session needs, never the raw view size N. The pure
+choice is `book_view.live_stored_book_policy()`:
+
+| Session kind | Storage | Bound |
+|---|---|---|
+| raw-L2 actors only, intrabar | top `4 * N` levels/side (`live_stored_book_limit`) | level count, unchanged |
+| any bucketed actor (only or with raw) | price band `$2,500`/side (`20 * $100` buckets + `$500` move margin) | price range, independent of N |
+| `bar_close` | unbounded (as at `e25f022c`) | none |
+
+The band (`BUCKETED_STORAGE_BAND_USD`) keeps every level inside the recorder's
+20 non-empty `$100` buckets per side plus a `$500` margin for price moves; at a
+`$0.1` tick that is about 25,000 levels/side, bounded by price band rather than
+by a level count or the raw view. `status()` handles a `None` level bound
+without raising. `book_view.storage_mode`, `price_band_per_side_usd` and the
+nullable `stored_book_limit_per_side` expose which policy is active.
+
+**Coverage / warm-up:** after the initial REST seed (1,000 levels/side) or any
+reseed/disconnect, the book needs diffs to fill the 20 `$100` buckets per side.
+Recorded diffs on 2026-12-22 after a 1,000-level seed measured the top-20
+bucket quantity relative to the full book at ~52% after 1 min, ~92% after 5 min
+and ~95% after 15 min. Bucketed depth keys therefore stay out of entries until
+both sides show 20 non-empty buckets and at least **300 s** exchange time has
+elapsed since the seed/reseed (`bucketed_warming_up`; fields
+`bucketed_warmup` with `progress`, `bid_buckets`, `ask_buckets`,
+`required_buckets`, `elapsed_ms`, `remaining_ms`, and top-level
+`bucketed_warmup_progress`). `dom_mid_price` only depends on the mark price and
+is exempt; raw-only strategies are never blocked and an open position keeps its
+exits. On a reseed the old book is replaced (not merged) with the REST seed,
+matching the Data recorder's checkpoint reseed (`DepthL2Reconstructor`), which
+is closer to Replay than retaining levels beyond the REST range. A flagged
+(`gap`/`no_data`/`reseed`) snapshot or feed disconnect resets warm-up; the
+next clean snapshot starts a fresh 300 s window.
+
+**Cost at 25,000 levels/side** (dense `$0.1` ticks, owner-loop work; 25 runs,
+new single-pass bucketing vs previous full-grouping implementation):
+
+| Operation | median | p95 | max |
+|---|---|---|---|
+| project N=500 raw view (`apply_book_view`, ordered) | 0.014 ms | 0.015 ms | 0.028 ms |
+| bucket once/second, new single pass | 10.7 ms | 15.2 ms | 22.3 ms |
+| bucket once/second, old full two-pass sort | 26.7 ms | 50.7 ms | 58.3 ms |
+
+(The occasional single-run max above 20 ms is scheduler/GC noise; median/p95
+are the steady owner-loop hold.)
+
+New bucketing was verified parity-identical to a full-sort reference at 25k
+levels/side. Recorded-style parity (`LiveL2BookReconstructor` with the band
+versus unbounded, same starting full book/diffs): 1,260 simulated seconds
+(21 min) with a `$300` move gave identical keys for all four bucketed actors
+with raw actors present and absent; recorded 2026-12-22 diffs over 20 min
+(11,763 diffs, 1,201 one-second samples) had 0 mismatches, with stored band
+books peaking at ~11.5k bid / ~10.9k ask levels versus ~25.1k / ~22.5k
+unbounded. The old `4 * N` storage could not cover those buckets (it pruned
+levels needed by the 20 buckets, changing the keys); the price band does.
 
 **Seed/storage limit (honest comparison):** the live REST seed requests only
 Binance's maximum 1000 levels per side. Live therefore knows the seed's levels
