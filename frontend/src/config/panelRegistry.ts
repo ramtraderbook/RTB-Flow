@@ -39,6 +39,7 @@ import DomPanel from '../components/DomPanel'
 import SignalsHistoryPanel from '../components/signals/SignalsHistoryPanel'
 import VolumeAnalysisTable from '../components/VolumeAnalysisTable'
 import TradeActivityTable from '../components/TradeActivityTable'
+import HourlyFlowPanel from '../components/HourlyFlowPanel'
 
 export type SizingKind = 'grow' | 'fixed'
 
@@ -57,7 +58,7 @@ export interface PanelDef {
   /**
    * Column-5-only short key (Stage 1's `Column5Panel.id`), used by
    * `TradingPage.tsx`'s per-table visibility picker (`visibleTables`,
-   * `rtb.column5.visibleTables.v2`) — distinct from the stable `panelId`
+   * `rtb.column5.visibleTables.v3`) — distinct from the stable `panelId`
    * anchor. Undefined for columns 1-4 (no per-panel visibility toggle).
    */
   id?: string
@@ -187,6 +188,7 @@ export const PANEL_REGISTRY: PanelDef[] = [
   { id: 'sweeps', panelId: 'panel-sweeps', label: 'Sweeps', group: 'Order Flow', Component: SweepTable, defaultColumn: 5, defaultOrder: 12, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
   { id: 'depth-alerts', panelId: 'panel-depth-alerts', label: 'Depth Alerts', group: 'Depth', Component: DepthAlertsPanel, defaultColumn: 5, defaultOrder: 13, sizing: 'grow', shell: '' },
   { id: 'depth-signals', panelId: 'panel-depth-signals', label: 'Depth Signals', group: 'Depth', Component: DepthSignalsPanel, defaultColumn: 5, defaultOrder: 14, sizing: 'grow', shell: '' },
+  { id: 'hourly_flow', panelId: 'panel-hourly-flow', label: 'Flujo por hora', group: 'Order Flow', Component: HourlyFlowPanel, defaultColumn: 5, defaultOrder: 15, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
 ]
 
 /** All panelIds whose `defaultColumn` is `col`, sorted by `defaultOrder`. */

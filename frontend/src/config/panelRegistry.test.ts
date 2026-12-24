@@ -57,8 +57,18 @@ describe('panelRegistry — panelsForColumn / defaultOrder', () => {
       'panel-levels', 'panel-vwap', 'panel-vp', 'panel-oi', 'panel-netpos',
       'panel-raw-liq', 'panel-delta', 'panel-cvd', 'panel-imbalance',
       'panel-absorption', 'panel-liq', 'panel-trapped', 'panel-sweeps',
-      'panel-depth-alerts', 'panel-depth-signals',
+      'panel-depth-alerts', 'panel-depth-signals', 'panel-hourly-flow',
     ])
+  })
+
+  it('registers the hourly flow panel in column 5 with id hourly_flow', () => {
+    const def = PANEL_REGISTRY.find((p) => p.id === 'hourly_flow')
+    expect(def).toMatchObject({
+      panelId: 'panel-hourly-flow',
+      label: 'Flujo por hora',
+      defaultColumn: 5,
+    })
+    expect(panelsForColumn(5).map((p) => p.panelId)).toContain('panel-hourly-flow')
   })
 
   it('defaultOrder(col) matches panelsForColumn(col) panelIds', () => {

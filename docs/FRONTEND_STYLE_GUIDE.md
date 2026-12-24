@@ -307,16 +307,17 @@ Esto permite una lectura más limpia en 4H y 1D sin tocar el backend.
 
 ## 10.6. Columna 5 — Tablas seleccionables por el usuario
 
-La columna 5 del dashboard expone **15 tablas** de indicadores. El usuario elige cuáles ver desde un picker en la propia columna; el resto queda oculto. Selección persistida en `localStorage` y restaurada al recargar.
+La columna 5 del dashboard expone **16 tablas** de indicadores. El usuario elige cuáles ver desde un picker en la propia columna; el resto queda oculto. Selección persistida en `localStorage` y restaurada al recargar.
 
 ### Defaults al primer load
 
-Cuando no hay preferencia guardada, se muestran solo estas cuatro:
+Cuando no hay preferencia guardada, se muestran solo estas cinco:
 
 1. Price Levels
 2. VWAP
 3. Volume Profile
 4. Delta Order Flow
+5. Flujo por hora
 
 El resto de las tablas (Open Interest, Net Position, Raw Liquidations, CVD, Imbalance, Absorción, Liquidations Enhanced, Trapped, Sweeps, Depth Alerts, Depth Signals) están disponibles pero ocultas hasta que el usuario las active.
 
@@ -326,7 +327,7 @@ El `PANEL_REGISTRY` en `frontend/src/config/panelRegistry.ts` (filtrado a `defau
 
 ```
 Core         : levels, vwap, vp, oi
-Order Flow   : netpos, raw-liq, delta, cvd, imbalance, absorption, liq-of, trapped, sweeps
+Order Flow   : netpos, raw-liq, delta, cvd, imbalance, absorption, liq-of, trapped, sweeps, hourly-flow
 Depth        : depth-alerts, depth-signals
 ```
 
@@ -336,14 +337,14 @@ En **modo `dockable`** (ver la nota agregada en "Reglas actuales de composición
 
 ### Picker UI
 
-- Botón **⚙ Tablas (N/15)** anclado a la esquina superior derecha de la columna 5.
+- Botón **⚙ Tablas (N/16)** anclado a la esquina superior derecha de la columna 5.
 - Click abre un popover con checkboxes agrupados por categoría (`Core`, `Order Flow`, `Depth`).
 - Acciones rápidas: **Solo default** · **Mostrar todo** · **Ocultar todo**.
 - Click fuera del popover lo cierra.
 
 ### Persistencia
 
-- Key: `rtb.column5.visibleTables.v2` (bump de versión al cambiar defaults; pisa preferencias previas).
+- Key: `rtb.column5.visibleTables.v3` (bump de versión al cambiar defaults; pisa preferencias previas).
 - Valor: objeto `{ [id]: boolean }` con los IDs declarados en `PANEL_REGISTRY` (campo `id`, solo presente en las entradas de columna 5).
 - Escritura: `useEffect` serializa cada cambio del state inmediatamente.
 - Lectura: `loadVisibleTables()` se ejecuta lazy al montar `TradingPage`. Si la key no existe, devuelve `DEFAULT_VISIBLE`.

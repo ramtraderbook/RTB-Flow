@@ -213,7 +213,7 @@ describe('TradingPage — fixed mode byte-identity (R10)', () => {
   it('renders col5 panels in registry order, no drag/resize handles', () => {
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta', 'panel-hourly-flow'])
     expect(document.querySelector('[data-drag-handle]')).toBeNull()
     expect(document.querySelector('[data-resize-handle]')).toBeNull()
   })
@@ -222,14 +222,14 @@ describe('TradingPage — fixed mode byte-identity (R10)', () => {
     localStorage.setItem('rtb.workspace.v2', '{not json')
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta', 'panel-hourly-flow'])
   })
 
   it('is unaffected by a Stage 1 rtb.workspace.v1 value', () => {
     localStorage.setItem('rtb.workspace.v1', JSON.stringify({ version: 1, order: ['panel-vp', 'panel-levels'], sizes: {} }))
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta', 'panel-hourly-flow'])
   })
 
   // C6: the previous parity assertion only checked panel ID ORDER — a bug
@@ -465,7 +465,7 @@ describe('TradingPage — P1: picker visibility follows a relocated col5 panel',
     expect(document.querySelector('#panel-vp')).toBeNull()
 
     // Picker count reflects the toggle (one fewer visible than before).
-    expect(screen.getAllByRole('button', { name: /Tablas \(/i })[0].textContent).toMatch(/Tablas \(3\/15\)/)
+    expect(screen.getAllByRole('button', { name: /Tablas \(/i })[0].textContent).toMatch(/Tablas \(4\/16\)/)
 
     // Re-tick: renders back in column 2 (its current placement), not column 5.
     // The staggered-reveal effect mounts newly-visible col5 panels over a few
@@ -559,18 +559,18 @@ describe('TradingPage — preserved behaviors under docking (R12)', () => {
 })
 
 describe('TradingPage — composability with visibility (R4/R7)', () => {
-  it('moving/resizing panels in dockable mode never writes column5.visibleTables.v2', () => {
+  it('moving/resizing panels in dockable mode never writes column5.visibleTables.v3', () => {
     useUiStore.setState({ workspaceMode: 'dockable' })
     renderPage()
 
-    const before = localStorage.getItem('rtb.column5.visibleTables.v2')
+    const before = localStorage.getItem('rtb.column5.visibleTables.v3')
 
     act(() => {
       useWorkspaceStore.getState().movePanel('panel-dom', 1, 0)
       useWorkspaceStore.getState().setSize('panel-levels', 400)
     })
 
-    expect(localStorage.getItem('rtb.column5.visibleTables.v2')).toBe(before)
+    expect(localStorage.getItem('rtb.column5.visibleTables.v3')).toBe(before)
     expect(localStorage.getItem('rtb.workspace.v2')).not.toBeNull()
   })
 })
