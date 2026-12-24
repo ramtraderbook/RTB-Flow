@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import (
-    BANDS, CORS_ORIGINS, DAY_MS, DEFAULT_HOST, DEFAULT_PORT, FINALIZE_GRACE_MS,
+    BANDS, CORS_ORIGIN_REGEX, CORS_ORIGINS, DAY_MS, DEFAULT_HOST, DEFAULT_PORT, FINALIZE_GRACE_MS,
     HOUR_MS, STALE_AFTER_MS, SYMBOL,
 )
 from .depth import compute_depth_hour
@@ -500,6 +500,7 @@ def create_app(service: HourlyFlowService) -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(CORS_ORIGINS),
+        allow_origin_regex=CORS_ORIGIN_REGEX,
         allow_methods=["GET"],
         allow_headers=["*"],
     )

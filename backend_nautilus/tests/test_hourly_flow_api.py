@@ -139,13 +139,46 @@ def test_api_cors_only_local_ui_origins(tmp_path):
     svc, root, state, now = _make_service(tmp_path)
     svc.refresh(now)
     client = TestClient(create_app(svc))
-    for origin in ("http://localhost:5173", "http://127.0.0.1:5173",
-                   "http://localhost:5174", "http://127.0.0.1:5174"):
+    allowed = (
+        "http://localhost:5173", "http://127.0.0.1:5173",
+        "http://localhost:5174", "http://127.0.0.1:5174",
+        "http://localhost:5175", "http://127.0.0.1:5175",
+        "http://localhost", "http://127.0.0.1",
+    )
+    for origin in allowed:
         r = client.get("/api/hourly-flow/health", headers={"Origin": origin})
         assert r.headers.get("access-control-allow-origin") == origin
-    for origin in ("http://example.com", "http://localhost:5175",
-                   "http://192.168.1.5:5173"):
+    refused = (
+        "https://evil.example", "http://127.0.0.1.evil.example",
+        "http://localhost.evil.com", "null", "",
+        "http://example.com", "http://192.168.1.5:5173",
+        "https://localhost:5173", "https://127.0.0.1:5175",
+    )
+    for origin in refused:
         r = client.get("/api/hourly-flow/health", headers={"Origin": origin})
+        assert "access-control-allow-origin" not in r.headers, origin
+
+
+def test_api_cors_preflight_allows_any_loopback_port(tmp_path):
+    from backend_nautilus.hourly_flow.service import create_app
+    svc, root, state, now = _make_service(tmp_path)
+    svc.refresh(now)
+    client = TestClient(create_app(svc))
+    for origin in ("http://127.0.0.1:5175", "http://localhost:5175",
+                   "http://localhost:5173", "http://127.0.0.1:5174"):
+        r = client.options(
+            "/api/hourly-flow/health",
+            headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
+        )
+        assert r.status_code == 200, (origin, r.status_code, r.text)
+        assert r.headers.get("access-control-allow-origin") == origin
+    for origin in ("https://evil.example", "http://127.0.0.1.evil.example",
+                   "http://localhost.evil.com", "null", ""):
+        r = client.options(
+            "/api/hourly-flow/health",
+            headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
+        )
+        assert r.status_code == 400, (origin, r.status_code)
         assert "access-control-allow-origin" not in r.headers
 
 
