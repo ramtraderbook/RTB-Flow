@@ -24,6 +24,8 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - S16 — Bucketed keys (DOM, WALLS, STACKING, EXHAUSTION) in paper equal what Replay publishes from the recorder's snapshots: the live book keeps every level that the recorder's 20 buckets of $100 per side cover, whatever the size of the raw view. After a seed, and after a reseed, those keys are not used for entries until the book really covers that range, and the status says so.
 - S17 — Until T8 is verified, `--testnet-exec` with `interval` or `on_change` is rejected before any network access, in every entry point, with a message that names the reason; paper keeps working. A protection fault is visible: counted per session in the snapshot, logged once per position, and no test of protection passes with a swallowed fault.
 - S18 — A late entry slice that arrives after its position was closed is an open quantity like any other: it is closed at once and, if that close is not accepted, it gets a reduce-only stop at the distance of its episode while the close is retried.
+- S19 — Looking for lost reports never changes a healthy state. The session compares its live orders and position with the venue without writing anything; it repairs only a difference that two complete reads in a row confirm, with no order activity between them, and only what is missing. No EXTERNAL order, position or fill appears in a healthy session.
+- S20 — Every venue fill is booked once, whatever the order in which its reports arrive, and a position never has two pending or live stops of its own at the same time, except the replacement of S12.
 - S10 — One L2 idea at second-level cadence is tested in fresh Replay. Its result does not condition S2-S9.
 
 ## Tasks
