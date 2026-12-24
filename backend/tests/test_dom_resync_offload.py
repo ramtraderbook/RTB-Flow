@@ -144,6 +144,7 @@ def test_startup_offloads_parse_and_checkpoints_replay_across_healthy_timer(monk
             assert state.dom_processor.copy_book_raw() == {
                 "bids": {47516: 1, 40000: 7.123456}, "asks": {47516.3: .003},
                 "timestamp": BASE + 300,
+                "generation": 1,
             }
             # Healthy timer wake must not fetch/replace a limited REST book.
             state._dom_resync_event.set()
@@ -299,7 +300,11 @@ def test_queued_depth_loss_fences_old_frames_and_persists_same_book_restart(monk
             await asyncio.wait_for(state._critical_event_queue.join(), 2)
             assert owner.request_ticket is None
             assert not state.dom_processor.is_book_valid()
-            assert state.dom_processor.copy_book_raw() == initial_book
+            # invalidate_book() incrementa generation aunque el contenido del
+            # libro no cambie (señal conservadora de nuevo seed para OB Depth).
+            assert state.dom_processor.copy_book_raw() == {
+                **initial_book, "generation": initial_book["generation"] + 1,
+            }
 
             await send(state, depth(16, 17, 15, 400))
             next_ticket = owner.request_ticket
@@ -309,13 +314,19 @@ def test_queued_depth_loss_fences_old_frames_and_persists_same_book_restart(monk
             owner.complete(stale_ticket, main_mod._parse_depth_snapshot(rest(16, asks=((47516.3, 88),))))
             assert owner.request_ticket == next_ticket
             assert not state.dom_processor.is_book_valid()
-            assert state.dom_processor.copy_book_raw() == initial_book
+            assert state.dom_processor.copy_book_raw() == {
+                **initial_book, "generation": initial_book["generation"] + 1,
+            }
             status = recorder.get_status()
             assert (status["current_session_checkpoints"], status["current_session_diffs"]) == (1, 0)
 
             owner.complete(next_ticket, main_mod._parse_depth_snapshot(rest(16)))
             assert state.dom_processor.is_book_valid()
-            assert state.dom_processor.copy_book_raw() == {**initial_book, "timestamp": BASE + 400}
+            assert state.dom_processor.copy_book_raw() == {
+                **initial_book,
+                "timestamp": BASE + 400,
+                "generation": initial_book["generation"] + 2,
+            }
         finally:
             await close_tasks(critical)
             stopped = await recorder.stop()

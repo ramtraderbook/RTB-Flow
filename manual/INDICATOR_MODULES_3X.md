@@ -4727,6 +4727,60 @@ Precio atraviesa $70,400 → $70,500 con 45 BTC de volumen en 30 segundos
 → El participante grande "pagó" por atravesar esos niveles
 ```
 
+### 4.13 OBDepthCalculator — Liquidez por bandas (1/2/5/10%)
+
+Calcula la liquidez pasiva acumulada dentro de ±1%, ±2%, ±5% y ±10% del
+`mid_price` en UNA pasada por lado sobre el libro live completo (los dicts
+`bids`/`asks` que llegan desde el `BookTracker`, alimentados por los diffs WS
+`depth@100ms`). El antiguo snapshot REST `limit=1000` fue retirado: en BTCUSDT
+llega solo a ~0.25-0.30% del precio, así que truncaba 5%/10% (mostraba una
+cantidad falsa y arrastraba el ratio y `ob_depth_pressure`).
+
+**Cobertura (honestidad de banda):** una banda solo se publica si se cumplen
+AMBAS condiciones: (a) **time-gate** desde el último seed/swap del libro —
+1%/2%: 5 min; 5%: 30 min; 10%: 60 min — y (b) el **reach check**: al menos
+`MIN_LEVELS_BEYOND_EDGE = 2` niveles en cada lado más allá del borde de la
+banda (un único nivel perdido lejano no alcanza). El time-gate usa el
+`timestamp` de evento del exchange, nunca wall-clock. `DepthModule` sigue la
+`generation` aditiva que viaja en el snapshot (`DOMProcessor.copy_book_raw` /
+`materialize_snapshot`): cualquier cambio de generación (swap/reseed o
+invalidación) cuenta como seed nuevo (conservador); sin la clave `generation`
+la edad cuenta desde el primer snapshot visto; timestamps fuera de orden no
+retroceden la edad. Mientras una banda no está cubierta,
+`ob_depth_bid_*`, `ob_depth_ask_*`, `ob_depth_ratio_*` y
+`ob_depth_total_*` son `None`, y `ob_depth_pressure` es `None` (la UI muestra
+`—` con tooltip "libro incompleto, se está rellenando").
+
+**Por qué el time-gate (medido en el reseed real 2026-12-23 02:55:34 UTC):**
+el reach solo no alcanza — segundos después del seed el libro ya tiene niveles
+lejanos pero publica ~mitad de la profundidad real. Ratio live/Binance
+(`bookDepth`) del lado bid/ask, en minutos desde el seed:
+
+| min | 1% | 2% | 5% |
+|----:|----|----|----|
+| 0.2 | 0.65 / 0.48 | 0.52 / 0.49 | 0.48 / 0.44 |
+| 1 | 0.88 / 0.69 | 0.70 / 0.70 | 0.64 / 0.62 |
+| 2 | 0.99 / 0.79 | 0.85 / 0.82 | 0.77 / 0.74 |
+| 5 | 0.97 / 0.95 | 0.99 / 0.97 | 0.96 / 0.89 |
+| 10 | 1.01 / 0.95 | 0.99 / 0.98 | 0.96 / 0.92 |
+| 30 | 1.00 / 1.02 | 1.00 / 1.00 | 0.97 / 0.96 |
+| 60 | 1.03 / 1.00 | 1.00 / 0.99 | 0.97 / 0.97 |
+
+**Qué significa 10%:** Binance publica referencias de profundidad solo hasta 5%
+(no hay endpoint/banda de referencia oficial más allá). El 10% es una lectura
+honesta del mismo libro live, no una banda validada contra referencia oficial;
+se le aplica un time-gate conservador de 60 min y, si el libro no la alcanza,
+queda `None`.
+
+`DepthModule` publica estos valores cada ~500 ms y toca la fuente de freshness
+`ob_depth` con el timestamp del evento depth live; ya no existe el poller REST
+de 30 s ni la clave `ob_depth` en `GET /api/health/pollers`. Si el libro live
+queda inválido (gap de secuencia o pérdida de transporte), el scheduler
+consulta la validez read-only en su ciclo de cómputo, limpia las 17 keys a
+`None` (sin tocar freshness) y descarta snapshots encolados previos a la
+invalidación; las bandas vuelven solo tras un nuevo seed que cumpla age y
+reach.
+
 ---
 
 ## 5. Resumen de Indicadores por Módulo
@@ -4789,6 +4843,8 @@ Precio atraviesa $70,400 → $70,500 con 45 BTC de volumen en 30 segundos
 | `channeling_active` | depth | bool | Channel activo |
 | `exhaustion_signal` | depth | str | "FAST_MOVE_UP_POSSIBLE", etc. |
 | `passive_absorption_active` | depth | bool | Absorción pasiva activa |
+| `ob_depth_bid/ask/ratio/total_{1,2,5,10}pct` | depth | float/None | Liquidez a ±1/2/5/10% del mid, calculada del libro live; `None` si la banda no está cubierta |
+| `ob_depth_pressure` | depth | str/None | `BID_HEAVY`/`ASK_HEAVY`/`BALANCED` según ratio 5%; `None` si 5% no está cubierto |
 
 ---
 

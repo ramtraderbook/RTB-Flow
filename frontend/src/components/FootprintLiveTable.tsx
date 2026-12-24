@@ -5,6 +5,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { TF_ROLE_COLORS, tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
 import { pickByPrefix } from '../utils/selectors'
+import { INCOMPLETE_BOOK_TOOLTIP } from '../utils/obDepth'
 
 const C = {
   green: '#22c55e',
@@ -169,10 +170,12 @@ function vwapItem(label, price, position) {
 }
 
 function obItem(label, ratio) {
+  const value = fmtRatio(ratio)
   return {
     label,
     color: obRatioColor(ratio),
-    value: fmtRatio(ratio),
+    value,
+    tooltip: ratio == null ? INCOMPLETE_BOOK_TOOLTIP : value,
   }
 }
 
@@ -318,6 +321,7 @@ export default function FootprintLiveTable() {
       accent: pressureColor(depth['ob_depth_pressure']),
       badge: pressureLabel(depth['ob_depth_pressure']),
       badgeColor: pressureColor(depth['ob_depth_pressure']),
+      badgeTitle: depth['ob_depth_pressure'] == null ? INCOMPLETE_BOOK_TOOLTIP : undefined,
       items: [
         obItem('Ratio 2%', depth['ob_depth_ratio_2pct']),
         obItem('Ratio 5%', depth['ob_depth_ratio_5pct']),
@@ -425,6 +429,7 @@ export default function FootprintLiveTable() {
                     <span
                       className="shrink-0 rounded px-1.5 py-0.5 text-[8px] uppercase tracking-widest font-bold"
                       style={{ color: row.badgeColor, backgroundColor: `${row.badgeColor}1a`, border: `1px solid ${row.badgeColor}33` }}
+                      title={row.badgeTitle}
                     >
                       {row.badge}
                     </span>
@@ -492,7 +497,7 @@ export default function FootprintLiveTable() {
                             ))}
                           </div>
                         ) : (
-                          <div className="mt-0.5 truncate" style={{ color: item.color, fontWeight: 800, fontSize: '11px' }} title={item.value}>
+                          <div className="mt-0.5 truncate" style={{ color: item.color, fontWeight: 800, fontSize: '11px' }} title={item.tooltip ?? item.value}>
                             {item.value}
                           </div>
                         )}

@@ -30,6 +30,8 @@ class DepthModule(BaseIndicatorModule):
     def __init__(self, registry: IndicatorRegistry, rest_client=None) -> None:
         super().__init__("depth")
         self.registry = registry
+        # Conservado por compatibilidad de wiring (main.py sigue pasándolo);
+        # OB Depth ya no hace polling REST — todas sus bandas salen del libro live.
         self.rest_client = rest_client
         self._alert_callback: Callable | None = None
         self._passive_levels_callback: Callable | None = None
@@ -39,6 +41,11 @@ class DepthModule(BaseIndicatorModule):
         self._last_indicator_update: float = 0.0
         self._indicator_throttle: float = 0.5  # segundos
         self._last_alert_emit_ms: dict[str, float] = {}
+        # Seed/swap tracking para el time-gate de OB Depth (event-time, no wall clock).
+        self._ob_depth_seed_ts_ms: float | None = None
+        self._ob_depth_event_ts_ms: float | None = None
+        self._ob_depth_generation_seen: bool = False
+        self._ob_depth_last_generation: Any = None
 
         # B3 (live-only): hook opcional para ceder el GIL entre detectores
         # de _on_book_changes. Default None — en ese caso el chequeo es un
@@ -51,7 +58,7 @@ class DepthModule(BaseIndicatorModule):
 
         # Componentes independientes
         self.dom = DepthDOMProcessor()
-        self.ob_depth = OBDepthCalculator(rest_client)
+        self.ob_depth = OBDepthCalculator()
         self.heatmap = HeatmapAccumulator()
 
         # Componentes que escuchan BookTracker
@@ -132,7 +139,7 @@ class DepthModule(BaseIndicatorModule):
         self._runtime_loop = loop
 
     def set_signal_engine(self, signal_engine: Any) -> None:
-        """Inyecta SignalEngine para emitir touch_source de ob_depth (REST cada 30s)."""
+        """Inyecta SignalEngine para emitir touch_source de ob_depth (libro live)."""
         self._signal_engine = signal_engine
 
     def set_gil_yield_hook(self, hook: Callable[[], None] | None) -> None:
@@ -164,7 +171,6 @@ class DepthModule(BaseIndicatorModule):
                      first_seen histórico en PassiveLevelTracker al arranque.
         """
         self.logger.info("DepthModule inicializado")
-        asyncio.create_task(self._periodic_ob_depth_refresh(), name="ob-depth-rest")
         # Restaurar first_seen histórico en background (no bloquea init — NFR-4)
         asyncio.create_task(
             self.passive_levels.restore_from_sqlite(db_path),
@@ -196,7 +202,66 @@ class DepthModule(BaseIndicatorModule):
 
     def process_depth_sync(self, depth: dict) -> None:
         """Versión síncrona de process_depth para el scheduler."""
+        if isinstance(depth, dict):
+            self._observe_ob_depth_snapshot(depth)
         self.book_tracker.process_depth(depth)
+
+    def invalidate_ob_depth(self) -> None:
+        """Limpia las 17 keys de OB Depth cuando el libro live es inválido.
+
+        Debe llamarse desde el worker thread del scheduler (bajo
+        `_compute_lock`), nunca desde el event loop, para no mutar estado del
+        módulo en paralelo con el cómputo. No toca freshness: la fuente
+        `ob_depth` queda stale si el libro no vuelve a publicar.
+        """
+        self.ob_depth.clear()
+        for k, v in self.ob_depth.get_indicators().items():
+            self._set(k, v)
+
+    def _observe_ob_depth_snapshot(self, depth: dict) -> None:
+        """Registra seed/event-time del libro a partir del snapshot recibido.
+
+        `generation` viaja en el snapshot (DOMProcessor.copy_book_raw /
+        materialize_snapshot). Cualquier cambio de generación —swap/reseed o
+        invalidación— cuenta como seed nuevo (conservador) y reinicia la edad
+        al timestamp de evento de ESE snapshot. Sin la clave `generation`, la
+        edad cuenta desde el primer snapshot visto. Los timestamps fuera de
+        orden no retroceden la edad de la generación vigente.
+        """
+        ts_raw = depth.get("timestamp")
+        try:
+            ts_ms = float(ts_raw) if ts_raw is not None else 0.0
+        except (TypeError, ValueError):
+            ts_ms = 0.0
+        if not (ts_ms > 0):
+            ts_ms = 0.0
+
+        has_generation = "generation" in depth
+        generation = depth.get("generation") if has_generation else None
+
+        if has_generation and not self._ob_depth_generation_seen:
+            self._ob_depth_generation_seen = True
+            self._ob_depth_last_generation = generation
+        elif (
+            has_generation
+            and self._ob_depth_generation_seen
+            and generation != self._ob_depth_last_generation
+        ):
+            self._ob_depth_last_generation = generation
+            if ts_ms > 0:
+                self._ob_depth_seed_ts_ms = ts_ms
+                self._ob_depth_event_ts_ms = ts_ms
+            else:
+                self._ob_depth_seed_ts_ms = None
+                self._ob_depth_event_ts_ms = None
+            return
+
+        if ts_ms > 0:
+            if self._ob_depth_seed_ts_ms is None:
+                self._ob_depth_seed_ts_ms = ts_ms
+                self._ob_depth_event_ts_ms = ts_ms
+            elif self._ob_depth_event_ts_ms is None or ts_ms > self._ob_depth_event_ts_ms:
+                self._ob_depth_event_ts_ms = ts_ms
 
     async def on_period_close(self, timeframe: str, data: dict, period_start: float) -> None:
         pass
@@ -211,7 +276,13 @@ class DepthModule(BaseIndicatorModule):
         mid_price = self.dom.update(bids, asks)
         _t0 = time.perf_counter(); _d["dom"] += (_t0 - _t) * _ms
         if _yield is not None: _yield()
-        self.ob_depth.update(bids, asks, mid_price)
+        self.ob_depth.update(
+            bids,
+            asks,
+            mid_price,
+            seed_ts_ms=self._ob_depth_seed_ts_ms,
+            event_ts_ms=self._ob_depth_event_ts_ms,
+        )
         _t1 = time.perf_counter(); _d["ob_depth"] += (_t1 - _t0) * _ms
         if _yield is not None: _yield()
         self.heatmap.update(bids, asks)
@@ -292,6 +363,15 @@ class DepthModule(BaseIndicatorModule):
 
         for k, v in self.ob_depth.get_indicators().items():
             self._set(k, v)
+        # OB Depth ahora se calcula desde el libro live (ya no hay poller REST
+        # de 30s): mantener viva la fuente de freshness con el timestamp del
+        # evento depth que disparó esta publicación.
+        if self._signal_engine is not None:
+            ts_ms = self._ob_depth_event_ts_ms
+            if ts_ms is None or ts_ms <= 0:
+                ts_ms = getattr(self.book_tracker, "last_snapshot_time", 0.0)
+            if ts_ms and ts_ms > 0:
+                self._signal_engine.touch_source("ob_depth", ts_ms)
         _t2 = time.perf_counter()
 
         for k, v in self.pulling.get_indicators().items():
@@ -535,23 +615,6 @@ class DepthModule(BaseIndicatorModule):
         self._set("nearest_persistent_ask_price", nearest_ask["price"] if nearest_ask else None)
         self._set("nearest_persistent_ask_strength", nearest_ask["wall_strength"] if nearest_ask else None)
         self._set("nearest_persistent_ask_dist", nearest_ask["distance_pct"] if nearest_ask else None)
-
-    async def _periodic_ob_depth_refresh(self) -> None:
-        """Refresca OB depth profunda con REST cada 30 segundos."""
-        while True:
-            await asyncio.sleep(30)
-            if self.rest_client:
-                # H9.2: `update_rest_depth` ahora retorna True solo si el
-                # refresh REST realmente actualizó el deep book (su health
-                # queda registrada en `self.ob_depth.health`) — antes el
-                # `except Exception: pass` interno nunca dejaba escapar la
-                # excepción, así que un `try/except` acá SIEMPRE caía en su
-                # rama de éxito y tocaba freshness aunque el REST fallara.
-                refreshed = await self.ob_depth.update_rest_depth(self.rest_client)
-                if refreshed and self._signal_engine is not None:
-                    # Freshness: sin este touch, condiciones `ob_depth_*` quedan
-                    # stale permanentes y fallan silenciosamente en estrategias.
-                    self._signal_engine.touch_source("ob_depth", time.time() * 1000)
 
     def get_all_values(self) -> dict:
         """Retorna todos los indicadores del módulo."""

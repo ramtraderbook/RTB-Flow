@@ -63,6 +63,7 @@ class IndicatorScheduler:
         main_loop: asyncio.AbstractEventLoop | None = None,
         node_client: Any | None = None,
         newest_exchange_ts: Any | None = None,
+        depth_book_valid: Any | None = None,
     ) -> None:
         """Inicializa buffers thread-safe y métricas del scheduler."""
         self._interval_s = max(interval_s, 0.1)
@@ -77,6 +78,9 @@ class IndicatorScheduler:
         self._indicator_registry = indicator_registry
         self._node_client = node_client
         self._newest_exchange_ts = newest_exchange_ts or (lambda: None)
+        # Callable O(1) y read-only que responde si el libro live es válido
+        # (default None: callers/tests existentes sin wiring no cambian).
+        self._depth_book_valid = depth_book_valid
         self._node_keys = {'general': (), 'orderflow': ()}
         contract_path = Path(__file__).resolve().parents[1] / 'indicators/data_module_keys.json'
         contract = json.loads(contract_path.read_text(encoding='utf-8'))
@@ -387,6 +391,18 @@ class IndicatorScheduler:
 
             # ── [SCHED-TIMING] Phase 2: Module 3.2 (Depth) ─────────────────
             _p1 = time.perf_counter()
+
+            book_invalid = (
+                self._depth_book_valid is not None
+                and not self._depth_book_valid()
+            )
+            if book_invalid:
+                # Libro inválido (gap/transporte perdido): limpiar OB Depth
+                # en el worker thread y descartar cualquier snapshot encolado
+                # antes de la invalidación para que no republique números.
+                if self._depth_module and hasattr(self._depth_module, "invalidate_ob_depth"):
+                    self._depth_module.invalidate_ob_depth()
+                depth_data = None
 
             if depth_data and isinstance(depth_data.get("bids"), dict):
                 # B4: forma CRUDA (copy_book_raw del loop) → materializar acá,
