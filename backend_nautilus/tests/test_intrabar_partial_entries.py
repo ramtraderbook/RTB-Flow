@@ -1478,3 +1478,138 @@ def test_entry_slice_after_earlier_exit_slice_is_not_booked_as_exit(tmp_path):
     assert float(trade.get("exit_fill_quantity") or 0.0) == pytest.approx(0.01, abs=1e-9)
     assert str(trade.get("exit_client_order_id")) == str(tp1.client_order_id)
     assert venue.net == pytest.approx(total - 0.01, abs=1e-9)
+
+
+def test_seeded_randomized_partial_target_fills_with_stop_growth_and_rejections(tmp_path):
+    """Partial target fills mixed with stop growth, delayed accepts/rejections."""
+    for seed in range(12):
+        rng = random.Random(20_000 + seed)
+        direction = rng.choice(["LONG", "SHORT"])
+        entry_order = rng.choice(["market", "limit_ioc", "limit_fok"])
+        tp1_close_pct = rng.choice([50.0, 100.0])
+        target_tags = (
+            ["RTB-LEG:take_profit_1"]
+            if tp1_close_pct == 100.0
+            else ["RTB-LEG:take_profit_1", "RTB-LEG:take_profit_2"]
+        )
+        target_tag = rng.choice(target_tags)
+        name = f"rand_partial_target_{seed}"
+        strat, venue, instrument = _build(
+            tmp_path, name, entry_order=entry_order, direction=direction,
+            live=True, tp1_close_pct=tp1_close_pct,
+        )
+        venue.enforce_reduce_only = True
+        entry = _place_entry(strat, venue, entry_order=entry_order)
+        total = float(entry.quantity)
+        sign = 1.0 if direction == "LONG" else -1.0
+        first_qty = rng.choice([0.03, 0.04, 0.05])
+        venue.fill_order(entry, first_qty, 50_000.0 + sign * rng.choice([0.0, 0.5]), 1500)
+        venue.accept_all(1500)
+        if entry_order == "market":
+            assert _accepted_stop_quantity(venue) >= first_qty - 1e-9
+        else:
+            assert _accepted_stop_quantity(venue) == pytest.approx(first_qty, abs=1e-9)
+        venue.fill_order(entry, round(total - first_qty, 3), 50_000.0, 1510)
+        pending = [
+            o for o in venue.tagged("RTB-LEG:stop_loss")
+            if not o.is_closed and not o._accepted
+        ]
+        if entry_order == "market":
+            # MARKET initially sizes its stop to the full intended quantity.
+            assert pending == []
+        else:
+            assert len(pending) == 1
+        target = [
+            o for o in venue.active_tps() if o.tags[0] == target_tag
+        ][0]
+        ts = 1600
+        if pending and rng.random() < 0.5:
+            venue.reject_order(pending[0], ts, "growth rejected")
+            ts += 50
+        # Partial target fill (0.01) while a growth replacement may be pending.
+        venue.fill_order(target, 0.01, float(target.price), ts)
+        ts += 50
+        rejects_in_row = 0
+        for stage in range(4):
+            pending = [
+                o for o in venue.tagged("RTB-LEG:stop_loss")
+                if not o.is_closed and not o._accepted
+            ]
+            if pending:
+                for _ in range(rng.choice([0, 1, 2])):
+                    ts += 10
+                    strat.on_trade_tick(_trade_tick(ts, 50_000.0))
+                if rng.random() < 0.35 and rejects_in_row < 2:
+                    venue.reject_order(pending[-1], ts, "rejected replacement")
+                    rejects_in_row += 1
+                else:
+                    venue.accept(pending[-1], ts)
+                    rejects_in_row = 0
+                ts += 20
+            if (
+                stage < 2
+                and abs(venue.net) > 0.03
+                and target.is_open and not target.is_closed
+                and float(target.quantity) - float(target.filled_qty) >= 0.01 - 1e-9
+                and rng.random() < 0.6
+            ):
+                venue.fill_order(target, 0.01, float(target.price), ts)
+                ts += 30
+        # Exchange-time advance: retries and delayed decisions must cover again.
+        for _ in range(40):
+            ts += 100
+            strat.on_trade_tick(_trade_tick(ts, 50_000.0))
+            strat.on_quote_tick(_quote(ts + 5, 50_000.0))
+            pending = [
+                o for o in venue.tagged("RTB-LEG:stop_loss")
+                if not o.is_closed and not o._accepted
+            ]
+            if pending and rng.random() < 0.5:
+                if rng.random() < 0.35 and rejects_in_row < 2:
+                    venue.reject_order(pending[-1], ts, "rejected replacement")
+                    rejects_in_row += 1
+                else:
+                    venue.accept(pending[-1], ts)
+                    rejects_in_row = 0
+        for _ in range(8):
+            pending = [
+                o for o in venue.tagged("RTB-LEG:stop_loss")
+                if not o.is_closed and not o._accepted
+            ]
+            if not pending:
+                break
+            venue.accept(pending[-1], ts + 20)
+            ts += 20
+        open_qty = abs(venue.net)
+        assert open_qty > 1e-9, (seed, venue.net_history)
+        accepted = _accepted_stop_quantity(venue)
+        assert accepted + 1e-9 >= open_qty, (
+            seed, direction, entry_order, tp1_close_pct, target_tag,
+            open_qty, accepted,
+            [(o.status.name, float(o.quantity), float(o.leaves_qty), o._accepted)
+             for o in venue.tagged("RTB-LEG:stop_loss")],
+        )
+        if direction == "LONG":
+            assert all(n >= -1e-9 for n in venue.net_history), seed
+        else:
+            assert all(n <= 1e-9 for n in venue.net_history), seed
+        active = [o for o in venue.active_stops() if o._accepted]
+        assert active, (seed, venue.lifecycle)
+        stop = active[-1]
+        venue.fill_order(stop, min(open_qty, float(stop.leaves_qty)),
+                         float(stop.trigger_price), ts + 100)
+        assert venue.net == pytest.approx(0.0, abs=1e-9), (seed, venue.net_history)
+        if direction == "LONG":
+            assert all(n >= -1e-9 for n in venue.net_history), seed
+        else:
+            assert all(n <= 1e-9 for n in venue.net_history), seed
+        closed = [t for t in strat.native_trade_history if t.get("status") == "CLOSED"]
+        assert closed, seed
+        assert sum(float(t["entry_quantity"]) for t in closed) == pytest.approx(
+            total, abs=1e-9
+        )
+        assert sum(float(t.get("exit_fill_quantity") or 0.0) for t in closed) == pytest.approx(
+            total, abs=1e-9
+        )
+        assert len(strat.signals) == 1
+        assert strat._daily_count.get(name, 0) == 1

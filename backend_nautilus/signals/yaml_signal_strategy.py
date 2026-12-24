@@ -2200,6 +2200,44 @@ class YAMLSignalStrategy(Strategy):
                     return qty
         return 0.0
 
+    def _intrabar_close_in_flight(self) -> bool:
+        """True when a dispatched close covering the open quantity is in flight.
+
+        A resting bracket leg that has filled in part (``source ==
+        "bracket_fill"``) protects nothing: its remaining quantity still rests
+        at the venue, so it never counts as an exit in flight even when the leg
+        is a full-close amount (``tp1_close_pct`` 100 or TP2). Only a market or
+        reduce-only close this strategy dispatched, with ``close_pct >= 100``
+        (and covering the open quantity when one is recorded), suppresses stop
+        resize/retry and replaces an accepted replacement stop.
+        """
+        pending = getattr(self, "_pending_native_exit", None)
+        if not isinstance(pending, dict):
+            return False
+        if pending.get("source") == "bracket_fill":
+            return False
+        close_pct = pending.get("close_pct")
+        if close_pct is not None:
+            try:
+                if float(close_pct) < 100.0:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        recorded_qty = pending.get("quantity")
+        if recorded_qty is not None:
+            try:
+                qty = float(recorded_qty)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(qty):
+                return False
+            open_qty = self._intrabar_protection_open_qty(
+                getattr(self, "_native_open_trade", None)
+            )
+            if open_qty > 0.0 and qty + 1e-9 < open_qty:
+                return False
+        return True
+
     def _handle_intrabar_entry_partial_fill(self, fill: dict) -> None:
         """Keep every later entry slice protected through the maker grow path (T5a)."""
         trade = getattr(self, "_native_open_trade", None)
@@ -2366,10 +2404,7 @@ class YAMLSignalStrategy(Strategy):
             self, "_native_open_trade", None
         ) is None:
             return False
-        pending_exit = getattr(self, "_pending_native_exit", None)
-        if isinstance(pending_exit, dict) and float(
-            pending_exit.get("close_pct") or 100.0
-        ) >= 100.0:
+        if self._intrabar_close_in_flight():
             return False
         if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
             return False
@@ -2416,10 +2451,7 @@ class YAMLSignalStrategy(Strategy):
             return
         if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
             return
-        pending_exit = getattr(self, "_pending_native_exit", None)
-        if isinstance(pending_exit, dict) and float(
-            pending_exit.get("close_pct") or 100.0
-        ) >= 100.0:
+        if self._intrabar_close_in_flight():
             return
         if isinstance(getattr(self, "_intrabar_stop_replacement", None), dict):
             return
@@ -5763,11 +5795,7 @@ class YAMLSignalStrategy(Strategy):
         cid_str = str(cid)
         pos = self._current_position
         trade = getattr(self, "_native_open_trade", None)
-        pending_exit = getattr(self, "_pending_native_exit", None)
-        close_in_flight = bool(
-            isinstance(pending_exit, dict)
-            and float(pending_exit.get("close_pct") or 100.0) >= 100.0
-        )
+        close_in_flight = self._intrabar_close_in_flight()
         if (
             pos is None or trade is None
             or getattr(self, "_pending_intrabar_stop_exit", None) is not None

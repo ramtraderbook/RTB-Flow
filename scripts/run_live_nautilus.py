@@ -944,7 +944,11 @@ def _validate_campaign_launch_identity(
         raise ValueError("loaded strategy does not match the candidate's minted YAML hash")
 
 
-def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded_strategy: Any = None) -> None:
+def _check_live_feed_coverage(
+    strategy_name: str, strategies_dir: str, *,
+    loaded_strategy: Any = None,
+    live_depth_actors: tuple[str, ...] = (),
+) -> None:
     """G11: diagnose unfed conditions; advisory unless strict mode is enabled.
 
     Loads `strategy_name` (fail-closed: `strict=True`, mirrors the other
@@ -965,6 +969,10 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded
         Otherwise startup proceeds even in strict mode.
       - Replay-only new depth actors have a separate unconditional startup
         rejection; the Layering override never authorizes those actors.
+      - ``live_depth_actors`` are the depth actors the session will build and
+        feed: an indicator published by one of them is treated as depth-fed
+        (in required and optional blocks) exactly while its actor is built;
+        every other depth indicator keeps the diagnostic above.
     """
     from backend_nautilus.signals.freshness import (
         LIVE_FED_SOURCES,
@@ -1017,9 +1025,29 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded
             )
         return tuple(names)
 
+    fed_depth_keys: set[str] = set()
+    if live_depth_actors:
+        from backend_nautilus.live.live_depth import ACTOR_KEYS
+
+        for actor in live_depth_actors:
+            fed_depth_keys.update(ACTOR_KEYS.get(str(actor), ()))
+
+    def _unfed_names(names: tuple[str, ...]) -> list[tuple[str, str]]:
+        unfed = find_unfed_condition_sources(list(names))
+        if not fed_depth_keys:
+            return unfed
+        return [
+            (indicator, source)
+            for indicator, source in unfed
+            if not (
+                source == "depth"
+                and indicator.split(".", 1)[0] in fed_depth_keys
+            )
+        ]
+
     def _unfed_by_condition(conditions: list[Any]) -> tuple[list[tuple[str, str]], int]:
         per_condition = [
-            find_unfed_condition_sources(list(_resolved_names(c)))
+            _unfed_names(_resolved_names(c))
             for c in conditions
         ]
         pairs = [pair for unfed in per_condition for pair in unfed]
@@ -5629,7 +5657,8 @@ def main() -> None:
         )
         sys.exit(2)
     _check_live_feed_coverage(
-        args.strategy, args.strategies_dir, loaded_strategy=loaded_strategy
+        args.strategy, args.strategies_dir, loaded_strategy=loaded_strategy,
+        live_depth_actors=_intrabar_depth_actor_names,
     )
 
     # ── M1 (fill-fidelity R2/R4): paper + testnet-exec latency-receipt gate ────

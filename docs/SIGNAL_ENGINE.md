@@ -29,8 +29,13 @@
 > slices: cada fill posterior re-dimensiona el stop nativo y reparte TP1/TP2
 > sobre la cantidad final llenada con la misma maquinaria de growth que las
 > entradas maker (`_grow_protective_leg` / `_resize_bracket_sl_to_remaining`);
-> si el stop ya fue aceptado se modifica o reemplaza. En live intrabar no hay
-> modify de `STOP_MARKET` (el adapter 1.231 solo amenda LIMIT y usa
+> si el stop ya fue aceptado se modifica o reemplaza. Un objetivo/stop de
+> bracket que descansa en el venue y se llenó en parte (`source=bracket_fill`,
+> aunque sea una pata de cierre total como TP1 al 100% o TP2) no cuenta como
+> cierre en vuelo: no protege nada y no cancela ni bloquea el
+> reemplazo/reintento del stop; sólo un cierre a mercado o reduce-only despachado
+> que cubra la cantidad abierta se considera salida en vuelo. En live intrabar no
+> hay modify de `STOP_MARKET` (el adapter 1.231 solo amenda LIMIT y usa
 > `new_algo_order` para el stop), así que el reemplazo se ENVÍA PRIMERO y el stop
 > viejo se cancela sólo cuando el nuevo fue aceptado; si el nuevo es rechazado
 > el viejo sigue activo, dos reducciones reduce-only simultáneas no revierten la

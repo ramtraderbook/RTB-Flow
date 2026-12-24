@@ -1603,3 +1603,110 @@ def test_intrabar_hold_lines_not_logged_info_while_bar_close_keeps_logging(tmp_p
     finally:
         logger.removeHandler(handler)
         logger.setLevel(old_level)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Live feed coverage acknowledges depth keys only when their actor is built
+# ─────────────────────────────────────────────────────────────────────────────
+
+_DEPTH_ACTOR_KEYS = [
+    ("LayeringActor", "layering_signal"),
+    ("DepthSnapshotActor", "dom_mid_price"),
+    ("WallActor", "wall_dominant"),
+    ("StackingActor", "stacking_dominant"),
+    ("ExhaustionActor", "exhaustion_signal"),
+    ("PullingActor", "pulling_dominant"),
+    ("SpoofingActor", "spoofing_detected"),
+    ("FlippingActor", "flipping_detected"),
+    ("LTHTActor", "channeling_active"),
+    ("PassiveAbsorptionActor", "passive_absorption_active"),
+    ("PayMovementActor", "pay_up_detected"),
+    ("RefreshingActor", "refreshing_active"),
+]
+
+
+def _write_depth_condition_strategy(tmp_path: Path, name: str, keys) -> None:
+    conditions = [
+        {
+            "module": "depth", "indicator": key, "operator": ">", "value": 0,
+            "description": f"depth key {key}",
+        }
+        for key in keys
+    ]
+    _write_yaml(
+        tmp_path, name,
+        evaluation={"mode": "on_change"},
+        extra={
+            "required_conditions": conditions,
+            "macro_entry_gate_enabled": False,
+        },
+    )
+
+
+def test_live_depth_feed_coverage_paper_flag_treats_built_actors_as_fed(
+    tmp_path, monkeypatch, capsys, caplog,
+):
+    import logging
+    import scripts.run_live_nautilus as live_runner
+
+    name = "live_depth_coverage_paper_probe"
+    _write_depth_condition_strategy(
+        tmp_path, name, [key for _actor, key in _DEPTH_ACTOR_KEYS],
+    )
+    monkeypatch.setenv("RTB_STRICT_LIVE_FEED_COVERAGE", "1")
+    monkeypatch.setattr(live_runner, "_load_dotenv", lambda root: None)
+    monkeypatch.setattr(
+        live_runner, "_check_latency_receipt",
+        lambda *a, **k: (_ for _ in ()).throw(_BoundaryReached("after coverage")),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "run_live_nautilus.py", "--strategy", name, "--strategies-dir", str(tmp_path),
+        "--allow-screening-depth-live",
+    ])
+    with caplog.at_level(logging.ERROR, logger="live.feed_coverage"):
+        with pytest.raises(_BoundaryReached):
+            live_runner.main()
+    assert not any(
+        "NEVER generate" in record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+    )
+    err = capsys.readouterr().err
+    assert "NEVER generate" not in err
+
+
+def test_live_depth_feed_coverage_only_fed_keys_use_built_actor(
+    tmp_path, monkeypatch, capsys,
+):
+    import scripts.run_live_nautilus as live_runner
+
+    layering_name = "live_coverage_layering_probe"
+    _write_depth_condition_strategy(tmp_path, layering_name, ["layering_signal"])
+    # Same key, actor built: treated as fed even in strict mode.
+    monkeypatch.setenv("RTB_STRICT_LIVE_FEED_COVERAGE", "1")
+    live_runner._check_live_feed_coverage(
+        layering_name, str(tmp_path), live_depth_actors=("LayeringActor",),
+    )
+    assert "NEVER generate" not in capsys.readouterr().err
+
+    # A depth key whose own actor was not built still flags and exits strict.
+    dom_name = "live_coverage_dom_probe"
+    _write_depth_condition_strategy(tmp_path, dom_name, ["dom_mid_price"])
+    with pytest.raises(SystemExit) as exc:
+        live_runner._check_live_feed_coverage(
+            dom_name, str(tmp_path), live_depth_actors=("LayeringActor",),
+        )
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert dom_name in err and "dom_mid_price" in err
+    assert "NEVER generate" in err
+
+    # Without a depth session (the other lanes) the message stays as before.
+    with pytest.raises(SystemExit) as exc:
+        live_runner._check_live_feed_coverage(
+            layering_name, str(tmp_path), live_depth_actors=(),
+        )
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "layering_signal" in err
+    assert "NEVER generate" in err
