@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from .models import Decision, EvalPoint, PaperSession, TradeLeg
+from .trace import read_trace_file
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _STD_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) UTC")
@@ -78,6 +79,7 @@ def parse_paper_session(
     snapshot_path: str,
     *,
     strategy_name: str | None = None,
+    trace_path: str | None = None,
 ) -> PaperSession:
     with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
         log_text = _ANSI_RE.sub("", fh.read())
@@ -296,6 +298,22 @@ def parse_paper_session(
         ))
 
     depth_feed = snapshot.get("depth_feed") or {}
+    trace = read_trace_file(trace_path or "")
+    trace_conditions = trace["conditions"]
+    trace_evaluations = trace["evaluations"]
+    book_view = (
+        snapshot.get("raw_l2_book_view")
+        or snapshot.get("book_view")
+        or depth_feed.get("book_view")
+        or trace.get("header", {}).get("book_view")
+    )
+    header_strategies = trace.get("header", {}).get("strategies") or {}
+    cooldown_ms = 0
+    for entry in header_strategies.values():
+        try:
+            cooldown_ms = max(cooldown_ms, int(entry.get("cooldown_ms", 0) or 0))
+        except (TypeError, ValueError):
+            pass
     meta = {
         "source": "paper_log_snapshot",
         "session_id": snapshot.get("session_id"),
@@ -327,10 +345,27 @@ def parse_paper_session(
         "log_evaluations": len(evaluator_rows),
         "log_submitted": len(submitted_rows),
         "log_filled": len(fill_rows),
+        "book_view": book_view,
+        "book_view_details": dict(depth_feed.get("book_view") or {}) if isinstance(depth_feed.get("book_view"), dict) else None,
+        "l2_depth_levels": trace.get("header", {}).get("l2_depth_levels"),
+        "cooldown_ms": cooldown_ms,
+        "trace_available": bool(trace_path and os.path.isfile(trace_path)),
+        "trace_conditions": len(trace_conditions),
+        "trace_evaluations": len(trace_evaluations),
+        "trace_entry_submits": trace["entry_submits"],
+        "trace_fills": trace["fills"],
     }
     heartbeat = snapshot.get("heartbeat_ts")
-    all_ts = [d.timestamp_ms for d in decisions] + [e.timestamp_ms for e in evaluations]
+    conditions = tuple(trace_conditions) if trace_conditions else ()
+    eval_points = tuple(trace_evaluations) if trace_evaluations else tuple(evaluations)
+    all_ts = (
+        [d.timestamp_ms for d in decisions]
+        + [e.timestamp_ms for e in eval_points]
+        + [c.timestamp_ms for c in conditions]
+    )
     start_ms = min(all_ts) if all_ts else None
+    if conditions:
+        meta["session_start_ms"] = int(min(c.timestamp_ms for c in conditions))
     end_ms = int(heartbeat) if isinstance(heartbeat, (int, float)) and heartbeat > 0 else (max(all_ts) if all_ts else None)
     if start_ms is not None and end_ms is not None and end_ms <= start_ms:
         end_ms = start_ms + 1
@@ -338,8 +373,8 @@ def parse_paper_session(
         name=str(snapshot.get("session_id") or os.path.basename(os.path.dirname(snapshot_path)) or "paper"),
         decisions=tuple(decisions),
         trades=tuple(trades),
-        conditions=(),
-        evaluations=tuple(evaluations),
+        conditions=conditions,
+        evaluations=eval_points,
         start_ms=start_ms,
         end_ms=end_ms,
         meta=meta,

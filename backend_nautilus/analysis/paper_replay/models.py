@@ -23,6 +23,9 @@ class Decision:
     status: str = "filled"  # filled | killed | submitted
     client_order_id: str | None = None
     processing_delay_ms: int | None = None
+    best_bid: float | None = None
+    best_ask: float | None = None
+    quote_ts_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,14 @@ class ConditionSample:
     full_condition: bool = False
     discontinuity: bool = False
     position_open: bool | None = None
+    processing_time_ms: int | None = None
+    cooldown_remaining_ms: int | None = None
+    position_side: str | None = None
+    position_quantity: float | None = None
+    held_keys: tuple[str, ...] = ()
+    skipped_snapshots: int | None = None
+    pending_deferred: bool | None = None
+    limit_entry: bool | None = None
 
 
 @dataclass(frozen=True)

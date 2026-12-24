@@ -1,154 +1,24 @@
-"""Run a fresh Replay Nautilus with an evaluation/trace observer.
+"""Run a fresh Replay Nautilus with the shared read-only trace observer.
 
 This does NOT edit any Replay engine file: it wraps the strategy/evaluator
 methods in-process for the duration of `scripts/run_backtest_nautilus.py::main`
-and writes a deterministic JSONL trace used by the paper-vs-Replay comparator.
+and writes a compact trace used by the paper-vs-Replay comparator.
+
+Optional `forced_entries` replays paper entries as given (only exits are later
+compared): normal strategy signals are suppressed, forced entries are injected
+at their paper exchange instants when flat, and skipped overlaps are traced.
 """
 from __future__ import annotations
 
 import json
-import math
+import logging
 import os
 import sys
 from typing import Any
 
+from .observer import SessionObserver, TraceWriter, install_observer
 
-def _json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else str(value)
-    if hasattr(value, "value") and isinstance(getattr(value, "value"), (str, int, float, bool)):
-        return _json_safe(value.value)
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
-    return str(value)
-
-
-def _ops():
-    return {
-        ">": lambda a, b: a > b,
-        "<": lambda a, b: a < b,
-        ">=": lambda a, b: a >= b,
-        "<=": lambda a, b: a <= b,
-        "==": lambda a, b: a == b,
-        "!=": lambda a, b: a != b,
-    }
-
-
-_ONLY_AT_CLOSE_MS = {"1D": 86_400_000, "4h": 14_400_000}
-_ORDERING = {">", "<", ">=", "<="}
-
-
-def _resolve_key(condition: Any, *, value_side: bool) -> tuple[str, str | None]:
-    if value_side:
-        raw = getattr(condition, "value_indicator", None)
-        timeframe = getattr(condition, "value_timeframe", None)
-    else:
-        raw = getattr(condition, "indicator", None)
-        timeframe = getattr(condition, "timeframe", None)
-    if not isinstance(raw, str) or not raw:
-        return "", None
-    base = raw
-    subfield = None
-    if "." in raw:
-        base, subfield = raw.split(".", 1)
-    if timeframe:
-        base = f"{base}_{timeframe}"
-    return base, subfield
-
-
-def _read_registry_value(bridge: Any, module: str, key: str, subfield: str | None) -> Any:
-    if not key:
-        return None
-    try:
-        value = bridge.get(module, key)
-    except Exception:
-        return None
-    if value is None:
-        return None
-    if subfield:
-        if not isinstance(value, dict):
-            return None
-        value = value.get(subfield)
-        if value is None:
-            return None
-    return value
-
-
-def _evaluate_condition_ro(condition: Any, bridge: Any, now_ms: float) -> bool:
-    try:
-        if bridge.get_module(getattr(condition, "module", "")) is None:
-            return False
-    except Exception:
-        return False
-    only = getattr(condition, "only_at_close", None)
-    if only is not None:
-        period = _ONLY_AT_CLOSE_MS.get(only) if isinstance(only, str) else None
-        if period is None or now_ms is None:
-            return False
-        try:
-            now_int = int(float(now_ms))
-        except (TypeError, ValueError):
-            return False
-        if float(now_ms) != now_int or now_int % period != 0:
-            return False
-    base, subfield = _resolve_key(condition, value_side=False)
-    module = str(getattr(condition, "module", ""))
-    value = _read_registry_value(bridge, module, base, subfield)
-    if value is None:
-        return False
-    value_indicator = getattr(condition, "value_indicator", None)
-    if value_indicator is None:
-        cond_value = getattr(condition, "value", None)
-    else:
-        if getattr(condition, "value_lag_evaluations", None) is not None:
-            # Lag history is not reconstructed by this read-only observer.
-            return False
-        base2, subfield2 = _resolve_key(condition, value_side=True)
-        cond_value = _read_registry_value(bridge, module, base2, subfield2)
-        if cond_value is None:
-            return False
-    op_name = getattr(condition, "operator", None)
-    op = _ops().get(op_name)
-    if op is None:
-        return False
-    if op_name in _ORDERING and (isinstance(value, str) or isinstance(cond_value, str)):
-        return False
-    if value_indicator is not None and op_name in _ORDERING:
-        for v in (value, cond_value):
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-                return False
-    try:
-        return bool(op(value, cond_value))
-    except (TypeError, ValueError):
-        return False
-
-
-def _strategy_condition_state(strategy: Any, bridge: Any, now_ms: float) -> dict[str, Any]:
-    required = {}
-    for cond in (getattr(strategy, "required_conditions", None) or []):
-        required[str(getattr(cond, "description", ""))] = _evaluate_condition_ro(cond, bridge, now_ms)
-    optional = {}
-    optional_cfg = getattr(strategy, "optional_conditions", None)
-    optional_total_passed = 0
-    min_required = 0
-    if optional_cfg is not None:
-        min_required = int(getattr(optional_cfg, "min_required", 0) or 0)
-        for cond in (getattr(optional_cfg, "conditions", None) or []):
-            met = _evaluate_condition_ro(cond, bridge, now_ms)
-            optional[str(getattr(cond, "description", ""))] = met
-            if met:
-                optional_total_passed += 1
-    required_all = all(required.values()) if required else True
-    optional_ok = optional_total_passed >= min_required
-    return {
-        "required_met": required,
-        "optional_met": optional,
-        "full_condition": bool(required_all and optional_ok),
-    }
+_LOGGER = logging.getLogger("analysis.paper_replay.replay_trace")
 
 
 def run_traced_replay(
@@ -157,14 +27,10 @@ def run_traced_replay(
     *,
     span_start_ms: int | None = None,
     span_end_ms: int | None = None,
+    l2_depth_levels: int | None = None,
+    forced_entries: list[dict[str, Any]] | None = None,
 ) -> int:
-    """Run `scripts/run_backtest_nautilus.py` in-process with a JSONL trace.
-
-    When `span_start_ms`/`span_end_ms` are given, the heavy feeds are bounded
-    to that span (the cut private data dir only contains span aggTrades; the
-    depth/raw-L2 reads are filtered to the same span so a two-UTC-day Replay
-    does not process the whole calendar days).
-    """
+    """Run `scripts/run_backtest_nautilus.py` in-process with a trace."""
     if os.name == "nt":
         try:
             import ctypes
@@ -177,8 +43,8 @@ def run_traced_replay(
     from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
     from backend_nautilus.signals.yaml_signal_strategy import (
         YAMLSignalStrategy,
-        _entry_condition_registry_keys,
     )
+    from backend_nautilus.signals.models import EvaluationResult, MacroEntryDecision
     import scripts.run_backtest_nautilus as runner
     from backend_nautilus.backtest.data_loader import DataLoader
     import backend_nautilus.backtest.engine_runner as engine_runner_mod
@@ -233,8 +99,6 @@ def run_traced_replay(
                 while window_start < day_end_ms:
                     window_end = min(window_start + _RAW_L2_SUB_WINDOW_MS, day_end_ms)
                     if window_end <= lo or window_start >= hi:
-                        # Keep an exact 1:1 batch-to-window slot for the outer
-                        # chunked day loop; an empty batch adds nothing.
                         yield []
                         window_start = window_end
                         continue
@@ -261,158 +125,227 @@ def run_traced_replay(
                         sample_ts += interval
                     yield batch
                     window_start = window_end
+            # Forced entries never processed before end of tape are marked skipped.
+            if forced_state is not None:
+                _emit_remaining_forced_skips()
 
         return _gen()
 
-    os.makedirs(os.path.dirname(os.path.abspath(trace_path)) or ".", exist_ok=True)
-    trace_fh = open(trace_path, "w", encoding="utf-8", buffering=1)
-    state: dict[str, Any] = {"last_sig": {}, "first": {}}
+    writer = TraceWriter(trace_path)
+    observer = SessionObserver(
+        writer, side="replay", l2_depth_levels=l2_depth_levels,
+    )
+    forced_state: dict[str, Any] | None = None
+    forced_restore: list[tuple[Any, str, Any, bool]] = []
 
-    def emit(row: dict[str, Any]) -> None:
+    def _emit_forced_event(event: dict[str, Any]) -> None:
         try:
-            trace_fh.write(json.dumps(row, sort_keys=True, ensure_ascii=False, default=str))
-            trace_fh.write("\n")
-        except Exception:
-            pass
-
-    orig_maybe = YAMLSignalStrategy._maybe_evaluate_on_change
-    orig_eval = TriggerEvaluator.evaluate_strategy
-    orig_limit = YAMLSignalStrategy._submit_native_limit_tif_entry
-    orig_market = YAMLSignalStrategy._submit_native_market_entry
-
-    def wrapped_maybe(self, now_ms, ts_event, price, *, discontinuity=False):
-        result = orig_maybe(self, now_ms, ts_event, price, discontinuity=discontinuity)
-        try:
-            strategies = getattr(self, "_strategies", None) or {}
-            bridge = getattr(getattr(self, "_trigger_evaluator", None), "registry", None)
-            registry = getattr(getattr(self, "_config", None), "registry", None)
-            if bridge is not None and registry is not None:
-                for name, strategy in sorted(strategies.items()):
-                    keys: set[str] = set()
-                    for cond in (getattr(strategy, "required_conditions", None) or []):
-                        keys.update(_entry_condition_registry_keys(cond))
-                    opt = getattr(strategy, "optional_conditions", None)
-                    if opt is not None:
-                        for cond in (getattr(opt, "conditions", None) or []):
-                            keys.update(_entry_condition_registry_keys(cond))
-                    watched = tuple(sorted(keys))
-                    values = {}
-                    for key in watched:
-                        try:
-                            values[key] = _json_safe(registry.get(key))
-                        except Exception:
-                            values[key] = None
-                    signature = json.dumps(values, sort_keys=True, ensure_ascii=False, default=str)
-                    changed = (name not in state["first"]) or (state["last_sig"].get(name) != signature)
-                    if not changed and not discontinuity:
-                        continue
-                    cond_state = _strategy_condition_state(strategy, bridge, now_ms)
-                    state["first"][name] = True
-                    state["last_sig"][name] = signature
-                    position_open = bool(
-                        getattr(self, "_current_position", None) is not None
-                        or getattr(self, "_native_open_trade", None) is not None
-                    )
-                    emit({
-                        "kind": "condition",
-                        "ts_ms": int(now_ms),
-                        "ts_event_ns": int(ts_event or 0),
-                        "strategy": str(name),
-                        "values": values,
-                        "required_met": cond_state["required_met"],
-                        "optional_met": cond_state["optional_met"],
-                        "full_condition": cond_state["full_condition"],
-                        "discontinuity": bool(discontinuity),
-                        "position_open": position_open,
-                        "price": _json_safe(price),
-                    })
+            writer.emit(event)
         except Exception as exc:
-            emit({"kind": "trace_error", "where": "condition", "error": f"{type(exc).__name__}: {exc}"})
-        return result
+            observer.fail("forced_event", exc)
 
-    def wrapped_eval(self, strategy, context, now_ms):
-        result = orig_eval(self, strategy, context, now_ms)
-        try:
-            emit({
-                "kind": "evaluation",
-                "ts_ms": int(now_ms),
-                "strategy": str(getattr(strategy, "name", "?")),
-                "signal": str(getattr(result, "signal", "HOLD")),
-                "required_met": _json_safe(dict(getattr(result, "required_met", {}) or {})),
-                "optional_met": _json_safe(dict(getattr(result, "optional_met", {}) or {})),
-                "optional_passed": int(getattr(result, "optional_passed", 0) or 0),
-                "convergence_score": int(getattr(result, "convergence_score", 0) or 0),
-                "all_conditions_met": bool(getattr(result, "all_conditions_met", False)),
-                "macro_entry_decision": _json_safe(getattr(result, "macro_entry_decision", None)),
+    def _emit_remaining_forced_skips() -> None:
+        if forced_state is None:
+            return
+        schedule = forced_state["schedule"]
+        while forced_state["next"] < len(schedule):
+            item = schedule[forced_state["next"]]
+            _emit_forced_event({
+                "k": "fe", "idx": int(item["index"]),
+                "ft": int(item["time_ms"]), "t": None,
+                "side": str(item["side"]), "ok": 0, "why": "not_reached",
+                "cid": None,
             })
-        except Exception as exc:
-            emit({"kind": "trace_error", "where": "evaluation", "error": f"{type(exc).__name__}: {exc}"})
-        return result
+            forced_state["next"] += 1
 
-    def _wrap_submit(orig_fn, fn_label):
-        def wrapped(self, sig, side, qty, *args, **kwargs):
-            meta = dict(getattr(self, "_pending_native_entry", None) or {})
-            result = orig_fn(self, sig, side, qty, *args, **kwargs)
+    # Install forced-entry wrappers first (if requested), then the observer so
+    # the observer also sees the synthetic evaluation events.
+    if forced_entries is not None:
+        schedule = sorted(
+            [dict(x) for x in forced_entries],
+            key=lambda x: (int(x.get("time_ms", 0)), int(x.get("index", 0))),
+        )
+        forced_state = {"schedule": schedule, "next": 0}
+        orig_maybe_forced = YAMLSignalStrategy._maybe_evaluate_on_change
+        orig_eval_forced = TriggerEvaluator.evaluate_strategy
+        orig_cooldown = YAMLSignalStrategy._check_cooldown
+
+        def _forced_maybe(self, now_ms, ts_event, price, *, discontinuity=False):
+            result = orig_maybe_forced(self, now_ms, ts_event, price, discontinuity=discontinuity)
             try:
-                pending_after = getattr(self, "_pending_native_entry", None)
-                cid = None
-                if isinstance(pending_after, dict):
-                    cid = pending_after.get("client_order_id")
-                if cid is None:
-                    cid = meta.get("client_order_id")
-                side_val = getattr(getattr(sig, "type", None), "value", None)
-                if side_val is None:
-                    side_val = str(getattr(sig, "type", ""))
-                if side_val in ("LONG", "SHORT"):
-                    side_out = str(side_val)
-                else:
-                    side_out = "LONG" if str(side_val) in ("BUY", "LONG") else "SHORT"
-                emit({
-                    "kind": "entry_submit",
-                    "fn": fn_label,
-                    "ts_ms": int(meta.get("submit_time") or meta.get("intended_time") or 0),
-                    "decision_time_ms": int(meta["intended_time"]) if meta.get("intended_time") is not None else None,
-                    "decision_price": _json_safe(meta.get("intended_price")),
-                    "submit_time_ms": int(meta["submit_time"]) if meta.get("submit_time") is not None else None,
-                    "submit_price": _json_safe(meta.get("submit_price")),
-                    "side": side_out,
-                    "result": bool(result),
-                    "outcome": _json_safe(getattr(self, "_native_entry_submit_outcome", None)),
-                    "client_order_id": str(cid) if cid is not None else None,
-                    "strategy": str(getattr(sig, "strategy_name", "")),
-                })
+                st = forced_state
+                if st is not None:
+                    while st["next"] < len(st["schedule"]):
+                        item = st["schedule"][st["next"]]
+                        if float(now_ms) < float(item["time_ms"]):
+                            break
+                        idx = int(item["index"])
+                        side = str(item["side"])
+                        decision_price = item.get("decision_price")
+                        if decision_price is None:
+                            decision_price = float(price or 0.0)
+                        blocked = (
+                            getattr(self, "_current_position", None) is not None
+                            or getattr(self, "_native_open_trade", None) is not None
+                            or getattr(self, "_pending_native_entry", None) is not None
+                            or getattr(self, "_deferred_native_entry", None) is not None
+                            or getattr(self, "_limit_entry", None) is not None
+                            or getattr(self, "_pending_native_exit", None) is not None
+                        )
+                        if blocked:
+                            _emit_forced_event({
+                                "k": "fe", "idx": idx, "ft": int(item["time_ms"]),
+                                "t": int(round(float(now_ms))), "side": side,
+                                "ok": 0, "why": "position_open_or_pending",
+                                "cid": None,
+                            })
+                            st["next"] += 1
+                            continue
+                        evaluator = getattr(self, "_trigger_evaluator", None)
+                        if evaluator is None:
+                            st["next"] += 1
+                            break
+                        evaluator._forced_active = True
+                        evaluator._forced_side = side
+                        evaluator._forced_price = float(decision_price)
+                        try:
+                            self._evaluate(float(now_ms), price_override=float(decision_price))
+                        finally:
+                            evaluator._forced_active = False
+                        pending = getattr(self, "_pending_native_entry", None)
+                        cid = pending.get("client_order_id") if isinstance(pending, dict) else None
+                        ok = isinstance(pending, dict) or getattr(self, "_deferred_native_entry", None) is not None
+                        _emit_forced_event({
+                            "k": "fe", "idx": idx, "ft": int(item["time_ms"]),
+                            "t": int(round(float(now_ms))), "side": side,
+                            "ok": 1 if ok else 0,
+                            "why": None if ok else "entry_refused",
+                            "cid": str(cid) if cid is not None else None,
+                        })
+                        st["next"] += 1
+                        break
             except Exception as exc:
-                emit({"kind": "trace_error", "where": "entry_submit", "error": f"{type(exc).__name__}: {exc}"})
+                observer.fail("forced_maybe", exc)
             return result
-        return wrapped
 
-    old_argv = list(sys.argv)
-    sys.argv = ["scripts/run_backtest_nautilus.py", *replay_argv]
-    YAMLSignalStrategy._maybe_evaluate_on_change = wrapped_maybe
-    TriggerEvaluator.evaluate_strategy = wrapped_eval
-    YAMLSignalStrategy._submit_native_limit_tif_entry = _wrap_submit(orig_limit, "limit_tif")
-    YAMLSignalStrategy._submit_native_market_entry = _wrap_submit(orig_market, "market")
-    if span_start_ms is not None or span_end_ms is not None:
-        DataLoader.load_depth = _bounded_load_depth
-        engine_runner_mod.iter_raw_l2_engine_batches = _bounded_iter_raw_l2_engine_batches
-    code = 0
+        def _forced_eval(self, strategy, context, now_ms):
+            if not getattr(self, "_forced_active", False):
+                try:
+                    return self._make_hold(
+                        strategy, context, now_ms, "forced_replay_no_signal",
+                        decision=MacroEntryDecision.BYPASSED,
+                    )
+                except Exception:
+                    return EvaluationResult(
+                        strategy_name=strategy.name, timestamp=now_ms,
+                        conditions_total=0, conditions_passed=0,
+                        all_conditions_met=False, signal="HOLD",
+                        macro_entry_decision=MacroEntryDecision.BYPASSED,
+                    )
+            try:
+                side = str(getattr(self, "_forced_side", "LONG"))
+                price = float(getattr(self, "_forced_price", 0.0))
+                stop = self._calculate_stop_loss(strategy.stop_loss, price, side)
+                tp1 = self._calculate_take_profit(strategy.take_profit, price, stop, side)
+                tp2 = (
+                    self._calculate_take_profit(strategy.take_profit_2, price, stop, side)
+                    if getattr(strategy, "take_profit_2", None) is not None else None
+                )
+                size_pct = self._get_position_size(strategy.position_size, 0)
+                rr = (
+                    abs(tp1 - price) / abs(price - stop)
+                    if stop is not None and tp1 is not None and price != stop else None
+                )
+                return EvaluationResult(
+                    strategy_name=strategy.name,
+                    timestamp=now_ms,
+                    conditions_total=1,
+                    conditions_passed=1,
+                    all_conditions_met=True,
+                    required_met={"forced": True},
+                    optional_met={},
+                    optional_passed=0,
+                    optional_required=0,
+                    convergence_score=1,
+                    market_mode="FORCED",
+                    market_mode_allows=True,
+                    macro_entry_decision=MacroEntryDecision.BYPASSED,
+                    signal=side,
+                    reason=f"FORCED — {side}",
+                    entry_price=price,
+                    stop_loss_price=stop,
+                    take_profit_price=tp1,
+                    take_profit_2_price=tp2,
+                    position_size_pct=size_pct,
+                    risk_reward_ratio=rr,
+                )
+            except Exception as exc:
+                observer.fail("forced_eval", exc)
+                return EvaluationResult(
+                    strategy_name=strategy.name, timestamp=now_ms,
+                    conditions_total=0, conditions_passed=0,
+                    all_conditions_met=False, signal="HOLD",
+                    macro_entry_decision=MacroEntryDecision.BYPASSED,
+                )
+
+        def _forced_cooldown(self, strategy_name, cooldown_s, now_ms):
+            return True
+
+        def _patch_forced(target, name, new):
+            original = getattr(target, name)
+            had_own = name in getattr(target, "__dict__", {})
+            setattr(target, name, new)
+            forced_restore.append((target, name, original, had_own))
+
+        _patch_forced(YAMLSignalStrategy, "_maybe_evaluate_on_change", _forced_maybe)
+        _patch_forced(TriggerEvaluator, "evaluate_strategy", _forced_eval)
+        _patch_forced(YAMLSignalStrategy, "_check_cooldown", _forced_cooldown)
+
+    handle = None
     try:
         try:
-            runner.main()
-        except SystemExit as exc:
-            if isinstance(exc.code, int):
-                code = exc.code
-            elif exc.code is None:
-                code = 0
-            else:
-                code = 1
+            handle = install_observer(
+                YAMLSignalStrategy, writer=writer, side="replay",
+                observer=observer, evaluator_cls=TriggerEvaluator,
+            )
+        except Exception as exc:
+            observer.fail("install", exc)
+        if span_start_ms is not None or span_end_ms is not None:
+            DataLoader.load_depth = _bounded_load_depth
+            engine_runner_mod.iter_raw_l2_engine_batches = _bounded_iter_raw_l2_engine_batches
+
+        old_argv = list(sys.argv)
+        sys.argv = ["scripts/run_backtest_nautilus.py", *replay_argv]
+        code = 0
+        try:
+            try:
+                runner.main()
+            except SystemExit as exc:
+                if isinstance(exc.code, int):
+                    code = exc.code
+                elif exc.code is None:
+                    code = 0
+                else:
+                    code = 1
+        finally:
+            sys.argv = old_argv
+            DataLoader.load_depth = orig_load_depth
+            engine_runner_mod.iter_raw_l2_engine_batches = orig_iter_raw
+            if handle is not None:
+                handle.uninstall()
+            for target, name, original, had_own in reversed(forced_restore):
+                try:
+                    if had_own:
+                        setattr(target, name, original)
+                    else:
+                        delattr(target, name)
+                except Exception as exc:
+                    observer.fail(f"restore {name}", exc)
+        return code
     finally:
-        DataLoader.load_depth = orig_load_depth
-        engine_runner_mod.iter_raw_l2_engine_batches = orig_iter_raw
-        YAMLSignalStrategy._maybe_evaluate_on_change = orig_maybe
-        TriggerEvaluator.evaluate_strategy = orig_eval
-        YAMLSignalStrategy._submit_native_limit_tif_entry = orig_limit
-        YAMLSignalStrategy._submit_native_market_entry = orig_market
-        sys.argv = old_argv
-        trace_fh.close()
-    return code
+        if forced_state is not None:
+            try:
+                _emit_remaining_forced_skips()
+            except Exception as exc:
+                observer.fail("forced_remaining", exc)
+        writer.close()

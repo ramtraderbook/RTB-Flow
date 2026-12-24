@@ -65,7 +65,7 @@ def _samples(points):
     )
 
 
-def _session(name, decisions, trades, cond_points=((0, True), (1000, False)), start=0, end=2000):
+def _session(name, decisions, trades, cond_points=((0, True), (1000, False)), start=0, end=2000, meta=None):
     return SessionData(
         name=name,
         decisions=tuple(decisions),
@@ -74,6 +74,7 @@ def _session(name, decisions, trades, cond_points=((0, True), (1000, False)), st
         evaluations=(),
         start_ms=start,
         end_ms=end,
+        meta=dict(meta or {}),
     )
 
 
@@ -255,3 +256,420 @@ def test_assemble_data_checks_id_continuity_and_writes_cut_rows(tmp_path):
     pq.write_table(table.take([3]), bad / "seg-13-13.parquet")
     with pytest.raises(ValueError, match="id (range mismatch|discontinuity)"):
         scan_agg_trades_tape(bad)
+
+
+def test_paper_lane_refuses_forbidden_flags_and_abbreviations_before_import():
+    import pytest
+    from backend_nautilus.analysis.paper_replay.paper_trace import (
+        assert_paper_only_argv,
+        build_paper_argv,
+    )
+
+    for bad in (
+        "--testnet", "--testnet-exec", "--real", "--mainnet-exec",
+        "--test", "--testn", "--testnet-e", "--rea", "--main", "--mainnet",
+        "--real=true",
+    ):
+        with pytest.raises(ValueError, match="paper-only"):
+            assert_paper_only_argv(["--strategy", "x", bad])
+    assert_paper_only_argv(["--strategy", "x", "--capital", "500"])
+
+    class Args:
+        strategy = "paper_l2_smoke"
+        strategies_dir = "D:/s"
+        data_dir = "D:/d"
+        state_file = "D:/st.json"
+        session_id = "ev1"
+        capital = 500.0
+        leverage = 5
+        fees_pct = 0.055
+        maker_fees_pct = 0.02
+        heartbeat = 60
+        verbose = False
+        allow_latency_unvalidated = True
+        allow_robustness_unvalidated = True
+        allow_screening_depth_live = True
+        native_brackets = False
+        l2_depth_levels = 1234
+
+    argv = build_paper_argv(Args())
+    assert "--l2-depth-levels" in argv
+    assert argv[argv.index("--l2-depth-levels") + 1] == "1234"
+    assert "--execution-mode" in argv and "nautilus_trade_fill" in argv
+    assert not any(x.startswith(("--testnet", "--real", "--mainnet")) for x in argv)
+
+
+def test_observer_is_behaviour_neutral_bounded_and_records_new_trace_fields(tmp_path):
+    from types import SimpleNamespace
+    from backend_nautilus.analysis.paper_replay.observer import (
+        TraceWriter,
+        install_observer,
+    )
+    from backend_nautilus.analysis.paper_replay.trace import read_trace_file
+    from backend_nautilus.signals.models import OptionalConditionsConfig, SignalCondition
+
+    values = {"x": 1.0, "ask": 10.0, "bid": 5.0, "layering_signal": "OK"}
+
+    class Registry:
+        def get(self, key):
+            return values.get(key)
+
+    class Bridge:
+        def get(self, module, key):
+            return values.get(key)
+
+        def get_module(self, name):
+            return object()
+
+    class DummyStrategy:
+        def __init__(self):
+            self.calls = []
+            self.orders = []
+            self.signals = []
+            self.fills = []
+            self.quotes = []
+            self._strategies = {"s": SimpleNamespace(
+                name="s", enabled=True, cooldown_seconds=20,
+                required_conditions=[
+                    SignalCondition(module="depth", indicator="x", operator=">", value=0, description="x>0"),
+                    SignalCondition(module="depth", indicator="ask", operator=">", value=None, value_indicator="bid", description="ask>bid"),
+                ],
+                optional_conditions=OptionalConditionsConfig(
+                    min_required=0,
+                    conditions=[SignalCondition(module="depth", indicator="layering_signal", operator="!=", value="NONE", description="layering")],
+                ),
+            )}
+            self._config = SimpleNamespace(registry=Registry(), live_mode=True)
+            self._trigger_evaluator = SimpleNamespace(registry=Bridge())
+            self._last_signal_time = {}
+            self._current_position = None
+            self._native_open_trade = None
+            self._on_change_depth_holds = {"h1": (frozenset({"x"}), 1)}
+            self._deferred_native_entry = None
+            self._limit_entry = None
+            self._pending_native_entry = None
+            self._native_entry_submit_outcome = None
+            self._live_depth_session = SimpleNamespace(
+                _dispatcher=SimpleNamespace(_skipped_total=3),
+            )
+            self.cache = SimpleNamespace(order=lambda cid: SimpleNamespace(tags=["RTB-LEG:take_profit_1"]))
+
+        def _maybe_evaluate_on_change(self, now_ms, ts_event, price, *, discontinuity=False):
+            self.calls.append(("cond", int(now_ms), int(ts_event), price, discontinuity))
+
+        def on_quote_tick(self, tick):
+            self.quotes.append((int(tick.ts_event), float(tick.bid_price), float(tick.ask_price)))
+
+        def on_order_filled(self, event):
+            self.fills.append((str(event.client_order_id), int(event.ts_event), float(event.last_px)))
+
+        def _submit_native_limit_tif_entry(self, sig, side, qty, limit_price, entry_order):
+            self.orders.append((str(sig), str(side), float(qty), float(limit_price), str(entry_order)))
+            if self._pending_native_entry is None:
+                self._pending_native_entry = {}
+            self._pending_native_entry["client_order_id"] = "cid-1"
+            self._native_entry_submit_outcome = "submitted"
+            return True
+
+        def _submit_native_market_entry(self, sig, side, qty):
+            self.orders.append((str(sig), str(side), float(qty)))
+            if self._pending_native_entry is None:
+                self._pending_native_entry = {}
+            self._pending_native_entry["client_order_id"] = "cid-2"
+            self._native_entry_submit_outcome = "submitted"
+            return True
+
+    def run_sequence(cls):
+        values.update({"x": 1.0, "ask": 10.0, "bid": 5.0, "layering_signal": "OK"})
+        s = cls()
+        s._maybe_evaluate_on_change(1000, 1000_000_000, 100.0)
+        s._maybe_evaluate_on_change(1000, 1000_000_000, 100.0)  # no change -> not written
+        s.on_quote_tick(SimpleNamespace(ts_event=1000_000_000, bid_price=99.5, ask_price=100.5))
+        values["ask"] = 3.0  # condition flips false
+        s._maybe_evaluate_on_change(1100, 1100_000_000, 100.0)
+        s._live_depth_session._dispatcher._skipped_total = 4  # skipped change
+        s._last_signal_time["s"] = 1000.0
+        s._current_position = SimpleNamespace(direction="LONG", remaining_pct=100.0)
+        s._maybe_evaluate_on_change(1150, 1150_000_000, 100.0)
+        s._pending_native_entry = {
+            "intended_time": 1200.0, "intended_price": 100.0,
+            "submit_time": 1201.0, "submit_price": 100.1,
+            "client_order_id": "cid-1",
+        }
+        sig = SimpleNamespace(strategy_name="s", type=SimpleNamespace(value="LONG"))
+        s._submit_native_limit_tif_entry(sig, "BUY", 0.02, 100.2, "limit_fok")
+        s.on_order_filled(SimpleNamespace(client_order_id="cid-1", ts_event=1250_000_000, last_px=100.1,
+                                        order_side="BUY", order_type="LIMIT", last_qty=0.02,
+                                        commission=0.01))
+        s._signals_public = list(s.signals)
+        return s
+
+    baseline = run_sequence(DummyStrategy)
+    obs_dir = tmp_path / "trace.jsonl"
+    writer = TraceWriter(obs_dir, max_queue=64)
+    handle = install_observer(DummyStrategy, writer=writer, side="paper", clock_ms=lambda: 9000, l2_depth_levels=1234)
+    try:
+        observed = run_sequence(DummyStrategy)
+    finally:
+        handle.uninstall()
+        writer.close()
+
+    assert observed.calls == baseline.calls
+    assert observed.orders == baseline.orders
+    assert observed.quotes == baseline.quotes
+    assert observed.fills == baseline.fills
+    assert observed.signals == baseline.signals
+    assert writer.stats["errors"] == 0
+
+    lines = obs_dir.read_text(encoding="utf-8").splitlines()
+    assert lines and all(len(line) < 400 for line in lines)
+    parsed = read_trace_file(str(obs_dir))
+    conds = parsed["conditions"]
+    assert len(conds) == 3  # initial + value change + skipped change; duplicate suppressed
+    first = conds[0]
+    assert first.timestamp_ms == 1000
+    assert first.processing_time_ms == 9000
+    assert first.values["x"] == 1.0
+    assert first.full_condition is True
+    assert first.held_keys == ("h1",)
+    assert first.skipped_snapshots == 3
+    assert conds[-1].cooldown_remaining_ms > 0
+    assert conds[-1].position_open is True
+    assert parsed["header"]["l2_depth_levels"] == 1234
+    assert parsed["entry_submits"][0]["best_bid"] == 99.5
+    assert parsed["entry_submits"][0]["best_ask"] == 100.5
+    assert parsed["fills"][0]["role"] == "take_profit_1"
+    assert parsed["fills"][0]["target"] is True
+    assert parsed["fills"][0]["best_bid"] == 99.5
+
+
+def test_condition_intervals_warmup_and_edge_differences():
+    cond_paper = ((
+        ConditionSample(0, {"x": 1.0}, {"a": True}, {}, True),
+        ConditionSample(100_000, {"x": 0.0}, {"a": False}, {}, False),
+        ConditionSample(350_000, {"x": 1.0}, {"a": True}, {}, True),
+        ConditionSample(450_000, {"x": 0.0}, {"a": False}, {}, False),
+        ConditionSample(500_000, {"x": 1.0}, {"a": True}, {}, True),
+    ))
+    cond_replay = ((
+        ConditionSample(0, {"x": 1.0}, {"a": True}, {}, True),
+        ConditionSample(150_000, {"x": 0.0}, {"a": False}, {}, False),
+        ConditionSample(350_000, {"x": 1.0}, {"a": True}, {}, True),
+        ConditionSample(400_000, {"x": 0.0}, {"a": False}, {}, False),
+        ConditionSample(500_000, {"x": 1.0}, {"a": True}, {}, True),
+        ConditionSample(550_000, {"x": 0.0}, {"a": False}, {}, False),
+    ))
+    paper = SessionData("paper", conditions=cond_paper, start_ms=0, end_ms=600_000,
+                        meta={"session_start_ms": 0})
+    replay = SessionData("replay", conditions=cond_replay, start_ms=0, end_ms=600_000)
+
+    result = compare_sessions(paper, replay, condition_edge_tolerance_ms=100_000)
+    sig = result["signals"]
+    assert sig["condition_interval_agreement_pct"] == round(200 / 350 * 100, 4)
+    assert sig["condition_state_time_agreement_pct"] == 75.0
+    assert sig["condition_interval_agreement_warmup_pct"] == round(100 / 150 * 100, 4)
+    assert sig["condition_interval_agreement_post_warmup_pct"] == 50.0
+    assert sig["condition_state_time_agreement_warmup_pct"] == round(250 / 300 * 100, 4)
+    assert sig["condition_state_time_agreement_post_warmup_pct"] == round(200 / 300 * 100, 4)
+    assert sig["paper_warmup_period_ms"] == [0, 300_000]
+    edges = sig["condition_edge_differences"]
+    assert edges["starts"]["count"] == 3
+    assert edges["starts"]["max"] == 0
+    assert edges["ends"]["count"] == 3
+    assert edges["ends"]["min"] == -50_000
+    assert edges["ends"]["p50"] == 50_000
+    assert edges["ends"]["max"] == 50_000
+
+
+def test_unmatched_trade_classification_and_position_independent_exits():
+    from backend_nautilus.analysis.paper_replay.compare import compare_position_independent_exits
+
+    # Matched trade exits at 2000 (paper) vs 5000 (replay), leaving Replay open.
+    matched_p = _trade(1000, exit_reason="take_profit_2", exit_ts=2000, pnl=1.0)
+    matched_r = _trade(1000, exit_reason="take_profit_2", exit_ts=5000, pnl=1.0)
+    # Paper entries while Replay is open (3000) and while paper's own 3000 trade is open (3500).
+    p3000 = _trade(3000, exit_reason="take_profit_1", exit_ts=4000, pnl=0.2)
+    r3500 = _trade(3500, exit_reason="stop_loss", exit_ts=4500, pnl=-0.1)
+    # Refused/killed: paper trade exists while Replay decision killed at same time.
+    p8000 = _trade(8000, exit_reason="stop_loss", exit_ts=8500, pnl=-0.2)
+    # Signal difference: paper trade at 12000 while Replay condition false.
+    p12000 = _trade(12000, exit_reason="stop_loss", exit_ts=12500, pnl=-0.2)
+    # Unexplained: Replay-only entry while both conditions true and flat.
+    r16000 = _trade(16000, exit_reason="take_profit_2", exit_ts=16500, pnl=0.3)
+
+    paper = SessionData(
+        "paper",
+        decisions=(
+            _decision(1000), _decision(3000), _decision(8000), _decision(12000),
+        ),
+        trades=(matched_p, p3000, p8000, p12000),
+        conditions=_samples(((0, True), (11000, True), (11500, False), (12000, True), (14000, True))),
+        start_ms=0, end_ms=20000,
+        meta={"cooldown_ms": 0},
+    )
+    replay = SessionData(
+        "replay",
+        decisions=(
+            _decision(1000), _decision(3500),
+            _decision(8000, status="killed"),
+            _decision(16000),
+        ),
+        trades=(matched_r, r3500, r16000),
+        conditions=_samples(((0, True), (11000, False), (11500, False), (12000, False), (14000, True))),
+        start_ms=0, end_ms=20000,
+        meta={"cooldown_ms": 0},
+    )
+    # Re-seed condition samples with actual points (helper only sets values).
+    from backend_nautilus.analysis.paper_replay.models import ConditionSample
+    paper = SessionData(
+        "paper", decisions=paper.decisions, trades=paper.trades,
+        conditions=(
+            ConditionSample(0, {"x": 1.0}, {"a": True}, {}, True),
+            ConditionSample(11000, {"x": 1.0}, {"a": True}, {}, True),
+            ConditionSample(11500, {"x": 0.0}, {"a": False}, {}, False),
+            ConditionSample(12000, {"x": 1.0}, {"a": True}, {}, True),
+            ConditionSample(14000, {"x": 1.0}, {"a": True}, {}, True),
+        ),
+        start_ms=0, end_ms=20000, meta={"cooldown_ms": 0},
+    )
+    replay = SessionData(
+        "replay", decisions=replay.decisions, trades=replay.trades,
+        conditions=(
+            ConditionSample(0, {"x": 1.0}, {"a": True}, {}, True),
+            ConditionSample(11000, {"x": 0.0}, {"a": False}, {}, False),
+            ConditionSample(11500, {"x": 0.0}, {"a": False}, {}, False),
+            ConditionSample(12000, {"x": 0.0}, {"a": False}, {}, False),
+            ConditionSample(14000, {"x": 1.0}, {"a": True}, {}, True),
+        ),
+        start_ms=0, end_ms=20000, meta={"cooldown_ms": 0},
+    )
+    result = compare_sessions(paper, replay, decision_tolerance_ms=100, trade_tolerance_ms=100)
+    cls = result["unmatched_trade_classification"]
+    by_time = {item["decision_time_ms"]: item for item in cls["items"]}
+    assert by_time[3000]["classification"] == "position_or_cooldown_shift"
+    assert by_time[3000]["named_exit"]["matched_entry_decision_ms"] == 1000
+    assert by_time[3000]["named_exit"]["exit_reason"] == "take_profit_2"
+    assert by_time[3500]["classification"] == "position_or_cooldown_shift"
+    assert by_time[3500]["named_exit"]["matched_entry_decision_ms"] == 1000
+    assert by_time[8000]["classification"] == "refused_or_killed_entry"
+    assert by_time[12000]["classification"] == "signal_difference"
+    assert by_time[16000]["classification"] == "unexplained"
+    assert by_time[16000]["defect_candidate"] is True
+    assert [x["decision_time_ms"] for x in cls["defect_candidates"]] == [16000]
+
+    # Position-independent exits: all paper entries are replayed as given.
+    forced = SessionData(
+        "forced",
+        trades=(
+            _trade(1000, exit_reason="take_profit_2", exit_ts=2000, pnl=1.0),
+            _trade(3000, exit_reason="stop_loss", exit_ts=3400, pnl=-0.2),
+            _trade(8000, exit_reason="stop_loss", exit_ts=8500, pnl=-0.2),
+            _trade(12000, exit_reason="stop_loss", exit_ts=12500, pnl=-0.2),
+        ),
+        meta={"forced_entries": [
+            {"index": 0, "ok": True, "client_order_id": "f0"},
+            {"index": 1, "ok": True, "client_order_id": "f1"},
+            {"index": 2, "ok": True, "client_order_id": "f2"},
+            {"index": 3, "ok": True, "client_order_id": "f3"},
+        ]},
+    )
+    pos_ind = compare_position_independent_exits(paper, forced, tolerance_ms=100)
+    assert pos_ind["matched"] == 4
+    assert pos_ind["unmatched_paper_entries"] == 0
+    diffs = {d["paper_decision_time_ms"]: d for d in pos_ind["exit_differences"]}
+    assert diffs[3000]["exit_reason_match"] is False
+    assert diffs[3000]["paper_exit_reasons"] == ["take_profit_1"]
+    assert diffs[3000]["replay_exit_reasons"] == ["stop_loss"]
+    assert diffs[3000]["exit_time_delta_ms"] == 600
+    assert diffs[1000]["exit_reason_match"] is True
+    # Result integration: compare_sessions exposes the section when forced replay is supplied.
+    full = compare_sessions(paper, replay, decision_tolerance_ms=100, trade_tolerance_ms=100,
+                            forced_replay=forced)
+    assert full["position_independent_exits"]["matched"] == 4
+
+
+def test_view_difference_warning_and_l2_depth_levels_passthrough():
+    paper = SessionData(
+        "paper", decisions=(), trades=(), conditions=_samples(((0, True),)),
+        start_ms=0, end_ms=100,
+        meta={"book_view": {"levels_per_side": 2000, "selection": "nearest_touch"}},
+    )
+    replay_same = SessionData(
+        "replay", conditions=_samples(((0, True),)), start_ms=0, end_ms=100,
+        meta={"book_view": {"levels_per_side": 2000, "selection": "nearest_touch"}},
+    )
+    same = compare_sessions(paper, replay_same)
+    assert same["views"]["same_view"] is True
+    assert same["views"]["warnings"] == []
+
+    replay_diff = SessionData(
+        "replay", conditions=_samples(((0, True),)), start_ms=0, end_ms=100,
+        meta={"book_view": {"levels_per_side": 500, "selection": "nearest_touch"}},
+    )
+    diff = compare_sessions(paper, replay_diff)
+    assert diff["views"]["same_view"] is False
+    assert diff["views"]["warnings"]
+    assert "2000" in diff["views"]["warnings"][0] and "500" in diff["views"]["warnings"][0]
+
+    import scripts.compare_paper_replay as cmp
+    from types import SimpleNamespace
+    ns = SimpleNamespace(
+        replay_strategy="s", replay_from="2026-01-01", replay_to="2026-01-01",
+        replay_strategies_dir="D:/s", replay_data_dir="D:/d", replay_output_dir="D:/o",
+        replay_capital=500.0, replay_leverage=5, replay_fees_pct=0.055,
+        replay_maker_fees_pct=0.02, replay_max_ticks=0, replay_verbose=False,
+        l2_depth_levels=1500,
+    )
+    argv = cmp._replay_argv(ns)
+    assert "--l2-depth-levels" in argv
+    assert argv[argv.index("--l2-depth-levels") + 1] == "1500"
+
+
+
+def test_observer_failures_are_logged_and_ignored(tmp_path, caplog):
+    import logging
+    from backend_nautilus.analysis.paper_replay.observer import TraceWriter, install_observer
+
+    class BadStrategies:
+        def items(self):
+            raise RuntimeError("strategies boom")
+
+        def __bool__(self):
+            return True
+
+    class Strategy:
+        def __init__(self):
+            self.calls = []
+            self._strategies = BadStrategies()
+            self._config = type("C", (), {"registry": object(), "live_mode": True})()
+            self._trigger_evaluator = type("E", (), {"registry": object()})()
+            self._on_change_depth_holds = {}
+            self._last_signal_time = {}
+            self._current_position = None
+            self._native_open_trade = None
+
+        def _maybe_evaluate_on_change(self, now_ms, ts_event, price, *, discontinuity=False):
+            self.calls.append(int(now_ms))
+
+    writer = TraceWriter(tmp_path / "trace.jsonl")
+    handle = install_observer(Strategy, writer=writer, side="paper", clock_ms=lambda: 1)
+    try:
+        s = Strategy()
+        with caplog.at_level(logging.WARNING):
+            s._maybe_evaluate_on_change(10, 10_000_000, 100.0)
+        assert s.calls == [10]
+        assert any("observer failure" in rec.getMessage() for rec in caplog.records)
+    finally:
+        handle.uninstall()
+        writer.close()
+
+
+def test_run_paper_cli_refuses_flags_before_importing_launcher():
+    import sys
+    import scripts.compare_paper_replay as cmp
+
+    had = "scripts.run_live_nautilus" in sys.modules
+    code = cmp.main(["run-paper", "--strategy", "x", "--test", "--paper-trace", "unused.jsonl"])
+    assert code == 2
+    if not had:
+        assert "scripts.run_live_nautilus" not in sys.modules

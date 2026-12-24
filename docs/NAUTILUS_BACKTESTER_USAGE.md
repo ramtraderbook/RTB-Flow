@@ -2460,29 +2460,81 @@ the session span; the private data dir must already have cut `aggTrades` for
 the two UTC dates). `run-replay` is the same step standalone. The tool sets
 Windows below-normal process priority and does not touch Cribado-hashed files.
 
+### Paper trace (`run-paper`) and forced-entry exit check
+
+```bash
+# Paper lane only: refuses --testnet/--testnet-exec/--real/--mainnet-exec
+# (and abbreviations) BEFORE importing the live launcher. The observer writes
+# compact change-only JSONL (optional gzip with a .gz path) via a bounded queue
+# and background writer thread; failures are logged and ignored.
+python -B scripts/compare_paper_replay.py run-paper \
+  --strategy <name> --strategies-dir <dir> --session-id <id> \
+  --state-file <state.json> --capital 500 --leverage 5 \
+  --allow-screening-depth-live --allow-latency-unvalidated \
+  --allow-robustness-unvalidated --l2-depth-levels <N or omit> \
+  --paper-trace <session.trace.jsonl[.gz]>
+
+# Fresh Replay trace. Pass --l2-depth-levels through when the checkout has the
+# shared bounded book view (newer branch); omit it on the old unbounded branch.
+python -B scripts/compare_paper_replay.py run-replay \
+  --replay-strategy <name> --replay-from <YYYY-MM-DD> --replay-to <YYYY-MM-DD> \
+  --replay-strategies-dir <dir> --replay-data-dir <replay_data> \
+  --replay-output-dir <replay_out> --replay-trace <replay.trace.jsonl[.gz]> \
+  --replay-capital 500 --replay-leverage 5 \
+  --replay-span-start-ms <start_ms> --replay-span-end-ms <end_ms> \
+  --replay-max-ticks <n> --l2-depth-levels <N or omit>
+
+# Position-independent check: replay the paper entries AS GIVEN and compare
+# only their exits (normal strategy signals suppressed; forced entries at the
+# paper exchange instants; overlaps are traced as skipped).
+python -B scripts/compare_paper_replay.py run-replay \
+  --replay-strategy <name> ... --replay-output-dir <forced_out> \
+  --replay-trace <forced.trace.jsonl> \
+  --forced-paper-log <session.log> --forced-paper-snapshot <snapshot.json> \
+  --replay-span-start-ms <start_ms> --replay-span-end-ms <end_ms> \
+  --l2-depth-levels <N or omit>
+
+# Compare including the paper trace, forced Replay and view warning.
+python -B scripts/compare_paper_replay.py compare \
+  --paper-log <session.log> --paper-snapshot <snapshot.json> \
+  --paper-trace <session.trace.jsonl[.gz]> \
+  --replay-output-dir <replay_out> --replay-trace <replay.trace.jsonl[.gz]> \
+  --forced-replay-output-dir <forced_out> --forced-replay-trace <forced.trace.jsonl> \
+  --output-json <compare.json> --output-md <compare.md>
+```
+
+The observer trace records exchange and processing time, watched-key values,
+required/optional condition booleans, position and cooldown state, held depth
+keys, skipped-snapshot count, entry submits with best bid/ask, and fills/target
+fills with best bid/ask and role. It wraps existing methods without changing
+their arguments, return values, orders or signals.
+
 Output JSON separates:
 
 - **signals** — non-crossing nearest-time decision matching, condition state
   and watched-key values at each matched decision instant with distance to the
-  nearest Replay watched-key change, and full-condition true intervals when
-  both sides have a condition trace (otherwise replay intervals + observed
-  paper points; interval agreement is `null`).
-- **trades** — entry-group match, exit-reason match, and per-matched-trade fill
+  nearest Replay watched-key change, full-condition true intervals on both
+  sides, percentage of time in agreement (true-interval IoU and state-time),
+  edge-time difference distributions, and the paper 5-minute warm-up period
+  with agreement reported both with and without that period.
+- **trades** — entry-group match, exit-reason match, per-matched-trade fill
   differences (decision/submit/entry-fill/exit times, decision/submit/fill/
   exit prices in bps, PnL) plus min/p50/p95/max distributions.
-- **unexplained_differences** — every non-zero divergence classified by kind
-  (missing/extra decisions/trades, timing, price, exit reason, PnL).
+- **unmatched_trade_classification / unmatched_decision_classification** —
+  every unmatched item classified as `signal_difference`,
+  `position_or_cooldown_shift` (naming the earlier different exit),
+  `refused_or_killed_entry`, or `unexplained`; only `unexplained` is a defect
+  candidate.
+- **position_independent_exits** — exit-only comparison of the paper entries
+  against the forced-entry Replay (when supplied).
+- **views** — recorded paper/Replay book views (`levels_per_side`, selection
+  and live `depth_feed.book_view` details), with a warning when they differ,
+  are unrecorded on one side, or the live detail reports
+  `may_differ_from_replay`.
+- **unexplained_differences** — every non-zero divergence classified by kind.
 - **Markdown** — short tables for the same sections.
 
-Current paper sessions only log emitted decisions/evaluator calls (HOLD logs
-are suppressed and no continuous watched-key trace is recorded); the paper
-parser therefore reports `paper_condition_trace_available: false`. For an
-**exact** next comparison the paper session should also record, with exchange
-(event) timestamps: the watched registry values/condition booleans at every
-`on_change` event (including blocked/HOLD and skipped-snapshot events), the
-session's own live quote/trade/book stream, order lifecycle with
-accepted/canceled/filled exchange times and L1 best bid/ask, and the warm-up/
-seed state of the 5m windows (or start the strategy after a 5m warm-up). Without
-that, a paper vs Replay condition interval agreement cannot be computed; only
-the observed paper decisions can be projected onto the Replay condition
-timeline.
+`--l2-depth-levels N` is forwarded to both the Replay and live launchers when
+given. On the old unbounded branch the flag is unsupported by the launchers; the
+tool still runs when it is omitted. On the bounded-view branch both sides record
+their view and a mismatch is reported in `views.warnings` and on stderr.
