@@ -2449,3 +2449,115 @@ bucketed + mark price) already cover the period; the existing session
 See [exact-price Replay scope](NAUTILUS_RAW_DEPTH_REPLAY.md) for the full
 command, sample raw+bucketed YAML conditions, status fields and measured
 per-snapshot actor timings.
+
+
+## Paper session vs fresh Replay comparison (S9 / T7a)
+
+`scripts/compare_paper_replay.py` compares one paper session (its
+`snapshot.json` + log, plus an optional trace) with a fresh
+`nautilus_trade_fill` Replay of the same period, trade by trade. It is pure
+and deterministic on its inputs; no wall-clock enters the comparison.
+
+```bash
+# 1. Assemble a private Replay data dir outside data/ (read-only source):
+#    cuts aggTrades to the span from Data's aggTrades_tape (validating
+#    aggregate-trade-id continuity, gaps fail closed) and links the read-only
+#    depth dirs (Windows directory junction / POSIX symlink).
+python -B scripts/compare_paper_replay.py prepare-data \
+  --source-data-dir <repo>/data \
+  --replay-data-dir <outside-repo>/replay_data \
+  --start-ms <span_start_ms> --end-ms <span_end_ms>
+
+# 2. Run the fresh Replay with the span-bounded trace observer, then compare.
+#    Real case evsmoke4 (paper-log/snapshot and Replay output paths are local):
+python -B scripts/compare_paper_replay.py compare \
+  --paper-log <session.log> --paper-snapshot <snapshot.json> \
+  --replay-output-dir <replay_out> --replay-trace <trace.jsonl> \
+  --output-json <compare.json> --output-md <compare.md> \
+  --decision-tolerance-ms 1000 --trade-tolerance-ms 1000
+```
+
+`compare --run-replay` runs the traced Replay in-process first (use
+`--replay-span-start-ms`/`--replay-span-end-ms` to bound depth/raw-L2 feeds to
+the session span; the private data dir must already have cut `aggTrades` for
+the two UTC dates). `run-replay` is the same step standalone. The tool sets
+Windows below-normal process priority and does not touch Cribado-hashed files.
+
+### Paper trace (`run-paper`) and forced-entry exit check
+
+```bash
+# Paper lane only: refuses --testnet/--testnet-exec/--real/--mainnet-exec
+# (and abbreviations) BEFORE importing the live launcher. The observer writes
+# compact change-only JSONL (optional gzip with a .gz path) via a bounded queue
+# and background writer thread; failures are logged and ignored.
+python -B scripts/compare_paper_replay.py run-paper \
+  --strategy <name> --strategies-dir <dir> --session-id <id> \
+  --state-file <state.json> --capital 500 --leverage 5 \
+  --allow-screening-depth-live --allow-latency-unvalidated \
+  --allow-robustness-unvalidated --l2-depth-levels <N or omit> \
+  --paper-trace <session.trace.jsonl[.gz]>
+
+# Fresh Replay trace. Pass --l2-depth-levels through when the checkout has the
+# shared bounded book view (newer branch); omit it on the old unbounded branch.
+python -B scripts/compare_paper_replay.py run-replay \
+  --replay-strategy <name> --replay-from <YYYY-MM-DD> --replay-to <YYYY-MM-DD> \
+  --replay-strategies-dir <dir> --replay-data-dir <replay_data> \
+  --replay-output-dir <replay_out> --replay-trace <replay.trace.jsonl[.gz]> \
+  --replay-capital 500 --replay-leverage 5 \
+  --replay-span-start-ms <start_ms> --replay-span-end-ms <end_ms> \
+  --replay-max-ticks <n> --l2-depth-levels <N or omit>
+
+# Position-independent check: replay the paper entries AS GIVEN and compare
+# only their exits (normal strategy signals suppressed; forced entries at the
+# paper exchange instants; overlaps are traced as skipped).
+python -B scripts/compare_paper_replay.py run-replay \
+  --replay-strategy <name> ... --replay-output-dir <forced_out> \
+  --replay-trace <forced.trace.jsonl> \
+  --forced-paper-log <session.log> --forced-paper-snapshot <snapshot.json> \
+  --replay-span-start-ms <start_ms> --replay-span-end-ms <end_ms> \
+  --l2-depth-levels <N or omit>
+
+# Compare including the paper trace, forced Replay and view warning.
+python -B scripts/compare_paper_replay.py compare \
+  --paper-log <session.log> --paper-snapshot <snapshot.json> \
+  --paper-trace <session.trace.jsonl[.gz]> \
+  --replay-output-dir <replay_out> --replay-trace <replay.trace.jsonl[.gz]> \
+  --forced-replay-output-dir <forced_out> --forced-replay-trace <forced.trace.jsonl> \
+  --output-json <compare.json> --output-md <compare.md>
+```
+
+The observer trace records exchange and processing time, watched-key values,
+required/optional condition booleans, position and cooldown state, held depth
+keys, skipped-snapshot count, entry submits with best bid/ask, and fills/target
+fills with best bid/ask and role. It wraps existing methods without changing
+their arguments, return values, orders or signals.
+
+Output JSON separates:
+
+- **signals** — non-crossing nearest-time decision matching, condition state
+  and watched-key values at each matched decision instant with distance to the
+  nearest Replay watched-key change, full-condition true intervals on both
+  sides, percentage of time in agreement (true-interval IoU and state-time),
+  edge-time difference distributions, and the paper 5-minute warm-up period
+  with agreement reported both with and without that period.
+- **trades** — entry-group match, exit-reason match, per-matched-trade fill
+  differences (decision/submit/entry-fill/exit times, decision/submit/fill/
+  exit prices in bps, PnL) plus min/p50/p95/max distributions.
+- **unmatched_trade_classification / unmatched_decision_classification** —
+  every unmatched item classified as `signal_difference`,
+  `position_or_cooldown_shift` (naming the earlier different exit),
+  `refused_or_killed_entry`, or `unexplained`; only `unexplained` is a defect
+  candidate.
+- **position_independent_exits** — exit-only comparison of the paper entries
+  against the forced-entry Replay (when supplied).
+- **views** — recorded paper/Replay book views (`levels_per_side`, selection
+  and live `depth_feed.book_view` details), with a warning when they differ,
+  are unrecorded on one side, or the live detail reports
+  `may_differ_from_replay`.
+- **unexplained_differences** — every non-zero divergence classified by kind.
+- **Markdown** — short tables for the same sections.
+
+`--l2-depth-levels N` is forwarded to both the Replay and live launchers when
+given. On the old unbounded branch the flag is unsupported by the launchers; the
+tool still runs when it is omitted. On the bounded-view branch both sides record
+their view and a mismatch is reported in `views.warnings` and on stderr.
