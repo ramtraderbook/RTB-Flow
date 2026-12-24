@@ -37,13 +37,15 @@ def assemble_row(hour_start: int, *, closed: bool, trade_result, depth_result: d
 
 
 def build_hour(data_root: str | Path, ts_ms: int, *, closed: bool, now_ms: int | None = None,
-               provider: str = "live", trade_cache: dict | None = None) -> dict:
+               provider: str = "live", trade_cache: dict | None = None,
+               yield_callback=None) -> dict:
     hour_start = (int(ts_ms) // HOUR_MS) * HOUR_MS
     date_str = datetime.fromtimestamp(hour_start / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
     trade_result = compute_trade_hour_result(data_root, date_str, hour_start, cache=trade_cache)
     depth_result = compute_depth_hour(
         data_root, hour_start, now_ms=now_ms, closed=closed,
         trade_activity=trade_result.activity, provider=provider,
+        yield_callback=yield_callback,
     )
     return assemble_row(hour_start, closed=closed, trade_result=trade_result,
                         depth_result=depth_result, provider=provider)

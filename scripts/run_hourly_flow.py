@@ -48,6 +48,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port (default 8003)")
     p.add_argument("--rebuild-hours", type=int, default=24,
                    help="Recent closed-hour window rebuilt on startup (default 24)")
+    p.add_argument("--no-background-rebuild", action="store_true",
+                   help="Build missing closed hours synchronously on refresh instead of in the background")
     p.add_argument("--depth-provider", choices=("live", "cryptohftdata"), default="live")
     p.add_argument("--no-positioning", action="store_true",
                    help="Disable Binance public positioning REST collection")
@@ -84,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         depth_provider=args.depth_provider,
         positioning_enabled=not args.no_positioning,
         positioning_backfill_days=args.positioning_backfill_days,
+        background_rebuild=not args.no_background_rebuild,
     )
     stop = threading.Event()
     worker = threading.Thread(target=_run_refresh_loop, args=(service, stop), name="hourly-flow-refresh", daemon=True)
@@ -94,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(app, host=host, port=port, log_level=args.log_level)
     finally:
         stop.set()
+        service.shutdown(timeout=5.0)
         worker.join(timeout=5.0)
     return 0
 

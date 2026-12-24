@@ -441,7 +441,7 @@ def _iter_diff_rows_between(base: Path, lo: int, hi: int, cache: _TableCache):
 def compute_depth_hour(data_root: str | Path, hour_start_ms: int, *,
                        now_ms: int | None = None, closed: bool = True,
                        trade_activity: TradeActivity | None = None,
-                       provider: str = "live") -> dict:
+                       provider: str = "live", yield_callback=None) -> dict:
     base = _depth_base(data_root, provider)
     hour_start = int(hour_start_ms)
     target_end = hour_start + HOUR_MS if closed else int(now_ms if now_ms is not None else hour_start + HOUR_MS)
@@ -501,6 +501,8 @@ def compute_depth_hour(data_root: str | Path, hour_start_ms: int, *,
     for si, sample_ts in enumerate(sample_times):
         if sample_ts > target_end:
             break
+        if yield_callback is not None:
+            yield_callback()
         cp_idx = cp_indices[si]
         cp = None
         if cp_idx >= 0:
