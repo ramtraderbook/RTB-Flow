@@ -13,6 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from nautilus_trader.model.enums import OrderSide
+from nautilus_trader.model.identifiers import ClientOrderId
+
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.signals.yaml_signal_strategy import (
     YAMLSignalStrategy,
@@ -1141,7 +1144,7 @@ class _JdInjectOldTpRejectStrategy(_JdRecorder):
             self._jd_injected = True
             self.on_order_rejected(SimpleNamespace(
                 reason="old take-profit rejected",
-                client_order_id="OLD-PREVIOUS-TP1-CID",
+                client_order_id=ClientOrderId("OLD-PREVIOUS-TP1-CID"),
                 ts_event=tick.ts_event,
             ))
 
@@ -1230,7 +1233,7 @@ def test_jd2_s37_previous_order_terminal_event_never_touches_pending_entry(
     }[old_order]
     event = SimpleNamespace(
         reason="old order terminal event",
-        client_order_id=old_cid,
+        client_order_id=ClientOrderId(old_cid),
         due_post_only=False,
         ts_event=_BASE_MS * 1_000_000,
     )
@@ -1270,10 +1273,10 @@ def test_jd2_s37_previous_order_fill_never_touches_pending_entry(
     }[old_order]
     event = SimpleNamespace(
         ts_event=_BASE_MS * 1_000_000,
-        client_order_id=old_cid,
+        client_order_id=ClientOrderId(old_cid),
         order_id="OLD-OID",
         position_id="POS",
-        order_side="SELL",
+        order_side=OrderSide.SELL,
         last_px=50_000.0,
         last_qty=0.1,
         commission=0.0,
@@ -1318,10 +1321,10 @@ def test_jd2_s37_previous_order_fill_never_mutates_new_open_trade(
     }[old_order]
     event = SimpleNamespace(
         ts_event=(_BASE_MS + 100) * 1_000_000,
-        client_order_id=old_cid,
+        client_order_id=ClientOrderId(old_cid),
         order_id="OLD-OID",
         position_id="POS",
-        order_side="SELL",
+        order_side=OrderSide.SELL,
         last_px=49_000.0,
         last_qty=0.1,
         commission=0.0,
@@ -1349,7 +1352,7 @@ def test_jd2_s37_ignored_stale_fill_reconciles_venue_exposure(
     state = {"net": venue_net}
     captured: list[dict] = []
     submitted: list[object] = []
-    recon_order = SimpleNamespace(client_order_id="RECON-CID")
+    recon_order = SimpleNamespace(client_order_id=ClientOrderId("RECON-CID"))
 
     def _market(**kwargs):
         captured.append(kwargs)
@@ -1362,10 +1365,10 @@ def test_jd2_s37_ignored_stale_fill_reconciles_venue_exposure(
     strat.submit_order = _submit
     event = SimpleNamespace(
         ts_event=_BASE_MS * 1_000_000,
-        client_order_id="OLD-ENTRY-CID",
+        client_order_id=ClientOrderId("OLD-ENTRY-CID"),
         order_id="OLD-OID",
         position_id="POS",
-        order_side="SELL",
+        order_side=OrderSide.SELL,
         last_px=50_000.0,
         last_qty=0.099,
         commission=0.0,
@@ -1425,7 +1428,7 @@ def test_jd2_s37_outside_intrabar_late_rejection_rolls_back_like_baseline(
     strat._current_position = SimpleNamespace(direction="LONG", current_sl=100.0)
     event = SimpleNamespace(
         reason="old take-profit rejected",
-        client_order_id="OLD-REJECTED-CID",
+        client_order_id=ClientOrderId("OLD-REJECTED-CID"),
         due_post_only=False,
         ts_event=_BASE_MS * 1_000_000,
     )
@@ -1462,10 +1465,10 @@ def test_jd2_s37_outside_intrabar_late_fill_applies_like_baseline(
     strat._native_trade_counter = 0
     event = SimpleNamespace(
         ts_event=_BASE_MS * 1_000_000,
-        client_order_id="OLD-FILL-CID",
+        client_order_id=ClientOrderId("OLD-FILL-CID"),
         order_id="OLD-OID",
         position_id="POS",
-        order_side="SELL",
+        order_side=OrderSide.SELL,
         last_px=50_000.0,
         last_qty=0.1,
         commission=0.0,
@@ -1497,7 +1500,7 @@ def test_jd2_s37_intrabar_late_rejection_never_touches_pending_entry(tmp_path, l
     strat._pending_native_exit = None
     strat._current_position = SimpleNamespace(direction="LONG", current_sl=100.0)
     event = SimpleNamespace(
-        reason="old take-profit rejected", client_order_id="OLD-REJECTED-CID",
+        reason="old take-profit rejected", client_order_id=ClientOrderId("OLD-REJECTED-CID"),
         due_post_only=False, ts_event=_BASE_MS * 1_000_000,
     )
     strat.on_order_rejected(event)

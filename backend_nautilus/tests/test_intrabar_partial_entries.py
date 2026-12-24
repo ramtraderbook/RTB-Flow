@@ -42,8 +42,38 @@ from backend_nautilus.tests.test_intrabar_evaluation import (
     _write_yaml,
 )
 
-from nautilus_trader.model.enums import OrderSide, OrderStatus, OrderType, TimeInForce
-from nautilus_trader.model.objects import Price, Quantity
+from nautilus_trader.core.uuid import UUID4
+from nautilus_trader.model.currencies import USDT
+from nautilus_trader.model.enums import (
+    LiquiditySide,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    PositionSide,
+    TimeInForce,
+)
+from nautilus_trader.model.events import (
+    OrderAccepted,
+    OrderCanceled,
+    OrderExpired,
+    OrderFilled,
+    OrderModifyRejected,
+    OrderRejected,
+    OrderUpdated,
+    PositionChanged,
+    PositionClosed,
+    PositionOpened,
+)
+from nautilus_trader.model.identifiers import (
+    AccountId,
+    ClientOrderId,
+    PositionId,
+    StrategyId,
+    TradeId,
+    TraderId,
+    VenueOrderId,
+)
+from nautilus_trader.model.objects import Money, Price, Quantity
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -67,7 +97,8 @@ class _FakeOrder:
     def __init__(self, instrument, *, order_type, side, quantity,
                  price=None, trigger_price=None, reduce_only=False,
                  post_only=False, time_in_force=TimeInForce.GTC, tags=None):
-        self.client_order_id = f"O-{next(self._seq)}"
+        assert isinstance(side, OrderSide), f"order double needs OrderSide, got {side!r}"
+        self.client_order_id = ClientOrderId(f"O-{next(self._seq)}")
         self.venue_order_id = None
         self.order_type = order_type
         self.side = side
@@ -173,6 +204,25 @@ class _Venue:
                 )
 
         self.factory = _Factory(self, instrument)
+        self._trader_id = TraderId("TESTER-001")
+        self._strategy_id = StrategyId("S-001")
+        self._account_id = AccountId("BINANCE-001")
+        self._position_entry_side = OrderSide.BUY
+
+    def _price(self, value):
+        if value is None:
+            return None
+        if isinstance(value, Price):
+            return value
+        return self._instrument.make_price(float(value))
+
+    def _qty(self, value):
+        if isinstance(value, Quantity):
+            return value
+        value = float(value)
+        if value <= 0:
+            return Quantity.from_str("0.000")
+        return self._instrument.make_qty(value)
 
     def _notify_event(self):
         check = self.event_check
@@ -235,12 +285,20 @@ class _Venue:
         if order in self.accept_queue:
             self.accept_queue.remove(order)
         order._accepted = True
-        order.venue_order_id = "V-" + str(order.client_order_id)
+        order.venue_order_id = VenueOrderId("V-" + str(order.client_order_id))
         order.status = OrderStatus.ACCEPTED
         self.lifecycle.append(("accept", str(order.client_order_id)))
-        self.strategy.on_order_accepted(SimpleNamespace(
+        ts = self._now_ns(ts_ms)
+        self.strategy.on_order_accepted(OrderAccepted(
+            trader_id=self._trader_id,
+            strategy_id=self._strategy_id,
+            instrument_id=self._instrument.id,
             client_order_id=order.client_order_id,
-            ts_event=self._now_ns(ts_ms),
+            venue_order_id=order.venue_order_id,
+            account_id=self._account_id,
+            event_id=UUID4(),
+            ts_event=ts,
+            ts_init=ts,
         ))
         self._notify_event()
 
@@ -249,6 +307,9 @@ class _Venue:
         while self.accept_queue and guard < 50:
             guard += 1
             order = self.accept_queue[0]
+            if order.is_closed or getattr(order, "_accepted", False):
+                self.accept_queue.remove(order)
+                continue
             self.accept(order, ts_ms)
 
     def modify_order(self, order, quantity=None, trigger_price=None):
@@ -266,9 +327,18 @@ class _Venue:
             self.reject_next_modify = False
         if rejects:
             order.is_pending_update = False
-            self.strategy.on_order_modify_rejected(SimpleNamespace(
-                client_order_id=order.client_order_id, reason="modify rejected",
-                ts_event=self._now_ns(),
+            ts = self._now_ns()
+            self.strategy.on_order_modify_rejected(OrderModifyRejected(
+                trader_id=self._trader_id,
+                strategy_id=self._strategy_id,
+                instrument_id=self._instrument.id,
+                client_order_id=order.client_order_id,
+                venue_order_id=order.venue_order_id,
+                account_id=self._account_id,
+                reason="modify rejected",
+                event_id=UUID4(),
+                ts_event=ts,
+                ts_init=ts,
             ))
             return
         if self.defer_modify:
@@ -282,8 +352,20 @@ class _Venue:
         if trigger_price is not None:
             order.trigger_price = trigger_price
         order.status = OrderStatus.ACCEPTED
-        self.strategy.on_order_updated(SimpleNamespace(
-            client_order_id=order.client_order_id, ts_event=self._now_ns(),
+        ts = self._now_ns()
+        self.strategy.on_order_updated(OrderUpdated(
+            trader_id=self._trader_id,
+            strategy_id=self._strategy_id,
+            instrument_id=self._instrument.id,
+            client_order_id=order.client_order_id,
+            venue_order_id=order.venue_order_id,
+            account_id=self._account_id,
+            quantity=order.quantity,
+            price=self._price(order.price),
+            trigger_price=self._price(order.trigger_price),
+            event_id=UUID4(),
+            ts_event=ts,
+            ts_init=ts,
         ))
         self._notify_event()
 
@@ -297,8 +379,20 @@ class _Venue:
         order.is_pending_update = False
         order._pending_modify = None
         self.pending_modifies.pop(str(order.client_order_id), None)
-        self.strategy.on_order_updated(SimpleNamespace(
-            client_order_id=order.client_order_id, ts_event=self._now_ns(),
+        ts = self._now_ns()
+        self.strategy.on_order_updated(OrderUpdated(
+            trader_id=self._trader_id,
+            strategy_id=self._strategy_id,
+            instrument_id=self._instrument.id,
+            client_order_id=order.client_order_id,
+            venue_order_id=order.venue_order_id,
+            account_id=self._account_id,
+            quantity=order.quantity,
+            price=self._price(order.price),
+            trigger_price=self._price(order.trigger_price),
+            event_id=UUID4(),
+            ts_event=ts,
+            ts_init=ts,
         ))
         self._notify_event()
 
@@ -306,9 +400,18 @@ class _Venue:
         order.is_pending_update = False
         order._pending_modify = None
         self.pending_modifies.pop(str(order.client_order_id), None)
-        self.strategy.on_order_modify_rejected(SimpleNamespace(
-            client_order_id=order.client_order_id, reason="modify rejected",
-            ts_event=self._now_ns(ts_ms),
+        ts = self._now_ns(ts_ms)
+        self.strategy.on_order_modify_rejected(OrderModifyRejected(
+            trader_id=self._trader_id,
+            strategy_id=self._strategy_id,
+            instrument_id=self._instrument.id,
+            client_order_id=order.client_order_id,
+            venue_order_id=order.venue_order_id,
+            account_id=self._account_id,
+            reason="modify rejected",
+            event_id=UUID4(),
+            ts_event=ts,
+            ts_init=ts,
         ))
         self._notify_event()
 
@@ -321,9 +424,18 @@ class _Venue:
         order.is_closed = True
         order.status = OrderStatus.REJECTED
         self.lifecycle.append(("rejected", str(order.client_order_id)))
-        self.strategy.on_order_rejected(SimpleNamespace(
-            client_order_id=order.client_order_id, reason=reason,
-            ts_event=self._now_ns(ts_ms), due_post_only=False,
+        ts = self._now_ns(ts_ms)
+        self.strategy.on_order_rejected(OrderRejected(
+            trader_id=self._trader_id,
+            strategy_id=self._strategy_id,
+            instrument_id=self._instrument.id,
+            client_order_id=order.client_order_id,
+            account_id=self._account_id,
+            reason=str(reason),
+            event_id=UUID4(),
+            ts_event=ts,
+            ts_init=ts,
+            due_post_only=False,
         ))
         self._notify_event()
 
@@ -344,9 +456,17 @@ class _Venue:
         order.is_closed = True
         order.status = OrderStatus.CANCELED
         self.lifecycle.append(("canceled", str(order.client_order_id)))
-        self.strategy.on_order_canceled(SimpleNamespace(
+        ts = self._now_ns(ts_ms)
+        self.strategy.on_order_canceled(OrderCanceled(
+            trader_id=self._trader_id,
+            strategy_id=self._strategy_id,
+            instrument_id=self._instrument.id,
             client_order_id=order.client_order_id,
-            ts_event=self._now_ns(ts_ms),
+            venue_order_id=order.venue_order_id,
+            account_id=self._account_id,
+            event_id=UUID4(),
+            ts_event=ts,
+            ts_init=ts,
         ))
         self._notify_event()
 
@@ -372,22 +492,83 @@ class _Venue:
         return True
 
     # -- fills / position events --
-    def _position_event(self, ts_ms, position_id, quantity, last_qty, last_px):
-        return SimpleNamespace(
-            ts_event=(self.base_ms + ts_ms) * 1_000_000,
-            position_id=position_id,
-            quantity=quantity,
-            last_qty=last_qty,
-            last_px=last_px,
-            price=last_px,
-            avg_px_close=last_px,
-            avg_px_open=self._avg_entry,
+    def _position_event(
+        self, ts_ms, position_id, quantity, last_qty, last_px, kind="opened",
+    ):
+        ts = (self.base_ms + ts_ms) * 1_000_000
+        pid = PositionId(str(position_id))
+        opening = ClientOrderId("O-OPEN")
+        qty = self._qty(abs(float(quantity)))
+        last_q = self._qty(abs(float(last_qty)))
+        px = self._price(last_px if last_px is not None else self._avg_entry or 50_000.0)
+        pnl = Money(float(self.realized_pnl or 0.0), USDT)
+        entry = self._position_entry_side
+        if kind == "closed":
+            side = PositionSide.FLAT
+            signed = 0.0
+            return PositionClosed(
+                trader_id=self._trader_id,
+                strategy_id=self._strategy_id,
+                instrument_id=self._instrument.id,
+                position_id=pid,
+                account_id=self._account_id,
+                opening_order_id=opening,
+                closing_order_id=ClientOrderId("O-CLOSE"),
+                entry=entry,
+                side=side,
+                signed_qty=signed,
+                quantity=Quantity.from_str("0.000"),
+                peak_qty=qty,
+                last_qty=last_q,
+                last_px=px,
+                currency=USDT,
+                avg_px_open=float(self._avg_entry or 0.0),
+                avg_px_close=float(last_px or 0.0),
+                realized_return=0.0,
+                realized_pnl=pnl,
+                event_id=UUID4(),
+                ts_opened=ts,
+                ts_closed=ts,
+                duration_ns=0,
+                ts_init=ts,
+            )
+        side = PositionSide.LONG if self.net >= 0 else PositionSide.SHORT
+        common = dict(
+            trader_id=self._trader_id,
+            strategy_id=self._strategy_id,
             instrument_id=self._instrument.id,
-            realized_pnl=self.realized_pnl,
+            position_id=pid,
+            account_id=self._account_id,
+            opening_order_id=opening,
+            entry=entry,
+            side=side,
+            signed_qty=float(self.net),
+            quantity=qty,
+            peak_qty=qty,
+            last_qty=last_q,
+            last_px=px,
+            currency=USDT,
+            avg_px_open=float(self._avg_entry or 0.0),
+            realized_pnl=pnl,
+            event_id=UUID4(),
+            ts_event=ts,
+            ts_init=ts,
+        )
+        if kind == "opened":
+            return PositionOpened(**common)
+        return PositionChanged(
+            **common,
+            avg_px_close=float(last_px or 0.0),
+            realized_return=0.0,
+            unrealized_pnl=Money(0, USDT),
+            ts_opened=ts,
         )
 
     def fill_order(self, order, qty, price, ts_ms, *, position_id="POS-1",
                    commission=None, trigger_position_event=True):
+        if float(qty) <= 1e-12:
+            self._notify_event()
+            return
         self.accept_ts_ms = ts_ms
         side = order.side
         side_str = "BUY" if side == OrderSide.BUY else "SELL"
@@ -402,6 +583,8 @@ class _Venue:
                 self._notify_event()
                 return
         prev_net = self.net
+        if is_entry and abs(prev_net) < 1e-12:
+            self._position_entry_side = side
         signed = qty if side == OrderSide.BUY else -qty
         new_net = prev_net + signed
         if abs(new_net) < 1e-12:
@@ -436,19 +619,27 @@ class _Venue:
         else:
             order.status = OrderStatus.PARTIALLY_FILLED
 
-        event = SimpleNamespace(
-            ts_event=(self.base_ms + ts_ms) * 1_000_000,
-            client_order_id=order.client_order_id,
-            order_id="OID-" + str(order.client_order_id),
-            position_id=position_id,
-            order_side=side_str,
-            last_px=price,
-            price=price,
-            quantity=qty,
-            last_qty=qty,
-            commission=fill_commission,
-            realized_pnl=self.realized_pnl,
+        ts = (self.base_ms + ts_ms) * 1_000_000
+        fill_order_side = side
+        event = OrderFilled(
+            trader_id=self._trader_id,
+            strategy_id=self._strategy_id,
             instrument_id=self._instrument.id,
+            client_order_id=order.client_order_id,
+            venue_order_id=(order.venue_order_id or VenueOrderId("V-" + str(order.client_order_id))),
+            account_id=self._account_id,
+            trade_id=TradeId("T-%d" % (len(self.fills) + 1)),
+            position_id=PositionId(str(position_id)),
+            order_side=fill_order_side,
+            order_type=order.order_type,
+            last_qty=self._qty(qty),
+            last_px=self._price(price),
+            currency=USDT,
+            commission=Money(float(fill_commission), USDT),
+            liquidity_side=(LiquiditySide.MAKER if order.is_post_only else LiquiditySide.TAKER),
+            event_id=UUID4(),
+            ts_event=ts,
+            ts_init=ts,
         )
         self.fills.append({
             "client_order_id": str(order.client_order_id),
@@ -461,20 +652,20 @@ class _Venue:
             if is_entry:
                 if abs(prev_net) < 1e-12:
                     self.strategy.on_position_opened(
-                        self._position_event(ts_ms, position_id, abs(self.net), qty, price)
+                        self._position_event(ts_ms, position_id, abs(self.net), qty, price, "opened")
                     )
                 else:
                     self.strategy.on_position_changed(
-                        self._position_event(ts_ms, position_id, abs(self.net), qty, price)
+                        self._position_event(ts_ms, position_id, abs(self.net), qty, price, "changed")
                     )
             else:
                 if abs(self.net) < 1e-12:
                     self.strategy.on_position_closed(
-                        self._position_event(ts_ms, position_id, 0.0, qty, price)
+                        self._position_event(ts_ms, position_id, 0.0, qty, price, "closed")
                     )
                 else:
                     self.strategy.on_position_changed(
-                        self._position_event(ts_ms, position_id, abs(self.net), qty, price)
+                        self._position_event(ts_ms, position_id, abs(self.net), qty, price, "changed")
                     )
         self._notify_event()
 
@@ -484,9 +675,17 @@ class _Venue:
         order.is_open = False
         order.is_closed = True
         order.status = OrderStatus.EXPIRED
-        self.strategy.on_order_expired(SimpleNamespace(
-            client_order_id=order.client_order_id, reason=reason,
-            ts_event=(self.base_ms + ts_ms) * 1_000_000,
+        ts = (self.base_ms + ts_ms) * 1_000_000
+        self.strategy.on_order_expired(OrderExpired(
+            trader_id=self._trader_id,
+            strategy_id=self._strategy_id,
+            instrument_id=self._instrument.id,
+            client_order_id=order.client_order_id,
+            venue_order_id=order.venue_order_id,
+            account_id=self._account_id,
+            event_id=UUID4(),
+            ts_event=ts,
+            ts_init=ts,
         ))
         self._notify_event()
 
@@ -615,6 +814,13 @@ def _build(tmp_path: Path, name: str, *, entry_order="market", direction="LONG",
     from backend_nautilus.tests._t5k_fault_guard import track_strategy
     track_strategy(strat)
     return strat, venue, instrument
+
+
+def _settle_deferred_targets(venue, strat, ts_ms: int = 2100,
+                             price: float = 50_000.0):
+    """Advance past the request-budget slot that defers the second target."""
+    strat.on_trade_tick(_trade_tick(ts_ms, price))
+    venue.accept_all(ts_ms + 10)
 
 
 def _trade_tick(ts_ms: int, price: float):
@@ -788,6 +994,7 @@ def test_entry_slices_between_submission_and_acceptance_resize_stop(
         else:
             venue.accept_all(ts)
     venue.accept_all(3500)
+    _settle_deferred_targets(venue, strat, 3600)
     stops = venue.active_stops()
     assert len(stops) == 1, [o for o in venue.tagged("RTB-LEG:stop_loss")]
     assert float(stops[0].quantity) == pytest.approx(total, abs=1e-9)
@@ -1513,24 +1720,19 @@ def test_seeded_randomized_partial_target_fills_with_stop_growth_and_rejections(
         first_qty = rng.choice([0.03, 0.04, 0.05])
         venue.fill_order(entry, first_qty, 50_000.0 + sign * rng.choice([0.0, 0.5]), 1500)
         venue.accept_all(1500)
-        if entry_order == "market":
-            assert _accepted_stop_quantity(venue) >= first_qty - 1e-9
-        else:
-            assert _accepted_stop_quantity(venue) == pytest.approx(first_qty, abs=1e-9)
+        # Every live entry sizes its first stop to the full intended quantity.
+        assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
         venue.fill_order(entry, round(total - first_qty, 3), 50_000.0, 1510)
         pending = [
             o for o in venue.tagged("RTB-LEG:stop_loss")
             if not o.is_closed and not o._accepted
         ]
-        if entry_order == "market":
-            # MARKET initially sizes its stop to the full intended quantity.
-            assert pending == []
-        else:
-            assert len(pending) == 1
+        assert pending == []
+        _settle_deferred_targets(venue, strat, 2100)
         target = [
             o for o in venue.active_tps() if o.tags[0] == target_tag
         ][0]
-        ts = 1600
+        ts = 2200
         if pending and rng.random() < 0.5:
             venue.reject_order(pending[0], ts, "growth rejected")
             ts += 50

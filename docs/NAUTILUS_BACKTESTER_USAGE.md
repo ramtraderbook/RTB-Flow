@@ -338,13 +338,15 @@ evaluation:
   rejected as immediately triggerable (e.g. Binance -2021) closes at market when
   a processed trade passed it; when only a lagging quote would reject it, the
   submission waits for a fresh quote without closing.
-  **Entry slices (T5a/S6):** a real venue fills MARKET, FOK and IOC entries in
-  several slices. Every later fill resizes the native stop and re-splits
-  TP1/TP2 over the final filled quantity through the same growth machinery
-  maker entries use (`_grow_protective_leg`, the `grow=True` protective-order
-  path): before stop submission the waiting stop uses the accumulated filled
-  qty, between submission and acceptance the pending-size resize is carried to
-  acceptance. Live resizing of a `STOP_MARKET` cannot amend in place: the
+  **Entry slices (T5a/S6, T8):** a real venue fills MARKET, FOK and IOC entries
+  in several slices. Live intrabar entries arm ONE reduce-only stop for the full
+  intended quantity from the first slice (when the stop is not already passed),
+  so later slices are covered without growth replacements and an eight-slice
+  IOC stays covered under the four-stops-per-second limit; TP1/TP2 are split
+  over the confirmed quantity. While the entry order is still working, the
+  oversized reduce-only stop stays; after the entry finishes, a TP1 partial
+  resizes it to the confirmed remainder. Live resizing of a `STOP_MARKET`
+  cannot amend in place: the
   installed Binance futures adapter 1.231 sends `STOP_MARKET` via
   `new_algo_order` and its `_modify_order` accepts only LIMIT (or triggered
   STOP_LIMIT) orders; the Algo Order API exposes POST/DELETE/GET with no amend.
@@ -367,20 +369,130 @@ evaluation:
   orphan stop and one ledger close. The adapter adds no duplicate-reduce-only
   check of its own; Binance caps reduce-only fills at the live position (no
   reversal), and the old oversized stop is removed immediately after the new
-  accepted stop covers the open quantity. On a live TP1 partial the stop is
-  also resized to the confirmed remainder for every intrabar entry order
-  (MARKET, FOK, IOC), so the venue's reduce-only clamp can never refill a
-  surviving full-size stop and produce duplicate overfill rejections. A
-  rejected modify recovers the stop or closes the remainder; a late slice after
-  the stop was triggered/in a full close is closed too (no reversal, no
-  leftover). Entry qty/fee/VWAP, stop trigger reference, daily slot and signal
-  are counted once per entry; tiny TP allocations below the instrument quantity
-  step are cancelled/omitted rather than sent as zero-size legs. Non-intrabar
-  bar-close `--native-brackets` market entries size the first stop to the full
-  intended quantity, so they already cover later slices without this path.
-  Bar-close live/maker paths keep the prior cancel-first replacement for maker
-  runs (`maker_stop_requires_replace`) and bar-close non-intrabar SLs do not
-  resize after TP1.
+  accepted stop covers the open quantity. On a live TP1 partial after the entry
+  order finished, the stop is resized to the confirmed remainder (the venue's
+  reduce-only clamp never refills a surviving full-size stop). A rejected
+  modify recovers the stop or closes the remainder; a late slice after the
+  stop was triggered/in a full close is closed too (no reversal, no leftover).
+  Entry qty/fee/VWAP, stop trigger reference, daily slot and signal are counted
+  once per entry; tiny TP allocations below the instrument quantity step are
+  cancelled/omitted rather than sent as zero-size legs.
+  **Episode identity (T8/S6):** protection state belongs to one position
+  episode identified by its entry order. A late slice of a previous entry that
+  arrives while a newer position is open is booked as its own corrective slice
+  and closed with its own quantity, never closing the newer position beyond that
+  amount; no new entry is sent while a corrective close waits, and strategy
+  belief, ledger and venue agree afterwards. TP2 is capped at the current open
+  quantity minus what TP1 still holds, so after a TP1 slice TP2 never exceeds
+  the open remainder; a target that is already being cancelled receives no
+  modification. The "never touch an executing stop" rule applies to live
+  intrabar only; maker, bar-close and intrabar Replay callbacks keep their
+  prior behavior.
+  **Uncovered retries (T8):** while a position is uncovered, a stop is
+  attempted every second even if a close waits for its retry slot. Close
+  retries are spaced at most 2 s while uncovered; the doubling schedule up to
+  30 s applies only when an accepted stop covers the position. At most 3
+  closes and 4 stops are sent per second. A stop rejected because the price is
+  beyond it (-2021, "would immediately trigger", or sandbox "was in the
+  market") makes the close due at once under that spacing; when best bid/ask
+  returns to the safe side, the stop is retried on that quote event without
+  waiting 1 s.
+  Non-intrabar bar-close `--native-brackets` market entries size the first
+  stop to the full intended quantity, so they already cover later slices
+  without this path. Bar-close live/maker paths keep the prior cancel-first
+  replacement for maker runs (`maker_stop_requires_replace`) and bar-close
+  non-intrabar SLs do not resize after TP1.
+  **Live protection boundary and reconciliation (T9):** every order callback
+  normalizes `ClientOrderId`, `OrderSide` (including numeric 1/2), `OrderType`
+  and quantity/price values once at the boundary, so a real Binance fill/event
+  can never compare a string id or numeric side with a Nautilus object. Stop
+  and close state is derived from cache order state on every decision, and
+  duplicate or late reports are idempotent (a terminal stop/close id is booked
+  once). Cancels are scheduled in exchange time with bounded spacing; cancels
+  rejected with `-2011`/`-2013` (unknown/absent order) are marked missing and
+  reconciled instead of retried. Automatic retries and cancels are rate-capped
+  (normal retry budget 5 requests/s, first attempts of an action bounded by 12,
+  cancels 4/s; stops 4/s and closes 3/s remain the protection limits). An entry
+  fill reported late by reconciliation is scheduled from the latest live event
+  time, not its older `ts_event`, so it cannot stack a second full stop; a flat
+  position sweeps all remaining reduce-only orders. While a stop is executing
+  no target is modified or resized (excess target legs may only be cancelled),
+  and rejected stop-resize retries remain covered by the old accepted stop.
+  **Lost reports without a reconnect (T10/S6/S12):** real testnet/mainnet
+  intrabar sessions keep `LiveExecEngineConfig` `reconciliation=True` but
+  `position_check_interval_secs=None` and `open_check_interval_secs=None`.
+  The Nautilus position check treats a failed/empty position answer as flat
+  and invents a closing fill under another position id (the Binance adapter
+  swallows the failed query into `[]`); the open-only check never resolves a
+  missing order, and the `False` variant mis-handles Binance algo stops
+  (orphans after a silent stream) while costing 500-960 request weight/min.
+  Instead, the session runs `PeriodicMassStatusReconciler`
+  (`backend_nautilus/live/mass_status.py`) on exchange event time: a full,
+  instrument-scoped `ExecutionMassStatus` (the adapter's own report
+  generators, reconciled through the public
+  `LiveExecutionEngine.reconcile_execution_mass_status`) every 30 s while
+  flat and every 10 s while a position or a late-entry corrective slice is
+  exposed. A pass that saw any HTTP query exception (the adapter swallows
+  `BinanceError` into `[]`/partial reports) or did not produce all three
+  report lists is discarded and changes nothing. Passes and the adapter's own
+  reconnect mass status share one lock (never two at once, no overlap); the
+  pass only awaits the adapter's async queries (never blocks the event loop).
+  Worst-case request weight is bounded at 60 per pass (`3 x positionRisk` +
+  `openOrders` + `2 x allOrders` + `openAlgoOrders` + `2 x allAlgoOrders` +
+  `2 x userTrades`): 120/min flat (5 % of Binance's 2,400/min) and 360/min
+  exposed (15 %). A pass that repairs cached execution state (an order
+  status/fill or the net position changed) logs one WARNING; the snapshot
+  carries `mass_status_reconciliation` with `last_ts`, `result`, `count`,
+  `repaired_count`, `last_repaired_ts`, `busy_skips` and both intervals.
+  Worst uncovered time for a stop whose report is lost right after a pass:
+  about 10 s plus the query round trip (measured 10.0 s in the A1 sweep).
+  Paper (Sandbox) and `bar_close` keep the stock venue configuration and
+  install no reconciler.
+  **Request ceiling on testnet/mainnet (T9):** the Nautilus risk engine denies
+  new orders above 5 per second, which is the hard cap for new orders (at most
+  50 per 10 s and 300 per minute). Cancels are capped at 4 per second, and all
+  protection requests together at 12 in any rolling second (the fault fallback
+  spaces its own stop and close 1 s apart and counts both in the request and
+  new-order budgets; they are essential, so non-essential requests can never
+  take their slots). Even 12 per second sustained (120 per 10 s, 720 per
+  minute) stays under Binance's 300 orders per 10 s and 1,200 per minute.
+  **Protection first:** targets and entries may spend at most 2 of the 5
+  new-order slots of any rolling second (entry plus one target); the other 3
+  are kept for a protective stop, a stop replacement or resize, a corrective
+  stop and a close. A second target that would exceed that budget is deferred
+  to the next slot (at most 1 s); a new entry is deferred the same way and is
+  retried on the next event, never counted as refused. Consequently a
+  protective stop or close is never the order the risk engine denies because
+  of targets or an entry. The ceiling is therefore 5 new orders plus at most
+  4 cancels and the modifies of resting targets, never more than 12 requests
+  in any rolling second (observed peak in the 300-seed sweep: 9 = entry, stop,
+  one target, two target modifies, two cancels and a close/replacement stop;
+  the most new orders in one second was 5). At the ceiling that is 50 new
+  orders per 10 s and 300 per minute, a 6x margin below Binance's 300 orders
+  per 10 s, and at most 120 requests per 10 s and 720 per minute even when
+  every second is saturated (2.5x below 300 orders per 10 s and 1.7x below
+  1,200 per minute). A late entry slice that arrives after its position was
+  closed has its own corrective stop (below).
+  **Late entry slice after its position was closed (S18):** it is an open
+  quantity like any other: the market reduce-only close is sent at once and,
+  if that close is rejected or not accepted within its 1 s spacing, a separate
+  reduce-only STOP (`RTB-LEG:corrective_stop`) covers the corrective quantity
+  at the stop distance of its own entry episode (entry price of the slice
+  moved by the episode's stop distance) while the close is retried (1 s, then
+  every 2 s). When the slice's row is closed by any stop (its corrective stop
+  or a stop/close that closes the remaining venue position once the active
+  episode is gone), the row is booked on its own quantity, entry/exit fees
+  and realized PnL with `exit_reason=stop_loss`, never left OPEN and never
+  booked as a phantom position-closed row; entries are accepted again
+  immediately afterwards (T10/W3). While the price is already beyond that stop, only the close is
+  retried (no stop the venue would refuse). The corrective stop never touches,
+  replaces or cancels the stop of another open position: it is sized to
+  `min(corrective remaining, venue position - live active stop leaves)` so the
+  sum of reduce-only stops never exceeds the venue position, and an executing
+  corrective stop is never cancelled. It is cancelled as soon as the
+  corrective quantity is closed by whichever order (close or stop), leaving no
+  orphan; the flat-position sweep skips corrective stops and closes while a
+  corrective slice is still open.
   **Previous-position events (S37):** in `interval`/`on_change` Replay and live
   (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or
@@ -878,15 +990,19 @@ execution:
 
 ### Live protection faults (T5k)
 
-`IntrabarProtection.faults` is bounded to the last 10 exceptions; the owner
-keeps a per-session `fault_count` and the last fault (`label`, `type`,
-`message`). A swallowed protection fault logs one CRITICAL per position (reset
-when a new position opens) and is exposed in the live session snapshot under
-`protection_faults` (`{count, last, recorded}`) plus `protection_fault_count`
-and `protection_fault_last`; the API `/live/state` returns the snapshot and
-`/live/sessions` propagates the same fields. `_service_corrective` and
-`_last_price_fallback` run under the same fault guard as the other protection
-callbacks; the fallback logic itself is unchanged until T8.
+`IntrabarProtection.faults` is bounded to the last 10 exceptions (even direct
+appends); the owner keeps a per-session `fault_count` and the last fault
+(`label`, `type`, `message`). Every protection callback (including
+`_service_corrective` and `_last_price_fallback`) runs under the same guard. A
+swallowed protection fault logs one CRITICAL per position (reset when a new
+position or a new entry episode opens) and is exposed in the live session
+snapshot under `protection_faults` (`{count, last, recorded}`) plus
+`protection_fault_count` and `protection_fault_last`; the API `/live/state`
+returns the snapshot and `/live/sessions` propagates the same fields. A fault
+never ends protection: fallback reads the real open quantity and the orders
+alive at the venue from the cache (never a stale `close_in_flight` flag),
+repairs stale bookkeeping and keeps acting on later events under the normal
+spacing schedule, including through repeated faults in the same callback.
 
 ### Funding Settlement (bar-close v1, native lane only)
 

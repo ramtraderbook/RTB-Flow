@@ -26,33 +26,49 @@
 > posición, señal, cooldown ni cupo diario; FOK no llena parcial, IOC puede
 > hacerlo usando la cantidad llenada para posición, stop, targets, fees y ledger.
 > En un venue real una orden taker (MARKET, FOK o IOC) puede llenarse en varias
-> slices: cada fill posterior re-dimensiona el stop nativo y reparte TP1/TP2
-> sobre la cantidad final llenada con la misma maquinaria de growth que las
-> entradas maker (`_grow_protective_leg` / `_resize_bracket_sl_to_remaining`);
-> si el stop ya fue aceptado se modifica o reemplaza. Una sola clasificación de
-> protección rige todos los sitios que reintentan, aceptan, reemplazan o
-> cancelan un stop o arman targets: un cierre a mercado/reduce-only despachado y
-> no terminal es salida en vuelo por su cantidad; un STOP que se disparó o
-> empezó a llenarse está ejecutando y NUNCA se cancela ni reemplaza (cubre su
-> `leaves_qty` y cualquier cantidad abierta más allá recibe su propia cobertura);
-> un stop aceptado sin disparar cubre su `leaves_qty`; un objetivo que descansa
-> en el venue (`source=bracket_fill`) no cubre nada, llenado en parte o no. Si
-> un cierre live intrabar sigue rechazado tras el techo de 4 intentos, se
-> reintenta con espaciamiento creciente acotado en tiempo de exchange
-> (1s,2s,4s... máx 30s), se restaura un stop protector si el venue lo acepta, se
-> emite un solo CRITICAL por episodio y se ve `exit_wedged`/`exit_retry` en el
-> snapshot; nunca tormenta de reintentos. En live intrabar no
+> slices: en live intrabar el primer slice arma UN stop reduce-only por la
+> cantidad total prevista (si el stop no ya fue pasado), de modo que los slices
+> posteriores quedan cubiertos sin reemplazos de growth y un IOC de ocho slices
+> no queda descubierto por el límite de 4 stops/s; TP1/TP2 se reparten sobre la
+> cantidad confirmada. Mientras la orden de entrada sigue trabajando, el stop
+> sobredimensionado permanece; al terminar la entrada, un TP1 parcial lo reduce
+> al remanente confirmado. Una sola clasificación de protección rige todos los
+> sitios live intrabar que reintentan, aceptan, reemplazan o cancelan un stop o
+> arman targets: un cierre a mercado/reduce-only despachado y no terminal es
+> salida en vuelo por su cantidad; un STOP que se disparó o empezó a llenarse
+> está ejecutando y NUNCA se cancela ni reemplaza (cubre su `leaves_qty` y
+> cualquier cantidad abierta más allá recibe su propia cobertura); un stop
+> aceptado sin disparar cubre su `leaves_qty`; un objetivo que descansa en el
+> venue (`source=bracket_fill`) no cubre nada, llenado en parte o no. La regla
+> de no tocar un stop ejecutando aplica solo a live intrabar; maker, bar_close
+> e intrabar Replay conservan su comportamiento previo. Mientras la posición
+> está descubierta se intenta un stop cada segundo aunque un cierre espere su
+> turno, y los cierres se espacian como máximo 2 s; el espaciamiento creciente
+> (1s,2s,4s... máx 30s) corre solo con un stop aceptado cubriendo la posición.
+> Como máximo 3 cierres y 4 stops por segundo. Un stop rechazado por precio
+> pasado (-2021, "would immediately trigger" o el texto del sandbox "was in the
+> market") hace el cierre exigible de inmediato bajo ese espaciamiento; si best
+> bid/ask vuelve al lado seguro, el stop se reintenta en ese evento sin esperar
+> 1 s. Si un cierre live intrabar sigue rechazado tras el techo de 4 intentos,
+> se reintenta con espaciamiento acotado (máx 30s), se restaura un stop
+> protector si el venue lo acepta, se emite un solo CRITICAL por episodio y se
+> ve `exit_wedged`/`exit_retry` en el snapshot. En live intrabar no
 > hay modify de `STOP_MARKET` (el adapter 1.231 solo amenda LIMIT y usa
 > `new_algo_order` para el stop), así que el reemplazo se ENVÍA PRIMERO y el stop
 > viejo se cancela sólo cuando el nuevo fue aceptado; si el nuevo es rechazado
 > el viejo sigue activo, dos reducciones reduce-only simultáneas no revierten la
-> posición y el cierre no deja stops huérfanos. Tras un TP1 parcial el stop se
-> reduce al remanente confirmado para todas las entradas intrabar
-> (MARKET/FOK/IOC), nunca queda una parte de la posición sin stop, y si el stop
-> ya se disparó o un cierre está en vuelo la slice tardía se cierra a mercado
-> (sin reversión ni remanente). Un modify rechazado recupera el stop o cierra el
-> remanente; el ledger, la fee, el VWAP de entrada, el precio de stop, el cupo
-> diario y la señal se cuentan una sola vez por entrada. Replay Nautilus
+> posición y el cierre no deja stops huérfanos. TP2 nunca excede la cantidad
+> abierta menos lo que aún retiene TP1 tras un fill parcial, y un target que ya
+> se está cancelando no recibe modificaciones. El estado de protección
+> pertenece a un episodio identificado por su orden de entrada: una slice tardía
+> de una entrada anterior que llega con otra posición abierta se corrige con su
+> propia cantidad sin cerrar la posición nueva de más, no se envía una entrada
+> nueva mientras el cierre correctivo está pendiente, y creencia de la
+> estrategia, ledger y venue quedan de acuerdo. Un fallo en cualquier callback
+> de protección (repetido o no) nunca termina la protección: el fallback lee la
+> cantidad abierta real y las órdenes vivas en cache (no un flag
+> `close_in_flight` obsoleto) y sigue actuando en eventos posteriores bajo el
+> espaciamiento normal. Replay Nautilus
 > fresco y live paper (y `--testnet` simulado) con `nautilus_trade_fill` (native brackets
 > automáticos y stream de cotizaciones real); se rechaza en `bar_close`, Cribado,
 > compat, L2 y mainnet (mainnet antes de red/nodo). Detalle y métricas (`entry_order`,
@@ -74,6 +90,96 @@
 > `protection_fault_last`), un CRITICAL por posición (se resetea con posición
 > nueva), y `_service_corrective`/`_last_price_fallback` pasan por el mismo
 > guard.
+> **T9 — protección con eventos reales de Nautilus/Binance:** la frontera de
+> callbacks normaliza una sola vez ids (`ClientOrderId`), lados (enum/NUMÉRICO
+> 1/2), tipos y cantidades; la clasificación de stops/cierres se deriva del
+> estado de las órdenes en cache y los reportes duplicados o tardíos son
+> idempotentes. Los reintentos/cancelaciones usan tiempo de exchange con
+> espaciamiento acotado y presupuesto por segundo (reintentos normales 5/s,
+> primera intentona de una acción hasta 12, cancels 4/s; stops 4/s y cierres
+> 3/s); un cancel rechazado con `-2011`/`-2013` se reconcilia como orden
+> ausente en vez de repetirse. Un fill de entrada reportado tarde por
+> reconciliación programa desde el último evento vivo (no desde su `ts_event`
+> viejo), evitando un segundo stop completo; una posición plana barre todas las
+> órdenes reduce-only restantes. Mientras un stop está ejecutando no se
+> modifica/redimensiona ningún target (solo se cancelan patas sobrantes), y un
+> resize rechazado conserva el stop viejo hasta que el reintento cubra el
+> remanente.
+> **T10 — reportes perdidos sin reconectar (S6/S12):** en sesiones live
+> intrabar de testnet/mainnet se mantiene `reconciliation=True` pero
+> `position_check_interval_secs=None` y `open_check_interval_secs=None`: con el
+> adapter de Binance una consulta de posición fallida vuelve como lista vacía,
+> Nautilus la lee como plana e inventa un fill de cierre bajo otro position id
+> (W1); el open-check only-open nunca resuelve una orden ausente, y con
+> `open_check_open_only=False` sus consultas de orden único tratan mal los algo
+> stops de Binance (huérfanos tras un stream silencioso) además de costar
+> 500-960 de peso de requests por minuto. En su lugar corre
+> `PeriodicMassStatusReconciler` (`backend_nautilus/live/mass_status.py`) sobre
+> tiempo de exchange: un `ExecutionMassStatus` completo y acotado al
+> instrumento (los generadores del adapter, reconciliado con
+> `LiveExecutionEngine.reconcile_execution_mass_status`) cada 30 s plano y
+> cada 10 s con posición o slice correctiva expuesta. Si alguna consulta HTTP
+> lanzó excepción (el adapter traga `BinanceError` y devuelve `[]`/reportes
+> parciales) o no salieron las tres listas, el pase se descarta y no cambia
+> nada. Un solo lock serializa el pase con el mass status del reconnect (nunca
+> dos a la vez); el pase no bloquea el event loop (solo espera consultas async
+> del adapter). Peso máximo acotado: 60 por pase (120/min plano = 5 % de
+> 2.400/min; 360/min expuesto = 15 %). Un pase que repara estado (cambia estado/
+> fill de una orden o la posición neta) emite un WARNING; el snapshot lleva
+> `mass_status_reconciliation` con `last_ts`, `result`, `count`,
+> `repaired_count`, `last_repaired_ts`, `busy_skips` e intervalos. Peor tiempo
+> descubierto de un stop cuyo reporte se pierde: ~10 s más el round trip
+> (medido 10,0 s en el barrido A1). Paper (Sandbox) y `bar_close` mantienen la
+> configuración estándar y no instalan reconciliador.
+>
+> **Tope de pedidos en testnet/mainnet (T9):** el risk engine de Nautilus
+> deniega órdenes nuevas por encima de 5 por segundo: ese es el tope duro de
+> órdenes nuevas (50 cada 10 s, 300 por minuto). Cancels hasta 4/s y todos los
+> pedidos de protección juntos hasta 12 en cualquier segundo móvil (el
+> fallback tras un fault espacia su stop y su cierre 1 s y ambos cuentan en el
+> presupuesto de pedidos y de órdenes nuevas; son esenciales, así que los
+> pedidos no esenciales nunca ocupan sus lugares). Aun 12/s sostenidos (120
+> cada 10 s, 720 por minuto) quedan bajo los límites de Binance de 300 órdenes
+> cada 10 s y 1.200 por minuto. **Protección primero:** los targets y las
+> entradas pueden gastar como máximo 2 de los 5 lugares de órdenes nuevas de
+> cada segundo móvil (entrada más un target); los otros 3 quedan para un stop
+> protector, un reemplazo/resize de stop, un stop correctivo y un cierre. El
+> segundo target que exceda ese presupuesto se difiere al siguiente lugar
+> (como máximo 1 s); una entrada nueva se difiere igual y se reintenta en el
+> siguiente evento (nunca se cuenta como rechazada). Por eso un stop o cierre
+> protector nunca es la orden que el risk engine deniega por targets o por una
+> entrada. El techo es 5 órdenes nuevas más hasta 4 cancels y los modifies de
+> targets en reposo, nunca más de 12 pedidos en cualquier segundo móvil (pico
+> observado en el barrido de 300 semillas: 9 = entrada, stop, un target, dos
+> modifies de target, dos cancels y un cierre/reemplazo de stop; el máximo de
+> órdenes nuevas en un segundo fue 5). En el techo son 50 órdenes nuevas cada
+> 10 s y 300 por minuto, 6x por debajo de las 300 órdenes/10 s de Binance, y
+> como máximo 120 pedidos/10 s y 720/minuto aunque todos los segundos estén
+> saturados (2,5x por debajo de 300 órdenes/10 s y 1,7x por debajo de 1.200 por
+> minuto).
+> **Slice tardía tras posición cerrada (S18):** es cantidad abierta como
+> cualquier otra: el cierre a mercado reduce-only se envía de inmediato y, si
+> ese cierre es rechazado o no es aceptado dentro de su espaciamiento de 1 s,
+> un STOP reduce-only propio (`RTB-LEG:corrective_stop`) cubre la cantidad
+> correctiva a la distancia de stop de su propia episodio (precio de entrada
+> de la slice movido por la distancia de stop del episodio) mientras el cierre
+> se reintenta (1 s y luego cada 2 s). Si el precio ya está más allá de ese
+> stop, solo se reintenta el cierre (no se manda un stop que el venue
+> rechazaría). El stop correctivo nunca toca, reemplaza ni cancela el stop de
+> otra posición abierta: se dimensiona a
+> `min(remanente correctivo, posición en el venue - hojas del stop activo
+> vivo)` para que la suma de stops reduce-only nunca exceda la posición del
+> venue, y un stop correctivo en ejecución nunca se cancela. Se cancela apenas
+> la cantidad correctiva queda cerrada por la orden que sea (cierre o stop),
+> sin huérfanos; el barrido de posición plana omite stops y cierres
+> correctivos mientras una slice correctiva siga abierta. Si la fila de la
+> slice tardía se cierra por cualquier stop (su stop correctivo o un stop/
+> cierre que cierra el remanente del venue cuando el episodio activo ya no
+> está), la fila se cierra con su propia cantidad, fees de entrada y salida y
+> PnL realizado (`exit_reason=stop_loss`), nunca queda OPEN ni se crea una
+> fila fantasma `nautilus_position_closed`; las entradas se aceptan de nuevo
+> de inmediato (T10/W3).
+
 
 
 ---

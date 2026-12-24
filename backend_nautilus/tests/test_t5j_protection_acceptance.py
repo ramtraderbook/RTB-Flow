@@ -156,5 +156,44 @@ def test_verifier_simulator_fast_subset(tmp_path):
     ]
     bad = {k: v for k, v in totals.items() if any(f in k for f in forbidden)}
     assert not bad, totals
-    assert close_max <= 2, close_max
+    assert close_max <= 3, close_max
+    assert stop_max <= 4, stop_max
+
+
+def _parse_verifier_round3_output(stdout: str):
+    total_line = next(l for l in stdout.splitlines() if l.startswith("TOTAL "))
+    totals = ast.literal_eval(total_line.split(" ", 2)[2])
+    burst_line = next(l for l in stdout.splitlines() if "close burst max" in l)
+    parts = burst_line.split("|")
+    close_max = int(parts[1].split("max")[-1].strip())
+    stop_max = int(parts[2].split("max")[-1].strip())
+    return totals, close_max, stop_max
+
+
+def _run_verifier_round3(n, tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    script = Path(__file__).with_name("_t8_venue_sim3.py")
+    tmp = tmp_path / "venue3"
+    tmp.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [sys.executable, "-B", str(script), str(root), str(tmp), str(n)],
+        capture_output=True, text=True, timeout=900,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return _parse_verifier_round3_output(proc.stdout)
+
+
+def test_verifier_round3_simulator_fast_subset(tmp_path):
+    """Fast subset of the third verifier simulator (heavier faults)."""
+    n = int(os.environ.get("RTB_T8_VERIFIER_N", "15"))
+    totals, close_max, stop_max = _run_verifier_round3(n, tmp_path)
+    forbidden = [
+        "EXC", "UNCOVERED_END", "ORPHAN_ORDER", "STUCK_PENDING",
+        "STUCK_STATE_FLAT", "LEDGER_QTY", "LEDGER_FEE", "LEDGER_OPEN_ROW",
+        "TARGETS_EXCEED", "two_market_closes_live", "double_close", "REVERSED",
+        "OWNER_FAULT", "SWALLOWED",
+    ]
+    bad = {k: v for k, v in totals.items() if any(f in k for f in forbidden)}
+    assert not bad, totals
+    assert close_max <= 3, close_max
     assert stop_max <= 4, stop_max

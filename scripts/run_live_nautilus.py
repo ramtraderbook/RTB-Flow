@@ -1240,6 +1240,97 @@ def _intrabar_run_requires_native_brackets(loaded_strategy: Any) -> bool:
     return requires_intrabar_native_brackets(loaded_strategy)
 
 
+# T9/T10 (S6/S12, lost reports): Nautilus 1.231 reconciliation for intrabar
+# sessions on a real venue.  Paper (Sandbox) and bar_close keep the stock node
+# configuration.
+#
+# `position_check_interval_secs` is deliberately None: with the Binance
+# adapter a failed `query_futures_position_risk` is swallowed into an empty
+# report list (`generate_position_status_reports` catches BinanceError -> []),
+# and Nautilus' position consistency check reads an empty answer as "flat",
+# invents a synthetic closing fill under a different position id and the
+# strategy is left holding a position that no longer exists (L43 W1).
+#
+# `open_check_interval_secs` is also None (T10 decision, evidence in L44):
+# with `open_check_open_only=True` the check never resolves a missing order (a
+# stop whose report was lost is not repaired), and with `False` its
+# single-order queries mis-handle Binance algo stops and leave orphans after a
+# silent stream.  It also queried the unscoped open endpoints (weight 40 each,
+# ~500-960 weight/min every 5 s).  Lost reports are repaired instead by the
+# periodic full execution mass status (`backend_nautilus/live/mass_status.py:
+# PeriodicMassStatusReconciler`), started by `main()` for intrabar sessions on
+# a real venue.
+
+def _intrabar_real_venue_exec_engine_config():
+    """Return the LiveExecEngineConfig for intrabar real-venue sessions."""
+    from nautilus_trader.live.config import LiveExecEngineConfig
+
+    return LiveExecEngineConfig(
+        reconciliation=True,
+        open_check_interval_secs=None,
+        open_check_open_only=True,
+        open_check_lookback_mins=60,
+        open_check_threshold_ms=5000,
+        open_check_missing_retries=5,
+        position_check_interval_secs=None,
+        position_check_lookback_mins=60,
+        position_check_threshold_ms=5000,
+        position_check_retries=3,
+    )
+
+
+def _capturing_exec_client_factory(factory_cls: Any, captured: list) -> Any:
+    """Wrap a Nautilus exec-client factory so the built client can be reached.
+
+    `TradingNode.build()` constructs the execution client internally; the
+    periodic mass-status reconciler (T10) needs that client instance for its
+    public report generators.  Wrapping the registered factory keeps the
+    public extension point and a reference to the created client.
+    """
+
+    class _CapturingExecClientFactory:
+        @staticmethod
+        def create(*args: Any, **kwargs: Any) -> Any:
+            client = factory_cls.create(*args, **kwargs)
+            captured.append(client)
+            return client
+
+    return _CapturingExecClientFactory
+
+
+def _install_intrabar_mass_status(
+    strategy: Any, node: Any, captured_clients: list, instrument_id: Any, log: Any,
+) -> Any:
+    """Start the periodic execution mass status for an intrabar real-venue node."""
+    from backend_nautilus.live.mass_status import (
+        MASS_STATUS_EXPOSURE_INTERVAL_S,
+        MASS_STATUS_INTERVAL_S,
+        install_periodic_mass_status,
+    )
+
+    client = captured_clients[-1] if captured_clients else None
+    kernel = getattr(node, "kernel", None)
+    engine = getattr(kernel, "exec_engine", None)
+    if client is None or engine is None:
+        log.warning(
+            "Periodic execution mass status not installed: exec client or "
+            "execution engine unavailable; lost reports wait for a reconnect."
+        )
+        return None
+    reconciler = install_periodic_mass_status(
+        strategy, engine, client,
+        loop=node.get_event_loop(),
+        instrument_id=instrument_id,
+    )
+    log.info(
+        "Periodic execution mass status installed: every %.0f s (every %.0f s "
+        "while a position is exposed), instrument-scoped, complete queries only; "
+        "position/open checks disabled.",
+        MASS_STATUS_INTERVAL_S, MASS_STATUS_EXPOSURE_INTERVAL_S,
+    )
+    return reconciler
+
+
 def _reject_intrabar_evaluation_live(
     loaded_strategy: Any, *, mainnet: bool = False, testnet_exec: bool = False,
 ) -> None:
@@ -3968,6 +4059,19 @@ class _PublisherThread(threading.Thread):
         if evaluation_metadata.get("evaluation_mode") in ("interval", "on_change"):
             entry_metadata.setdefault("entry_order", "market")
             entry_metadata.setdefault("entries_killed", 0)
+        # T10 (S6/S12): periodic execution mass status observability — last
+        # exchange time it ran, last result and completed-pass count. Only
+        # present when the reconciler is installed (intrabar real venue).
+        mass_status_reconciliation: Optional[dict] = None
+        try:
+            reconciler = getattr(self._strategy, "_live_mass_status_reconciler", None)
+            status_getter = getattr(reconciler, "status", None)
+            if callable(status_getter):
+                raw_mass_status = status_getter()
+                if isinstance(raw_mass_status, dict):
+                    mass_status_reconciliation = raw_mass_status
+        except Exception:
+            mass_status_reconciliation = None
 
         loop_lag_stats: Optional[dict] = None
         loop_lag_startup: Optional[dict] = None
@@ -4076,6 +4180,10 @@ class _PublisherThread(threading.Thread):
                     "protection_fault_last": protection_faults["last"],
                 }
                 if protection_faults is not None else {}
+            ),
+            **(
+                {"mass_status_reconciliation": mass_status_reconciliation}
+                if mass_status_reconciliation is not None else {}
             ),
         }
         # Phase 6: sanitize non-finite values before JSON serialization.
@@ -6223,22 +6331,34 @@ def main() -> None:
             },
         )
 
-        node_config = TradingNodeConfig(
+        _testnet_node_kwargs = dict(
             trader_id=TraderId("TESTNET-EXEC-001"),
             data_clients={"BINANCE": data_client_config},
             exec_clients={"BINANCE": testnet_exec_cfg},
             risk_engine=risk_engine_cfg,
             logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
         )
+        if _intrabar_run_requires_brackets:
+            _testnet_node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
+        node_config = TradingNodeConfig(**_testnet_node_kwargs)
 
         log.info("Building TradingNode for testnet execution (env=TESTNET)...")
+        _captured_exec_clients: list = []
+        _exec_factory = (
+            _capturing_exec_client_factory(BinanceLiveExecClientFactory, _captured_exec_clients)
+            if _intrabar_run_requires_brackets else BinanceLiveExecClientFactory
+        )
         try:
             node = TradingNode(config=node_config)
             node.add_data_client_factory("BINANCE", data_client_factory)
-            node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
+            node.add_exec_client_factory("BINANCE", _exec_factory)
             node.build()
             if armed and maker_strategies:
                 _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
+            if _intrabar_run_requires_brackets:
+                _install_intrabar_mass_status(
+                    strategy_inst, node, _captured_exec_clients, INSTRUMENT_ID, log,
+                )
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
@@ -6372,22 +6492,34 @@ def main() -> None:
             },
         )
 
-        node_config = TradingNodeConfig(
+        _mainnet_node_kwargs = dict(
             trader_id=TraderId("MAINNET-EXEC-001"),
             data_clients={"BINANCE": data_client_config},
             exec_clients={"BINANCE": mainnet_exec_cfg},
             risk_engine=mainnet_risk_engine_cfg,
             logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
         )
+        if _intrabar_run_requires_brackets:
+            _mainnet_node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
+        node_config = TradingNodeConfig(**_mainnet_node_kwargs)
 
         log.info("Building TradingNode for MAINNET execution (env=LIVE, real capital)...")
+        _captured_exec_clients = []
+        _exec_factory = (
+            _capturing_exec_client_factory(BinanceLiveExecClientFactory, _captured_exec_clients)
+            if _intrabar_run_requires_brackets else BinanceLiveExecClientFactory
+        )
         try:
             node = TradingNode(config=node_config)
             node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
-            node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
+            node.add_exec_client_factory("BINANCE", _exec_factory)
             node.build()
             if not live_config.mainnet_exec_dry_run and maker_strategies:
                 _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
+            if _intrabar_run_requires_brackets:
+                _install_intrabar_mass_status(
+                    strategy_inst, node, _captured_exec_clients, INSTRUMENT_ID, log,
+                )
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)

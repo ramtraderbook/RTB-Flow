@@ -55,23 +55,24 @@ def test_replacement_never_cancels_a_stop_that_is_executing(tmp_path, direction)
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
 def test_stop_slice_target_slice_and_late_entries_stay_covered(tmp_path, direction):  # S6 (B1)
     s, v, entry = _open(tmp_path, direction)
+    h._settle_deferred_targets(v, s, 2100)
     stop = _stops(v)[0]
-    v.fill_order(stop, 0.02, float(stop.trigger_price), 1832)
-    v.accept_all(1833)
+    v.fill_order(stop, 0.02, float(stop.trigger_price), 2200)
+    v.accept_all(2210)
     tp2 = v.tagged("RTB-LEG:take_profit_2")[0]
-    v.fill_order(tp2, 0.01, float(tp2.price), 1944)
+    v.fill_order(tp2, 0.01, float(tp2.price), 2250)
     pending = [o for o in _stops(v) if not o._accepted]
     if pending:
-        v.reject_order(pending[-1], 2045)
-    v.fill_order(entry, 0.02, 50_000.0, 2177)
-    v.accept_all(2277)
-    v.fill_order(entry, 0.02, 50_000.0, 2287)
+        v.reject_order(pending[-1], 2300)
+    v.fill_order(entry, 0.02, 50_000.0, 2400)
+    v.accept_all(2500)
+    v.fill_order(entry, 0.02, 50_000.0, 2510)
     pending = [o for o in _stops(v) if not o._accepted]
     if pending:
-        v.reject_order(pending[-1], 2297)
+        v.reject_order(pending[-1], 2520)
     if not stop.is_closed:  # a triggered stop finishes by itself
-        v.fill_order(stop, float(stop.leaves_qty), float(stop.trigger_price), 2300)
-    _run(s, v, 2400)
+        v.fill_order(stop, float(stop.leaves_qty), float(stop.trigger_price), 2530)
+    _run(s, v, 2600)
     assert abs(v.net) < 1e-9 or _covered(v), v.lifecycle
 
 
