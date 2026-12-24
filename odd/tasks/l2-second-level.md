@@ -14,7 +14,7 @@ Research only: SCREENING evidence, no promotion.
 ## Tasks
 
 - [x] T1 — S1-S5 — protocol, streaming script, tests, strategy YAML — writer
-- [ ] T2 — S3, S4 — run and verdict — parent
+- [x] T2 — S3, S4 — run and verdict — parent
 
 ## Log
 
@@ -23,3 +23,4 @@ Research only: SCREENING evidence, no promotion.
 - L3: protocol amended twice before any return was computed (first trigger was absorption at value areas; then the burst key, which checks BUY first, was replaced by 5-minute net aggressive volume). Frozen in this commit.
 - L4 (step A, design 2026-12-15..19): 0 of 12 configurations pass. Best gross mean +5.41 bps at 900 s (long_t25), equal to its same-minute baseline (+5.43); largest uplift over the baseline +0.78 bps at 300 s, against 12 bps of round-trip cost. Verdict: null for this idea on these days and this bucketed book; no thresholds are retuned.
 - L5 (step B, long_t25_medium, event-path check only, 2026-12-20..22): 0 trades. The independent counter finds 0 triggers of that threshold on the three days, so the Replay is right but proves nothing about the path; it is repeated on 2026-12-15 (design day, 82 admitted triggers) as a technical check.
+- L6 (technical check of the event path, 2026-12-15): with the missing price actor fixed (PR #422) and a valid order size, all 57 decisions (42 LONG, 15 SHORT) fall on the exact millisecond of a trigger of the independent counter. The YAML files of this study ask for 100 USDT, which rounds below the venue minimum, so they trade only with a larger size (900 was used). Net -49.21 and -10.02 USDT.
