@@ -39,9 +39,9 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - [x] T5f — S14 — writer — commit: `feat(signals): one bounded book view for replay and live`
 - [x] T5g — S15, S13 and the minor findings of L20 — writer — commit: `fix(live): close the minor findings of the third judgment`
 - [x] T5h — S16 — writer, then an independent verifier — commit: `fix(live): keep the depth that bucketed keys need`
-- [ ] T6 — S8 — Judgment Day
+- [x] T6 — S8 — Judgment Day (ESCALATED, L25; remaining defect repaired in T5h)
 - [x] T7a — S9 — writer — commit: `feat(live): compare a paper session with its Replay` (branch feat/paper-replay-compare)
-- [ ] T7 — S9 — paper run and comparison — parent
+- [x] T7 — S9 — paper run and comparison — parent
 
 ## Log
 
@@ -77,3 +77,4 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - L26 (parent measurement, 2026-12-22, `results/event_l2_day/bucket_cov.py`): imbalance over the 20 buckets, full book 6.7 to 8.5 during two hours. A live book seeded with 1,000 levels and kept unbounded: 10.6 after 1 minute, 7.0 after 15, 7.3 after 120, with 92 % of the total quantity after 15 minutes. The same book pruned to 2,000 levels, as an intrabar session with raw actors does today: 21.0, -10.7, 6.9, 7.9 and 2.2, with a quarter of the quantity, for ever. Bucketed keys of the paper sessions so far were therefore not comparable with Replay (they only used `dom_mid_price`, which does not depend on it).
 - L27 (T5h): with bucketed actors the live book keeps $2,500 per side; recorded diffs, 1,201 one-second samples, 0 differences with the unpruned book. Bucketed keys wait for 20 non-empty buckets on both sides and 300 s after a seed (92 % of the quantity at 5 minutes, 95 % at 20); `dom_mid_price` is exempt.
 - L28 (fifth real paper session, evsmoke5, 7eddb72e, 45 min, traced, L2 on_change, FOK): 28 sent, 28 filled, none resting; longest gap of full stop cover 18.5 ms; loop lag p99 6 ms and stable, 138 ms maximum; 30 late decisions refused instead of entered.
+- L29 (T7, evsmoke5 against its Replay, same 500-level view, `results/event_paper/compare5.md`). Exits with the same entries: 28 of 28 matched, same reason in 27, exit price difference 0 bps median and 0 at the 95th percentile, 0.5 s median delay. Signal: the full condition agrees 96 % of the time. The two compared volumes have no bias (median ratio paper to Replay 1.0001 and 1.0000), typical deviation 0.4 %, 5.4 % at the 95th percentile. Agreement is 99.4 % when the two volumes differ by more than 10 %, 96 % between 3 and 10 %, 85 % between 1 and 3 % and 66 % under 1 %. Entries: only 8 of 28 within 1 s, because this diagnostic condition compares two almost equal volumes, flips 440 times in 45 minutes, and each different entry or exit moves the next cooldown. So a second-level strategy whose signal is a near tie cannot be reproduced trade by trade, only on average; a signal with margin can. Three Replay-only entries happened before the paper session had its first 5-minute bar.
