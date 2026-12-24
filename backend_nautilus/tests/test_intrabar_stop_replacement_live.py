@@ -8,6 +8,7 @@ resize while one replacement is pending.
 """
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,8 @@ from backend_nautilus.tests.test_intrabar_partial_entries import (
     _accepted_stop_quantity,
     _build,
     _place_entry,
+    _quote,
+    _trade_tick,
 )
 
 
@@ -345,3 +348,159 @@ def test_real_engine_live_tp1_resize_accepts_new_stop_before_cancelling_old(tmp_
         assert float(old.quantity) > float(new.quantity)
     finally:
         engine.dispose()
+
+
+def test_live_initial_stop_permanent_rejection_bounded_then_closes(
+    tmp_path, caplog,
+):
+    strat, venue, instrument = _build(
+        tmp_path, "jd_a3_004_permanent", entry_order="market",
+        direction="LONG", live=True,
+    )
+    entry = _place_entry(strat, venue, entry_order="market")
+    total = float(entry.quantity)
+    venue.fill_order(entry, total, 50_000.0, 1500)
+    assert venue.active_stops()
+    with caplog.at_level(logging.WARNING):
+        for k in range(80):
+            for order in [
+                o for o in venue.tagged("RTB-LEG:stop_loss") if not o.is_closed
+            ]:
+                venue.reject_order(order, 1500 + k * 100, "code=-4045 max stop orders")
+            strat.on_quote_tick(_quote(1550 + k * 100, 49_990.0))
+            strat.on_trade_tick(_trade_tick(1560 + k * 100, 49_990.0))
+    stops = venue.tagged("RTB-LEG:stop_loss")
+    assert len(stops) == 4  # initial + 3 bounded retries
+    assert len(venue.close_orders) >= 1
+    visible = [
+        r for r in caplog.records
+        if r.levelno >= logging.WARNING and "live intrabar stop" in r.getMessage()
+    ]
+    assert len(visible) == 1, [r.getMessage() for r in visible]
+    assert "closing position at market" in visible[0].getMessage() or (
+        "close at market" in visible[0].getMessage()
+    )
+
+
+def test_live_initial_stop_transient_rejection_waits_spacing_and_recovers(tmp_path):
+    strat, venue, instrument = _build(
+        tmp_path, "jd_a3_004_transient", entry_order="market",
+        direction="LONG", live=True,
+    )
+    entry = _place_entry(strat, venue, entry_order="market")
+    total = float(entry.quantity)
+    venue.fill_order(entry, total, 50_000.0, 1500)
+    first = venue.active_stops()[0]
+    venue.reject_order(first, 1600, "code=-1008 transient overload")
+    # Before the 1000 ms exchange-time spacing no retry is sent.
+    for t in range(1700, 2500, 100):
+        strat.on_trade_tick(_trade_tick(t, 50_000.0))
+        strat.on_quote_tick(_quote(t + 10, 50_000.0))
+    assert len(venue.tagged("RTB-LEG:stop_loss")) == 1
+    assert len(venue.close_orders) == 0
+    # At/after the spacing the retry submits a covering stop; accepting it heals.
+    strat.on_trade_tick(_trade_tick(2600, 50_000.0))
+    stops = venue.tagged("RTB-LEG:stop_loss")
+    assert len(stops) == 2
+    new_stop = stops[-1]
+    assert float(new_stop.quantity) == pytest.approx(total, abs=1e-9)
+    venue.accept(new_stop, 2700)
+    assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
+    assert len(venue.close_orders) == 0
+
+
+@pytest.mark.parametrize("entry_order", ["limit_ioc", "limit_fok"])
+def test_live_growth_replacement_rejected_retries_after_spacing(tmp_path, entry_order):
+    strat, venue, instrument = _build(
+        tmp_path, f"jd_a3_003_growth_{entry_order}",
+        entry_order=entry_order, direction="LONG", live=True,
+    )
+    venue.enforce_reduce_only = True
+    entry = _place_entry(strat, venue, entry_order=entry_order)
+    total = float(entry.quantity)
+    venue.fill_order(entry, 0.03, 50_000.0, 1500)
+    venue.accept_all(1500)
+    venue.fill_order(entry, round(total - 0.03, 3), 50_000.0, 1510)
+    pending = [
+        o for o in venue.tagged("RTB-LEG:stop_loss")
+        if not o.is_closed and not o._accepted
+    ]
+    assert len(pending) == 1
+    venue.reject_order(pending[0], 1600, "-1008 server overloaded")
+    assert _accepted_stop_quantity(venue) == pytest.approx(0.03, abs=1e-9)
+    # Before spacing no new order.
+    for t in range(1700, 2500, 100):
+        strat.on_trade_tick(_trade_tick(t, 50_000.0))
+        strat.on_quote_tick(_quote(t + 10, 50_000.0))
+    assert len(venue.tagged("RTB-LEG:stop_loss")) == 2  # accepted old + rejected
+    assert len(venue.close_orders) == 0
+    strat.on_trade_tick(_trade_tick(2600, 50_000.0))
+    stops = venue.tagged("RTB-LEG:stop_loss")
+    assert len(stops) == 3
+    retry = stops[-1]
+    assert float(retry.quantity) == pytest.approx(total, abs=1e-9)
+    venue.accept(retry, 2700)
+    assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
+    assert len(venue.close_orders) == 0
+
+
+def test_live_growth_replacement_rejected_repeatedly_closes_market(tmp_path, caplog):
+    strat, venue, instrument = _build(
+        tmp_path, "jd_a3_003_growth_exhaust",
+        entry_order="limit_ioc", direction="LONG", live=True,
+    )
+    venue.enforce_reduce_only = True
+    entry = _place_entry(strat, venue, entry_order="limit_ioc")
+    total = float(entry.quantity)
+    venue.fill_order(entry, 0.03, 50_000.0, 1500)
+    venue.accept_all(1500)
+    venue.fill_order(entry, round(total - 0.03, 3), 50_000.0, 1510)
+    now = 1600
+    with caplog.at_level(logging.WARNING):
+        for _ in range(60):
+            pending = [
+                o for o in venue.tagged("RTB-LEG:stop_loss")
+                if not o.is_closed and not o._accepted
+            ]
+            for order in pending:
+                venue.reject_order(order, now, "code=-4045 max stop orders")
+            strat.on_trade_tick(_trade_tick(now + 10, 50_000.0))
+            strat.on_quote_tick(_quote(now + 20, 50_000.0))
+            now += 100
+    assert len(venue.tagged("RTB-LEG:stop_loss")) <= 5  # accepted old + bounded new
+    assert len(venue.close_orders) >= 1
+    visible = [
+        r for r in caplog.records
+        if r.levelno >= logging.WARNING and "live intrabar stop" in r.getMessage()
+    ]
+    assert len(visible) == 1
+
+
+def test_live_growth_replacement_submit_failure_retries(tmp_path):
+    strat, venue, instrument = _build(
+        tmp_path, "jd_a3_003_submit_fail",
+        entry_order="limit_ioc", direction="LONG", live=True,
+    )
+    venue.enforce_reduce_only = True
+    entry = _place_entry(strat, venue, entry_order="limit_ioc")
+    total = float(entry.quantity)
+    venue.fill_order(entry, 0.03, 50_000.0, 1500)
+    venue.accept_all(1500)
+    venue.fail_submit_tags_once.add("RTB-LEG:stop_loss")
+    venue.fill_order(entry, round(total - 0.03, 3), 50_000.0, 1510)
+    assert _accepted_stop_quantity(venue) == pytest.approx(0.03, abs=1e-9)
+    assert len(venue.close_orders) == 0
+    # Retry after the 1000 ms spacing succeeds and restores full coverage.
+    for t in range(1600, 2600, 100):
+        strat.on_trade_tick(_trade_tick(t, 50_000.0))
+        strat.on_quote_tick(_quote(t + 10, 50_000.0))
+    strat.on_trade_tick(_trade_tick(2610, 50_000.0))
+    pending = [
+        o for o in venue.tagged("RTB-LEG:stop_loss")
+        if not o.is_closed and not o._accepted
+    ]
+    assert len(pending) == 1
+    assert float(pending[0].quantity) == pytest.approx(total, abs=1e-9)
+    venue.accept(pending[0], 2700)
+    assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
+    assert len(venue.close_orders) == 0

@@ -79,6 +79,9 @@ DIFF_STREAM_URL_TEMPLATE = (
     PUBLIC_WS_BASE + "/stream?streams={symbol}@depth@100ms"
 )
 SNAPSHOT_URL_TEMPLATE = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol_upper}&limit=1000"
+# REST depth seed limit is 1000/side; keep the live reconstructed book bounded
+# to the same top-of-book depth so per-snapshot actor work stays constant.
+MAX_BOOK_LEVELS_PER_SIDE = 1000
 
 
 def depth_stream_url(symbol: str, base: str | None = None) -> str:
@@ -140,10 +143,25 @@ class LiveL2BookReconstructor:
     """Pure, network-free order-book state machine — Binance Futures L2 sync
     procedure. Zero wall-clock reads: every emitted `RawL2Snapshot.ts_event`/
     `ts_init` comes from the caller-supplied `ts_ms` (the diff message's own
-    embedded exchange timestamp)."""
+    embedded exchange timestamp).
 
-    def __init__(self, instrument_id: Any) -> None:
+    Live book retention is bounded to the top ``max_levels_per_side`` prices
+    per side (highest bids / lowest asks).  The REST seed is requested with
+    Binance's maximum ``limit=1000`` and later diffs can reference levels far
+    outside that seed; without pruning those levels accumulate for the whole
+    session and make every actor's per-snapshot work grow without bound.
+    """
+
+    def __init__(
+        self, instrument_id: Any, *,
+        max_levels_per_side: int = MAX_BOOK_LEVELS_PER_SIDE,
+    ) -> None:
+        if (type(max_levels_per_side) is not int
+                or isinstance(max_levels_per_side, bool)
+                or max_levels_per_side <= 0):
+            raise ValueError("max_levels_per_side must be a positive integer")
         self._instrument_id = instrument_id
+        self._max_levels_per_side = max_levels_per_side
         self._has_emitted = False
         self._pending_reseed = False
         self._bids: dict[float, float] = {}
@@ -158,6 +176,15 @@ class LiveL2BookReconstructor:
         # buffering/REST-refetch branch instead of silently chaining
         # `gap=False` over a book that is still corrupted.
         self._desynced = False
+
+    def _prune_book(self) -> None:
+        limit = self._max_levels_per_side
+        if len(self._bids) > limit:
+            keep = sorted(self._bids, reverse=True)[:limit]
+            self._bids = {price: self._bids[price] for price in keep}
+        if len(self._asks) > limit:
+            keep = sorted(self._asks)[:limit]
+            self._asks = {price: self._asks[price] for price in keep}
 
     @property
     def synced(self) -> bool:
@@ -184,6 +211,7 @@ class LiveL2BookReconstructor:
         self._pending_reseed = self._has_emitted
         self._bids = {float(p): float(q) for p, q in bids.items() if float(q) > 0}
         self._asks = {float(p): float(q) for p, q in asks.items() if float(q) > 0}
+        self._prune_book()
         self._last_update_id = int(last_update_id)
         self._synced = True
         self._desynced = False
@@ -246,6 +274,7 @@ class LiveL2BookReconstructor:
                 self._asks.pop(price, None)
             else:
                 self._asks[price] = qty
+        self._prune_book()
         self._prev_u = final_update_id
 
         if self._desynced:

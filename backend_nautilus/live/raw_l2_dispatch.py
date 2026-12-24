@@ -95,6 +95,11 @@ def create_layering_dispatcher(node: Any, actor: Any, registry: Any, log: Any,
 
 # ── Live paper depth delivery: newest-book coalescing, bounded and visible ──
 
+# Overload yield between delivered snapshots (owner-loop seconds). A tiny delay
+# instead of an immediate callback lets trades, quotes and order/exit events in
+# the same ready/timer queue run before the next newest-book delivery.
+_DRAIN_YIELD_DELAY_S: float = 0.005
+
 class _DepthDispatchContext:
     """Read-only view passed to the owner-loop depth callback."""
 
@@ -233,45 +238,55 @@ class LiveDepthDispatcher:
             }
 
     def _drain(self) -> None:
-        while True:
-            with self._lock:
-                if self._closed:
-                    self._scheduled = False
-                    self._pending = None
-                    self._notify_failure()
-                    return
-                if self._pending is None:
-                    self._scheduled = False
-                    return
-                snapshot, mark_price, mark_price_ts_ms = self._pending
+        with self._lock:
+            if self._closed:
+                self._scheduled = False
                 self._pending = None
-                ctx = _DepthDispatchContext(
-                    self,
-                    skipped_total=self._skipped_total,
-                    processed=self._processed,
-                    consecutive_skips=self._consecutive_skips,
-                    lagging=self._lagging,
-                    mark_price_ts_ms=mark_price_ts_ms,
-                )
-            try:
-                self._callback(snapshot, mark_price, ctx)
-            except Exception as exc:
-                self._latch_failure(f"raw L2 callback failed: {type(exc).__name__}")
+                self._notify_failure()
                 return
-            notify_lag_clear = False
-            with self._lock:
-                self._processed += 1
-                if self._pending is None:
-                    self._consecutive_skips = 0
-                    if self._lagging:
-                        self._lagging = False
-                        notify_lag_clear = True
-            if notify_lag_clear and self._on_state is not None:
-                try:
-                    self._on_state("lag_cleared", "")
-                except Exception:
-                    self._latch_failure("raw L2 state callback failed: lag_cleared")
-                    return
+            if self._pending is None:
+                self._scheduled = False
+                return
+            snapshot, mark_price, mark_price_ts_ms = self._pending
+            self._pending = None
+            ctx = _DepthDispatchContext(
+                self,
+                skipped_total=self._skipped_total,
+                processed=self._processed,
+                consecutive_skips=self._consecutive_skips,
+                lagging=self._lagging,
+                mark_price_ts_ms=mark_price_ts_ms,
+            )
+        try:
+            self._callback(snapshot, mark_price, ctx)
+        except Exception as exc:
+            self._latch_failure(f"raw L2 callback failed: {type(exc).__name__}")
+            return
+        notify_lag_clear = False
+        has_pending = False
+        with self._lock:
+            self._processed += 1
+            if self._pending is None:
+                self._consecutive_skips = 0
+                if self._lagging:
+                    self._lagging = False
+                    notify_lag_clear = True
+                self._scheduled = False
+            else:
+                has_pending = True
+        if notify_lag_clear and self._on_state is not None:
+            try:
+                self._on_state("lag_cleared", "")
+            except Exception:
+                self._latch_failure("raw L2 state callback failed: lag_cleared")
+                return
+        if has_pending:
+            # Give the owner loop a turn between snapshots so trades, quotes and
+            # order/exit events are served before the next newest-book delivery.
+            try:
+                self._loop.call_later(_DRAIN_YIELD_DELAY_S, self._drain)
+            except RuntimeError:
+                self._latch_failure("raw L2 owning loop unavailable")
 
     def _latch_failure(self, reason: str) -> None:
         with self._lock:

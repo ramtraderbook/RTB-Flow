@@ -1106,3 +1106,98 @@ def test_s11_guard_summary_names_depth_block_for_on_change(tmp_path, monkeypatch
         token in warnings[0]
         for token in ("mark_price_missing", "mark_price_stale", "depth_hold")
     ), warnings[0]
+
+
+def test_dispatcher_yields_loop_between_snapshots_under_sustained_overload():
+    from backend_nautilus.live.raw_l2_dispatch import LiveDepthDispatcher
+
+    instrument = make_instrument()
+    loop = asyncio.new_event_loop()
+    delivered = []
+    stop = threading.Event()
+
+    def callback(snapshot, mark_price, ctx):
+        delivered.append(snapshot.ts_event // 1_000_000)
+        time.sleep(0.03)
+
+    dispatcher = LiveDepthDispatcher(
+        loop, callback, on_state=lambda *a, **k: None,
+        on_failure=lambda *a, **k: None, max_skips_before_hold=2,
+    )
+
+    def producer():
+        k = 0
+        while not stop.is_set() and k < 20:
+            dispatcher.submit(
+                _raw(instrument.id, k * 10, [(70_000.0, 1.0)], [(70_100.0, 1.0)]),
+                1.0,
+            )
+            k += 1
+            time.sleep(0.015)
+
+    beats = []
+
+    async def heartbeat():
+        threading.Thread(target=producer, daemon=True).start()
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < 0.5:
+            beats.append(time.perf_counter())
+            await asyncio.sleep(0.01)
+
+    try:
+        loop.run_until_complete(heartbeat())
+    finally:
+        stop.set()
+        dispatcher.close()
+        loop.close()
+    gaps = [b - a for a, b in zip(beats, beats[1:])]
+    assert len(delivered) >= 2
+    assert max(gaps) < 0.12, max(gaps)
+
+
+def test_interval_live_depth_hold_released_after_gap(tmp_path):
+    import dataclasses
+    from backend_nautilus.tests.test_on_change_evaluation import _make_trade_tick
+
+    strat, session, submitted, instrument = _live_depth_entry_strategy(
+        tmp_path, "interval_gap_release_probe",
+    )
+    strategy = list(strat._strategies.values())[0]
+    strategy.evaluation = dataclasses.replace(
+        strategy.evaluation, mode="interval", interval_seconds=1, l2_update_ms=500,
+    )
+    strat._evaluation_config_cache = None
+    registry = strat._config.registry
+    session.raw_actors["LayeringActor"] = _DepthStateActor(
+        registry, {"layering_signal": "BULLISH"}, name="LayeringActor",
+    )
+
+    def step(t_ms):
+        session.process_snapshot(
+            _raw(instrument.id, t_ms, [(50_000.0, 1.0)], [(50_100.0, 1.0)]), 0.0,
+        )
+        strat._last_quote_ts_ns = (BASE_MS + t_ms + 60) * 1_000_000
+        strat.on_trade_tick(
+            _make_trade_tick((BASE_MS + t_ms + 50) * 1_000_000, 50_000.0)
+        )
+        n = len(submitted)
+        submitted.clear()
+        strat._current_position = None
+        strat._pending_native_entry = None
+        strat._last_signal_time.clear()
+        strat._deferred_native_entry = None
+        return n
+
+    strat._daily_count = {}
+    before = sum(step(1_000 * k) for k in range(1, 6))
+    assert before == 5
+    session.process_snapshot(
+        _raw(instrument.id, 6_000, [(50_000.0, 1.0)], [(50_100.0, 1.0)], gap=True),
+        0.0,
+    )
+    after = sum(step(1_000 * k) for k in range(7, 17))
+    assert after > 0
+    status = session.status(BASE_MS + 17_000)
+    assert status["state"] == "ok"
+    assert status["held_keys"] == []
+    assert session.entry_block_reason(BASE_MS + 17_000) is None

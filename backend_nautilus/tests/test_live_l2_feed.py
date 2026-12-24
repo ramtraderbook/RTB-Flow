@@ -881,3 +881,43 @@ def test_depth_and_mark_connections_reconnect_independently(monkeypatch):
             await server.wait_closed()
 
     asyncio.run(run())
+
+
+class TestBoundedLiveBook:
+    def test_live_reconstructor_keeps_only_top_levels_per_side(self):
+        r = LiveL2BookReconstructor(_instrument_id(), max_levels_per_side=3)
+        r.apply_snapshot(
+            last_update_id=100,
+            bids={90.0: 1.0, 91.0: 1.0, 92.0: 1.0, 93.0: 1.0},
+            asks={101.0: 1.0, 102.0: 1.0, 103.0: 1.0, 104.0: 1.0},
+        )
+        snap = r.process_diff(
+            first_update_id=100, final_update_id=101, prev_final_update_id=100,
+            ts_ms=1_000,
+            bids=[(94.0, 2.0)], asks=[(100.5, 2.0)],
+        )
+        assert snap.bid_prices == [94.0, 93.0, 92.0]
+        assert snap.ask_prices == [100.5, 101.0, 102.0]
+        assert len(snap.bid_prices) <= 3 and len(snap.ask_prices) <= 3
+        snap2 = r.process_diff(
+            first_update_id=101, final_update_id=102, prev_final_update_id=101,
+            ts_ms=1_100,
+            bids=[(94.0, 0.0)], asks=[],
+        )
+        assert snap2.bid_prices == [93.0, 92.0]
+
+    def test_live_reconstructor_default_bound_is_rest_depth(self):
+        from backend_nautilus.live.live_l2_feed import MAX_BOOK_LEVELS_PER_SIDE
+        assert MAX_BOOK_LEVELS_PER_SIDE == 1000
+        r = LiveL2BookReconstructor(_instrument_id())
+        bids = {70_000.0 - i: 1.0 for i in range(1005)}
+        asks = {70_100.0 + i: 1.0 for i in range(1005)}
+        r.apply_snapshot(last_update_id=1, bids=bids, asks=asks)
+        snap = r.process_diff(
+            first_update_id=1, final_update_id=2, prev_final_update_id=1,
+            ts_ms=1_000, bids=[], asks=[],
+        )
+        assert len(snap.bid_prices) == 1000
+        assert len(snap.ask_prices) == 1000
+        assert snap.bid_prices[0] == 70_000.0
+        assert snap.ask_prices[0] == 70_100.0
