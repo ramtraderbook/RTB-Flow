@@ -46,7 +46,7 @@ class FreshnessConfig:
         # ── REST polling (alta latencia) ───────────────────────────────────
         "open_interest": 180.0,  # poll cada 60s; stale si >180s (3 fallos consecutivos)
         "top_traders":   900.0,  # poll cada 5min; stale si >15min
-        "ob_depth":       90.0,  # poll cada 30s; stale si >90s
+        "ob_depth":       90.0,  # libro live (touch por evento depth); stale si >90s
 
         # ── forceOrder (liquidaciones, WebSocket pero esporádico) ──────────
         # H9.3: antes de esto, forceOrder era el único stream crítico sin
@@ -332,7 +332,7 @@ INDICATOR_SOURCE_MAP: Dict[str, str] = {
     "layering_":         "depth",
     "exhaustion_":       "depth",
     "sat_on_":           "depth",
-    "ob_depth_":         "ob_depth",    # REST poll separado (cada 30s)
+    "ob_depth_":         "ob_depth",    # libro live (WS depth@100ms), sin poller REST
     "nearest_persistent_": "depth",     # análisis periódico de muros (DepthRecorder)
     "persistent_":       "depth",
 }

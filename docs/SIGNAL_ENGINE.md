@@ -138,7 +138,7 @@ Cierre vela 4H → on_period_close("4h") → fuerza _update_context()
 | `markPrice` | no crítico | 10s | Condiciones afectadas se omiten |
 | `open_interest` | no crítico | 180s | Condiciones afectadas se omiten |
 | `top_traders` | no crítico | 900s | Condiciones afectadas se omiten |
-| `ob_depth` | no crítico | 90s | Condiciones afectadas se omiten (OB Depth REST, poll cada 30s) |
+| `ob_depth` | no crítico | 90s | Condiciones afectadas se omiten (OB Depth, libro live por WS; sin touch mientras el libro es inválido) |
 | `bar_close_5m` | no crítico | 330s | Condiciones afectadas se omiten |
 | `bar_close_15m` | no crítico | 930s | Condiciones afectadas se omiten |
 | `bar_close_1h` | no crítico | 3630s | Condiciones afectadas se omiten |

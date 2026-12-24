@@ -1509,6 +1509,19 @@ def _start_indicator_node_client():
     return client
 
 
+def _create_indicator_scheduler(state, depth_module, runtime_loop, node_client):
+    """Construye el scheduler con la validez read-only del libro DOM live."""
+    return IndicatorScheduler(
+        interval_s=INDICATOR_SCHEDULER_INTERVAL_S,
+        depth_module=depth_module,
+        indicator_registry=state.indicator_registry,
+        main_loop=runtime_loop,
+        node_client=node_client,
+        newest_exchange_ts=lambda: state.last_aggtrade_ts_ms,
+        depth_book_valid=state.dom_processor.is_book_valid,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup y shutdown de la aplicación."""
@@ -1594,13 +1607,8 @@ async def lifespan(app: FastAPI):
     state.signal_engine = None
 
     node_client = _start_indicator_node_client()
-    state.indicator_scheduler = IndicatorScheduler(
-        interval_s=INDICATOR_SCHEDULER_INTERVAL_S,
-        depth_module=depth_module,
-        indicator_registry=state.indicator_registry,
-        main_loop=runtime_loop,
-        node_client=node_client,
-        newest_exchange_ts=lambda: state.last_aggtrade_ts_ms,
+    state.indicator_scheduler = _create_indicator_scheduler(
+        state, depth_module, runtime_loop, node_client,
     )
     # B3 (live-only): el batch de 15 detectores de _on_book_changes corre en
     # el worker thread del scheduler bajo _compute_lock; el hook acota el

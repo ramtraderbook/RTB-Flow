@@ -353,6 +353,8 @@ Es bidimensional (precio × added/subtracted) y no se reduce bien a una key del 
 - **Net change no captura volatilidad intra-ventana**. Un bucket que rotó liquidez agresivamente pero terminó igual queda en net ≈ 0 (descartado). Por diseño — net change mide dirección, no actividad bruta.
 - **El cache de 30s implica lag de hasta 30s en las filas asks/bids** (cómputo pesado). El `current_price` y `ts` sí se refrescan live.
 
+> **Nota OB Depth (panel de liquidez de TradingPage):** las bandas 1/2/5/10% se calculan desde el mismo libro live mantenido por diffs WS, en una pasada por lado. No se usa el snapshot REST `limit=1000` (se truncaba en ~0.25-0.30%). Una banda se publica solo si se cumplen AMBAS: (a) **time-gate** desde el último seed/swap — 1%/2%: 5 min, 5%: 30 min, 10%: 60 min — en event-time del exchange, y (b) reach (≥2 niveles más allá del borde en cada lado). El reseed real del 2026-12-23 mostró ratio live/Binance ~0.48-0.65 a los 0.2 min pese a niveles lejanos; de ahí el time-gate. Si no hay cobertura, los valores son `null`, la presión es `null` y la UI muestra `—` con tooltip "libro incompleto, se está rellenando". Si el libro queda inválido (gap/transporte perdido), el scheduler limpia las 17 keys a `None` en su ciclo y no republica snapshots viejos hasta un nuevo seed con age y reach. **Binance solo publica referencias de profundidad hasta 5%**: el 10% es una lectura del libro live con time-gate conservador de 60 min, no una banda de referencia oficial.
+
 ---
 
 ## Checklist de validación visual
