@@ -1786,7 +1786,7 @@ class YAMLSignalStrategy(Strategy):
                             "entry_submit_time": trade.get("entry_submit_time"),
                             "entry_submit_price": trade.get("entry_submit_price"),
                         }
-                        if self._is_intrabar_mode() else {}
+                        if YAMLSignalStrategy._is_intrabar_mode(self) else {}
                     ),
                     "entry_fill_delta": self._native_price_delta(
                         trade.get("entry_price"), trade.get("entry_intended_price")
