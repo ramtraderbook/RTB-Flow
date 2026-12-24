@@ -414,7 +414,7 @@ def test_live_initial_stop_transient_rejection_waits_spacing_and_recovers(tmp_pa
 
 
 @pytest.mark.parametrize("entry_order", ["limit_ioc", "limit_fok"])
-def test_live_growth_replacement_rejected_retries_after_spacing(tmp_path, entry_order):
+def test_live_ioc_entry_slices_use_one_full_intended_stop(tmp_path, entry_order):
     strat, venue, instrument = _build(
         tmp_path, f"jd_a3_003_growth_{entry_order}",
         entry_order=entry_order, direction="LONG", live=True,
@@ -424,31 +424,16 @@ def test_live_growth_replacement_rejected_retries_after_spacing(tmp_path, entry_
     total = float(entry.quantity)
     venue.fill_order(entry, 0.03, 50_000.0, 1500)
     venue.accept_all(1500)
+    # The first slice already arms one full-intended reduce-only stop.
+    assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
     venue.fill_order(entry, round(total - 0.03, 3), 50_000.0, 1510)
-    pending = [
-        o for o in venue.tagged("RTB-LEG:stop_loss")
-        if not o.is_closed and not o._accepted
-    ]
-    assert len(pending) == 1
-    venue.reject_order(pending[0], 1600, "-1008 server overloaded")
-    assert _accepted_stop_quantity(venue) == pytest.approx(0.03, abs=1e-9)
-    # Before spacing no new order.
-    for t in range(1700, 2500, 100):
-        strat.on_trade_tick(_trade_tick(t, 50_000.0))
-        strat.on_quote_tick(_quote(t + 10, 50_000.0))
-    assert len(venue.tagged("RTB-LEG:stop_loss")) == 2  # accepted old + rejected
-    assert len(venue.close_orders) == 0
-    strat.on_trade_tick(_trade_tick(2600, 50_000.0))
-    stops = venue.tagged("RTB-LEG:stop_loss")
-    assert len(stops) == 3
-    retry = stops[-1]
-    assert float(retry.quantity) == pytest.approx(total, abs=1e-9)
-    venue.accept(retry, 2700)
+    venue.accept_all(1510)
+    assert len(venue.tagged("RTB-LEG:stop_loss")) == 1
     assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
     assert len(venue.close_orders) == 0
 
 
-def test_live_growth_replacement_rejected_repeatedly_closes_market(tmp_path, caplog):
+def test_live_limit_stop_rejected_repeatedly_closes_market(tmp_path, caplog):
     strat, venue, instrument = _build(
         tmp_path, "jd_a3_003_growth_exhaust",
         entry_order="limit_ioc", direction="LONG", live=True,
@@ -456,9 +441,7 @@ def test_live_growth_replacement_rejected_repeatedly_closes_market(tmp_path, cap
     venue.enforce_reduce_only = True
     entry = _place_entry(strat, venue, entry_order="limit_ioc")
     total = float(entry.quantity)
-    venue.fill_order(entry, 0.03, 50_000.0, 1500)
-    venue.accept_all(1500)
-    venue.fill_order(entry, round(total - 0.03, 3), 50_000.0, 1510)
+    venue.fill_order(entry, total, 50_000.0, 1500)
     now = 1600
     with caplog.at_level(logging.WARNING):
         for _ in range(60):
@@ -471,7 +454,7 @@ def test_live_growth_replacement_rejected_repeatedly_closes_market(tmp_path, cap
             strat.on_trade_tick(_trade_tick(now + 10, 50_000.0))
             strat.on_quote_tick(_quote(now + 20, 50_000.0))
             now += 100
-    assert len(venue.tagged("RTB-LEG:stop_loss")) <= 5  # accepted old + bounded new
+    assert len(venue.tagged("RTB-LEG:stop_loss")) <= 5
     assert len(venue.close_orders) >= 1
     visible = [
         r for r in caplog.records
@@ -480,7 +463,7 @@ def test_live_growth_replacement_rejected_repeatedly_closes_market(tmp_path, cap
     assert len(visible) == 1
 
 
-def test_live_growth_replacement_submit_failure_retries(tmp_path):
+def test_live_limit_initial_stop_submit_failure_retries(tmp_path):
     strat, venue, instrument = _build(
         tmp_path, "jd_a3_003_submit_fail",
         entry_order="limit_ioc", direction="LONG", live=True,
@@ -488,11 +471,9 @@ def test_live_growth_replacement_submit_failure_retries(tmp_path):
     venue.enforce_reduce_only = True
     entry = _place_entry(strat, venue, entry_order="limit_ioc")
     total = float(entry.quantity)
-    venue.fill_order(entry, 0.03, 50_000.0, 1500)
-    venue.accept_all(1500)
     venue.fail_submit_tags_once.add("RTB-LEG:stop_loss")
-    venue.fill_order(entry, round(total - 0.03, 3), 50_000.0, 1510)
-    assert _accepted_stop_quantity(venue) == pytest.approx(0.03, abs=1e-9)
+    venue.fill_order(entry, total, 50_000.0, 1500)
+    assert _accepted_stop_quantity(venue) == 0.0
     assert len(venue.close_orders) == 0
     # Retry after the 1000 ms spacing succeeds and restores full coverage.
     for t in range(1600, 2600, 100):
@@ -569,50 +550,15 @@ def test_live_late_replacement_accept_after_cancelled_cancel_is_cancelled(tmp_pa
 # Partial target fills never count as a full close in flight (S6 rule).
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _open_grown_position_with_rejected_growth(strat, venue, entry_order, target_tag):
+def _open_full_position(strat, venue, entry_order, target_tag):
     entry = _place_entry(strat, venue, entry_order=entry_order)
     total = float(entry.quantity)
     assert total == pytest.approx(0.1, abs=1e-9)
-    venue.fill_order(entry, 0.04, 50_000.0, 1500)
-    if entry_order == "market":
-        # MARKET initially sizes its stop to the full intended order qty.
-        venue.accept_all(1500)
-        assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
-        # A partial target shrinks open exposure to 0.03, so the accepted stop
-        # must be resized down to 0.03 before a later entry slice grows it.
-        target = [
-            o for o in venue.active_tps() if o.tags[0] == target_tag
-        ][0]
-        venue.fill_order(target, 0.01, float(target.price), 1550)
-        pending = [
-            o for o in venue.tagged("RTB-LEG:stop_loss")
-            if not o.is_closed and not o._accepted
-        ]
-        assert len(pending) == 1, venue.lifecycle
-        assert float(pending[0].quantity) == pytest.approx(0.03, abs=1e-9)
-        venue.accept(pending[0], 1560)
-        assert _accepted_stop_quantity(venue) == pytest.approx(0.03, abs=1e-9)
-        accepted_stop_qty = 0.03
-        entry_ts = 1570
-    else:
-        venue.accept_all(1500)
-        assert _accepted_stop_quantity(venue) == pytest.approx(0.04, abs=1e-9)
-        accepted_stop_qty = 0.04
-        entry_ts = 1510
-    venue.fill_order(entry, round(total - 0.04, 3), 50_000.0, entry_ts)
-    open_before_target = total - (0.01 if entry_order == "market" else 0.0)
-    pending = [
-        o for o in venue.tagged("RTB-LEG:stop_loss")
-        if not o.is_closed and not o._accepted
-    ]
-    assert len(pending) == 1, venue.lifecycle
-    assert float(pending[0].quantity) == pytest.approx(open_before_target, abs=1e-9)
-    growth_reject_ts = entry_ts + 70
-    venue.reject_order(pending[0], growth_reject_ts, "growth replacement rejected")
-    assert _accepted_stop_quantity(venue) == pytest.approx(
-        accepted_stop_qty, abs=1e-9,
-    )
-    return entry, total, open_before_target, growth_reject_ts, accepted_stop_qty
+    venue.fill_order(entry, total, 50_000.0, 1500)
+    venue.accept_all(1500)
+    assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
+    return entry, total, total, 1590, total
+
 
 @pytest.mark.parametrize("entry_order", ["market", "limit_ioc", "limit_fok"])
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
@@ -631,9 +577,7 @@ def test_live_partial_target_fill_keeps_replacement_accepted_covering(
     )
     venue.enforce_reduce_only = True
     _entry, total, open_before_target, last_ts, accepted_before = (
-        _open_grown_position_with_rejected_growth(
-            strat, venue, entry_order, target_tag,
-        )
+        _open_full_position(strat, venue, entry_order, target_tag)
     )
     target = [
         o for o in venue.active_tps() if o.tags[0] == target_tag
@@ -643,7 +587,7 @@ def test_live_partial_target_fill_keeps_replacement_accepted_covering(
     fill_ts = last_ts + 100
     venue.fill_order(target, 0.01, float(target.price), fill_ts)
     sign = 1.0 if direction == "LONG" else -1.0
-    open_qty = open_before_target - 0.01
+    open_qty = total - 0.01
     assert venue.net == pytest.approx(sign * open_qty, abs=1e-9)
     pending = [
         o for o in venue.tagged("RTB-LEG:stop_loss")
@@ -681,7 +625,7 @@ def test_live_partial_target_fill_keeps_replacement_accepted_covering(
     (50.0, "RTB-LEG:take_profit_1"),
     (50.0, "RTB-LEG:take_profit_2"),
 ])
-def test_live_partial_target_fill_retries_rejected_replacement(
+def test_live_partial_target_fill_keeps_old_stop_when_replacement_rejected(
     tmp_path, entry_order, direction, tp1_close_pct, target_tag,
 ):
     name = f"partial_target_retry_{entry_order}_{direction}_{int(tp1_close_pct)}_{target_tag[-2:]}"
@@ -690,10 +634,8 @@ def test_live_partial_target_fill_retries_rejected_replacement(
         live=True, tp1_close_pct=tp1_close_pct,
     )
     venue.enforce_reduce_only = True
-    _entry, total, open_before_target, last_ts, accepted_before = (
-        _open_grown_position_with_rejected_growth(
-            strat, venue, entry_order, target_tag,
-        )
+    _entry, total, _open_before_target, last_ts, accepted_before = (
+        _open_full_position(strat, venue, entry_order, target_tag)
     )
     target = [
         o for o in venue.active_tps() if o.tags[0] == target_tag
@@ -707,28 +649,18 @@ def test_live_partial_target_fill_retries_rejected_replacement(
     assert len(pending) == 1
     reject_ts = fill_ts + 100
     venue.reject_order(pending[0], reject_ts, "resize replacement rejected")
+    # The oversized accepted stop still covers the smaller open quantity.
     assert _accepted_stop_quantity(venue) == pytest.approx(
         accepted_before, abs=1e-9,
     )
-    retry_due = reject_ts + 1000
-    for t in range(reject_ts + 100, retry_due, 100):
+    open_qty = abs(venue.net)
+    assert _accepted_stop_quantity(venue) + 1e-9 >= open_qty
+    for t in range(reject_ts + 100, reject_ts + 1000, 100):
         strat.on_trade_tick(_trade_tick(t, 50_000.0))
         strat.on_quote_tick(_quote(t + 5, 50_000.0))
     assert not any(
         not o.is_closed and not o._accepted
         for o in venue.tagged("RTB-LEG:stop_loss")
     ), venue.lifecycle
-    strat.on_trade_tick(_trade_tick(retry_due, 50_000.0))
-    strat.on_quote_tick(_quote(retry_due + 5, 50_000.0))
-    pending = [
-        o for o in venue.tagged("RTB-LEG:stop_loss")
-        if not o.is_closed and not o._accepted
-    ]
-    assert len(pending) == 1, venue.lifecycle
-    retry = pending[0]
-    open_qty = open_before_target - 0.01
-    assert float(retry.quantity) == pytest.approx(open_qty, abs=1e-9)
-    venue.accept(retry, retry_due + 100)
-    assert str(strat._bracket_sl_id) == str(retry.client_order_id)
-    assert _accepted_stop_quantity(venue) == pytest.approx(open_qty, abs=1e-9)
+    assert _accepted_stop_quantity(venue) + 1e-9 >= open_qty
     assert venue.close_orders == []

@@ -26,33 +26,49 @@
 > posición, señal, cooldown ni cupo diario; FOK no llena parcial, IOC puede
 > hacerlo usando la cantidad llenada para posición, stop, targets, fees y ledger.
 > En un venue real una orden taker (MARKET, FOK o IOC) puede llenarse en varias
-> slices: cada fill posterior re-dimensiona el stop nativo y reparte TP1/TP2
-> sobre la cantidad final llenada con la misma maquinaria de growth que las
-> entradas maker (`_grow_protective_leg` / `_resize_bracket_sl_to_remaining`);
-> si el stop ya fue aceptado se modifica o reemplaza. Una sola clasificación de
-> protección rige todos los sitios que reintentan, aceptan, reemplazan o
-> cancelan un stop o arman targets: un cierre a mercado/reduce-only despachado y
-> no terminal es salida en vuelo por su cantidad; un STOP que se disparó o
-> empezó a llenarse está ejecutando y NUNCA se cancela ni reemplaza (cubre su
-> `leaves_qty` y cualquier cantidad abierta más allá recibe su propia cobertura);
-> un stop aceptado sin disparar cubre su `leaves_qty`; un objetivo que descansa
-> en el venue (`source=bracket_fill`) no cubre nada, llenado en parte o no. Si
-> un cierre live intrabar sigue rechazado tras el techo de 4 intentos, se
-> reintenta con espaciamiento creciente acotado en tiempo de exchange
-> (1s,2s,4s... máx 30s), se restaura un stop protector si el venue lo acepta, se
-> emite un solo CRITICAL por episodio y se ve `exit_wedged`/`exit_retry` en el
-> snapshot; nunca tormenta de reintentos. En live intrabar no
+> slices: en live intrabar el primer slice arma UN stop reduce-only por la
+> cantidad total prevista (si el stop no ya fue pasado), de modo que los slices
+> posteriores quedan cubiertos sin reemplazos de growth y un IOC de ocho slices
+> no queda descubierto por el límite de 4 stops/s; TP1/TP2 se reparten sobre la
+> cantidad confirmada. Mientras la orden de entrada sigue trabajando, el stop
+> sobredimensionado permanece; al terminar la entrada, un TP1 parcial lo reduce
+> al remanente confirmado. Una sola clasificación de protección rige todos los
+> sitios live intrabar que reintentan, aceptan, reemplazan o cancelan un stop o
+> arman targets: un cierre a mercado/reduce-only despachado y no terminal es
+> salida en vuelo por su cantidad; un STOP que se disparó o empezó a llenarse
+> está ejecutando y NUNCA se cancela ni reemplaza (cubre su `leaves_qty` y
+> cualquier cantidad abierta más allá recibe su propia cobertura); un stop
+> aceptado sin disparar cubre su `leaves_qty`; un objetivo que descansa en el
+> venue (`source=bracket_fill`) no cubre nada, llenado en parte o no. La regla
+> de no tocar un stop ejecutando aplica solo a live intrabar; maker, bar_close
+> e intrabar Replay conservan su comportamiento previo. Mientras la posición
+> está descubierta se intenta un stop cada segundo aunque un cierre espere su
+> turno, y los cierres se espacian como máximo 2 s; el espaciamiento creciente
+> (1s,2s,4s... máx 30s) corre solo con un stop aceptado cubriendo la posición.
+> Como máximo 3 cierres y 4 stops por segundo. Un stop rechazado por precio
+> pasado (-2021, "would immediately trigger" o el texto del sandbox "was in the
+> market") hace el cierre exigible de inmediato bajo ese espaciamiento; si best
+> bid/ask vuelve al lado seguro, el stop se reintenta en ese evento sin esperar
+> 1 s. Si un cierre live intrabar sigue rechazado tras el techo de 4 intentos,
+> se reintenta con espaciamiento acotado (máx 30s), se restaura un stop
+> protector si el venue lo acepta, se emite un solo CRITICAL por episodio y se
+> ve `exit_wedged`/`exit_retry` en el snapshot. En live intrabar no
 > hay modify de `STOP_MARKET` (el adapter 1.231 solo amenda LIMIT y usa
 > `new_algo_order` para el stop), así que el reemplazo se ENVÍA PRIMERO y el stop
 > viejo se cancela sólo cuando el nuevo fue aceptado; si el nuevo es rechazado
 > el viejo sigue activo, dos reducciones reduce-only simultáneas no revierten la
-> posición y el cierre no deja stops huérfanos. Tras un TP1 parcial el stop se
-> reduce al remanente confirmado para todas las entradas intrabar
-> (MARKET/FOK/IOC), nunca queda una parte de la posición sin stop, y si el stop
-> ya se disparó o un cierre está en vuelo la slice tardía se cierra a mercado
-> (sin reversión ni remanente). Un modify rechazado recupera el stop o cierra el
-> remanente; el ledger, la fee, el VWAP de entrada, el precio de stop, el cupo
-> diario y la señal se cuentan una sola vez por entrada. Replay Nautilus
+> posición y el cierre no deja stops huérfanos. TP2 nunca excede la cantidad
+> abierta menos lo que aún retiene TP1 tras un fill parcial, y un target que ya
+> se está cancelando no recibe modificaciones. El estado de protección
+> pertenece a un episodio identificado por su orden de entrada: una slice tardía
+> de una entrada anterior que llega con otra posición abierta se corrige con su
+> propia cantidad sin cerrar la posición nueva de más, no se envía una entrada
+> nueva mientras el cierre correctivo está pendiente, y creencia de la
+> estrategia, ledger y venue quedan de acuerdo. Un fallo en cualquier callback
+> de protección (repetido o no) nunca termina la protección: el fallback lee la
+> cantidad abierta real y las órdenes vivas en cache (no un flag
+> `close_in_flight` obsoleto) y sigue actuando en eventos posteriores bajo el
+> espaciamiento normal. Replay Nautilus
 > fresco y live paper (y `--testnet` simulado) con `nautilus_trade_fill` (native brackets
 > automáticos y stream de cotizaciones real); se rechaza en `bar_close`, Cribado,
 > compat, L2 y mainnet (mainnet antes de red/nodo). Detalle y métricas (`entry_order`,

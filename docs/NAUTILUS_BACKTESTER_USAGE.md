@@ -338,13 +338,15 @@ evaluation:
   rejected as immediately triggerable (e.g. Binance -2021) closes at market when
   a processed trade passed it; when only a lagging quote would reject it, the
   submission waits for a fresh quote without closing.
-  **Entry slices (T5a/S6):** a real venue fills MARKET, FOK and IOC entries in
-  several slices. Every later fill resizes the native stop and re-splits
-  TP1/TP2 over the final filled quantity through the same growth machinery
-  maker entries use (`_grow_protective_leg`, the `grow=True` protective-order
-  path): before stop submission the waiting stop uses the accumulated filled
-  qty, between submission and acceptance the pending-size resize is carried to
-  acceptance. Live resizing of a `STOP_MARKET` cannot amend in place: the
+  **Entry slices (T5a/S6, T8):** a real venue fills MARKET, FOK and IOC entries
+  in several slices. Live intrabar entries arm ONE reduce-only stop for the full
+  intended quantity from the first slice (when the stop is not already passed),
+  so later slices are covered without growth replacements and an eight-slice
+  IOC stays covered under the four-stops-per-second limit; TP1/TP2 are split
+  over the confirmed quantity. While the entry order is still working, the
+  oversized reduce-only stop stays; after the entry finishes, a TP1 partial
+  resizes it to the confirmed remainder. Live resizing of a `STOP_MARKET`
+  cannot amend in place: the
   installed Binance futures adapter 1.231 sends `STOP_MARKET` via
   `new_algo_order` and its `_modify_order` accepts only LIMIT (or triggered
   STOP_LIMIT) orders; the Algo Order API exposes POST/DELETE/GET with no amend.
@@ -367,20 +369,39 @@ evaluation:
   orphan stop and one ledger close. The adapter adds no duplicate-reduce-only
   check of its own; Binance caps reduce-only fills at the live position (no
   reversal), and the old oversized stop is removed immediately after the new
-  accepted stop covers the open quantity. On a live TP1 partial the stop is
-  also resized to the confirmed remainder for every intrabar entry order
-  (MARKET, FOK, IOC), so the venue's reduce-only clamp can never refill a
-  surviving full-size stop and produce duplicate overfill rejections. A
-  rejected modify recovers the stop or closes the remainder; a late slice after
-  the stop was triggered/in a full close is closed too (no reversal, no
-  leftover). Entry qty/fee/VWAP, stop trigger reference, daily slot and signal
-  are counted once per entry; tiny TP allocations below the instrument quantity
-  step are cancelled/omitted rather than sent as zero-size legs. Non-intrabar
-  bar-close `--native-brackets` market entries size the first stop to the full
-  intended quantity, so they already cover later slices without this path.
-  Bar-close live/maker paths keep the prior cancel-first replacement for maker
-  runs (`maker_stop_requires_replace`) and bar-close non-intrabar SLs do not
-  resize after TP1.
+  accepted stop covers the open quantity. On a live TP1 partial after the entry
+  order finished, the stop is resized to the confirmed remainder (the venue's
+  reduce-only clamp never refills a surviving full-size stop). A rejected
+  modify recovers the stop or closes the remainder; a late slice after the
+  stop was triggered/in a full close is closed too (no reversal, no leftover).
+  Entry qty/fee/VWAP, stop trigger reference, daily slot and signal are counted
+  once per entry; tiny TP allocations below the instrument quantity step are
+  cancelled/omitted rather than sent as zero-size legs.
+  **Episode identity (T8/S6):** protection state belongs to one position
+  episode identified by its entry order. A late slice of a previous entry that
+  arrives while a newer position is open is booked as its own corrective slice
+  and closed with its own quantity, never closing the newer position beyond that
+  amount; no new entry is sent while a corrective close waits, and strategy
+  belief, ledger and venue agree afterwards. TP2 is capped at the current open
+  quantity minus what TP1 still holds, so after a TP1 slice TP2 never exceeds
+  the open remainder; a target that is already being cancelled receives no
+  modification. The "never touch an executing stop" rule applies to live
+  intrabar only; maker, bar-close and intrabar Replay callbacks keep their
+  prior behavior.
+  **Uncovered retries (T8):** while a position is uncovered, a stop is
+  attempted every second even if a close waits for its retry slot. Close
+  retries are spaced at most 2 s while uncovered; the doubling schedule up to
+  30 s applies only when an accepted stop covers the position. At most 3
+  closes and 4 stops are sent per second. A stop rejected because the price is
+  beyond it (-2021, "would immediately trigger", or sandbox "was in the
+  market") makes the close due at once under that spacing; when best bid/ask
+  returns to the safe side, the stop is retried on that quote event without
+  waiting 1 s.
+  Non-intrabar bar-close `--native-brackets` market entries size the first
+  stop to the full intended quantity, so they already cover later slices
+  without this path. Bar-close live/maker paths keep the prior cancel-first
+  replacement for maker runs (`maker_stop_requires_replace`) and bar-close
+  non-intrabar SLs do not resize after TP1.
   **Previous-position events (S37):** in `interval`/`on_change` Replay and live
   (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or
@@ -878,15 +899,19 @@ execution:
 
 ### Live protection faults (T5k)
 
-`IntrabarProtection.faults` is bounded to the last 10 exceptions; the owner
-keeps a per-session `fault_count` and the last fault (`label`, `type`,
-`message`). A swallowed protection fault logs one CRITICAL per position (reset
-when a new position opens) and is exposed in the live session snapshot under
-`protection_faults` (`{count, last, recorded}`) plus `protection_fault_count`
-and `protection_fault_last`; the API `/live/state` returns the snapshot and
-`/live/sessions` propagates the same fields. `_service_corrective` and
-`_last_price_fallback` run under the same fault guard as the other protection
-callbacks; the fallback logic itself is unchanged until T8.
+`IntrabarProtection.faults` is bounded to the last 10 exceptions (even direct
+appends); the owner keeps a per-session `fault_count` and the last fault
+(`label`, `type`, `message`). Every protection callback (including
+`_service_corrective` and `_last_price_fallback`) runs under the same guard. A
+swallowed protection fault logs one CRITICAL per position (reset when a new
+position or a new entry episode opens) and is exposed in the live session
+snapshot under `protection_faults` (`{count, last, recorded}`) plus
+`protection_fault_count` and `protection_fault_last`; the API `/live/state`
+returns the snapshot and `/live/sessions` propagates the same fields. A fault
+never ends protection: fallback reads the real open quantity and the orders
+alive at the venue from the cache (never a stale `close_in_flight` flag),
+repairs stale bookkeeping and keeps acting on later events under the normal
+spacing schedule, including through repeated faults in the same callback.
 
 ### Funding Settlement (bar-close v1, native lane only)
 

@@ -661,41 +661,62 @@ Semántica y garantías:
   nunca llena parcialmente (todo o nada).
 - La protección (stop nativo y targets) se arma inmediatamente después del fill,
   igual que en una entrada MARKET intrabar. En un venue real MARKET, FOK e IOC
-  pueden llenarse en varias slices: cada fill posterior mantiene el stop nativo
-  cubriendo la cantidad abierta y reparte TP1/TP2 sobre la cantidad final
-  llenada, reutilizando el growth de las entradas maker (`_grow_protective_leg`,
-  `_resize_bracket_sl_to_remaining`); antes de enviar el stop se usa la cantidad
-  acumulada, entre envío y aceptación se traslada el resize pendiente. En live
-  intrabar el `STOP_MARKET` no se puede modificar (adaptador Binance 1.231 sólo
-  amenda LIMIT y envía el stop por `new_algo_order`): el stop nuevo se envía
-  primero y el viejo se cancela recién cuando el nuevo fue aceptado; si el nuevo
-  es rechazado, el viejo aceptado sigue protegiendo. Clasificación única de
-  protección: un cierre a mercado/reduce-only despachado y no terminal es
-  salida en vuelo por su cantidad; un STOP disparado o que ya empezó a llenarse
-  está ejecutando y nunca se cancela ni reemplaza (cubre sus `leaves_qty` y lo
-  abierto más allá necesita su propia cobertura); un stop aceptado sin disparar
-  cubre sus `leaves_qty`; un objetivo que descansa no cubre nada (lleno en parte
-  o no). Cierres live intrabar rechazados siguen reintentando con espaciamiento
-  creciente acotado en tiempo de exchange (1s,2s,4s... máx 30s), restauran un
-  stop protector cuando el venue lo acepta, emiten un solo CRITICAL por episodio
-  y exponen `exit_wedged`/`exit_retry` en el snapshot. Un segundo resize mientras
-  hay un reemplazo pendiente actualiza el objetivo sin abrir otro stop; los ids
-  de todos los stops se siguen para que un fill del viejo en vuelo, dos stops
-  reduce-only disparados o un cierre de posición no dejen stops huérfanos ni
-  reviertan, y cierren el ledger una sola vez. Tras un TP1 parcial, el
-  stop se reduce al remanente confirmado por el venue en todas las entradas
-  intrabar (MARKET/FOK/IOC), no solo en maker, para que el clamp reduce-only no
-  vuelva a llenar una orden sobredimensionada. Un modify rechazado
-  recupera el stop o cierra el remanente; una slice tardía que llega cuando el
-  stop ya se disparó o hay un cierre en vuelo también se cierra, sin reversión
-  ni remanente. El ledger, la fee, el VWAP de entrada, el precio de stop de
-  referencia, el cupo diario y la señal se cuentan una sola vez por entrada; las
-  asignaciones de TP por debajo del mínimo del instrumento se cancelan/omiten en
-  vez de enviarse en cero. Comisiones: la orden es taker y paga
-  `taker_fee` según la liquidez real del fill. El `execution_haircut` existente
-  sigue siendo un recorte post-hoc de fitness/ranking (`--slippage-pct`) que no
-  modifica fills ni ledger y no se suma como costo al fill: `max_slippage_bps`
-  es el límite de precio de la orden, no un cargo adicional.
+  pueden llenarse en varias slices: en live intrabar el primer slice arma UN
+  stop reduce-only por la cantidad total prevista (si el stop no ya fue pasado),
+  así los slices posteriores quedan cubiertos sin reemplazos de growth y un IOC
+  de ocho slices no queda descubierto por el límite de 4 stops/s; TP1/TP2 se
+  reparten sobre la cantidad confirmada. Mientras la orden de entrada sigue
+  trabajando el stop sobredimensionado permanece; al terminar la entrada, un TP1
+  parcial lo reduce al remanente confirmado. En live intrabar el `STOP_MARKET`
+  no se puede modificar (adaptador Binance 1.231 sólo amenda LIMIT y envía el
+  stop por `new_algo_order`): el stop nuevo se envía primero y el viejo se
+  cancela recién cuando el nuevo fue aceptado; si el nuevo es rechazado, el
+  viejo aceptado sigue protegiendo. Clasificación única de protección (solo live
+  intrabar): un cierre a mercado/reduce-only despachado y no terminal es salida
+  en vuelo por su cantidad; un STOP disparado o que ya empezó a llenarse está
+  ejecutando y nunca se cancela ni reemplaza (cubre sus `leaves_qty` y lo abierto
+  más allá necesita su propia cobertura); un stop aceptado sin disparar cubre sus
+  `leaves_qty`; un objetivo que descansa no cubre nada (lleno en parte o no).
+  Maker, bar-close e intrabar Replay conservan su comportamiento previo. Mientras
+  la posición está descubierta se intenta un stop cada segundo aunque un cierre
+  espere su turno; los cierres se espacian como máximo 2 s y el espaciamiento
+  creciente (1s,2s,4s... máx 30s) corre solo con un stop aceptado cubriendo la
+  posición. Como máximo 3 cierres y 4 stops por segundo. Un stop rechazado por
+  precio pasado (-2021, "would immediately trigger" o el texto del sandbox "was
+  in the market") hace el cierre exigible de inmediato bajo ese espaciamiento;
+  si best bid/ask vuelve al lado seguro, el stop se reintenta en ese evento sin
+  esperar 1 s. Los cierres live intrabar rechazados siguen reintentando con
+  espaciamiento acotado, restauran un stop protector cuando el venue lo acepta,
+  emiten un solo CRITICAL por episodio y exponen `exit_wedged`/`exit_retry` en el
+  snapshot. Un segundo resize mientras hay un reemplazo pendiente actualiza el
+  objetivo sin abrir otro stop; los ids de todos los stops se siguen para que un
+  fill del viejo en vuelo, dos stops reduce-only disparados o un cierre de
+  posición no dejen stops huérfanos ni reviertan, y cierren el ledger una sola
+  vez. Tras un TP1 parcial (con la entrada terminada) el stop se reduce al
+  remanente confirmado por el venue en todas las entradas intrabar
+  (MARKET/FOK/IOC), no solo en maker, para que el clamp reduce-only no vuelva a
+  llenar una orden sobredimensionada. TP2 nunca excede la cantidad abierta menos
+  lo que aún retiene TP1 tras un fill parcial, y un target que ya se está
+  cancelando no recibe modificaciones. Un modify rechazado recupera el stop o
+  cierra el remanente; una slice tardía que llega cuando el stop ya se disparó o
+  hay un cierre en vuelo también se cierra, sin reversión ni remanente. El
+  estado de protección pertenece a un episodio identificado por su orden de
+  entrada: una slice tardía de una entrada anterior que llega con otra posición
+  abierta se corrige con su propia cantidad sin cerrar la posición nueva de más,
+  no se envía una entrada nueva mientras el cierre correctivo está pendiente, y
+  creencia de la estrategia, ledger y venue quedan de acuerdo. Un fallo en
+  cualquier callback de protección (repetido o no) nunca termina la protección:
+  el fallback lee la cantidad abierta real y las órdenes vivas en cache (no un
+  flag `close_in_flight` obsoleto) y sigue actuando en eventos posteriores bajo
+  el espaciamiento normal. El ledger, la fee, el VWAP de entrada, el precio de
+  stop de referencia, el cupo diario y la señal se cuentan una sola vez por
+  entrada; las asignaciones de TP por debajo del mínimo del instrumento se
+  cancelan/omiten en vez de enviarse en cero. Comisiones: la orden es taker y
+  paga `taker_fee` según la liquidez real del fill. El `execution_haircut`
+  existente sigue siendo un recorte post-hoc de fitness/ranking
+  (`--slippage-pct`) que no modifica fills ni ledger y no se suma como costo al
+  fill: `max_slippage_bps` es el límite de precio de la orden, no un cargo
+  adicional.
 - En Replay, solo la orden de ENTRADA LIMIT de corridas que usan
   `limit_fok`/`limit_ioc` recibe liquidez simulada de tamaño completo al precio de
   toque (`EntryOnlyTakerFillModel`); las cotizaciones emparejadas conservan el

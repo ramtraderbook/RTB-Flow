@@ -55,17 +55,18 @@ def test_rejected_closes_beyond_the_stop_keep_their_spacing(tmp_path, direction)
 @DIRS
 def test_routine_cancel_ack_never_duplicates_stop_or_targets(tmp_path, direction):  # R3
     s, v, entry = _build(tmp_path, direction, "limit_ioc")
-    v.fill_order(entry, 0.04, 50_000.0, 1500)
+    v.fill_order(entry, 0.1, 50_000.0, 1500)
     v.accept_all(1500)
+    tp1 = v.tagged("RTB-LEG:take_profit_1")[0]
     v.auto_cancel_ack = False
-    v.fill_order(entry, 0.03, 50_000.0, 1510)
-    v.accept(_pending_stop(v)[0], 1520)           # first stop: cancel requested
+    v.fill_order(tp1, 0.02, float(tp1.price), 1600)   # first shrink: cancel requested
+    v.accept(_pending_stop(v)[0], 1610)
     old = v.pending_cancels[0]
-    v.fill_order(entry, 0.03, 50_000.0, 1530)     # second growth in flight
+    v.fill_order(tp1, 0.02, float(tp1.price), 1620)   # second shrink in flight
     growth = _pending_stop(v)[0]
-    v.ack_cancel(old, 1540)                       # our own cancel is confirmed
-    v.accept(growth, 1550)
-    for t in range(1600, 4000, 100):
+    v.ack_cancel(old, 1630)                           # our own cancel is confirmed
+    v.accept(growth, 1640)
+    for t in range(1700, 4000, 100):
         s.on_trade_tick(h._trade_tick(t, 50_000.0))
         v.accept_all(t)
     targets = sum(float(o.leaves_qty) for o in v.active_tps() if not o.is_pending_cancel)

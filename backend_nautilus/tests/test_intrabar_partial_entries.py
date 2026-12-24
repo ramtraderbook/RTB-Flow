@@ -1513,20 +1513,14 @@ def test_seeded_randomized_partial_target_fills_with_stop_growth_and_rejections(
         first_qty = rng.choice([0.03, 0.04, 0.05])
         venue.fill_order(entry, first_qty, 50_000.0 + sign * rng.choice([0.0, 0.5]), 1500)
         venue.accept_all(1500)
-        if entry_order == "market":
-            assert _accepted_stop_quantity(venue) >= first_qty - 1e-9
-        else:
-            assert _accepted_stop_quantity(venue) == pytest.approx(first_qty, abs=1e-9)
+        # Every live entry sizes its first stop to the full intended quantity.
+        assert _accepted_stop_quantity(venue) == pytest.approx(total, abs=1e-9)
         venue.fill_order(entry, round(total - first_qty, 3), 50_000.0, 1510)
         pending = [
             o for o in venue.tagged("RTB-LEG:stop_loss")
             if not o.is_closed and not o._accepted
         ]
-        if entry_order == "market":
-            # MARKET initially sizes its stop to the full intended quantity.
-            assert pending == []
-        else:
-            assert len(pending) == 1
+        assert pending == []
         target = [
             o for o in venue.active_tps() if o.tags[0] == target_tag
         ][0]
