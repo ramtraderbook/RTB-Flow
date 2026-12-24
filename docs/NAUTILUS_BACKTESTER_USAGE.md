@@ -176,7 +176,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills. It is a **fixed-slippage baseline, NOT a pessimistic floor**: `TradeSimulator` fills synchronously at the signal price with no next-tick drift, so it does not bound real execution from below — a live/real fill can still be worse than compat's number.
 
-### Intrabar entry evaluation (opt-in, Replay Nautilus only)
+### Intrabar entry evaluation (opt-in: Replay Nautilus, live paper and simulated testnet)
 
 A YAML strategy may opt into tick-driven entry evaluation with the optional
 top-level `evaluation` mapping (see `manual/MANUAL_YAML.md` for field syntax and
@@ -192,6 +192,51 @@ evaluation:
 - **Default unchanged:** absent `evaluation` or `mode: bar_close` keeps today's
   5m bar-close evaluation, price source (`ohlcv_close`) and byte-identical
   `metrics.json`, `trades.json` and `equity.json` (no new result keys).
+- **Live available today — backtest and paper; closed for real testnet and
+  mainnet (S17/T5k):** `interval`/`on_change` and `limit_fok`/`limit_ioc` run
+  in Replay Nautilus and in paper (Sandbox fills). The lane modes are:
+  `--testnet` (testnet market data, still Sandbox/SimulatedExchange simulated
+  fills — same execution model as paper, so it also accepts these modes), and
+  `--testnet-exec` (real order submission to Binance testnet). Until the
+  pending protection work (T8) is verified, **real testnet order submission
+  (`--testnet-exec`, including unambiguous argparse abbreviations and the
+  supervisor/API paths that request it) with `interval`/`on_change` or
+  `limit_fok`/`limit_ioc` is rejected with exit 2 before any network or node
+  creation**: `intrabar execution on testnet is closed until the pending
+  protection work (T8) is verified; use paper.` `bar_close` on `--testnet-exec`
+  is unchanged. API `mode` only accepts `paper` or `testnet` (and `testnet`
+  appends only `--testnet`, simulated execution); it can never arm
+  `--testnet-exec`. Mainnet (`--real`/`--mainnet-exec`) likewise rejects these
+  modes/orders before any network or node work. Live intrabar strategies use
+  command/event timestamps from the exchange (never wall clock) and always
+  enable native bracket exits for these modes (there is no bar-close
+  alternative inside the bar); the runner logs that it did so. Live intrabar strategies subscribe to
+  the real quote stream so the venue has a real best bid/ask, and quotes older
+  than the last processed trade are ignored by the strategy. For intrabar paper
+  the Sandbox book is fed by the real quote stream only (`trade_execution=False`)
+  so trades cannot advance the L1 stale-guard clock and make real quotes be
+  skipped as stale; bar-close paper keeps its existing trade-fed venue
+  configuration. A live intrabar entry is submitted at the decision trade when
+  that quote book is not older than the decision and its lead is at most 1 s
+  (fixed event-time bound `_LIVE_ENTRY_MAX_BOOK_LEAD_NS`; exchange time only,
+  no wall clock), otherwise it is deferred and flushed on the next event that
+  brings a usable book — never from a stale burst or if the book is older than
+  the decision. Replay keeps its S24 deferral unchanged. The execution gate is
+  re-checked at deferred send time, freshness/warm-up gates apply to tick-driven
+  evaluations, and S24-S37 hold adapted to the real venue (stops are reduce-only
+  native orders; a stop rejected as immediately triggerable closes at market if
+  a processed trade passed it). **Mainnet (`--real`/`--mainnet-exec`) rejects
+  `interval`/`on_change` and `limit_fok`/`limit_ioc` with exit 2 before any
+  network or node work**, in the CLI, API and supervisor. Session snapshots/API
+  status expose `evaluation_mode`, `evaluation_interval_seconds`, `entry_order`
+  and `entries_killed`; per-entry records/logs carry decision event time, submit
+  time/price, and fill time/price. Testnet restarts with a persisted open position
+  refuse to arm (existing fail-closed reconciliation); paper Sandbox boots flat.
+  A FOK/IOC that cannot fill in live paper is canceled at once (the sandbox
+  applies the pending acceptance before cancelling the remainder), so it never
+  rests to fill later and no `Cannot cancel an order with INITIALIZED` error is
+  logged; it leaves no fill, position, fee, cooldown or daily count. A
+  marketable worst price is still sent normally.
 - **Grid semantics:** in `mode: interval`, each evaluation runs on the first
   trade whose timestamp is at or after the next UTC grid multiple of
   `interval_seconds`, at most once per grid step; steps with no trade are
@@ -288,10 +333,56 @@ evaluation:
   order that is rejected or partially filled keeps its pending exit state for
   retry (the position is not treated as flat early), and a rejected stop-resize
   after a TP1 partial still leaves the remainder on its stop with one full exit
-  and no reversal. This path is scoped to `interval`/`on_change`;
-  default/bar-close, maker and live paths are unchanged.
-  **Previous-position events (S37):** only in `interval`/`on_change` Replay
-  (never in `bar_close`, live or maker), rejected, denied, canceled, expired and
+  and no reversal. This path is scoped to `interval`/`on_change` in Replay and
+  live; default/bar-close and maker paths are unchanged. In live, a stop
+  rejected as immediately triggerable (e.g. Binance -2021) closes at market when
+  a processed trade passed it; when only a lagging quote would reject it, the
+  submission waits for a fresh quote without closing.
+  **Entry slices (T5a/S6):** a real venue fills MARKET, FOK and IOC entries in
+  several slices. Every later fill resizes the native stop and re-splits
+  TP1/TP2 over the final filled quantity through the same growth machinery
+  maker entries use (`_grow_protective_leg`, the `grow=True` protective-order
+  path): before stop submission the waiting stop uses the accumulated filled
+  qty, between submission and acceptance the pending-size resize is carried to
+  acceptance. Live resizing of a `STOP_MARKET` cannot amend in place: the
+  installed Binance futures adapter 1.231 sends `STOP_MARKET` via
+  `new_algo_order` and its `_modify_order` accepts only LIMIT (or triggered
+  STOP_LIMIT) orders; the Algo Order API exposes POST/DELETE/GET with no amend.
+  So in live intrabar modes a resize submits the NEW replace-only stop FIRST
+  and cancels the old stop only after the new one is accepted; if the new stop
+  is rejected the old accepted stop stays. One protection classification is
+  used by every retry/accept/replace/cancel/arm site: a dispatched market or
+  reduce-only close covers its quantity while not terminal; a STOP that has
+  triggered or begun to fill is executing and is never cancelled or replaced
+  (it covers its leaves, and open quantity beyond it gets its own cover); an
+  accepted untriggered stop covers its leaves; a resting target covers nothing,
+  filled in part or not. Live intrabar close rejections keep retrying after the
+  old four-attempt ceiling with bounded increasing event-time spacing (1s, 2s,
+  4s ... capped at 30s), restore a protective stop when the venue accepts one,
+  log one CRITICAL per episode and surface `exit_wedged`/`exit_retry` in the
+  snapshot without a per-event retry storm. A second resize while a replacement
+  is pending updates its target (no extra stop emitted in that window); all
+  stop ids are tracked so a fill of the old stop while the new one is in flight,
+  both reduce-only stops triggering, and a position close all end with no
+  orphan stop and one ledger close. The adapter adds no duplicate-reduce-only
+  check of its own; Binance caps reduce-only fills at the live position (no
+  reversal), and the old oversized stop is removed immediately after the new
+  accepted stop covers the open quantity. On a live TP1 partial the stop is
+  also resized to the confirmed remainder for every intrabar entry order
+  (MARKET, FOK, IOC), so the venue's reduce-only clamp can never refill a
+  surviving full-size stop and produce duplicate overfill rejections. A
+  rejected modify recovers the stop or closes the remainder; a late slice after
+  the stop was triggered/in a full close is closed too (no reversal, no
+  leftover). Entry qty/fee/VWAP, stop trigger reference, daily slot and signal
+  are counted once per entry; tiny TP allocations below the instrument quantity
+  step are cancelled/omitted rather than sent as zero-size legs. Non-intrabar
+  bar-close `--native-brackets` market entries size the first stop to the full
+  intended quantity, so they already cover later slices without this path.
+  Bar-close live/maker paths keep the prior cancel-first replacement for maker
+  runs (`maker_stop_requires_replace`) and bar-close non-intrabar SLs do not
+  resize after TP1.
+  **Previous-position events (S37):** in `interval`/`on_change` Replay and live
+  (never in `bar_close` or maker), rejected, denied, canceled, expired and
   fill events for an order of a previous position (entry, stop, TP1, TP2 or
   close) are routed by their `client_order_id` and never roll back, refund or
   lose tracking of a new entry; signals, filled entries and tracked positions
@@ -338,7 +429,10 @@ evaluation:
   together in one engine). Reseed and gap handling are unchanged at any
   throttle. A MARKET entry
   evaluated from a snapshot is submitted on the next trade tick and fills there;
-  entry-bar clipping still starts at that fill. Stop, target, quantity and
+  entry-bar clipping still starts at that fill. With `execution.entry_order:
+  limit_fok` or `limit_ioc`, the taker LIMIT entry is submitted on the next
+  paired quote tick against its worst price from the decision event (see
+  "Taker LIMIT FOK/IOC entries" below). Stop, target, quantity and
   minimum notional are taken from the snapshot decision and are not recomputed
   on the next trade, so a price jump can open beyond a tight stop or target; if
   the next trade is already past the decision-time stop, the position is closed
@@ -362,14 +456,49 @@ evaluation:
   `evaluation_l2_update_ms`; opt-in `on_change` runs label
   `evaluation_mode: on_change` and `evaluation_l2_update_ms` without
   `evaluation_interval_seconds`; default runs gain no keys.
+- **Always-planned price actor (S11):** the shared planning entry
+  (`backend_nautilus/signals/planning.py`) keeps `OHLCVActor` in every
+  strategy plan in every lane and mode, including `macro_entry_gate_enabled:
+  false` strategies whose conditions use only depth/orderflow keys. It is
+  ordered canonically before the strategy without changing coverage counts
+  (`total_required`/`mapped`/`unsupported`) or plans that already had it.
+- **All entry evaluations blocked is loud (S11):** per-guard counters cover
+  `missing_price`, `freshness_warmup`, `freshness_stale`, `signal_window`,
+  `liquidation_halt`, `position_gate`, `maker_drain`, `cooldown`,
+  `daily_limit`, `disabled`, `depth_hold`, `depth_*` and depth/mark-price
+  reasons such as `mark_price_missing`, `mark_price_stale` and required-key
+  `*_missing` across `bar_close`, `interval` and `on_change`. Depth holds are
+  recorded as blocking guards (not allowed HOLD evaluations), so the guard
+  summary names them too. When at least one entry evaluation was attempted and
+  none was allowed, one WARNING at stop names the dominant guard, and
+  `metrics.json` gains `entry_evaluations_attempted`,
+  `entry_evaluations_allowed`, `entry_evaluations_blocked_by_guard` and
+  `entry_evaluation_dominant_guard` (only in that abnormal case; normal runs
+  keep byte-identical metrics). Live emits the same warning once per session
+  after 60 s of exchange time (or at stop if the session ends sooner) and never
+  repeats it. In intrabar (`interval`/`on_change`) modes a per-evaluation
+  `signal=HOLD` line is not written at INFO; `bar_close` keeps its existing
+  INFO HOLD logging.
 - **Limits (fail-closed, clear message naming the strategy and reason; same for
   `interval` and `on_change`):**
-  - **Replay Nautilus only.** Cribado (single and batch cache evaluators)
-    rejects intrabar strategies before loading any cache; the live launcher
-    rejects them with exit code 2. Generator/Campaign cache callers inherit the
-    Cribado rejection.
+  - **Cribado, real testnet order submission, and mainnet are rejected.**
+    Cribado (single and batch cache evaluators) rejects intrabar strategies
+    before loading any cache. `--testnet-exec` rejects `interval`/`on_change`
+    and `limit_fok`/`limit_ioc` before any network or node work (exit 2, T8
+    closed), as do the CLI, supervisor and API entry points; plain `--testnet`
+    (testnet market data with simulated fills) and API `mode=testnet` behave
+    like paper. Mainnet (`--real`/`--mainnet-exec`) rejects these modes/orders
+    before any network or node work, as do the API and supervisor entry
+    points. Paper and simulated testnet run these modes with automatic native
+    brackets. Generator/Campaign cache callers inherit the Cribado rejection.
   - **No maker execution:** `execution.entry_order: limit` (and post-only
-    maker `tp_order: limit_post_only`) is rejected.
+    maker `tp_order: limit_post_only`) is rejected. Taker LIMIT
+    `execution.entry_order: limit_fok` / `limit_ioc` with mandatory
+    `max_slippage_bps` (0..1000) is supported here with
+    `nautilus_trade_fill` in Replay and live paper (and simulated `--testnet`);
+    it is rejected clearly in `bar_close`, Cribado, compat, `nautilus_l2_fill`,
+    real testnet (`--testnet-exec`, T8 closed) and mainnet (see "Taker LIMIT
+    FOK/IOC entries" below).
   - **Native bracket exits required:** `--legacy-bar-exits` (or
     `native_bracket_exits=False`) is rejected.
   - **No mixed settings in one engine:** loading a whole directory is tolerant
@@ -487,7 +616,7 @@ entry evaluation moves inside the bar. Maker/limit paths are excluded.
 > `compare_entry_times()` does not expose an `execution_mode` parameter for
 > this reason — it is a correctness requirement, not a configurable knob.
 
-> Nautilus keeps its **27-actor canonical plan** (3.0/3.1/3.3). Up to **12 additive SCREENING-only depth actors** are selected by explicit published keys: DepthSnapshot/Wall/Stacking/Exhaustion plus raw-L2 Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement/Refreshing. They require fresh Replay Nautilus; Cribado rejects them before cache access. The seven replay-only actors have `partial` coverage and are **non-promotable**, not validated strategy PnL. The live CLI rejects them with exit 2 even with `--allow-screening-depth-live`, which remains Layering-only. `lthttf_*` is unsupported, not an alias for the 12 LTHT/STHT/channeling keys. No empirical live parity or native TradingNode startup is proved by these tests. Refreshing also has a private observation callback API, not live execution or an automatic launcher; see [its contract](NAUTILUS_REFRESHING_INTEGRATION.md). See [exact-price Replay scope](NAUTILUS_RAW_DEPTH_REPLAY.md), `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
+> Nautilus keeps its **27-actor canonical plan** (3.0/3.1/3.3). Up to **12 additive SCREENING-only depth actors** are selected by explicit published keys: DepthSnapshot/Wall/Stacking/Exhaustion plus raw-L2 Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement/Refreshing. They require fresh Replay Nautilus; Cribado rejects them before cache access. The seven replay-only actors have `partial` coverage and are **non-promotable**, not validated strategy PnL. For paper `evaluation.mode: interval`/`on_change` only, `--allow-screening-depth-live` extends to all twelve depth actors over the session's public book stream: raw actors get 100 ms `RawL2Snapshot` and the four bucketed actors get 1 s `BucketedDepthSnapshot` built from the same book with the recorder's $100 bucketing/range/order/mark price; actors run before the strategy on the owner loop, gaps/reseed/disconnect/stale/REST-failure clear/held keys and block entries until a valid book, and lag coalesces to the newest book with a reported skipped count (`depth_feed` in snapshot/API). Without the flag paper rejects the depth actors before network/node; testnet/mainnet reject the eleven non-Layering actors even with the flag, and existing Layering behavior outside paper is unchanged. `lthttf_*` is unsupported, not an alias for the 12 LTHT/STHT/channeling keys. No empirical live parity or native TradingNode startup is proved by these tests. Refreshing also has a private observation callback API, not live execution or an automatic launcher; see [its contract](NAUTILUS_REFRESHING_INTEGRATION.md). See [exact-price Replay scope](NAUTILUS_RAW_DEPTH_REPLAY.md), `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
 
 ---
 
@@ -558,7 +687,7 @@ isolated evidence/fixtures and must not be merged into canonical history.
 | `--data-dir PATH` | `data/` | Historical data root directory |
 | `--depth-provider {live,cryptohftdata}` | Omitted: existing source under `--data-dir` | Explicit raw-L2 source for standalone Replay only |
 | `--l2-depth-profile {full,live-like}` | `full` | Explicit profiles are standalone Replay only; `live-like` requires an explicit `--depth-provider` |
-| `--l2-depth-levels N` | 2000 with `live-like` | Keep at most N levels per side (1–100000); invalid outside `live-like` |
+| `--l2-depth-levels N` | 500 for intrabar raw-L2 Replay; 2000 with `live-like` | Keep at most N levels per side (1–100000). Shared option/name with live; changes the intrabar raw-L2 book view or `live-like` profile |
 | `--strategies-dir PATH` | `backend/signals/strategies/` | YAML strategies directory |
 | `--output DIR` | `results/nautilus_<ts>_<strat>/` | Output directory |
 | `--verbose` / `-v` | Off | Enable detailed logging and progress |
@@ -677,6 +806,87 @@ ahead, real cancels or actual queue priority; LIMIT amendments can reset
 simulated priority. A passive fill can be adversely selected, and a fallback
 LIMIT can rest if price moves before arrival. Do not model these runs by
 subtracting a flat maker fee from all trades. See [ADR-0016](ADR/ADR-0016-maker-limit-execution.md).
+
+### Taker LIMIT FOK/IOC entries
+
+For `evaluation.mode: interval` or `on_change`, `execution` may declare a
+taker LIMIT entry:
+
+```yaml
+evaluation: {mode: interval, interval_seconds: 1}
+execution:
+  entry_order: limit_fok   # or limit_ioc
+  max_slippage_bps: 10     # finite number, 0..1000, mandatory
+```
+
+- **Worst price.** For LONG the worst price is the decision price
+  `× (1 + bps/10,000)` rounded DOWN to the tick; for SHORT it is
+  `× (1 - bps/10,000)` rounded UP. A fill is therefore never worse than the
+  declared worst price, including after tick rounding and with venue latency
+  (`--latency-ms`, `--insert-latency-ms`, `--cancel-latency-ms`). If the price
+  moved beyond that worst price when the order arrives, FOK/IOC is canceled
+  with no fill.
+- **Submission and kills.** The order is a `post_only=False` LIMIT with TIF
+  FOK/IOC. In Replay it is submitted on the next paired quote tick. In live
+  intrabar paper (and simulated `--testnet`) it is submitted at the decision
+  when the real quote book is not older than the decision trade (and not more
+  than 1 s ahead in exchange time); otherwise it waits for the next fresh
+  quote/trade.
+  A killed order leaves no position, signal, cooldown, daily slot or tracked
+  entry state; a later event can enter again. FOK never fills partially. IOC may
+  fill partially: the accepted position, native stop/targets, fees and ledger
+  use the confirmed filled quantity exactly once, and the unfilled remainder is
+  canceled and never fills later. Protection is armed immediately on fill like
+  an intrabar MARKET entry.
+- **Replay liquidity assumption.** In runs that use `limit_fok`/`limit_ioc`
+  only the entry LIMIT order gets simulated full-order liquidity at the touch
+  (`EntryOnlyTakerFillModel`); the paired synthetic quotes keep the real trade
+  size, so stops, targets and market exits see the same real-size book as other
+  runs (and other runs stay byte-identical). The model covers price protection
+  and latency, not actual available size: metrics label the assumption as
+  `liquidity_assumption: "full_order_at_touch"`.
+- **Metrics.** `metrics.json` records `entry_order`, `max_slippage_bps`,
+  `liquidity_assumption`, `entries_killed` and the breakdown `limit_tif_entry`
+  (`submitted`, `filled`, `killed`). Runs without these orders gain none of
+  these keys.
+- **Refused entries (S13).** A run with any entry refused before submission
+  reports `entries_refused` and `entries_refused_by_reason` (mapping reason ->
+  count, e.g. `native_min_notional`, `native_qty_non_positive`,
+  `native_qty_rounded_zero`, `daily_limit`, `cooldown`, `execution_gate`,
+  `a3_naked_sl`, `stale_decision_burst`) in `metrics.json` and in the live
+  session snapshot/API listing; runs with zero refusals add neither key and stay
+  byte-identical. Counts come from the existing refusal/refund paths, not log
+  lines; in `on_change`, retries of the same pending change/reason are counted
+  once per pending change (the same gate that suppresses the duplicate log),
+  while each distinct refused decision in interval/bar-close paths counts once.
+  Cooldown and daily-limit refusals count only when the strategy's entry
+  conditions were actually met (a HOLD inside cooldown/after the limit is not a
+  refused entry).
+- **Fees and haircut.** Fill commission is the venue taker fee (`taker_fee`)
+  because the LIMIT crosses as taker. The existing native `execution_haircut`
+  (`--slippage-pct`) is a post-hoc fitness/ranking cost computed from trade
+  notionals; it never changes fills, fees or the ledger, so it is not added on
+  top of the fill as a second charge. `max_slippage_bps` bounds the order price
+  only.
+- **Scope.** `limit_fok`/`limit_ioc` require `interval` or `on_change` plus
+  `nautilus_trade_fill`. Replay and live paper (and simulated `--testnet`)
+  support them; `bar_close`, Cribado/cache, compat, `nautilus_l2_fill`, real
+  testnet (`--testnet-exec`, T8 closed) and mainnet reject them clearly
+  (testnet-exec/mainnet before any network or node work). `entry_offset_bps`
+  and `entry_timeout_seconds` are rejected together with these order types, and
+  `max_slippage_bps` is rejected on `market`/`limit`.
+
+### Live protection faults (T5k)
+
+`IntrabarProtection.faults` is bounded to the last 10 exceptions; the owner
+keeps a per-session `fault_count` and the last fault (`label`, `type`,
+`message`). A swallowed protection fault logs one CRITICAL per position (reset
+when a new position opens) and is exposed in the live session snapshot under
+`protection_faults` (`{count, last, recorded}`) plus `protection_fault_count`
+and `protection_fault_last`; the API `/live/state` returns the snapshot and
+`/live/sessions` propagates the same fields. `_service_corrective` and
+`_last_price_fallback` run under the same fault guard as the other protection
+callbacks; the fallback logic itself is unchanged until T8.
 
 ### Funding Settlement (bar-close v1, native lane only)
 
@@ -872,6 +1082,33 @@ unchanged when the flags are omitted.
 
 Explicit depth selectors (including an explicit `full` profile) are rejected
 in Cribado, parity comparisons, and bound or Generator-associated Replay.
+
+#### Intrabar raw-L2 book view (S14)
+
+In Replay `evaluation.mode: interval` / `on_change` with raw-L2 actors, the
+full loaded book is projected before any raw-L2 actor sees it to the N nearest
+touch levels per side (highest bids / lowest asks). One shared implementation
+(`backend_nautilus/indicators/depth/book_view.py`) and one shared default
+(`500` levels per side; `--l2-depth-levels N`, 1–100000, same option/name in
+Replay and live) are used by both lanes. The view is declared in
+`metrics.json` as `raw_l2_book_view` (`levels_per_side`, `default_levels`,
+`selection: nearest_touch`), and in the live session snapshot `depth_feed.book_view`.
+`bar_close` Replay keeps its existing feed; existing `--l2-depth-profile
+live-like` behavior and labels are unchanged. Live storage follows the session:
+raw-only intrabar keeps `4 * N` levels/side; any bucketed actor keeps the
+`$4,000`/side price band (`20 * $100` buckets + `$2,000` margin, monotonic
+per-side extreme-touch anchor so leaving-side levels survive a normal move,
+100,000-level/side pathological safety cap; bounded by price not level count);
+`bar_close` stays unbounded. Bucketed depth keys stay blocked for entries
+(`bucketed_warming_up`, progress in `bucketed_warmup`) until both sides show 20
+non-empty buckets and 300 s of valid-book exchange time since seed/reseed;
+`dom_mid_price` is exempt and raw-only strategies are not blocked. At coverage
+completion windowed history restarts from the complete book and stacking keys
+wait another 300 s (`bucketed_window_warming_up`), for 600 s total for the
+stacking family (DOM/walls/exhaustion 300 s). `status()` is read-only. See
+[raw-L2 Replay](NAUTILUS_RAW_DEPTH_REPLAY.md#shared-intrabar-book-view-raw-l2)
+for actor thresholds, coverage criterion, live storage/seed limits, cost and
+parity measurements.
 They are not Campaign inputs: Campaign action bodies and CLI parsers reject
 unknown controls (the sensitivity wrapper forwards extra arguments to the
 robustness CLI, which rejects these flags). Generator's strict LLM and
@@ -1988,7 +2225,10 @@ python scripts/run_live_nautilus.py --strategy <name> --testnet-exec --session-i
 exchange orders: SL as `STOP_MARKET` on the last price (Binance
 `workingType=CONTRACT_PRICE`), TP1/TP2 as LIMIT. This is the same model as the
 backtest default (ADR-0009). Without the flag, live keeps the bar-close exit
-heuristic. The runner refuses the flag with `--real`/`--mainnet-exec` (exit 2).
+heuristic. Intrabar `evaluation.mode: interval`/`on_change` strategies always
+use native brackets in paper/testnet and the runner logs the automatic enable;
+the runner refuses `--native-brackets` and intrabar modes with
+`--real`/`--mainnet-exec` (exit 2 before network/node work).
 If the reconciled venue state has an open order or position when the strategy
 starts, the session latches fail-closed: entries are blocked (CRITICAL log),
 exits still work. Flatten, cancel all orders and restart.
@@ -1998,10 +2238,14 @@ Safety rules in force with the flag (testnet/paper):
 - Before the node is built, testnet reads open orders, open conditional (algo)
   orders and positions directly from Binance; any read error, open order or
   non-zero position refuses the start (exit 2).
-- Binance rejects any modify of a STOP_MARKET, so live never sends one: a
-  trailing raise or post-TP1 resize keeps the venue stop at its last accepted
-  trigger (a fill there is booked `stop_loss`), and the moved level is enforced
-  at bar close (as legacy live does). The bar-close SL check also covers a
+- Binance rejects any modify of a STOP_MARKET (adapter 1.231 sends it through
+  `new_algo_order` and `_modify_order` only amends LIMIT), so live never sends a
+  STOP_MARKET modify. In intrabar live modes a stop resize submits the new
+  reduce-only STOP_MARKET first and cancels the old one only after the new one
+  is accepted; a rejected replacement leaves the old accepted stop in place.
+  Bar-close/live trailing keeps the venue stop at its last accepted trigger (a
+  fill there is booked `stop_loss`) and enforces the moved level at bar close
+  (as legacy live does). The bar-close SL check also covers a captured
   rejected/cancelled venue stop and a stuck partial TP fill.
 - A bracket order id is kept until the venue confirms the order closed; when
   flat, leftover reduce-only orders are cancelled at bar close, and no new entry
@@ -2203,3 +2447,184 @@ follow-up A1 — appending `actor_planner.py` to `_compute_hash_for_backend_naut
 list — has now ALSO been applied (the Nautilus cache was empty, so the hash bump cost nothing). The
 latent gap is closed permanently and bit-exactly (the bump invalidates files, not indicator math).
 The next full rebuild therefore already includes `actor_planner.py` coverage out of the box.
+
+
+## Paper live depth (T5/S7) — opt-in, SCREENING-only
+
+`scripts/run_live_nautilus.py` extends `--allow-screening-depth-live` to all
+twelve Module 3.2 depth actors for paper `interval`/`on_change` strategies.
+The gate rejects before network or node creation: without the flag (clear
+message naming actors and flag); on `--testnet`/`--testnet-exec` and
+`--real`/`--mainnet-exec` the eleven non-Layering actors are rejected even with
+the flag (existing Layering behavior outside paper is unchanged). Depth stays
+SCREENING-only and non-promotable.
+
+The paper session uses two routed Binance public feeds (plus REST depth seed):
+`@depth@100ms` from `wss://fstream.binance.com/public` and `@markPrice@1s` from
+`wss://fstream.binance.com/market`, on separate connections with independent
+reconnect (an unrouted/`/public` markPrice request silently drops markPrice
+frames). Raw actors receive the 100 ms snapshot; the four bucketed actors
+receive a once-per-exchange-second snapshot built from the same book with the
+recorder's exact `$100` bucketing, top-20 order/range and mark price (mid-bucket
+overlap preserved; no phantom padding). A bucketed snapshot requires a present,
+finite, positive mark price with exchange timestamp at most **10 s** older than
+the snapshot timestamp (the recorder samples markPrice@1s alongside its 1 s
+snapshot; 10 s is the existing markPrice freshness bound). Missing or stale mark
+price suppresses bucketed snapshots, clears/holds only the bucketed keys and
+blocks only strategies that read bucketed keys; raw-only strategies keep
+working, and raw actors keep receiving every snapshot. All depth actors run
+before the strategy on the node's event loop, so `on_change` reacts to the
+snapshot itself using the snapshot exchange timestamp and last processed trade
+price; live entries still require the T5b quote-stream freshness (quote not
+older than the decision, within 1 s event time), otherwise the entry defers to
+a fresh quote/trade event.
+Gaps/no_data/reseed, disconnect, REST failure, 15 s stale stream and missing or
+stale mark price hold/clear the affected depth keys to `None`, block entries,
+keep open-position protection/exits, and recover on a valid book (pre-gap
+values remembered; cleared values never compare as a change). After a seed or
+reseed, depth-dependent bucketed keys also wait for coverage (`state` and
+`entry_block_reason`: `bucketed_warming_up`; progress in `bucketed_warmup` and
+`bucketed_warmup_progress`) until both sides show 20 non-empty `$100` buckets
+and 300 s of valid-book exchange time elapsed (recorded diffs: ~92% of
+full-book bucket quantity at 5 min); `dom_mid_price` is exempt, raw-only
+strategies are not blocked and exits keep working, and a reseed replaces the
+old book like the Data recorder. On completion the windowed actors reset their
+history from the complete book and stacking keys wait until the 300 s window is
+full (`bucketed_window_warming_up`; total waits DOM/walls/exhaustion 300 s,
+stacking 600 s). Status is read-only; only exchange-time valid-book snapshots
+advance completion. The `depth_feed`
+status is honest: whenever a key required by the strategy is held or `None`, or
+an entry is blocked by depth, `state` is not `ok` and `entry_block_reason` names
+it (for example `mark_price_missing`, `mark_price_stale`,
+`bucketed_warming_up`); one WARNING names
+a required feed that has not delivered after 15 s and is not repeated each minute.
+A bounded newest-book dispatcher retains at most one pending payload, skips
+superseded snapshots (counted in `depth_feed.skipped_total`), holds depth
+decisions when lag exceeds the stated limit or the book is superseded, and
+latches off on callback failure. `depth_feed` is written into the session
+snapshot and API session listing. The snapshot also carries per-session
+`loop_lag` (`max_ms`, `p99_ms`, `samples`) measured by a cheap 100 ms probe of
+the node's owning loop (only after the node is running and the first book is
+valid; start-up seeding lag is reported separately as `loop_lag_startup`); the
+existing `LiveL2Recorder` side-car writes periodic
+parquet in bounded Arrow chunks so the flush no longer stalls the loop (measured
+below the 50 ms target). S9 recording needs no second heavy recorder:
+Data's `DepthL2RawRecorder` (raw diffs/checkpoints) and `DepthHFRecorder` (1 s
+bucketed + mark price) already cover the period; the existing session
+`LiveL2Recorder` remains a raw side-car.
+
+See [exact-price Replay scope](NAUTILUS_RAW_DEPTH_REPLAY.md) for the full
+command, sample raw+bucketed YAML conditions, status fields and measured
+per-snapshot actor timings.
+
+
+## Paper session vs fresh Replay comparison (S9 / T7a)
+
+`scripts/compare_paper_replay.py` compares one paper session (its
+`snapshot.json` + log, plus an optional trace) with a fresh
+`nautilus_trade_fill` Replay of the same period, trade by trade. It is pure
+and deterministic on its inputs; no wall-clock enters the comparison.
+
+```bash
+# 1. Assemble a private Replay data dir outside data/ (read-only source):
+#    cuts aggTrades to the span from Data's aggTrades_tape (validating
+#    aggregate-trade-id continuity, gaps fail closed) and links the read-only
+#    depth dirs (Windows directory junction / POSIX symlink).
+python -B scripts/compare_paper_replay.py prepare-data \
+  --source-data-dir <repo>/data \
+  --replay-data-dir <outside-repo>/replay_data \
+  --start-ms <span_start_ms> --end-ms <span_end_ms>
+
+# 2. Run the fresh Replay with the span-bounded trace observer, then compare.
+#    Real case evsmoke4 (paper-log/snapshot and Replay output paths are local):
+python -B scripts/compare_paper_replay.py compare \
+  --paper-log <session.log> --paper-snapshot <snapshot.json> \
+  --replay-output-dir <replay_out> --replay-trace <trace.jsonl> \
+  --output-json <compare.json> --output-md <compare.md> \
+  --decision-tolerance-ms 1000 --trade-tolerance-ms 1000
+```
+
+`compare --run-replay` runs the traced Replay in-process first (use
+`--replay-span-start-ms`/`--replay-span-end-ms` to bound depth/raw-L2 feeds to
+the session span; the private data dir must already have cut `aggTrades` for
+the two UTC dates). `run-replay` is the same step standalone. The tool sets
+Windows below-normal process priority and does not touch Cribado-hashed files.
+
+### Paper trace (`run-paper`) and forced-entry exit check
+
+```bash
+# Paper lane only: refuses --testnet/--testnet-exec/--real/--mainnet-exec
+# (and abbreviations) BEFORE importing the live launcher. The observer writes
+# compact change-only JSONL (optional gzip with a .gz path) via a bounded queue
+# and background writer thread; failures are logged and ignored.
+python -B scripts/compare_paper_replay.py run-paper \
+  --strategy <name> --strategies-dir <dir> --session-id <id> \
+  --state-file <state.json> --capital 500 --leverage 5 \
+  --allow-screening-depth-live --allow-latency-unvalidated \
+  --allow-robustness-unvalidated --l2-depth-levels <N or omit> \
+  --paper-trace <session.trace.jsonl[.gz]>
+
+# Fresh Replay trace. Pass --l2-depth-levels through when the checkout has the
+# shared bounded book view (newer branch); omit it on the old unbounded branch.
+python -B scripts/compare_paper_replay.py run-replay \
+  --replay-strategy <name> --replay-from <YYYY-MM-DD> --replay-to <YYYY-MM-DD> \
+  --replay-strategies-dir <dir> --replay-data-dir <replay_data> \
+  --replay-output-dir <replay_out> --replay-trace <replay.trace.jsonl[.gz]> \
+  --replay-capital 500 --replay-leverage 5 \
+  --replay-span-start-ms <start_ms> --replay-span-end-ms <end_ms> \
+  --replay-max-ticks <n> --l2-depth-levels <N or omit>
+
+# Position-independent check: replay the paper entries AS GIVEN and compare
+# only their exits (normal strategy signals suppressed; forced entries at the
+# paper exchange instants; overlaps are traced as skipped).
+python -B scripts/compare_paper_replay.py run-replay \
+  --replay-strategy <name> ... --replay-output-dir <forced_out> \
+  --replay-trace <forced.trace.jsonl> \
+  --forced-paper-log <session.log> --forced-paper-snapshot <snapshot.json> \
+  --replay-span-start-ms <start_ms> --replay-span-end-ms <end_ms> \
+  --l2-depth-levels <N or omit>
+
+# Compare including the paper trace, forced Replay and view warning.
+python -B scripts/compare_paper_replay.py compare \
+  --paper-log <session.log> --paper-snapshot <snapshot.json> \
+  --paper-trace <session.trace.jsonl[.gz]> \
+  --replay-output-dir <replay_out> --replay-trace <replay.trace.jsonl[.gz]> \
+  --forced-replay-output-dir <forced_out> --forced-replay-trace <forced.trace.jsonl> \
+  --output-json <compare.json> --output-md <compare.md>
+```
+
+The observer trace records exchange and processing time, watched-key values,
+required/optional condition booleans, position and cooldown state, held depth
+keys, skipped-snapshot count, entry submits with best bid/ask, and fills/target
+fills with best bid/ask and role. It wraps existing methods without changing
+their arguments, return values, orders or signals.
+
+Output JSON separates:
+
+- **signals** — non-crossing nearest-time decision matching, condition state
+  and watched-key values at each matched decision instant with distance to the
+  nearest Replay watched-key change, full-condition true intervals on both
+  sides, percentage of time in agreement (true-interval IoU and state-time),
+  edge-time difference distributions, and the paper 5-minute warm-up period
+  with agreement reported both with and without that period.
+- **trades** — entry-group match, exit-reason match, per-matched-trade fill
+  differences (decision/submit/entry-fill/exit times, decision/submit/fill/
+  exit prices in bps, PnL) plus min/p50/p95/max distributions.
+- **unmatched_trade_classification / unmatched_decision_classification** —
+  every unmatched item classified as `signal_difference`,
+  `position_or_cooldown_shift` (naming the earlier different exit),
+  `refused_or_killed_entry`, or `unexplained`; only `unexplained` is a defect
+  candidate.
+- **position_independent_exits** — exit-only comparison of the paper entries
+  against the forced-entry Replay (when supplied).
+- **views** — recorded paper/Replay book views (`levels_per_side`, selection
+  and live `depth_feed.book_view` details), with a warning when they differ,
+  are unrecorded on one side, or the live detail reports
+  `may_differ_from_replay`.
+- **unexplained_differences** — every non-zero divergence classified by kind.
+- **Markdown** — short tables for the same sections.
+
+`--l2-depth-levels N` is forwarded to both the Replay and live launchers when
+given. On the old unbounded branch the flag is unsupported by the launchers; the
+tool still runs when it is omitted. On the bounded-view branch both sides record
+their view and a mismatch is reported in `views.warnings` and on stderr.

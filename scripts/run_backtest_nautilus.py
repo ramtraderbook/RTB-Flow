@@ -140,6 +140,23 @@ def _run_l2_cli(args: argparse.Namespace, *, gate_evidence: dict | None = None):
         args.l2_authority_path,
         project_id=args.l2_project_id,
     )
+    loaded = getattr(context, "loaded_strategy", None)
+    tif_offenders = [
+        strategy for strategy in (getattr(loaded, "strategies", {}) or {}).values()
+        if getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+    ]
+    if tif_offenders:
+        from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
+
+        details = ", ".join(
+            f"'{strategy.name}' (execution.entry_order={strategy.execution.entry_order})"
+            for strategy in tif_offenders
+        )
+        raise IntrabarEvaluationUnsupportedError(
+            f"Strategy/ies {details} use execution.entry_order=limit_fok/limit_ioc, "
+            "which is not supported in nautilus_l2_fill; use a fresh Replay "
+            "Nautilus nautilus_trade_fill."
+        )
     _reject_bound_l2_value_indicator(getattr(context, "loaded_strategy", None))
     evidence = get_gate_status(_fidelity_summary_path(PROJECT_ROOT)) if gate_evidence is None else gate_evidence
     return run_l2_manifest_backtest(context, gate_evidence=evidence)
@@ -441,7 +458,11 @@ NOTE: Must be run with .venv-nautilus Python:
     )
     parser.add_argument(
         "--l2-depth-levels", dest="depth_levels", type=int, action=_SingleDepthProvider,
-        help=f"Levels per side for live-like only (1..{MAX_DEPTH_LEVELS}; default: {DEFAULT_DEPTH_LEVELS}).",
+        help=(
+            f"Levels per side for the intrabar raw-L2 book view "
+            f"(1..{MAX_DEPTH_LEVELS}; default: {DEFAULT_DEPTH_LEVELS}), and for "
+            "--l2-depth-profile live-like. Same option/name as live."
+        ),
     )
     parser.add_argument(
         "--data-quality-report", default=None,
@@ -650,15 +671,18 @@ NOTE: Must be run with .venv-nautilus Python:
     )
 
     args = parser.parse_args(argv)
-    if args.depth_levels is not None and args.depth_profile != "live-like":
-        parser.error("--l2-depth-levels requires --l2-depth-profile live-like")
+    if args.depth_levels is not None:
+        if not 1 <= args.depth_levels <= MAX_DEPTH_LEVELS:
+            parser.error(f"--l2-depth-levels must be between 1 and {MAX_DEPTH_LEVELS}")
+        if args.depth_profile is not None and args.depth_profile != "live-like":
+            parser.error(
+                "--l2-depth-levels requires --l2-depth-profile live-like or intrabar evaluation"
+            )
     if args.depth_profile == "live-like":
         if args.depth_provider is None:
             parser.error("--l2-depth-profile live-like requires --depth-provider")
         if args.depth_levels is None:
             args.depth_levels = DEFAULT_DEPTH_LEVELS
-        if not 1 <= args.depth_levels <= MAX_DEPTH_LEVELS:
-            parser.error(f"--l2-depth-levels must be between 1 and {MAX_DEPTH_LEVELS}")
     nonstandalone = args.info or args.use_nautilus_cache or args.use_catalog or args.parity_report
     if args.depth_provider is not None and (nonstandalone or args.execution_mode == "nautilus_l2_fill"):
         parser.error("--depth-provider requires a standalone raw-L2 Replay without cache, catalog, or parity report")
@@ -1173,6 +1197,7 @@ def _run_day_chunked_by_subwindow(
     raw_l2_data_dir: str | None = None,
     maker_strategy=None,
     intrabar_strategy=None,
+    raw_l2_view_levels: int | None = None,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1320,6 +1345,16 @@ def _run_day_chunked_by_subwindow(
         if raw_l2_active:
             batch = next(raw_l2_batches, None)
             if batch:
+                if raw_l2_view_levels is not None:
+                    from backend_nautilus.indicators.depth.book_view import apply_book_view
+
+                    for item in batch:
+                        snapshot = getattr(item, "data", None)
+                        if snapshot is not None:
+                            apply_book_view(
+                                snapshot, raw_l2_view_levels, inplace=True,
+                                assume_ordered=True,
+                            )
                 engine.add_data(batch, client_id=client_id, sort=False)
                 added_anything = True
             # After clear_data(), the previous batch must not overlap the next
@@ -1526,6 +1561,11 @@ def _save_outputs(
     evaluation_metadata_fn = getattr(signal_strategy, "evaluation_result_metadata", None)
     if callable(evaluation_metadata_fn):
         metrics.update(evaluation_metadata_fn())
+    entry_execution_metadata_fn = getattr(
+        signal_strategy, "entry_execution_result_metadata", None
+    )
+    if callable(entry_execution_metadata_fn):
+        metrics.update(entry_execution_metadata_fn())
     metrics["strategy"] = strategy_name
     metrics["capital"] = capital
     metrics["leverage"] = leverage
@@ -2956,6 +2996,30 @@ def _abort_if_intrabar_evaluation_unsupported(
         except ValueError as exc:
             print(f"\nError: {exc}", file=sys.stderr)
             sys.exit(2)
+        execution = getattr(strategy, "execution", None)
+        if getattr(execution, "uses_limit_tif_entry", False):
+            entry_order = getattr(execution, "entry_order", "?")
+            if use_nautilus_cache:
+                print(
+                    "\nError: --use-nautilus-cache (Cribado) does not support "
+                    f"execution.entry_order={entry_order} for strategy '{name}' "
+                    f"(evaluation.mode={mode}).\n"
+                    "  Run a fresh Replay Nautilus without --use-nautilus-cache "
+                    "or use entry_order=market.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            if execution_mode != "nautilus_trade_fill":
+                print(
+                    "\nError: execution.entry_order="
+                    f"{entry_order} does not support execution mode "
+                    f"'{execution_mode}' for strategy '{name}' "
+                    f"(evaluation.mode={mode}).\n"
+                    "  Use --execution-mode nautilus_trade_fill; compat_fixed_slippage "
+                    "and nautilus_l2_fill are rejected.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
         if use_nautilus_cache:
             if mode == "interval":
                 print(
@@ -3038,17 +3102,71 @@ def _abort_if_intrabar_evaluation_unsupported(
             sys.exit(2)
 
 
+def _strategy_uses_limit_tif(strategy) -> bool:
+    if strategy is None:
+        return False
+    cached = getattr(strategy, "_limit_tif_feed_enabled", None)
+    if cached is not None:
+        return bool(cached)
+    strategies = getattr(strategy, "_strategies", {}) or {}
+    if not strategies:
+        cfg = getattr(strategy, "_config", None)
+        preloaded = getattr(cfg, "preloaded_strategies", None) if cfg is not None else None
+        if preloaded:
+            strategies = preloaded
+        elif (
+            cfg is not None
+            and getattr(cfg, "strategies_dir", None)
+            and getattr(cfg, "strategy_name", None)
+        ):
+            from backend_nautilus.signals.strategy_loader import load_strategies
+
+            # L20/L5: a requested strategy that fails to load must fail loud,
+            # never silently report "no limit TIF" and skip the paired quote
+            # feed (or mask a malformed strategy as a market run).
+            strategies = load_strategies(
+                str(cfg.strategies_dir), strategy_name=cfg.strategy_name,
+                strict=True,
+            )
+    enabled = bool(
+        getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+    ) or any(
+        getattr(getattr(item, "execution", None), "uses_limit_tif_entry", False)
+        for item in strategies.values()
+    )
+    try:
+        strategy._limit_tif_feed_enabled = enabled
+    except Exception:
+        pass
+    return enabled
+
+
+def _quotes_for_replay(ticks, instrument, *, enlarge_quote_size: bool = False):
+    """Paired synthetic quotes carrying each trade's real size.
+
+    The FOK/IOC full-order-at-touch assumption is applied only to the entry
+    LIMIT order by ``EntryOnlyTakerFillModel`` (A3-009), never by inflating the
+    shared quote stream that also matches stops, targets and market exits.
+    ``enlarge_quote_size`` is kept for call-site compatibility and ignored.
+    """
+    from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
+
+    return quotes_from_trade_ticks(ticks, instrument)
+
+
 def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes,
                             maker_strategy=None, intrabar_strategy=None):
     """Add the trades (and optional quotes) to an empty replay batch."""
-    from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
     from backend_nautilus.signals.execution_config import MakerExecutionUnsupportedError
     from backend_nautilus.signals.models import IntrabarEvaluationUnsupportedError
 
     if maker_strategy is None and intrabar_strategy is None:
         engine.add_data(ticks, sort=False)
         if feed_bracket_quotes:
-            engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
+            engine.add_data(
+                _quotes_for_replay(ticks, instrument),
+                sort=False,
+            )
         return
 
     if maker_strategy is not None and not feed_bracket_quotes:
@@ -3062,7 +3180,7 @@ def _add_replay_trade_batch(engine, instrument, ticks, *, feed_bracket_quotes,
     # [quote, trade] order so the venue never holds a quote older than the last
     # processed trade (S33). Alternate pairs so equal-ms trades cannot reorder
     # book updates. Trades still drive signals and the LAST price.
-    quotes = quotes_from_trade_ticks(ticks, instrument)
+    quotes = _quotes_for_replay(ticks, instrument)
     batch = [event for pair in zip(quotes, ticks, strict=True) for event in pair]
     engine.add_data(batch, sort=False)
     # Confirm the engine accepted the paired feed, not just a config flag.
@@ -3109,7 +3227,9 @@ def _effective_limit_probability(args, limit_fill_rule: str | None) -> float | N
     return 0.0 if limit_fill_rule == "cross" else args.prob_fill_on_limit
 
 
-def _build_replay_venue_kwargs(args, limit_fill_rule: str | None) -> dict:
+def _build_replay_venue_kwargs(
+    args, limit_fill_rule: str | None, *, include_entry_liquidity: bool = False,
+) -> dict:
     """Assemble fresh replay venue options without changing market-only defaults."""
     from nautilus_trader.model.currencies import USDT
     from nautilus_trader.model.enums import AccountType, OmsType
@@ -3176,7 +3296,18 @@ def _build_replay_venue_kwargs(args, limit_fill_rule: str | None) -> dict:
         if args.execution_mode == "nautilus_trade_fill"
         else None
     )
-    if _fill_model_kwargs is not None:
+    if include_entry_liquidity and args.execution_mode == "nautilus_trade_fill":
+        from backend_nautilus.signals.tif_liquidity import EntryOnlyTakerFillModel
+
+        venue_kwargs["fill_model"] = EntryOnlyTakerFillModel(
+            **(_fill_model_kwargs or {})
+        )
+        if args.verbose:
+            print(
+                "[fill_model] entry-only FOK/IOC full-touch liquidity model "
+                "applied to replay venue; exits keep real quote size"
+            )
+    elif _fill_model_kwargs is not None:
         from nautilus_trader.backtest.models import FillModel
 
         venue_kwargs["fill_model"] = FillModel(**_fill_model_kwargs)
@@ -3500,6 +3631,30 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
     _raw_l2_actor_active = dependency_plan_active and bool(
         set(plan.actors) & RAW_L2_ACTORS
     )
+
+    _intrabar_evaluation_active = any(
+        getattr(getattr(strategy, "evaluation", None), "mode", "bar_close")
+        in ("interval", "on_change")
+        for strategy in strategies_for_plan.values()
+    )
+    raw_l2_book_view_levels = None
+    if _intrabar_evaluation_active and _raw_l2_actor_active:
+        from backend_nautilus.indicators.depth.book_view import (
+            DEFAULT_BOOK_VIEW_LEVELS,
+            validate_book_view_levels,
+        )
+
+        raw_l2_book_view_levels = validate_book_view_levels(
+            DEFAULT_BOOK_VIEW_LEVELS
+            if args.depth_levels is None else args.depth_levels
+        )
+    elif args.depth_levels is not None and args.depth_profile != "live-like":
+        print(
+            "Error: --l2-depth-levels requires --l2-depth-profile live-like "
+            "or an intrabar raw-L2 Replay",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     # Fail-closed --use-catalog/depth guard (JD round2 fix W5) — must run
     # BEFORE the catalog-vs-non-catalog branch below; the catalog lane is not
@@ -3900,7 +4055,20 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
             for strategy in strategies_for_plan.values()
         ) else None
     )
-    engine.add_venue(**_build_replay_venue_kwargs(args, limit_fill_rule))
+    strat._limit_tif_feed_enabled = any(
+        getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
+        for strategy in strategies_for_plan.values()
+    )
+    if raw_l2_book_view_levels is not None:
+        from backend_nautilus.indicators.depth.book_view import book_view_declaration
+
+        strat._raw_l2_book_view_metadata = book_view_declaration(
+            raw_l2_book_view_levels
+        )
+    engine.add_venue(**_build_replay_venue_kwargs(
+        args, limit_fill_rule,
+        include_entry_liquidity=bool(getattr(strat, "_limit_tif_feed_enabled", False)),
+    ))
     engine.add_instrument(instrument)
 
     for actor in actors:
@@ -4132,6 +4300,7 @@ def _run(args: argparse.Namespace, replay_scope: ExitStack) -> None:
                         replay_end_ns=replay_end_ns,
                         maker_strategy=maker_strategy,
                         intrabar_strategy=intrabar_strategy,
+                        raw_l2_view_levels=raw_l2_book_view_levels,
                     )
                 if truncated:
                     # The unobserved remainder cannot seed a later day's empty bars.

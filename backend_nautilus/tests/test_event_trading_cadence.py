@@ -526,3 +526,24 @@ class TestS4L2UpdateMs:
             ]
         finally:
             engine.dispose()
+
+
+def test_l2_update_ms_100_survives_99ms_arrival_jitter():
+    """A3-010: 100 ms samples 99 ms apart must all publish at l2_update_ms=100."""
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.indicators.depth.layering_actor import (
+        configure_layering_update_ms,
+    )
+
+    instrument = make_instrument()
+    registry = _SpyRegistryAdapter()
+    configure_layering_update_ms(registry, 100)
+    actor = LayeringActor(registry=registry, instrument_id=instrument.id)
+    offsets = [100 + 99 * k for k in range(6)]
+    snapshots = _layering_snapshots(
+        instrument, offsets, strong_offsets=set(offsets),
+    )
+    for snapshot in snapshots:
+        actor.on_data(snapshot)
+    published = registry.publish_sequence()
+    assert len(published) == len(offsets)

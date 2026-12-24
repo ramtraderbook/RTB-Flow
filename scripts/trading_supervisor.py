@@ -259,6 +259,90 @@ class NodeSupervisor:
 
     # ── Command construction ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _option_name(arg: Any) -> str:
+        text = str(arg)
+        return text.split("=", 1)[0] if text.startswith("--") else ""
+
+    def _mainnet_requested(self) -> bool:
+        # B3-008: argparse accepts unambiguous long-option abbreviations
+        # (--mainnet, --rea, ...), so detect any prefix of the two mainnet
+        # aliases and of --strategy duplication, not only the full spellings.
+        for arg in self.spec.extra_args:
+            name = self._option_name(arg)
+            if len(name) >= 3 and (
+                "--real".startswith(name) or "--mainnet-exec".startswith(name)
+            ):
+                return True
+        return False
+
+    def _testnet_exec_requested(self) -> bool:
+        # Same argparse abbreviation rule as _mainnet_requested, but plain
+        # --testnet (testnet market data, simulated fills) must NOT match.
+        for arg in self.spec.extra_args:
+            name = self._option_name(arg)
+            if len(name) > len("--testnet") and "--testnet-exec".startswith(name):
+                return True
+        return False
+
+    def _validate_extra_args(self) -> None:
+        for arg in self.spec.extra_args:
+            name = self._option_name(arg)
+            if (
+                len(name) >= 3
+                and "--strategy".startswith(name)
+                and name != "--strategies-dir"
+            ):
+                raise ValueError(
+                    f"[{self.spec.name}] extra_args must not repeat --strategy "
+                    f"(got {arg!r}); the supervisor supplies the declared strategy "
+                    f"{self.spec.strategy!r}."
+                )
+
+    def _strategies_dir_for_validation(self) -> str:
+        args = self.spec.extra_args
+        for idx, arg in enumerate(args):
+            if arg == "--strategies-dir" and idx + 1 < len(args):
+                value = args[idx + 1]
+            elif arg.startswith("--strategies-dir="):
+                value = arg.split("=", 1)[1]
+            else:
+                continue
+            return value if os.path.isabs(value) else os.path.join(self._project_root, value)
+        return os.path.join(self._project_root, "backend", "signals", "strategies")
+
+    def _validate_mainnet_strategy_scope(self) -> None:
+        if not self._mainnet_requested():
+            return
+        from backend_nautilus.live.live_scope import mainnet_unsupported_reason
+        from backend_nautilus.signals.strategy_loader import load_strategies
+
+        strategies = load_strategies(
+            self._strategies_dir_for_validation(),
+            strategy_name=self.spec.strategy, strict=True,
+        )
+        reason = mainnet_unsupported_reason(strategies)
+        if reason:
+            raise ValueError(
+                f"[{self.spec.name}] mainnet launch refused before spawn: {reason}"
+            )
+
+    def _validate_testnet_exec_strategy_scope(self) -> None:
+        if not self._testnet_exec_requested():
+            return
+        from backend_nautilus.live.live_scope import testnet_exec_unsupported_reason
+        from backend_nautilus.signals.strategy_loader import load_strategies
+
+        strategies = load_strategies(
+            self._strategies_dir_for_validation(),
+            strategy_name=self.spec.strategy, strict=True,
+        )
+        reason = testnet_exec_unsupported_reason(strategies)
+        if reason:
+            raise ValueError(
+                f"[{self.spec.name}] testnet launch refused before spawn: {reason}"
+            )
+
     def _build_cmd(self) -> list[str]:
         """Build the command to spawn the node.
 
@@ -267,6 +351,9 @@ class NodeSupervisor:
         ``extra_args``.  The child process always uses the default
         ``nautilus_trade_fill`` path.
         """
+        self._validate_extra_args()
+        self._validate_mainnet_strategy_scope()
+        self._validate_testnet_exec_strategy_scope()
         cmd: list[str] = [
             self.spec.venv_python,
             os.path.join(self._project_root, "scripts", "run_live_nautilus.py"),

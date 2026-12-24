@@ -58,6 +58,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import threading
 import time
@@ -67,11 +68,36 @@ from collections import deque
 from typing import Any, Callable, Optional
 
 from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.indicators.depth.book_view import (
+    BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE,
+)
 
 logger = logging.getLogger(__name__)
 
-DIFF_STREAM_URL_TEMPLATE = "wss://fstream.binance.com/ws/{symbol}@depth@100ms"
-SNAPSHOT_URL_TEMPLATE = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol_upper}&limit=1000"
+PUBLIC_WS_BASE = "wss://fstream.binance.com/public"
+MARKET_WS_BASE = "wss://fstream.binance.com/market"
+# Binance USD-M splits high-frequency public streams (/public: depth) from
+# regular market streams (/market: markPrice/aggTrade/forceOrder). An unrouted
+# or /public markPrice request silently delivers no markPriceUpdate frames.
+DIFF_STREAM_URL_TEMPLATE = (
+    PUBLIC_WS_BASE + "/stream?streams={symbol}@depth@100ms"
+)
+SNAPSHOT_URL_TEMPLATE = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol_upper}&limit={limit}"
+SEED_LEVELS_PER_SIDE = 1000
+# Legacy bounded depth for callers that explicitly opt into a top-of-book cap
+# (intrabar paper/testnet live runs). Bar_close live Layering keeps the
+# unbounded ba7f557e book: max_levels_per_side=None means no pruning.
+MAX_BOOK_LEVELS_PER_SIDE = 1000
+
+
+def depth_stream_url(symbol: str, base: str | None = None) -> str:
+    resolved = (base or PUBLIC_WS_BASE).rstrip("/")
+    return f"{resolved}/stream?streams={symbol.lower()}@depth@100ms"
+
+
+def mark_price_stream_url(symbol: str, base: str | None = None) -> str:
+    resolved = (base or MARKET_WS_BASE).rstrip("/")
+    return f"{resolved}/stream?streams={symbol.lower()}@markPrice@1s"
 
 # Wall-clock I/O-scheduling constants ONLY (connection retry backoff /
 # pre-sync buffer diagnostics) — never used to timestamp a `RawL2Snapshot`
@@ -123,14 +149,54 @@ class LiveL2BookReconstructor:
     """Pure, network-free order-book state machine — Binance Futures L2 sync
     procedure. Zero wall-clock reads: every emitted `RawL2Snapshot.ts_event`/
     `ts_init` comes from the caller-supplied `ts_ms` (the diff message's own
-    embedded exchange timestamp)."""
+    embedded exchange timestamp).
 
-    def __init__(self, instrument_id: Any) -> None:
+    When ``max_levels_per_side`` is an int, live book retention is bounded to
+    the top ``max_levels_per_side`` prices per side (highest bids / lowest
+    asks).  ``None`` (the default, used by bar_close live Layering) means no
+    bound, preserving ba7f557e behaviour for the whole session.
+    """
+
+    def __init__(
+        self, instrument_id: Any, *,
+        max_levels_per_side: int | None = None,
+        price_band_per_side_usd: float | None = None,
+    ) -> None:
+        if max_levels_per_side is not None and (
+            type(max_levels_per_side) is not int
+            or isinstance(max_levels_per_side, bool)
+            or max_levels_per_side <= 0
+        ):
+            raise ValueError("max_levels_per_side must be a positive integer or None")
+        if price_band_per_side_usd is not None:
+            try:
+                band = float(price_band_per_side_usd)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "price_band_per_side_usd must be a positive finite number or None"
+                ) from exc
+            if isinstance(price_band_per_side_usd, bool) or not (
+                math.isfinite(band) and band > 0.0
+            ):
+                raise ValueError(
+                    "price_band_per_side_usd must be a positive finite number or None"
+                )
+            price_band_per_side_usd = band
         self._instrument_id = instrument_id
+        self._max_levels_per_side = max_levels_per_side
+        self._price_band_per_side_usd = price_band_per_side_usd
         self._has_emitted = False
         self._pending_reseed = False
         self._bids: dict[float, float] = {}
         self._asks: dict[float, float] = {}
+        # Per-side extreme touch anchors since the last seed.  Pruning must
+        # never tighten on the side the price is leaving: when price rises,
+        # the bid anchor stays at the lowest bid touch seen (so lower bids
+        # needed on a return stay), and when price falls, the ask anchor stays
+        # at the highest ask touch seen.  Anchors move only toward new price
+        # extremes (expanding the retained band), never back inward.
+        self._bid_anchor: Optional[float] = None
+        self._ask_anchor: Optional[float] = None
         self._synced = False
         self._last_update_id = -1
         self._prev_u: Optional[int] = None
@@ -141,6 +207,88 @@ class LiveL2BookReconstructor:
         # buffering/REST-refetch branch instead of silently chaining
         # `gap=False` over a book that is still corrupted.
         self._desynced = False
+        self._seed_bid_levels = 0
+        self._seed_ask_levels = 0
+        self._pruned_ever = False
+
+    def _prune_book(self) -> None:
+        band = self._price_band_per_side_usd
+        if band is not None:
+            # Price-band retention anchored to the per-side extreme touch
+            # since the seed (never to the current touch alone): keeping the
+            # extreme anchor ensures a normal move never discards levels on
+            # the side the price is leaving that it may need when it returns.
+            # A high safety cap trims only pathological growth.
+            if self._bids:
+                best_bid = max(self._bids)
+                if self._bid_anchor is None or best_bid < self._bid_anchor:
+                    self._bid_anchor = best_bid
+                cutoff_bid = self._bid_anchor - band
+                if min(self._bids) < cutoff_bid:
+                    self._bids = {
+                        price: qty for price, qty in self._bids.items()
+                        if price >= cutoff_bid
+                    }
+                    self._pruned_ever = True
+                if len(self._bids) > BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE:
+                    keep = sorted(self._bids, reverse=True)[
+                        :BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE
+                    ]
+                    self._bids = {price: self._bids[price] for price in keep}
+                    self._pruned_ever = True
+            if self._asks:
+                best_ask = min(self._asks)
+                if self._ask_anchor is None or best_ask > self._ask_anchor:
+                    self._ask_anchor = best_ask
+                cutoff_ask = self._ask_anchor + band
+                if max(self._asks) > cutoff_ask:
+                    self._asks = {
+                        price: qty for price, qty in self._asks.items()
+                        if price <= cutoff_ask
+                    }
+                    self._pruned_ever = True
+                if len(self._asks) > BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE:
+                    keep = sorted(self._asks)[
+                        :BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE
+                    ]
+                    self._asks = {price: self._asks[price] for price in keep}
+                    self._pruned_ever = True
+            return
+        limit = self._max_levels_per_side
+        if limit is None:
+            return
+        if len(self._bids) > limit:
+            keep = sorted(self._bids, reverse=True)[:limit]
+            self._bids = {price: self._bids[price] for price in keep}
+            self._pruned_ever = True
+        if len(self._asks) > limit:
+            keep = sorted(self._asks)[:limit]
+            self._asks = {price: self._asks[price] for price in keep}
+            self._pruned_ever = True
+
+    def book_stats(self) -> dict[str, Any]:
+        """Expose stored depth and seed coverage for the live status."""
+        if self._price_band_per_side_usd is not None:
+            storage_mode = "bucketed_price_band"
+        elif self._max_levels_per_side is None:
+            storage_mode = "unbounded"
+        else:
+            storage_mode = "raw_level_limit"
+        return {
+            "max_levels_per_side": self._max_levels_per_side,
+            "price_band_per_side_usd": self._price_band_per_side_usd,
+            "storage_mode": storage_mode,
+            "seed_limit_per_side": SEED_LEVELS_PER_SIDE,
+            "seed_bid_levels": self._seed_bid_levels,
+            "seed_ask_levels": self._seed_ask_levels,
+            "seed_may_be_truncated": (
+                self._seed_bid_levels >= SEED_LEVELS_PER_SIDE
+                or self._seed_ask_levels >= SEED_LEVELS_PER_SIDE
+            ),
+            "stored_bid_levels": len(self._bids),
+            "stored_ask_levels": len(self._asks),
+            "pruned_ever": self._pruned_ever,
+        }
 
     @property
     def synced(self) -> bool:
@@ -153,10 +301,15 @@ class LiveL2BookReconstructor:
         diffs from a dropped connection can never be trusted to bridge)."""
         self._bids = {}
         self._asks = {}
+        self._bid_anchor = None
+        self._ask_anchor = None
         self._synced = False
         self._last_update_id = -1
         self._prev_u = None
         self._desynced = False
+        self._seed_bid_levels = 0
+        self._seed_ask_levels = 0
+        self._pruned_ever = False
 
     def apply_snapshot(self, last_update_id: int, bids: dict[float, float], asks: dict[float, float]) -> None:
         """Seed the local book from a REST snapshot. Must be called before
@@ -167,6 +320,11 @@ class LiveL2BookReconstructor:
         self._pending_reseed = self._has_emitted
         self._bids = {float(p): float(q) for p, q in bids.items() if float(q) > 0}
         self._asks = {float(p): float(q) for p, q in asks.items() if float(q) > 0}
+        self._bid_anchor = None
+        self._ask_anchor = None
+        self._seed_bid_levels = len(self._bids)
+        self._seed_ask_levels = len(self._asks)
+        self._prune_book()
         self._last_update_id = int(last_update_id)
         self._synced = True
         self._desynced = False
@@ -229,6 +387,7 @@ class LiveL2BookReconstructor:
                 self._asks.pop(price, None)
             else:
                 self._asks[price] = qty
+        self._prune_book()
         self._prev_u = final_update_id
 
         if self._desynced:
@@ -286,6 +445,8 @@ def _parse_diff_message(raw: Any) -> Optional[dict]:
         data = json.loads(raw)
     except Exception:
         return None
+    if isinstance(data, dict) and "stream" in data and "data" in data:
+        data = data.get("data")
     if not isinstance(data, dict) or data.get("e") != "depthUpdate":
         return None
     try:
@@ -297,6 +458,26 @@ def _parse_diff_message(raw: Any) -> Optional[dict]:
             "bids": [(float(p), float(q)) for p, q in data.get("b", [])],
             "asks": [(float(p), float(q)) for p, q in data.get("a", [])],
         }
+    except Exception:
+        return None
+
+
+def _parse_mark_price_message(raw: Any) -> Optional[dict]:
+    """Parse one public markPrice@1s frame (raw or combined-stream envelope)."""
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(data, dict) and "stream" in data and "data" in data:
+        data = data.get("data")
+    if not isinstance(data, dict) or data.get("e") != "markPriceUpdate":
+        return None
+    try:
+        ts_ms = int(data.get("E", data.get("T", 0)))
+        price = float(data["p"])
+        if ts_ms <= 0 or not (price > 0.0 and price == price and price != float("inf")):
+            return None
+        return {"ts_ms": ts_ms, "price": price}
     except Exception:
         return None
 
@@ -318,11 +499,21 @@ class LiveL2FeedThread(threading.Thread):
         on_snapshot: Callable[[RawL2Snapshot], None],
         symbol: str = "btcusdt",
         testnet: bool = False,
+        on_status: Optional[Callable[[str, str], None]] = None,
+        public_ws_base: str | None = None,
+        market_ws_base: str | None = None,
+        max_levels_per_side: int | None = None,
+        price_band_per_side_usd: float | None = None,
     ) -> None:
         super().__init__(daemon=True, name="LiveL2Feed")
         self._instrument_id = instrument_id
         self._on_snapshot = on_snapshot
+        self._on_status = on_status
+        self._mark_price: float = 0.0
+        self._mark_price_ts_ms: int = -1
         self._symbol = symbol.lower()
+        self._public_ws_base = (public_ws_base or PUBLIC_WS_BASE).rstrip("/")
+        self._market_ws_base = (market_ws_base or MARKET_WS_BASE).rstrip("/")
         # Futures depth WS/REST are read-only public market data — same
         # rationale `_OIPollerThread` documents (G17) for always hitting
         # mainnet fapi regardless of the `--testnet` data lane: no account
@@ -330,18 +521,55 @@ class LiveL2FeedThread(threading.Thread):
         # testnet WS/REST depth endpoints are not reliably available.
         # `testnet` kept for call-site symmetry, intentionally unused here.
         self._testnet = testnet
-        self._reconstructor = LiveL2BookReconstructor(instrument_id)
+        self._reconstructor = LiveL2BookReconstructor(
+            instrument_id,
+            max_levels_per_side=max_levels_per_side,
+            price_band_per_side_usd=price_band_per_side_usd,
+        )
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.l2_feed")
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._tasks: set[asyncio.Task] = set()
         self._last_buffer_drop_warn_wall: float = 0.0
+
+    @property
+    def mark_price(self) -> float:
+        return float(self._mark_price)
+
+    def book_stats(self) -> dict[str, Any]:
+        return self._reconstructor.book_stats()
+
+    @property
+    def mark_price_ts_ms(self) -> int:
+        """Exchange event time (ms) of the latest markPriceUpdate, or -1."""
+        return int(self._mark_price_ts_ms)
+
+    def _notify_status(self, kind: str, detail: str = "") -> None:
+        callback = self._on_status
+        if callback is None:
+            return
+        try:
+            callback(kind, detail)
+        except Exception as exc:
+            self._log.warning("LiveL2FeedThread: on_status callback error: %s", exc)
+
+    def _apply_mark_price_message(self, parsed: dict) -> None:
+        ts_ms = int(parsed["ts_ms"])
+        if ts_ms < self._mark_price_ts_ms:
+            return
+        self._mark_price_ts_ms = ts_ms
+        self._mark_price = float(parsed["price"])
 
     def stop(self) -> None:
         self._stop_event.set()
         loop = self._loop
         if loop is not None and loop.is_running():
+            def _cancel_tasks() -> None:
+                for task in list(self._tasks):
+                    task.cancel()
+
             try:
-                loop.call_soon_threadsafe(loop.stop)
+                loop.call_soon_threadsafe(_cancel_tasks)
             except RuntimeError:
                 pass
 
@@ -369,6 +597,8 @@ class LiveL2FeedThread(threading.Thread):
                 pass
 
     async def _main(self) -> None:
+        if self._stop_event.is_set():
+            return
         try:
             import websockets
         except ImportError:
@@ -379,7 +609,35 @@ class LiveL2FeedThread(threading.Thread):
             )
             return
 
-        diff_url = DIFF_STREAM_URL_TEMPLATE.format(symbol=self._symbol)
+        depth_url = depth_stream_url(self._symbol, self._public_ws_base)
+        mark_url = mark_price_stream_url(self._symbol, self._market_ws_base)
+        # Two independent routed connections: depth (/public) and markPrice
+        # (/market). A stall or reconnect in one must not interrupt the other.
+        depth_task = asyncio.create_task(
+            self._depth_loop(websockets, depth_url), name="live-l2-depth",
+        )
+        mark_task = asyncio.create_task(
+            self._mark_loop(websockets, mark_url), name="live-l2-mark",
+        )
+        self._tasks = {depth_task, mark_task}
+        try:
+            done, _ = await asyncio.wait(
+                {depth_task, mark_task}, return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                if not task.cancelled():
+                    task.result()
+        except asyncio.CancelledError:
+            if not self._stop_event.is_set():
+                raise
+        finally:
+            for task in (depth_task, mark_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(depth_task, mark_task, return_exceptions=True)
+            self._tasks = set()
+
+    async def _depth_loop(self, websockets_module: Any, diff_url: str) -> None:
         reconnect_attempt = 0
         while not self._stop_event.is_set():
             # JD round2 fix W1: capture the session start so a disconnect
@@ -388,16 +646,14 @@ class LiveL2FeedThread(threading.Thread):
             # unrelated blips left behind.
             session_start = _monotonic_now()
             try:
-                await self._run_session(websockets, diff_url)
+                await self._run_session(websockets_module, diff_url)
                 # Clean return (stop requested, or the remote closed the
                 # session without raising) — not a failure, reset backoff.
                 reconnect_attempt = 0
             except Exception as exc:
+                self._notify_status("disconnected", f"{type(exc).__name__}: {exc}")
                 session_duration = _monotonic_now() - session_start
                 if session_duration >= RECONNECT_HEALTHY_SESSION_S:
-                    # The session ran long enough to count as healthy —
-                    # this blip is isolated, not a continuation of an
-                    # earlier reconnect storm. Back off from a low base.
                     reconnect_attempt = 0
                 reconnect_attempt += 1
                 delay = _backoff_delay_s(
@@ -410,16 +666,56 @@ class LiveL2FeedThread(threading.Thread):
                 self._reconstructor.reset()
                 if self._stop_event.is_set():
                     return
-                # Wall-clock retry backoff — I/O scheduling only, never the
-                # data path (see module docstring).
                 await asyncio.sleep(delay)
                 continue
+            if not self._stop_event.is_set():
+                self._notify_status("disconnected", "stream closed")
             self._reconstructor.reset()
             if self._stop_event.is_set():
                 return
-            # Clean disconnect (remote closed normally) — brief fixed pause,
-            # not a failure, so no exponential growth here.
             await asyncio.sleep(RECONNECT_DELAY_BASE_S)
+
+    async def _mark_loop(self, websockets_module: Any, mark_url: str) -> None:
+        reconnect_attempt = 0
+        loop = asyncio.get_running_loop()
+        while not self._stop_event.is_set():
+            session_start = loop.time()
+            try:
+                await self._run_mark_session(websockets_module, mark_url)
+                reconnect_attempt = 0
+            except Exception as exc:
+                session_duration = loop.time() - session_start
+                if session_duration >= RECONNECT_HEALTHY_SESSION_S:
+                    reconnect_attempt = 0
+                reconnect_attempt += 1
+                delay = _backoff_delay_s(
+                    reconnect_attempt - 1, RECONNECT_DELAY_BASE_S, RECONNECT_DELAY_MAX_S,
+                )
+                self._log.warning(
+                    "LiveL2FeedThread markPrice session error (%s) — reconnecting in %.1fs (attempt %d)",
+                    exc, delay, reconnect_attempt,
+                )
+                if self._stop_event.is_set():
+                    return
+                await asyncio.sleep(delay)
+                continue
+            if not self._stop_event.is_set():
+                self._log.warning("LiveL2FeedThread markPrice stream closed — reconnecting")
+            if self._stop_event.is_set():
+                return
+            await asyncio.sleep(RECONNECT_DELAY_BASE_S)
+
+    async def _run_mark_session(self, websockets_module: Any, mark_url: str) -> None:
+        async with websockets_module.connect(
+            mark_url, ping_interval=20, ping_timeout=20,
+        ) as ws:
+            self._log.info("LiveL2FeedThread markPrice connected: %s", mark_url)
+            async for raw in ws:
+                if self._stop_event.is_set():
+                    return
+                mark = _parse_mark_price_message(raw)
+                if mark is not None:
+                    self._apply_mark_price_message(mark)
 
     async def _run_session(self, websockets_module: Any, diff_url: str) -> None:
         # JD round1 fix #6: bounded pre-sync buffer — deque(maxlen=...)
@@ -437,11 +733,15 @@ class LiveL2FeedThread(threading.Thread):
         no_data_emitted_for_episode = False
         async with websockets_module.connect(diff_url, ping_interval=20, ping_timeout=20) as ws:
             self._log.info("LiveL2FeedThread connected: %s", diff_url)
+            self._notify_status("connected", "")
             async for raw in ws:
                 if self._stop_event.is_set():
                     return
                 msg = _parse_diff_message(raw)
                 if msg is None:
+                    mark = _parse_mark_price_message(raw)
+                    if mark is not None:
+                        self._apply_mark_price_message(mark)
                     continue
 
                 if not self._reconstructor.synced:
@@ -597,7 +897,9 @@ class LiveL2FeedThread(threading.Thread):
             self._log.warning("LiveL2FeedThread: on_snapshot callback error: %s", exc)
 
     async def _fetch_snapshot(self) -> Optional[tuple]:
-        url = SNAPSHOT_URL_TEMPLATE.format(symbol_upper=self._symbol.upper())
+        url = SNAPSHOT_URL_TEMPLATE.format(
+            symbol_upper=self._symbol.upper(), limit=SEED_LEVELS_PER_SIDE,
+        )
         loop = asyncio.get_running_loop()
 
         def _do_fetch() -> dict:
@@ -608,6 +910,7 @@ class LiveL2FeedThread(threading.Thread):
             data = await loop.run_in_executor(None, _do_fetch)
         except (urllib.error.URLError, Exception) as exc:
             self._log.warning("LiveL2FeedThread: REST depth snapshot fetch failed: %s", exc)
+            self._notify_status("rest_failure", f"{type(exc).__name__}: {exc}")
             return None
         try:
             last_update_id = int(data["lastUpdateId"])
@@ -615,5 +918,6 @@ class LiveL2FeedThread(threading.Thread):
             asks = {float(p): float(q) for p, q in data.get("asks", [])}
         except Exception as exc:
             self._log.warning("LiveL2FeedThread: malformed REST depth snapshot payload: %s", exc)
+            self._notify_status("rest_failure", f"malformed snapshot: {type(exc).__name__}")
             return None
         return last_update_id, bids, asks

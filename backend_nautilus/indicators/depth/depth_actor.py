@@ -27,7 +27,7 @@ from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import DataType
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.data.depth_data import BucketedDepthSnapshot
+from backend_nautilus.data.depth_data import BucketedDepthSnapshot, record_depth_publication
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -194,6 +194,14 @@ class DepthSnapshotActor(Actor):
         # needed for locally-fed backtest data (only for live data clients).
         self.subscribe_data(DataType(BucketedDepthSnapshot), instrument_id=self._instrument_id)
 
+    def book_history_window_seconds(self) -> float:
+        """DOM aggregate is stateless per snapshot."""
+        return 0.0
+
+    def reset_book_history(self) -> None:
+        """Stateless; reset publish throttle so the release snapshot is read."""
+        self._last_publish_s = float("-inf")
+
     # ------------------------------------------------------------------
     # Data handler
     # ------------------------------------------------------------------
@@ -220,6 +228,7 @@ class DepthSnapshotActor(Actor):
 
         for key in _UNRECOVERABLE_KEYS:
             self._registry.set(key, None)
+        record_depth_publication(self._registry, "DepthSnapshotActor")
 
         if not self._warned:
             logger.warning(_COVERAGE_WARNING)

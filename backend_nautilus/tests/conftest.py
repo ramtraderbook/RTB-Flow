@@ -34,6 +34,10 @@ def pytest_configure(config):
         "markers",
         "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     )
+    config.addinivalue_line(
+        "markers",
+        "allows_protection_fault: test deliberately injects a protection fault",
+    )
 
 
 @pytest.fixture(scope="session", autouse=True)

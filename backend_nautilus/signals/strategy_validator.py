@@ -146,6 +146,21 @@ def validate_intrabar_comparison_support(strategy: object) -> None:
             )
 
 
+def validate_execution_evaluation_support(strategy: object) -> None:
+    """Reject limit_fok/limit_ioc entries outside intrabar evaluation modes."""
+    execution = getattr(strategy, "execution", None)
+    if not getattr(execution, "uses_limit_tif_entry", False):
+        return
+    evaluation = getattr(strategy, "evaluation", None)
+    mode = getattr(evaluation, "mode", "bar_close")
+    if mode not in ("interval", "on_change"):
+        name = getattr(strategy, "name", "?")
+        raise StrategyValidationError(
+            f"Strategy '{name}': execution.entry_order={execution.entry_order} requires "
+            f"evaluation.mode=interval or on_change (got {mode})"
+        )
+
+
 def validate_raw_intrabar_comparison_support(
     raw_data: object, *, name: str | None = None
 ) -> None:
@@ -484,6 +499,7 @@ def validate_and_normalize_strategy(
             )
 
     validate_intrabar_comparison_support(strategy)
+    validate_execution_evaluation_support(strategy)
 
     # ── FIX 5: module NAME validity (typo guard) on every condition ───────────
     # A condition on an unknown/typo'd module NAME (not one of general/orderflow/

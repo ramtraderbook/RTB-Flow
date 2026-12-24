@@ -473,6 +473,19 @@ maker fill rates, partial sizes, paired-quote parity or PnL. Use fresh maker
 Replay (`cross`, compare `touch`) and inspect individual testnet fills before
 relying on a fill-rate or transaction-cost claim.
 
+For `evaluation.mode: interval` / `on_change` paper runs the Sandbox book is fed
+by the **real quote stream only**: `trade_execution=False`, and the sandbox
+execution client drops `TradeTick` events before they reach the simulated
+venue. Trades still drive the strategy, but they cannot advance the L1
+stale-guard clock and make real quotes be skipped as stale. A live intrabar
+entry is submitted at the decision trade when the real quote book is not older
+than that trade (and not more than 1 s ahead in exchange time), and otherwise
+waits for the next fresh quote/trade event; it is never submitted from a stale
+burst. Bar-close paper keeps its existing trade-fed venue configuration
+unchanged. A live killed FOK may log `Cannot cancel an order with INITIALIZED`
+while OrderAccepted is still queued; it ends canceled with no position, fee,
+cooldown or daily count.
+
 **API exposure requirement (paper and testnet):** if `BACKEND_HOST` is not a
 loopback host, configure a non-empty `RTB_LIVE_API_TOKEN` before starting the
 backend. The startup warning is advisory only; the token protects the mutating
@@ -848,6 +861,36 @@ local con env vars del operador (ningún endpoint HTTP arma mainnet), y armar el
 además de todos los defaults invertidos, evidencia sostenida de testnet más un enable manual
 multi-paso. Ver el runbook secuencial abajo.
 
+**Intrabar event strategies — available today in backtest and paper; real
+testnet and mainnet closed (T5k/S17):** `evaluation.mode: interval` and
+`on_change` (including `limit_fok`/`limit_ioc`) run in Replay Nautilus and in
+paper with the same strategy code; paper (and simulated `--testnet`, which uses
+testnet market data with Sandbox/SimulatedExchange fills; API `mode=testnet`
+appends only `--testnet`) always enables native bracket exits for those modes
+and the runner logs it. Real order submission on testnet (`--testnet-exec`,
+every argparse abbreviation and supervisor path) rejects `interval`/`on_change`
+and `limit_fok`/`limit_ioc` with exit 2 before any network or node work until
+the pending protection work (T8) is verified: "intrabar execution on testnet is
+closed until the pending protection work (T8) is verified; use paper."
+`bar_close` on `--testnet-exec` is unchanged. Protection faults are visible in
+the snapshot/API (bounded `owner.faults`, per-session count and last fault under
+`protection_faults`/`protection_fault_count`/`protection_fault_last`, one
+CRITICAL per position). They subscribe to the real quote stream;
+stops/targets never fill from a price preceding entry and FOK/IOC never wait for
+a paired quote. Intrabar paper feeds the Sandbox book from the real quote stream
+only (trades still drive the strategy but do not advance the simulated book
+clock); the strategy submits at the decision trade when that book is not older
+than the decision, never from a stale burst. After a TP1 partial the live stop
+is resized to the confirmed remainder for all intrabar entry types. Mainnet
+(`--real`/`--mainnet-exec`) also rejects `interval`/
+`on_change` and `limit_fok`/`limit_ioc` with exit 2 before any network or node
+work (CLI, API and supervisor) and remains blocked/gated. Testnet restart with a persisted open position
+still refuses to arm (fail-closed reconciliation); paper Sandbox boots flat.
+Session snapshots/API listings include `evaluation_mode`,
+`evaluation_interval_seconds`, `entry_order`, `entries_killed`, and per-entry
+records/logs include decision/submit/fill times and prices for Replay
+comparison. `bar_close` live behavior/subscriptions are unchanged.
+
 **Maker on mainnet:** `execution.entry_order: limit` uses Binance `GTX`
 through the same five gates. Nothing in the YAML enables real orders;
 `MAINNET_EXEC_DRY_RUN` still defaults to true. Default B remains in force:
@@ -940,13 +983,16 @@ before being made the backtest default:
 | 4 | **Fill-price fidelity vs TESTNET** | On testnet (real matching engine, not the paper Sandbox), replay intrabar SL/TP fill prices are within tolerance of the real testnet fills over a meaningful sample. Paper (Sandbox) proves structure; **testnet proves price** |
 | 5 | Sample size | ≥ N intrabar SL/TP exits across ≥ M sessions |
 
-**IMPORTANT — LIVE is NOT flipped:** the flip above covers **BACKTEST only**.
-`YAMLSignalStrategy` initializes `_native_bracket_exits=False` in live mode,
-regardless of `BacktestConfig.native_bracket_exits`. `--native-brackets` is
-an opt-in only for paper/testnet. Default B remains the bar-close model for SL
-and other exits; maker paper/testnet may opt into a resting post-only TP
-without changing the SL model. See `docs/NAUTILUS_STATUS.md` for the default-flip
-criteria.
+**IMPORTANT — LIVE default is NOT flipped:** the flip above covers **BACKTEST
+default only**. `YAMLSignalStrategy` initializes `_native_bracket_exits=False`
+in live mode, regardless of `BacktestConfig.native_bracket_exits`; `--native-brackets`
+is the paper/testnet opt-in for bar-close strategies. Exception: intrabar
+`evaluation.mode: interval`/`on_change` strategies always use native brackets in
+paper/testnet (automatic, logged) because there is no bar-close exit alternative
+inside the bar; mainnet rejects those modes. Default B remains the bar-close
+model for SL and other exits; maker paper/testnet may opt into a resting
+post-only TP without changing the SL model. See `docs/NAUTILUS_STATUS.md` for
+the default-flip criteria.
 Historical backtest baselines shifted when the backtest flip landed; any
 finalist promoted BEFORE the flip must be re-baselined under the new exit model
 before its PnL is trusted again. Any strategy validated under bracket mode
@@ -1009,3 +1055,18 @@ verify-report), `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep" a
 | `openspec/specs/execution/spec.md` | Native Nautilus execution requirements |
 | `openspec/specs/fidelity/spec.md` | Determinism and wall-clock gate requirements |
 | `CLAUDE.md` — Fidelity section | The inviolable fidelity rule and its anti-patterns |
+
+
+## Paper live depth (T5/S7) is not promotion evidence
+
+For paper `interval`/`on_change` strategies, `--allow-screening-depth-live`
+extends to all twelve Module 3.2 depth actors, fed from the session public book
+(raw 100 ms + recorder-identical 1 s `$100` bucketed snapshots with mark price).
+The flag is an operator acknowledgment only: depth remains SCREENING-only and
+non-promotable, testnet/mainnet reject the eleven non-Layering actors even with
+the flag (existing Layering behavior outside paper unchanged), and gaps,
+reseed, disconnect/stale/REST failure and lag hold/clear keys and block entries
+until a valid book (`depth_feed` in snapshot/API). Paper results driven by
+depth still require a fresh Replay Nautilus and the normal promotion ladder;
+this feed does not provide VALIDATED evidence, live/replay parity proof or
+mainnet readiness.

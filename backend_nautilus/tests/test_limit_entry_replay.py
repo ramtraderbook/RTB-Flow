@@ -814,3 +814,21 @@ def test_limit_entry_market_golden():
     assert r.rows[0]['status'] == 'CLOSED'
     assert 'limit_entry' not in r.metrics
     assert sha256(_bytes(r)).hexdigest() == '4d77267f25fb3588d51d3c57c5af0563a129f040cbe671f0f44fa3dbc44d04a4'
+
+
+def test_bar_close_market_post_only_tp_grows_with_entry_slices():
+    """JD-B3-001: base bar_close behaviour grows post-only TP on slice fills."""
+    tape = [
+        (0, 50_000., .004), (1, 50_000., 1.), (2, 50_000., 1.),
+        (3, 50_000., 1.), (4, 51_010., 1.), (5, 51_010., 1.),
+        (6, 50_000., 1.),
+    ]
+    result = _run(
+        tape, market=True, tp_post_only=True, brackets=False,
+        legacy_exit=5, cli_eof=True,
+    )
+    assert result.protection_accepted == [('RTB-LEG:take_profit_1', .004)]
+    assert result.protection_updates == [(0, 'RTB-LEG:take_profit_1', .010)]
+    assert result.orders['take_profit_1'][0][1] == .010
+    assert result.rows[0]['exit_reason'] == 'take_profit_1'
+    assert result.net == 0.

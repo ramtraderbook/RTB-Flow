@@ -79,8 +79,30 @@ class LimitEntryStats:
     timeout_overflow_rejected: int = 0  # Candidate rejected before order creation.
 
 
+@dataclass
+class LimitTifEntryStats:
+    """Taker LIMIT FOK/IOC entry outcomes (killed only when unfilled)."""
+
+    submitted: int = 0
+    filled: int = 0
+    killed: int = 0
+
+
 def passive_price(reference: float, bps: float, tick: Decimal, *, buy: bool) -> Decimal:
     offset = Decimal(str(bps)) / 10_000
     factor = 1 - offset if buy else 1 + offset
+    rounding = ROUND_FLOOR if buy else ROUND_CEILING
+    return (Decimal(str(reference)) * factor / tick).to_integral_value(rounding=rounding) * tick
+
+
+def worst_entry_price(reference: float, bps: float, tick: Decimal, *, buy: bool) -> Decimal:
+    """Worst acceptable taker LIMIT price, tick-rounded never worse than declared.
+
+    LONG buys move adversely up (1 + bps) and round DOWN; SHORT sells move
+    adversely down (1 - bps) and round UP. A buyer therefore never pays more
+    than the declared worst and a seller never receives less.
+    """
+    offset = Decimal(str(bps)) / 10_000
+    factor = 1 + offset if buy else 1 - offset
     rounding = ROUND_FLOOR if buy else ROUND_CEILING
     return (Decimal(str(reference)) * factor / tick).to_integral_value(rounding=rounding) * tick
