@@ -426,3 +426,490 @@ class Inputs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HistoryFormulas(unittest.TestCase):
+    def test_forecast_formula_mean_of_ridge_and_trees(self):
+        import ms_history as hist
+
+        pred = {"base_dom|8|ridge": 0.5}
+        for s, value in enumerate((0.1, 0.2, 0.3, 0.4, 0.5)):
+            pred[f"base_dom|8|gbm{s}"] = value
+        vol = 0.02
+        expected = ((0.5 + 0.3) / 2) * vol * np.sqrt(8) * 100
+        self.assertAlmostEqual(hist.forecast_percent(pred, vol, 8), round(expected, 4))
+        self.assertIsNone(hist.forecast_percent(pred, float("nan"), 8))
+        forecasts = hist.forecasts_from_predrow(pred, vol)
+        self.assertEqual(set(forecasts), {"8h", "24h", "72h"})
+        self.assertAlmostEqual(forecasts["8h"], round(expected, 4))
+        self.assertIsNone(forecasts["24h"])
+
+    def test_hourly_volatility_matches_reference_rolling_720(self):
+        import ms_history as hist
+
+        g = np.random.default_rng(2)
+        pc = 40000 * np.exp(np.cumsum(g.normal(0, 0.003, 900)))
+        got = hist.hourly_volatility(pc)
+        want = (pd.Series(np.log(pc)).diff().rolling(720, min_periods=600).std().to_numpy())
+        self.assertTrue(np.isnan(got[:600]).all())
+        np.testing.assert_allclose(got[600:], want[600:], rtol=0, atol=1e-15)
+
+    def test_compact_inputs_by_hand(self):
+        import ms_history as hist
+
+        n = 40
+        g = np.random.default_rng(5)
+        T = g.gamma(2.0, 10.0, (n, 8))
+        z = {
+            "pc": np.linspace(100.0, 139.0, n),
+            "T": T,
+            "M": np.stack([np.full(n, 90000.0), np.full(n, 1.5), np.full(n, 1.8)], axis=1),
+            "F": np.zeros(n),
+            "lev": np.array([[10.0, 11.0, 100.0, 0.0, 0.0],
+                             [20.0, 21.0, 110.0, 0.0, 0.0]]),
+        }
+        z["F"][8] = -2.5
+        dom = pd.DataFrame({
+            "b1": np.full(n, 300.0), "a1": np.full(n, 100.0),
+            "b2": np.full(n, 400.0), "a2": np.full(n, 600.0),
+        })
+        i = 25
+        out = hist.compact_inputs(z, dom, i, price=z["pc"][i])
+        row = T[i]
+        self.assertAlmostEqual(
+            out["large_trade_delta_btc"],
+            round((row[2] + row[3]) - (row[6] + row[7]), 6))
+        self.assertAlmostEqual(out["small_trade_delta_btc"], round(row[0] - row[4], 6))
+        window = T[i - 23:i + 1]
+        buys, sells = window[:, :4].sum(), window[:, 4:].sum()
+        self.assertAlmostEqual(
+            out["delta_ratio_24h"], round((buys - sells) / (buys + sells + 1e-9), 6))
+        self.assertAlmostEqual(out["dom_imbalance_1pct"], round((300 - 100) / 400, 6))
+        self.assertAlmostEqual(out["dom_imbalance_2pct"], round((400 - 600) / 1000, 6))
+        self.assertAlmostEqual(out["open_interest"], 90000.0)
+        self.assertAlmostEqual(out["top_trader_ratio"], 1.5)
+        self.assertAlmostEqual(out["global_ratio"], 1.8)
+        self.assertAlmostEqual(out["funding_bps"], 0.0)
+        # i=25 -> day 1, prior day row 0 VPOC 100.0
+        self.assertAlmostEqual(out["prior_day_vpoc"], 100.0)
+        self.assertAlmostEqual(
+            out["prior_day_vpoc_distance_pct"],
+            round((z["pc"][i] - 100.0) / 100.0 * 100, 4))
+        z["F"][25] = -2.5
+        out2 = hist.compact_inputs(z, dom, i, price=z["pc"][i])
+        self.assertAlmostEqual(out2["funding_bps"], -2.5)
+
+
+def _synthetic_history_ctx(n: int = 3000, seed: int = 1):
+    import ms_history as hist
+
+    Q, pc, t = synthetic_predictions(n, seed=seed)
+    z, dom = synthetic_inputs(n, seed=seed)
+    z["pc"] = pc
+    z["hi"] = pc * 1.001
+    z["lo"] = pc * 0.999
+    built = core.build_features(z, dom)
+    t = built.t
+    Q = Q.reindex(t)
+    state = core.run_rules(Q, z["pc"], t, start="2020-01-01")
+    features = list(built.X.columns)
+    ridge = {h: (np.zeros(len(features)), 0.0) for h in core.HORIZONS}
+    months = {core.month_of(ts) for ts in t}
+    models = {m: {"month": m, "features": features, "ridge": ridge, "manifest": {"train_end": "x"}}
+              for m in months}
+    q = {
+        "trades_ok": np.ones(n, bool),
+        "depth_ok": np.ones(n, bool),
+        "klines_ok": np.ones(n, bool),
+    }
+    ctx = type("Ctx", (), {})()
+    ctx.t, ctx.z, ctx.dom, ctx.q, ctx.built, ctx.Q = t, z, dom, q, built, Q
+    ctx.state, ctx.models, ctx.vol = state, models, hist.hourly_volatility(z["pc"])
+    ctx.month_status = {m: "ok" for m in months}
+    ctx.generated_at = "2026-12-25T15:12:00Z"
+    ctx.end = n
+    return ctx
+
+
+class HistoryRecordTests(unittest.TestCase):
+    def test_record_schema_and_values_by_hand(self):
+        import ms_history as hist
+
+        ctx = _synthetic_history_ctx()
+        i = 2500
+        rec = hist.history_record(ctx, i, source="live")
+        required = {
+            "approved_for_trading", "hour_ts", "source", "generated_at", "score_status",
+            "reason", "score_percentile", "label", "price_close", "price_high", "price_low",
+            "forecasts", "contributions_ridge", "decision_ts", "execution_ts",
+            "decision_score_percentile",
+            "decision_status", "target_exposure", "previous_exposure", "rules",
+            "decision_model_month", "model_month", "inputs",
+        }
+        self.assertEqual(set(rec), required)
+        self.assertIs(rec["approved_for_trading"], False)
+        self.assertEqual(rec["source"], "live")
+        self.assertEqual(rec["hour_ts"], "2020-04-14T05:00:00Z")
+        self.assertEqual(rec["score_status"], "ok")
+        self.assertEqual(rec["reason"], [])
+        raw_pct = core.percentile_at(ctx.state.signal, ctx.t, i)
+        self.assertIsNotNone(raw_pct)
+        self.assertAlmostEqual(rec["score_percentile"], round(raw_pct, 4))
+        self.assertEqual(rec["label"], core.label(raw_pct))
+        self.assertAlmostEqual(rec["price_close"], round(float(ctx.z["pc"][i]), 4))
+        self.assertAlmostEqual(rec["price_high"], round(float(ctx.z["hi"][i]), 4))
+        self.assertAlmostEqual(rec["price_low"], round(float(ctx.z["lo"][i]), 4))
+        vol = ctx.vol[i]
+        pred = ctx.Q.iloc[i]
+        for h in (8, 24, 72):
+            ridge = float(pred[f"base_dom|{h}|ridge"])
+            trees = float(np.mean([pred[f"base_dom|{h}|gbm{s}"] for s in range(5)]))
+            expected = round((ridge + trees) / 2 * vol * np.sqrt(h) * 100, 4)
+            self.assertAlmostEqual(rec["forecasts"][f"{h}h"], expected)
+        month = core.month_of(ctx.t[i])
+        expected_contrib = core.contributions(
+            ctx.models[month], ctx.built.X.to_numpy()[i], ctx.Q, i)
+        self.assertEqual(rec["contributions_ridge"], expected_contrib)
+        pos = int(np.searchsorted(ctx.state.idx, i, side="right") - 1)
+        self.assertGreaterEqual(pos, 0)
+        d = int(ctx.state.idx[pos])
+        self.assertEqual(rec["decision_ts"], hist.iso(ctx.t[d]))
+        self.assertEqual(rec["execution_ts"],
+                         hist.iso(core.decision_times(ctx.t[d])["execution"]))
+        self.assertEqual(rec["decision_model_month"], core.month_of(ctx.t[d]))
+        self.assertEqual(rec["model_month"], month)
+        self.assertAlmostEqual(rec["target_exposure"], round(float(ctx.state.exposure[pos]), 6))
+        self.assertAlmostEqual(rec["previous_exposure"],
+                               round(float(ctx.state.exposure[pos - 1]), 6))
+        self.assertEqual(rec["decision_score_percentile"],
+                         round(float(ctx.state.pct[pos]) * 100, 4))
+        self.assertEqual(rec["decision_status"], "applied")
+        rules = ctx.state.rules[:, pos]
+        self.assertEqual(rec["rules"], {
+            "long": int((rules > 0).sum()), "short": int((rules < 0).sum()),
+            "flat": int((rules == 0).sum())})
+        inputs = rec["inputs"]
+        row = ctx.z["T"][i]
+        self.assertAlmostEqual(inputs["large_trade_delta_btc"],
+                               round(float((row[2] + row[3]) - (row[6] + row[7])), 6))
+        self.assertAlmostEqual(inputs["small_trade_delta_btc"], round(float(row[0] - row[4]), 6))
+        self.assertIsNotNone(inputs["prior_day_vpoc"])
+        self.assertIsNotNone(inputs["prior_day_vpoc_distance_pct"])
+
+    def test_unavailable_hour_is_recorded_with_reason_and_nulls(self):
+        import ms_history as hist
+
+        ctx = _synthetic_history_ctx()
+        i = 2500
+        ctx.q = {k: v.copy() for k, v in ctx.q.items()}
+        ctx.q["trades_ok"][i] = False
+        ctx.q["depth_ok"][i] = False
+        ctx.q["klines_ok"][i] = False
+        ctx.z["T"][i] = np.nan
+        ctx.z["ext"][i] = np.nan
+        ctx.dom.iloc[i] = np.nan
+        ctx.z["pc"][i] = np.nan
+        ctx.z["hi"][i] = np.nan
+        ctx.z["lo"][i] = np.nan
+        rec = hist.history_record(ctx, i, source="recalculated")
+        self.assertEqual(rec["score_status"], "not_available")
+        self.assertIn("last_hour_lacks_trades", rec["reason"])
+        self.assertIn("last_hour_lacks_klines", rec["reason"])
+        self.assertIn("last_hour_lacks_depth", rec["reason"])
+        self.assertIsNone(rec["score_percentile"])
+        self.assertIsNone(rec["label"])
+        self.assertIsNone(rec["contributions_ridge"])
+        self.assertEqual(rec["forecasts"], {"8h": None, "24h": None, "72h": None})
+        self.assertIsNone(rec["price_close"])
+        self.assertIsNone(rec["price_high"])
+        self.assertIsNone(rec["price_low"])
+        self.assertIsNone(rec["inputs"]["large_trade_delta_btc"])
+        self.assertIsNone(rec["inputs"]["dom_imbalance_1pct"])
+        self.assertEqual(rec["source"], "recalculated")
+
+    def test_missing_month_model_marks_unavailable(self):
+        import ms_history as hist
+
+        ctx = _synthetic_history_ctx()
+        i = 2500
+        month = core.month_of(ctx.t[i])
+        ctx.month_status[month] = "missing"
+        ctx.models.pop(month)
+        rec = hist.history_record(ctx, i, source="recalculated")
+        self.assertEqual(rec["score_status"], "not_available")
+        self.assertEqual(rec["reason"], ["model_not_available_for_month"])
+        self.assertIsNone(rec["score_percentile"])
+        self.assertIsNone(rec["forecasts"]["8h"])
+        self.assertIsNone(rec["contributions_ridge"])
+        # Price/inputs are real observed values and remain; nothing is invented for the model.
+        self.assertIsNotNone(rec["price_close"])
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(hist.month_model_status(Path(tmp), "2026-12", ["a"]), "missing")
+
+    def test_history_merge_atomic_dedupe_retention_and_live_protection(self):
+        import ms_history as hist
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model_history.jsonl"
+            r1 = {"hour_ts": "2026-12-25T12:00:00Z", "source": "recalculated",
+                  "score_status": "ok", "score_percentile": 10.0}
+            hist.merge_history(path, [r1])
+            hist.merge_history(path, [dict(r1, score_percentile=20.0)])
+            lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["score_percentile"], 20.0)
+            self.assertIs(lines[0]["approved_for_trading"], False)
+
+            live = {"hour_ts": "2026-12-25T13:00:00Z", "source": "live",
+                    "score_status": "ok", "score_percentile": 55.0}
+            hist.merge_history(path, [live])
+            before = path.read_bytes()
+            hist.merge_history(path, [dict(live, source="recalculated", score_percentile=99.0)])
+            self.assertEqual(path.read_bytes(), before)
+            hist.merge_history(path, [dict(live, source="live", score_percentile=56.0)])
+            lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+            live_row = [x for x in lines if x["hour_ts"] == live["hour_ts"]][0]
+            self.assertEqual(live_row["source"], "live")
+            self.assertEqual(live_row["score_percentile"], 56.0)
+
+            old = {"hour_ts": "2026-10-01T00:00:00Z", "source": "recalculated",
+                   "score_status": "ok", "score_percentile": 1.0}
+            hist.merge_history(path, [old])
+            lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+            self.assertNotIn("2026-10-01T00:00:00Z", [x["hour_ts"] for x in lines])
+
+            before = path.read_bytes()
+            with mock.patch("ms_core.os.replace", side_effect=OSError("boom")):
+                with self.assertRaises(OSError):
+                    hist.merge_history(path, [{"hour_ts": "2026-12-25T14:00:00Z",
+                                               "source": "recalculated",
+                                               "score_status": "ok"}])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
+                             ["model_history.jsonl"])
+
+    def test_backfill_bounds_targets_missing_and_causality(self):
+        import ms_history as hist
+
+        self.assertEqual(hist.DEFAULT_BACKFILL_HOURS, 168)
+        self.assertEqual(hist.MAX_BACKFILL_HOURS, 168)
+        self.assertEqual(hist.validate_backfill_hours(1), 1)
+        self.assertEqual(hist.validate_backfill_hours(168), 168)
+        for bad in (0, -1, 169, 1000):
+            with self.assertRaises(ValueError):
+                hist.validate_backfill_hours(bad)
+        self.assertEqual(hist.target_hour_indices(100, 24), list(range(76, 100)))
+        self.assertEqual(hist.target_hour_indices(10, 168), list(range(0, 10)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model_history.jsonl"
+            live_hour = hist.hour_ts_ms(99)
+            hist.merge_history(path, [{"hour_ts": hist.iso(pd.Timestamp(live_hour, unit="ms")),
+                                       "source": "live", "score_status": "ok",
+                                       "score_percentile": 80.0}])
+            missing = hist.missing_target_indices(path, 100, 10)
+            self.assertEqual(missing, list(range(90, 99)))
+
+        # Causal equality: the record of an hour computed from the full arrays equals
+        # the same hour computed from arrays truncated at that hour.
+        ctx = _synthetic_history_ctx()
+        i = 2500
+        full = hist.history_record(ctx, i, source="recalculated")
+        zc = {}
+        for key, value in ctx.z.items():
+            if key in ("lev", "wk"):
+                days = -(-(i + 1) // 24)
+                zc[key] = value[:days].copy()
+            else:
+                zc[key] = value[:i + 1].copy()
+        dom_c = ctx.dom.iloc[:i + 1].copy()
+        qc = {k: v[:i + 1].copy() for k, v in ctx.q.items()}
+        Qc = ctx.Q.iloc[:i + 1]
+        t = ctx.t[:i + 1]
+        built_c = core.build_features(zc, dom_c)
+        state_c = core.run_rules(Qc, zc["pc"], built_c.t, start="2020-01-01")
+        trunc = type("Ctx", (), {})()
+        trunc.t, trunc.z, trunc.dom, trunc.q, trunc.built, trunc.Q = (
+            built_c.t, zc, dom_c, qc, built_c, Qc)
+        trunc.state, trunc.models, trunc.vol = (
+            state_c, ctx.models, hist.hourly_volatility(zc["pc"]))
+        trunc.month_status = ctx.month_status
+        trunc.generated_at = ctx.generated_at
+        trunc.end = i + 1
+        short = hist.history_record(trunc, i, source="recalculated")
+        self.assertEqual(short, full)
+
+    def test_backfill_fills_missing_only_and_never_overwrites_live(self):
+        import ms_history as hist
+
+        ctx = _synthetic_history_ctx()
+        end = len(ctx.t)
+        now_ms = int((pd.Timestamp("2020-01-01", tz="UTC").value // 10**6)
+                     + end * HOUR + 12 * 60_000)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            live_ts = hist.iso(ctx.t[end - 1])
+            hist.merge_history(state / "model_history.jsonl", [
+                {"hour_ts": live_ts, "source": "live", "score_status": "ok",
+                 "score_percentile": 99.0}])
+            src = type("Sources", (), {})()
+            src.state = state
+            src.research = state
+            src.data_root = state
+            with mock.patch.object(hist, "build_backfill_context", return_value=ctx):
+                summary = hist.backfill(src, now_ms, hours=24)
+            self.assertEqual(summary["filled"], 23)
+            records = {r["hour_ts"]: r for r in hist.read_history(
+                state / "model_history.jsonl")}
+            self.assertEqual(records[live_ts]["score_percentile"], 99.0)
+            self.assertEqual(records[live_ts]["source"], "live")
+            self.assertEqual(len(records), 24)
+            self.assertTrue(all(r["source"] == "recalculated"
+                                for k, r in records.items() if k != live_ts))
+            self.assertTrue((state / "model_positions.jsonl").is_file())
+
+    def test_execution_price_from_local_klines_and_position_records(self):
+        import ms_history as hist
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            day_dir = tmp / "data_root" / "data" / "btcusdt" / "klines_1m"
+            day_dir.mkdir(parents=True)
+            exec_ms = int(pd.Timestamp("2026-12-25T12:05:00Z").timestamp() * 1000)
+            frame = pd.DataFrame({
+                "open_time": [exec_ms - 60_000, exec_ms],
+                "open": [120.0, 123.45],
+                "high": [121.0, 124.0], "low": [119.0, 122.0], "close": [120.5, 123.5],
+            })
+            frame.to_parquet(day_dir / "2026-12-25.parquet", index=False)
+            src = type("Sources", (), {})()
+            src.research = tmp / "research"
+            src.data_root = tmp / "data_root"
+            price = hist.execution_price_from_klines(src, exec_ms)
+            self.assertAlmostEqual(price, 123.45)
+            self.assertIsNone(hist.execution_price_from_klines(src, exec_ms + 60_000))
+
+            # Position record overrides history decisions and never marks trading approved.
+            ctx = _synthetic_history_ctx()
+            i = 2500
+            d = int(ctx.state.idx[int(np.searchsorted(ctx.state.idx, i, side="right") - 1)])
+            decision_ts = hist.iso(ctx.t[d])
+            history_map = {decision_ts: {
+                "decision_ts": decision_ts,
+                "execution_ts": hist.iso(core.decision_times(ctx.t[d])["execution"]),
+                "decision_score_percentile": 70.0,
+                "decision_status": "applied",
+                "target_exposure": 0.123456,
+                "previous_exposure": 0.02,
+                "rules": {"long": 2, "short": 0, "flat": 10},
+                "model_month": core.month_of(ctx.t[d]),
+            }}
+            recs = hist.positions_for_window(src, ctx, history_map, len(ctx.t), window_hours=168)
+            match = [r for r in recs if r["decision_ts"] == decision_ts][0]
+            self.assertIs(match["approved_for_trading"], False)
+            self.assertIs(match["virtual"], True)
+            self.assertEqual(match["decision_ts"], decision_ts)
+            self.assertEqual(match["execution_ts"], history_map[decision_ts]["execution_ts"])
+            self.assertAlmostEqual(match["exposure_before"], 0.02)
+            self.assertAlmostEqual(match["exposure_after"], 0.123456)
+            self.assertAlmostEqual(match["decision_score_percentile"], 70.0)
+            self.assertEqual(match["rules"], {"long": 2, "short": 0, "flat": 10})
+            self.assertIn("execution_price", match)
+            self.assertIsNotNone(match["execution_price"])
+            self.assertIn("funding_bps", match)
+
+
+class ExecutionPriceSources(unittest.TestCase):
+    def test_trade_tape_first_trade_at_or_after_minute5_equals_kline_open(self):
+        import ms_history as hist
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            exec_ms = int(pd.Timestamp("2026-12-25T12:05:00Z").timestamp() * 1000)
+            tape_dir = tmp / "data_root" / "data" / "btcusdt" / "aggTrades_tape" / "2026-12-25"
+            tape_dir.mkdir(parents=True)
+            trades = pd.DataFrame({
+                "agg_trade_id": [1, 2, 3, 4],
+                "timestamp": [exec_ms - 1000, exec_ms + 200, exec_ms + 5000, exec_ms + 9000],
+                "price": [120.0, 123.45, 123.6, 123.7],
+                "quantity": [1.0, 1.0, 1.0, 1.0],
+                "is_buyer_maker": [True, False, True, False],
+            })
+            trades.to_parquet(tape_dir / "seg-1-4.parquet", index=False)
+            day_dir = tmp / "data_root" / "data" / "btcusdt" / "klines_1m"
+            day_dir.mkdir(parents=True)
+            kline = pd.DataFrame({
+                "open_time": [exec_ms - 60_000, exec_ms, exec_ms + 60_000],
+                "open": [120.0, 123.45, 123.6],
+                "high": [121.0, 124.0, 124.0], "low": [119.0, 122.0, 123.0],
+                "close": [120.5, 123.5, 123.8],
+            })
+            kline.to_parquet(day_dir / "2026-12-25.parquet", index=False)
+            src = type("Sources", (), {})()
+            src.research = tmp / "research"
+            src.data_root = tmp / "data_root"
+            tape_price = hist.execution_price_from_local_trades(src, exec_ms)
+            kline_price = hist.execution_price_from_klines(src, exec_ms)
+            self.assertAlmostEqual(tape_price, 123.45)
+            self.assertAlmostEqual(tape_price, kline_price)
+            # local aggTrades fallback (no tape directory for that day)
+            agg_dir = tmp / "data_root" / "data" / "btcusdt" / "aggTrades"
+            agg_dir.mkdir(parents=True)
+            trades.assign(timestamp=trades.timestamp + 24 * HOUR).to_parquet(
+                agg_dir / "2026-12-26.parquet", index=False)
+            exec2 = exec_ms + 24 * HOUR
+            self.assertAlmostEqual(hist.execution_price_from_local_trades(src, exec2), 123.45)
+            self.assertIsNone(hist.execution_price_from_local_trades(src, exec2 + 60_000_000))
+
+    def test_positions_fill_pending_current_hour_from_tape(self):
+        import ms_history as hist
+
+        ctx = _synthetic_history_ctx()
+        end = len(ctx.t)
+        d = int(ctx.state.idx[-1])
+        dec_ts = ctx.t[d]
+        exec_ts = core.decision_times(dec_ts)["execution"]
+        exec_ms = int(pd.Timestamp(exec_ts).value // 1_000_000)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            day = exec_ts.strftime("%Y-%m-%d")
+            tape_dir = tmp / "data_root" / "data" / "btcusdt" / "aggTrades_tape" / day
+            tape_dir.mkdir(parents=True)
+            pd.DataFrame({
+                "agg_trade_id": [1, 2],
+                "timestamp": [exec_ms - 1000, exec_ms + 300],
+                "price": [42000.0, 43210.5],
+                "quantity": [1.0, 1.0],
+                "is_buyer_maker": [True, False],
+            }).to_parquet(tape_dir / "seg-1-2.parquet", index=False)
+            src = type("Sources", (), {})()
+            src.state = tmp
+            src.research = tmp / "research"
+            src.data_root = tmp / "data_root"
+            # make o5 unavailable for this row to force the tape source
+            ctx.z["o5"] = ctx.z["o5"].copy()
+            ctx.z["o5"][d + 1:] = np.nan
+            recs = hist.positions_for_window(src, ctx, {}, end, window_hours=168)
+            match = [r for r in recs if r["decision_ts"] == hist.iso(dec_ts)][0]
+            self.assertAlmostEqual(match["execution_price"], 43210.5)
+
+
+class PositionsFundingSource(unittest.TestCase):
+    def test_positions_mark_missing_funding_settlement_unknown(self):
+        import ms_history as hist
+
+        ctx = _synthetic_history_ctx()
+        end = len(ctx.t)
+        d = int(ctx.state.idx[-2])
+        d_next = int(ctx.state.idx[-1])
+        ctx.z = {k: v.copy() for k, v in ctx.z.items()}
+        ctx.z["F"][d + 2:d_next + 2] = np.nan
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            src = type("Sources", (), {})()
+            src.state = tmp
+            src.research = tmp / "research"
+            src.data_root = tmp / "data_root"
+            recs = hist.positions_for_window(src, ctx, {}, end, window_hours=168)
+            match = [r for r in recs if r["decision_ts"] == hist.iso(ctx.t[d])][0]
+            self.assertIsNone(match["funding_bps"])

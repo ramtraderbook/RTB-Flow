@@ -98,6 +98,44 @@ preflight (`OPTIONS`) follows the same rule.
   `data_quality.not_available_reasons`; a missing, unreadable or partially
   written file returns `missing`/`error` with null fields and never affects the
   hours or health endpoints. Only GET is allowed.
+- `GET /api/hourly-flow/model-history?hours=168` — read-only hourly history from
+  `<data-root>/results/multi_signal/live/model_history.jsonl`, `hours` 1..1440
+  (default 168, HTTP 422 outside). Always HTTP 200: `status` is `ok`, `stale`,
+  `not_available` or `error`, always with `approved_for_trading: false`,
+  `hours` (oldest first, at most `hours` records), `latest_hour_ts`,
+  `skipped_lines`, `truncated` and `reason`. An absent file returns
+  `status: "not_available"` with `reason: "history_file_absent"` and
+  `hours: []`; malformed JSON lines are skipped (counted in `skipped_lines`);
+  an existing file with no valid records is `error`; a latest record older than
+  2 h 30 min is `stale` with the historical records preserved. Each record is
+  the scorer's hourly schema (`hour_ts`, `source` `live`/`recalculated`,
+  `score_status`/`reason`, `score_percentile`, `label`, hour `price_close`/
+  `price_high`/`price_low`, `forecasts` `8h`/`24h`/`72h` percent,
+  `contributions_ridge`, decision fields, compact `inputs`); numeric values are
+  JSON numbers or `null`, and `approved_for_trading` is forced `false` even if
+  the file said otherwise. Reads are bounded by bytes/lines (tail of the file
+  if over the limit).
+- `GET /api/hourly-flow/model-trades` — read-only virtual trades derived from
+  `<data-root>/results/multi_signal/live/model_positions.jsonl` (current mark
+  price from the latest `model_history.jsonl` record). Always HTTP 200 with
+  `virtual: true`, `approved_for_trading: false`, `status`, `current_price`,
+  `current_price_hour_ts`, `latest_decision_ts`, `decisions`, `skipped_lines`,
+  `truncated`, `reason`, `open` and `closed`. Absent file returns
+  `status: "not_available"` with empty lists; corrupt lines are skipped; all
+  corrupt returns `error`; stale follows the same 2 h 30 min threshold from the
+  latest history hour (or latest decision if no history file). Trades group
+  consecutive same-sign exposure into `long`/`short` virtual trades with entry,
+  average entry, additions, close, 6.5 bps cost per unit exposure traded and
+  known `funding_bps`; open trades report `unrealized_percent_of_capital` and
+  closed trades `result_percent_of_capital`. Missing execution prices never
+  drop an interval: the previous exposure keeps being valued from its last
+  known price to the next known price (or the current price), the trade sets
+  `pending_execution_price: true`, unpriced entries/additions set
+  `entry_provisional`/`average_entry_provisional`/addition `provisional` instead
+  of reusing the old average silently, and missing funding sets
+  `funding_complete: false`. If no price at all is available the percent
+  fields are `null` with a `reason` (`no_price_available`, `no_current_price`,
+  `no_price_after_pending_close`). Nothing here trades.
 
 Unknown values are JSON `null`; numbers are JSON numbers, never strings.
 The current developing hour has `"closed": false` and its averages use the
