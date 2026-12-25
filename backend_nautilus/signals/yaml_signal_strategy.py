@@ -2675,8 +2675,15 @@ class YAMLSignalStrategy(Strategy):
         the base is the session clock (or the latest market event when the
         clock itself jumped far away), and every run adds the elapsed interval.
         A 60 s step forward or back of the local clock is replaced by the
-        monotonic measure of elapsed time, so retries and cadences never stall."""
-        now_mono_ns = time.monotonic_ns()
+        monotonic measure of elapsed time, so retries and cadences never stall.
+        Refuses to run outside a live intrabar strategy: Replay and bar_close
+        decide on exchange event time and must never reach this timer."""
+        if not _live_intrabar_active(self):
+            raise RuntimeError(
+                "_live_exchange_now_ms is live intrabar only; "
+                "Replay and bar_close use exchange event time"
+            )
+        now_mono_ns = time.monotonic_ns()  # wall-clock-ok: live silence timer only, never reached in Replay
         last_local = self.__dict__.get("_live_silence_last_local_ms")
         last_mono_ns = self.__dict__.get("_live_silence_last_mono_ns")
         self.__dict__["_live_silence_last_local_ms"] = float(local_ms)

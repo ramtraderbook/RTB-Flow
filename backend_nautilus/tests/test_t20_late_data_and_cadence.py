@@ -263,3 +263,99 @@ def test_production_launcher_installs_5s_exposure_cadence(monkeypatch):
     log = NS(info=lambda *a: None, warning=lambda *a: None, error=lambda *a: None)
     runner._install_intrabar_mass_status(NS(), node, [object()], None, log)
     assert called.get("exposure_interval_s") == 5.0
+
+
+# ── S6/S21: the live exchange clock is unreachable from Replay ─────────────
+
+def _closed_trades(strat):
+    return [row for row in strat.native_trade_history if row.get("status") == "CLOSED"]
+
+
+def _raise_live_clock(*_args, **_kwargs):
+    raise AssertionError("_live_exchange_now_ms reached outside live intrabar")
+
+
+def _interval_trailing_replay(tmp_path, name):
+    from backend_nautilus.tests.test_intrabar_evaluation import _run_cli_batch_engine
+
+    specs = [(0, 50_000.0, "BUYER"), (1_000, 50_000.0, "BUYER")]
+    for k in range(1, 21):
+        specs.append((
+            1_000 + k * 100, round(50_000.0 + 200.0 * k / 20, 1), "BUYER",
+        ))
+    for ms in range(3_000, 12_001, 1_000):
+        specs.append((ms, 50_200.0, "BUYER"))
+    extras = {
+        "cooldown_seconds": 3600,
+        "max_daily_trades": 1,
+        "take_profit": {"type": "rr_ratio", "value": 100.0},
+        "exit_config": {
+            "trailing": {
+                "enabled": True, "type": "percentage",
+                "trailing_pct": 0.1, "trailing_activation_rr": 0.05,
+            },
+            "tp1_close_pct": 100,
+            "context_invalidation": False,
+            "max_hold_seconds": 5,
+        },
+    }
+    return _run_cli_batch_engine(
+        tmp_path / name, "t20_clock_guard", mode="interval", direction="LONG",
+        specs=specs, decision_ms=1_000, extras=extras,
+    )
+
+
+def test_replay_and_bar_close_never_reach_the_live_exchange_clock(tmp_path, monkeypatch):
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    from backend_nautilus.tests.test_t19_time_stop import _run_bar_close_replay
+
+    engine, strat = _interval_trailing_replay(tmp_path, "interval_base")[0:2]
+    try:
+        interval_base = _closed_trades(strat)
+        assert interval_base, strat.native_trade_history
+        assert interval_base[-1]["exit_reason"] == "max_hold_time", interval_base
+        assert strat._strategies["t20_clock_guard"].exit_config.trailing_enabled
+    finally:
+        engine.dispose()
+
+    bar_engine, bar_strat = _run_bar_close_replay(
+        tmp_path / "bar_base", "t20_bar_close", decision_ms=1_000,
+    )
+    try:
+        bar_base = _closed_trades(bar_strat)
+        assert bar_base, bar_strat.native_trade_history
+    finally:
+        bar_engine.dispose()
+
+    monkeypatch.setattr(
+        YAMLSignalStrategy, "_live_exchange_now_ms", _raise_live_clock,
+    )
+
+    engine, strat = _interval_trailing_replay(tmp_path, "interval_guard")[0:2]
+    try:
+        assert _closed_trades(strat) == interval_base
+    finally:
+        engine.dispose()
+
+    bar_engine, bar_strat = _run_bar_close_replay(
+        tmp_path / "bar_guard", "t20_bar_close", decision_ms=1_000,
+    )
+    try:
+        assert _closed_trades(bar_strat) == bar_base
+    finally:
+        bar_engine.dispose()
+
+
+@pytest.mark.parametrize("evaluation", [
+    {"mode": "interval", "interval_seconds": 1},
+    {"mode": "on_change"},
+    ...,
+])
+def test_live_exchange_clock_refuses_when_not_live_intrabar(tmp_path, evaluation):
+    from backend_nautilus.tests.test_intrabar_evaluation import _make_wired_strategy
+
+    strat = _make_wired_strategy(
+        tmp_path, "t20_clock_refuses", evaluation=evaluation,
+    )
+    with pytest.raises(RuntimeError, match="live intrabar only"):
+        strat._live_exchange_now_ms(1_000.0)
