@@ -366,6 +366,43 @@ and the preserved buggy-F1 artifacts are in
 `D:/RTB-Flow/results/multi_signal/improve/v7/` (`results.json`, `selection.json`,
 `features.parquet`, `pred_*.parquet`, `run.log`, `DECISIONS.md`).
 
+## Post-hoc flow-response test (V8, 2026-12-25)
+
+**Still NOT approved for paper or real money; v1 is unchanged.** F2 was examined again even
+though it failed V7 because of what was seen afterwards: on A its Sharpe was 1.567 versus
+1.516 and drawdown 10.0% versus 16.1%; on B it was 25.66%/yr versus 19.32%, Sharpe 1.711
+versus 1.316, drawdown 18.6% versus 26.3%, and -0.04%/yr versus -8.82% in the
+2025-04..2026-07 drought. That makes V8 a post-hoc test of the best of three V7 families on
+years already used, not new evidence. The protocol was sealed before any V8 result and
+copied byte-identical to
+`scripts/research/btc_multi_signal/reference/PROTOCOL_V8_RESPONSE.md`.
+
+| Gate | Test | Threshold | Observed | Result |
+|---|---|---|---|---|
+| R1 Luck | 100 paired circular shifts of all 12 F2 columns (same shift on A and B, one tree seed); mean Sharpe gain over the frozen base on A and B | one-sided p <= 0.033 | real gain +0.1649; p 0.1089 | **Fail** |
+| R2 Nearby versions | 8 nearby versions, each on A and B: positive mean Sharpe gain; lose less than base in 2025-04..2026-07 | at least 6 of 8 on each count | 7 of 8 positive; 8 of 8 lose less | **Pass** |
+| R3 Not one trade | annual return after zeroing the 5 best episodes, candidate versus base | above base on A and B | A 8.16% vs 7.43%; B 5.84% vs 3.38% | **Pass** |
+| R4 Stale input | F2 delayed by 1 h, 5 seeds, mean Sharpe gain over base on A and B | strictly positive | +0.2224 (24 h descriptive: +0.1929) | **Pass** |
+| R5 Smaller falls | maximum drawdown below base on A and B, and at equal volatility too | strictly below on both windows | A 10.02% vs 16.11% (equal-vol 10.72% vs 16.11%); B 18.59% vs 26.29% (equal-vol 18.20% vs 26.29%) | **Pass** |
+
+**Verdict: LUCK CANNOT BE EXCLUDED.** V2 CANDIDATE required all five gates and WEAK
+required R1 plus two more; R1 failed, so neither applies. F2 is not adopted and the frozen
+v1 model stays as is. Descriptively, the separate one-sided p-values are 0.386 on A and
+0.040 on B, with drawdown p-values 0.089 on A and 0.109 on B. The apparent gain sits in
+2024-2026, which is the contaminated window already used to motivate F2; A's gain is small
+and its separate p-value is high, and the paired combined test fails. Among the eight
+neighbours, 7 of 8 have a positive mean gain; slopes alone are negative (-0.0969), so
+AGREE carries the signal. The agree-only variant looks strongest (+0.3063) but was seen
+after the fact and must not be promoted. This is one more look at the same years: before
+V8, 13 candidate ideas/studies had already been tried on these 2021-2026 data (V1, V2, V3
+DOM, the 12-rule average, six V6 overlays, and the three V7 families), and V8 is a 14th
+post-hoc look at one of them; more searching on these same years has little value because
+it would mostly fit noise. Only new data can confirm an edge. The run stopped once after a
+process crash during shift 011 and resumed from saved state; all 100 shift result files are
+complete, match the fixed shift plan, and were produced once. Full numbers and logs are in
+`D:/RTB-Flow/results/multi_signal/response/v8/` (`results.json`, `plan.json`, `run.log`,
+`shifts/`, `pred/`, `DECISIONS.md`).
+
 ## What is missing before paper trading
 
 - A supervised, continuously running collector and scorer with alerts; today the score is a
