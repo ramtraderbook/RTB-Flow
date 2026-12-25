@@ -374,4 +374,57 @@ describe('FleetPage', () => {
     const startBtn = row.querySelector('[aria-label="START"]')
     expect(startBtn).toBeDisabled()
   })
+
+  it('marks a dead session with a possible open position and shows the exact flatten command', () => {
+    const deadNode = {
+      ...HALTED_NODE,
+      state: 'RESTARTING',
+      possible_open_position: true,
+      died_with_position: true,
+      flatten_command: '.venv-nautilus/Scripts/python.exe scripts/flatten_venue.py --flatten --confirm FLATTEN-BTCUSDT',
+      protection_fault_count: 2,
+      safety_net_count: 1,
+      data_delay_entry_hold: true,
+      unproved_in_a_row: 3,
+      kill_switch_tripped: true,
+      flatten_failure: true,
+      daily_loss_used_usdt: 25,
+      daily_loss_limit_usdt: 100,
+    }
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [deadNode] }))
+    render(<FleetPage />)
+    expect(screen.getByTestId('dead-with-position').textContent).toBe(
+      'SESIÓN MUERTA CON POSICIÓN ABIERTA POSIBLE',
+    )
+    expect(screen.getByTestId('flatten-command').textContent).toContain(
+      'scripts/flatten_venue.py --flatten --confirm FLATTEN-BTCUSDT',
+    )
+    expect(screen.getByTestId('safety-possible-open-position').textContent).toBe(
+      'POSICIÓN ABIERTA POSIBLE: SÍ',
+    )
+    expect(screen.getByTestId('safety-protection-faults').textContent).toBe('FALLAS PROT.: 2')
+    expect(screen.getByTestId('safety-safety-net').textContent).toBe('RED SEG.: 1')
+    expect(screen.getByTestId('safety-entry-hold').textContent).toBe('RETENCIÓN DATOS: SÍ')
+    expect(screen.getByTestId('safety-unproved').textContent).toBe('DIF. NO PROBADA: 3')
+    expect(screen.getByTestId('safety-kill-switch').textContent).toBe('KILL SWITCH: SÍ')
+    expect(screen.getByTestId('safety-flatten-failure').textContent).toBe('FALLA FLATTEN: SÍ')
+    expect(screen.getByTestId('safety-daily-loss').textContent).toBe(
+      'PÉRDIDA DIARIA: $25,00 / $100,00',
+    )
+  })
+
+  it('shows missing safety data as SIN DATO, never as fine', () => {
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [RUNNING_NODE] }))
+    render(<FleetPage />)
+    expect(screen.getByTestId('safety-possible-open-position').textContent).toBe(
+      'POSICIÓN ABIERTA POSIBLE: SIN DATO',
+    )
+    expect(screen.getByTestId('safety-protection-faults').textContent).toBe('FALLAS PROT.: SIN DATO')
+    expect(screen.getByTestId('safety-entry-hold').textContent).toBe('RETENCIÓN DATOS: SIN DATO')
+    expect(screen.getByTestId('safety-kill-switch').textContent).toBe('KILL SWITCH: SIN DATO')
+    expect(screen.getByTestId('safety-flatten-failure').textContent).toBe('FALLA FLATTEN: SIN DATO')
+    expect(screen.getByTestId('safety-daily-loss').textContent).toBe('PÉRDIDA DIARIA: SIN DATO')
+    expect(screen.queryByTestId('flatten-command')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('dead-with-position')).not.toBeInTheDocument()
+  })
 })

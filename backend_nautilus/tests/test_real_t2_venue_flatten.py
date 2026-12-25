@@ -1,0 +1,964 @@
+"""Behavior tests for S5 — venue flatten tool (T2).
+
+All venue interaction goes through a fake transport implementing the same
+protocol as `BinanceVenueApi`. No network, no real orders, no credential file.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+import backend_nautilus.live.venue_flatten as vf
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+# ── Fake transport ────────────────────────────────────────────────────────────
+
+def _order_dict(
+    order_id="101", client_id="order1", side="SELL", type="LIMIT",
+    qty="0.010", executed="0", reduce_only=False, close_position=False,
+    trigger=None, status="NEW",
+):
+    return {
+        "order_id": str(order_id),
+        "client_order_id": client_id,
+        "side": side,
+        "type": type,
+        "quantity": qty,
+        "executed_quantity": executed,
+        "reduce_only": reduce_only,
+        "close_position": close_position,
+        "trigger_price": trigger,
+        "status": status,
+    }
+
+
+def _algo_dict(
+    algo_id="201", client_id="algo1", side="SELL", type="STOP_MARKET",
+    qty="0.010", reduce_only=True, close_position=False,
+    trigger="96000.0", status="NEW",
+):
+    return {
+        "algo_id": str(algo_id),
+        "client_algo_id": client_id,
+        "side": side,
+        "type": type,
+        "quantity": qty,
+        "reduce_only": reduce_only,
+        "close_position": close_position,
+        "trigger_price": trigger,
+        "status": status,
+    }
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += max(float(seconds), 0.0)
+
+
+class FakeVenueApi:
+    """Deterministic in-memory venue (one-way mode by default)."""
+
+    def __init__(
+        self,
+        *,
+        hedge_mode: bool = False,
+        position=None,  # dict(side="LONG"/"SHORT", quantity="0.010", entry_price="95000.0")
+        orders=(),
+        algos=(),
+        fill_fraction: Decimal | None = None,
+    ) -> None:
+        self.hedge = hedge_mode
+        self.position = dict(position) if position else None
+        self.orders = [dict(o) for o in orders]
+        self.algos = [dict(a) for a in algos]
+        self.fill_fraction = fill_fraction
+        self.calls = []
+        self.placed = []
+        self.order_history = {}
+        self.next_order_id = 301
+        self.script = {}
+        self.sleeps = []
+        self.query_statuses = {}
+
+    # scripted failures: api.script.setdefault("positions", []).append(exc)
+    def _scripted(self, name):
+        plan = self.script.get(name)
+        if plan:
+            action = plan.pop(0)
+            if isinstance(action, Exception):
+                raise action
+            if callable(action):
+                return action(self)
+        return None
+
+    def hedge_mode(self):
+        self.calls.append(("hedge_mode",))
+        self._scripted("hedge_mode")
+        return self.hedge
+
+    def positions(self, symbol):
+        self.calls.append(("positions", symbol))
+        self._scripted("positions")
+        if self.position is None:
+            return []
+        signed = self.position["quantity"]
+        if self.position["side"] == "SHORT":
+            signed = "-" + signed
+        return [{
+            "symbol": symbol,
+            "position_side": "BOTH",
+            "amount": signed,
+            "entry_price": self.position.get("entry_price", "0"),
+        }]
+
+    def open_orders(self, symbol):
+        self.calls.append(("open_orders", symbol))
+        self._scripted("open_orders")
+        return [dict(o) for o in self.orders]
+
+    def open_algo_orders(self, symbol):
+        self.calls.append(("open_algo_orders", symbol))
+        self._scripted("open_algo_orders")
+        return [dict(a) for a in self.algos]
+
+    def cancel_order(self, symbol, *, order_id=None, client_order_id=None):
+        self.calls.append(("cancel_order", str(order_id)))
+        self._scripted("cancel_order")
+        for idx, order in enumerate(self.orders):
+            if str(order.get("order_id")) == str(order_id) or (
+                client_order_id is not None and order.get("client_order_id") == client_order_id
+            ):
+                return self.orders.pop(idx)
+        raise vf.VenueError("Unknown order sent.", code=-2011)
+
+    def cancel_algo_order(self, *, algo_id=None, client_algo_id=None):
+        self.calls.append(("cancel_algo", str(algo_id)))
+        self._scripted("cancel_algo")
+        for idx, algo in enumerate(self.algos):
+            if str(algo.get("algo_id")) == str(algo_id) or (
+                client_algo_id is not None and algo.get("client_algo_id") == client_algo_id
+            ):
+                return self.algos.pop(idx)
+        raise vf.VenueError("Unknown order sent.", code=-2011)
+
+    # ── fill helpers ──────────────────────────────────────────────────────────
+
+    def _closing_side_for_position(self):
+        if self.position is None:
+            return None
+        return "SELL" if self.position["side"] == "LONG" else "BUY"
+
+    def _apply_fill(self, side, quantity, client_order_id, order_id):
+        if self.position is None:
+            raise vf.VenueError("ReduceOnly Order is rejected.", code=-2022)
+        expected_side = self._closing_side_for_position()
+        if side != expected_side:
+            raise vf.VenueError("ReduceOnly Order is rejected.", code=-2022)
+        held = Decimal(self.position["quantity"])
+        requested = Decimal(str(quantity))
+        if requested > held:
+            raise vf.VenueError("ReduceOnly Order is rejected.", code=-2022)
+        filled = requested if self.fill_fraction is None else requested * self.fill_fraction
+        remaining = held - filled
+        executed = filled
+        status = "FILLED"
+        if remaining > 0:
+            self.position["quantity"] = format(remaining.normalize(), "f")
+            status = "PARTIALLY_FILLED"
+        else:
+            self.position = None
+        order = {
+            "order_id": str(order_id),
+            "client_order_id": client_order_id,
+            "side": side,
+            "type": "MARKET",
+            "quantity": str(quantity),
+            "executed_quantity": vf.format_decimal(executed),
+            "reduce_only": True,
+            "close_position": False,
+            "trigger_price": None,
+            "status": status,
+        }
+        self.order_history[client_order_id] = order
+        self.placed.append(order)
+        return order
+
+    def place_reduce_only_market_close(self, symbol, side, quantity, client_order_id):
+        self.calls.append(("place", side, str(quantity), client_order_id))
+        self._scripted("place")
+        order_id = self.next_order_id
+        self.next_order_id += 1
+        return self._apply_fill(side, quantity, client_order_id, order_id)
+
+    def query_order(self, symbol, *, order_id=None, client_order_id=None):
+        self.calls.append(("query_order", str(client_order_id or order_id)))
+        self._scripted("query_order")
+        order = self.order_history.get(client_order_id)
+        if order is None:
+            return None
+        statuses = self.query_statuses.get(client_order_id)
+        if statuses:
+            order = dict(order)
+            order["status"] = statuses.pop(0)
+        return dict(order)
+
+
+def _run_flatten(api, *, symbol="BTCUSDT", timeout_s=30.0, poll_s=1.0):
+    clock = FakeClock()
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        api.sleeps.append(seconds)
+
+    lines = []
+    code = vf.flatten_position(
+        api,
+        symbol,
+        timeout_s=timeout_s,
+        poll_interval_s=poll_s,
+        sleep=sleep,
+        clock=clock,
+        out=lines.append,
+    )
+    return code, "\n".join(lines)
+
+
+def _run_show(api, *, symbol="BTCUSDT", lane="testnet"):
+    lines = []
+    code = vf.show_venue(api, symbol, lane=lane, out=lines.append, sleep=lambda s: None)
+    return code, "\n".join(lines)
+
+
+def _env(**overrides):
+    env = {
+        vf.TESTNET_KEY_ENV: "testnet-key-sentinel",
+        vf.TESTNET_SECRET_ENV: "testnet-secret-sentinel",
+        vf.MAINNET_KEY_ENV: "mainnet-key-sentinel",
+        vf.MAINNET_SECRET_ENV: "mainnet-secret-sentinel",
+    }
+    env.update(overrides)
+    return env
+
+
+# ── Show (default, read-only) ─────────────────────────────────────────────────
+
+def test_show_reports_position_orders_stop_coverage_and_sends_nothing():
+    api = FakeVenueApi(
+        position={"side": "LONG", "quantity": "0.010", "entry_price": "95000.0"},
+        orders=[_order_dict(order_id="101", client_id="entry1", side="SELL", type="LIMIT")],
+        algos=[_algo_dict(algo_id="201", client_id="stop1", side="SELL", type="STOP_MARKET")],
+    )
+    code, text = _run_show(api)
+    assert code == 0
+    assert "Carril: testnet" in text
+    assert "Símbolo: BTCUSDT" in text
+    assert "Posición: LONG 0.010 @ 95000.0" in text
+    assert "Stop: cubierto 0.010 / 0.010 (OK)" in text
+    assert "Órdenes normales: 1" in text
+    assert "order_id=101" in text and "type=LIMIT" in text and "[entrada]" in text
+    assert "Órdenes condicionales (algo): 1" in text
+    assert "algo_id=201" in text and "type=STOP_MARKET" in text
+    assert "trigger=96000.0" in text and "[stop]" in text
+    assert not api.placed
+    assert not any(c[0] in ("cancel_order", "cancel_algo", "place") for c in api.calls)
+
+
+@pytest.mark.parametrize(
+    "algos, expected",
+    [
+        ([], "Stop: FALTA 0.010 sin stop (cubierto 0.000 / 0.010)"),
+        (
+            [_algo_dict(algo_id="201", side="SELL", type="STOP_MARKET", qty="0.004")],
+            "Stop: FALTA 0.006 sin stop (cubierto 0.004 / 0.010)",
+        ),
+        (
+            [_algo_dict(algo_id="201", side="SELL", type="STOP_MARKET", qty="0", reduce_only=False, close_position=True)],
+            "Stop: cubierto 0.010 / 0.010 (OK)",
+        ),
+        (
+            # A take-profit is not a stop.
+            [_algo_dict(algo_id="202", side="SELL", type="TAKE_PROFIT_MARKET", qty="0.010")],
+            "Stop: FALTA 0.010 sin stop (cubierto 0.000 / 0.010)",
+        ),
+        (
+            # A stop on the wrong side cannot close a long position.
+            [_algo_dict(algo_id="203", side="BUY", type="STOP_MARKET", qty="0.010")],
+            "Stop: FALTA 0.010 sin stop (cubierto 0.000 / 0.010)",
+        ),
+    ],
+)
+def test_show_stop_coverage(algos, expected):
+    api = FakeVenueApi(
+        position={"side": "LONG", "quantity": "0.010", "entry_price": "95000.0"},
+        algos=algos,
+    )
+    code, text = _run_show(api)
+    assert code == 0
+    assert expected in text
+
+
+def test_show_reports_flat_position():
+    api = FakeVenueApi(orders=[_order_dict(order_id="101", client_id="entry1")])
+    code, text = _run_show(api)
+    assert code == 0
+    assert "Posición: PLANA" in text
+    assert "Stop: no aplica (sin posición)" in text
+    assert "Órdenes normales: 1" in text
+
+
+def test_show_refuses_hedge_mode():
+    api = FakeVenueApi(
+        hedge_mode=True,
+        position={"side": "LONG", "quantity": "0.010"},
+    )
+    code, text = _run_show(api)
+    assert code == 2
+    assert "Hedge mode" in text and "one-way" in text
+    assert not any(c[0] in ("cancel_order", "cancel_algo", "place") for c in api.calls)
+
+
+def test_read_only_error_exit_code_when_venue_unreadable():
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    api.script["positions"] = [vf.VenueError("boom", http_status=500)] * 5
+    code, text = _run_show(api)
+    assert code == 1
+    assert "ERROR" in text
+
+
+# ── Credentials ───────────────────────────────────────────────────────────────
+
+def test_credentials_have_no_fallback_between_lanes():
+    with pytest.raises(vf.CredentialsError) as exc:
+        vf.load_credentials("testnet", {vf.MAINNET_KEY_ENV: "k", vf.MAINNET_SECRET_ENV: "s"})
+    assert vf.TESTNET_KEY_ENV in str(exc.value)
+    assert vf.TESTNET_SECRET_ENV in str(exc.value)
+    assert "k" not in str(exc.value).replace("key-sentinel", "")
+
+    with pytest.raises(vf.CredentialsError) as exc:
+        vf.load_credentials("mainnet", {vf.TESTNET_KEY_ENV: "k", vf.TESTNET_SECRET_ENV: "s"})
+    assert vf.MAINNET_KEY_ENV in str(exc.value)
+    assert vf.MAINNET_SECRET_ENV in str(exc.value)
+
+    assert vf.load_credentials("testnet", _env()) == (
+        "testnet-key-sentinel", "testnet-secret-sentinel",
+    )
+    assert vf.load_credentials("mainnet", _env()) == (
+        "mainnet-key-sentinel", "mainnet-secret-sentinel",
+    )
+
+
+def test_cli_missing_credentials_exit_2_without_building_api(capsys):
+    built = []
+
+    def factory(lane, key, secret):
+        built.append(lane)
+        raise AssertionError("api must not be built without credentials")
+
+    code = vf.main(
+        ["--logs-dir", "/nonexistent"],
+        api_factory=factory,
+        environ={vf.MAINNET_KEY_ENV: "mainnet-key-sentinel", vf.MAINNET_SECRET_ENV: "s"},
+    )
+    assert code == 2
+    assert built == []
+    out = capsys.readouterr()
+    assert vf.TESTNET_KEY_ENV in out.out + out.err
+    assert "mainnet-key-sentinel" not in out.out + out.err
+
+
+def test_cli_default_show_is_read_only_testnet_and_prints_no_secret(capsys, tmp_path):
+    api = FakeVenueApi(position={"side": "SHORT", "quantity": "0.010", "entry_price": "95000.0"})
+    built = []
+
+    def factory(lane, key, secret):
+        built.append((lane, key, secret))
+        return api
+
+    code = vf.main(
+        ["--logs-dir", str(tmp_path)],
+        api_factory=factory,
+        environ=_env(),
+    )
+    assert code == 0
+    out = capsys.readouterr()
+    assert built == [("testnet", "testnet-key-sentinel", "testnet-secret-sentinel")]
+    assert "Carril: testnet" in out.out
+    assert "Posición: SHORT 0.010 @ 95000.0" in out.out
+    assert "testnet-key-sentinel" not in out.out + out.err
+    assert "testnet-secret-sentinel" not in out.out + out.err
+    assert "mainnet-key-sentinel" not in out.out + out.err
+    assert not api.placed
+
+
+# ── Confirmation / mainnet ────────────────────────────────────────────────────
+
+def test_flatten_requires_typed_or_supplied_confirmation(capsys, tmp_path):
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+
+    def factory(lane, key, secret):
+        return api
+
+    code = vf.main(
+        ["--logs-dir", str(tmp_path), "--flatten"],
+        api_factory=factory,
+        input_fn=lambda prompt: "wrong",
+        environ=_env(),
+    )
+    assert code == 2
+    assert not api.placed
+    assert "confirmación" in capsys.readouterr().out.lower()
+
+    code = vf.main(
+        ["--logs-dir", str(tmp_path), "--flatten"],
+        api_factory=factory,
+        input_fn=lambda prompt: "FLATTEN-BTCUSDT",
+        environ=_env(),
+    )
+    assert code == 0
+    assert len(api.placed) == 1
+    assert api.placed[0]["reduce_only"] is True
+    capsys.readouterr()
+
+
+def test_flatten_with_confirm_flag_for_scripts(capsys, tmp_path):
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    code = vf.main(
+        ["--logs-dir", str(tmp_path), "--flatten", "--confirm", "FLATTEN-BTCUSDT"],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    assert code == 0
+    assert len(api.placed) == 1
+    assert api.position is None
+    capsys.readouterr()
+
+
+def test_mainnet_requires_its_own_confirmation_text(capsys, tmp_path):
+    built = []
+
+    def factory(lane, key, secret):
+        built.append((lane, key, secret))
+        return FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+
+    code = vf.main(
+        ["--logs-dir", str(tmp_path), "--mainnet", "--flatten", "--confirm", "FLATTEN-BTCUSDT"],
+        api_factory=factory,
+        environ=_env(),
+    )
+    assert code == 2
+    assert built == []
+    out = capsys.readouterr()
+    assert "FLATTEN-MAINNET-BTCUSDT" in out.out + out.err
+    assert "mainnet-key-sentinel" not in out.out + out.err
+
+    code = vf.main(
+        [
+            "--logs-dir", str(tmp_path), "--mainnet", "--flatten",
+            "--confirm", "FLATTEN-MAINNET-BTCUSDT",
+        ],
+        api_factory=factory,
+        environ=_env(),
+    )
+    assert code == 0
+    assert built == [("mainnet", "mainnet-key-sentinel", "mainnet-secret-sentinel")]
+    assert "Carril: mainnet" in capsys.readouterr().out
+
+
+def test_mainnet_flatten_does_not_depend_on_arming_gates(tmp_path):
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    env = _env(
+        MAINNET_EXEC_ENABLED="false",
+        MAINNET_EXEC_DRY_RUN="true",
+        MAINNET_CONFIRM_TOKEN="",
+        MAINNET_EVIDENCE_PATH="/nonexistent/evidence.json",
+    )
+    lines = []
+    assert env["MAINNET_EXEC_ENABLED"] == "false"
+    code = vf.flatten_position(
+        api, "BTCUSDT", timeout_s=30.0, poll_interval_s=1.0,
+        sleep=lambda s: None, clock=lambda: 0.0, out=lines.append,
+    )
+    assert code == 0 and api.position is None
+
+    source = Path(vf.__file__).read_text(encoding="utf-8")
+    for forbidden in ("MAINNET_EXEC_ENABLED", "MAINNET_EXEC_DRY_RUN", "assert_mainnet_safe", "execution_gate"):
+        assert forbidden not in source
+
+
+# ── Flatten order and safety ──────────────────────────────────────────────────
+
+def test_flatten_cancels_entries_first_keeps_stops_until_filled_then_cancels_rest():
+    api = FakeVenueApi(
+        position={"side": "LONG", "quantity": "0.010", "entry_price": "95000.0"},
+        orders=[_order_dict(order_id="101", client_id="entry1", side="SELL", type="LIMIT")],
+        algos=[_algo_dict(algo_id="201", client_id="stop1", side="SELL", type="STOP_MARKET")],
+    )
+    code, text = _run_flatten(api)
+    assert code == 0
+    assert api.position is None
+    assert api.orders == [] and api.algos == []
+    kinds = [c[0] for c in api.calls]
+    cancel_entry_idx = api.calls.index(("cancel_order", "101"))
+    place_idx = next(i for i, c in enumerate(api.calls) if c[0] == "place")
+    cancel_stop_idx = api.calls.index(("cancel_algo", "201"))
+    assert cancel_entry_idx < place_idx < cancel_stop_idx
+    assert len(api.placed) == 1
+    assert api.placed[0]["reduce_only"] is True
+    assert api.placed[0]["side"] == "SELL"
+    assert api.placed[0]["quantity"] == "0.010"
+    assert "Resultado: PLANO" in text
+
+
+def test_flatten_partial_fill_closes_exact_remainder():
+    api = FakeVenueApi(
+        position={"side": "LONG", "quantity": "0.010"},
+        fill_fraction=Decimal("0.6"),
+    )
+    # First fill leaves 0.004; second fill also uses fill_fraction -> set to None after first.
+    original_apply = api._apply_fill
+
+    def apply(side, quantity, client_order_id, order_id):
+        order = original_apply(side, quantity, client_order_id, order_id)
+        if order["status"] == "PARTIALLY_FILLED":
+            order["status"] = "EXPIRED"
+            api.order_history[client_order_id] = dict(order)
+        api.fill_fraction = None
+        return order
+
+    api._apply_fill = apply
+    code, text = _run_flatten(api)
+    assert code == 0
+    assert api.position is None
+    assert [o["quantity"] for o in api.placed] == ["0.010", "0.004"]
+    assert all(o["reduce_only"] is True for o in api.placed)
+    assert "Resultado: PLANO" in text
+
+
+def test_flatten_partial_fill_polls_until_terminal_then_closes_remainder():
+    api = FakeVenueApi(
+        position={"side": "LONG", "quantity": "0.010"},
+        fill_fraction=Decimal("0.6"),
+    )
+    # order status is PARTIALLY_FILLED; query returns EXPIRED; then next close fills.
+    original_apply = api._apply_fill
+
+    def apply(side, quantity, client_order_id, order_id):
+        order = original_apply(side, quantity, client_order_id, order_id)
+        if order["status"] == "PARTIALLY_FILLED":
+            api.query_statuses[client_order_id] = ["EXPIRED"]
+        api.fill_fraction = None
+        return order
+
+    api._apply_fill = apply
+    code, _ = _run_flatten(api)
+    assert code == 0
+    assert api.position is None
+    assert [o["quantity"] for o in api.placed] == ["0.010", "0.004"]
+    assert any(c[0] == "query_order" for c in api.calls)
+
+
+def test_flatten_position_changed_meanwhile_rejected_2022_recloses_exact_new_qty():
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    original_place = api.place_reduce_only_market_close
+    state = {"first": True}
+
+    def place(symbol, side, quantity, client_order_id):
+        if state["first"]:
+            state["first"] = False
+            # Position changed at the venue between read and submit.
+            api.position["quantity"] = "0.004"
+            api.calls.append(("place", side, str(quantity), client_order_id))
+            raise vf.VenueError("ReduceOnly Order is rejected.", code=-2022)
+        return original_place(symbol, side, quantity, client_order_id)
+
+    api.place_reduce_only_market_close = place
+    code, text = _run_flatten(api)
+    assert code == 0
+    assert api.position is None
+    place_calls = [c for c in api.calls if c[0] == "place"]
+    assert place_calls[0][2] == "0.010"
+    assert place_calls[1][2] == "0.004"
+    assert len(api.placed) == 1
+    assert api.placed[0]["quantity"] == "0.004"
+    assert "-2022" in text
+
+
+def test_flatten_repeated_2022_exits_nonzero_with_remainder_and_keeps_stop():
+    api = FakeVenueApi(
+        position={"side": "LONG", "quantity": "0.010", "entry_price": "95000.0"},
+        algos=[_algo_dict(algo_id="201", client_id="stop1", side="SELL", type="STOP_MARKET")],
+    )
+    api.script["place"] = [
+        vf.VenueError("ReduceOnly Order is rejected.", code=-2022),
+        vf.VenueError("ReduceOnly Order is rejected.", code=-2022),
+        vf.VenueError("ReduceOnly Order is rejected.", code=-2022),
+        vf.VenueError("ReduceOnly Order is rejected.", code=-2022),
+    ]
+    code, text = _run_flatten(api)
+    assert code == 1
+    assert "no quedó plano" in text
+    assert "Posición restante: LONG 0.010 @ 95000.0" in text
+    assert "Órdenes algo restantes: 1 (ids=201)" in text
+    assert api.algos and api.algos[0]["algo_id"] == "201"  # stop kept while position open
+    assert not api.placed
+
+
+def test_flatten_order_already_gone_2011_on_cancel_is_benign():
+    api = FakeVenueApi(
+        position={"side": "LONG", "quantity": "0.010"},
+        orders=[_order_dict(order_id="101", client_id="entry1", side="SELL", type="LIMIT")],
+        algos=[_algo_dict(algo_id="201", client_id="stop1", side="SELL", type="STOP_MARKET")],
+    )
+    api.script["cancel_order"] = [vf.VenueError("Unknown order sent.", code=-2011)]
+    code, text = _run_flatten(api)
+    assert code == 0
+    assert api.position is None
+    assert api.algos == []  # stop canceled after the position is flat
+    assert "ya no existía" in text
+
+
+def test_flatten_rate_limit_retries_read_cancel_and_close():
+    api = FakeVenueApi(
+        position={"side": "LONG", "quantity": "0.010"},
+        orders=[_order_dict(order_id="101", client_id="entry1", side="SELL", type="LIMIT")],
+    )
+    rate = vf.VenueError("Too many requests.", code=-1003, http_status=429, rate_limited=True)
+    api.script["positions"] = [rate]
+    api.script["cancel_order"] = [rate]
+    api.script["place"] = [rate]
+    code, text = _run_flatten(api)
+    assert code == 0
+    assert api.position is None
+    assert len(api.sleeps) >= 3
+    assert "Resultado: PLANO" in text
+
+
+def test_flatten_lost_response_queries_before_repeating():
+    class LostResponseApi(FakeVenueApi):
+        def __init__(self):
+            super().__init__(position={"side": "LONG", "quantity": "0.010"})
+            self.lost_once = False
+
+        def place_reduce_only_market_close(self, symbol, side, quantity, client_order_id):
+            self.calls.append(("place", side, str(quantity), client_order_id))
+            if not self.lost_once:
+                self.lost_once = True
+                order_id = self.next_order_id
+                self.next_order_id += 1
+                # The venue accepted and filled the order, but the response was lost.
+                self._apply_fill(side, quantity, client_order_id, order_id)
+                raise vf.VenueError("timeout", ambiguous=True)
+            raise AssertionError("must not repeat after querying the order")
+
+    api = LostResponseApi()
+    code, text = _run_flatten(api)
+    assert code == 0
+    assert api.position is None
+    place_calls = [c for c in api.calls if c[0] == "place"]
+    query_calls = [c for c in api.calls if c[0] == "query_order"]
+    assert len(place_calls) == 1
+    assert len(query_calls) == 1
+    assert query_calls[0][1] == place_calls[0][3]
+    assert "resultado desconocido" in text.lower()
+
+
+def test_flatten_lost_response_missing_order_queries_then_repeats():
+    class LostBeforeSendApi(FakeVenueApi):
+        def __init__(self):
+            super().__init__(position={"side": "LONG", "quantity": "0.010"})
+            self.failed_once = False
+
+        def place_reduce_only_market_close(self, symbol, side, quantity, client_order_id):
+            self.calls.append(("place", side, str(quantity), client_order_id))
+            if not self.failed_once:
+                self.failed_once = True
+                raise vf.VenueError("timeout", ambiguous=True)
+            order_id = self.next_order_id
+            self.next_order_id += 1
+            return self._apply_fill(side, quantity, client_order_id, order_id)
+
+    api = LostBeforeSendApi()
+    code, text = _run_flatten(api)
+    assert code == 0
+    assert api.position is None
+    place_calls = [c for c in api.calls if c[0] == "place"]
+    query_idx = next(i for i, c in enumerate(api.calls) if c[0] == "query_order")
+    second_place_idx = [i for i, c in enumerate(api.calls) if c[0] == "place"][1]
+    assert query_idx < second_place_idx
+    assert len(place_calls) == 2
+    assert "resultado desconocido" in text.lower()
+
+
+def test_flatten_timeout_with_open_order_exits_nonzero_with_exact_remainder():
+    api = FakeVenueApi(
+        position={"side": "LONG", "quantity": "0.010", "entry_price": "95000.0"},
+        algos=[_algo_dict(algo_id="201", client_id="stop1", side="SELL", type="STOP_MARKET")],
+    )
+
+    def pending_place(symbol, side, quantity, client_order_id):
+        api.calls.append(("place", side, str(quantity), client_order_id))
+        order = {
+            "order_id": "999",
+            "client_order_id": client_order_id,
+            "side": side,
+            "type": "MARKET",
+            "quantity": str(quantity),
+            "executed_quantity": "0",
+            "reduce_only": True,
+            "close_position": False,
+            "trigger_price": None,
+            "status": "NEW",
+        }
+        api.order_history[client_order_id] = order
+        return order
+
+    api.place_reduce_only_market_close = pending_place
+    api.query_statuses = {}
+    code, text = _run_flatten(api, timeout_s=3.0, poll_s=1.0)
+    assert code == 1
+    assert "no quedó plano" in text
+    assert "Posición restante: LONG 0.010 @ 95000.0" in text
+    assert "Órdenes algo restantes: 1 (ids=201)" in text
+    assert api.algos  # stops kept while the position is open
+
+
+def test_flatten_flat_with_orphan_orders_cancels_all_and_verifies():
+    api = FakeVenueApi(
+        orders=[_order_dict(order_id="101", client_id="entry1")],
+        algos=[_algo_dict(algo_id="201", client_id="stop1")],
+    )
+    code, text = _run_flatten(api)
+    assert code == 0
+    assert api.orders == [] and api.algos == []
+    assert "Resultado: PLANO" in text
+
+
+def test_flatten_orphan_order_cancel_failure_exits_nonzero_with_remaining():
+    api = FakeVenueApi(orders=[_order_dict(order_id="101", client_id="entry1")])
+    # All cancel attempts fail with a non-benign error.
+    api.script["cancel_order"] = [vf.VenueError("boom", http_status=500)] * 10
+    code, text = _run_flatten(api, timeout_s=5.0, poll_s=1.0)
+    assert code == 1
+    assert "no quedó plano" in text
+    assert "Órdenes normales restantes: 1 (ids=101)" in text
+
+
+def test_flatten_is_a_noop_when_already_flat_and_no_orders():
+    api = FakeVenueApi()
+    code, text = _run_flatten(api)
+    assert code == 0
+    assert not api.placed
+    assert "Resultado: PLANO" in text
+
+
+def test_flatten_refuses_hedge_mode_without_sending_orders():
+    api = FakeVenueApi(
+        hedge_mode=True,
+        position={"side": "LONG", "quantity": "0.010"},
+        algos=[_algo_dict(algo_id="201")],
+    )
+    code, text = _run_flatten(api)
+    assert code == 2
+    assert "Hedge mode" in text and "one-way" in text
+    assert not api.placed
+    assert not any(c[0] in ("cancel_order", "cancel_algo", "place") for c in api.calls)
+
+
+def test_flatten_works_for_position_opened_by_hand_without_any_snapshot(capsys, tmp_path):
+    empty_logs = tmp_path / "logs"
+    empty_logs.mkdir()
+    api = FakeVenueApi(position={"side": "SHORT", "quantity": "0.020", "entry_price": "94000.0"})
+    code = vf.main(
+        [
+            "--logs-dir", str(empty_logs), "--flatten",
+            "--confirm", "FLATTEN-BTCUSDT",
+        ],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Posición: SHORT 0.020 @ 94000.0" in out
+    assert "Stop: FALTA 0.020 sin stop" in out
+    assert api.position is None
+    assert len(api.placed) == 1
+    assert api.placed[0]["side"] == "BUY"
+    assert api.placed[0]["reduce_only"] is True
+
+
+def test_every_order_sent_is_reduce_only_by_construction():
+    source = Path(vf.__file__).read_text(encoding="utf-8")
+    assert source.count("new_order(") == 1
+    assert 'reduce_only="true"' in source
+    # The only order-sending method exposed on the adapter is the reduce-only close.
+    assert "place_reduce_only_market_close" in source
+
+
+def test_binance_adapter_close_hardcodes_reduce_only():
+    from types import SimpleNamespace
+
+    class Inner:
+        def __init__(self):
+            self.kwargs = None
+
+        async def new_order(self, **kwargs):
+            self.kwargs = kwargs
+            return SimpleNamespace(
+                orderId=777,
+                clientOrderId=kwargs["new_client_order_id"],
+                status="FILLED",
+                executedQty=kwargs["quantity"],
+                origQty=kwargs["quantity"],
+                avgPrice="95000.0",
+            )
+
+    inner = Inner()
+    adapter = vf.BinanceVenueApi(inner)
+    try:
+        order = adapter.place_reduce_only_market_close("BTCUSDT", "SELL", "0.010", "rtbflat-x-1")
+    finally:
+        adapter.close()
+    assert inner.kwargs["reduce_only"] == "true"
+    assert str(inner.kwargs["order_type"].value) == "MARKET"
+    assert str(inner.kwargs["side"].value) == "SELL"
+    assert inner.kwargs["quantity"] == "0.010"
+    assert inner.kwargs["new_client_order_id"] == "rtbflat-x-1"
+    assert "position_side" not in inner.kwargs
+    assert order["reduce_only"] is True
+    assert order["order_id"] == "777"
+    # No other order-sending method exists on the adapter.
+    order_methods = [
+        name for name in dir(adapter)
+        if not name.startswith("_") and "order" in name and not name.startswith(("cancel", "query", "open_", "place_"))
+    ]
+    assert order_methods == []
+
+
+
+# ── Live process heartbeat warning ────────────────────────────────────────────
+
+def _write_live_snapshot(logs_root: Path, session_id: str, *, mode="testnet", age_s=0.0):
+    snap_dir = logs_root / "sessions" / session_id
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    hb_ms = int((time.time() - age_s) * 1000)
+    (snap_dir / "snapshot.json").write_text(
+        json.dumps({
+            "status": "running",
+            "mode": mode,
+            "strategy": "momentum_long",
+            "heartbeat_ts": hb_ms,
+            "position": None,
+        }),
+        encoding="utf-8",
+    )
+
+
+def test_live_process_recent_heartbeat_warns_and_requires_extra_flag(capsys, tmp_path):
+    logs = tmp_path / "logs"
+    _write_live_snapshot(logs, "live_one")
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    built = []
+
+    def factory(lane, key, secret):
+        built.append(lane)
+        return api
+
+    # Read-only: warns but does not require the extra flag.
+    code = vf.main(["--logs-dir", str(logs)], api_factory=factory, environ=_env())
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "live_one" in out and "puede reabrir" in out
+    built.clear()
+
+    # Flatten without the extra flag: refused before touching the venue.
+    code = vf.main(
+        ["--logs-dir", str(logs), "--flatten", "--confirm", "FLATTEN-BTCUSDT"],
+        api_factory=factory,
+        environ=_env(),
+    )
+    out = capsys.readouterr()
+    assert code == 2
+    assert "live_one" in out.out + out.err
+    assert "puede reabrir" in out.out + out.err
+    assert "--confirm-live-process" in out.out + out.err
+    assert built == []
+    assert not api.placed
+
+    # With the explicit extra flag: warns and proceeds.
+    code = vf.main(
+        [
+            "--logs-dir", str(logs), "--flatten", "--confirm", "FLATTEN-BTCUSDT",
+            "--confirm-live-process",
+        ],
+        api_factory=factory,
+        environ=_env(),
+    )
+    out = capsys.readouterr()
+    assert code == 0
+    assert "puede reabrir" in out.out
+    assert built == ["testnet"]
+    assert api.position is None
+
+
+def test_stale_live_session_does_not_require_extra_flag(capsys, tmp_path):
+    logs = tmp_path / "logs"
+    _write_live_snapshot(logs, "old_dead_session", age_s=3600.0)
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    code = vf.main(
+        ["--logs-dir", str(logs), "--flatten", "--confirm", "FLATTEN-BTCUSDT"],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "puede reabrir" not in out
+    assert api.position is None
+
+
+def test_live_session_on_other_lane_does_not_block_mainnet_flatten(capsys, tmp_path):
+    logs = tmp_path / "logs"
+    _write_live_snapshot(logs, "testnet_live", mode="testnet")
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    code = vf.main(
+        [
+            "--logs-dir", str(logs), "--mainnet", "--flatten",
+            "--confirm", "FLATTEN-MAINNET-BTCUSDT",
+        ],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    assert code == 0
+    assert api.position is None
+    capsys.readouterr()
+
+
+# ── Script wrapper ────────────────────────────────────────────────────────────
+
+def test_script_help_runs_without_network_or_credentials():
+    proc = subprocess.run(
+        [sys.executable, "-B", str(REPO_ROOT / "scripts" / "flatten_venue.py"), "--help"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--flatten" in proc.stdout
+    assert "--mainnet" in proc.stdout
+    assert "--confirm" in proc.stdout
+    assert "--confirm-live-process" in proc.stdout

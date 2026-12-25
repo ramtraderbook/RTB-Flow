@@ -43,6 +43,18 @@ export interface FleetNode {
    * null/absent when no snapshot has been written yet (e.g. STARTING). NOT the
    * same field as the supervisor-level heartbeat_ts at the payload top level. */
   heartbeat_ts?: number | null
+  /** S6 safety fields (missing data is null/absent, never coerced to false). */
+  possible_open_position?: boolean | null
+  died_with_position?: boolean | null
+  flatten_command?: string | null
+  protection_fault_count?: number | null
+  safety_net_count?: number | null
+  data_delay_entry_hold?: boolean | null
+  unproved_in_a_row?: number | null
+  kill_switch_tripped?: boolean | null
+  flatten_failure?: boolean | null
+  daily_loss_used_usdt?: number | null
+  daily_loss_limit_usdt?: number | null
   [key: string]: unknown
 }
 
