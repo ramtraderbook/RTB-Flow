@@ -188,6 +188,9 @@ USER_TRADES_MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000 - 1_000
 # A confirmed difference repair is spaced so queries stay well below the
 # 2,400/min Binance budget even with missing-order report/trade queries.
 REPAIR_RETRY_INTERVAL_S = 12.0
+# The local clock is measured against the exchange again after this long
+# (server time, weight 1), so a clock step cannot hold entries for the session.
+CLOCK_REFRESH_INTERVAL_MS = 60_000.0
 # A difference that stays unproved for this many attempts (about 36 s) is said
 # aloud: nothing repairs it and the open quantity may have no stop.
 UNPROVED_CRITICAL_ATTEMPTS = 3
@@ -501,6 +504,7 @@ class PeriodicMassStatusReconciler:
         self._unproved_in_a_row = 0
         self._last_unproved_log_ms: Optional[float] = None
         self._repair_not_before_ms: Optional[float] = None
+        self._last_clock_refresh_ms: Optional[float] = None
         self._install_activity_hooks()
         try:
             client.rtb_request_read = self.request_read
@@ -671,6 +675,7 @@ class PeriodicMassStatusReconciler:
             self._next_due_ms = now + self.interval_ms(exposed)
             self._busy_skips += 1
             return
+        self._refresh_clock(now)
         self._last_attempt_ms = now
         started_fast = fast_due
         started_requested = requested and not fast_due
@@ -691,6 +696,21 @@ class PeriodicMassStatusReconciler:
             if started_requested:
                 self._read_requested = True
                 self._fast_confirmation_available = False
+            return
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _refresh_clock(self, now_ms: float) -> None:
+        last = self._last_clock_refresh_ms
+        refresh = getattr(self._client, "rtb_refresh_clock_offset", None)
+        if not callable(refresh) or (
+            last is not None and now_ms - last < CLOCK_REFRESH_INTERVAL_MS
+        ):
+            return
+        self._last_clock_refresh_ms = now_ms
+        try:
+            task = self._loop.create_task(refresh())
+        except Exception:
             return
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)

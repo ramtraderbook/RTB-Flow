@@ -47,6 +47,14 @@ from nautilus_trader.core.datetime import millis_to_nanos
 from nautilus_trader.model.identifiers import ClientOrderId, PositionId, Venue
 
 SYNTHETIC_ALGO_HOLD_NS = 1_000_000_000  # 1 s of exchange time
+# A server-time answer slower than this says little about the clock (its error
+# is up to half the round trip) and the venue refuses signed requests of a clock
+# further away than its 5 s receive window: such a measurement is ignored.
+CLOCK_OFFSET_MAX_ROUND_TRIP_MS = 1_000
+CLOCK_OFFSET_MAX_ABS_MS = 5_000.0
+# A changed offset is adopted only when two measurements agree within this
+# tolerance (a real clock jump is accepted at once, a stray answer is ignored).
+CLOCK_OFFSET_AGREE_MS = 200.0
 
 # Captured before any compatibility patch so both the subclass and a patched
 # stock instance call the real adapter implementations.
@@ -84,6 +92,55 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
         self._rtb_state_init()
         return self._rtb_clock_offset_ms
 
+    def _rtb_plausible_offset(self, server: Any, before: Any, after: Any) -> float | None:
+        """Return a plausible local-minus-exchange offset, or None if unusable."""
+        if server is None or before is None or after is None:
+            return None
+        if not 0 <= after - before <= CLOCK_OFFSET_MAX_ROUND_TRIP_MS:
+            return None
+        try:
+            offset = (before + after) / 2.0 - float(server)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(offset) or abs(offset) > CLOCK_OFFSET_MAX_ABS_MS:
+            return None
+        return offset
+
+    def _rtb_note_server_time(self, server: Any, before: Any, after: Any) -> bool:
+        """Accept one server-time answer; a slow or impossible one is ignored."""
+        offset = self._rtb_plausible_offset(server, before, after)
+        if offset is None:
+            return False
+        self._rtb_clock_offset_ms = offset
+        return True
+
+    async def _rtb_measure_offset(self) -> float | None:
+        self._rtb_state_init()
+        try:
+            before = int(self._clock.timestamp_ms())
+            server = await self._http_market.request_server_time()
+            after = int(self._clock.timestamp_ms())
+        except Exception:
+            return None
+        return self._rtb_plausible_offset(server, before, after)
+
+    async def rtb_refresh_clock_offset(self) -> bool:
+        """Measure the clock again (weight 1): it can jump or drift in a session."""
+        first = await self._rtb_measure_offset()
+        if first is None:
+            return False
+        current = self._rtb_clock_offset_ms
+        if current is not None and abs(first - current) > CLOCK_OFFSET_AGREE_MS:
+            # A single answer can be plausible and wrong: adopt a change only
+            # when two measurements in a row agree.
+            second = await self._rtb_measure_offset()
+            if second is None or abs(second - first) > CLOCK_OFFSET_AGREE_MS:
+                return False
+            self._rtb_clock_offset_ms = (first + second) / 2.0
+            return True
+        self._rtb_clock_offset_ms = first
+        return True
+
     async def _connect(self) -> None:
         self._rtb_state_init()
         market = getattr(self, "_http_market", None)
@@ -102,18 +159,12 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
                     after = int(self._clock.timestamp_ms())
                 except Exception:
                     after = None
-                if server is not None and before is not None and after is not None:
-                    try:
-                        offset = (before + after) / 2.0 - float(server)
-                    except (TypeError, ValueError):
-                        offset = None
-                    if offset is not None and math.isfinite(offset):
-                        self._rtb_clock_offset_ms = offset
-                        self._log.info(
-                            f"Exchange clock offset {offset:.0f} ms (local minus "
-                            "Binance server time); data delays are measured "
-                            "against the exchange clock"
-                        )
+                if self._rtb_note_server_time(server, before, after):
+                    self._log.info(
+                        f"Exchange clock offset {self._rtb_clock_offset_ms:.0f} ms "
+                        "(local minus Binance server time); data delays are "
+                        "measured against the exchange clock"
+                    )
                 return server
 
             try:
