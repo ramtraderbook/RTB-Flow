@@ -1372,6 +1372,7 @@ def _install_intrabar_mass_status(
     from backend_nautilus.live.mass_status import (
         MASS_STATUS_EXPOSURE_INTERVAL_S,
         MASS_STATUS_INTERVAL_S,
+        MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S,
         install_periodic_mass_status,
     )
 
@@ -1391,6 +1392,7 @@ def _install_intrabar_mass_status(
         strategy, engine, client,
         loop=node.get_event_loop(),
         instrument_id=instrument_id,
+        exposure_interval_s=MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S,
     )
     # First read at the first tick: without an anchor no lost fill can be proved.
     reconciler.request_read()
@@ -1406,7 +1408,7 @@ def _install_intrabar_mass_status(
         "Periodic execution mass status installed: every %.0f s (every %.0f s "
         "while a position is exposed), instrument-scoped, complete queries only; "
         "position/open checks disabled.",
-        MASS_STATUS_INTERVAL_S, MASS_STATUS_EXPOSURE_INTERVAL_S,
+        MASS_STATUS_INTERVAL_S, MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S,
     )
     return reconciler
 
@@ -1939,6 +1941,13 @@ def _sanitize_finite(obj: Any, _path: str = "") -> Any:
 # cache before state/snapshot/dispose. If they do not arrive in time the final
 # snapshot declares the result incomplete instead of publishing a wrong number.
 SHUTDOWN_CLOSE_WAIT_S = 5.0
+# T20/S6: a second Ctrl+C skips the bounded shutdown wait and persists the
+# honest non-flat/incomplete state at once (never a second node.stop()).
+_SHUTDOWN_FORCE = threading.Event()
+SHUTDOWN_FLATTEN_HINT = (
+    "flatten command: POST /api/nautilus/live/flatten (or write "
+    "logs/sessions/<id>/flatten.request)"
+)
 
 
 def _resolve_shutdown_close_wait_s() -> float:
@@ -1977,23 +1986,41 @@ def _wait_for_shutdown_close_booking(
                 return None
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
+        if _SHUTDOWN_FORCE.is_set():
+            break
         if time.monotonic() >= deadline:
             break
         time.sleep(0.05)
     pos = getattr(strategy, "_current_position", None)
     pending = getattr(strategy, "_pending_native_exit", None)
+    remaining_qty = 0.0
+    getter = getattr(strategy, "_shutdown_remaining_quantity", None)
+    if callable(getter):
+        try:
+            remaining_qty = float(getter() or 0.0)
+        except Exception:
+            remaining_qty = 0.0
+    if remaining_qty <= 0.0:
+        try:
+            pending_dict = pending if isinstance(pending, dict) else {}
+            remaining_qty = float(pending_dict.get("remaining_quantity") or 0.0)
+        except Exception:
+            remaining_qty = 0.0
     reason = (
         "shutdown_close_not_booked"
+        + f" remaining_quantity={remaining_qty:.6f}"
         + (f" position={getattr(pos, 'direction', None)}" if pos is not None else "")
         + (f" pending_exit={pending.get('reason')}" if isinstance(pending, dict) else "")
         + (f" error={last_error}" if last_error else "")
+        + f"; {SHUTDOWN_FLATTEN_HINT}"
     )
-    if log is not None:
-        log.critical(
-            "[shutdown] result incomplete: %s (waited %.2fs); final snapshot "
-            "will not report a complete PnL",
-            reason, wait,
-        )
+    _log = log if log is not None else logging.getLogger("live.main")
+    _log.critical(
+        "[shutdown] result incomplete: %s (waited %.2fs); protective stop "
+        "kept at venue for the remaining quantity; %s; final snapshot "
+        "will not report a complete PnL",
+        reason, wait, SHUTDOWN_FLATTEN_HINT,
+    )
     return reason
 
 
@@ -3814,6 +3841,11 @@ class _PublisherThread(threading.Thread):
         pnl_total = round(capital - self._initial_capital, 4)
         pnl_pct = round((pnl_total / self._initial_capital) * 100, 4) if self._initial_capital else 0.0
         _incomplete_reason = getattr(self, "_shutdown_incomplete_reason", None)
+        if not _incomplete_reason:
+            _incomplete_reason = getattr(
+                getattr(self, "_strategy", None),
+                "_native_result_incomplete_reason", None,
+            )
         if _incomplete_reason:
             # A shutdown close whose fills did not arrive leaves the ledger
             # incomplete; never publish the stale number as a complete result.
@@ -4753,7 +4785,10 @@ def _flatten_strategy_position(strategy: Any, instrument_id: Any) -> None:
         _live_intrabar_active,
     )
 
-    if _live_intrabar_active(strategy):
+    if (
+        _live_intrabar_active(strategy)
+        and getattr(strategy, "_current_position", None) is not None
+    ):
         # Live intrabar sessions own closes through IntrabarProtection
         # (T17/S6): route the stale-position flatten through that single owner
         # so a close already in flight is never duplicated by the watchdog.
@@ -4767,6 +4802,8 @@ def _flatten_strategy_position(strategy: Any, instrument_id: Any) -> None:
         )
         if not sent and not (
             owner.close_in_flight or owner._has_live_market_close()
+            # A refused close is waiting for its next slot: it is on its way.
+            or owner.close_retry_at_ms is not None
         ):
             raise RuntimeError(
                 "stale-position flatten close was not dispatched by protection",
@@ -7301,6 +7338,7 @@ def main() -> None:
     strategy_inst._config.live_snapshot_flush_callback = publisher.flush_now
 
     # ── Signal handler for graceful shutdown ───────────────────────────────────
+    _SHUTDOWN_FORCE.clear()
     _handle_signal = _build_signal_handler(node, _shutdown_requested, log)
 
     signal.signal(signal.SIGINT, _handle_signal)
@@ -7513,6 +7551,15 @@ def main() -> None:
                     "next arm — see docs NEEDS-LIVE-EVIDENCE note.",
                     pending_exit.get("reason"),
                 )
+            elif shutdown_incomplete_reason:
+                # Nothing tracked, but the account is not proved flat (an entry
+                # filled after on_stop): never persist a false flat.
+                position_data = {
+                    "unconfirmed_exit": True,
+                    "exit_reason": "shutdown_incomplete",
+                    "intended_price": None,
+                    "intended_time_ms": None,
+                }
             else:
                 position_data = None
         except Exception:
@@ -7654,7 +7701,14 @@ def _build_signal_handler(
     """
     def handler(signum: int, frame: Any) -> None:
         if shutdown_requested.is_set():
-            return  # already shutting down — double-stop guard
+            # Second Ctrl+C: never stop the node twice; only skip the bounded
+            # shutdown wait so the honest state is persisted at once.
+            _SHUTDOWN_FORCE.set()
+            log.warning(
+                "Second shutdown signal (%s) — skipping the bounded close wait.",
+                signum,
+            )
+            return
         shutdown_requested.set()
         log.info("Shutdown signal received (%s) — stopping TradingNode...", signum)
         node.kernel.loop.call_soon_threadsafe(node.stop)

@@ -112,14 +112,14 @@
 > en sesiones live intrabar de testnet/mainnet se mantiene `reconciliation=True`
 > con `position_check_interval_secs=None` y `open_check_interval_secs=None`.
 > `PeriodicMassStatusReconciler` (`backend_nautilus/live/mass_status.py`) corre
-> sobre tiempo de exchange cada 30 s plano y cada 10 s con posición u orden
+> sobre tiempo de exchange cada 30 s plano y cada 5 s en la sesión de producción con posición u orden (10 s por defecto en los tests de contrato)
 > viva; cada lectura consulta solo posición, órdenes algo abiertas y normales
 > abiertas (peso 11) y no escribe nada. Una lectura cuenta solo si las tres
 > consultas salieron bien y no hubo un cambio material de orden o posición
 > durante su vuelo; un pedido rechazado por el venue no cambia nada, así que no
 > descarta la lectura ni extiende el settle. Si se descarta se reintenta a 1 s.
 > Cota de liveness: con consultas de hasta T segundos, una lectura programada
-> termina y cuenta dentro de la cadencia expuesta más T (10 s + T; REST 1-3 s,
+> termina y cuenta dentro de la cadencia expuesta más T (5 s + T en producción; REST 1-3 s,
 > T <= 3 s ⇒ 13 s) aun con todos los reintentos de la estrategia rechazados.
 > Presupuesto: una lectura pesa 11; un reconnect pide detección inmediata y
 > permite como máximo una confirmación rápida; toda otra lectura espera ≥1 s

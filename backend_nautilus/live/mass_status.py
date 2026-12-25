@@ -142,6 +142,9 @@ logger = logging.getLogger("backend_nautilus.live.mass_status")
 # Cadence on exchange event time (milliseconds come from the tick timestamp).
 MASS_STATUS_INTERVAL_S = 30.0
 MASS_STATUS_EXPOSURE_INTERVAL_S = 10.0
+# T20/S6: the production live intrabar session reads the venue every 5 s with
+# an exposed position (the budget still holds: reconnect gate caps at 120/min).
+MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S = 5.0
 
 # A discarded/incomplete/activity read is retried after this spacing.
 DIFFERENCE_RETRY_INTERVAL_S = 1.0
@@ -1175,6 +1178,15 @@ class PeriodicMassStatusReconciler:
         for fill in fills:
             try:
                 fill.client_order_id = cache_order.client_order_id
+                comm = getattr(fill, "commission", None)
+                cur = getattr(getattr(comm, "currency", None), "code", None)
+                if comm is not None:
+                    self._record_repair_commission(
+                        cache_order.client_order_id,
+                        getattr(fill, "last_qty", None),
+                        getattr(fill, "last_px", None),
+                        comm, cur,
+                    )
                 self._engine.reconcile_execution_report(fill)
             except Exception as exc:
                 logger.debug(
@@ -1199,8 +1211,63 @@ class PeriodicMassStatusReconciler:
             return False
         return True
 
+    def _record_repair_commission(
+        self, cid: Any, qty: Any, price: Any, commission: Any,
+        currency: Any = None,
+    ) -> None:
+        record = getattr(self._strategy, "_record_live_repair_commission", None)
+        if callable(record):
+            try:
+                record(cid, qty, price, commission, currency)
+            except Exception:
+                pass
+
+    def _unbooked_trade_price(
+        self, pos_diff: float, trades: list[Any],
+    ) -> Optional[Decimal]:
+        """Volume-weighted price of the venue trades that prove the difference."""
+        maps = self._order_maps()
+        if maps is None:
+            return None
+        vid_to_cid = maps["vid_to_cid"]
+        want_buy = pos_diff > 0
+        left = abs(float(pos_diff))
+        qty_sum = 0.0
+        notional = 0.0
+        for trade in sorted(
+            trades,
+            key=lambda t: (int(getattr(t, "time", 0) or 0), int(getattr(t, "id", 0) or 0)),
+        ):
+            key = str(getattr(trade, "orderId", None))
+            cid = vid_to_cid.get(key)
+            if cid is not None:
+                # A session order's own trades are booked on that order.
+                continue
+            buyer = bool(getattr(trade, "buyer", False))
+            if buyer != want_buy:
+                continue
+            try:
+                qty = float(trade.qty)
+                px = float(trade.price)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0.0 or px <= 0.0 or not math.isfinite(px):
+                continue
+            take = min(left, qty)
+            qty_sum += take
+            notional += take * px
+            left -= take
+            if left <= 1e-9:
+                break
+        if qty_sum <= 1e-12 or left > 1e-9:
+            return None
+        price = notional / qty_sum
+        return Decimal(str(price))
+
     async def _resolve_position_diff(
         self, pos_diff: float, snapshot: dict[str, Any], now_ms: float,
+        *, proven_price: Optional[Decimal] = None,
+        trades: Optional[list[Any]] = None,
     ) -> bool:
         """Resolve a remaining position difference in the direction of venue.
 
@@ -1236,6 +1303,8 @@ class PeriodicMassStatusReconciler:
                     avg_px = Decimal(str(last))
                 except Exception:
                     avg_px = None
+        if proven_price is not None:
+            avg_px = proven_price
         if avg_px is None:
             avg_px = Decimal("0")
         qty = instrument.make_qty(abs(pos_diff))
@@ -1278,6 +1347,44 @@ class PeriodicMassStatusReconciler:
                         register(self._strategy)
             except Exception:
                 added_claim = False
+        if proven_price is not None and trades:
+            commission = 0.0
+            currency = None
+            maps = self._order_maps() or {"vid_to_cid": {}}
+            left = abs(float(pos_diff))
+            want_buy = pos_diff > 0
+            for trade in sorted(
+                trades,
+                key=lambda t: (
+                    int(getattr(t, "time", 0) or 0),
+                    int(getattr(t, "id", 0) or 0),
+                ),
+            ):
+                key = str(getattr(trade, "orderId", None))
+                if maps["vid_to_cid"].get(key) is not None:
+                    continue
+                if bool(getattr(trade, "buyer", False)) != want_buy:
+                    continue
+                try:
+                    tqty = float(trade.qty)
+                except (TypeError, ValueError):
+                    continue
+                if tqty <= 0.0:
+                    continue
+                take = min(left, tqty)
+                try:
+                    full_comm = float(getattr(trade, "commission", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    full_comm = 0.0
+                commission += full_comm * (take / tqty)
+                currency = getattr(trade, "commissionAsset", currency) or currency
+                left -= take
+                if left <= 1e-9:
+                    break
+            if commission > 0.0:
+                self._record_repair_commission(
+                    report.client_order_id, qty, avg_px, commission, currency,
+                )
         try:
             engine.reconcile_execution_report(report)
         except Exception as exc:
@@ -1635,6 +1742,15 @@ class PeriodicMassStatusReconciler:
                     ),
                 )
                 fill.client_order_id = order.client_order_id
+                comm = getattr(fill, "commission", None)
+                cur = getattr(getattr(comm, "currency", None), "code", None)
+                if comm is not None:
+                    self._record_repair_commission(
+                        order.client_order_id,
+                        getattr(trade, "qty", None),
+                        getattr(trade, "price", None),
+                        comm, cur or getattr(trade, "commissionAsset", None),
+                    )
                 self._engine.reconcile_execution_report(fill)
                 booked_ids.setdefault(cid, set()).add(tid_text)
                 booked += 1
@@ -1695,11 +1811,15 @@ class PeriodicMassStatusReconciler:
                 ):
                     position_unproved = True
                     ok = False
-                elif not await self._resolve_position_diff(
-                    remaining, snapshot, now_ms,
-                ):
-                    position_unproved = True
-                    ok = False
+                else:
+                    proven_price = self._unbooked_trade_price(remaining, trades)
+                    if not await self._resolve_position_diff(
+                        remaining, snapshot, now_ms,
+                        proven_price=proven_price,
+                        trades=trades,
+                    ):
+                        position_unproved = True
+                        ok = False
         after = self._state_signature()
         changed = before is not None and after is not None and before != after
         self._last_difference = {

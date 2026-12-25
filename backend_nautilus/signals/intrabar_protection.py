@@ -618,7 +618,7 @@ class IntrabarProtection:
             if born <= 0 or now - born < _YOUNG_ORDER_MS:
                 self._schedule_pending_cancel(now, text, is_stop=is_stop)
                 return False
-        if not self._cancel_ready(now, text):
+        if not force and not self._cancel_ready(now, text):
             rec = self.cancel_attempts.get(text)
             if rec is not None and rec.get("done"):
                 return False
@@ -2714,7 +2714,9 @@ class IntrabarProtection:
             return True
         if is_stop_tag and (pos_now is None or open_now <= 1e-12):
             if order_ev is not None and not _order_is_closed(order_ev):
-                self._cancel_stop(order_ev)
+                self._cancel_order_cid(
+                    text, is_stop=True, order=order_ev, force=True,
+                )
             self.stop_ids.discard(text)
             if _cid(getattr(self.s, "_bracket_sl_id", None)) == text:
                 self.s._bracket_sl_id = None
@@ -2733,7 +2735,9 @@ class IntrabarProtection:
             # Late acceptance of a stop already treated as gone/untracked:
             # reconcile by cancelling this live order instead of leaving it.
             if order_ev is not None and not _order_is_closed(order_ev):
-                self._cancel_stop(order_ev)
+                self._cancel_order_cid(
+                    text, is_stop=True, order=order_ev, force=True,
+                )
             else:
                 self._remember_terminal(text)
             return True
@@ -4440,10 +4444,10 @@ class IntrabarProtection:
         if pending.get("source") != "bracket_fill":
             return False
         logger.warning(
-            "[native] on_stop during a bracket fill (%s): cancelling protective orders "
-            "and closing the remainder.", pending.get("reason"),
+            "[native] on_stop during a bracket fill (%s): keeping the protective "
+            "stop until the remainder close fills.", pending.get("reason"),
         )
-        self.cancel_brackets()
+        self.s.__dict__["_shutdown_keep_stop"] = True
         state = self.classification()
         open_qty = state["open_qty"]
         if open_qty > 1e-12:
@@ -4793,6 +4797,20 @@ class IntrabarProtection:
             self._safety_net_start_ms = None
             self._safety_net_logged = False
             return
+        if (
+            abs(float(state.get("net") or 0.0)) <= 1e-9
+            and getattr(self.s, "_current_position", None) is not None
+            and getattr(self.s, "_pending_native_exit", None) is None
+        ):
+            settle = getattr(self.s, "_settle_flat_belief_from_venue", None)
+            if callable(settle):
+                try:
+                    if settle(now):
+                        self._safety_net_start_ms = None
+                        self._safety_net_logged = False
+                        return
+                except Exception:
+                    pass
         if self._safety_net_start_ms is None:
             self._safety_net_start_ms = now
             return

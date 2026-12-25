@@ -160,8 +160,8 @@ def test_silence_exchange_time_uses_offset_advances_and_never_goes_back(tmp_path
     assert len(timers) >= 3, calls
     steps = [b - a for a, b in zip(timers, timers[1:])]
     assert all(step == pytest.approx(250.0) for step in steps), timers
-    # local clock B+t minus offset (-2000) = exchange B+t+2000
-    assert timers[0] == pytest.approx((B + 1_250.0) + 2_000.0, abs=50.0)
+    # The last tick was at B+1010; the offset of the local clock never enters.
+    assert B + 1_010.0 < timers[0] <= B + 1_510.0
     # A data tick with an older exchange timestamp must not move schedules back.
     old_ts_ms = v.t - 500
     s.on_trade_tick(

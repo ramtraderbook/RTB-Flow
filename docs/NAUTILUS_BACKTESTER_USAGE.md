@@ -432,12 +432,22 @@ evaluation:
   position sweeps all remaining reduce-only orders. While a stop is executing
   no target is modified or resized (excess target legs may only be cancelled),
   and rejected stop-resize retries remain covered by the old accepted stop.
-  **Lost reports without a reconnect (T11/S6/S12/S19/S20):** real
+  **Shutdown (T20/S6):** on a live intrabar stop the protective stop stays at the
+  venue until the `on_stop` close has filled; a refused, partial or unanswered
+  close keeps the remaining quantity covered, retries within a bounded 9 s and
+  ends with a CRITICAL naming the remaining quantity and the flatten command
+  (`POST /api/nautilus/live/flatten` or `logs/sessions/<id>/flatten.request`).
+  An entry in flight at Ctrl+C is cancelled or protected and never persisted as
+  flat; a second Ctrl+C skips the bounded wait without a second `node.stop()`.
+  **Foreign orders and the ledger (T20/S20):** only the session's own fills and
+  the part of a foreign close that ends its position enter the result; an
+  unexplained check marks the result incomplete and keeps the previous numbers
+  instead of writing a guess. **Lost reports without a reconnect (T11/S6/S12/S19/S20):** real
   testnet/mainnet intrabar sessions keep `LiveExecEngineConfig`
   `reconciliation=True` but `position_check_interval_secs=None` and
   `open_check_interval_secs=None`. Instead, `PeriodicMassStatusReconciler`
   (`backend_nautilus/live/mass_status.py`) runs detection first on exchange
-  event time every 30 s while flat and every 10 s with a position or live
+  event time every 30 s while flat and every 5 s with a position or live
   order. One read queries only the symbol position, open algo orders and open
   normal orders (request weight 11) and writes nothing. A read counts only
   when all three queries succeeded and no material order/position change of
@@ -448,7 +458,7 @@ evaluation:
   strategy retry storms over a lost report no longer starve detection. A
   discarded read is retried after 1 s. Liveness bound: with each query round
   trip completing within T seconds, a scheduled read completes and counts
-  within one exposure cadence plus T (10 s + T; T <= 3 s with REST 1 to 3 s
+  within one exposure cadence plus T (5 s + T in the production launcher; T <= 3 s with REST 1 to 3 s
   = 13 s) even while the venue refuses every strategy retry.
   Request budget: one read is 11 weight. A reconnect asks for an immediate
   detection read and allows at most one fast confirmation; every other read
