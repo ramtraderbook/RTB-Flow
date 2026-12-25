@@ -276,6 +276,96 @@ funding, no live or fill evidence; full numbers and log are in
 `D:/RTB-Flow/results/multi_signal/drought/v6/` (`results.json`, `selection.json`,
 `run.log`, `DECISIONS.md`).
 
+## Pre-registered reasoned-information study (V7, 2026-12-25)
+
+**Still NOT approved for paper or real money.** This study tested whether three
+reasoned families of hourly information could improve the frozen candidate. The
+protocol was sealed before any result (sha256
+`78669041cae57aae43866949302115972a7a72528b945e7a5c07947db084f15b`, verified and copied
+byte-identical to `scripts/research/btc_multi_signal/reference/PROTOCOL_V7_IMPROVE.md`),
+and every ambiguous reading was written in
+`scripts/research/btc_multi_signal/improve/DECISIONS.md` before any feature was evaluated
+against returns.
+
+**Diagnosis.** Reproducing `improve/attr.py` (ridge 72 h, rank correlation of each
+feature group's contribution with the next 72 h) gave delta/footprint +0.063
+(2021-23), +0.095 (2024-01..2025-03), -0.106 (2025-04..2026-07) and +0.023 after;
+DOM stayed positive in every period (+0.017, +0.097, +0.042, +0.100). In the losing
+stretch perpetual aggression pointed the wrong way, so the model lacked a feature to
+tell real aggression from absorbed or leveraged aggression. Three families were added
+to the 101-feature base model, all hourly and known at the hour close:
+- **F1 spot versus perpetual (14 features):** is there real spot money behind the move?
+  Spot/perpetual delta ratios (4/24/72/168 h), their difference, spot share of total
+  volume (24/168 h), premium means (4/24/168 h) and its 24 h change, using Binance spot
+  1 h klines and premium index.
+- **F2 flow response (12 features):** is price obeying the aggression? Rolling slopes
+  of hourly return on hourly delta ratio (168/720 h), a 30-day correlation between the
+  24 h delta ratio and the following completed 24 h return (`AGREE`), and products of
+  AGREE and of the 168 h slope with existing delta/absorption features.
+- **F3 trapped traders (15 features):** who is losing and may be forced out? From the
+  1 m footprint, distance of price to average aggressive buy/sell prices over
+  24/72/168 h divided by daily volatility and clipped at +/-6, plus bounded shares of
+  buys above and sells below current price (and their difference), centred on their
+  trailing 60-day mean.
+
+Model, targets, 5 seeds, monthly retraining, purge, 12-rule position, 5-minute delay,
+6.5 bps plus funding were unchanged. Reproductions before selection: frozen B
++19.3206%/yr, Sharpe 1.31635, drawdown 26.2906% (within 0.01 of 19.321/1.3163/26.291);
+the retrained `base_dom` month 2024-01 matched `pred_v3` to
+2.8e-17 maximum absolute difference. Feature causality was proven by replacing all
+inputs after 2024-06-15 12:00 with garbage: base, DOM, F1, F2 and F3 rows before the cut
+were unchanged (max difference 0.0); F3 rolling bucket sums matched an independent
+brute-force calculation on two real hours to 2.6e-14. One alignment bug was found after
+the first A_F1 number (parquet microsecond timestamps made F1 all NaN); only that bug
+was fixed, both numbers are in `DECISIONS.md` and `results.json`, and the reported run
+is the fixed one. Data caveat kept and declared: Binance spot had zero fees from
+2022-07 to 2023-03, inflating spot volume; missing spot/premium hours stay missing.
+
+**Step 1 on A (2021-01-01..2024-01-01, 6,570 decisions, no DOM, base rebuilt with 5
+seeds).** A family passes only if all three hold: Sharpe at least 0.05 above base,
+month-block bootstrap one-sided p of the daily net difference <= 0.20, and annual
+return above base in at least 2 of 2021/2022/2023.
+
+| Model on A | Annual | Sharpe | Drawdown | 2021 / 2022 / 2023 | p | Years > base | Pass |
+|---|---:|---:|---:|---|---:|---:|:---:|
+| Base (101 features, 5 seeds) | 22.72% | 1.516 | 16.11% | 25.07 / -4.01 / 47.11 | — | — | — |
+| + F1 spot/perp | 19.59% | 1.348 | 17.27% | 25.55 / -5.86 / 39.10 | 0.789 | 1/3 | no |
+| + F2 flow response | 21.95% | 1.567 | 10.02% | 15.92 / 7.20 / 42.74 | 0.557 | 1/3 | no |
+| + F3 trapped traders | 22.36% | 1.462 | 13.57% | 25.73 / -3.65 / 45.01 | 0.569 | 2/3 | no |
+
+**Selection and Step 2 on B.** No family passed all A criteria, so the selection file
+(`chosen: null`, passed families `[]`, timestamped 2026-12-25T02:48:29Z, written before
+any B candidate/gate/descriptive computation) selects nothing. Per protocol, gates
+C1-C5 were therefore **not evaluated** (there is no candidate) and B is descriptive
+only. Window B is 2024-01-01..2026-12-15, 6,474 decisions; the frozen base and the
+three family-augmented models trained with the frozen schedule were:
+
+| Model on B | Annual | Sharpe | Drawdown | 2024 / 2025 / 2026 | 2025-04..2026-07 |
+|---|---:|---:|---:|---|---:|
+| Frozen base_dom | 19.32% | 1.316 | 26.29% | 28.41 / 1.19 / 28.78 | -8.82% |
+| base_dom + F1 | 16.21% | 1.166 | 15.15% | 23.80 / -4.74 / 30.21 | -2.73% |
+| base_dom + F2 | 25.66% | 1.711 | 18.59% | 30.49 / 6.52 / 40.67 | -0.04% |
+| base_dom + F3 | 18.44% | 1.235 | 28.04% | 25.25 / -2.71 / 33.47 | -8.14% |
+
+**Verdict: NO IMPROVEMENT.** The frozen model stays as is.
+
+**Limits that weaken the null.** F2 alone actually had a slightly higher Sharpe than
+base on A (1.567 vs 1.516, only +0.051, just over the 0.05 threshold) and lower
+drawdown, and descriptively on B it looks much better (25.66%/yr, Sharpe 1.71, and only
+-0.04%/yr in the 2025-04..2026-07 drought versus base's -8.82%/yr). It missed the
+preregistered A p-value (0.557 > 0.20) and the 2-of-3-years criterion (1/3), so it cannot
+be adopted or tested on B as a candidate; that B look is one descriptive window, and
+2024-2026 had already been used in the diagnosis that motivated the families. This
+study therefore does not prove flow response adds nothing; it proves the three families
+did not qualify under the preregistered 2021-2023 selection. It is one run, no
+parameter search after results, flat 6.5 bps plus funding, no fill/live evidence. For
+honesty, this is another three ideas on the same 2021-2026 years, on top of V1, V2, V3
+(DOM), the 12-rule average and the six V6 overlays (13 candidate ideas/studies so far
+listed by the protocol). Full numbers, features, per-run predictions, selection, logs
+and the preserved buggy-F1 artifacts are in
+`D:/RTB-Flow/results/multi_signal/improve/v7/` (`results.json`, `selection.json`,
+`features.parquet`, `pred_*.parquet`, `run.log`, `DECISIONS.md`).
+
 ## What is missing before paper trading
 
 - A supervised, continuously running collector and scorer with alerts; today the score is a
