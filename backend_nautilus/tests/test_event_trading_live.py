@@ -165,8 +165,11 @@ def test_cli_testnet_exec_rejects_intrabar_and_tif_before_network(
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert name in err
-    assert "intrabar execution on testnet is closed until the pending protection work (T8) is verified; use paper" in err
+    assert "real order submission on TESTNET (--testnet-exec) is closed" in err
+    assert "intrabar evaluation" in err
+    assert "This refusal is lifted by a supervised testnet session" in err
     if entry_order:
+        assert "taker LIMIT FOK/IOC entries" in err
         assert entry_order in err
 
 
@@ -297,7 +300,11 @@ def test_supervisor_testnet_exec_refuses_intrabar_and_tif_before_spawn(
     assert spawned == []
     msg = str(exc.value)
     assert strategy in msg
-    assert "intrabar execution on testnet is closed until the pending protection work (T8) is verified; use paper" in msg
+    assert "real order submission on TESTNET (--testnet-exec) is closed" in msg
+    assert "intrabar evaluation" in msg
+    assert "This refusal is lifted by a supervised testnet session" in msg
+    if strategy == "sup_tif_probe":
+        assert "taker LIMIT FOK/IOC entries" in msg
 
 
 # ─────────────────────────────────────────────────────────────────────────────

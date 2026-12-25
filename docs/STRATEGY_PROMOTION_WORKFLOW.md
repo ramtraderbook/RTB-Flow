@@ -712,14 +712,11 @@ synthetic dry_run reachability + emission check.
 
 **Prerequisites:**
 1. Provision Binance Futures testnet keys at `demo-fapi.binance.com`.
-2. Set in `.env`:
-   ```
-   BINANCE_FUTURES_TESTNET_API_KEY=<key>
-   BINANCE_FUTURES_TESTNET_API_SECRET=<secret>
-   TESTNET_EXEC_ENABLED=true
-   TESTNET_EXEC_DRY_RUN=false
-   ```
-   > NEVER use mainnet keys for these variables.
+2. Configure the variables `BINANCE_FUTURES_TESTNET_API_KEY`,
+   `BINANCE_FUTURES_TESTNET_API_SECRET`, `TESTNET_EXEC_ENABLED` and
+   `TESTNET_EXEC_DRY_RUN` in the process environment (never commit values, and
+   never use mainnet keys for these variables). Follow
+   `docs/REAL_OPERATION_GUIDE.md` for the operator sequence (dry run first).
 3. A passing, non-expired Step 2b latency-stress receipt for this strategy
    under `results/latency_stress/` (R4 hardening — M-latency-0). This is now
    an **ENFORCED prerequisite**, not paper-only: `run_live_nautilus.py`'s
@@ -731,11 +728,20 @@ synthetic dry_run reachability + emission check.
    sessions may bypass with `--allow-latency-unvalidated` (loudly logged,
    never used for a promotion-grade testnet run). See Step 2b above for the
    `LATENCY_RECEIPT_REQUIRE_GENERATED_AT` strict flag.
+4. A fresh, content-bound Fase C robustness receipt (`promotion_gate=ROBUST`,
+   or `CAUTION` only with `ROBUSTNESS_GATE_ACCEPT_CAUTION`) from
+   `scripts/run_scenarios_nautilus.py --yes`; `--testnet-exec` enforces the
+   same Gate 6C as paper. Diagnostic sessions may bypass with
+   `--allow-robustness-unvalidated`.
+5. `--testnet-exec` requires a dedicated `--session-id`, and an armed startup
+   refuses a venue that is not flat (see the flatten tool in the operator
+   guide). Event modes (`interval`/`on_change`) and `limit_fok`/`limit_ioc`
+   remain refused on real testnet until a supervised testnet session passes.
 
 **Run:**
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
-    scripts/run_live_nautilus.py --strategy <name> --testnet-exec
+    scripts/run_live_nautilus.py --strategy <name> --testnet-exec --session-id <unique-id>
 ```
 `--testnet-exec` auto-implies `--testnet`. Without the flag, the paper
 (Sandbox) path is byte-for-byte unchanged by that flag.
@@ -803,11 +809,14 @@ Run the automated smoke via CI or:
 | `max_position_usdt` | 500 USDT | Maximum notional per order |
 | `max_daily_loss_usdt` | 50 USDT | Session loss cap; kill-switch latches when breached |
 | `allowed_symbols` | `BTCUSDT-PERP.BINANCE` | Symbol whitelist |
-| `max_leverage` | 5× | Leverage guard |
+| `max_leverage` | 20× (`TESTNET_MAX_LEVERAGE`) | Leverage guard |
 
-Kill-switch behavior: when `session_start_equity - current_equity ≥ max_daily_loss_usdt`,
-`enabled` flips to `False` and latches for the session. `allow_exit` returns `True`
-after a trip to allow flattening a losing position.
+Kill-switch behavior: the daily loss limit is shared by the whole UTC day and
+account lane through the persistent loss ledger: realized results with fees
+plus the open loss, not the venue balance. A restart or a new session id does
+not reset the day's budget. On breach `enabled` flips to `False` and new entries
+are blocked; `allow_exit` stays `True` so a losing position can be flattened.
+The limit blocks entries; it does not close an open position by itself.
 
 **Hard safety guarantees:**
 - `assert_testnet_safe()` is called before `TradingNode` build. If the resolved
@@ -819,7 +828,9 @@ after a trip to allow flattening a losing position.
 **Known caveats:**
 - `demo-fapi.binance.com` may reject `reduce_only` exits. Set
   `TESTNET_USE_REDUCE_ONLY=false` in `.env` if exits are rejected.
-- Mid-trade restart / position reconciliation after crash is out of scope (WU 4.5).
+- Restart with a persisted or ambiguous position is fail-closed: the runner
+  refuses to arm rather than resuming mid-trade; verify/flatten with
+  `scripts/flatten_venue.py` (see `docs/REAL_OPERATION_GUIDE.md`).
 
 **Blocker:** Smoke checklist incomplete. Any log showing mainnet environment
 detection causes a hard exit and must be resolved before proceeding.
@@ -830,6 +841,10 @@ Spec: `openspec/specs/testnet-execution-safety/spec.md`.
 ---
 
 ## Step 5 — Real (Mainnet Capital)
+
+**Guía del operador:** [`docs/REAL_OPERATION_GUIDE.md`](REAL_OPERATION_GUIDE.md)
+(español, pasos exactos, alertas, rechazos y remedial). Este documento es la
+referencia del ladder; no dupliques la guía.
 
 **Status: BUILT, hard-gated OFF.** (`openspec/changes/archive/2026-07-07-paso8-real-execution-cockpit/`)
 
@@ -843,7 +858,7 @@ but every default keeps it inert.
 |-----------|--------|
 | Sustained testnet performance over meaningful sample | Operator must establish (evidence artifact, see below) |
 | Drawdown / risk-limit config reviewed and signed off | Operator must establish (`MAINNET_MAX_*` env vars) |
-| Mid-trade restart / position reconciliation logic | ✅ Implemented — `_reconcile_real_state` (sibling of `_reconcile_paper_state`) |
+| Restart reconciliation | ✅ Fail-closed — refuses to arm on any persisted or ambiguous position (does not resume mid-trade); verify/flatten with `scripts/flatten_venue.py` |
 | Mainnet execution client wired and smoke-tested (CI, no network) | ✅ Implemented — `backend_nautilus/tests/test_mainnet_execution_gate.py`, `test_reconcile_real_state.py` |
 | Explicit operator enable (separate from testnet enable) | ✅ Implemented — `MAINNET_EXEC_ENABLED`/`MAINNET_EXEC_DRY_RUN`, strictly separate from `TESTNET_*` |
 
@@ -862,18 +877,18 @@ además de todos los defaults invertidos, evidencia sostenida de testnet más un
 multi-paso. Ver el runbook secuencial abajo.
 
 **Intrabar event strategies — available today in backtest and paper; real
-testnet and mainnet closed (T5k/S17):** `evaluation.mode: interval` and
-`on_change` (including `limit_fok`/`limit_ioc`) run in Replay Nautilus and in
-paper with the same strategy code; paper (and simulated `--testnet`, which uses
-testnet market data with Sandbox/SimulatedExchange fills; API `mode=testnet`
-appends only `--testnet`) always enables native bracket exits for those modes
-and the runner logs it. Real order submission on testnet (`--testnet-exec`,
-every argparse abbreviation and supervisor path) rejects `interval`/`on_change`
-and `limit_fok`/`limit_ioc` with exit 2 before any network or node work until
-the pending protection work (T8) is verified: "intrabar execution on testnet is
-closed until the pending protection work (T8) is verified; use paper."
-`bar_close` on `--testnet-exec` is unchanged. Protection faults are visible in
-the snapshot/API (bounded `owner.faults`, per-session count and last fault under
+testnet and mainnet closed:** `evaluation.mode: interval` and `on_change`
+(including `limit_fok`/`limit_ioc`) run in Replay Nautilus and in paper with
+the same strategy code; paper (and simulated `--testnet`, which uses testnet
+market data with Sandbox/SimulatedExchange fills; API `mode=testnet` appends
+only `--testnet`) always enables native bracket exits for those modes and the
+runner logs it. Real order submission on testnet (`--testnet-exec`, every
+argparse abbreviation and supervisor path) rejects `interval`/`on_change` and
+`limit_fok`/`limit_ioc` with exit 2 before any network or node work; the
+refusal says what is closed and that a supervised testnet session that passes
+with these modes lifts it. `bar_close` on `--testnet-exec` is unchanged.
+Protection faults are visible in the snapshot/API (bounded `owner.faults`,
+per-session count and last fault under
 `protection_faults`/`protection_fault_count`/`protection_fault_last`, one
 CRITICAL per position). They subscribe to the real quote stream;
 stops/targets never fill from a price preceding entry and FOK/IOC never wait for
@@ -882,11 +897,14 @@ only (trades still drive the strategy but do not advance the simulated book
 clock); the strategy submits at the decision trade when that book is not older
 than the decision, never from a stale burst. After a TP1 partial the live stop
 is resized to the confirmed remainder for all intrabar entry types. Mainnet
-(`--real`/`--mainnet-exec`) also rejects `interval`/
-`on_change` and `limit_fok`/`limit_ioc` with exit 2 before any network or node
-work (CLI, API and supervisor) and remains blocked/gated. Testnet restart with a persisted open position
-still refuses to arm (fail-closed reconciliation); paper Sandbox boots flat.
-Session snapshots/API listings include `evaluation_mode`,
+(`--real`/`--mainnet-exec`) also rejects `interval`/`on_change`,
+`limit_fok`/`limit_ioc` and `--native-brackets` with exit 2 before any network
+or node work (CLI, API and supervisor); it stays refused until the supervised
+testnet session passes and a later task installs their protection in the
+mainnet lane. Depth actors remain SCREENING-only and are rejected outside
+paper as documented in the operator guide. Testnet restart with a persisted
+open position still refuses to arm (fail-closed reconciliation); paper Sandbox
+boots flat. Session snapshots/API listings include `evaluation_mode`,
 `evaluation_interval_seconds`, `entry_order`, `entries_killed`, and per-entry
 records/logs include decision/submit/fill times and prices for Replay
 comparison. `bar_close` live behavior/subscriptions are unchanged.
@@ -917,23 +935,43 @@ passing evidence row, or persisted policy/evidence cannot be re-derived. An
 `APPROVED_FOR_REAL` report is evidence-only: it never arms mainnet, changes env,
 starts a process, or submits an order.
 
-1. Run sustained testnet sessions and record each one's outcome into
-   `logs/mainnet_evidence.json` as `{"sessions": [{"net_pnl_usdt": ..., "ended_at": ..., "mode": "testnet"}, ...]}`.
-   The operator decides how many sessions constitute "sustained" via
-   `MAINNET_MIN_TESTNET_SESSIONS` — the gate does not impose a number.
-2. Set `MAINNET_EXEC_ENABLED=true`, `MAINNET_MAX_POSITION_USDT`,
+Follow the sequential operator steps in
+[`docs/REAL_OPERATION_GUIDE.md`](REAL_OPERATION_GUIDE.md). The short version:
+
+1. Run real testnet sessions (`--testnet-exec --session-id <id>`) and derive the
+   evidence artifact from their snapshots — **never hand-write it**:
+   `python scripts/derive_mainnet_evidence.py --sessions-dir logs/sessions --out logs/mainnet_evidence.json`.
+   Only finished (`status=offline`) testnet sessions whose snapshot proves
+   `mode=testnet`, `gate_status.enabled=true`, `gate_status.dry_run=false`,
+   `execution_venue=binance_testnet`, a non-empty `session_id` and at least one
+   `CLOSED` trade with venue `entry_order_id`/`exit_order_id` count; plain
+   `--testnet` simulated fills and old snapshots never count. The artifact has
+   fields `session_id`, `net_pnl_usdt`, `ended_at`, `mode`, `execution_venue`
+   and `venue_order_ids`. `MAINNET_MIN_TESTNET_SESSIONS` sets the required count
+   (default 20; non-positive fails closed) and `MAINNET_EVIDENCE_MAX_AGE_DAYS`
+   bounds recency (default 30 days).
+2. Put `MAINNET_EXEC_ENABLED`, `MAINNET_MAX_POSITION_USDT`,
    `MAINNET_MAX_DAILY_LOSS_USDT`, `MAINNET_MAX_LEVERAGE`, `MAINNET_CONFIRM_TOKEN`,
-   `BINANCE_API_KEY`/`BINANCE_API_SECRET` in the environment (never in a committed file).
-3. Set `MAINNET_EXEC_DRY_RUN=false` only once ready to submit real orders.
-4. Run `run_live_nautilus.py --real --confirm-mainnet <token> --session-id <unique-id> ...`
-   (or `--mainnet-exec`, same flag). `--session-id` is REQUIRED for mainnet — the
-   process refuses to start without it (see CLI flags above).
-5. **Restart reconciliation is FAIL-CLOSED, not resume.** On a mainnet restart the
-   runner **refuses to arm** if any position is persisted (or the unreliable pre-`node.run()`
-   read reports OPEN); only a genuinely clean fresh start arms. The operator must manually
-   flatten/verify on the exchange (or start a fresh session) first. Full mechanism (why the
-   pre-run read is untrustworthy, `RealReconciliationRefusedError`, diagnostic snapshot,
-   `sys.exit(2)`, and the deferred mid-trade resume follow-up) → `docs/NAUTILUS_STATUS.md` §4.3.
+   `BINANCE_API_KEY` and `BINANCE_API_SECRET` in the process environment (never
+   in a committed file), and earn fresh content-bound latency and robustness
+   receipts for the exact YAML; mainnet refuses the `--allow-*-unvalidated`
+   escape hatches.
+3. Keep `MAINNET_EXEC_DRY_RUN` at its default for the first run (dry run, zero
+   orders); switch it to its real-execution value only once ready to submit.
+4. Run `.venv-nautilus/Scripts/python.exe scripts/run_live_nautilus.py --strategy <name> --real --confirm-mainnet <token> --session-id <unique-id> --leverage <n>`
+   (`--mainnet-exec` is the same flag). `--session-id` is REQUIRED and
+   `--leverage` must not exceed `MAINNET_MAX_LEVERAGE` (default 3). Check the
+   venue is flat first with `scripts/flatten_venue.py` (add `--mainnet` to read
+   the real venue).
+5. **Restart reconciliation is FAIL-CLOSED, not resume.** On a mainnet restart
+   the runner refuses to arm on any persisted position, anomaly, unverifiable
+   recovery state, same-UTC-day kill-switch trip, or vanished position whose
+   realized result is unknown (until `--declare-daily-result <USDT>` records it
+   in the UTC-day ledger). Verify/flatten the venue with
+   `scripts/flatten_venue.py --mainnet` and fix the state before retrying. A
+   fresh session id does not reset the shared UTC-day/account daily-loss ledger.
+   Full mechanism → `docs/NAUTILUS_STATUS.md` §4.3 and
+   `docs/REAL_OPERATION_GUIDE.md`.
 
 **Fidelity note:** this lane is a no-op in backtest — never imported/instantiated
 during `BacktestEngine` runs, same category as the testnet exit-rejection

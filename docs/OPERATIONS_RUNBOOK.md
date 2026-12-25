@@ -84,7 +84,7 @@ El checkpoint en caliente conserva los 2 más recientes en data/indicator_node_s
 
 Arranque manual por decisión del owner (2026-11-19): no se usan tareas programadas, carpeta Inicio ni otra automatización de Windows, porque el VPS es temporal y todo lo necesario para operar debe vivir en el repositorio. Tras un reinicio del host o al cerrar su consola, volver a ejecutar `scripts\start_monitor.cmd`.
 
-Credenciales en `%LOCALAPPDATA%\RTB-Flow\telegram_monitor.ini`, nunca en el `.env` del repositorio; ver formato en [ensayo](RTB_FLOW_DATA_LAB_REHEARSAL.md). El monitor requiere arranque manual; no se ha verificado arranque automático tras reboot ni sustituye vigilancia externa de la caída del host. La evidencia registrada no confirma entrega Telegram en vivo.
+Credenciales en `%LOCALAPPDATA%\RTB-Flow\telegram_monitor.ini`, nunca en el `.env` del repositorio; ver formato en [ensayo](RTB_FLOW_DATA_LAB_REHEARSAL.md). El monitor requiere arranque manual; no se ha verificado arranque automático tras reboot ni sustituye vigilancia externa de la caída del host. La evidencia registrada no confirma entrega Telegram en vivo. Además de Data, el monitor lee `logs/sessions/*/snapshot.json` y alerta por sesión (muerte con posible posición abierta con el comando `flatten_venue.py`, falla de protección, diferencia sin probar con el venue, kill switch y retención de entradas por demora de datos); el significado de cada alerta está en [REAL_OPERATION_GUIDE.md](REAL_OPERATION_GUIDE.md).
 
 ## Bots
 
@@ -94,7 +94,7 @@ El supervisor recibe nodos, no tiene subcomandos `start`, `status`, `stop`, `log
 python scripts\trading_supervisor.py --node strategy=momentum_long,session_id=ml_001
 ```
 
-Corre en primer plano; Ctrl+C solicita parada de los nodos y espera su salida. Para volver a iniciarlo, ejecutar otra vez el comando autorizado. Estado en `logs/fleet/supervisor_state.json` y `logs/sessions/<session_id>/snapshot.json`; log en consola y `logs/trading_supervisor.log`. `--hold` mantiene el supervisor vivo cuando todos los nodos terminan para control Fleet. No habilita órdenes reales ni reemplaza los gates de promoción.
+Corre en primer plano; Ctrl+C solicita parada de los nodos y espera su salida. Para volver a iniciarlo, ejecutar otra vez el comando autorizado. Estado en `logs/fleet/supervisor_state.json` y `logs/sessions/<session_id>/snapshot.json`; log en consola y `logs/trading_supervisor.log`. `--hold` mantiene el supervisor vivo cuando todos los nodos terminan para control Fleet. No saltea los gates de promoción ni los cinco gates de mainnet; tampoco aplana una sesión por su cuenta: Fleet y la lista de sesiones muestran el comando exacto de `scripts/flatten_venue.py`. Para operar en real (dry run primero, arming, alertas, parada/desarme y rechazos) usar [REAL_OPERATION_GUIDE.md](REAL_OPERATION_GUIDE.md).
 
 ## Retraso de datos en sesiones intrabar (S21)
 

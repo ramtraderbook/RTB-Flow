@@ -2006,6 +2006,94 @@ def _serialize_open_position(pos: Any) -> dict:
         payload["size_usdt"] = _finite_float_or_default(size_usdt, 0.0)
     return payload
 
+
+def _snapshot_order_id_text(value: Any) -> Optional[str]:
+    """Serialize a Nautilus order id value to plain text (or None)."""
+    if value is None:
+        return None
+    raw = getattr(value, "value", value)
+    if callable(raw):
+        raw = value
+    text = str(raw)
+    for prefix in ("ClientOrderId('", "VenueOrderId('"):
+        if text.startswith(prefix) and text.endswith("')"):
+            text = text[len(prefix):-2]
+            break
+    text = text.strip()
+    return text or None
+
+
+def _snapshot_order_enum_text(value: Any, *, int_map: dict) -> Optional[str]:
+    if value is None:
+        return None
+    name = getattr(value, "name", None)
+    if isinstance(name, str) and name:
+        return name.upper()
+    raw = getattr(value, "value", value)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return int_map.get(raw)
+    text = str(raw).strip().upper()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    if text.startswith("ORDERTYPE.") or text.startswith("ORDERSIDE."):
+        text = text.rsplit(".", 1)[-1]
+    return text or None
+
+
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _serialize_open_order_for_snapshot(order: Any) -> dict:
+    """Publish one working order in the optional snapshot `open_orders` shape."""
+    quantity = _finite_float_or_none(getattr(order, "quantity", 0.0))
+    return {
+        "client_order_id": _snapshot_order_id_text(
+            getattr(order, "client_order_id", None)
+        ),
+        "venue_order_id": _snapshot_order_id_text(
+            getattr(order, "venue_order_id", None)
+        ),
+        "type": _snapshot_order_enum_text(
+            getattr(order, "order_type", None),
+            int_map={},
+        ) or "",
+        "side": _snapshot_order_enum_text(
+            getattr(order, "side", None),
+            int_map={1: "BUY", 2: "SELL"},
+        ),
+        "quantity": quantity if quantity is not None else 0.0,
+        "reduce_only": bool(getattr(order, "is_reduce_only", False)),
+        "price": _finite_float_or_none(getattr(order, "price", None)),
+        "trigger_price": _finite_float_or_none(getattr(order, "trigger_price", None)),
+    }
+
+
+def _bounded_open_orders_for_snapshot(orders: Any, limit: int) -> list[dict]:
+    """Sort deterministically, serialize at most `limit` orders (cheap)."""
+    if not orders:
+        return []
+    items = list(orders)
+    items.sort(
+        key=lambda order: (
+            _snapshot_order_id_text(getattr(order, "client_order_id", None)) or "",
+            _snapshot_order_id_text(getattr(order, "venue_order_id", None)) or "",
+        )
+    )
+    bounded: list[dict] = []
+    cap = max(int(limit), 0)
+    for order in items[:cap]:
+        try:
+            bounded.append(_serialize_open_order_for_snapshot(order))
+        except Exception:
+            continue
+    return bounded
+
+
 def _resolve_session_paths(args: argparse.Namespace) -> tuple[str, str, str, str]:
     """Resolve per-session IO file paths from CLI args.
 
@@ -3055,13 +3143,15 @@ def _reconcile_real_state(
             log.warning(
                 "real reconciliation: REFUSING TO ARM — kill switch was tripped "
                 "in a prior run of this session; a restart must not silently "
-                "re-seed the daily-loss budget. A fresh session or explicit "
-                "operator reset is required."
+                "re-seed the daily-loss budget. This refusal is day-scoped: "
+                "wait for the next UTC day (a fresh session on the same UTC "
+                "day is still refused by the daily-loss ledger)."
             )
             raise RealReconciliationRefusedError(
                 "mainnet kill-switch sticky: kill switch tripped in a prior "
-                "session run; a fresh session or explicit operator reset is "
-                "required — refusing to arm."
+                "session run; wait for the next UTC day (a fresh session on "
+                "the same UTC day is still refused by the daily-loss ledger) "
+                "— refusing to arm."
             )
 
     persisted_position = persisted_state.get("position")
@@ -3281,12 +3371,15 @@ def _reconcile_testnet_state(
             log.warning(
                 "testnet-exec reconciliation: REFUSING TO ARM — kill switch was "
                 "tripped in a prior run of this session; a restart must not "
-                "silently re-seed the daily-loss budget."
+                "silently re-seed the daily-loss budget. This refusal is "
+                "day-scoped: wait for the next UTC day (a fresh session on the "
+                "same UTC day is still refused by the daily-loss ledger)."
             )
             raise TestnetReconciliationRefusedError(
                 "testnet-exec kill-switch sticky: kill switch tripped in a prior "
-                "session run; a fresh session or explicit operator reset is "
-                "required — refusing to arm."
+                "session run; wait for the next UTC day (a fresh session on the "
+                "same UTC day is still refused by the daily-loss ledger) — "
+                "refusing to arm."
             )
 
     persisted_position = persisted_state.get("position")
@@ -3580,6 +3673,7 @@ class _PublisherThread(threading.Thread):
     _MAX_TRADE_HISTORY = 2000   # safety cap — all trades up to this limit
     _MAX_SIGNAL_LOG = 200       # last N signals with full evaluation
     _MAX_OHLC_BARS = 200        # last 200 5m bars (~16h of data)
+    _MAX_OPEN_ORDERS = 20       # bounded working-order list in the snapshot
     _INTERVAL_S = 0.5
 
     # Keys published to the indicators section of the snapshot.
@@ -3641,6 +3735,12 @@ class _PublisherThread(threading.Thread):
         # has no external venue account, so the real-account read is skipped and
         # account_status always reports source="internal_ledger" there.
         self._instrument_id = instrument_id
+        # S6/S7: working orders read from the strategy cache on the engine loop
+        # thread and published as bounded `open_orders` (the publisher itself
+        # runs in a background thread and never touches the cache directly).
+        self._open_orders_lock = threading.Lock()
+        self._open_orders_snapshot: list[dict] = []
+        self._open_orders_refresh_pending = False
         # Optional _FlattenFileWatcherThread reference (JD round-1 fix F9): used
         # ONLY to read its last_result/last_error observability fields into the
         # snapshot — never to control the watcher's lifecycle from this thread.
@@ -3891,8 +3991,64 @@ class _PublisherThread(threading.Thread):
         except Exception:
             pass
 
+    def _capture_open_orders_on_loop(self) -> None:
+        """Read working orders from the cache (must run on the engine loop)."""
+        orders: Optional[list[dict]] = None
+        try:
+            strategy = self._strategy
+            cache = getattr(strategy, "cache", None)
+            instrument_id = self._instrument_id or getattr(
+                strategy, "_instrument_id", None
+            )
+            if cache is not None and instrument_id is not None:
+                raw = cache.orders_open(instrument_id=instrument_id)
+                orders = _bounded_open_orders_for_snapshot(
+                    raw, self._MAX_OPEN_ORDERS,
+                )
+            else:
+                orders = []
+        except Exception as exc:
+            # Keep the last known list on a failed read: never claim flat.
+            self._log.debug("Open-orders snapshot read failed: %s", exc)
+            orders = None
+        with self._open_orders_lock:
+            if orders is not None:
+                self._open_orders_snapshot = orders
+            self._open_orders_refresh_pending = False
+
+    def _refresh_open_orders(self) -> None:
+        """Schedule a cheap loop-thread cache read when the publisher is apart."""
+        loop = None
+        try:
+            node = self._node
+            kernel = getattr(node, "kernel", None) if node is not None else None
+            loop = getattr(kernel, "loop", None)
+        except Exception:
+            loop = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if loop is not None and loop is not running_loop:
+            with self._open_orders_lock:
+                if self._open_orders_refresh_pending:
+                    return
+                self._open_orders_refresh_pending = True
+            try:
+                loop.call_soon_threadsafe(self._capture_open_orders_on_loop)
+            except Exception:
+                with self._open_orders_lock:
+                    self._open_orders_refresh_pending = False
+        else:
+            # Already on the engine loop (flush_now) or no loop in a unit
+            # harness: safe to read synchronously.
+            self._capture_open_orders_on_loop()
+
     def _build_snapshot(self) -> dict:
         """Build the live state snapshot dict from current strategy/registry state."""
+        self._refresh_open_orders()
+        with self._open_orders_lock:
+            open_orders_snapshot = [dict(order) for order in self._open_orders_snapshot]
         now_ms = int(time.time() * 1000)
         uptime_s = int(time.time() - self._start_ts)
 
@@ -4562,6 +4718,7 @@ class _PublisherThread(threading.Thread):
             "pnl_total": pnl_total,
             "pnl_pct": pnl_pct,
             "position": position_data,
+            "open_orders": open_orders_snapshot,
             "equity_history": [list(p) for p in self._equity_history],
             "trade_history": all_trades,
             **({"maker_cycle_undrained": True}

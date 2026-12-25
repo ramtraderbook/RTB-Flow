@@ -41,7 +41,11 @@ def requires_intrabar_native_brackets(loaded_or_strategies: Any) -> bool:
 
 
 def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
-    """Return a clear mainnet refusal for intrabar modes / FOK-IOC entries."""
+    """Return a clear mainnet refusal for intrabar modes / FOK-IOC entries.
+
+    Mainnet keeps refusing them until the supervised testnet session passes and
+    a later task installs their protection in the mainnet lane.
+    """
     strategies = _strategies(loaded_or_strategies)
     intrabar = []
     for strategy in strategies:
@@ -70,7 +74,9 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             "supported on MAINNET (--real/--mainnet-exec): "
             + ", ".join(intrabar)
             + ". interval/on_change run in paper and testnet only; use "
-            "evaluation.mode=bar_close or omit evaluation."
+            "evaluation.mode=bar_close or omit evaluation. This refusal is "
+            "lifted only after a supervised testnet session passes with these "
+            "modes and a later task installs their protection in the mainnet lane."
         )
     if tif:
         problems.append(
@@ -78,7 +84,9 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             "are not supported on MAINNET (--real/--mainnet-exec): "
             + ", ".join(tif)
             + ". limit_fok/limit_ioc run in paper and testnet only; use "
-            "execution.entry_order=market."
+            "execution.entry_order=market. This refusal is lifted only after a "
+            "supervised testnet session passes with these modes and a later task "
+            "installs their protection in the mainnet lane."
         )
     if not problems:
         return None
@@ -90,7 +98,7 @@ def testnet_exec_unsupported_reason(loaded_or_strategies: Any) -> str | None:
 
     Testnet market data with simulated execution (--testnet, API mode=testnet)
     is paper-like and accepts these modes; only real testnet submission is
-    closed until the pending protection work (T8) is verified.
+    closed, lifted by a supervised testnet session that passes with them.
     """
     strategies = _strategies(loaded_or_strategies)
     intrabar = []
@@ -117,10 +125,10 @@ def testnet_exec_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             "real order submission on TESTNET (--testnet-exec) is closed for "
             "intrabar evaluation (evaluation.mode=interval/on_change): "
             + ", ".join(intrabar)
-            + ". intrabar execution on testnet is closed until the pending "
-            "protection work (T8) is verified; use paper. Use --testnet "
-            "without --testnet-exec for simulated execution on testnet market "
-            "data, or evaluation.mode=bar_close."
+            + ". This refusal is lifted by a supervised testnet session that "
+            "passes with these modes; use paper. Use --testnet without "
+            "--testnet-exec for simulated execution on testnet market data, or "
+            "evaluation.mode=bar_close."
         )
     if tif:
         problems.append(
@@ -128,10 +136,10 @@ def testnet_exec_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             "taker LIMIT FOK/IOC entries "
             "(execution.entry_order=limit_fok/limit_ioc): "
             + ", ".join(tif)
-            + ". intrabar execution on testnet is closed until the pending "
-            "protection work (T8) is verified; use paper. Use --testnet "
-            "without --testnet-exec for simulated execution on testnet market "
-            "data, or execution.entry_order=market."
+            + ". This refusal is lifted by a supervised testnet session that "
+            "passes with these modes; use paper. Use --testnet without "
+            "--testnet-exec for simulated execution on testnet market data, or "
+            "execution.entry_order=market."
         )
     if not problems:
         return None

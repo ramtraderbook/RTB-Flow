@@ -1,0 +1,141 @@
+# Guía de operación real (RTB-Flow)
+
+Guía para el dueño que opera, no para programar. Todo se ejecuta desde la raíz del checkout operativo en Windows. Los valores de las variables de entorno viven fuera de esta guía: aquí solo se nombran las variables.
+
+## 1. Qué está listo y qué sigue bloqueado
+
+- **Listo:** el carril real (`--real`/`--mainnet-exec`) existe con los **cinco gates cerrados por defecto**; `--testnet-exec` opera contra Binance testnet; `scripts/flatten_venue.py` muestra y aplana desde el venue; Fleet, sesiones y Telegram muestran los alertas de sesión.
+- **Sigue bloqueado en mainnet:** `evaluation.mode: interval` y `on_change`, las entradas LIMIT takers `limit_fok` y `limit_ioc`, y `--native-brackets`. En testnet/mainnet se rechazan los once actores de profundidad no-Layering incluso con `--allow-screening-depth-live`; `LayeringActor` sigue SCREENING-only detrás del override y no promociona (los doce juntos corren solo en paper). En `--testnet-exec` también están cerrados `interval`/`on_change` y `limit_fok`/`limit_ioc` hasta que una sesión supervisada de testnet pase.
+- No hay bandera HTTP que arme mainnet: el arming es CLI y variables del operador. `--execution-mode compat_fixed_slippage` se rechaza en todo carril live. `--tape-feed` se rechaza en mainnet.
+
+## 2. Los cinco gates de mainnet
+
+| Gate | Qué exige | Dónde se comprueba |
+|---|---|---|
+| 1 | El entorno resuelve a LIVE/mainnet, no testnet | `assert_mainnet_safe` |
+| 2 | `MAINNET_EXEC_ENABLED` está activado | `assert_mainnet_safe` |
+| 3 | Evidencia de testnet real válida en `MAINNET_EVIDENCE_PATH` | `assert_mainnet_safe` |
+| 4 | `--confirm-mainnet` coincide con `MAINNET_CONFIRM_TOKEN` | `run_live_nautilus.py` |
+| 5 | `MAINNET_EXEC_DRY_RUN` cambiada a mano a su valor de ejecución real: solo entonces se envían órdenes reales; con su valor por defecto no se envía ninguna | `run_live_nautilus.py` |
+
+Si falla 1, 2, 3 o 4 el proceso sale con código 2 antes de construir el nodo. El gate 5 no rechaza el proceso: con `MAINNET_EXEC_DRY_RUN` en su valor por defecto corre en **dry run** y no se envía ninguna orden; las órdenes reales se envían solo cuando esa variable fue cambiada a mano a su valor de ejecución real. Además de los cinco, el arranque exige `--session-id`, los recibos de latencia y robustez, el venue plano y el ledger de pérdida diaria.
+
+## 3. Antes de armar
+
+1. **Sesiones de testnet que cuenten como evidencia.** Deben ser sesiones `--testnet-exec --session-id <id>` terminadas (snapshot `offline`) con `gate_status.enabled`, `gate_status.dry_run` desactivado, `execution_venue` = `binance_testnet` y al menos un trade `CLOSED` con `entry_order_id` y `exit_order_id`. Una sesión `--testnet` normal (fills simulados) o un snapshot viejo nunca cuentan. Variables: `BINANCE_FUTURES_TESTNET_API_KEY`, `BINANCE_FUTURES_TESTNET_API_SECRET`, `TESTNET_EXEC_ENABLED`, `TESTNET_EXEC_DRY_RUN`, `TESTNET_MAX_POSITION_USDT`, `TESTNET_MAX_DAILY_LOSS_USDT`, `TESTNET_MAX_LEVERAGE`, `TESTNET_USE_REDUCE_ONLY`.
+2. **Derivar la evidencia** (nunca escribir el JSON a mano):
+
+```cmd
+.venv-nautilus\Scripts\python.exe scripts\derive_mainnet_evidence.py --sessions-dir logs\sessions --out logs\mainnet_evidence.json
+```
+
+Debe verse `Session dirs scanned:`, `Testnet + status=offline:` y `Written to ... (net_pnl > 0.0): N session(s)`. El gate exige al menos `MAINNET_MIN_TESTNET_SESSIONS` sesiones netas positivas, distintas y dentro de `MAINNET_EVIDENCE_MAX_AGE_DAYS`.
+
+3. **Recibo de latencia** (obligatorio también en mainnet, sin escape):
+
+```cmd
+.venv-nautilus\Scripts\python.exe scripts\latency_stress_sweep.py --strategy <nombre> --from <AAAA-MM-DD> --to <AAAA-MM-DD>
+```
+
+Debe quedar `summary.json` con `verdict.passes_latency_gate` verdadero, `meta.strategy` igual al nombre y `meta.strategy_yaml_sha256` igual al YAML actual; si se edita el YAML hay que repetirlo. Caduca según `LATENCY_RECEIPT_MAX_AGE_DAYS`.
+
+4. **Recibo de robustez** (obligatorio también en mainnet):
+
+```cmd
+.venv-nautilus\Scripts\python.exe scripts\run_scenarios_nautilus.py --strategy <nombre> --from <AAAA-MM-DD> --to <AAAA-MM-DD> --yes
+```
+
+Debe quedar `results\scenarios_...\scenarios.json` con `promotion_gate=ROBUST` ligado al YAML actual; `CAUTION` solo pasa con `ROBUSTNESS_GATE_ACCEPT_CAUTION`, y caduca según `ROBUSTNESS_RECEIPT_MAX_AGE_DAYS`.
+
+5. **Venue plano.** Primero solo mostrar, sin enviar nada (testnet por defecto):
+
+```cmd
+.venv-nautilus\Scripts\python.exe scripts\flatten_venue.py
+```
+
+Para mirar mainnet agregar `--mainnet` (sigue siendo solo lectura). Debe verse `Posición: PLANA`, `Órdenes normales: 0` y `Órdenes condicionales (algo): 0`. Si no está plano:
+
+```cmd
+.venv-nautilus\Scripts\python.exe scripts\flatten_venue.py --flatten --confirm FLATTEN-BTCUSDT
+.venv-nautilus\Scripts\python.exe scripts\flatten_venue.py --mainnet --flatten --confirm FLATTEN-MAINNET-BTCUSDT
+```
+
+Debe verse `Posición plana confirmada.` y `Resultado: PLANO`. Si hay un proceso vivo aparece `AVISO: hay una sesión viva en el carril` y hace falta detenerlo o agregar `--confirm-live-process`. Credenciales: `BINANCE_FUTURES_TESTNET_API_KEY`/`BINANCE_FUTURES_TESTNET_API_SECRET` (testnet) o `BINANCE_API_KEY`/`BINANCE_API_SECRET` (mainnet), sin respaldo cruzado. El comando solo cierra con órdenes reduce-only exactas y cancela el resto; vuelve a leer el venue para probar que terminó plano.
+
+## 4. Armar: primero en dry run, después de verdad
+
+**Testnet, dry run.** Con `TESTNET_EXEC_ENABLED` activado y `TESTNET_EXEC_DRY_RUN` en su valor por defecto:
+
+```cmd
+.venv-nautilus\Scripts\python.exe scripts\run_live_nautilus.py --strategy <nombre> --testnet-exec --session-id <id-unico>
+```
+
+Debe verse `ExecutionGate injected: enabled=True dry_run=True` y, si hay señal, `[gate] Entry DRY-RUN — reason=dry_run` (no se envía ninguna orden). Recién cuando esté listo, cambie `TESTNET_EXEC_DRY_RUN` a su valor de ejecución real y repita: debe verse `ExecutionGate injected: enabled=True dry_run=False`.
+
+**Mainnet, dry run.** Con `BINANCE_API_KEY`, `BINANCE_API_SECRET`, `MAINNET_EXEC_ENABLED`, `MAINNET_CONFIRM_TOKEN`, `MAINNET_MAX_POSITION_USDT`, `MAINNET_MAX_DAILY_LOSS_USDT`, `MAINNET_MAX_LEVERAGE`, `MAINNET_USE_REDUCE_ONLY`, `MAINNET_EVIDENCE_PATH`, `MAINNET_MIN_TESTNET_SESSIONS`, `MAINNET_EVIDENCE_MAX_AGE_DAYS` configuradas y `MAINNET_EXEC_DRY_RUN` en su valor por defecto:
+
+```cmd
+.venv-nautilus\Scripts\python.exe scripts\run_live_nautilus.py --strategy <nombre> --real --confirm-mainnet <token> --session-id <id-unico> --leverage <n>
+```
+
+Debe verse `ExecutionGate injected (MAINNET): enabled=True dry_run=True` y ninguna orden enviada. `--leverage` debe ser menor o igual a `MAINNET_MAX_LEVERAGE` (por defecto 3; el de la CLI es 5 y sería rechazado). Recién cuando esté listo, cambie `MAINNET_EXEC_DRY_RUN` a su valor de ejecución real y repita el mismo comando: debe verse `ExecutionGate injected (MAINNET): enabled=True dry_run=False`. En la ejecución real (no dry run), antes de construir el nodo el runner verifica que el venue esté plano y abre el ledger diario.
+
+## 5. Qué mirar y qué significa cada alerta
+
+Las alertas se ven en Fleet, en la lista de sesiones (LIVE) y en Telegram (que lee `logs/sessions/*/snapshot.json`). Lo ausente se ve como `SIN DATO`, nunca como sano.
+
+| Alerta / campo | Qué significa | Qué hacer |
+|---|---|---|
+| `SESIÓN MUERTA CON POSICIÓN ABIERTA POSIBLE` / Telegram `muerte con posible posición abierta` | El proceso dejó de latir y su último snapshot tenía posición u órdenes abiertas | Ejecutar el comando `Aplanar con:` / `aplanar con:` de la alerta |
+| `FALLAS PROT.` / `protection_fault_count`, Telegram `falla de protección (count=N)` | Falló la protección de una posición | Revisar la sesión; verificar el venue con `flatten_venue.py` y aplanar si hace falta |
+| `RED SEG.` / `safety_net_count` | Actuó la red de seguridad de salida | Revisar la sesión y el venue; no ignorarlo |
+| `RETENCIÓN DATOS` / `data_delay.entry_hold`, Telegram `retención de entradas por demora de datos (>Ns)` | Se retienen entradas nuevas por demora de datos; stops, cierres y protección siguen | Esperar a que baje la demora; si persiste, revisar CPU, feed y logs |
+| `DIF. NO PROBADA` / `unproved_in_a_row`, Telegram `diferencia sin probar con el venue` | Diferencia entre la estrategia y el venue sin prueba | Verificar el venue con `flatten_venue.py` y aplanar si corresponde |
+| `KILL SWITCH` / `kill_switch_tripped`, Telegram `kill switch activado` | Se alcanzó el límite de pérdida; las entradas quedan bloqueadas | Verificar/aplanar; no reiniciar para recuperar presupuesto |
+| `FALLA FLATTEN` / `flatten_failure` | Falló el aplanado pedido a la sesión | Aplanar directo desde el venue con `flatten_venue.py` |
+| `PÉRDIDA DIARIA` | Gastado / límite del día | Si se acerca al límite, preparar salida; al tope se bloquean entradas |
+
+Telegram avisa una vez por episodio y emite `RECUPERACIÓN SESIÓN` al desaparecer.
+
+## 6. Parar y desarmar
+
+- **Parar** una sesión: Ctrl+C en su consola; escribe el snapshot final `status=offline`, guarda el estado y termina. Ctrl+C en el supervisor de bots pide la parada de sus nodos.
+- **Desarmar**: detener el proceso y quitar `--real`/`--mainnet-exec` o `--testnet-exec`; desactivar `MAINNET_EXEC_ENABLED`/`TESTNET_EXEC_ENABLED` y dejar `MAINNET_EXEC_DRY_RUN`/`TESTNET_EXEC_DRY_RUN` en su valor por defecto. Desarmar no aplana una posición abierta: verificarla y, si existe, aplanarla con `flatten_venue.py`. Un kill switch activado sigue cerrado hasta el siguiente día UTC.
+
+## 7. Si ocurre un problema
+
+- **Muere el proceso con posición o sola con órdenes:** mirar la alerta y el comando `flatten_venue.py` que muestra; ejecutarlo (agregar `--mainnet` si es mainnet). Verificar el venue en modo solo lectura antes de volver a armar. Al reiniciar puede pedir `--declare-daily-result`: ver la tabla siguiente.
+- **Se corta la conexión:** no se abren entradas nuevas (retención por datos); stops y cierres siguen. Si `aggTrade` queda críticamente viejo más de `RTB_STALE_POSITION_FLATTEN_S` (por defecto 120 s), el vigilante cancela la entrada pendiente y aplana con una orden reduce-only de mercado. El latido del proceso puede seguir fresco: no confundir corte de datos con sesión muerta.
+- **Salta el límite (kill switch):** bloquea entradas nuevas; las salidas se permiten. No cierra la posición por sí solo: verificar y aplanar si hace falta. El ledger diario queda cerrado para ese día UTC; el día siguiente se puede armar sin editar archivos.
+- **Se rechaza el arming:** mensajes existentes y su remedio:
+
+| Mensaje que se ve | Remedio |
+|---|---|
+| `ERROR: no PASSING (non-expired) latency-stress receipt found` | Correr `latency_stress_sweep.py` para el YAML actual |
+| `ERROR: no ACCEPTABLE (non-expired, content-bound) Fase C stress-scenario receipt found` | Correr `run_scenarios_nautilus.py --yes`; buscar `promotion_gate=ROBUST` |
+| `[gate] MAINNET BLOCK: MAINNET_EXEC_ENABLED is not 'true'` | Activar `MAINNET_EXEC_ENABLED` |
+| `[gate] MAINNET BLOCK: evidence gate failed` | Derivar evidencia nueva con `derive_mainnet_evidence.py`; revisar cantidad, frescura y PnL |
+| `MAINNET BLOCK: --confirm-mainnet does not match MAINNET_CONFIRM_TOKEN` | Pasar `--confirm-mainnet` con el mismo valor que `MAINNET_CONFIRM_TOKEN` |
+| `--real/--mainnet-exec requires --session-id` / `--testnet-exec requires --session-id` | Agregar `--session-id <id-unico>` |
+| `ERROR: --native-brackets is only allowed for paper or --testnet-exec` | Quitar `--native-brackets` en mainnet |
+| `ERROR: --allow-latency-unvalidated and --allow-robustness-unvalidated are refused together with --real/--mainnet-exec` | Quitar esas banderas; mainnet no las admite |
+| `ERROR: Maker execution requires reduce-only exits.` / `MAINNET_USE_REDUCE_ONLY=false is refused` | Dejar `TESTNET_USE_REDUCE_ONLY`/`MAINNET_USE_REDUCE_ONLY` en su valor por defecto |
+| `ERROR: --execution-mode compat_fixed_slippage is not permitted for any live lane` | Omitir `--execution-mode` o usar `nautilus_trade_fill` |
+| `STARTUP ERROR: --leverage` ... `exceeds ExecutionGate.max_leverage` | Bajar `--leverage` o subir `MAINNET_MAX_LEVERAGE`/`TESTNET_MAX_LEVERAGE` |
+| `ERROR: Armed live execution refused:` | El venue no está plano o no se pudo leer; correr `flatten_venue.py`, aplanar y reintentar |
+| `ERROR: mainnet daily-loss ledger refused` / `ERROR: testnet daily-loss ledger refused` | Si dice `kill switch was tripped on UTC day`: esperar el día UTC siguiente. Si dice `persisted open position is gone and its realized result is unknown`: agregar `--declare-daily-result <USDT>` (negativo = pérdida). Si dice `repair or unlock`: cerrar la otra sesión viva o reparar el archivo |
+| `--declare-daily-result requires --testnet-exec or --real/--mainnet-exec.` | Usarlo solo con `--testnet-exec` o `--real` |
+| `MAINNET ARM REFUSED — reconciliation could not safely proceed:` / `TESTNET-EXEC ARM REFUSED` | `mid-trade restart`/`anomaly`: aplanar/verificar el venue y sesión nueva. `kill-switch sticky`: esperar al siguiente día UTC; una sesión nueva el mismo día UTC también se rechaza por el ledger diario. `unknown realized result`: pasar `--declare-daily-result <USDT>` con el resultado real |
+| `--native-brackets refused:` (testnet) | Aplanar y cancelar todas las órdenes, incluida la condicional, y reiniciar |
+| `real order submission on TESTNET (--testnet-exec) is closed` / `not supported on MAINNET` | Quitar `interval`/`on_change` o `limit_fok`/`limit_ioc` (usar `bar_close`/`market`); en testnet esperar la sesión supervisada; en mainnet queda cerrado hasta esa sesión y la tarea posterior |
+| `ERROR: paper-only depth actors cannot run on testnet/mainnet` / `ERROR: replay-only depth actors cannot run live` | Quitar los actores de profundidad no permitidos fuera de paper |
+
+`--declare-daily-result <USDT>` registra el resultado realizado del día UTC cuando una posición desapareció sin proceso vivo; un valor positivo no aumenta el presupuesto disponible. Credenciales faltantes: se informa `BINANCE_FUTURES_TESTNET_API_KEY is not set` o `BINANCE_API_KEY is not set`.
+
+## 8. Límites y lo que no cubren
+
+- Los límites **bloquean entradas nuevas**; no cierran por sí solos una posición abierta ni garantizan una salida. Las órdenes reduce-only de protección/cierre no son bloqueadas por el tope de posición ni por el límite de pérdida.
+- El tope de posición cuenta exposición abierta más entradas en curso más la orden nueva (`over_position_cap`).
+- El límite de pérdida diaria usa el **ledger de sesión/lane/cuenta** (resultados realizados con comisiones más pérdida abierta), **no el saldo/equity real del venue**. Un reinicio o un `session_id` nuevo no regala presupuesto nuevo; el mismo día UTC y la misma cuenta comparten el ledger.
+- Las operaciones hechas a mano en la misma cuenta **no se cuentan** en ese ledger: pueden desalinear el límite respecto de la cuenta real. Si se opera a mano, verificar y aplanar con `flatten_venue.py` antes de volver a armar.
+- El ledger cerrado o ilegible impide armar; el kill switch no se reinicia por reiniciar el proceso. Las salidas de barra viven al cierre de vela 5m: un hueco puede saltar el stop; por eso seguí mirando la posición y el venue.
