@@ -226,23 +226,39 @@ function sortTrades(trades, field, order) {
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
-export default function TradesDetailTable({ trades = [] }) {
+export default function TradesDetailTable({
+  trades = [],
+  columns = COLUMNS,
+  renderCell: renderCellProp = renderCell,
+  showReasonFilter = true,
+  showToolbar = true,
+  showFooter = true,
+  virtualized = true,
+  totalCount = undefined,
+  emptyMessage = 'Todavía no hay trades',
+}: any) {
   const [sortField, setSortField] = useState('id')
   const [sortOrder, setSortOrder] = useState('desc')
   const [reasonFilter, setReasonFilter] = useState('ALL')
   const parentRef = useRef(null)
+  const cols = columns || COLUMNS
+  const grid = cols.map((c) => `${c.width}px`).join(' ')
+  const minW = cols.reduce((a, c) => a + c.width, 0)
 
   // Collect unique exit reasons for filter
   const reasons = useMemo(() => {
-    const set = new Set(trades.map((t) => t.exit_reason || '').filter(Boolean))
+    const set = new Set<string>()
+    for (const t of trades as any[]) {
+      if (t && t.exit_reason) set.add(String(t.exit_reason))
+    }
     return ['ALL', ...Array.from(set).sort()]
   }, [trades])
 
   // Apply filter
   const filtered = useMemo(() => {
-    if (reasonFilter === 'ALL') return trades
+    if (!showReasonFilter || reasonFilter === 'ALL') return trades
     return trades.filter((t) => t.exit_reason === reasonFilter)
-  }, [trades, reasonFilter])
+  }, [trades, reasonFilter, showReasonFilter])
 
   // Sort (default: newest first by id)
   const sorted = useMemo(
@@ -260,7 +276,7 @@ export default function TradesDetailTable({ trades = [] }) {
   }
 
   const rowVirtualizer = useVirtualizer({
-    count: sorted.length,
+    count: virtualized ? sorted.length : 0,
     getScrollElement: () => parentRef.current,
     estimateSize: () => ROW_H,
     overscan: OVERSCAN,
@@ -272,28 +288,34 @@ export default function TradesDetailTable({ trades = [] }) {
   return (
     <div style={S.outer}>
       {/* Toolbar */}
-      <div style={S.toolbar}>
-        <span style={{ color: 'var(--color-text-muted)' }}>REASON:</span>
-        <select
-          className="border border-border text-fg-dim"
-          style={S.select}
-          value={reasonFilter}
-          onChange={(e) => setReasonFilter(e.target.value)}
-        >
-          {reasons.map((r) => (
-            <option key={r} value={r}>{r}</option>
-          ))}
-        </select>
-        <span className="text-fg-muted" style={{ marginLeft: 'auto' }}>
-          {sorted.length} / {trades.length} trades
-        </span>
-      </div>
+      {showToolbar && (
+        <div style={S.toolbar}>
+          {showReasonFilter && (
+            <>
+              <span style={{ color: 'var(--color-text-muted)' }}>REASON:</span>
+              <select
+                className="border border-border text-fg-dim"
+                style={S.select}
+                value={reasonFilter}
+                onChange={(e) => setReasonFilter(e.target.value)}
+              >
+                {reasons.map((r) => (
+                  <option key={r} value={r}>{r}</option>
+                ))}
+              </select>
+            </>
+          )}
+          <span className="text-fg-muted" style={{ marginLeft: 'auto' }}>
+            {sorted.length} / {totalCount ?? trades.length} trades
+          </span>
+        </div>
+      )}
 
       <div ref={parentRef} style={S.scrollBox}>
-        <div style={S.inner}>
+        <div style={{ ...S.inner, minWidth: minW }}>
           {/* Header */}
-          <div className="border-b border-border" style={S.header}>
-            {COLUMNS.map((col) => {
+          <div className="border-b border-border" style={{ ...S.header, gridTemplateColumns: grid }}>
+            {cols.map((col) => {
               const active = sortField === col.key
               return (
                 <div
@@ -313,8 +335,8 @@ export default function TradesDetailTable({ trades = [] }) {
           </div>
 
           {sorted.length === 0 ? (
-            <div style={S.empty}>Todavía no hay trades</div>
-          ) : (
+            <div style={S.empty}>{emptyMessage}</div>
+          ) : virtualized ? (
             <div style={S.body(totalSize)}>
               {virtualItems.map((vr) => {
                 const t = sorted[vr.index]
@@ -322,20 +344,35 @@ export default function TradesDetailTable({ trades = [] }) {
                 return (
                   <div
                     key={t.id ?? vr.index}
-                    style={{ ...S.row(vr.index % 2 === 1), top: vr.start }}
+                    style={{ ...S.row(vr.index % 2 === 1), gridTemplateColumns: grid, top: vr.start }}
                   >
-                    {COLUMNS.map((col) => (
+                    {cols.map((col) => (
                       <div key={col.key} style={S.td(col.align)}>
-                        {renderCell(col, t)}
+                        {renderCellProp(col, t)}
                       </div>
                     ))}
                   </div>
                 )
               })}
             </div>
+          ) : (
+            <div>
+              {sorted.map((t, index) => (
+                <div
+                  key={t.id ?? index}
+                  style={{ ...S.row(index % 2 === 1), gridTemplateColumns: grid, position: 'relative', height: ROW_H }}
+                >
+                  {cols.map((col) => (
+                    <div key={col.key} style={S.td(col.align)}>
+                      {renderCellProp(col, t)}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
           )}
 
-          {sorted.length > 0 && (
+          {showFooter && sorted.length > 0 && (
             <div style={S.footer}>
               {sorted.length} trades shown
             </div>

@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react'
 import { Routes, Route } from 'react-router-dom'
 import useWebSocket from './hooks/useWebSocket'
 import useStore from './hooks/useStore'
@@ -22,6 +23,8 @@ import FleetPage from './pages/FleetPage'
 import SetupProbabilityPage from './pages/SetupProbabilityPage'
 import CampaignPage from './pages/CampaignPage'
 import CampaignReportPage from './pages/CampaignReportPage'
+
+const ModelPage = lazy(() => import('./pages/ModelPage'))
 
 function GeneratorProgressSync() {
   useGeneratorProgressSync()
@@ -66,6 +69,10 @@ export default function App() {
       >
         <Routes>
           <Route path="/" element={profile === 'lab' ? <GeneratorPage /> : <TradingPage />} />
+          <Route
+            path="/modelo"
+            element={<Suspense fallback={<div style={{ padding: 16, color: 'var(--color-text-secondary)', fontFamily: 'monospace', fontSize: 12 }}>Cargando modelo…</div>}><ModelPage /></Suspense>}
+          />
           {profile !== 'data' && <>
           <Route path="/analysis" element={<AnalysisPage />} />
           <Route path="/generator" element={<GeneratorPage />} />

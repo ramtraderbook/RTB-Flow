@@ -3,15 +3,18 @@ import type { Metrics } from './nautilusApi'
 import { formatNumber } from '../../utils/formatNumber'
 
 interface MetricsGridProps {
-  metrics: Metrics | undefined | null
+  metrics: Metrics | Record<string, unknown> | undefined | null
   /** True when resultClass === 'SCREENING' — Cribado PnL is approximate by design. */
   degraded: boolean
+  /** Optional tile set for callers that reuse the grid with other metrics. */
+  tiles?: TileSpec[]
+  columns?: number
 }
 
 type Kind = 'pnl' | 'structural'
 
-interface TileSpec {
-  key: keyof Metrics
+export interface TileSpec {
+  key: string
   label: string
   help: string
   kind: Kind
@@ -20,6 +23,12 @@ interface TileSpec {
   signed?: boolean
   /** Colors the value even when not "signed" (e.g. drawdown is always a loss). */
   fixedTone?: string
+  /** Optional custom text (e.g. "muestra insuficiente"). */
+  text?: (metrics: Record<string, unknown>) => string
+  /** Optional custom tone override. */
+  tone?: (metrics: Record<string, unknown>) => string
+  /** Hide the value when false (custom callers). */
+  suppressed?: (metrics: Record<string, unknown>) => boolean
 }
 
 const TILES: TileSpec[] = [
@@ -51,12 +60,17 @@ function formatValue(raw: unknown, spec: TileSpec): { text: string; positive: bo
   return { text: `${prefix}${formatNumber(n, spec.decimals ?? 2)}${spec.suffix ?? ''}`, positive }
 }
 
-function Tile({ spec, metrics, degraded }: { spec: TileSpec; metrics: Metrics; degraded: boolean }) {
+function Tile({ spec, metrics, degraded }: { spec: TileSpec; metrics: Record<string, unknown>; degraded: boolean }) {
   const suppressed = degraded && spec.kind === 'pnl'
-  const { text, positive } = formatValue(metrics[spec.key], spec)
+  const customSuppressed = spec.suppressed ? spec.suppressed(metrics) : false
+  const formatted = spec.text
+    ? { text: spec.text(metrics), positive: null }
+    : formatValue(metrics[spec.key], spec)
+  const { text, positive } = formatted
 
   let color: string
-  if (suppressed) color = 'var(--color-neutral)'
+  if (suppressed || customSuppressed) color = 'var(--color-neutral)'
+  else if (spec.tone) color = spec.tone(metrics)
   else if (spec.fixedTone) color = spec.fixedTone
   else if (positive === true) color = 'var(--color-positive)'
   else if (positive === false) color = 'var(--color-negative)'
@@ -76,8 +90,9 @@ function Tile({ spec, metrics, degraded }: { spec: TileSpec; metrics: Metrics; d
   )
 }
 
-export default function MetricsGrid({ metrics, degraded }: MetricsGridProps) {
-  const m = metrics || {}
+export default function MetricsGrid({ metrics, degraded, tiles, columns = 2 }: MetricsGridProps) {
+  const m = (metrics || {}) as Record<string, unknown>
+  const tileList = tiles || TILES
 
   return (
     <div style={{ fontFamily: 'var(--font-mono)' }}>
@@ -117,8 +132,8 @@ export default function MetricsGrid({ metrics, degraded }: MetricsGridProps) {
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '6px 12px' }}>
-        {TILES.map((spec) => (
+      <div style={{ display: 'grid', gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gap: '6px 12px' }}>
+        {tileList.map((spec) => (
           <Tile key={String(spec.key)} spec={spec} metrics={m} degraded={degraded} />
         ))}
       </div>

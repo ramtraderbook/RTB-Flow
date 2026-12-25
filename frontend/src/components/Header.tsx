@@ -124,6 +124,25 @@ export default function Header() {
           >
             TRADING
           </NavLink>}
+          <NavLink
+            to="/modelo"
+            style={({ isActive }) => ({
+              color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
+              fontWeight: isActive ? '700' : '400',
+              textDecoration: 'none',
+              fontSize: '11px',
+              letterSpacing: '0.08em',
+              padding: '3px 8px',
+              borderRadius: '4px',
+              background: isActive ? 'var(--color-primary-wash)' : 'transparent',
+              border: '1px solid transparent',
+              ['--nav-border-color' as string]: isActive ? 'var(--color-primary)' : 'transparent',
+              borderColor: 'var(--nav-border-color)',
+              fontFamily: 'monospace',
+            })}
+          >
+            MODELO
+          </NavLink>
           {profile !== 'data' && <>
           <NavLink
             to="/analysis"
