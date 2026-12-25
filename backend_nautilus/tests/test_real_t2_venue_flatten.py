@@ -20,6 +20,12 @@ import backend_nautilus.live.venue_flatten as vf
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(autouse=True)
+def _isolate_default_project_root(monkeypatch, tmp_path):
+    """Never let a test load the real project's configuration file."""
+    monkeypatch.setattr(vf, "_DEFAULT_PROJECT_ROOT", str(tmp_path / "default_project_root"), raising=False)
+
+
 # ── Fake transport ────────────────────────────────────────────────────────────
 
 def _order_dict(
@@ -962,3 +968,465 @@ def test_script_help_runs_without_network_or_credentials():
     assert "--mainnet" in proc.stdout
     assert "--confirm" in proc.stdout
     assert "--confirm-live-process" in proc.stdout
+
+
+# ── Project .env configuration (same file & precedence as the launcher) ──────
+
+def _write_dotenv(project_root: Path, content: str) -> Path:
+    project_root.mkdir(parents=True, exist_ok=True)
+    path = project_root / ".env"
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def test_cli_loads_credentials_from_project_dotenv(capsys, tmp_path):
+    project_root = tmp_path / "project"
+    _write_dotenv(
+        project_root,
+        "# comment line\n"
+        f'{vf.TESTNET_KEY_ENV}="dotenv-key-sentinel"\n'
+        f"{vf.TESTNET_SECRET_ENV}='dotenv-secret-sentinel'\n"
+        "OTHER_SETTING=ignored\n",
+    )
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    built = []
+
+    def factory(lane, key, secret):
+        built.append((lane, key, secret))
+        return api
+
+    code = vf.main(
+        ["--project-root", str(project_root), "--logs-dir", str(tmp_path / "logs")],
+        api_factory=factory,
+        environ={},
+    )
+    out = capsys.readouterr()
+    assert code == 0
+    assert built == [("testnet", "dotenv-key-sentinel", "dotenv-secret-sentinel")]
+    assert "Posición: LONG 0.010" in out.out
+    assert "dotenv-key-sentinel" not in out.out + out.err
+    assert "dotenv-secret-sentinel" not in out.out + out.err
+
+
+def test_dotenv_process_environment_takes_precedence(capsys, tmp_path):
+    project_root = tmp_path / "project"
+    _write_dotenv(
+        project_root,
+        f"{vf.TESTNET_KEY_ENV}=dotenv-key-sentinel\n"
+        f"{vf.TESTNET_SECRET_ENV}=dotenv-secret-sentinel\n",
+    )
+    built = []
+
+    def factory(lane, key, secret):
+        built.append((lane, key, secret))
+        return FakeVenueApi()
+
+    code = vf.main(
+        ["--project-root", str(project_root), "--logs-dir", str(tmp_path / "logs")],
+        api_factory=factory,
+        environ={vf.TESTNET_KEY_ENV: "process-key-sentinel"},
+    )
+    out = capsys.readouterr()
+    assert code == 0
+    # Process environment wins for the key it defines; the file fills the missing secret.
+    assert built == [("testnet", "process-key-sentinel", "dotenv-secret-sentinel")]
+    for secret in ("process-key-sentinel", "dotenv-secret-sentinel"):
+        assert secret not in out.out + out.err
+
+
+def test_dotenv_does_not_override_present_empty_process_variable(capsys, tmp_path):
+    """The launcher only fills keys absent from the process environment."""
+    project_root = tmp_path / "project"
+    _write_dotenv(
+        project_root,
+        f"{vf.TESTNET_KEY_ENV}=dotenv-key-sentinel\n"
+        f"{vf.TESTNET_SECRET_ENV}=dotenv-secret-sentinel\n",
+    )
+    built = []
+    code = vf.main(
+        ["--project-root", str(project_root), "--logs-dir", str(tmp_path / "logs")],
+        api_factory=lambda lane, key, secret: built.append((lane, key, secret)) or FakeVenueApi(),
+        environ={vf.TESTNET_KEY_ENV: ""},
+    )
+    out = capsys.readouterr()
+    assert code == 2
+    assert built == []
+    assert vf.TESTNET_KEY_ENV in out.out + out.err
+    assert "dotenv-key-sentinel" not in out.out + out.err
+    assert "dotenv-secret-sentinel" not in out.out + out.err
+
+
+def test_dotenv_has_no_cross_lane_fallback(capsys, tmp_path):
+    project_root = tmp_path / "project"
+    _write_dotenv(
+        project_root,
+        f"{vf.MAINNET_KEY_ENV}=dotenv-mainnet-key-sentinel\n"
+        f"{vf.MAINNET_SECRET_ENV}=dotenv-mainnet-secret-sentinel\n",
+    )
+    built = []
+    code = vf.main(
+        ["--project-root", str(project_root), "--logs-dir", str(tmp_path / "logs")],
+        api_factory=lambda lane, key, secret: built.append(lane) or FakeVenueApi(),
+        environ={},
+    )
+    out = capsys.readouterr()
+    assert code == 2
+    assert built == []
+    assert vf.TESTNET_KEY_ENV in out.out + out.err
+    assert vf.TESTNET_SECRET_ENV in out.out + out.err
+    assert "dotenv-mainnet-key-sentinel" not in out.out + out.err
+    assert "dotenv-mainnet-secret-sentinel" not in out.out + out.err
+
+
+def test_dotenv_invalid_lane_secret_is_never_printed(capsys, tmp_path):
+    project_root = tmp_path / "project"
+    _write_dotenv(
+        project_root,
+        f"{vf.MAINNET_KEY_ENV}=dotenv-mainnet-key-sentinel\n"
+        f"{vf.MAINNET_SECRET_ENV}=dotenv-mainnet-secret-sentinel\n",
+    )
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    api.script["positions"] = [
+        vf.VenueError("Invalid API-key, IP, or permissions for action.", code=-2015, http_status=401)
+    ] * 5
+    code = vf.main(
+        [
+            "--project-root", str(project_root), "--mainnet",
+            "--logs-dir", str(tmp_path / "logs"),
+        ],
+        api_factory=lambda lane, key, secret: api,
+        environ={},
+    )
+    out = capsys.readouterr()
+    assert code == 1
+    assert "dotenv-mainnet-key-sentinel" not in out.out + out.err
+    assert "dotenv-mainnet-secret-sentinel" not in out.out + out.err
+
+
+def test_works_from_any_current_directory_with_default_project_root(capsys, tmp_path, monkeypatch):
+    project_root = tmp_path / "operative_project"
+    _write_dotenv(
+        project_root,
+        f"{vf.TESTNET_KEY_ENV}=dotenv-key-sentinel\n"
+        f"{vf.TESTNET_SECRET_ENV}=dotenv-secret-sentinel\n",
+    )
+    elsewhere = tmp_path / "other_cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(vf, "_DEFAULT_PROJECT_ROOT", str(project_root))
+
+    built = []
+    code = vf.main(
+        [],
+        api_factory=lambda lane, key, secret: built.append((lane, key, secret)) or FakeVenueApi(),
+        environ={},
+    )
+    out = capsys.readouterr()
+    assert code == 0
+    assert built == [("testnet", "dotenv-key-sentinel", "dotenv-secret-sentinel")]
+    assert "Carril: testnet" in out.out
+    assert "dotenv-key-sentinel" not in out.out + out.err
+    # The default project root is anchored to the module location, not cwd.
+    assert Path(vf._REPO_ROOT).resolve() == REPO_ROOT.resolve()
+
+
+# ── Emergency robustness: symbol, timeout, errors, dependency, console ───────
+
+def test_symbol_perp_suffix_is_normalized_for_venue_calls(capsys, tmp_path):
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    code = vf.main(
+        ["--logs-dir", str(tmp_path / "logs"), "--symbol", "BTCUSDT-PERP"],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    out = capsys.readouterr()
+    assert code == 0
+    assert "Símbolo: BTCUSDT" in out.out
+    symbol_calls = [c for c in api.calls if len(c) > 1 and c[0] in (
+        "positions", "open_orders", "open_algo_orders",
+    )]
+    assert symbol_calls
+    assert all(call[1] == "BTCUSDT" for call in symbol_calls)
+    assert all("BTCUSDT-PERP" not in str(call) for call in api.calls)
+
+
+def test_missing_nautilus_dependency_has_clear_spanish_message(capsys, tmp_path):
+    def missing(lane, key, secret):
+        raise ImportError("No module named 'nautilus_trader'")
+
+    code = vf.main(
+        ["--logs-dir", str(tmp_path / "logs")],
+        api_factory=missing,
+        environ=_env(),
+    )
+    out = capsys.readouterr()
+    assert code == 2
+    assert "nautilus_trader" in out.out + out.err
+    assert ".venv-nautilus" in out.out + out.err
+    assert "Traceback" not in out.out + out.err
+    for secret in ("testnet-key-sentinel", "testnet-secret-sentinel"):
+        assert secret not in out.out + out.err
+
+
+@pytest.mark.parametrize("code_num, http_status, expected", [
+    (-2015, 401, "credenciales"),
+    (-2014, 400, "credenciales"),
+])
+def test_keys_rejected_shows_clear_spanish_message_and_never_plana(
+    capsys, tmp_path, code_num, http_status, expected,
+):
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    api.script["positions"] = [
+        vf.VenueError("Invalid API-key, IP, or permissions for action.", code=code_num, http_status=http_status)
+    ] * 5
+    code = vf.main(
+        ["--logs-dir", str(tmp_path / "logs")],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    out = capsys.readouterr()
+    assert code == 1
+    assert "ERROR: no se pudo leer el venue" in out.out
+    assert expected in out.out.lower() and "permisos" in out.out.lower()
+    assert str(code_num) in out.out
+    assert "PLANA" not in out.out
+    assert "Traceback" not in out.out + out.err
+    assert "testnet-key-sentinel" not in out.out + out.err
+
+    # Flatten path too: unreadable venue must never report PLANO.
+    code = vf.main(
+        [
+            "--logs-dir", str(tmp_path / "logs"), "--flatten",
+            "--confirm", "FLATTEN-BTCUSDT",
+        ],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    out = capsys.readouterr()
+    assert code == 1
+    assert "PLANO" not in out.out
+    assert "Resultado: PLANO" not in out.out
+
+
+def test_network_down_shows_clear_spanish_message_and_never_plana(capsys, tmp_path):
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    api.script["positions"] = [vf.VenueError("timeout", ambiguous=True)] * 5
+    code = vf.main(
+        ["--logs-dir", str(tmp_path / "logs")],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+        sleep=lambda _seconds: None,
+    )
+    out = capsys.readouterr()
+    assert code == 1
+    assert "ERROR: no se pudo leer el venue" in out.out
+    assert "sin respuesta del venue" in out.out
+    assert "PLANA" not in out.out
+    assert "Traceback" not in out.out + out.err
+
+    api.script["positions"] = [vf.VenueError("timeout", ambiguous=True)] * 5
+    code = vf.main(
+        ["--logs-dir", str(tmp_path / "logs"), "--flatten", "--confirm", "FLATTEN-BTCUSDT"],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+        sleep=lambda _seconds: None,
+    )
+    out = capsys.readouterr()
+    assert code == 1
+    assert "PLANO" not in out.out
+
+
+def test_timestamp_outside_recv_window_explained_in_spanish(capsys, tmp_path):
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    api.script["positions"] = [
+        vf.VenueError(
+            "Timestamp for this request is outside of the recvWindow.",
+            code=-1021, http_status=400,
+        )
+    ] * 5
+    code = vf.main(
+        ["--logs-dir", str(tmp_path / "logs")],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    out = capsys.readouterr()
+    assert code == 1
+    assert "reloj" in out.out.lower()
+    assert "recvWindow" in out.out
+    assert "-1021" in out.out
+    assert "PLANA" not in out.out
+    assert "Traceback" not in out.out + out.err
+
+
+def test_flatten_auth_failure_midway_never_prints_plano(capsys, tmp_path):
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    api.script["place"] = [
+        vf.VenueError("Invalid API-key, IP, or permissions for action.", code=-2015, http_status=401)
+    ]
+    code = vf.main(
+        ["--logs-dir", str(tmp_path / "logs"), "--flatten", "--confirm", "FLATTEN-BTCUSDT"],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    out = capsys.readouterr()
+    assert code == 1
+    assert "credenciales" in out.out.lower()
+    assert "Resultado: PLANO" not in out.out
+
+
+def test_adapter_passes_recv_window_to_every_signed_call():
+    from types import SimpleNamespace
+
+    class Inner:
+        def __init__(self):
+            self.seen = []
+
+        async def query_futures_hedge_mode(self, **kwargs):
+            self.seen.append(("hedge", kwargs))
+            return SimpleNamespace(dualSidePosition=False)
+
+        async def query_futures_position_risk(self, **kwargs):
+            self.seen.append(("positions", kwargs))
+            return []
+
+        async def query_open_orders(self, **kwargs):
+            self.seen.append(("open_orders", kwargs))
+            return []
+
+        async def query_open_algo_orders(self, **kwargs):
+            self.seen.append(("open_algo", kwargs))
+            return []
+
+        async def cancel_order(self, **kwargs):
+            self.seen.append(("cancel_order", kwargs))
+
+        async def cancel_algo_order(self, **kwargs):
+            self.seen.append(("cancel_algo", kwargs))
+
+        async def query_order(self, **kwargs):
+            self.seen.append(("query_order", kwargs))
+            return SimpleNamespace(
+                orderId=1, clientOrderId="cid", status="FILLED", origQty="0.010",
+                executedQty="0.010", side="SELL", type="MARKET", reduceOnly=True,
+                closePosition=False, stopPrice=None,
+            )
+
+        async def new_order(self, **kwargs):
+            self.seen.append(("new_order", kwargs))
+            return SimpleNamespace(
+                orderId=2, clientOrderId=kwargs["new_client_order_id"], status="FILLED",
+                origQty=kwargs["quantity"], executedQty=kwargs["quantity"], avgPrice="95000",
+            )
+
+    inner = Inner()
+    adapter = vf.BinanceVenueApi(inner)
+    try:
+        adapter.hedge_mode()
+        adapter.positions("BTCUSDT")
+        adapter.open_orders("BTCUSDT")
+        adapter.open_algo_orders("BTCUSDT")
+        adapter.cancel_order("BTCUSDT", order_id="1")
+        adapter.cancel_algo_order(algo_id="2")
+        adapter.query_order("BTCUSDT", client_order_id="cid")
+        adapter.place_reduce_only_market_close("BTCUSDT", "SELL", "0.010", "rtbflat-x-1")
+    finally:
+        adapter.close()
+    assert inner.seen
+    for name, kwargs in inner.seen:
+        assert kwargs.get("recv_window") == vf.BINANCE_RECV_WINDOW_MS, (name, kwargs)
+
+
+def test_adapter_maps_binance_auth_and_timestamp_errors():
+    from nautilus_trader.adapters.binance.http.error import BinanceClientError
+
+    auth = vf._wrap_binance_error(
+        BinanceClientError(status=401, message={"code": -2015, "msg": "Invalid API-key"}, headers={})
+    )
+    assert auth.code == -2015 and auth.http_status == 401
+    assert "Invalid API-key" not in auth.message  # raw English message not surfaced
+
+    ts = vf._wrap_binance_error(
+        BinanceClientError(status=400, message={"code": -1021, "msg": "Timestamp outside recvWindow"}, headers={})
+    )
+    assert ts.code == -1021 and ts.http_status == 400
+
+
+def _ascii_stdout(monkeypatch):
+    import io
+
+    raw = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw, encoding="ascii", errors="strict", write_through=True)
+    monkeypatch.setattr(sys, "stdout", wrapper)
+    return raw, wrapper
+
+
+def test_ascii_console_does_not_crash_on_accented_output(monkeypatch, tmp_path):
+    api = FakeVenueApi(position={"side": "LONG", "quantity": "0.010"})
+    raw, wrapper = _ascii_stdout(monkeypatch)
+    code = vf.main(
+        ["--logs-dir", str(tmp_path / "logs")],
+        api_factory=lambda lane, key, secret: api,
+        environ=_env(),
+    )
+    wrapper.flush()
+    text = raw.getvalue().decode("ascii")
+    assert code == 0
+    assert "Carril: testnet" in text
+    assert "Traceback" not in text
+
+
+def test_dotenv_parsing_comments_quotes_duplicates_and_precedence(tmp_path):
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    (project_root / ".env").write_text(
+        "\n"
+        "# comment\n"
+        "NO_EQUALS_LINE\n"
+        "  SPACED_KEY  =  spaced value  \n"
+        'DOUBLE_QUOTED="dotted-value"\n'
+        "SINGLE_QUOTED='single-value'\n"
+        "\n"
+        "DOUBLE=first\n"
+        "DOUBLE=second\n"
+        "PRESENT=from-file\n"
+        "EMPTY_PRESENT=from-file\n",
+        encoding="utf-8",
+    )
+    env = {"PRESENT": "from-process", "EMPTY_PRESENT": ""}
+    vf.load_dotenv_into(project_root, env)
+    assert env["SPACED_KEY"] == "spaced value"
+    assert env["DOUBLE_QUOTED"] == "dotted-value"
+    assert env["SINGLE_QUOTED"] == "single-value"
+    assert env["DOUBLE"] == "first"
+    assert env["PRESENT"] == "from-process"
+    assert env["EMPTY_PRESENT"] == ""
+    assert "NO_EQUALS_LINE" not in env
+
+
+def test_module_top_level_imports_do_not_require_nautilus():
+    import ast
+
+    tree = ast.parse(Path(vf.__file__).read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            assert all(not alias.name.startswith("nautilus_trader") for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert not (node.module or "").startswith("nautilus_trader")
+
+
+def test_script_help_survives_ascii_console_encoding(tmp_path):
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "ascii"
+    proc = subprocess.run(
+        [sys.executable, "-B", str(REPO_ROOT / "scripts" / "flatten_venue.py"), "--help"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        encoding="ascii",
+        errors="replace",
+        env=env,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "--flatten" in proc.stdout

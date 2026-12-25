@@ -22,6 +22,7 @@ import asyncio
 import json
 import math
 import os
+import sys
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -42,6 +43,7 @@ MAINNET_SECRET_ENV = "BINANCE_API_SECRET"
 
 DEFAULT_TIMEOUT_S = 30.0
 POLL_INTERVAL_S = 1.0
+BINANCE_RECV_WINDOW_MS = "60000"
 MAX_RATE_LIMIT_RETRIES = 5
 RATE_LIMIT_BASE_SLEEP_S = 0.5
 MAX_REDUCE_ONLY_REJECTIONS = 3
@@ -63,6 +65,77 @@ HEDGE_REFUSAL_MESSAGE = (
 )
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_DEFAULT_PROJECT_ROOT = str(_REPO_ROOT)
+
+_AUTH_ERROR_CODES = frozenset({-2014, -2015, -2016})
+
+
+def configure_console_streams() -> None:
+    """Prevent UnicodeEncodeError on Windows consoles/redirects with accents."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
+def load_dotenv_into(project_root: Any, environ: dict) -> None:
+    """Fill missing keys from ``<project_root>/.env`` exactly like the launcher.
+
+    Mirrors ``scripts/run_live_nautilus.py::_load_dotenv``: same file, same
+    parsing, and a key already present in ``environ`` (the process environment)
+    is never overwritten. Values are never printed, logged or raised.
+    """
+    env_path = os.path.join(str(project_root), ".env")
+    try:
+        if not os.path.exists(env_path):
+            return
+        with open(env_path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key and key not in environ:
+                    environ[key] = val
+    except (OSError, UnicodeError):
+        return
+
+
+def resolve_environment(project_root: Any, environ: Optional[dict] = None) -> dict:
+    """Resolve process environment + project ``.env`` (process env wins)."""
+    resolved = dict(os.environ if environ is None else environ)
+    load_dotenv_into(project_root, resolved)
+    return resolved
+
+
+def describe_venue_error(exc: VenueError) -> str:
+    """Spanish, secret-free description of a venue failure."""
+    code = exc.code
+    if exc.ambiguous or code == -1007 or str(exc.message).strip().lower() == "timeout":
+        return "sin respuesta del venue (red caída o timeout)"
+    if exc.http_status in (401, 403) or code in _AUTH_ERROR_CODES:
+        return f"el venue rechazó las credenciales o los permisos (código {code})"
+    if code == -1021:
+        return (
+            "el venue rechazó la marca de tiempo por reloj desincronizado "
+            f"(código -1021, recvWindow={BINANCE_RECV_WINDOW_MS} ms); "
+            "sincronice la hora de Windows (w32tm /resync) y reintente"
+        )
+    if exc.rate_limited or code in (-1003, -1015):
+        return f"el venue limitó los pedidos (código {code})"
+    if code in (-2011, -2013):
+        return "la orden ya no existe en el venue"
+    if code == -2022:
+        return "el venue rechazó la orden reduce-only (-2022)"
+    if exc.http_status is not None:
+        return f"error del venue (HTTP {exc.http_status}, código {code})"
+    return "error del venue"
 
 
 class VenueError(Exception):
@@ -496,7 +569,7 @@ def show_venue(
     try:
         state = _read_state(api, sym, sleep=sleep)
     except VenueError as exc:
-        out(f"ERROR: no se pudo leer el venue: {exc}")
+        out(f"ERROR: no se pudo leer el venue: {describe_venue_error(exc)}")
         return 1
     if state.hedge_mode:
         out(HEDGE_REFUSAL_MESSAGE)
@@ -549,7 +622,7 @@ def _wait_order_terminal(
         try:
             current = _query_order_safe(api, symbol, client_order_id, sleep=sleep)
         except VenueError as exc:
-            out(f"ERROR consultando la orden {client_order_id}: {exc}")
+            out(f"ERROR consultando la orden {client_order_id}: {describe_venue_error(exc)}")
             return None
         if current is None:
             return None
@@ -580,7 +653,7 @@ def flatten_position(
         try:
             state = read_state()
         except VenueError as exc:
-            out(f"ERROR: no se pudo verificar el estado final: {exc}")
+            out(f"ERROR: no se pudo verificar el estado final: {describe_venue_error(exc)}")
             return 1
         return _format_remainder(state, out)
 
@@ -605,7 +678,7 @@ def flatten_position(
                 else:
                     out(
                         f"ERROR: no se pudo cancelar la orden normal "
-                        f"order_id={order_id}: {exc}"
+                        f"order_id={order_id}: {describe_venue_error(exc)}"
                     )
         for algo in list(state.algos):
             if _is_protective(algo):
@@ -626,13 +699,13 @@ def flatten_position(
                 else:
                     out(
                         f"ERROR: no se pudo cancelar la orden algo "
-                        f"algo_id={algo_id}: {exc}"
+                        f"algo_id={algo_id}: {describe_venue_error(exc)}"
                     )
 
     try:
         state = read_state()
     except VenueError as exc:
-        out(f"ERROR: no se pudo leer el venue: {exc}")
+        out(f"ERROR: no se pudo leer el venue: {describe_venue_error(exc)}")
         return 1
     if state.hedge_mode:
         out(HEDGE_REFUSAL_MESSAGE)
@@ -648,7 +721,7 @@ def flatten_position(
         try:
             state = read_state()
         except VenueError as exc:
-            out(f"ERROR: no se pudo releer el venue: {exc}")
+            out(f"ERROR: no se pudo releer el venue: {describe_venue_error(exc)}")
             return 1
         if state.hedge_mode:
             out(HEDGE_REFUSAL_MESSAGE)
@@ -664,7 +737,7 @@ def flatten_position(
         try:
             state = read_state()
         except VenueError as exc:
-            out(f"ERROR: no se pudo releer el venue: {exc}")
+            out(f"ERROR: no se pudo releer el venue: {describe_venue_error(exc)}")
             return 1
         if state.position is None:
             break
@@ -689,13 +762,13 @@ def flatten_position(
             if _reduce_only_rejected(exc):
                 out(
                     "El venue rechazó la orden reduce-only (-2022): "
-                    f"{exc.message}. Se relee la posición para usar la cantidad exacta."
+                    f"{describe_venue_error(exc)}. Se relee la posición para usar la cantidad exacta."
                 )
                 rejection_count += 1
                 try:
                     changed = read_state()
                 except VenueError as read_exc:
-                    out(f"ERROR: no se pudo releer el venue: {read_exc}")
+                    out(f"ERROR: no se pudo releer el venue: {describe_venue_error(read_exc)}")
                     return finish_failure("no quedó plano")
                 if changed.position is None:
                     state = changed
@@ -722,7 +795,7 @@ def flatten_position(
                 try:
                     queried = _query_order_safe(api, sym, client_order_id, sleep=sleep)
                 except VenueError as query_exc:
-                    out(f"ERROR: no se pudo consultar la orden {client_order_id}: {query_exc}")
+                    out(f"ERROR: no se pudo consultar la orden {client_order_id}: {describe_venue_error(query_exc)}")
                     return finish_failure("no quedó plano")
                 if queried is not None:
                     placed_order = queried
@@ -730,7 +803,7 @@ def flatten_position(
                     try:
                         after = read_state()
                     except VenueError as read_exc:
-                        out(f"ERROR: no se pudo releer el venue: {read_exc}")
+                        out(f"ERROR: no se pudo releer el venue: {describe_venue_error(read_exc)}")
                         return finish_failure("no quedó plano")
                     if after.position is None:
                         state = after
@@ -741,7 +814,7 @@ def flatten_position(
                     sleep(poll_interval_s)
                     continue
             else:
-                out(f"ERROR al enviar la orden de cierre reduce-only: {exc}")
+                out(f"ERROR al enviar la orden de cierre reduce-only: {describe_venue_error(exc)}")
                 return finish_failure("no quedó plano")
 
         if placed_order is not None:
@@ -769,7 +842,7 @@ def flatten_position(
                     try:
                         current = read_state()
                     except VenueError as read_exc:
-                        out(f"ERROR: no se pudo releer el venue: {read_exc}")
+                        out(f"ERROR: no se pudo releer el venue: {describe_venue_error(read_exc)}")
                         return finish_failure("no quedó plano")
                     if current.position is None:
                         state = current
@@ -786,7 +859,7 @@ def flatten_position(
         try:
             state = read_state()
         except VenueError as exc:
-            out(f"ERROR: no se pudo releer el venue: {exc}")
+            out(f"ERROR: no se pudo releer el venue: {describe_venue_error(exc)}")
             return 1
         if state.hedge_mode:
             out(HEDGE_REFUSAL_MESSAGE)
@@ -822,7 +895,7 @@ def flatten_position(
                 else:
                     out(
                         f"ERROR: no se pudo cancelar la orden normal "
-                        f"order_id={order_id}: {exc}"
+                        f"order_id={order_id}: {describe_venue_error(exc)}"
                     )
         for algo in list(state.algos):
             algo_id = algo.get("algo_id")
@@ -843,7 +916,7 @@ def flatten_position(
                 else:
                     out(
                         f"ERROR: no se pudo cancelar la orden algo "
-                        f"algo_id={algo_id}: {exc}"
+                        f"algo_id={algo_id}: {describe_venue_error(exc)}"
                     )
         if not made_progress:
             if clock() >= deadline:
@@ -898,14 +971,17 @@ def _wrap_binance_error(exc: BaseException) -> VenueError:
     if isinstance(exc, (BinanceClientError, BinanceServerError)):
         status = int(getattr(exc, "status", 0) or 0)
         code = _extract_binance_code(getattr(exc, "message", None))
-        message = _extract_binance_msg(getattr(exc, "message", None)) or f"HTTP {status}"
+        # Never surface the raw venue message (could echo request details).
         rate_limited = status in (418, 429) or code in (-1003, -1015)
         return VenueError(
-            message, code=code, http_status=status, rate_limited=rate_limited
+            f"error del venue (HTTP {status}, código {code})",
+            code=code,
+            http_status=status,
+            rate_limited=rate_limited,
         )
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError, OSError)):
-        return VenueError("timeout", ambiguous=True)
-    return VenueError(type(exc).__name__, ambiguous=True)
+        return VenueError("sin respuesta del venue (red caída o timeout)", ambiguous=True)
+    return VenueError("error del venue", ambiguous=True)
 
 
 def _to_bool(value: Any) -> bool:
@@ -968,11 +1044,17 @@ class BinanceVenueApi:
         self._loop = None
 
     def hedge_mode(self) -> bool:
-        raw = self._run(self._api.query_futures_hedge_mode())
+        raw = self._run(
+            self._api.query_futures_hedge_mode(recv_window=BINANCE_RECV_WINDOW_MS)
+        )
         return _to_bool(getattr(raw, "dualSidePosition", raw))
 
     def positions(self, symbol: str) -> list[dict]:
-        risks = self._run(self._api.query_futures_position_risk(symbol=symbol))
+        risks = self._run(
+            self._api.query_futures_position_risk(
+                symbol=symbol, recv_window=BINANCE_RECV_WINDOW_MS,
+            )
+        )
         return [
             {
                 "symbol": str(getattr(row, "symbol", symbol)),
@@ -984,7 +1066,11 @@ class BinanceVenueApi:
         ]
 
     def open_orders(self, symbol: str) -> list[dict]:
-        orders = self._run(self._api.query_open_orders(symbol=symbol))
+        orders = self._run(
+            self._api.query_open_orders(
+                symbol=symbol, recv_window=BINANCE_RECV_WINDOW_MS,
+            )
+        )
         return [
             {
                 "order_id": str(getattr(o, "orderId", "")),
@@ -1002,7 +1088,11 @@ class BinanceVenueApi:
         ]
 
     def open_algo_orders(self, symbol: str) -> list[dict]:
-        algos = self._run(self._api.query_open_algo_orders(symbol=symbol))
+        algos = self._run(
+            self._api.query_open_algo_orders(
+                symbol=symbol, recv_window=BINANCE_RECV_WINDOW_MS,
+            )
+        )
         return [
             {
                 "algo_id": str(getattr(a, "algoId", "")),
@@ -1030,6 +1120,7 @@ class BinanceVenueApi:
                 symbol=symbol,
                 order_id=int(order_id) if order_id not in (None, "") else None,
                 orig_client_order_id=client_order_id,
+                recv_window=BINANCE_RECV_WINDOW_MS,
             )
         )
 
@@ -1043,6 +1134,7 @@ class BinanceVenueApi:
             self._api.cancel_algo_order(
                 algo_id=int(algo_id) if algo_id not in (None, "") else None,
                 client_algo_id=client_algo_id,
+                recv_window=BINANCE_RECV_WINDOW_MS,
             )
         )
 
@@ -1067,6 +1159,7 @@ class BinanceVenueApi:
                 quantity=format_decimal(qty),
                 reduce_only="true",
                 new_client_order_id=client_order_id,
+                recv_window=BINANCE_RECV_WINDOW_MS,
             )
         )
         return {
@@ -1097,6 +1190,7 @@ class BinanceVenueApi:
                     symbol=symbol,
                     order_id=int(order_id) if order_id not in (None, "") else None,
                     orig_client_order_id=client_order_id,
+                    recv_window=BINANCE_RECV_WINDOW_MS,
                 )
             )
         except VenueError as exc:
@@ -1171,7 +1265,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--logs-dir", default=None,
-        help="Directorio de logs para detectar sesiones vivas (default: logs del repo).",
+        help="Directorio de logs para detectar sesiones vivas (default: <project-root>/logs).",
+    )
+    parser.add_argument(
+        "--project-root", default=_DEFAULT_PROJECT_ROOT, dest="project_root",
+        help=(
+            "Raíz del proyecto operativo (default: el checkout que contiene este "
+            "script; funciona desde cualquier directorio actual). De ahí se lee "
+            "<raíz>/.env igual que el launcher; el entorno del proceso tiene prioridad."
+        ),
     )
     return parser
 
@@ -1185,13 +1287,17 @@ def main(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
+    configure_console_streams()
     parser = _build_parser()
     args = parser.parse_args(argv)
     lane = LANE_MAINNET if args.mainnet else LANE_TESTNET
     symbol = normalize_symbol(args.symbol)
     expected = confirmation_token(lane, symbol)
-    env = os.environ if environ is None else environ
-    logs_root = Path(args.logs_dir) if args.logs_dir else (_REPO_ROOT / "logs")
+    project_root = Path(args.project_root) if args.project_root else Path(_DEFAULT_PROJECT_ROOT)
+    logs_root = Path(args.logs_dir) if args.logs_dir else (project_root / "logs")
+    # Same configuration file and precedence as the launcher: <project-root>/.env
+    # fills only keys absent from the process environment. Never printed.
+    env = resolve_environment(project_root, environ)
 
     if args.confirm is not None and not args.flatten:
         print("ERROR: --confirm solo se usa junto con --flatten.")
@@ -1223,33 +1329,59 @@ def main(
     factory = api_factory or BinanceVenueApi.from_credentials
     try:
         api = factory(lane, api_key, api_secret)
+    except ImportError:
+        print(
+            "ERROR: falta la dependencia nautilus_trader para hablar con el venue; "
+            "ejecute este comando con el Python de .venv-nautilus (por ejemplo "
+            ".venv-nautilus/Scripts/python.exe scripts/flatten_venue.py ...)."
+        )
+        return 2
     except Exception as exc:
-        print(f"ERROR: no se pudo preparar el cliente del venue: {type(exc).__name__}")
+        print(
+            "ERROR: no se pudo preparar el cliente del venue "
+            f"({type(exc).__name__}); no se pudo confirmar el estado del venue."
+        )
         return 1
 
     try:
-        show_code = show_venue(api, symbol, lane=lane, out=print, sleep=sleep)
-        if show_code != 0 or not args.flatten:
-            return show_code
+        try:
+            show_code = show_venue(api, symbol, lane=lane, out=print, sleep=sleep)
+            if show_code != 0 or not args.flatten:
+                return show_code
 
-        if args.confirm is None:
-            try:
-                answer = input_fn(f"Escriba {expected} para confirmar el aplanado: ")
-            except EOFError:
-                answer = ""
-            if str(answer or "").strip() != expected:
-                print("ERROR: confirmación incorrecta. No se envió ninguna orden.")
-                return 2
+            if args.confirm is None:
+                try:
+                    answer = input_fn(f"Escriba {expected} para confirmar el aplanado: ")
+                except EOFError:
+                    answer = ""
+                if str(answer or "").strip() != expected:
+                    print("ERROR: confirmación incorrecta. No se envió ninguna orden.")
+                    return 2
 
-        return flatten_position(
-            api,
-            symbol,
-            timeout_s=args.timeout,
-            poll_interval_s=POLL_INTERVAL_S,
-            sleep=sleep,
-            clock=clock,
-            out=print,
-        )
+            return flatten_position(
+                api,
+                symbol,
+                timeout_s=args.timeout,
+                poll_interval_s=POLL_INTERVAL_S,
+                sleep=sleep,
+                clock=clock,
+                out=print,
+            )
+        except KeyboardInterrupt:
+            print(
+                "ERROR: interrumpido por el operador; la posición puede seguir "
+                "abierta. Verifique el venue en modo solo lectura antes de continuar."
+            )
+            return 130
+        except VenueError as exc:
+            print(f"ERROR: fallo del venue: {describe_venue_error(exc)}")
+            return 1
+        except Exception as exc:
+            print(
+                f"ERROR: fallo inesperado del comando ({type(exc).__name__}); "
+                "no se pudo confirmar el estado del venue."
+            )
+            return 1
     finally:
         close = getattr(api, "close", None)
         if callable(close):

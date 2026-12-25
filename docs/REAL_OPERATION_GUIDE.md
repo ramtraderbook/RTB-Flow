@@ -1,6 +1,6 @@
 # Guía de operación real (RTB-Flow)
 
-Guía para el dueño que opera, no para programar. Todo se ejecuta desde la raíz del checkout operativo en Windows. Los valores de las variables de entorno viven fuera de esta guía: aquí solo se nombran las variables.
+Guía para el dueño que opera, no para programar. Todo se ejecuta en Windows. Los comandos de abajo usan rutas relativas a la raíz del checkout operativo; `flatten_venue.py` funciona desde cualquier directorio actual (su raíz por defecto es la del checkout que contiene el script). Los valores de las variables de entorno viven fuera de esta guía: aquí solo se nombran las variables.
 
 ## 1. Qué está listo y qué sigue bloqueado
 
@@ -60,7 +60,7 @@ Para mirar mainnet agregar `--mainnet` (sigue siendo solo lectura). Debe verse `
 .venv-nautilus\Scripts\python.exe scripts\flatten_venue.py --mainnet --flatten --confirm FLATTEN-MAINNET-BTCUSDT
 ```
 
-Debe verse `Posición plana confirmada.` y `Resultado: PLANO`. Si hay un proceso vivo aparece `AVISO: hay una sesión viva en el carril` y hace falta detenerlo o agregar `--confirm-live-process`. Credenciales: `BINANCE_FUTURES_TESTNET_API_KEY`/`BINANCE_FUTURES_TESTNET_API_SECRET` (testnet) o `BINANCE_API_KEY`/`BINANCE_API_SECRET` (mainnet), sin respaldo cruzado. El comando solo cierra con órdenes reduce-only exactas y cancela el resto; vuelve a leer el venue para probar que terminó plano.
+Debe verse `Posición plana confirmada.` y `Resultado: PLANO`. Si hay un proceso vivo aparece `AVISO: hay una sesión viva en el carril` y hace falta detenerlo o agregar `--confirm-live-process`. Credenciales: `BINANCE_FUTURES_TESTNET_API_KEY`/`BINANCE_FUTURES_TESTNET_API_SECRET` (testnet) o `BINANCE_API_KEY`/`BINANCE_API_SECRET` (mainnet), sin respaldo cruzado. Se leen del entorno del proceso o del archivo `.env` de la raíz del proyecto operativo (el mismo archivo y la misma prioridad que el launcher: lo que ya está en el entorno del proceso no se pisa); nunca se imprimen. La raíz por defecto es la del checkout que contiene el script y se puede indicar con `--project-root <ruta>`. El comando solo cierra con órdenes reduce-only exactas y cancela el resto; vuelve a leer el venue para probar que terminó plano. Códigos de salida: `0` mostró o quedó plano; `2` uso/confirmación/hedge/credenciales faltantes/dependencia faltante/sesión viva sin `--confirm-live-process`; `1` no pudo leer el venue (red caída, credenciales rechazadas, reloj desincronizado o error del venue) o no quedó plano. Si no pudo leer el venue nunca dice `PLANA`: muestra un `ERROR:` en español (por ejemplo `sin respuesta del venue`, `el venue rechazó las credenciales o los permisos`, o `reloj desincronizado (código -1021, recvWindow=60000 ms)` con el remedio `w32tm /resync`).
 
 ## 4. Armar: primero en dry run, después de verdad
 
@@ -123,6 +123,11 @@ Telegram avisa una vez por episodio y emite `RECUPERACIÓN SESIÓN` al desaparec
 | `ERROR: --execution-mode compat_fixed_slippage is not permitted for any live lane` | Omitir `--execution-mode` o usar `nautilus_trade_fill` |
 | `STARTUP ERROR: --leverage` ... `exceeds ExecutionGate.max_leverage` | Bajar `--leverage` o subir `MAINNET_MAX_LEVERAGE`/`TESTNET_MAX_LEVERAGE` |
 | `ERROR: Armed live execution refused:` | El venue no está plano o no se pudo leer; correr `flatten_venue.py`, aplanar y reintentar |
+| `Faltan credenciales para el carril ...` | Cargar las variables del carril en el entorno o en el `.env` de la raíz del proyecto operativo (sin respaldo cruzado) |
+| `el venue rechazó las credenciales o los permisos` | Revisar claves/permisos del carril; el comando sale con código 1 y no informa posición |
+| `sin respuesta del venue (red caída o timeout)` | Revisar conexión/proxy del equipo y reintentar solo lectura antes de aplanar |
+| `reloj desincronizado (código -1021, recvWindow=60000 ms)` | Sincronizar la hora de Windows (`w32tm /resync`) y reintentar |
+| `falta la dependencia nautilus_trader` | Ejecutar con `.venv-nautilus\Scripts\python.exe` |
 | `ERROR: mainnet daily-loss ledger refused` / `ERROR: testnet daily-loss ledger refused` | Si dice `kill switch was tripped on UTC day`: esperar el día UTC siguiente. Si dice `persisted open position is gone and its realized result is unknown`: agregar `--declare-daily-result <USDT>` (negativo = pérdida). Si dice `repair or unlock`: cerrar la otra sesión viva o reparar el archivo |
 | `--declare-daily-result requires --testnet-exec or --real/--mainnet-exec.` | Usarlo solo con `--testnet-exec` o `--real` |
 | `MAINNET ARM REFUSED — reconciliation could not safely proceed:` / `TESTNET-EXEC ARM REFUSED` | `mid-trade restart`/`anomaly`: aplanar/verificar el venue y sesión nueva. `kill-switch sticky`: esperar al siguiente día UTC; una sesión nueva el mismo día UTC también se rechaza por el ledger diario. `unknown realized result`: pasar `--declare-daily-result <USDT>` con el resultado real |
