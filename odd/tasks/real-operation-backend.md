@@ -1,0 +1,28 @@
+# Real-operation backend, ready with the gates closed
+
+Goal: the backend can operate with real money when the owner decides it. Nothing is armed and no real order is sent here.
+Branch `feat/real-operation-backend`, on top of `feat/open-intrabar-testnet` (see `event-trading-live.md`).
+
+## Specs
+
+- S1 — Owner: "No voy a operar en real aun, solo quiero tener listo el backend para poder operar en real cuando lo necesite". The five gates stay closed by default and none is weakened. No test or script of this work sends an order to any venue.
+- S2 — Only sessions whose orders really went to the testnet venue count as evidence. A plain `--testnet` session with simulated fills never counts, even with a gate that says `enabled=True, dry_run=False`. An old snapshot that cannot prove it does not count.
+- S3 — Mainnet requires the same latency and robustness receipts as paper and testnet, and there is no flag that skips them on mainnet.
+- S4 — The daily loss limit holds for the whole UTC day and the whole account lane: a restart or a new session id does not give a new budget. It counts realized results with fees plus the open loss. An unreadable ledger refuses to arm. The position limit counts the open exposure plus the new order.
+- S5 — One operator command shows the position and the orders of the venue, and flattens them when asked, also with the trading process dead. It only shows by default; flattening needs an explicit confirmation, uses reduce-only orders for the exact position, cancels the rest, and reads the venue again to prove that it ended flat. Testnet by default; mainnet needs its own explicit flag.
+- S6 — The operator learns of a problem where they already look: the fleet page, the session list and the Telegram monitor show process death with a possible open position, protection fault, safety net, entry hold by data delay, unproved difference with the venue and kill switch.
+- S7 — One operator guide, in Spanish, short: before arming, arm, watch, stop, disarm, and what to do if the process dies with an open position. The other documents point to it and do not contradict it.
+- S8 — Event modes (`interval`, `on_change`, FOK, IOC, native brackets) stay refused on mainnet until the supervised testnet session passes. Installing their protection in the mainnet branch is a later task with its own Judgment Day.
+
+## Tasks
+
+- [ ] T1 — S1, S2, S3, S4 — writer — commit: `fix(live): count only real testnet evidence and keep the daily loss`
+- [ ] T2 — S1, S5, S6 — writer — commit: `feat(live): flatten from the venue and alert on a dead session`
+- [ ] T3 — S7 — writer, after T1 and T2 — commit: `docs(live): operator guide for real operation`
+- [ ] T4 — S8 — after the testnet session — commit: `feat(live): install intrabar protection in the mainnet lane, closed`
+- [ ] T5 — Judgment Day of the whole branch, then merge with the gates closed
+
+## Log
+
+- L1 (owner, 2026-12-25): "No voy a operar en real aun, solo quiero tener listo el backend para poder operar en real cuando lo necesite". Earlier: "cuando sea necesario lana la skill dia del juicio... continua hasta terminar todos estos pendientes y luego debemos dejar perfecta la operativ en paper y luego operativa real...".
+- L2 (read-only map, ee1807bc): no path to a real order without the five gates was found. Gaps: `derive_mainnet_evidence.py` accepts plain `--testnet` sessions, because the pass-through gate of simulated fills publishes `enabled=True, dry_run=False` and the snapshot says `mode=testnet` (confirmed by the parent); mainnet skips the latency and robustness receipts (confirmed by the parent); a flat restart or a new session id gives a full daily loss budget again, and open loss does not count; the flatten request is a file that only a live process reads; the fleet page and the Telegram monitor do not show the new states; the promotion guide contradicts the code in several places.
