@@ -274,16 +274,17 @@ required_conditions:
 - `mode: interval`: evalúa entradas desde ticks de aggTrade en la grilla UTC de
   `interval_seconds`, una vez por paso (el primer trade en cada paso; los pasos sin
   trade se saltean), con `now_ms` = timestamp del trade y precio = precio de ese
-  trade. Las salidas de precio (SL/TP/trailing) son órdenes nativas intrabar;
-  las salidas por condición (`context_invalidation`, `exit_conditions` YAML,
-  trailing recomputado y backstop de SL) siguen evaluándose al cierre de vela
-  5m. La excepción es `max_hold_seconds`: en `interval` se evalúa en cada paso
-  de la grilla de la estrategia (aunque las entradas estén bloqueadas por
-  posición abierta, guard, cooldown o límite diario), con tiempo de exchange y
-  el mismo camino de cierre nativo market reduce-only (`max_hold_time`), también
-  con mercado silencioso en live por el timer de T17; el reloj arranca en el
-  fill de entrada y cubre el remanente tras un TP1 parcial. `bar_close` no
-  cambia.
+  trade. Las salidas de precio (SL/TP/trailing) son órdenes nativas intrabar.
+  En `interval` y `on_change` se evalúan en la grilla de la estrategia (también
+  con mercado silencioso en live por el timer de T17): `max_hold_seconds`,
+  trailing (todos los tipos: structure/percentage/breakeven) y `exit_conditions`
+  YAML, en ese orden y con una sola acción por paso. El trailing sigue cada
+  trade en memoria y mueve el stop en el venue solo a favor, por ≥ 1 tick y
+  como máximo una vez por segundo de tiempo de exchange (misma regla en Replay
+  y live); en live manda primero el nuevo STOP_MARKET y cancela el viejo tras su
+  aceptación (S12). `context_invalidation` y `tape_exhaustion` siguen al cierre
+  de vela 5m. `bar_close` no cambia; con brackets nativos en live el trailing de
+  `bar_close` se sigue aplicando solo al cierre de vela (comportamiento actual).
   En el cierre de la vela de entrada, el trailing, los chequeos de precio del
   ExitManager, los extremos MTM y el chequeo de liquidación solo usan precios
   desde el fill de entrada en adelante (sin wicks previos). **Excepción por
@@ -340,8 +341,11 @@ required_conditions:
     mismo stream de trades). En live, si el mercado queda silencioso, el timer
     de T17 evalúa el vencimiento con el reloj de exchange y cierra una sola vez
     por el mismo camino nativo (`max_hold_time`); el reloj arranca en el fill de
-    entrada y cubre el remanente tras TP1 parcial. Las demás salidas por
-    condición siguen al cierre de vela 5m. El cierre de vela 5m hace todo lo de hoy
+    entrada y cubre el remanente tras TP1 parcial. En la misma grilla de 500 ms
+    se evalúan el trailing y las `exit_conditions` YAML (después del time stop y
+    del nivel de trailing cruzado, antes de mover el stop, una acción por paso);
+    `context_invalidation` y `tape_exhaustion` siguen al cierre de vela 5m. El
+    cierre de vela 5m hace todo lo de hoy
     salvo llamar a la evaluación de entrada; una clave que solo cambia al
     cierre de vela se detecta en el primer trade posterior al cambio. Aplica los
     mismos guards que `mode: interval` (warm-up, sin liquidation halt, ventana
@@ -1766,6 +1770,17 @@ Las exit_conditions son COMPLEMENTARIAS al ExitManager. El flujo es:
 2. Si ExitManager no cierra → el motor evalúa exit_conditions del YAML
 3. Si alguna exit_condition se cumple → cierra la posición
 
+Comportamiento según `evaluation.mode` (S23/T21):
+- `bar_close` (o ausente): se evalúan al cierre de vela 5m, sin cambios.
+- `interval` / `on_change`: se evalúan en cada paso de la grilla de la
+  estrategia (misma grilla que `max_hold_seconds`; también con el timer de
+  silencio en live), después del time stop y del trailing cruzado y antes de
+  mover el stop, con una sola acción por paso. Mantienen las reglas actuales de
+  frescura de fuentes REST y de cobertura de depth (una clave depth retenida se
+  omite). En live, el cierre por `exit_conditions` deja el stop en el venue
+  hasta que el cierre sea aceptado y no manda un segundo cierre.
+  `context_invalidation` y `tape_exhaustion` siguen al cierre de vela 5m.
+
 ### Cuándo usar exit_conditions
 
 - Para cerrar cuando un indicador específico se revierte
@@ -1870,6 +1885,23 @@ trailing:
 alcance X veces el riesgo en ganancia. Con activation_rr: 1.0 y SL 0.5%, el trailing
 se activa cuando el trade tiene +0.5% de ganancia (1.0 × 0.5%).
 
+Comportamiento del trailing según `evaluation.mode` (S23/T21):
+- `bar_close` (o ausente): se recalcula al cierre de vela 5m. Con brackets
+  nativos en live el nivel se sigue aplicando solo en el cierre de vela (el stop
+  del venue conserva su último trigger aceptado); comportamiento actual sin
+  cambios.
+- `interval` / `on_change`: el watermark sigue cada trade procesado y el nivel
+  se recalcula en cada paso de la grilla de la estrategia (y con el timer de
+  silencio en live). El stop en el venue solo se mueve a favor, por ≥ 1 tick y
+  como máximo una vez por segundo de tiempo de exchange, con la misma regla en
+  Replay, paper y testnet. Si el nuevo nivel ya quedó cruzado por el último
+  precio, cierra como `trailing_stop` manteniendo el stop viejo en el venue
+  hasta que el cierre sea aceptado. En live se envía primero el nuevo stop y se
+  cancela el viejo tras su aceptación (S12); un rechazo deja el viejo stop vivo
+  y reintenta con el backoff existente. Un trailing llenado en el venue se
+  registra como `trailing_stop` en todos los carriles, y tras la muerte del
+  proceso el venue conserva el último nivel de trailing aceptado.
+
 ### tp1_close_pct — Porcentaje de cierre en TP1
 
 ```yaml
@@ -1913,11 +1945,13 @@ Comportamiento según `evaluation.mode` (S22/T19):
   cotizaciones/snapshots; en live silencioso lo dispara el timer de T17. Nunca
   duplica el cierre.
 
-En los modos intrabar el cierre usa el mismo camino nativo market reduce-only
-que hoy (cancela targets y stop, `exit_reason: max_hold_time`), el reloj arranca
-en el fill de entrada y también cubre el remanente después de un TP1 parcial.
-Las demás salidas por tiempo/condición (`context_invalidation`, trailing
-recomputado, `exit_conditions` YAML) siguen ancladas al cierre de vela 5m.
+En los modos intrabar el cierre de `max_hold_seconds` usa el mismo camino nativo
+market reduce-only que hoy (cancela targets y stop, `exit_reason: max_hold_time`),
+el reloj arranca en el fill de entrada y también cubre el remanente después de
+un TP1 parcial. En cambio, los cierres por trailing cruzado y por
+`exit_conditions` YAML en la cadencia dejan el stop en el venue hasta que el
+cierre sea aceptado y no mandan un segundo cierre. `context_invalidation` y
+`tape_exhaustion` siguen ancladas al cierre de vela 5m.
 
 | Valor | Equivalencia | Uso |
 |---|---|---|

@@ -802,9 +802,38 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   clock when no market event arrives, once per due position (no double close).
   `bar_close` strategies keep the 5m-bar evaluation unchanged (bit-identical
   Replay/metadata).
-- Other exits by time/condition remain 5m-bar anchored for intrabar strategies
-  (unchanged): `context_invalidation` and `exit_conditions`/`tape_exhaustion`
-  run from `on_bar`'s `_check_exit_at_price(..., conditions_only=True)`, bracket
-  trailing is recomputed by `_recompute_bracket_trailing` on the bar, and the
-  live bracket SL backstop / liquidation halt / funding stay bar-anchored. A
-  strategy of seconds should not rely on those for sub-5m exit timing yet.
+- `context_invalidation` and `tape_exhaustion` remain on the 5m bar;
+  trailing and YAML `exit_conditions` moved to the cadence in T21 (see below).
+  The live bracket SL backstop / liquidation halt / funding remain bar-anchored
+  (intrabar live skips the legacy backstop because the cadence hook and
+  protection owner own the venue stop).
+
+
+## T21 — trailing and YAML exit_conditions at the cadence of the strategy (S23)
+
+- `interval` and `on_change` evaluate, on the same grid as the time stop and
+  also in a silent live market through the T17 silence timer, in this order:
+  time stop, crossed trailing level, YAML `exit_conditions`, move of the stop,
+  with at most one action (close or stop move) per step. `bar_close` strategies
+  are unchanged (bit-identical).
+- Trailing watermark follows every processed trade in memory; the level is
+  computed at each step with `ExitManager`'s present functions for all YAML
+  types (`structure`, `percentage`, `breakeven`). The venue stop moves only in
+  favour, by at least one tick and at most once per second of exchange time by
+  the same rule in Replay and live. Replay modifies the native stop; live
+  submits the new STOP_MARKET first, cancels the old one only after the new one
+  is accepted (S12), keeps one replacement in flight and coalesces a TP1 resize
+  or late slice into it with the right quantity and newest level. A refused new
+  stop keeps the old stop alive and retries with the existing exchange-time
+  backoff. A level already crossed by the last price closes as `trailing_stop`
+  with the old stop alive until the close is accepted; a trailing stop filled at
+  the venue is booked `trailing_stop` in every lane. After a dead process the
+  venue keeps the last accepted trailing level.
+- YAML `exit_conditions` are evaluated at each step with the present freshness
+  and depth-hold rules (a held depth key is skipped). Their close reuses the
+  native path and leaves the stop at the venue until the close is accepted, with
+  no second close. `context_invalidation` and `tape_exhaustion` stay on the 5m
+  bar. In `bar_close` with native brackets in live the trailing level is still
+  enforced only at the bar close (present behaviour, not changed here).
+- Session metadata records the management cadence (`intrabar_management_grid_ms`,
+  `trailing_cadence_ms`, `exit_conditions_cadence_ms`).

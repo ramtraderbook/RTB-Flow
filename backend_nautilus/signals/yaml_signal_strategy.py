@@ -656,6 +656,14 @@ class YAMLSignalStrategy(Strategy):
         self._protection_owner().stop_queued_target = value
 
     @property
+    def _intrabar_stop_queued_trigger(self):
+        return self._protection_owner().stop_queued_trigger
+
+    @_intrabar_stop_queued_trigger.setter
+    def _intrabar_stop_queued_trigger(self, value):
+        self._protection_owner().stop_queued_trigger = value
+
+    @property
     def _intrabar_stop_retry_count(self):
         return self._protection_owner().stop_retry_count
 
@@ -733,6 +741,10 @@ class YAMLSignalStrategy(Strategy):
         self._evaluation_config_cache: Optional[object] = None
         self._last_intrabar_step_index: Optional[int] = None
         self._intrabar_time_stop_step_index: Optional[int] = None
+        self._intrabar_management_step_index: Optional[int] = None
+        self._intrabar_trailing_venue_level: Optional[float] = None
+        self._intrabar_trailing_last_move_ms: Optional[float] = None
+        self._intrabar_trailing_step_extreme: Optional[float] = None
         self._evaluation_scope_validated: bool = False
         self._on_change_watched_keys_cache: Optional[tuple[str, ...]] = None
         self._on_change_depth_data_types_cache: Optional[tuple[type, ...]] = None
@@ -1197,6 +1209,10 @@ class YAMLSignalStrategy(Strategy):
         self._evaluation_config_cache = None
         self._last_intrabar_step_index = None
         self._intrabar_time_stop_step_index = None
+        self._intrabar_management_step_index = None
+        self._intrabar_trailing_venue_level = None
+        self._intrabar_trailing_last_move_ms = None
+        self._intrabar_trailing_step_extreme = None
         self._evaluation_scope_validated = False
         if YAMLSignalStrategy._s37_active(self):
             self._retired_order_ids = set()
@@ -1230,6 +1246,10 @@ class YAMLSignalStrategy(Strategy):
         self._live_market_tick_ms = 0.0
         self._live_silence_last_exchange_ms = 0.0
         self._intrabar_time_stop_step_index = None
+        self._intrabar_management_step_index = None
+        self._intrabar_trailing_venue_level = None
+        self._intrabar_trailing_last_move_ms = None
+        self._intrabar_trailing_step_extreme = None
         self.__dict__["_live_silence_timer_installed"] = False
         self.__dict__["_live_silence_timer_active"] = False
         self._cancel_live_intrabar_silence_timer()
@@ -1525,6 +1545,7 @@ class YAMLSignalStrategy(Strategy):
             self._pending_intrabar_stop_exit = None
             self._intrabar_stop_replacement = None
             self._intrabar_stop_queued_target = None
+            self._intrabar_stop_queued_trigger = None
             self._intrabar_stop_retry_reset()
         else:
             if (
@@ -2767,6 +2788,9 @@ class YAMLSignalStrategy(Strategy):
             self._maybe_evaluate_intrabar_time_stop(
                 now_ms, price, from_timer=True,
             )
+            self._maybe_evaluate_intrabar_management(
+                now_ms, price, from_timer=True,
+            )
             self._poll_live_intrabar_safety_net(now_ms)
             self._poll_live_mass_status(now_ms)
         finally:
@@ -2826,6 +2850,7 @@ class YAMLSignalStrategy(Strategy):
         tick_price = float(tick.price)
         self._last_trade_price = tick_price
         self._last_trade_ts_ns = int(tick.ts_event)
+        self._observe_intrabar_trailing_trade(tick_price)
         self._flush_pending_intrabar_stop_exit(now_ms, tick.ts_event, tick_price)
         self._flush_pending_intrabar_protection(now_ms, tick_price)
         self._flush_deferred_native_entry(
@@ -2847,6 +2872,7 @@ class YAMLSignalStrategy(Strategy):
             finally:
                 self._in_intrabar_trade_evaluation = False
             self._maybe_evaluate_intrabar_time_stop(now_ms, tick_price)
+            self._maybe_evaluate_intrabar_management(now_ms, tick_price)
         if _live_intrabar_active(self):
             self._poll_live_intrabar_safety_net(now_ms)
 
@@ -4281,6 +4307,262 @@ class YAMLSignalStrategy(Strategy):
         self._intrabar_time_stop_step_index = step
         return bool(self._submit_native_exit(exit_sig, px, float(now_ms)))
 
+    # ── S23/T21: trailing + exit_conditions at the intrabar cadence ─────────
+    def _intrabar_price_tick(self) -> float:
+        cached = self.__dict__.get("_intrabar_price_tick_cache")
+        if cached is not None:
+            return float(cached)
+        value = 0.0
+        try:
+            if self._instrument_id is not None:
+                inst = self.cache.instrument(self._instrument_id)
+                if inst is not None:
+                    value = float(inst.price_increment)
+        except Exception:
+            value = 0.0
+        if not value or value <= 0.0:
+            try:
+                from backend_nautilus.data.catalog_helpers import make_instrument
+                value = float(make_instrument().price_increment)
+            except Exception:
+                value = 0.0
+        self.__dict__["_intrabar_price_tick_cache"] = float(value)
+        return float(value)
+
+    def _intrabar_stop_price(self, value: Optional[float]) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            quantized = self._stop_trigger_price(float(value))
+            if quantized is not None:
+                return float(quantized)
+        except Exception:
+            pass
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _reset_intrabar_trailing_state(
+        self, pos: Optional[OpenPosition] = None, entry_price: Optional[float] = None,
+    ) -> None:
+        self._intrabar_trailing_step_extreme = None
+        self._intrabar_trailing_last_move_ms = None
+        if pos is not None:
+            self._intrabar_trailing_venue_level = (
+                self._intrabar_stop_price(pos.current_sl)
+                if getattr(pos, "current_sl", None) else None
+            )
+            try:
+                if entry_price is not None and float(entry_price) > 0.0:
+                    px = float(entry_price)
+                    pos.highest_price = px
+                    pos.lowest_price = px
+            except (TypeError, ValueError):
+                pass
+        else:
+            self._intrabar_trailing_venue_level = None
+
+    def _observe_intrabar_trailing_trade(self, price: float) -> None:
+        """Watermark every processed trade in memory; venue moves wait for the grid."""
+        if not self._is_intrabar_mode():
+            return
+        pos = self._current_position
+        if pos is None or getattr(self, "_native_open_trade", None) is None:
+            return
+        if not hasattr(pos, "update_extremes"):
+            return
+        exit_cfg = getattr(pos, "exit_config", None)
+        if not getattr(exit_cfg, "trailing_enabled", False):
+            return
+        try:
+            px = float(price)
+        except (TypeError, ValueError):
+            return
+        if px <= 0.0:
+            return
+        pos.update_extremes(px)
+        direction = getattr(pos, "direction", None)
+        current = self._intrabar_trailing_step_extreme
+        if current is None:
+            self._intrabar_trailing_step_extreme = px
+        elif direction == "LONG" and px > current:
+            self._intrabar_trailing_step_extreme = px
+        elif direction == "SHORT" and px < current:
+            self._intrabar_trailing_step_extreme = px
+
+    def _intrabar_close_action_pending(self) -> bool:
+        if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
+            return True
+        if getattr(self, "_sim", None) is None and self._pending_native_exit_blocks_conditions():
+            return True
+        if _live_intrabar_active(self):
+            res = self._owner_call("_intrabar_close_pending", "has_pending_close")
+            if res is not self._OWNER_FAULT and bool(res):
+                return True
+        return False
+
+    def _maybe_evaluate_intrabar_management(
+        self, now_ms: float, price: Optional[float] = None,
+        *, from_timer: bool = False,
+    ) -> bool:
+        """S23/T21: time stop (already run), trailing, exit_conditions, stop move."""
+        if not self._is_intrabar_mode():
+            return False
+        grid_ms = self._intrabar_time_stop_grid_ms()
+        if not grid_ms:
+            return False
+        pos = self._current_position
+        if pos is None or not hasattr(pos, "exit_config"):
+            return False
+        if getattr(self, "_native_open_trade", None) is None:
+            # Entry order still working: the position is not actually open yet.
+            return False
+        try:
+            step = int(float(now_ms) // grid_ms)
+        except (TypeError, ValueError):
+            return False
+        last_step = getattr(self, "_intrabar_management_step_index", None)
+        if last_step is not None and step <= last_step:
+            return False
+        if self._intrabar_close_action_pending():
+            return False
+
+        def _consume(action: bool) -> bool:
+            if action or not from_timer:
+                self._intrabar_management_step_index = step
+                self._intrabar_trailing_step_extreme = None
+            return action
+
+        exit_manager = getattr(self, "_exit_manager", None)
+        config = pos.exit_config or ExitConfig()
+        trailing_enabled = bool(getattr(config, "trailing_enabled", False))
+        if trailing_enabled and exit_manager is None and getattr(self, "_bridge", None) is not None:
+            exit_manager = ExitManager(
+                registry=self._bridge,
+                freshness_tracker=getattr(self, "_freshness_tracker", None),
+            )
+            self._exit_manager = exit_manager
+        try:
+            last_price_f = (
+                float(self._last_trade_price)
+                if self._last_trade_price is not None else 0.0
+            )
+        except (TypeError, ValueError):
+            last_price_f = 0.0
+        if last_price_f <= 0.0:
+            last_price_f = self._intrabar_time_stop_price(price)
+        # 1. Trailing watermark/level (ExitManager's present functions).
+        if trailing_enabled and exit_manager is not None:
+            if self._intrabar_trailing_venue_level is None:
+                self._intrabar_trailing_venue_level = (
+                    self._intrabar_stop_price(pos.current_sl)
+                    if getattr(pos, "current_sl", None) else None
+                )
+            best = self._intrabar_trailing_step_extreme
+            if best is None:
+                best = last_price_f
+            if best and float(best) > 0.0:
+                try:
+                    exit_manager.update_trailing_level(
+                        pos, float(best), float(now_ms),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] intrabar trailing update failed: %s: %s",
+                        pos.strategy_name, type(exc).__name__, exc,
+                    )
+            new_sl = getattr(pos, "current_sl", None)
+            try:
+                new_sl_f = float(new_sl) if new_sl is not None else 0.0
+            except (TypeError, ValueError):
+                new_sl_f = 0.0
+            initial_sl = getattr(pos, "initial_sl", None)
+            try:
+                initial_sl_f = float(initial_sl) if initial_sl is not None else 0.0
+            except (TypeError, ValueError):
+                initial_sl_f = 0.0
+            if (
+                new_sl_f > 0.0 and last_price_f > 0.0
+                and bool(getattr(pos, "trailing_activated", False))
+                and abs(new_sl_f - initial_sl_f) > 1e-12
+            ):
+                crossed = (
+                    (pos.direction == "LONG" and last_price_f <= new_sl_f)
+                    or (pos.direction == "SHORT" and last_price_f >= new_sl_f)
+                )
+                if crossed:
+                    sig = ExitSignal(
+                        reason="trailing_stop",
+                        exit_price=new_sl_f,
+                        close_pct=100.0,
+                        details=f"Trailing stop crossed at {new_sl_f:.2f}",
+                    )
+                    self._bracket_sl_trailing_raised = True
+                    ok = bool(self._submit_native_exit(
+                        sig, max(last_price_f, 0.0), float(now_ms),
+                        keep_stop=True,
+                    ))
+                    return _consume(ok)
+        # 2. YAML exit_conditions at the same cadence (freshness/holds kept).
+        if last_price_f > 0.0:
+            try:
+                cond_sig = self._eval_exit_conditions(
+                    pos, last_price_f, float(now_ms), skip_held_depth=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[%s] intrabar exit_conditions failed: %s: %s",
+                    pos.strategy_name, type(exc).__name__, exc,
+                )
+                cond_sig = None
+            if cond_sig is not None:
+                ok = bool(self._submit_native_exit(
+                    cond_sig, last_price_f, float(now_ms), keep_stop=True,
+                ))
+                return _consume(ok)
+        # 3. Move the stop at the venue only in favour, >= 1 tick, <= 1/s.
+        if trailing_enabled:
+            new_sl = getattr(pos, "current_sl", None)
+            try:
+                new_sl_f = float(new_sl) if new_sl is not None else 0.0
+            except (TypeError, ValueError):
+                new_sl_f = 0.0
+            move_level = self._intrabar_stop_price(new_sl_f)
+            venue_level = self._intrabar_trailing_venue_level
+            if venue_level is None:
+                venue_level = move_level
+                self._intrabar_trailing_venue_level = move_level
+            tick = self._intrabar_price_tick()
+            improved = False
+            if move_level is not None and venue_level is not None:
+                if pos.direction == "LONG":
+                    improved = move_level - venue_level >= tick - 1e-9
+                else:
+                    improved = venue_level - move_level >= tick - 1e-9
+            last_move = self._intrabar_trailing_last_move_ms
+            time_ok = (
+                last_move is None
+                or float(now_ms) - float(last_move) >= 1000.0 - 1e-9
+            )
+            if improved and time_ok and move_level is not None:
+                moved = False
+                if _live_intrabar_active(self):
+                    res = self._owner_call(
+                        "_request_stop_trigger", "request_stop_trigger",
+                        float(move_level), now_ms=float(now_ms), trailing=True,
+                    )
+                    moved = res is not self._OWNER_FAULT and bool(res)
+                else:
+                    moved = bool(self._modify_bracket_sl(float(move_level)))
+                    if moved:
+                        self._bracket_sl_trailing_raised = True
+                if moved:
+                    self._intrabar_trailing_venue_level = float(move_level)
+                    self._intrabar_trailing_last_move_ms = float(now_ms)
+                    return _consume(True)
+        return _consume(False)
+
     def _maybe_evaluate_interval(self, now_ms: float, tick: TradeTick) -> None:
         cfg = self._evaluation_config()
         if not getattr(self, "_evaluation_scope_validated", False):
@@ -4306,6 +4588,9 @@ class YAMLSignalStrategy(Strategy):
         # S22: the time stop is evaluated at every grid evaluation, also when
         # entries are blocked (position open, guard, cooldown or daily limit).
         self._maybe_evaluate_intrabar_time_stop(now_ms, float(tick.price))
+        # S23: trailing, exit_conditions and the venue stop move follow the
+        # same grid, one action per step.
+        self._maybe_evaluate_intrabar_management(now_ms, float(tick.price))
 
     def _on_change_watched_keys(self) -> tuple[str, ...]:
         cached = getattr(self, "_on_change_watched_keys_cache", None)
@@ -4690,6 +4975,11 @@ class YAMLSignalStrategy(Strategy):
             }
         else:
             metadata = {}
+        if cfg.is_intrabar and _live_intrabar_active(self):
+            grid = self._intrabar_time_stop_grid_ms(cfg)
+            metadata["intrabar_management_grid_ms"] = grid
+            metadata["trailing_cadence_ms"] = grid
+            metadata["exit_conditions_cadence_ms"] = grid
         metadata.update(self._entry_eval_guard_metadata())
         metadata.update(self._entry_refusal_metadata())
         view = getattr(self, "_raw_l2_book_view_metadata", None)
@@ -4924,26 +5214,48 @@ class YAMLSignalStrategy(Strategy):
                 # None-guard needed, unlike the old registry-key read which could
                 # be unset before the first bar).
                 if _bracket_mode:
-                    # Live only (T8/T9): bar-close backstop for the stop level as it
-                    # stood at bar start — covers a rejected/cancelled venue SL and a
-                    # trailing modify the venue refused. Before the trailing recompute
-                    # so the same bar never both raises and hits the stop.
-                    if self._current_position is not None and not _intrabar_stop_close_pending:
-                        self._live_bracket_sl_backstop(seg_low, seg_high, seg_close, ts_last)
-                    # Phase 4: recompute the trailing stop off the bar's favorable
-                    # extreme and modify the native SL order, BEFORE the condition
-                    # check (a condition close just cancels the SL anyway).
-                    if self._current_position is not None and not _intrabar_stop_close_pending:
-                        trade = getattr(self, "_native_open_trade", None) or {}
-                        # A LIMIT can fill mid-bar. Only the close is known
-                        # to be in-position without rebuilding this bar from ticks.
-                        if (trade.get("limit_entry") and
-                                trade["entry_time"] > bar.ts_event - 300 * NANOSECONDS_PER_SECOND):
-                            self._recompute_bracket_trailing(seg_close, seg_close, seg_close, ts_last)
-                        else:
-                            self._recompute_bracket_trailing(seg_high, seg_low, seg_close, ts_last)
-                    if self._current_position is not None and not _intrabar_stop_close_pending:
-                        self._check_exit_at_price(seg_close, ts_last, conditions_only=True)
+                    if self._is_intrabar_mode():
+                        # S23: the cadence hook owns trailing and YAML
+                        # exit_conditions (venue stop included); the bar-close
+                        # trailing recompute is a no-op for intrabar and the
+                        # legacy live backstop is skipped (no double work, no
+                        # contradiction with the hook). Only the bar-kept state
+                        # exits (context_invalidation, tape exhaustion) remain.
+                        if self._current_position is not None and not _intrabar_stop_close_pending:
+                            self._live_bracket_sl_backstop(seg_low, seg_high, seg_close, ts_last)
+                        if self._current_position is not None and not _intrabar_stop_close_pending:
+                            trade = getattr(self, "_native_open_trade", None) or {}
+                            if (trade.get("limit_entry") and
+                                    trade["entry_time"] > bar.ts_event - 300 * NANOSECONDS_PER_SECOND):
+                                self._recompute_bracket_trailing(seg_close, seg_close, seg_close, ts_last)
+                            else:
+                                self._recompute_bracket_trailing(seg_high, seg_low, seg_close, ts_last)
+                        if self._current_position is not None and not _intrabar_stop_close_pending:
+                            self._check_exit_at_price(
+                                seg_close, ts_last, conditions_only=True,
+                                skip_yaml_exit_conditions=True,
+                            )
+                    else:
+                        # Live only (T8/T9): bar-close backstop for the stop level as it
+                        # stood at bar start — covers a rejected/cancelled venue SL and a
+                        # trailing modify the venue refused. Before the trailing recompute
+                        # so the same bar never both raises and hits the stop.
+                        if self._current_position is not None and not _intrabar_stop_close_pending:
+                            self._live_bracket_sl_backstop(seg_low, seg_high, seg_close, ts_last)
+                        # Phase 4: recompute the trailing stop off the bar's favorable
+                        # extreme and modify the native SL order, BEFORE the condition
+                        # check (a condition close just cancels the SL anyway).
+                        if self._current_position is not None and not _intrabar_stop_close_pending:
+                            trade = getattr(self, "_native_open_trade", None) or {}
+                            # A LIMIT can fill mid-bar. Only the close is known
+                            # to be in-position without rebuilding this bar from ticks.
+                            if (trade.get("limit_entry") and
+                                    trade["entry_time"] > bar.ts_event - 300 * NANOSECONDS_PER_SECOND):
+                                self._recompute_bracket_trailing(seg_close, seg_close, seg_close, ts_last)
+                            else:
+                                self._recompute_bracket_trailing(seg_high, seg_low, seg_close, ts_last)
+                        if self._current_position is not None and not _intrabar_stop_close_pending:
+                            self._check_exit_at_price(seg_close, ts_last, conditions_only=True)
                 else:
                     # C2 (compat directional-bias fix): evaluate price-DEPENDENT
                     # exits (SL/TP/trailing) at every pass, but DEFER the
@@ -5524,7 +5836,8 @@ class YAMLSignalStrategy(Strategy):
                     )
 
     def _eval_exit_conditions(
-        self, pos: OpenPosition, price: float, timestamp: float
+        self, pos: OpenPosition, price: float, timestamp: float,
+        *, skip_held_depth: bool = False,
     ) -> Optional[ExitSignal]:
         """Evaluate the open position's strategy YAML exit_conditions (B1).
 
@@ -5552,7 +5865,15 @@ class YAMLSignalStrategy(Strategy):
         if strategy is None or not strategy.exit_conditions:
             return None
 
+        held_keys = (
+            set((getattr(self, "_on_change_depth_holds", None) or {}).keys())
+            if skip_held_depth else set()
+        )
         for cond in strategy.exit_conditions:
+            if held_keys and any(
+                key in held_keys for key in _entry_condition_registry_keys(cond)
+            ):
+                continue
             # ExitCondition is structurally identical to SignalCondition
             # (module/indicator/operator/value/description/timeframe) — the
             # evaluator resolves it by duck typing, same as entry conditions.
@@ -5575,6 +5896,7 @@ class YAMLSignalStrategy(Strategy):
         timestamp: float,
         conditions_only: bool = False,
         skip_condition_exits: bool = False,
+        skip_yaml_exit_conditions: bool = False,
     ) -> bool:
         """Check ExitManager and process close if signal fires.
 
@@ -5629,7 +5951,10 @@ class YAMLSignalStrategy(Strategy):
         # Nautilus lane previously dropped it (parsed but never evaluated).
         # C2: YAML exit_conditions are price-INDEPENDENT (indicator/state based), so
         # they are also deferred to the seg_close pass to avoid the bar-extreme bias.
-        if exit_sig is None and not skip_condition_exits:
+        if (
+            exit_sig is None and not skip_condition_exits
+            and not skip_yaml_exit_conditions
+        ):
             exit_sig = self._eval_exit_conditions(pos, price, timestamp)
         if exit_sig is None:
             return False
@@ -7174,6 +7499,14 @@ class YAMLSignalStrategy(Strategy):
         pos = self._current_position
         if pos is None or not self._config.live_mode or not getattr(self, "_native_bracket_exits", False):
             return False
+        try:
+            if self._is_intrabar_mode():
+                # S23: intrabar stops move at the venue through the cadence
+                # hook and protection owner; the legacy bar-close backstop is
+                # bar_close-only and must not duplicate or contradict it.
+                return False
+        except Exception:
+            pass
         # Same rule as the trailing/condition paths: only a dispatched FULL close
         # suppresses the backstop; a stuck partial bracket leg (source bracket_fill)
         # must not leave the remainder without stop enforcement (JD round 2).
@@ -7975,6 +8308,13 @@ class YAMLSignalStrategy(Strategy):
         the native SL STOP order's trigger so the exchange owns the new (tighter)
         level. Bar-close cadence (per-tick trailing is a documented non-goal). No-op
         when trailing is disabled. The "never retreats" invariant lives in ExitManager."""
+        try:
+            if self._is_intrabar_mode():
+                # S23: intrabar strategies own trailing in the cadence hook;
+                # the bar close must not recompute or move the stop again.
+                return
+        except Exception:
+            pass
         pos = self._current_position
         if pos is None:
             return
@@ -8042,10 +8382,10 @@ class YAMLSignalStrategy(Strategy):
         # bar-close backstop. reduce-only caps an oversized SL quantity.
         if self._live_native_brackets_active():
             self._bracket_sl_venue_stale = True
-            return
+            return False
         cid = getattr(self, "_bracket_sl_id", None)
         if cid is None or self._instrument_id is None:
-            return
+            return False
         inst = self.cache.instrument(self._instrument_id)
         try:
             # JD PROMPT B R3 hardening: wrap in ClientOrderId for uniformity
@@ -8060,11 +8400,13 @@ class YAMLSignalStrategy(Strategy):
         except Exception:
             order = None
         if order is None or order.is_closed or inst is None:
-            return
+            return False
         try:
             self.modify_order(order, trigger_price=inst.make_price(float(new_sl)))
         except Exception as exc:
             logger.warning("[native][bracket] trailing SL modify failed: %s", exc)
+            return False
+        return True
 
     def _resize_bracket_sl_to_remaining(self, remaining_qty: Any) -> None:
         """Shrink the working native SL STOP order's QUANTITY down to the
@@ -8378,37 +8720,57 @@ class YAMLSignalStrategy(Strategy):
         if getattr(self, "_pending_native_exit", None) is not None:
             return
         self._pending_exit_dispatch_retry = None
-        self._submit_native_exit(
-            pending["exit_signal"], pending.get("price", price), now_ms,
-            cancel_entry=pending.get("cancel_entry", True),
-        )
+        _keep = bool(pending.get("keep_stop", False))
+        if _keep:
+            self._submit_native_exit(
+                pending["exit_signal"], pending.get("price", price), now_ms,
+                cancel_entry=pending.get("cancel_entry", True),
+                keep_stop=True,
+            )
+        else:
+            self._submit_native_exit(
+                pending["exit_signal"], pending.get("price", price), now_ms,
+                cancel_entry=pending.get("cancel_entry", True),
+            )
 
     def _submit_native_exit(
-        self, exit_signal: ExitSignal, price: float, now_ms: float, *, cancel_entry: bool = True,
+        self, exit_signal: ExitSignal, price: float, now_ms: float, *,
+        cancel_entry: bool = True, keep_stop: bool = False,
     ) -> bool:
         """Route every live-intrabar close through the single protection owner."""
         raw = getattr(self, "_submit_native_exit_raw", None)
+        _kw = {"keep_stop": True} if keep_stop else {}
         if _live_intrabar_active(self):
             owner = self._protection_owner()
             if getattr(owner, "_dispatching_close", False):
                 if raw is not None:
-                    return raw(exit_signal, price, now_ms, cancel_entry=cancel_entry)
+                    return raw(
+                        exit_signal, price, now_ms, cancel_entry=cancel_entry,
+                        **_kw,
+                    )
                 return YAMLSignalStrategy._submit_native_exit_raw(
                     self, exit_signal, price, now_ms, cancel_entry=cancel_entry,
+                    **_kw,
                 )
             result = self._owner_call(
                 "_submit_native_exit", "request_close",
                 exit_signal, price, now_ms, cancel_entry=cancel_entry,
+                **_kw,
             )
             return bool(result) and result is not YAMLSignalStrategy._OWNER_FAULT
         if raw is not None:
-            return raw(exit_signal, price, now_ms, cancel_entry=cancel_entry)
+            return raw(
+                exit_signal, price, now_ms, cancel_entry=cancel_entry,
+                **_kw,
+            )
         return YAMLSignalStrategy._submit_native_exit_raw(
             self, exit_signal, price, now_ms, cancel_entry=cancel_entry,
+            **_kw,
         )
 
     def _submit_native_exit_raw(
-        self, exit_signal: ExitSignal, price: float, now_ms: float, *, cancel_entry: bool = True,
+        self, exit_signal: ExitSignal, price: float, now_ms: float, *,
+        cancel_entry: bool = True, keep_stop: bool = False,
     ) -> bool:
         """Submit a native reduce-only exit order for the current position."""
         # ExecutionGate check (WU 4.5): FIRST — before cancelling brackets or any
@@ -8461,6 +8823,7 @@ class YAMLSignalStrategy(Strategy):
             self._has_venue_protection()
             and self._sim is None
             and not defer_bracket_cancel
+            and not keep_stop
             and not self.__dict__.get("_shutdown_keep_stop", False)
         ):
             self._cancel_bracket_orders()
@@ -8540,6 +8903,7 @@ class YAMLSignalStrategy(Strategy):
                         "price": price,
                         "now_ms": now_ms,
                         "cancel_entry": cancel_entry,
+                        "keep_stop": keep_stop,
                     }
                 logger.critical(
                     "[native] full exit close_all_positions initial call failed: %s: %s; %s",
@@ -8679,6 +9043,7 @@ class YAMLSignalStrategy(Strategy):
                     "price": price,
                     "now_ms": now_ms,
                     "cancel_entry": True,
+                    "keep_stop": keep_stop,
                 }
             logger.critical(
                 "[native] partial exit order initial submission failed: %s: %s; "
@@ -9175,6 +9540,10 @@ class YAMLSignalStrategy(Strategy):
                 grid_ms = self._intrabar_time_stop_grid_ms()
                 if grid_ms and fill_ms > 0.0:
                     self._intrabar_time_stop_step_index = int(fill_ms // grid_ms)
+                    self._intrabar_management_step_index = int(fill_ms // grid_ms)
+                self._reset_intrabar_trailing_state(
+                    pos, self._native_float(fill.get("price")),
+                )
             if limit_entry is not None:
                 self._native_open_trade["limit_entry"] = True
                 self._legacy_limit_bar = LegacyEntryBar(
@@ -10505,6 +10874,8 @@ class YAMLSignalStrategy(Strategy):
         ) if _s37_active else ()
         if _close_applies:
             self._current_position = None
+            if self._is_intrabar_mode():
+                self._reset_intrabar_trailing_state(None)
         # Option A (Phase 3.3): on full close, CANCEL any still-working protective
         # orders (e.g. TP1/TP2 after SL filled, or SL after TP2). NOTE: the PRIMARY
         # safety against a leftover reducing the NEXT position is `reduce_only` — a

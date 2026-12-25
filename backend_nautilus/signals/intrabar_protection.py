@@ -194,6 +194,9 @@ class IntrabarProtection:
         self.pending_protection: Optional[dict[str, Any]] = None
         self.stop_replacement: Optional[dict[str, Any]] = None
         self.stop_queued_target: Optional[float] = None
+        self.stop_queued_trigger: Optional[float] = None
+        self.stop_queued_trailing = False
+        self.keep_stop_while_closing = False
         self.stop_retry_count = 0
         self.stop_retry_at_ms: Optional[float] = None
         self.stop_retry_logged = False
@@ -1346,16 +1349,25 @@ class IntrabarProtection:
         if self._close_due(now):
             self._dispatch_scheduled_close(now, float(last_price))
 
-    def schedule_stop_close(self, stop: Any, ts_event: int = 0) -> None:
+    def schedule_stop_close(
+        self, stop: Any, ts_event: int = 0, *,
+        reason: str = "stop_loss", keep_stop: bool = False,
+    ) -> None:
         if self.pending_stop_exit is None:
             self.pending_stop_exit = {
                 "stop": self._trigger_float(stop),
                 "ts_event": int(ts_event or 0),
+                "reason": reason,
+                "keep_stop": bool(keep_stop),
             }
         else:
             # Keep the earliest scheduled stop close; refresh the level if set.
             if self.pending_stop_exit.get("stop") is None:
                 self.pending_stop_exit["stop"] = self._trigger_float(stop)
+            if reason != "stop_loss":
+                self.pending_stop_exit["reason"] = reason
+            if keep_stop:
+                self.pending_stop_exit["keep_stop"] = True
 
     def _close_due(self, now: float) -> bool:
         for gate in (self.close_retry_at_ms, self.close_next_allowed_ms):
@@ -1383,10 +1395,12 @@ class IntrabarProtection:
         if pending is None:
             return
         stop = pending.get("stop")
-        signal = ExitSignal("stop_loss", stop)
+        reason = pending.get("reason") or "stop_loss"
+        signal = ExitSignal(reason, stop)
         exit_price = price if price and price > 0 else self._safe_last_price_fallback()
         sent = self._request_close_impl(
             signal, float(exit_price), now, cancel_entry=True, from_stop=True,
+            keep_stop=bool(pending.get("keep_stop", False)),
         )
         if sent:
             self.pending_stop_exit = None
@@ -1436,6 +1450,7 @@ class IntrabarProtection:
             sent = self._request_close_impl(
                 queued["exit_signal"], queued["price"], now,
                 cancel_entry=queued.get("cancel_entry", True),
+                keep_stop=bool(queued.get("keep_stop", False)),
             )
             if sent:
                 self.queued_close = None
@@ -1449,6 +1464,7 @@ class IntrabarProtection:
                                 close_pct=close_pct if close_pct is not None else 100.0)
             sent = self._request_close_impl(
                 signal, self._safe_last_price_fallback(), now, cancel_entry=True,
+                keep_stop=self.keep_stop_while_closing,
             )
             if sent:
                 pending.pop("_dispatch_rejected", None)
@@ -1536,6 +1552,44 @@ class IntrabarProtection:
             self.stop_retry_at_ms = None
             return
         if (
+            self.stop_queued_trigger is not None
+            and (self.stop_retry_at_ms is None or now >= float(self.stop_retry_at_ms) - 1e-9)
+        ):
+            trigger = float(self.stop_queued_trigger)
+            trailing = bool(self.stop_queued_trailing)
+            accepted = state["accepted_stops"]
+            chosen = self._choose_accepted_stop(accepted) if accepted else None
+            if (
+                chosen is not None
+                and not self._executing(chosen["order"])
+                and not state["dispatched_close_covers_open"]
+            ):
+                need = self._replacement_need_total(state)
+                if need <= 1e-12 and self.stop_queued_target is not None:
+                    need = float(self.stop_queued_target)
+                before = self.stop_replacement
+                if need > 1e-12:
+                    self._submit_replacement_stop(
+                        chosen["order"], need, trigger_price=trigger,
+                        target_trigger=trigger, trailing=trailing, now_ms=now,
+                    )
+                rec = self.stop_replacement
+                if isinstance(rec, dict) and rec is not before:
+                    self.stop_queued_trigger = None
+                    self.stop_queued_trailing = False
+                    self.stop_queued_target = None
+                else:
+                    self.stop_queued_trigger = trigger
+                    self.stop_queued_trailing = trailing
+                    if self.stop_retry_at_ms is None or float(self.stop_retry_at_ms) <= now:
+                        self.stop_retry_at_ms = now + _STOP_RETRY_SPACING_MS
+            elif not accepted and not state["pending_stops"]:
+                self.stop_queued_trigger = None
+                self.stop_queued_trailing = False
+            elif self.stop_retry_at_ms is None or float(self.stop_retry_at_ms) <= now:
+                self.stop_retry_at_ms = now + _STOP_RETRY_SPACING_MS
+            state = self.classification()
+        if (
             self.stop_queued_target is not None
             and self.stop_retry_at_ms is not None
             and now >= float(self.stop_retry_at_ms) - 1e-9
@@ -1574,7 +1628,10 @@ class IntrabarProtection:
             if not item.get("pending_cancel")
         )
         if stop_cover + pending_cover + 1e-9 >= state["open_qty"]:
-            if self.stop_queued_target is None:
+            if (
+                self.stop_queued_target is None
+                and self.stop_queued_trigger is None
+            ):
                 self.stop_retry_at_ms = None
             return
         if not force_now and state["uncovered_qty"] <= 1e-9:
@@ -1684,6 +1741,8 @@ class IntrabarProtection:
         self, side: Any, quantity: Any, trigger_price: Any, *,
         replacement_for: Optional[dict[str, Any]] = None,
         now_ms: Optional[float] = None,
+        replacement_trigger_target: Optional[float] = None,
+        trailing_replacement: bool = False,
     ) -> Optional[str]:
         trade = getattr(self.s, "_native_open_trade", None)
         if trade is not None and trade is self.corrective_row:
@@ -1725,11 +1784,15 @@ class IntrabarProtection:
             self.uncovered_attempted = True
         cid = None
         try:
+            order_trigger = (
+                self._trigger_price(trigger_price)
+                if isinstance(trigger_price, (int, float)) else trigger_price
+            )
             order = self.s.order_factory.stop_market(
                 instrument_id=self.s._instrument_id,
                 order_side=order_side,
                 quantity=qty,
-                trigger_price=trigger_price,
+                trigger_price=order_trigger,
                 trigger_type=TriggerType.LAST_PRICE,
                 reduce_only=True,
                 tags=["RTB-LEG:stop_loss"],
@@ -1741,10 +1804,28 @@ class IntrabarProtection:
                 self.expected_stop_cancels.discard(cid)
             if replacement_for is not None and cid:
                 old_cid = _cid(getattr(replacement_for, "client_order_id", None))
+                new_trigger = self._trigger_float(trigger_price)
+                old_trigger = self._trigger_float(
+                    getattr(replacement_for, "trigger_price", None)
+                )
+                target_trigger = (
+                    _f(replacement_trigger_target)
+                    if replacement_trigger_target is not None else new_trigger
+                )
+                trigger_changed = bool(
+                    new_trigger is not None and old_trigger is not None
+                    and abs(new_trigger - old_trigger) > 1e-12
+                )
+                if bool(trailing_replacement) and trigger_changed:
+                    pass
                 pending_record = {
                     "client_order_id": cid,
                     "target_quantity": float(qty),
                     "old_order_id": old_cid,
+                    "trigger_price": new_trigger,
+                    "target_trigger": target_trigger,
+                    "trigger_changed": trigger_changed,
+                    "trailing": bool(trailing_replacement),
                 }
                 self.stop_replacement = pending_record
             self.s._record_submitted_client_order_id(order)
@@ -1822,7 +1903,16 @@ class IntrabarProtection:
     def _submit_replacement_stop(
         self, base_order: Any, desired_qty: float, *,
         now_ms: Optional[float] = None,
+        trigger_price: Optional[float] = None,
+        target_trigger: Optional[float] = None,
+        trailing: bool = False,
     ) -> bool:
+        using_queued_trigger = False
+        if trigger_price is None and self.stop_queued_trigger is not None:
+            trigger_price = self.stop_queued_trigger
+            target_trigger = target_trigger if target_trigger is not None else trigger_price
+            trailing = bool(trailing or self.stop_queued_trailing)
+            using_queued_trigger = True
         if self._executing(base_order):
             return True
         _now = self._now_ms(now_ms)
@@ -1830,7 +1920,10 @@ class IntrabarProtection:
             self._defer_stop_for_burst(_now)
             return True
         side = getattr(base_order, "side", None)
-        trigger = getattr(base_order, "trigger_price", None)
+        trigger = (
+            trigger_price if trigger_price is not None
+            else getattr(base_order, "trigger_price", None)
+        )
         if side is None or trigger is None:
             return False
         try:
@@ -1839,8 +1932,15 @@ class IntrabarProtection:
             base_leaves = 0.0
         cid = self._submit_stop_order(
             side, desired_qty, trigger, replacement_for=base_order, now_ms=_now,
+            replacement_trigger_target=(
+                target_trigger if target_trigger is not None else trigger_price
+            ),
+            trailing_replacement=bool(trailing),
         )
         if cid:
+            if using_queued_trigger:
+                self.stop_queued_trigger = None
+                self.stop_queued_trailing = False
             if base_leaves > float(desired_qty) + 1e-9:
                 self.last_shrink_submit_ms = _now
             logger.info(
@@ -1849,6 +1949,110 @@ class IntrabarProtection:
             )
             return True
         return False
+
+    def has_pending_close(self) -> bool:
+        return bool(self.close_in_flight or self.queued_close is not None)
+
+    def _replacement_need_total(self, state: dict[str, Any]) -> float:
+        open_qty = state["open_qty"]
+        close_qty = (
+            state["close_in_flight_qty"] if state["close_in_flight"] else 0.0
+        )
+        need = max(open_qty - close_qty - state["executing_qty"], 0.0)
+        if self._entry_still_working():
+            need = max(need, self.episode_intended_qty)
+        return need
+
+    def request_stop_trigger(
+        self, new_trigger: float, *, now_ms: Optional[float] = None,
+        trailing: bool = True,
+    ) -> bool:
+        """Move an accepted STOP_MARKET trigger: submit new first, old stays."""
+        if not self._live():
+            return False
+        pos = getattr(self.s, "_current_position", None)
+        trade = getattr(self.s, "_native_open_trade", None)
+        if pos is None or trade is None or trade is self.corrective_row:
+            return False
+        level = _f(new_trigger)
+        if level > 0.0:
+            quantized = self._trigger_price(level)
+            if quantized is not None:
+                q = self._trigger_float(quantized)
+                if q is not None and q > 0.0:
+                    level = q
+        if level <= 0.0:
+            return False
+        state = self.classification()
+        if state["open_qty"] <= 1e-12 or state["dispatched_close_covers_open"]:
+            return False
+        direction = getattr(pos, "direction", None)
+        now = self._now_ms(now_ms)
+        if isinstance(self.stop_replacement, dict):
+            prev = _f(self.stop_replacement.get("target_trigger"), 0.0)
+            if prev <= 0.0:
+                prev = _f(self.stop_replacement.get("trigger_price"), 0.0)
+            better = (
+                direction == "LONG" and level > prev + 1e-12
+                or direction == "SHORT" and level < prev - 1e-12
+            )
+            if better:
+                self.stop_replacement["target_trigger"] = level
+                self.stop_replacement["trigger_changed"] = True
+            if trailing:
+                self.stop_replacement["trailing"] = True
+            need = self._replacement_need_total(state)
+            if need > 1e-12:
+                self.stop_replacement["target_quantity"] = need
+            return True
+        accepted = state["accepted_stops"]
+        if not accepted:
+            return False
+        chosen = self._choose_accepted_stop(accepted)
+        if chosen is None or self._executing(chosen["order"]):
+            return False
+        old_trigger = self._trigger_float(
+            getattr(chosen["order"], "trigger_price", None)
+        )
+        if old_trigger is not None:
+            if direction == "LONG" and level <= old_trigger + 1e-12:
+                return False
+            if direction == "SHORT" and level >= old_trigger - 1e-12:
+                return False
+        if any(not item.get("pending_cancel") for item in state["pending_stops"]):
+            return False
+        need = self._replacement_need_total(state)
+        if need <= 1e-12:
+            return False
+        if not self._stop_burst_allowed(now):
+            self.stop_queued_trigger = level
+            self.stop_queued_trailing = bool(trailing)
+            self.stop_queued_target = need
+            recent = self._recent_stop_times(now)
+            gate = (
+                min(recent) + _STOP_RETRY_SPACING_MS + 250.0
+                if recent else now + _STOP_RETRY_SPACING_MS
+            )
+            self.stop_retry_at_ms = max(float(self.stop_retry_at_ms or 0.0), gate)
+            return True
+        before = self.stop_replacement
+        self._submit_replacement_stop(
+            chosen["order"], need, trigger_price=level,
+            target_trigger=level, trailing=bool(trailing), now_ms=now,
+        )
+        rec = self.stop_replacement
+        submitted = (
+            isinstance(rec, dict) and rec is not before
+            and _cid(rec.get("old_order_id")) == chosen["client_order_id"]
+        )
+        if submitted:
+            return True
+        self.stop_queued_trigger = level
+        self.stop_queued_trailing = bool(trailing)
+        self.stop_queued_target = need
+        if self.stop_retry_at_ms is None or float(self.stop_retry_at_ms) <= now:
+            self.stop_retry_at_ms = now + _STOP_RETRY_SPACING_MS
+        return True
 
     def request_stop_resize(self, order: Any, total_qty: float) -> None:
         """Called from strategy stop-resize sites; the owner decides."""
@@ -1900,6 +2104,8 @@ class IntrabarProtection:
         ):
             return
         if state["dispatched_close_covers_open"] and not ignore_close:
+            if self.keep_stop_while_closing:
+                return
             # A working close covers the exposure; cancel only redundant
             # untriggered stops (never an executing stop).
             for item in state["accepted_stops"] + state["pending_stops"]:
@@ -2380,6 +2586,42 @@ class IntrabarProtection:
                 self._cancel_stop(new_order)
             self.stop_ids.discard(text)
             return
+        direction = getattr(pos, "direction", None)
+        actual_trigger = self._trigger_float(
+            getattr(new_order, "trigger_price", None)
+        )
+        old_order = self._order(rep.get("old_order_id"))
+        old_trigger = (
+            self._trigger_float(getattr(old_order, "trigger_price", None))
+            if old_order is not None else None
+        )
+        trigger_improved = bool(
+            actual_trigger is not None and old_trigger is not None and (
+                (direction == "LONG" and actual_trigger > old_trigger + 1e-9)
+                or (direction == "SHORT" and actual_trigger < old_trigger - 1e-9)
+            )
+        )
+        if rep.get("trailing") and trigger_improved:
+            try:
+                self.s._bracket_sl_trailing_raised = True
+                self.s._bracket_sl_venue_stale = False
+            except Exception:
+                pass
+        target_trigger = _f(rep.get("target_trigger"), 0.0)
+        if target_trigger > 0.0:
+            target_trigger = self._trigger_float(
+                self._trigger_price(target_trigger)
+            ) or target_trigger
+        follow_trigger = None
+        if (
+            target_trigger > 0.0 and actual_trigger is not None
+            and abs(target_trigger - actual_trigger) > 1e-9
+            and (
+                (direction == "LONG" and target_trigger > actual_trigger + 1e-9)
+                or (direction == "SHORT" and target_trigger < actual_trigger - 1e-9)
+            )
+        ):
+            follow_trigger = target_trigger
         desired = _f(rep.get("target_quantity"), 0.0)
         new_qty = _f(getattr(new_order, "leaves_qty", getattr(new_order, "quantity", 0.0)))
         executing_other = sum(
@@ -2421,6 +2663,7 @@ class IntrabarProtection:
                 if not getattr(order, "is_pending_cancel", False):
                     self._cancel_stop(order)
             desired_changed = desired > 1e-9 and abs(desired - new_qty) > 1e-9
+            follow_qty = need_without_new if need_without_new > 1e-9 else new_qty
             if (
                 desired_changed
                 and desired < new_qty - 1e-9
@@ -2429,18 +2672,43 @@ class IntrabarProtection:
             ):
                 self.stop_queued_target = desired
                 # Schedule a shrink replacement after this acceptance.
-                self._submit_replacement_stop(new_order, desired, now_ms=now)
+                self._submit_replacement_stop(
+                    new_order, desired, now_ms=now,
+                    trigger_price=follow_trigger,
+                    target_trigger=follow_trigger,
+                    trailing=bool(follow_trigger is not None or rep.get("trailing")),
+                )
                 self.stop_queued_target = None
             elif desired_changed and desired > new_qty + 1e-9:
-                self._submit_replacement_stop(new_order, desired, now_ms=now)
+                self._submit_replacement_stop(
+                    new_order, desired, now_ms=now,
+                    trigger_price=follow_trigger,
+                    target_trigger=follow_trigger,
+                    trailing=bool(follow_trigger is not None or rep.get("trailing")),
+                )
+            elif follow_trigger is not None:
+                self._submit_replacement_stop(
+                    new_order, follow_qty, now_ms=now,
+                    trigger_price=follow_trigger,
+                    target_trigger=follow_trigger, trailing=True,
+                )
             return
         # Growth raced acceptance: keep older stops until the next replacement
         # covers the full needed quantity.
         if desired > 0 and need_without_new + 1e-9 < new_qty:
+            if follow_trigger is not None:
+                self._submit_replacement_stop(
+                    new_order, need_without_new, now_ms=now,
+                    trigger_price=follow_trigger,
+                    target_trigger=follow_trigger, trailing=True,
+                )
             return
         if need_without_new > new_qty + 1e-9:
             self._submit_replacement_stop(
                 new_order, need_without_new, now_ms=now,
+                trigger_price=follow_trigger,
+                target_trigger=follow_trigger,
+                trailing=bool(follow_trigger is not None or rep.get("trailing")),
             )
 
     def _remember_terminal(self, cid: str) -> None:
@@ -2527,10 +2795,26 @@ class IntrabarProtection:
         # Replacement rejection / terminal.
         if rep_match:
             self.stop_replacement = None
+            trailing_rep = bool(rep.get("trailing") or rep.get("trigger_changed"))
+            target_trigger = _f(rep.get("target_trigger"), 0.0)
+            if target_trigger <= 0.0:
+                target_trigger = _f(rep.get("trigger_price"), 0.0)
             if is_2021:
                 self.stop_beyond_rejected = True
                 pos = getattr(self.s, "_current_position", None)
                 sl = getattr(pos, "current_sl", None)
+                if trailing_rep and sl is not None:
+                    # A crossed trailing level closes as trailing_stop; the old
+                    # accepted stop stays alive until that close is accepted.
+                    self.schedule_stop_close(
+                        sl, int(now * 1_000_000),
+                        reason="trailing_stop", keep_stop=True,
+                    )
+                    if self._close_due(now):
+                        self._dispatch_scheduled_close(
+                            now, self._safe_last_price_fallback(),
+                        )
+                    return True
                 if sl is not None:
                     self._queue_stop_retry_after_2021(
                         now, trade=getattr(self.s, "_native_open_trade", None),
@@ -2538,11 +2822,14 @@ class IntrabarProtection:
                     self._schedule_and_try_close(sl, now)
                 return True
             desired = _f(rep.get("target_quantity"), 0.0)
-            if desired > 1e-9:
-                # A rejected shrink leaves the oversized accepted stop in
-                # place (coverage never gaps); retry the resize on its own
-                # exchange-time spacing schedule.
-                self.stop_queued_target = desired
+            if trailing_rep and target_trigger > 0.0:
+                self.stop_queued_trigger = target_trigger
+                self.stop_queued_trailing = bool(rep.get("trailing"))
+            if desired > 1e-9 or (trailing_rep and target_trigger > 0.0):
+                # A rejected replacement leaves the accepted stop in place
+                # (coverage never gaps); retry with its exchange-time backoff.
+                if desired > 1e-9:
+                    self.stop_queued_target = desired
                 self.stop_retry_at_ms = float(now) + _STOP_RETRY_SPACING_MS
                 self.last_shrink_submit_ms = None
             else:
@@ -3809,24 +4096,30 @@ class IntrabarProtection:
     # ── close scheduling / dispatch ───────────────────────────────────────
     def request_close(
         self, exit_signal: ExitSignal, price: float, now_ms: float, *,
-        cancel_entry: bool = True,
+        cancel_entry: bool = True, keep_stop: bool = False,
     ) -> bool:
         if not self._live():
             return bool(self.s._submit_native_exit_raw(
                 exit_signal, price, now_ms, cancel_entry=cancel_entry,
+                keep_stop=keep_stop,
             ))
         return self._request_close_impl(
             exit_signal, price, now_ms, cancel_entry=cancel_entry,
+            keep_stop=keep_stop,
         )
 
     def _request_close_impl(
         self, exit_signal: ExitSignal, price: float, now_ms: float, *,
         cancel_entry: bool = True, from_stop: bool = False,
+        keep_stop: bool = False,
     ) -> bool:
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
         if pos is None or trade is None:
             return False
+        if keep_stop:
+            self.keep_stop_while_closing = True
+        keep_stop = bool(keep_stop or self.keep_stop_while_closing)
         now = self._now_ms(now_ms)
         state = self.classification()
         # One market close at a time.
@@ -3837,7 +4130,10 @@ class IntrabarProtection:
                         "exit_signal": exit_signal,
                         "price": float(price),
                         "cancel_entry": bool(cancel_entry),
+                        "keep_stop": keep_stop,
                     }
+                elif keep_stop:
+                    self.queued_close["keep_stop"] = True
                 return False
             return False
         # Respect the episode spacing schedule (first attempt immediate).
@@ -3859,6 +4155,7 @@ class IntrabarProtection:
                     "exit_signal": exit_signal,
                     "price": float(price),
                     "cancel_entry": bool(cancel_entry),
+                    "keep_stop": keep_stop,
                 }
             return False
         if not self._close_due(now):
@@ -3873,6 +4170,7 @@ class IntrabarProtection:
                     "exit_signal": exit_signal,
                     "price": float(price),
                     "cancel_entry": bool(cancel_entry),
+                    "keep_stop": keep_stop,
                 }
             return False
         first_uncovered = bool(
@@ -3898,6 +4196,7 @@ class IntrabarProtection:
                     "exit_signal": exit_signal,
                     "price": float(price),
                     "cancel_entry": bool(cancel_entry),
+                    "keep_stop": keep_stop,
                 }
             return False
         self._record_request(now, new_order=True)
@@ -3906,13 +4205,15 @@ class IntrabarProtection:
         before = self._open_market_reduce_ids()
         self._dispatching_close = True
         try:
+            _kw = {"keep_stop": True} if keep_stop else {}
             if cancel_entry:
                 sent = bool(self.s._submit_native_exit(
-                    exit_signal, float(price), float(now),
+                    exit_signal, float(price), float(now), **_kw,
                 ))
             else:
                 sent = bool(self.s._submit_native_exit(
                     exit_signal, float(price), float(now), cancel_entry=False,
+                    **_kw,
                 ))
         finally:
             self._dispatching_close = False
@@ -4327,6 +4628,9 @@ class IntrabarProtection:
         self.pending_protection = None
         self.stop_replacement = None
         self.stop_queued_target = None
+        self.stop_queued_trigger = None
+        self.stop_queued_trailing = False
+        self.keep_stop_while_closing = False
         self.stop_retry_count = 0
         self.stop_retry_at_ms = None
         self.stop_retry_logged = False
@@ -4617,6 +4921,10 @@ class IntrabarProtection:
         return sign * self._corrective_desired_qty()
 
     def _ensure_corrective_close(self, now: float, price: float) -> None:
+        # A delayed late-slice fill carries an old exchange timestamp; the
+        # submit cooldown must use the current exchange clock so the same
+        # corrective close is not sent twice before the first is accepted.
+        now = self._now_ms(now)
         row = self.corrective_row
         if row is None or row.get("status") != "OPEN":
             return
