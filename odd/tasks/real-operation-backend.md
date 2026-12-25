@@ -17,7 +17,7 @@ Branch `feat/real-operation-backend`, on top of `feat/open-intrabar-testnet` (se
 ## Tasks
 
 - [ ] T1 — S1, S2, S3, S4 — writer — commit: `fix(live): count only real testnet evidence and keep the daily loss`
-- [ ] T2 — S1, S5, S6 — writer — commit: `feat(live): flatten from the venue and alert on a dead session`
+- [x] T2 — S1, S5, S6 — writer — commit: `feat(live): flatten from the venue and alert on a dead session`
 - [ ] T3 — S7 — writer, after T1 and T2 — commit: `docs(live): operator guide for real operation`
 - [ ] T4 — S8 — after the testnet session — commit: `feat(live): install intrabar protection in the mainnet lane, closed`
 - [ ] T5 — Judgment Day of the whole branch, then merge with the gates closed
@@ -26,3 +26,5 @@ Branch `feat/real-operation-backend`, on top of `feat/open-intrabar-testnet` (se
 
 - L1 (owner, 2026-12-25): "No voy a operar en real aun, solo quiero tener listo el backend para poder operar en real cuando lo necesite". Earlier: "cuando sea necesario lana la skill dia del juicio... continua hasta terminar todos estos pendientes y luego debemos dejar perfecta la operativ en paper y luego operativa real...".
 - L2 (read-only map, ee1807bc): no path to a real order without the five gates was found. Gaps: `derive_mainnet_evidence.py` accepts plain `--testnet` sessions, because the pass-through gate of simulated fills publishes `enabled=True, dry_run=False` and the snapshot says `mode=testnet` (confirmed by the parent); mainnet skips the latency and robustness receipts (confirmed by the parent); a flat restart or a new session id gives a full daily loss budget again, and open loss does not count; the flatten request is a file that only a live process reads; the fleet page and the Telegram monitor do not show the new states; the promotion guide contradicts the code in several places.
+- L3 (T2, 18b631df): `scripts/flatten_venue.py` and the alerts of the fleet page, session list and Telegram monitor. The parent repeated 77 Python and 53 frontend tests: pass. The command has never spoken to a real venue: first use, read only, on testnet before the supervised session. Fields that no producer writes yet: live orders in the snapshot (`open_orders`), so a dead session with orders and no position is not detected; `unproved_in_a_row` arrives with T15 of the event document.
+- L4 (parent, reading of the first version of T1): suspected and given to a writer to prove: an entry that waits counted twice against the position limit; unknown exposure or open loss read as zero; a failed write of the ledger that does not stop entries; a result realized with the process dead missing from the day.
