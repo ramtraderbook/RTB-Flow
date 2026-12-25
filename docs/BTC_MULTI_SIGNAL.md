@@ -126,6 +126,42 @@ The hourly-flow service (port 8003, read-only GET) exposes the files as
 `GET /api/hourly-flow/model-history?hours=168` (1..1440) and
 `GET /api/hourly-flow/model-trades`; see `docs/HOURLY_FLOW.md`.
 
+### Model page and results export (display only)
+
+The frontend page `/modelo` (available from the Trading and Lab profiles, tab
+in the URL: `?tab=decisiones`, `?tab=operacion`, `?tab=resultados`; default En
+vivo) shows the live score, the 7-day hourly history, the per-hour
+contributions, the simulated open operation and the results. It is lazy
+loaded, polls every 60 s only while visible, and always shows `Informativo ·
+no opera` with Paper and Real disabled.
+
+The Results tab keeps two blocks apart: **Backtesting** (from
+`GET /api/hourly-flow/model-results`) and **En vivo (simulado)** (computed in
+the browser from closed `/api/hourly-flow/model-trades`). The results JSON is
+read from `results/multi_signal/live/model_results.json` and built from
+`results/multi_signal/report/{metrics.json,ui_data.json}` plus, when present,
+`results/multi_signal/full_replay/stats.json` (absence is tolerated). Each block
+carries `source` and `generated_at`. Build it to a scratch path first, or to the
+live path only when the service should expose it:
+
+```bash
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B \
+  scripts/research/btc_multi_signal/live/export_results.py \
+  --report-dir D:/RTB-Flow/results/multi_signal/report \
+  --full-replay-stats D:/RTB-Flow/results/multi_signal/full_replay/stats.json \
+  --out D:/Temp/model_results.json
+```
+
+With fewer than 10 closed simulated trades the En vivo block shows `muestra
+insuficiente` instead of a ratio, and `Todavía no hay operaciones cerradas`
+while there are none. Estimates are labelled `estimación, no promesa` and are
+visually separated from the historical series. The Operación exit card and the
+Decisiones votes follow the side: a long rule with exit X leaves when the score
+falls below X (40/50/60), a short rule leaves when it rises above 100 − X
+(60/50/40), with no fixed stop; with no open position only the entry zones are
+shown. The decision table lists one row per 4 h decision, uses the decision's
+execution price when available and otherwise labels the hourly close price.
+
 Reading `score.json`: `score_percentile` (0-100) places the score of the last closed hour
 (`hour_ts`, the hour's end) against the previous 180 days; 90 or more is `compra fuerte`, 10
 or less `venta fuerte`, anything else `neutral`. `target_exposure` (-1 to 1) is what the 12

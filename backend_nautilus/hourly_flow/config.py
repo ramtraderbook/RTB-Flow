@@ -13,6 +13,7 @@ MODEL_SCORE_STALE_AFTER_MS = 2 * HOUR_MS + 30 * 60_000
 MODEL_SCORE_RELATIVE_PATH = ("results", "multi_signal", "live", "score.json")
 MODEL_HISTORY_RELATIVE_PATH = ("results", "multi_signal", "live", "model_history.jsonl")
 MODEL_POSITIONS_RELATIVE_PATH = ("results", "multi_signal", "live", "model_positions.jsonl")
+MODEL_RESULTS_RELATIVE_PATH = ("results", "multi_signal", "live", "model_results.json")
 MODEL_HISTORY_MAX_HOURS = 1440
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8003

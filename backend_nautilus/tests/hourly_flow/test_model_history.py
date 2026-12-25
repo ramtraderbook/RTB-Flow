@@ -527,3 +527,22 @@ def test_no_price_at_all_returns_null_with_reason():
     assert closed["gross_percent"] is None
     assert closed["result_percent_of_capital"] is None
     assert closed["reason"] == "no_price_after_pending_close"
+
+def test_model_history_endpoint_adds_execution_price_from_positions(tmp_path):
+    svc, app, live_dir = _make_service(tmp_path)
+    client = TestClient(app)
+    history_path = live_dir / "model_history.jsonl"
+    positions_path = live_dir / "model_positions.jsonl"
+    _write_lines(history_path, [
+        _history_record("2026-12-25T13:00:00Z", decision_ts="2026-12-25T12:00:00Z"),
+        _history_record("2026-12-25T14:00:00Z", decision_ts="2026-12-25T12:00:00Z"),
+        _history_record("2026-12-25T15:00:00Z", source="live", decision_ts="2026-12-25T12:00:00Z"),
+        _history_record("2026-12-25T16:00:00Z", source="live", decision_ts="2026-12-25T16:00:00Z"),
+    ])
+    _write_lines(positions_path, [
+        _position("2026-12-25T12:00:00Z", "2026-12-25T12:05:00Z", 51234.5, 0.0, 0.5),
+    ])
+    body = client.get("/api/hourly-flow/model-history?hours=4").json()
+    by_hour = {h["hour_ts"]: h for h in body["hours"]}
+    assert by_hour["2026-12-25T15:00:00Z"]["execution_price"] == pytest.approx(51234.5)
+    assert by_hour["2026-12-25T16:00:00Z"]["execution_price"] is None
