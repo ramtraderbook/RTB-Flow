@@ -120,6 +120,162 @@ Limits:
 - Parity covers a short, quiet stretch (positions barely move). It shows the live code
   computes the research model, not that the model has an edge.
 
+## Pre-registered stress test (V5, 2026-12-24)
+
+**Still NOT approved for paper or real money.** This test can lower confidence in the frozen
+candidate; it cannot prove an edge. The protocol was sealed before any stress result
+(sha256 `b51438e166741728506071dee0563f62662a9104f71a71deb74168aff3f753f7`, verified and
+copied byte-identical to `scripts/research/btc_multi_signal/reference/PROTOCOL_V5_STRESS.md`),
+and every ambiguous reading was written down before the affected number was computed
+(`scripts/research/btc_multi_signal/stress/DECISIONS.md`, copied to the output folder).
+
+Before the gates, the frozen result was reproduced: +19.32%/yr, Sharpe 1.316, drawdown
+26.29%, yearly 28.41/1.19/28.78 (rounds to the published +19.3%, 1.32, 26.3%, 28/1/29). The
+clean rebuild matches the reference code bit-for-bit, and retraining `base_dom` for one
+month (2024-01) matches the frozen predictions to a maximum absolute difference of
+2.8e-17. Window: 2024-01-01..2026-12-15, 6,474 four-hour decisions, 6.5 bps plus funding
+unless a gate says otherwise.
+
+| Gate | Test | Threshold | Observed | Result |
+|---|---|---|---|---|
+| G1 Late entry | same decisions 1 h and 4 h late (entry, exit and funding shifted) | 1 h: >= 70% of frozen annual; 4 h: > 0 | 1 h: 20.04%/yr (104% of frozen); 4 h: 16.48%/yr | **Pass** |
+| G2 Cost | 13 bps per unit (double) plus funding | annual >= 8% and Sharpe >= 0.5 | 15.69%/yr, Sharpe 1.07 | **Pass** |
+| G3 Concentration | zero the 5 best episodes; separately the best calendar quarter | annual still > 0 in both | +3.38%/yr after 5 best episodes; +11.45%/yr after best quarter | **Pass** |
+| G4 Nearby settings | 10 one-change variants, 5 seeds; 2 percentile-window variants no retraining | >= 8 of 10 Sharpe >= 0.5 and median >= 0.8 | 10/10 >= 0.5; median Sharpe 1.349 (worst: train last 24 months, 0.983) | **Pass** |
+| G5 Market state | past 60-day BTC return at the decision: up > +15%, down < -15%, else sideways | >= 2 of 3 states positive; no state < -10% while in it | up 17.37% (1,752 decisions), down 16.89% (1,240), sideways 21.17% (3,482) | **Pass** |
+| G6 Versus holding BTC | 1x long BTC, funding paid, one entry cost; alpha t of strategy daily net on BTC daily net, Newey-West 10 lags, one-sided | Sharpe above BTC's and alpha t >= 1.65 | strategy 1.316 vs BTC 0.147; alpha 5.29 bps/day, t = 2.03 (beta 0.002) | **Pass** |
+
+**Verdict: HOLDS (6 of 6 gates).**
+
+The ten G4 variant Sharpes were: percentile window 120 d 1.528, 240 d 1.351; ridge alpha
+2,000 1.403, 12,500 1.120; feature window 45 d 1.417, 90 d 1.207; train last 24 months 0.983;
+targets 12/36/96 h 1.410; trees depth 3 / 7 leaves 1.348, depth 5 / 20 leaves 1.330 (their
+annual returns were 22.33, 19.90, 20.63, 16.61, 20.00, 17.93, 14.23, 21.08, 20.00 and
+19.73%/yr respectively). Nine of the ten variants have profit correlation 0.92-0.99 with
+the frozen model, so they are not independent confirmations; `train_last_24m` (0.74) is
+the only quite different one (Sharpe 0.98).
+
+**Independent verification.** The verifier reproduced all gates and found no leak. Months
+2024-01, 2024-09, 2025-07 and 2026-11 were retrained with zero difference; the
+garbage-future test was clean; with 90 extra purge days the Sharpe was 1.49 (one seed);
+and the original DOM files were not re-downloaded. Reading: the sealed verdict is HOLDS,
+while the evidence of an edge is MIXED.
+
+Descriptive results (never used to choose):
+
+- Removing the best 10 of 413 episodes makes the annual result -5.13%/yr (Sharpe -0.44);
+  removing the best and worst 5 together leaves +10.74%/yr. The best 5 episodes carry 82.5%
+  of total net profit and the best 10 carry 126.5% (the rest loses money).
+- Long side alone +8.19%/yr (Sharpe 0.81); short side alone +11.13%/yr (Sharpe 1.04).
+- Volatility-matched BTC (in-sample scaling 0.309x): +2.16%/yr, Sharpe 0.15.
+- Stationary block bootstrap (20-day mean block, 10,000 one-year draws): annual return p5
+  -8.2%, median +18.5%, p95 +48.8%, probability of a non-positive year 13.2%; max drawdown
+  median 12.6%, p95 23.8%, probability of a drawdown at least 26.3% is 2.7%.
+- The no-DOM version (frozen `base` predictions) scores +13.11%/yr, Sharpe 0.90. Through
+  G1-G3 it passes G1 (1 h late 13.91%/yr, 4 h late 10.49%/yr) and G2 (9.39%/yr, Sharpe
+  0.65) but fails G3 (-2.77%/yr after the 5 best episodes; +6.24%/yr after the best quarter).
+- The no-DOM model from `pred_real.parquet` on 2021-2023: +21.84%/yr, Sharpe 1.47,
+  drawdown 15.28%, years 2021 +24.37%, 2022 -3.57%, 2023 +44.71%.
+
+**Null comparisons (independent verifier).** Against circular shifts the p-value is 0.006,
+against shuffled episode order 0.007, and against random direction 0.012; without the best
+five of each path these are 0.012-0.015. These are optimistic because the same years were
+used in development. Among lucky random paths earning at least 12%, the best five carry a
+median 86-95% of profit, so concentration is normal for this type of strategy.
+
+Limits of this evidence (read before trusting the HOLDS verdict):
+
+- 2024-2026 was used during development, so every gate is in-sample. A stress test that
+  passes lowers the risk of a trivial artifact; it does not establish a forward edge.
+- Concentration is still high even though G3 only asks for `> 0`: after removing the best 5
+  episodes the strategy makes just +3.38%/yr, and the best quarter (2026 Q4, only up to
+  Dec 14) alone is 40.7% of all net profit. The 413 episodes cover 2.95 years; 192 of them
+  are flat periods and only 26% of episodes make money, so a handful dominate.
+- Period and drawdown weaknesses: April 2025 to July 2026 lost 8.8%/yr, January 2025 to
+  September 2026 made about 3%/yr, and the worst drawdown ran from May 2025 and only
+  recovered in November 2026.
+- Episodes 4-6 (2026-10-18 to 12-09, short) are one BTC fall and that stretch is 41% of all
+  profit. Counted as one trade with the next best four removed, the return is -1.27%/yr;
+  removing the best 7 gives -1.04%; G3 with episodes merged across zero gives +1.27%
+  (still passing); without the best 2 episodes the G6 t falls to 1.37.
+- G1 shifted both entry and exit; the 1 h late result is slightly better (20.04%/yr), which
+  is drift, not proof that late fills are safe. G4 uses the original 6.5 bps cost; G2's
+  13 bps is still a flat assumption with no market impact, queue position, liquidity limit
+  or funding beyond the stored table.
+- G5's three states are mutually exclusive (their 60-day lookbacks overlap) and come from
+  only three years; "down" is 19% of decisions, and the state annualization is simple and
+  noisy. G6's t = 2.03 is only modestly above the
+  1.65 cut-off and depends on the one-sided Newey-West (10 lags) convention; BTC's Sharpe
+  in this window was low (0.147).
+- The no-DOM version fails G3 on the same window, and the 2021-2023 no-DOM model is an
+  earlier period/model, not an independent confirmation of v1. The bootstrap resamples the
+  same three years and assumes stationarity.
+- All of this is one backtest run with no paper, live, latency or execution evidence. The
+  candidate remains research-only and **not approved for paper or real money**.
+
+Full numbers, per-variant predictions and the run log are in
+`D:/RTB-Flow/results/multi_signal/stress/` (`stress_results.json`, `variants/*.parquet`,
+`run.log`, `DECISIONS.md`).
+
+## Pre-registered drought overlay study (V6, 2026-12-24)
+
+**Still NOT approved for paper or real money.** This study tested whether simple
+risk/trading overlays could reduce losses in bad stretches without retraining the frozen
+model. The protocol was sealed before any overlay result (sha256
+`8dd3c1539fe9c5dfb18c605e1a744f607e8c2cff5cb8db3fd949e0a78344ebfe`, verified and copied
+byte-identical to `scripts/research/btc_multi_signal/reference/PROTOCOL_V6_DROUGHT.md`).
+Every ambiguous reading was written before the numbers in
+`scripts/research/btc_multi_signal/drought/DECISIONS.md` (copied to the output folder).
+
+**Diagnosis.** In the bad stretch 2025-04..2026-07 the frozen signal lost its predictive
+power: its rank correlation with the next 72 h return was -0.002, versus 0.136 before and
+0.176 after. The stretch lost -8.8%/yr net, about half of it trading cost (-4.6), with
+turnover of 71 units/yr versus 41-45 in good stretches. Losses concentrated when 10-day
+trend efficiency was low. Because 2024-2026 was used during development, that stretch can
+reject an idea but cannot prove one; the six fixed overlays were therefore selected on
+2021-2023 (window A) first, and only then looked at on 2024-2026 (window B).
+
+**Bases reproduced** (tolerance 0.01; both match): A 2021-01-01..2024-01-01 +21.837%/yr,
+Sharpe 1.469, drawdown 15.276%; B 2024-01-01..2026-12-15 +19.321%/yr, Sharpe 1.3163,
+drawdown 26.291%. Same frozen 12-rule position, 6.5 bps per unit plus funding; every
+overlay's own extra turnover is charged.
+
+| Overlay | A annual | A Sharpe | A drawdown | A turnover | Eligible on A | B annual | B Sharpe | B drawdown | B turnover |
+|---|---:|---:|---:|---:|:---:|---:|---:|---:|---:|
+| Frozen base | 21.84% | 1.469 | 15.28% | 39.5 | — | 19.32% | 1.316 | 26.29% | 55.9 |
+| O1 quiet-market half size | 19.68% | 1.462 | 13.16% | 40.9 | no | 16.65% | 1.237 | 23.65% | 54.9 |
+| O2 no new entries in quiet market | 19.74% | 1.424 | 11.91% | 31.2 | no | 19.23% | 1.392 | 23.96% | 45.4 |
+| O3 less trading (0.10 band) | 19.34% | 1.384 | 14.26% | 33.4 | no | 17.58% | 1.223 | 26.57% | 51.8 |
+| O4 skill brake | 13.32% | 1.060 | 11.76% | 33.7 | no | 18.47% | 1.500 | 16.82% | 43.6 |
+| O5 loss brake (10 points) | 19.99% | 1.385 | 16.48% | 37.9 | no | 16.61% | 1.293 | 19.90% | 47.7 |
+| O6 = O1 then O3 | 17.70% | 1.365 | 12.75% | 33.8 | no | 14.43% | 1.093 | 23.67% | 50.1 |
+
+**Selection and gates.** On A, eligibility required Sharpe not lower than A's base
+(1.469), drawdown at least 15% smaller and annual return at least 80% of base. Every
+overlay had a lower Sharpe than A's base, so **none was eligible** and the selection file
+(marked `chosen: null`, timestamped 2026-12-24T23:40:53Z, written before any B overlay was
+computed) selects nothing. Per protocol, gates D1-D5 were therefore **not evaluated**
+(B is descriptive only): there is no chosen overlay to test for the 2025-04..2026-07 loss
+threshold, whole-window Sharpe/return, drawdown, circular-shift luck p-value or
+four-neighbour robustness. **Verdict: NO IMPROVEMENT.** The frozen model stays as is.
+
+Descriptives (never used to choose): matched-volatility scaling keeps each overlay's
+Sharpe unchanged and still shows smaller scaled drawdowns for most; the frozen B base at
+costs 2 / 3.25 / 4.5 bps per unit gives +21.83 / +21.14 / +20.44%/yr (Sharpe 1.49 / 1.44 /
+1.39), illustrating what cheaper execution could add, with no claim about fills. B's
+2025-04..2026-07 subwindow loses -8.82%/yr for the base.
+
+**Limits that weaken the null.** All six overlays lowered A's Sharpe, but several did
+reduce A's drawdown (O1/O2/O4/O6), so the strict Sharpe eligibility rule was the binding
+one. On B, descriptively, O2 and O4 had higher Sharpe and lower drawdown than B's base;
+that is not a confirmation (no B gate, B is contaminated by development and strongly
+negative in the drought), but it means this result does not prove such overlays can never
+help. It proves only that under the preregistered selection on 2021-2023, none qualified
+and no overlay is adopted. One run, no parameter search, no retraining, flat 6.5 bps plus
+funding, no live or fill evidence; full numbers and log are in
+`D:/RTB-Flow/results/multi_signal/drought/v6/` (`results.json`, `selection.json`,
+`run.log`, `DECISIONS.md`).
+
 ## What is missing before paper trading
 
 - A supervised, continuously running collector and scorer with alerts; today the score is a
