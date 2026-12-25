@@ -222,6 +222,23 @@ def _is_true(value: Any) -> bool:
     return False
 
 
+def _enum_text(value: Any, default: str = "") -> str:
+    """Return the clean string value of an enum/enum-like field.
+
+    NautilusTrader's Binance schemas decode ``side``/``type``/``status`` as plain
+    ``Enum`` instances (``BinanceOrderStatus.FILLED``); ``str(enum)`` would give
+    ``"BinanceOrderStatus.FILLED"``. Use ``.value`` when present.
+    """
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    enum_value = getattr(value, "value", None)
+    if isinstance(enum_value, str):
+        return enum_value
+    return str(value)
+
+
 def _already_gone(exc: VenueError) -> bool:
     return exc.code in (-2011, -2013)
 
@@ -233,7 +250,20 @@ def _reduce_only_rejected(exc: VenueError) -> bool:
 def _order_terminal(order: Optional[dict]) -> bool:
     if not isinstance(order, dict):
         return False
-    return str(order.get("status") or "").upper() in TERMINAL_ORDER_STATUSES
+    return _enum_text(order.get("status")).upper() in TERMINAL_ORDER_STATUSES
+
+
+def _order_fully_filled(order: Optional[dict], requested_quantity: Any) -> bool:
+    if not isinstance(order, dict):
+        return False
+    status = _enum_text(order.get("status")).upper()
+    if status == "FILLED":
+        return True
+    if status in TERMINAL_ORDER_STATUSES:
+        requested = _decimal_or_zero(requested_quantity)
+        executed = _decimal_or_zero(order.get("executed_quantity"))
+        return requested > 0 and executed >= requested
+    return False
 
 
 def _is_retryable_read(exc: VenueError) -> bool:
@@ -374,7 +404,7 @@ def _is_protective(order: dict) -> bool:
 def _order_tag(order: dict) -> str:
     if not _is_protective(order):
         return "entrada"
-    order_type = str(order.get("type") or "").upper()
+    order_type = _enum_text(order.get("type")).upper()
     if order_type in _STOP_TYPES:
         return "stop"
     if order_type in _TP_TYPES:
@@ -412,12 +442,13 @@ def stop_coverage(
 def _format_order(order: dict, id_key: str, client_key: str) -> str:
     trigger = order.get("trigger_price")
     return (
-        f"{id_key}={order.get(id_key)} client_id={order.get(client_key)} "
-        f"side={order.get('side')} type={order.get('type')} "
-        f"qty={order.get('quantity')} "
+        f"{id_key}={_enum_text(order.get(id_key))} "
+        f"client_id={_enum_text(order.get(client_key))} "
+        f"side={_enum_text(order.get('side'))} type={_enum_text(order.get('type'))} "
+        f"qty={_enum_text(order.get('quantity'))} "
         f"reduce_only={'true' if _is_true(order.get('reduce_only')) else 'false'} "
         f"close_position={'true' if _is_true(order.get('close_position')) else 'false'} "
-        f"trigger={'-' if trigger in (None, '') else trigger} [{_order_tag(order)}]"
+        f"trigger={'-' if trigger in (None, '') else _enum_text(trigger)} [{_order_tag(order)}]"
     )
 
 
@@ -586,19 +617,34 @@ def show_venue(
 def _query_order_safe(
     api: Any,
     symbol: str,
-    client_order_id: str,
+    client_order_id: Optional[str],
     *,
     sleep: Callable[[float], None],
+    order_id: Any = None,
 ) -> Optional[dict]:
-    try:
-        return _retry_read(
-            lambda: api.query_order(symbol, client_order_id=client_order_id),
-            sleep=sleep,
-        )
-    except VenueError as exc:
-        if _already_gone(exc):
-            return None
-        raise
+    """Query an order, preferring the venue order id (robust to changed client ids)."""
+    if order_id not in (None, ""):
+        try:
+            result = _retry_read(
+                lambda: api.query_order(symbol, order_id=order_id),
+                sleep=sleep,
+            )
+            if result is not None:
+                return result
+        except VenueError as exc:
+            if not _already_gone(exc):
+                raise
+    if client_order_id:
+        try:
+            return _retry_read(
+                lambda: api.query_order(symbol, client_order_id=client_order_id),
+                sleep=sleep,
+            )
+        except VenueError as exc:
+            if _already_gone(exc):
+                return None
+            raise
+    return None
 
 
 def _wait_order_terminal(
@@ -613,21 +659,81 @@ def _wait_order_terminal(
     poll_interval_s: float,
     out: Callable[[str], None],
 ) -> Optional[dict]:
-    if _order_terminal(order):
-        return order
+    current = order
     while True:
+        if _order_terminal(current):
+            return current
+        if clock() >= deadline:
+            return None
+        query_order_id = current.get("order_id") if isinstance(current, dict) else None
+        query_client_id = (
+            _enum_text(current.get("client_order_id")) if isinstance(current, dict) else ""
+        ) or client_order_id
+        try:
+            result = _query_order_safe(
+                api,
+                symbol,
+                query_client_id,
+                order_id=query_order_id,
+                sleep=sleep,
+            )
+        except VenueError as exc:
+            out(
+                f"ERROR consultando la orden {client_order_id}: "
+                f"{describe_venue_error(exc)}"
+            )
+            return None
+        if result is None:
+            return None
+        current = result
+        if _order_terminal(current):
+            return current
         if clock() >= deadline:
             return None
         sleep(poll_interval_s)
-        try:
-            current = _query_order_safe(api, symbol, client_order_id, sleep=sleep)
-        except VenueError as exc:
-            out(f"ERROR consultando la orden {client_order_id}: {describe_venue_error(exc)}")
-            return None
-        if current is None:
-            return None
-        if _order_terminal(current):
-            return current
+
+
+def _report_bot_reopened_position(
+    state: VenueState, out: Callable[[str], None], *, closed_fully: bool
+) -> int:
+    """A new/different position appeared after our close filled (or during cleanup).
+
+    Never touch its protective orders; exit 3 (distinct from a failed close) and
+    tell the operator to stop the bot first.
+    """
+    if closed_fully:
+        out("AVISO: la posición se cerró; el bot vivo abrió otra.")
+    else:
+        out(
+            "AVISO: apareció una posición nueva mientras se limpiaban órdenes; "
+            "detenga el bot primero."
+        )
+    pos = state.position
+    if pos is not None:
+        entry = pos.get("entry_price")
+        tail = f" @ {entry}" if entry not in (None, "") else ""
+        out(f"Posición nueva: {pos['side']} {pos['quantity']}{tail}")
+        coverage = stop_coverage(pos, state.orders, state.algos)
+        if coverage is not None:
+            covered, qty, missing = coverage
+            if missing == 0:
+                out(
+                    f"Stop: cubierto {_format_like(covered, pos['quantity'])} / "
+                    f"{format_decimal(qty)} (OK)"
+                )
+            else:
+                out(
+                    f"Stop: FALTA {_format_like(missing, pos['quantity'])} sin stop "
+                    f"(cubierto {_format_like(covered, pos['quantity'])} / "
+                    f"{format_decimal(qty)})"
+                )
+    out(f"Órdenes nuevas: normales={len(state.orders)}, algo={len(state.algos)}")
+    out(
+        "Detenga el bot primero (parada limpia o Ctrl+C), verifique el venue en modo "
+        "solo lectura y recién después aplane. No se tocaron las órdenes que protegen "
+        "la nueva posición."
+    )
+    return 3
 
 
 def flatten_position(
@@ -715,6 +821,7 @@ def flatten_position(
     cancel_entries(state)
 
     rejection_count = 0
+    closed_fully = False
 
     # 2. Send reduce-only market closes for the exact position until flat.
     while True:
@@ -728,6 +835,10 @@ def flatten_position(
             return 2
         if state.position is None:
             break
+        if closed_fully:
+            # Our close filled for the exact position; any position present now
+            # is new exposure opened afterwards (bot alive or manual).
+            return _report_bot_reopened_position(state, out, closed_fully=True)
         if clock() >= deadline:
             out("ERROR: tiempo agotado esperando que la posición llegue a cero.")
             return _format_remainder(state, out)
@@ -822,12 +933,13 @@ def flatten_position(
                 f"Enviada orden reduce-only MARKET {closing_side} qty={quantity} "
                 f"client_id={client_order_id} order_id={placed_order.get('order_id')}"
             )
-            if not _order_terminal(placed_order):
+            final_order = placed_order
+            if not _order_terminal(final_order):
                 waited = _wait_order_terminal(
                     api,
                     sym,
                     client_order_id,
-                    placed_order,
+                    final_order,
                     deadline=deadline,
                     clock=clock,
                     sleep=sleep,
@@ -848,6 +960,9 @@ def flatten_position(
                         state = current
                         break
                     return _format_remainder(current, out)
+                final_order = waited
+            if _order_fully_filled(final_order, quantity):
+                closed_fully = True
         # Loop re-reads the spoke position; a partial fill leaves the exact
         # remainder for the next reduce-only close.
 
@@ -865,8 +980,7 @@ def flatten_position(
             out(HEDGE_REFUSAL_MESSAGE)
             return 2
         if state.position is not None:
-            out("ERROR: la posición volvió a abrirse durante la limpieza de órdenes.")
-            return _format_remainder(state, out)
+            return _report_bot_reopened_position(state, out, closed_fully=closed_fully)
         if not state.orders and not state.algos:
             out("Resultado: PLANO")
             return 0
@@ -1057,10 +1171,10 @@ class BinanceVenueApi:
         )
         return [
             {
-                "symbol": str(getattr(row, "symbol", symbol)),
-                "position_side": str(getattr(row, "positionSide", "BOTH")),
-                "amount": str(getattr(row, "positionAmt", "0")),
-                "entry_price": str(getattr(row, "entryPrice", "0")),
+                "symbol": _enum_text(getattr(row, "symbol", None), symbol),
+                "position_side": _enum_text(getattr(row, "positionSide", None), "BOTH"),
+                "amount": _enum_text(getattr(row, "positionAmt", None), "0"),
+                "entry_price": _enum_text(getattr(row, "entryPrice", None), "0"),
             }
             for row in (risks or [])
         ]
@@ -1073,16 +1187,16 @@ class BinanceVenueApi:
         )
         return [
             {
-                "order_id": str(getattr(o, "orderId", "")),
-                "client_order_id": str(getattr(o, "clientOrderId", "")),
-                "side": str(getattr(o, "side", "")),
-                "type": str(getattr(o, "type", "")),
-                "quantity": str(getattr(o, "origQty", "0")),
-                "executed_quantity": str(getattr(o, "executedQty", "0") or "0"),
+                "order_id": _enum_text(getattr(o, "orderId", None), ""),
+                "client_order_id": _enum_text(getattr(o, "clientOrderId", None), ""),
+                "side": _enum_text(getattr(o, "side", None), ""),
+                "type": _enum_text(getattr(o, "type", None), ""),
+                "quantity": _enum_text(getattr(o, "origQty", None), "0"),
+                "executed_quantity": _enum_text(getattr(o, "executedQty", None), "0"),
                 "reduce_only": _to_bool(getattr(o, "reduceOnly", False)),
                 "close_position": _to_bool(getattr(o, "closePosition", False)),
-                "trigger_price": getattr(o, "stopPrice", None),
-                "status": str(getattr(o, "status", "")),
+                "trigger_price": _enum_text(getattr(o, "stopPrice", None), None),
+                "status": _enum_text(getattr(o, "status", None), ""),
             }
             for o in (orders or [])
         ]
@@ -1095,15 +1209,15 @@ class BinanceVenueApi:
         )
         return [
             {
-                "algo_id": str(getattr(a, "algoId", "")),
-                "client_algo_id": str(getattr(a, "clientAlgoId", "")),
-                "side": str(getattr(a, "side", "")),
-                "type": str(getattr(a, "orderType", "")),
-                "quantity": str(getattr(a, "quantity", "0")),
+                "algo_id": _enum_text(getattr(a, "algoId", None), ""),
+                "client_algo_id": _enum_text(getattr(a, "clientAlgoId", None), ""),
+                "side": _enum_text(getattr(a, "side", None), ""),
+                "type": _enum_text(getattr(a, "orderType", None), ""),
+                "quantity": _enum_text(getattr(a, "quantity", None), "0"),
                 "reduce_only": _to_bool(getattr(a, "reduceOnly", False)),
                 "close_position": _to_bool(getattr(a, "closePosition", False)),
-                "trigger_price": getattr(a, "triggerPrice", None),
-                "status": str(getattr(a, "algoStatus", "")),
+                "trigger_price": _enum_text(getattr(a, "triggerPrice", None), None),
+                "status": _enum_text(getattr(a, "algoStatus", None), ""),
             }
             for a in (algos or [])
         ]
@@ -1163,18 +1277,18 @@ class BinanceVenueApi:
             )
         )
         return {
-            "order_id": str(getattr(order, "orderId", "")),
-            "client_order_id": str(
-                getattr(order, "clientOrderId", client_order_id) or client_order_id
-            ),
+            "order_id": _enum_text(getattr(order, "orderId", None), ""),
+            "client_order_id": _enum_text(
+                getattr(order, "clientOrderId", None), ""
+            ) or client_order_id,
             "side": side_upper,
             "type": "MARKET",
-            "quantity": str(getattr(order, "origQty", quantity) or quantity),
-            "executed_quantity": str(getattr(order, "executedQty", "0") or "0"),
+            "quantity": _enum_text(getattr(order, "origQty", None), "") or quantity,
+            "executed_quantity": _enum_text(getattr(order, "executedQty", None), "0") or "0",
             "reduce_only": True,
             "close_position": False,
             "trigger_price": None,
-            "status": str(getattr(order, "status", "")),
+            "status": _enum_text(getattr(order, "status", None), ""),
         }
 
     def query_order(
@@ -1198,18 +1312,18 @@ class BinanceVenueApi:
                 return None
             raise
         return {
-            "order_id": str(getattr(order, "orderId", "")),
-            "client_order_id": str(
-                getattr(order, "clientOrderId", client_order_id) or client_order_id
-            ),
-            "side": str(getattr(order, "side", "")),
-            "type": str(getattr(order, "type", "")),
-            "quantity": str(getattr(order, "origQty", "0")),
-            "executed_quantity": str(getattr(order, "executedQty", "0") or "0"),
+            "order_id": _enum_text(getattr(order, "orderId", None), ""),
+            "client_order_id": _enum_text(
+                getattr(order, "clientOrderId", None), ""
+            ) or client_order_id,
+            "side": _enum_text(getattr(order, "side", None), ""),
+            "type": _enum_text(getattr(order, "type", None), ""),
+            "quantity": _enum_text(getattr(order, "origQty", None), "0"),
+            "executed_quantity": _enum_text(getattr(order, "executedQty", None), "0"),
             "reduce_only": _to_bool(getattr(order, "reduceOnly", False)),
             "close_position": _to_bool(getattr(order, "closePosition", False)),
-            "trigger_price": getattr(order, "stopPrice", None),
-            "status": str(getattr(order, "status", "")),
+            "trigger_price": _enum_text(getattr(order, "stopPrice", None), None),
+            "status": _enum_text(getattr(order, "status", None), ""),
         }
 
 

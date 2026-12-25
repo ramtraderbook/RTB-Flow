@@ -215,9 +215,14 @@ class FakeVenueApi:
         self.calls.append(("query_order", str(client_order_id or order_id)))
         self._scripted("query_order")
         order = self.order_history.get(client_order_id)
+        if order is None and order_id is not None:
+            for candidate in self.order_history.values():
+                if str(candidate.get("order_id")) == str(order_id):
+                    order = candidate
+                    break
         if order is None:
             return None
-        statuses = self.query_statuses.get(client_order_id)
+        statuses = self.query_statuses.get(order.get("client_order_id"))
         if statuses:
             order = dict(order)
             order["status"] = statuses.pop(0)
@@ -229,7 +234,9 @@ def _run_flatten(api, *, symbol="BTCUSDT", timeout_s=30.0, poll_s=1.0):
 
     def sleep(seconds):
         clock.sleep(seconds)
-        api.sleeps.append(seconds)
+        sleeps = getattr(api, "sleeps", None)
+        if sleeps is not None:
+            sleeps.append(seconds)
 
     lines = []
     code = vf.flatten_position(
@@ -1430,3 +1437,467 @@ def test_script_help_survives_ascii_console_encoding(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert "Traceback" not in proc.stderr
     assert "--flatten" in proc.stdout
+
+
+# ── Real Nautilus 1.231 decoded structs through BinanceVenueApi ──────────────
+
+def _real_position_rows(*, amount="-0.0080", entry="50263.0", symbol="BTCUSDT"):
+    from nautilus_trader.adapters.binance.common.enums import BinanceFuturesPositionSide
+    from nautilus_trader.adapters.binance.futures.schemas.account import BinanceFuturesPositionRisk
+
+    return [BinanceFuturesPositionRisk(
+        symbol=symbol,
+        positionSide=BinanceFuturesPositionSide.BOTH,
+        positionAmt=amount,
+        entryPrice=entry,
+        markPrice=entry,
+        unRealizedProfit="0",
+        liquidationPrice="0",
+        isolatedMargin="0",
+        updateTime=0,
+    )]
+
+
+def _real_order(
+    *, order_id, client_id, side, type_, qty, executed="0.0000",
+    reduce_only=True, close_position=False, trigger="0", status, avg_price=None,
+):
+    from nautilus_trader.adapters.binance.common.enums import (
+        BinanceOrderSide,
+        BinanceOrderStatus,
+        BinanceOrderType,
+    )
+    from nautilus_trader.adapters.binance.common.schemas.account import BinanceOrder
+
+    return BinanceOrder(
+        symbol="BTCUSDT",
+        orderId=int(order_id),
+        clientOrderId=client_id,
+        side=BinanceOrderSide(side) if isinstance(side, str) else side,
+        type=BinanceOrderType(type_) if isinstance(type_, str) else type_,
+        origQty=qty,
+        executedQty=executed,
+        reduceOnly=reduce_only,
+        closePosition=close_position,
+        stopPrice=trigger,
+        status=BinanceOrderStatus(status) if isinstance(status, str) else status,
+        avgPrice=avg_price,
+    )
+
+
+def _real_algo(
+    *, algo_id, client_id, side="BUY", order_type="STOP_MARKET", qty="0.008",
+    trigger="50314.5", reduce_only=True, close_position=False, status="NEW",
+):
+    from nautilus_trader.adapters.binance.futures.schemas.account import BinanceFuturesAlgoOrder
+
+    return BinanceFuturesAlgoOrder(
+        algoId=int(algo_id),
+        clientAlgoId=client_id,
+        algoType="CONDITIONAL",
+        orderType=order_type,
+        symbol="BTCUSDT",
+        side=side,
+        quantity=qty,
+        algoStatus=status,
+        triggerPrice=trigger,
+        reduceOnly=reduce_only,
+        closePosition=close_position,
+    )
+
+
+class RealStructInner:
+    """Fake account HTTP API returning the real decoded msgspec structs/enums."""
+
+    def __init__(self, *, position_rows=(), orders=(), algos=(), hedge=False):
+        self.position_rows = list(position_rows)
+        self.orders = list(orders)
+        self.algos = list(algos)
+        self.hedge = hedge
+        self.cancel_calls = []
+        self.new_order_calls = []
+        self.query_order_calls = []
+        self.on_positions = None
+        self.on_orders = None
+        self.on_algos = None
+        self.on_new_order = None
+        self.on_query_order = None
+
+    async def query_futures_hedge_mode(self, recv_window=None):
+        from nautilus_trader.adapters.binance.futures.schemas.account import (
+            BinanceFuturesDualSidePosition,
+        )
+        return BinanceFuturesDualSidePosition(dualSidePosition=self.hedge)
+
+    async def query_futures_position_risk(self, symbol=None, recv_window=None):
+        if self.on_positions is not None:
+            return self.on_positions(self)
+        return list(self.position_rows)
+
+    async def query_open_orders(self, symbol=None, recv_window=None):
+        if self.on_orders is not None:
+            return self.on_orders(self)
+        return list(self.orders)
+
+    async def query_open_algo_orders(self, symbol=None, recv_window=None):
+        if self.on_algos is not None:
+            return self.on_algos(self)
+        return list(self.algos)
+
+    async def cancel_order(self, **kwargs):
+        self.cancel_calls.append(("order", dict(kwargs)))
+        target = kwargs.get("order_id")
+        self.orders = [
+            o for o in self.orders if str(getattr(o, "orderId", "")) != str(target)
+        ]
+        return None
+
+    async def cancel_algo_order(self, **kwargs):
+        self.cancel_calls.append(("algo", dict(kwargs)))
+        target = kwargs.get("algo_id")
+        self.algos = [
+            a for a in self.algos if str(getattr(a, "algoId", "")) != str(target)
+        ]
+        return None
+
+    async def new_order(self, **kwargs):
+        self.new_order_calls.append(dict(kwargs))
+        if self.on_new_order is None:
+            raise AssertionError("unexpected new_order")
+        return self.on_new_order(self, kwargs)
+
+    async def query_order(self, **kwargs):
+        self.query_order_calls.append(dict(kwargs))
+        if self.on_query_order is None:
+            raise AssertionError("unexpected query_order")
+        return self.on_query_order(self, kwargs)
+
+
+def test_adapter_normalizes_real_decoded_structs_for_every_read_field():
+    from nautilus_trader.adapters.binance.common.schemas.account import BinanceOrder
+
+    inner = RealStructInner(
+        position_rows=_real_position_rows(),
+        orders=[
+            _real_order(
+                order_id=28750279698, client_id="O-...-38", side="BUY", type_="LIMIT",
+                qty="0.0040", executed="0.0000", reduce_only=True,
+                close_position=False, trigger="0", status="NEW",
+            ),
+            _real_order(
+                order_id=28750279001, client_id="O-stop-normal", side="BUY",
+                type_="STOP_MARKET", qty="0.0040", executed="0.0010",
+                reduce_only=True, close_position=False, trigger="50300.0",
+                status="PARTIALLY_FILLED",
+            ),
+        ],
+        algos=[_real_algo(
+            algo_id=1000000344040134, client_id="O-...-36", side="BUY",
+            order_type="STOP_MARKET", qty="0.008", trigger="50314.5",
+        )],
+    )
+    inner.on_new_order = lambda api, kwargs: BinanceOrder(
+        symbol="BTCUSDT", orderId=28750287085,
+        clientOrderId="PREFIX-" + kwargs["new_client_order_id"],
+    )
+    inner.on_query_order = lambda api, kwargs: _real_order(
+        order_id=28750287085, client_id="PREFIX-rtbflat-1", side="BUY",
+        type_="MARKET", qty="0.0080", executed="0.0080", reduce_only=True,
+        close_position=False, trigger=None, status="FILLED", avg_price="50263.0",
+    )
+
+    adapter = vf.BinanceVenueApi(inner)
+    try:
+        assert adapter.hedge_mode() is False
+        assert adapter.positions("BTCUSDT") == [{
+            "symbol": "BTCUSDT",
+            "position_side": "BOTH",
+            "amount": "-0.0080",
+            "entry_price": "50263.0",
+        }]
+        orders = adapter.open_orders("BTCUSDT")
+        tpHalf = orders[0]
+        assert tpHalf["order_id"] == "28750279698"
+        assert tpHalf["client_order_id"] == "O-...-38"
+        assert tpHalf["side"] == "BUY" and tpHalf["type"] == "LIMIT"
+        assert tpHalf["quantity"] == "0.0040" and tpHalf["executed_quantity"] == "0.0000"
+        assert tpHalf["reduce_only"] is True and tpHalf["close_position"] is False
+        assert tpHalf["trigger_price"] == "0" and tpHalf["status"] == "NEW"
+        stopNormal = orders[1]
+        assert stopNormal["side"] == "BUY" and stopNormal["type"] == "STOP_MARKET"
+        assert stopNormal["status"] == "PARTIALLY_FILLED"
+        assert stopNormal["executed_quantity"] == "0.0010"
+
+        algos = adapter.open_algo_orders("BTCUSDT")
+        assert algos[0]["algo_id"] == "1000000344040134"
+        assert algos[0]["client_algo_id"] == "O-...-36"
+        assert algos[0]["side"] == "BUY" and algos[0]["type"] == "STOP_MARKET"
+        assert algos[0]["quantity"] == "0.008" and algos[0]["status"] == "NEW"
+        assert algos[0]["trigger_price"] == "50314.5"
+        assert algos[0]["reduce_only"] is True and algos[0]["close_position"] is False
+
+        placed = adapter.place_reduce_only_market_close(
+            "BTCUSDT", "BUY", "0.0080", "rtbflat-1",
+        )
+        assert placed["order_id"] == "28750287085"
+        assert placed["client_order_id"] == "PREFIX-rtbflat-1"
+        assert placed["status"] == ""  # minimal ACK: no status
+        assert placed["quantity"] == "0.0080"
+        assert placed["executed_quantity"] == "0"
+        assert placed["reduce_only"] is True
+
+        queried = adapter.query_order("BTCUSDT", order_id="28750287085")
+        assert queried["order_id"] == "28750287085"
+        assert queried["client_order_id"] == "PREFIX-rtbflat-1"
+        assert queried["status"] == "FILLED"
+        assert queried["side"] == "BUY" and queried["type"] == "MARKET"
+        assert queried["quantity"] == "0.0080"
+        assert queried["executed_quantity"] == "0.0080"
+        assert queried["reduce_only"] is True
+    finally:
+        adapter.close()
+
+
+def test_show_with_real_decoded_structs_prints_clean_values():
+    inner = RealStructInner(
+        position_rows=_real_position_rows(),
+        orders=[
+            _real_order(
+                order_id=28750279698, client_id="O-...-38", side="BUY",
+                type_="LIMIT", qty="0.0040", executed="0.0000",
+                reduce_only=True, close_position=False, trigger="0", status="NEW",
+            ),
+            _real_order(
+                order_id=28750279001, client_id="O-stop-normal", side="BUY",
+                type_="STOP_MARKET", qty="0.0040", executed="0.0000",
+                reduce_only=True, close_position=False, trigger="50300.0",
+                status="NEW",
+            ),
+        ],
+        algos=[_real_algo(
+            algo_id=1000000344040134, client_id="O-...-36", side="BUY",
+            order_type="STOP_MARKET", qty="0.008", trigger="50314.5",
+        )],
+    )
+    adapter = vf.BinanceVenueApi(inner)
+    try:
+        code, text = _run_show(adapter)
+    finally:
+        adapter.close()
+    assert code == 0
+    assert "Posición: SHORT 0.0080 @ 50263.0" in text
+    assert "Stop: cubierto 0.0080 / 0.0080 (OK)" in text
+    assert "side=BUY type=LIMIT" in text
+    assert "side=BUY type=STOP_MARKET" in text
+    assert "qty=0.0040" in text and "reduce_only=true" in text
+    assert "trigger=50314.5" in text
+    assert text.count("[stop]") == 2
+    for forbidden in (
+        "BinanceOrderSide", "BinanceOrderType", "BinanceOrderStatus",
+        "BinanceFutures", "BinanceOrder", ".BUY", ".LIMIT",
+    ):
+        assert forbidden not in text
+    assert not inner.new_order_calls and not inner.cancel_calls
+
+
+@pytest.mark.parametrize("ack_status", [None, "NEW"])
+def test_flatten_real_structs_filled_close_finishes_fast(ack_status):
+    from nautilus_trader.adapters.binance.common.enums import BinanceOrderStatus
+    from nautilus_trader.adapters.binance.common.schemas.account import BinanceOrder
+
+    inner = RealStructInner(
+        position_rows=_real_position_rows(),
+        algos=[_real_algo(
+            algo_id=1000000344040134, client_id="O-...-36", side="BUY",
+            order_type="STOP_MARKET", qty="0.008", trigger="50314.5",
+        )],
+    )
+    prefixed = {}
+
+    def on_new_order(api, kwargs):
+        api.position_rows = []  # the venue filled the close
+        prefixed["id"] = "PX-" + kwargs["new_client_order_id"]
+        return BinanceOrder(
+            symbol="BTCUSDT",
+            orderId=28750287085,
+            clientOrderId=prefixed["id"],
+            status=BinanceOrderStatus(ack_status) if ack_status else None,
+            executedQty="0" if ack_status else None,
+            origQty=kwargs["quantity"],
+        )
+
+    def on_query_order(api, kwargs):
+        return _real_order(
+            order_id=28750287085, client_id=prefixed["id"], side="BUY",
+            type_="MARKET", qty="0.0080", executed="0.0080", reduce_only=True,
+            close_position=False, trigger=None, status="FILLED", avg_price="50263.0",
+        )
+
+    inner.on_new_order = on_new_order
+    inner.on_query_order = on_query_order
+    adapter = vf.BinanceVenueApi(inner)
+    clock = FakeClock()
+    lines = []
+    try:
+        code = vf.flatten_position(
+            adapter, "BTCUSDT", timeout_s=30.0, poll_interval_s=1.0,
+            sleep=clock.sleep, clock=clock, out=lines.append,
+        )
+    finally:
+        adapter.close()
+    text = "\n".join(lines)
+    assert code == 0
+    assert "Enviada orden reduce-only MARKET BUY qty=0.0080" in text
+    assert "Resultado: PLANO" in text
+    assert "Resultado desconocido" not in text
+    assert "tiempo agotado" not in text
+    assert clock.now <= 2.0
+    assert inner.query_order_calls
+    # Query by venue order id (robust to a changed/prefixed client id).
+    assert inner.query_order_calls[0].get("order_id") == 28750287085
+    assert inner.query_order_calls[0].get("orig_client_order_id") is None
+    assert inner.new_order_calls[0]["reduce_only"] == "true"
+    assert inner.new_order_calls[0]["quantity"] == "0.0080"
+    assert "BinanceOrder" not in text
+
+
+def test_flatten_real_structs_result_response_filled_needs_no_query():
+    inner = RealStructInner(position_rows=_real_position_rows())
+
+    def on_new_order(api, kwargs):
+        api.position_rows = []
+        return _real_order(
+            order_id=28750287085, client_id=kwargs["new_client_order_id"],
+            side="BUY", type_="MARKET", qty="0.0080", executed="0.0080",
+            reduce_only=True, close_position=False, trigger=None,
+            status="FILLED", avg_price="50263.0",
+        )
+
+    inner.on_new_order = on_new_order
+    adapter = vf.BinanceVenueApi(inner)
+    clock = FakeClock()
+    lines = []
+    try:
+        code = vf.flatten_position(
+            adapter, "BTCUSDT", timeout_s=30.0, poll_interval_s=1.0,
+            sleep=clock.sleep, clock=clock, out=lines.append,
+        )
+    finally:
+        adapter.close()
+    text = "\n".join(lines)
+    assert code == 0
+    assert "Resultado: PLANO" in text
+    assert "Resultado desconocido" not in text
+    assert inner.query_order_calls == []
+    assert clock.now <= 2.0
+
+
+@pytest.mark.parametrize("flat_reads_before_reopen", [0, 2])
+def test_flatten_filled_close_then_bot_opens_new_position(flat_reads_before_reopen):
+    from nautilus_trader.adapters.binance.common.enums import BinanceOrderStatus
+    from nautilus_trader.adapters.binance.common.schemas.account import BinanceOrder
+
+    old_pos = _real_position_rows(amount="-0.0080", entry="50263.0")
+    new_pos = _real_position_rows(amount="-0.0080", entry="50244.475")
+    old_normal = _real_order(
+        order_id=28750279698, client_id="O-old-1", side="BUY", type_="LIMIT",
+        qty="0.0040", executed="0.0000", reduce_only=True,
+        close_position=False, trigger="0", status="NEW",
+    )
+    old_algo = _real_algo(
+        algo_id=1000000344040134, client_id="O-old-2", side="BUY",
+        order_type="STOP_MARKET", qty="0.008", trigger="50314.5",
+    )
+    new_normal_1 = _real_order(
+        order_id=28750287251, client_id="O-new-1", side="BUY", type_="LIMIT",
+        qty="0.0040", executed="0.0000", reduce_only=True,
+        close_position=False, trigger="0", status="NEW",
+    )
+    new_normal_2 = _real_order(
+        order_id=28750287277, client_id="O-new-2", side="BUY", type_="LIMIT",
+        qty="0.0040", executed="0.0000", reduce_only=True,
+        close_position=False, trigger="0", status="NEW",
+    )
+    new_algo = _real_algo(
+        algo_id=1000000344047438, client_id="O-new-3", side="BUY",
+        order_type="STOP_MARKET", qty="0.008", trigger="50245.0",
+    )
+
+    inner = RealStructInner(position_rows=old_pos, orders=[old_normal], algos=[old_algo])
+    phase = {"filled": False, "reads": 0, "reopened": False}
+
+    def on_positions(api):
+        if not phase["filled"]:
+            return list(old_pos)
+        if phase["reopened"]:
+            return list(new_pos)
+        if phase["reads"] >= flat_reads_before_reopen:
+            phase["reopened"] = True
+            return list(new_pos)
+        phase["reads"] += 1
+        return []
+
+    def on_orders(api):
+        if phase["reopened"]:
+            return list([new_normal_1, new_normal_2])
+        return list(api.orders)
+
+    def on_algos(api):
+        if phase["reopened"]:
+            return list([new_algo])
+        return list(api.algos)
+
+    def on_new_order(api, kwargs):
+        phase["filled"] = True
+        return BinanceOrder(
+            symbol="BTCUSDT", orderId=28750287085,
+            clientOrderId=kwargs["new_client_order_id"],
+            status=BinanceOrderStatus.NEW, executedQty="0",
+            origQty=kwargs["quantity"],
+        )
+
+    def on_query_order(api, kwargs):
+        return _real_order(
+            order_id=28750287085, client_id="rtbflat-queried", side="BUY",
+            type_="MARKET", qty="0.0080", executed="0.0080", reduce_only=True,
+            close_position=False, trigger=None, status="FILLED", avg_price="50263.0",
+        )
+
+    inner.on_positions = on_positions
+    inner.on_orders = on_orders
+    inner.on_algos = on_algos
+    inner.on_new_order = on_new_order
+    inner.on_query_order = on_query_order
+
+    adapter = vf.BinanceVenueApi(inner)
+    clock = FakeClock()
+    lines = []
+    try:
+        code = vf.flatten_position(
+            adapter, "BTCUSDT", timeout_s=30.0, poll_interval_s=1.0,
+            sleep=clock.sleep, clock=clock, out=lines.append,
+        )
+    finally:
+        adapter.close()
+    text = "\n".join(lines)
+
+    assert code == 3
+    assert code != 1
+    assert "la posición se cerró; el bot vivo abrió otra" in text
+    assert "Posición nueva: SHORT 0.0080 @ 50244.475" in text
+    assert "Stop: cubierto 0.0080 / 0.0080 (OK)" in text
+    assert "Detenga el bot" in text
+    assert "Resultado: PLANO" not in text
+    assert "no quedó plano" not in text
+    assert "Resultado desconocido" not in text
+    assert "tiempo agotado" not in text
+    assert clock.now <= 2.0
+    assert len(inner.new_order_calls) == 1  # never closes the new position
+    canceled = str(inner.cancel_calls)
+    for new_id in ("28750287251", "28750287277", "1000000344047438"):
+        assert new_id not in canceled
+    if flat_reads_before_reopen == 0:
+        assert inner.cancel_calls == []
+    else:
+        assert inner.cancel_calls
+        assert "1000000344040134" in canceled
