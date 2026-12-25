@@ -1,70 +1,77 @@
 import { useMemo, useState } from 'react'
-import { formatNumber, formatSigned } from '../../utils/format'
-import EquityCurveChart from '../nautilus/EquityCurveChart'
+import { formatNumber } from '../../utils/format'
 import MetricsGrid from '../nautilus/MetricsGrid'
 import TradesDetailTable from '../nautilus/TradesDetailTable'
+import ModelEquityChart from './ModelEquityChart'
 import {
   computeLiveMetrics,
+  concentrationStats,
   filterTradesBySide,
   formatExposurePct,
   formatPlainPct,
   formatPriceValue,
-  formatScoreValue,
-  formatSignedPct,
   formatSide,
+  formatSignedPct,
   formatUtcDate,
   formatUtcDateTime,
+  formatUtcDateTimeNoUtc,
   isNum,
   parseUtcMs,
+  periodCostNote,
   reasonLabel,
+  resolvePeriodView,
 } from './modelFormat'
 import { StatusBadge } from './ModelParts'
 
-const METRIC_LABELS = {
-  dias: 'Días',
-  total: 'Total',
-  anual: 'Anual',
-  compuesto_total: 'Compuesto total',
-  sharpe: 'Sharpe',
-  sortino: 'Sortino',
-  dd: 'Peor caída',
-  ret_dd_anual: 'Anual / caída',
-  ret_total_dd: 'Total / caída',
-  estanc_dias: 'Estancamiento (días)',
-  estanc_fin: 'Fin del estancamiento',
-  estanc_abierto: 'Estancamiento abierto',
-  trades: 'Operaciones',
-  por_mes: 'Operaciones / mes',
-  largos: 'Largos',
-  cortos: 'Cortos',
-  wr: 'Aciertos',
-  pf: 'Profit factor',
-  gan_media: 'Ganancia media',
-  perd_media: 'Pérdida media',
-  mejor: 'Mejor operación',
-  peor: 'Peor operación',
-  dur_med_h: 'Duración mediana (h)',
-  dur_media_h: 'Duración media (h)',
-  racha_perd: 'Racha de pérdidas',
-  meses_pos: 'Meses positivos',
-  meses: 'Meses',
-  mejor_mes: 'Mejor mes',
-  peor_mes: 'Peor mes',
-  expo_media: 'Exposición media',
-  tiempo_en_mercado: 'Tiempo en mercado',
-  ajustes: 'Ajustes',
-  pf_largos: 'PF largos',
-  pf_cortos: 'PF cortos',
-  trades_por_regla: 'Trades por regla',
-  anual_compuesto: 'Anual compuesto',
-  sharpe_diario: 'Sharpe diario',
-  dd_diario: 'Peor caída diaria',
-  estanc_inicio: 'Inicio del estancamiento',
-  ordenes_nautilus: 'Órdenes Nautilus',
+const METRIC_INFO = {
+  dias: { label: 'Días', desc: 'Días con datos en el periodo.' },
+  total: { label: 'Ganancia total', desc: 'Resultado acumulado en % del capital, curva simple sin capitalizar.' },
+  anual: { label: 'Ganancia anual', desc: 'Resultado anual simple: ganancia total prorrateada por año.' },
+  anual_compuesto: { label: 'Ganancia anual compuesta', desc: 'Ganancia anual si se reinvierte cada día.' },
+  compuesto_total: { label: 'Ganancia compuesta', desc: 'Resultado total reinvirtiendo cada día.' },
+  sharpe: { label: 'Sharpe', desc: 'Retorno ajustado por volatilidad (mayor es mejor).' },
+  sharpe_diario: { label: 'Sharpe diario', desc: 'Sharpe calculado con retornos diarios.' },
+  sortino: { label: 'Sortino', desc: 'Retorno ajustado por la volatilidad de las caídas (mayor es mejor).' },
+  dd: { label: 'Peor caída', desc: 'Máxima caída de pico a valle, en % del capital.' },
+  dd_diario: { label: 'Peor caída diaria', desc: 'Máxima caída usando retornos diarios.' },
+  ret_dd_anual: { label: 'Ganancia anual / caída', desc: 'Cuántas veces la ganancia anual cubre la peor caída.' },
+  ret_total_dd: { label: 'Ganancia total / caída', desc: 'Cuántas veces la ganancia total cubre la peor caída.' },
+  estanc_dias: { label: 'Estancamiento (días)', desc: 'Mayor racha de días por debajo del máximo previo.' },
+  estanc_fin: { label: 'Fin del estancamiento', desc: 'Fecha en que terminó esa racha.' },
+  estanc_inicio: { label: 'Inicio del estancamiento', desc: 'Fecha en que empezó esa racha.' },
+  estanc_abierto: { label: 'Estancamiento abierto', desc: 'Indica si la racha seguía abierta al cierre del periodo.' },
+  trades: { label: 'Operaciones', desc: 'Cantidad de operaciones cerradas.' },
+  por_mes: { label: 'Operaciones / mes', desc: 'Promedio de operaciones cerradas por mes.' },
+  largos: { label: 'Largos', desc: 'Cantidad de operaciones cerradas en largo; su profit factor está en PF largos.' },
+  cortos: { label: 'Cortos', desc: 'Cantidad de operaciones cerradas en corto; su profit factor está en PF cortos.' },
+  wr: { label: 'Aciertos', desc: 'Porcentaje de operaciones ganadoras.' },
+  pf: { label: 'Profit factor', desc: 'Ganancia bruta dividida por la pérdida bruta (veces).' },
+  gan_media: { label: 'Ganancia media', desc: 'Resultado medio de las operaciones ganadoras, en % del capital.' },
+  perd_media: { label: 'Pérdida media', desc: 'Resultado medio de las operaciones perdedoras, en % del capital.' },
+  mejor: { label: 'Mejor operación', desc: 'Mayor ganancia de una sola operación, en % del capital.' },
+  peor: { label: 'Peor operación', desc: 'Mayor pérdida de una sola operación, en % del capital.' },
+  dur_med_h: { label: 'Duración mediana (h)', desc: 'Mediana de horas que dura una operación.' },
+  dur_media_h: { label: 'Duración media (h)', desc: 'Promedio de horas que dura una operación.' },
+  racha_perd: { label: 'Racha de pérdidas', desc: 'Mayor cantidad de operaciones perdedoras seguidas.' },
+  meses_pos: { label: 'Meses positivos', desc: 'Cantidad de meses cerrados con ganancia.' },
+  meses: { label: 'Meses', desc: 'Cantidad de meses con datos.' },
+  mejor_mes: { label: 'Mejor mes', desc: 'Mayor ganancia mensual, en % del capital.' },
+  peor_mes: { label: 'Peor mes', desc: 'Mayor pérdida mensual, en % del capital.' },
+  expo_media: { label: 'Exposición media', desc: 'Exposición media del capital durante el periodo.' },
+  tiempo_en_mercado: { label: 'Tiempo en mercado', desc: 'Porcentaje del periodo con posición abierta.' },
+  ajustes: { label: 'Ajustes', desc: 'Cantidad de cambios de posición del modelo.' },
+  pf_largos: { label: 'PF largos', desc: 'Profit factor solo de las operaciones largas.' },
+  pf_cortos: { label: 'PF cortos', desc: 'Profit factor solo de las operaciones cortas.' },
+  trades_por_regla: { label: 'Trades por regla', desc: 'Cantidad de operaciones por cada una de las 12 reglas.' },
+  ordenes_nautilus: { label: 'Órdenes Nautilus', desc: 'Órdenes ejecutadas por el motor Nautilus.' },
+  comisiones: { label: 'Comisiones', desc: 'Comisiones pagadas, en % del capital.' },
+  funding_pagado: { label: 'Funding pagado', desc: 'Funding neto pagado, en % del capital (negativo = cobrado).' },
 }
 
-const SIGNED_PCT_KEYS = new Set(['total', 'anual', 'anual_compuesto', 'compuesto_total', 'ret_dd_anual', 'ret_total_dd', 'gan_media', 'perd_media', 'mejor', 'peor', 'mejor_mes', 'peor_mes'])
-const PLAIN_PCT_KEYS = new Set(['dd', 'dd_diario', 'wr', 'expo_media', 'tiempo_en_mercado'])
+const METRIC_LABELS = Object.fromEntries(Object.entries(METRIC_INFO).map(([key, info]) => [key, info.label]))
+const SIGNED_PCT_KEYS = new Set(['total', 'anual', 'anual_compuesto', 'compuesto_total', 'gan_media', 'perd_media', 'mejor', 'peor', 'mejor_mes', 'peor_mes', 'funding_pagado'])
+const PLAIN_PCT_KEYS = new Set(['dd', 'dd_diario', 'wr', 'expo_media', 'tiempo_en_mercado', 'comisiones'])
+const RATIO_KEYS = new Set(['pf', 'sharpe', 'sharpe_diario', 'sortino', 'por_mes', 'ret_dd_anual', 'ret_total_dd', 'pf_largos', 'pf_cortos', 'dur_media_h'])
 
 function formatMetric(key, value) {
   if (value === null || value === undefined) return '—'
@@ -79,10 +86,8 @@ function formatMetric(key, value) {
   if (!isNum(value)) return String(value)
   if (SIGNED_PCT_KEYS.has(key)) return formatSignedPct(value, 2)
   if (PLAIN_PCT_KEYS.has(key)) return formatPlainPct(value, 2)
-  if (key === 'pf' || key === 'sharpe' || key === 'sharpe_diario' || key === 'sortino' || key === 'por_mes' || key === 'ret_dd_anual'
-      || key === 'ret_total_dd' || key === 'pf_largos' || key === 'pf_cortos' || key === 'dur_media_h') {
-    return formatNumber(value, 2)
-  }
+  if (RATIO_KEYS.has(key)) return formatNumber(value, 2)
+  if (key === 'dur_med_h') return formatNumber(value, Number.isInteger(value) ? 0 : 2)
   return formatNumber(value, Number.isInteger(value) ? 0 : 2)
 }
 
@@ -97,36 +102,22 @@ function stagnationText(metrics) {
   return metrics.estanc_abierto ? `${days} · abierto` : days
 }
 
-function concentrationFromTrades(trades) {
-  const values = (trades || []).map((t) => t?.pnl_pct).filter((v) => isNum(v))
-  if (values.length === 0) return null
-  const sorted = values.slice().sort((a, b) => b - a)
-  const top4 = sorted.slice(0, 4)
-  const top4Sum = top4.reduce((a, b) => a + b, 0)
-  const positiveSum = values.filter((v) => v > 0).reduce((a, b) => a + b, 0)
-  const total = values.reduce((a, b) => a + b, 0)
-  return {
-    count: values.length,
-    top4Sum,
-    share: positiveSum > 0 ? (top4Sum / positiveSum) * 100 : null,
-    withoutTop4: total - top4Sum,
-  }
-}
-
 function BacktestingTradeCell(col, trade) {
   switch (col.key) {
     case 'id':
       return <span style={{ color: 'var(--color-text-muted)' }}>{trade.id ?? '—'}</span>
     case 'open':
-      return <span className="mp-mono">{formatUtcDateTime(trade.open, { withYear: true })}</span>
+      return <span className="mp-mono">{formatUtcDateTimeNoUtc(trade.open)}</span>
     case 'close':
-      return <span className="mp-mono">{formatUtcDateTime(trade.close, { withYear: true })}</span>
-    case 'side':
+      return <span className="mp-mono">{formatUtcDateTimeNoUtc(trade.close)}</span>
+    case 'side': {
+      const sideLabel = formatSide(trade.side)
       return (
-        <span style={{ color: trade.side === 'Largo' ? 'var(--color-positive)' : trade.side === 'Corto' ? 'var(--color-negative)' : 'var(--color-neutral)', fontWeight: 650 }}>
-          {trade.side || '—'}
+        <span style={{ color: sideLabel === 'Largo' ? 'var(--color-positive)' : sideLabel === 'Corto' ? 'var(--color-negative)' : 'var(--color-neutral)', fontWeight: 650 }}>
+          {sideLabel}
         </span>
       )
+    }
     case 'hours':
       return <span>{isNum(trade.hours) ? formatNumber(trade.hours, 0) : '—'}</span>
     case 'entry':
@@ -146,14 +137,14 @@ function BacktestingTradeCell(col, trade) {
 
 const MODEL_TRADE_COLUMNS = [
   { key: 'id', label: '#', width: 40, align: 'center', sortable: false },
-  { key: 'open', label: 'Apertura (UTC)', width: 132, align: 'left', sortable: true },
-  { key: 'close', label: 'Cierre (UTC)', width: 132, align: 'left', sortable: true },
-  { key: 'side', label: 'Lado', width: 64, align: 'left', sortable: false },
+  { key: 'open', label: 'Apertura (UTC)', width: 148, align: 'left', sortable: true },
+  { key: 'close', label: 'Cierre (UTC)', width: 148, align: 'left', sortable: true },
+  { key: 'side', label: 'Lado', width: 68, align: 'left', sortable: false },
   { key: 'hours', label: 'Horas', width: 58, align: 'right', sortable: true },
   { key: 'entry', label: 'Entrada', width: 88, align: 'right', sortable: false },
   { key: 'exit', label: 'Salida', width: 88, align: 'right', sortable: false },
   { key: 'max_exposure', label: 'Exposición máx.', width: 112, align: 'right', sortable: false },
-  { key: 'pnl_pct', label: 'Resultado', width: 88, align: 'right', sortable: true },
+  { key: 'pnl_pct', label: 'Resultado', width: 92, align: 'right', sortable: true },
 ]
 
 function LiveTradeCell(col, trade) {
@@ -262,11 +253,6 @@ function FullReplayBlock({ fullReplay }) {
           <span className="mp-chip">{formatUtcDateTime(fullReplay.generated_at, { withYear: true })}</span>
         </div>
       </div>
-      {data.promotion_warning && (
-        <p className="mp-note" style={{ marginBottom: 8 }}>
-          <b>Advertencia:</b> {data.promotion_warning}
-        </p>
-      )}
       {versionRows.length > 0 ? (
         <div className="mp-table-scroll" role="region" aria-label="Resumen del replay Nautilus" tabIndex={0}>
           <table className="mp-metrics-table">
@@ -321,26 +307,30 @@ function BacktestingBlock({ entry }) {
   const backtesting = data?.backtesting
   const loading = !entry?.loaded && !data
   const [sideFilter, setSideFilter] = useState('all')
-  const trades = backtesting?.trades || []
+  const [selectedPeriodId, setSelectedPeriodId] = useState(null)
+  const periods = backtesting?.periods || []
+  const defaultPeriod = periodBy(periods, 'dom_2024_2026')
+    || periods.find((p) => p.has_dom)
+    || periods[0]
+    || null
+  const domPeriod = periodBy(periods, 'dom_2024_2026') || defaultPeriod
+  const activePeriodId = selectedPeriodId && periods.some((p) => p.id === selectedPeriodId)
+    ? selectedPeriodId
+    : (defaultPeriod?.id || null)
+  const selectedPeriod = periodBy(periods, activePeriodId) || defaultPeriod
+  const view = useMemo(
+    () => resolvePeriodView(backtesting, activePeriodId),
+    [backtesting, activePeriodId],
+  )
+  const domView = useMemo(() => resolvePeriodView(backtesting, 'dom_2024_2026'), [backtesting])
+  const warningTrades = (domView.trades.length > 0 ? domView.trades : view.trades) || []
+  const concentration = useMemo(() => concentrationStats(warningTrades, 10), [warningTrades])
+  const trades = view.trades
   const filteredTrades = useMemo(
     () => filterTradesBySide(trades, sideFilter).map((t, idx) => ({ ...t, id: t.id ?? idx + 1 })),
     [trades, sideFilter],
   )
-  const periods = backtesting?.periods || []
-  const domPeriod = periodBy(periods, 'dom_2024_2026')
-  const concentration = concentrationFromTrades(trades)
-  const equityPoints = useMemo(() => (backtesting?.equity || [])
-    .filter((row) => Array.isArray(row) && row.length >= 2)
-    .map((row) => ({
-      timestamp: parseUtcMs(row[0]),
-      equity: row[1],
-      drawdown_pct: row.length >= 3 && isNum(row[2]) ? -Math.abs(row[2]) : undefined,
-    }))
-    .filter((p) => p.timestamp !== null && isNum(p.equity)), [backtesting])
-  const monthly = backtesting?.monthly || []
-  const ddSeries = backtesting?.drawdown || []
-  const ddValues = ddSeries.map((row) => Array.isArray(row) ? row[1] : null).filter((v) => isNum(v))
-  const worstDdSeries = ddValues.length ? Math.max(...ddValues) : null
+  const monthly = view.monthly
 
   const monthlyByYear = useMemo(() => {
     const map = new Map()
@@ -375,15 +365,26 @@ function BacktestingBlock({ entry }) {
   ]
 
   const periodMethodology = (p) => p.methodology || 'cálculo de investigación'
+  const selectedCostNote = periodCostNote(selectedPeriod)
+  const friendlySource = 'Fuente: '
+    + `${periodMethodology(selectedPeriod || {})}, `
+    + formatUtcDate(selectedPeriod?.generated_at || backtesting?.generated_at)
+  const warningPeriodLabel = domPeriod?.label || selectedPeriod?.label || 'el periodo'
+  const selectedLabel = selectedPeriod?.label || 'periodo seleccionado'
 
   const allMetricKeys = useMemo(() => {
     const keys = []
+    const ordered = Object.keys(METRIC_INFO)
     for (const p of periods) {
       for (const k of Object.keys(p.metrics || {})) {
         if (!keys.includes(k)) keys.push(k)
       }
     }
-    return keys
+    return keys.sort((a, b) => {
+      const ia = ordered.indexOf(a)
+      const ib = ordered.indexOf(b)
+      return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib)
+    })
   }, [periods])
 
   return (
@@ -397,8 +398,7 @@ function BacktestingBlock({ entry }) {
         </div>
         <div className="mp-card-chips">
           <StatusBadge stale={entry?.stale || data?.status === 'stale'} error={entry?.error} testId="stale-results" loading={loading} hasData={Boolean(backtesting)} />
-          {backtesting?.source && <span className="mp-chip">Fuente: {backtesting.source}</span>}
-          {backtesting?.generated_at && <span className="mp-chip">Generado: {formatUtcDateTime(backtesting.generated_at, { withYear: true })}</span>}
+          {selectedPeriod && <span className="mp-chip">{friendlySource}</span>}
         </div>
       </div>
 
@@ -419,17 +419,32 @@ function BacktestingBlock({ entry }) {
         </div>
       ) : (
         <>
+          {periods.length > 0 && (
+            <div className="mp-filters mp-period-selector" role="group" aria-label="Periodo" data-testid="period-selector">
+              {periods.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="mp-fbtn"
+                  aria-pressed={activePeriodId === p.id ? 'true' : 'false'}
+                  onClick={() => setSelectedPeriodId(p.id)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="mp-warn-card" aria-labelledby="mp-warn-title">
             <h2 id="mp-warn-title">Leer antes de mirar los números</h2>
             {concentration ? (
               <p>
                 <b>Pocas operaciones hacen la mayor parte de la ganancia.</b>{' '}
-                En las últimas {formatNumber(concentration.count, 0)} operaciones exportadas, las mejores 4 suman{' '}
-                <span className="mp-warn-num">{formatSignedPct(concentration.top4Sum, 2)}</span>
-                {concentration.share != null && (
-                  <> y explican el <span className="mp-warn-num">{formatPlainPct(concentration.share, 1)}</span> de las ganancias positivas</>
-                )}.
-                Sin esas 4, el total sería <span className="mp-warn-num">{formatSignedPct(concentration.withoutTop4, 2)}</span>.
+                En las {formatNumber(concentration.count, 0)} operaciones de {warningPeriodLabel}, el total es{' '}
+                <span className="mp-warn-num">{formatSignedPct(concentration.total, 2)}</span>; las{' '}
+                {formatNumber(concentration.topCount, 0)} mejores suman{' '}
+                <span className="mp-warn-num">{formatSignedPct(concentration.topSum, 2)}</span> y las otras{' '}
+                {formatNumber(concentration.count - concentration.topCount, 0)} quedan en{' '}
+                <span className="mp-warn-num">{formatSignedPct(concentration.rest, 2)}</span>.
               </p>
             ) : (
               <p>La exportación no trae operaciones para calcular la concentración.</p>
@@ -447,29 +462,26 @@ function BacktestingBlock({ entry }) {
             <div className="mp-subcard">
               <div className="mp-card-head">
                 <h3>Equidad y caída</h3>
-                <span className="mp-chip">{periods.find((p) => p.has_dom)?.label || 'periodo principal'}</span>
+                <span className="mp-chip">{selectedLabel}</span>
               </div>
-              {equityPoints.length >= 2 ? (
-                <EquityCurveChart
-                  equity={equityPoints}
-                  startingCapital={0}
-                  unit="%"
-                  dataTestId="backtesting-equity-chart"
-                  ariaLabel="Equidad acumulada y caída desde el máximo del backtesting; usá las flechas para recorrer las semanas"
-                  formatTime={(ms) => formatUtcDateTime(ms, { withYear: true })}
+              {view.equity.length >= 2 ? (
+                <ModelEquityChart
+                  equity={view.equity}
+                  metrics={selectedPeriod?.metrics}
+                  periodId={activePeriodId}
+                  ariaLabel={`Equidad acumulada y caída desde el máximo de ${selectedLabel} en porcentaje; usá las flechas para recorrer los días`}
                 />
               ) : (
-                <p className="mp-note">Sin serie de equidad disponible.</p>
+                <p className="mp-note">Sin serie de equidad disponible para {selectedLabel}.</p>
               )}
               <p className="mp-note" style={{ marginTop: 8 }}>
-                {backtesting.equitySource && <>Serie: {backtesting.equitySource} · {formatUtcDateTime(backtesting.equityGeneratedAt, { withYear: true })}. </>}
-                {domPeriod?.metrics && (
+                {selectedLabel}: curva simple, sin capitalizar, 1x{selectedCostNote ? `, ${selectedCostNote}` : ''}; cierres diarios.
+                {selectedPeriod?.metrics && (
                   <>
-                    Estancamiento de {stagnationText(domPeriod.metrics)}; peor caída {formatPlainPct(domPeriod.metrics.dd, 2)}.
+                    {' '}Estancamiento de {stagnationText(selectedPeriod.metrics)}; peor caída {formatPlainPct(selectedPeriod.metrics.dd, 2)}.
                   </>
                 )}
-                {worstDdSeries !== null && <> Serie de caída: peor {formatPlainPct(worstDdSeries, 2)}. </>}
-                {backtesting.drawdownSource && <>Fuente de la caída: {backtesting.drawdownSource}.</>}
+                {' '}{friendlySource}.
               </p>
             </div>
 
@@ -483,13 +495,19 @@ function BacktestingBlock({ entry }) {
                   <thead>
                     <tr>
                       <th scope="col">Métrica</th>
-                      {periods.map((p) => (
-                        <th key={p.id} scope="col">
-                          {p.label}
-                          <span className="mp-sub">{p.has_dom ? 'con DOM' : p.market === 'spot' ? 'spot · sin DOM' : 'sin DOM'}</span>
-                          <span className="mp-sub" data-testid={`period-methodology-${p.id}`}>{periodMethodology(p)}</span>
-                        </th>
-                      ))}
+                      {periods.map((p) => {
+                        const context = p.has_dom ? 'con DOM' : p.market === 'spot' ? 'spot · sin DOM' : 'sin DOM'
+                        return (
+                          <th key={p.id} scope="col">
+                            <span className="mp-period-name">{p.short_label || p.label}</span>
+                            <span className="mp-sub">
+                              {context}
+                              {' · '}
+                              <span data-testid={`period-methodology-${p.id}`}>{periodMethodology(p)}</span>
+                            </span>
+                          </th>
+                        )
+                      })}
                     </tr>
                   </thead>
                   <tbody>
@@ -520,7 +538,7 @@ function BacktestingBlock({ entry }) {
               <p className="mp-note" style={{ marginTop: 8 }}>
                 2018–19 y 2021–23 no tuvieron DOM (2018–19 es spot); 2024–26 sí tiene DOM.
                 Los periodos 2021–23 y 2024–26 usan <b>Nautilus</b> (replay completo); 2018–19 usa <b>cálculo de investigación</b>.
-                {' '}Fuente: {backtesting.source || '—'} · generada {formatUtcDateTime(backtesting.generated_at, { withYear: true })}.
+                {' '}{friendlySource}.
               </p>
               <details className="mp-details">
                 <summary>Todas las métricas de cada periodo</summary>
@@ -533,24 +551,30 @@ function BacktestingBlock({ entry }) {
                       </tr>
                     </thead>
                     <tbody>
-                      {allMetricKeys.map((key) => (
-                        <tr key={key}>
-                          <td>{METRIC_LABELS[key] || key}</td>
-                          {periods.map((p) => (
-                            <td key={p.id}>
-                              {formatMetric(key, p.metrics?.[key])}
-                              {p.research_metrics && isNum(p.research_metrics[key]) && (
-                                <span className="mp-sub">investigación: {formatMetric(key, p.research_metrics[key])}</span>
-                              )}
+                      {allMetricKeys.map((key) => {
+                        const info = METRIC_INFO[key]
+                        return (
+                          <tr key={key}>
+                            <td>
+                              <span>{info?.label || METRIC_LABELS[key] || key}</span>
+                              {info?.desc && <span className="mp-sub mp-metric-desc">{info.desc}</span>}
                             </td>
-                          ))}
-                        </tr>
-                      ))}
+                            {periods.map((p) => (
+                              <td key={p.id}>
+                                {formatMetric(key, p.metrics?.[key])}
+                                {p.research_metrics && isNum(p.research_metrics[key]) && (
+                                  <span className="mp-sub">investigación: {formatMetric(key, p.research_metrics[key])}</span>
+                                )}
+                              </td>
+                            ))}
+                          </tr>
+                        )
+                      })}
                     </tbody>
                   </table>
                 </div>
                 <p className="mp-note" style={{ marginTop: 6 }}>
-                  Fuente de todas las métricas: {backtesting.metrics.source || '—'} · generada {formatUtcDateTime(backtesting.metrics.generated_at, { withYear: true })}.
+                  Valores en % del capital salvo los ratios (veces) y duraciones (horas); la línea «investigación» compara con el cálculo original cuando existe.
                 </p>
               </details>
             </div>
@@ -559,14 +583,14 @@ function BacktestingBlock({ entry }) {
           <div className="mp-subcard" style={{ marginTop: 12 }}>
             <div className="mp-card-head">
               <h3>Ganancia mensual por año</h3>
-              <span className="mp-chip">% del capital</span>
+              <span className="mp-chip">% del capital · {selectedLabel}</span>
             </div>
             {monthlyByYear.length === 0 ? (
-              <p className="mp-note">Sin desglose mensual en la exportación.</p>
+              <p className="mp-note">Sin desglose mensual en la exportación para {selectedLabel}.</p>
             ) : (
               <div className="mp-heat-wrap" role="region" aria-label="Ganancia mensual por año; se desplaza horizontalmente" tabIndex={0}>
                 <table className="mp-heat">
-                  <caption className="mp-sr-only">Ganancia mensual en % del capital por año</caption>
+                  <caption className="mp-sr-only">Ganancia mensual en % del capital por año ({selectedLabel})</caption>
                   <thead>
                     <tr>
                       <th scope="col">Año</th>
@@ -591,8 +615,7 @@ function BacktestingBlock({ entry }) {
               </div>
             )}
             <p className="mp-note" style={{ marginTop: 7 }}>
-              Verde = mes positivo, rojo = mes negativo; el número con signo siempre está visible.
-              {backtesting.monthlySource && <> Fuente: {backtesting.monthlySource} · {formatUtcDateTime(backtesting.monthlyGeneratedAt, { withYear: true })} · {backtesting.monthlyMethodology || 'cálculo de investigación'}.</>}
+              Verde = mes positivo, rojo = mes negativo; el número con signo siempre está visible. {friendlySource}.
             </p>
           </div>
 
@@ -600,7 +623,7 @@ function BacktestingBlock({ entry }) {
             <div className="mp-card-head">
               <h3>Operaciones del backtesting</h3>
               <span className="mp-chip">
-                {formatNumber(trades.length, 0)} exportadas{isNum(backtesting.tradesTotal) ? ` de ${formatNumber(backtesting.tradesTotal, 0)}` : ''}
+                {formatNumber(trades.length, 0)} operaciones{view.tradesTotal && view.tradesTotal !== trades.length ? ` de ${formatNumber(view.tradesTotal, 0)}` : ''} · {selectedLabel}
               </span>
             </div>
             <div className="mp-filter-bar">
@@ -609,25 +632,41 @@ function BacktestingBlock({ entry }) {
                 Mostrando {formatNumber(filteredTrades.length, 0)} de {formatNumber(trades.length, 0)} operaciones
               </span>
             </div>
-            <TradesDetailTable
-              trades={filteredTrades}
-              columns={MODEL_TRADE_COLUMNS}
-              renderCell={BacktestingTradeCell}
-              showReasonFilter={false}
-              showToolbar={false}
-              showFooter={false}
-              virtualized={false}
-              totalCount={trades.length}
-              emptyMessage="Sin operaciones exportadas"
-            />
+            <div data-testid="backtesting-trades">
+              <TradesDetailTable
+                trades={filteredTrades}
+                columns={MODEL_TRADE_COLUMNS}
+                renderCell={BacktestingTradeCell}
+                showReasonFilter={false}
+                showToolbar={false}
+                showFooter={false}
+                virtualized={false}
+                spreadWidth
+                totalCount={trades.length}
+                emptyMessage="Sin operaciones en la exportación para este periodo"
+              />
+            </div>
             <p className="mp-note" style={{ marginTop: 7 }}>
-              {backtesting.tradesNote || 'Operaciones exportadas por ui_data.json.'}
-              {backtesting.tradesSource && <> Fuente: {backtesting.tradesSource} · {formatUtcDateTime(backtesting.tradesGeneratedAt, { withYear: true })} · {backtesting.tradesMethodology || 'cálculo de investigación'}.</>}
-              {' '}El replay Nautilus no trae la lista de operaciones en stats.json; esta tabla es la exportación de investigación.
+              Operaciones según {view.tradesMethodology || 'cálculo de investigación'}; resultado por operación en % del capital,
+              curva simple sin capitalizar. {friendlySource}.
             </p>
           </div>
 
-          {data?.full_replay && <FullReplayBlock fullReplay={data.full_replay} />}
+          <details className="mp-details mp-technical-details" data-testid="technical-details">
+            <summary>Detalle técnico</summary>
+            <p className="mp-note">
+              Fuente de resultados: {backtesting.source || '—'} · generado {formatUtcDateTime(backtesting.generated_at, { withYear: true })}.
+            </p>
+            <p className="mp-note">
+              Periodos: {periods.map((p) => `${p.label} (${p.source || '—'}, ${formatUtcDateTime(p.generated_at, { withYear: true })})`).join(' · ')}.
+            </p>
+            <p className="mp-note">
+              Series y operaciones: {view.equitySource || '—'} · {view.monthlySource || '—'} · {view.tradesSource || '—'}.
+              {' '}Métricas base: {backtesting.metrics.source || '—'} · generada {formatUtcDateTime(backtesting.metrics.generated_at, { withYear: true })}.
+            </p>
+            {backtesting.note && <p className="mp-note">Nota de la exportación: {backtesting.note}</p>}
+            {data?.full_replay && <FullReplayBlock fullReplay={data.full_replay} />}
+          </details>
         </>
       )}
     </section>
@@ -649,7 +688,7 @@ function LiveSimulatedBlock({ entry }) {
   const tiles = [
     {
       key: 'closedCount', label: 'Operaciones cerradas',
-      help: 'Cantidad de operaciones simuladas cerradas derivadas de /api/hourly-flow/model-trades.',
+      help: 'Cantidad de operaciones simuladas que ya cerraron.',
       kind: 'structural', text: (m) => formatNumber(m.closedCount, 0),
     },
     {
@@ -696,7 +735,7 @@ function LiveSimulatedBlock({ entry }) {
         <div>
           <h2 id="mp-live-res-title">En vivo (simulado)</h2>
           <p className="mp-note">
-            Calculado con las operaciones cerradas de <code>GET /api/hourly-flow/model-trades</code>. Todo es simulado; no opera.
+            Calculado con las operaciones simuladas que ya cerraron. Todo es simulado; no opera.
           </p>
         </div>
         <div className="mp-card-chips">

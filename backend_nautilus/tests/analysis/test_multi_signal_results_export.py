@@ -1,14 +1,19 @@
 """Exporter for the read-only model results file (display only)."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
+import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 EXPORTER = ROOT / "scripts" / "research" / "btc_multi_signal" / "live" / "export_results.py"
 
 
@@ -20,7 +25,7 @@ def _load_exporter():
     return module
 
 
-def _write_report(report_dir: Path, *, include_spot=True):
+def _write_report(report_dir: Path, *, include_spot=True, note="Datos reales del backtest de investigacion."):
     report_dir.mkdir(parents=True, exist_ok=True)
     metrics = {
         "S 2018-19 spot TOTAL": {"trades": 192, "pf": 1.62, "wr": 55.73, "dd": 11.32, "anual": 20.71},
@@ -32,7 +37,7 @@ def _write_report(report_dir: Path, *, include_spot=True):
         metrics = {k: v for k, v in metrics.items() if not k.startswith("S ")}
     (report_dir / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
     ui_data = {
-        "note": "Datos reales del backtest de investigacion.",
+        "note": note,
         "trades_last": [
             {"open": "2026-06-24 20:00:00", "close": "2026-06-26 00:00:00", "side": "Corto",
              "hours": 28, "entry": 60211.9, "exit": 59794.2, "max_exposure": 20.9, "pnl_pct": 0.12},
@@ -54,6 +59,193 @@ def _write_stats(stats_path: Path):
         "orders": 414,
         "verdict": "ok",
     }), encoding="utf-8")
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ms(dt: datetime) -> int:
+    return int(round(dt.timestamp() * 1000.0))
+
+
+def _write_synthetic_replay(base: Path, version: str, start: str, end: str, prices: list[float]):
+    """Minimal replay directory that real build_stats.reconstruct_series can read."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    out_dir = base / version
+    out_dir.mkdir(parents=True, exist_ok=True)
+    start_dt = datetime.strptime(start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end_dt = datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    delay = timedelta(minutes=5)
+    decision_times = [start_dt + timedelta(hours=4 * i) for i in range(6)]
+    targets = [1.0, 0.0, 1.0, 0.0, 1.0, 0.0]
+    exec_times = [dt + delay for dt in decision_times] + [end_dt + delay]
+    assert len(prices) == len(exec_times)
+
+    schedule_path = out_dir / "schedule.csv"
+    lines = ["decision_time_utc,execution_time_utc,target_exposure"]
+    for dt, target in zip(decision_times, targets):
+        lines.append(f"{_iso_utc(dt)},{_iso_utc(dt + delay)},{target!r}")
+    schedule_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    dummy = out_dir / "dummy_input.txt"
+    dummy.write_text("fixture\n", encoding="utf-8")
+    manifest = {
+        "schema": "btc_multi_signal_schedule_manifest_v1",
+        "inputs": {"dummy_input.txt": {"path": str(dummy), "sha256": _sha256(dummy)}},
+        "table": {
+            "path": str(schedule_path),
+            "sha256": _sha256(schedule_path),
+            "rows": len(decision_times),
+            "first_decision_utc": _iso_utc(decision_times[0]),
+            "last_execution_utc": _iso_utc(decision_times[-1] + delay),
+        },
+        "constants": {
+            "start": start,
+            "end": end,
+            "execution_delay_minutes": 5,
+            "target_bounds": [-1.0, 1.0],
+            "only_target_changes": True,
+        },
+    }
+    (out_dir / "schedule_manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+
+    klines_dir = out_dir / "klines"
+    klines_dir.mkdir(exist_ok=True)
+    by_day: dict[str, tuple[list[int], list[float]]] = {}
+    for dt, price in zip(exec_times, prices):
+        day = dt.strftime("%Y-%m-%d")
+        times, opens = by_day.setdefault(day, ([], []))
+        times.append(_ms(dt))
+        opens.append(float(price))
+    for day, (times, opens) in by_day.items():
+        pq.write_table(
+            pa.table({
+                "open_time": pa.array(times, type=pa.int64()),
+                "open": pa.array(opens, type=pa.float64()),
+            }),
+            klines_dir / f"{day}.parquet",
+        )
+
+    fills_path = out_dir / "fills.csv"
+    fill_lines = [
+        "client_order_id,timestamp_ms,timestamp_utc,execution_time_utc,target,side,price,quantity,commission_usdt"
+    ]
+    held = 0.0
+    for i, (dt, target, price) in enumerate(zip(decision_times, targets, prices)):
+        desired = target * 100000.0 / price
+        dq = desired - held
+        held = desired
+        if abs(dq) <= 1e-12:
+            continue
+        side = "BUY" if dq > 0 else "SELL"
+        qty = abs(dq)
+        fill_lines.append(
+            f"O-{version}-{i},{_ms(dt + delay)},{_iso_utc(dt + delay)},{_iso_utc(dt + delay)},"
+            f"{target!r},{side},{price},{qty},0.0"
+        )
+    fills_path.write_text("\n".join(fill_lines) + "\n", encoding="utf-8")
+
+    daily_path = out_dir / "daily.csv"
+    daily_path.write_text(
+        "date,nautilus_net_bps,research_fixed_net_bps\n"
+        f"{start},100.0,100.0\n"
+        f"{end},-50.0,-50.0\n",
+        encoding="utf-8",
+    )
+    (out_dir / "comparison.json").write_text(
+        json.dumps(
+            {
+                "metrics": {
+                    "nautilus": {"annualized_return_pct": 0.0},
+                    "research_fixed_qty_same_fees": {"annualized_return_pct": 0.0},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _trade_summary(pnls: list[float]) -> dict:
+    wins = [p for p in pnls if p > 0.0]
+    losses = [p for p in pnls if p <= 0.0]
+    gross_loss = -sum(losses)
+    return {
+        "trades": len(pnls),
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate_pct": (100.0 * len(wins) / len(pnls)) if pnls else None,
+        "profit_factor": (sum(wins) / gross_loss) if gross_loss > 0 else None,
+        "avg_win_pct": (sum(wins) / len(wins)) if wins else None,
+        "avg_loss_pct": (sum(losses) / len(losses)) if losses else None,
+        "best_trade_pct": max(pnls) if pnls else None,
+        "worst_trade_pct": min(pnls) if pnls else None,
+        "longest_losing_streak": 1,
+        "avg_duration_h": 4.0,
+        "median_duration_h": 4.0,
+        "long": {"trades": len(pnls), "profit_factor": (sum(wins) / gross_loss) if gross_loss > 0 else None},
+        "short": {"trades": 0, "profit_factor": None},
+    }
+
+
+def _write_synthetic_stats(stats_path: Path, pnls_by_version: dict[str, list[float]]):
+    versions = {}
+    starts = {"P1": ("2022-01-01", "2024-01-01"), "P2": ("2024-01-01", "2026-12-15")}
+    for key, pnls in pnls_by_version.items():
+        start, end = starts[key]
+        summary = _trade_summary(pnls)
+        versions[key] = {
+            "version": key,
+            "model": f"{key}_model",
+            "window": {"start": start, "end_exclusive": end},
+            "total": {
+                "days": 2,
+                "total_return_simple_pct": sum(pnls),
+                "annual_return_simple_pct": sum(pnls),
+                "annual_return_compounded_pct": sum(pnls),
+                "compounded_total_pct": sum(pnls),
+                "sharpe": 1.0,
+                "sharpe_daily": 1.0,
+                "sortino": 1.5,
+                "max_drawdown_pct": 5.0,
+                "max_drawdown_daily_pct": 5.0,
+                "annual_return_over_drawdown": 1.0,
+                "stagnation_days": 7,
+                "stagnation_start": start,
+                "stagnation_end": end,
+                "stagnation_open": False,
+                "monthly": [{"month": start[:7], "net_pct": sum(pnls) / 2.0}],
+                "costs": {
+                    "commissions_pct_notional": 0.11,
+                    "funding_paid_pct_notional": -0.02,
+                    "result_before_costs_pct_notional": sum(pnls) + 0.09,
+                    "result_after_costs_pct_notional": sum(pnls),
+                },
+                "zero_lag_comparison": {"position_changes": {"nautilus_orders": 4}},
+                "trades": summary,
+            },
+        }
+    stats_path.write_text(
+        json.dumps(
+            {
+                "schema": "btc_multi_signal_full_replay_stats_v1",
+                "research_only": True,
+                "generated_utc": "2026-12-25T16:58:35+00:00",
+                "definitions": {
+                    "costs": "Commissions are actual Nautilus fill commissions (5.5 bps taker). Funding is the research funding table."
+                },
+                "versions": versions,
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def _write_nautilus_stats(stats_path: Path):
@@ -297,6 +489,85 @@ def test_exporter_cli_writes_only_requested_output(tmp_path):
     assert written["backtesting"]["periods"]["items"][2]["label"] == "2024–26 con DOM"
     assert written["approved_for_trading"] is False
     assert not (report_dir / "model_results.json").exists()
+
+
+def test_exporter_derives_all_nautilus_trades_from_fills_and_matches_stats(tmp_path, monkeypatch):
+    from backend_nautilus.hourly_flow.model_results import MAX_RESULTS_BYTES
+    from scripts.research.btc_multi_signal.full_replay import build_stats, stats_core
+
+    export_results = _load_exporter()
+    funding_path = tmp_path / "funding.json"
+    funding_path.write_text(json.dumps({"rows": []}), encoding="utf-8")
+    monkeypatch.setattr(build_stats, "FUNDING_PATH", funding_path)
+
+    report_dir = tmp_path / "report"
+    _write_report(
+        report_dir,
+        note="Datos reales del backtest de investigacion. Curva simple, sin capitalizar, 1x, 6.5 bps + funding.",
+    )
+    base = tmp_path / "full_replay"
+    stats_path = base / "stats.json"
+    pnls_by_version = {"P1": [20.0, -10.0, 10.0], "P2": [10.0, 10.0, -10.0]}
+    _write_synthetic_replay(base, "P1", "2022-01-01", "2022-01-02", [100, 120, 100, 90, 100, 110, 110])
+    _write_synthetic_replay(base, "P2", "2024-01-01", "2024-01-02", [100, 110, 120, 132, 120, 108, 108])
+    _write_synthetic_stats(stats_path, pnls_by_version)
+
+    out = export_results.build_model_results(
+        report_dir=report_dir,
+        full_replay_stats_path=stats_path,
+        now="2026-12-25T18:00:00Z",
+    )
+    bt = out["backtesting"]
+
+    # Top-level trades are the whole default P2 Nautilus list, not ui_data trades_last.
+    assert bt["trades"]["methodology"] == "Nautilus"
+    assert bt["trades"]["total"] == 3
+    assert len(bt["trades"]["items"]) == 3
+    assert bt["trades"]["source"].endswith("full_replay/P2/fills.csv")
+    assert bt["trades"]["verified_against_stats"] is True
+
+    expected_items = {
+        "nodom_2021_2023": [20.0, -10.0, 10.0],
+        "dom_2024_2026": [10.0, 10.0, -10.0],
+    }
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    for period_id, key in (("nodom_2021_2023", "P1"), ("dom_2024_2026", "P2")):
+        block = bt["series_by_period"][period_id]["trades"]
+        assert block["source"].endswith(f"full_replay/{key}/fills.csv")
+        assert block["total"] == 3
+        items = block["items"]
+        assert len(items) == 3
+        assert [round(item["pnl_pct"], 6) for item in items] == pytest.approx(expected_items[period_id], abs=1e-5)
+        assert all(item["side"] == "long" for item in items)
+        rows = [
+            {"pnl_pct": item["pnl_pct"], "duration_h": item["hours"], "side": item["side"]}
+            for item in items
+        ]
+        summary = stats_core.summarize_trades(rows)
+        expected = stats["versions"][key]["total"]["trades"]
+        for field in (
+            "trades", "win_rate_pct", "profit_factor", "avg_win_pct",
+            "avg_loss_pct", "best_trade_pct", "worst_trade_pct",
+        ):
+            assert summary[field] == pytest.approx(expected[field], abs=1e-9), field
+        assert block["verified_against_stats"] is True
+        # Separate per-period curve and monthly table, never joined.
+        assert bt["series_by_period"][period_id]["equity"]["series"]
+        assert bt["series_by_period"][period_id]["monthly"]["series"]
+
+    items_by_id = {p["id"]: p for p in bt["periods"]["items"]}
+    assert items_by_id["nodom_2021_2023"]["metrics"]["comisiones"] == pytest.approx(0.11)
+    assert items_by_id["nodom_2021_2023"]["metrics"]["funding_pagado"] == pytest.approx(-0.02)
+    assert items_by_id["dom_2024_2026"]["metrics"]["comisiones"] == pytest.approx(0.11)
+    assert items_by_id["spot_2018_2019"]["costs"]["fee_pct_per_side"] == pytest.approx(0.065)
+    assert items_by_id["spot_2018_2019"]["costs"]["funding_included"] is True
+    assert items_by_id["nodom_2021_2023"]["costs"]["fee_pct_per_side"] == pytest.approx(0.055)
+    assert items_by_id["dom_2024_2026"]["costs"]["fee_pct_per_side"] == pytest.approx(0.055)
+    assert items_by_id["dom_2024_2026"]["costs"]["funding_included"] is True
+    assert items_by_id["dom_2024_2026"]["costs"]["source"]
+
+    serialized = json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+    assert len(serialized) < MAX_RESULTS_BYTES
 
 
 def test_exporter_handles_missing_spot_period_without_inventing_it(tmp_path):

@@ -84,6 +84,17 @@ export function formatUtcDateTime(value, { withYear = false } = {}) {
   return withYear ? `${dd}/${mm}/${d.getUTCFullYear()} ${hh}:${mi} UTC` : `${dd}/${mm} ${hh}:${mi} UTC`
 }
 
+export function formatUtcDateTimeNoUtc(value, { withYear = true } = {}) {
+  const ms = parseUtcMs(value)
+  if (ms === null) return '—'
+  const d = new Date(ms)
+  const dd = pad2(d.getUTCDate())
+  const mm = pad2(d.getUTCMonth() + 1)
+  const hh = pad2(d.getUTCHours())
+  const mi = pad2(d.getUTCMinutes())
+  return withYear ? `${dd}/${mm}/${d.getUTCFullYear()} ${hh}:${mi}` : `${dd}/${mm} ${hh}:${mi}`
+}
+
 export function formatUtcDate(value) {
   const ms = parseUtcMs(value)
   if (ms === null) return '—'
@@ -131,6 +142,15 @@ export function formatSignedPct(value, decimals = 2) {
 
 export function formatPlainPct(value, decimals = 2) {
   return isNum(value) ? `${formatNumber(value, decimals)} %` : '—'
+}
+
+export function periodCostNote(period) {
+  const costs = period?.costs
+  if (!costs || !isNum(costs.fee_pct_per_side)) return null
+  const fee = costs.fee_pct_per_side
+  const decimals = Math.abs(fee) < 0.1 ? 3 : 2
+  const funding = costs.funding_included === false ? '' : ' y funding incluidos'
+  return `comisión ${formatNumber(fee, decimals)} % por lado${funding}`
 }
 
 export function formatBtcDelta(value, decimals = 1) {
@@ -572,6 +592,102 @@ export function mapTradesPayload(payload) {
   }
 }
 
+export function concentrationStats(trades, topN = 10) {
+  const values = (Array.isArray(trades) ? trades : [])
+    .map((t) => t?.pnl_pct)
+    .filter((v) => isNum(v))
+  if (values.length === 0) return null
+  const sorted = values.slice().sort((a, b) => b - a)
+  const topCount = Math.min(Math.max(1, topN), sorted.length)
+  const topSum = sorted.slice(0, topCount).reduce((a, b) => a + b, 0)
+  const positiveSum = values.filter((v) => v > 0).reduce((a, b) => a + b, 0)
+  const total = values.reduce((a, b) => a + b, 0)
+  return {
+    count: values.length,
+    topCount,
+    topSum,
+    total,
+    rest: total - topSum,
+    share: positiveSum > 0 ? (topSum / positiveSum) * 100 : null,
+  }
+}
+
+function mapSeriesBlock(raw) {
+  const block = raw && typeof raw === 'object' ? raw : {}
+  return {
+    source: text(block.source),
+    generated_at: text(block.generated_at),
+    methodology: text(block.methodology),
+    series: Array.isArray(block.series) ? block.series : [],
+  }
+}
+
+function mapPerPeriodBlock(raw) {
+  const block = raw && typeof raw === 'object' ? raw : {}
+  const rawTrades = block.trades && typeof block.trades === 'object' ? block.trades : null
+  return {
+    equity: mapSeriesBlock(block.equity),
+    drawdown: mapSeriesBlock(block.drawdown),
+    monthly: mapSeriesBlock(block.monthly),
+    trades: rawTrades ? {
+      source: text(rawTrades.source),
+      generated_at: text(rawTrades.generated_at),
+      methodology: text(rawTrades.methodology),
+      note: text(rawTrades.note),
+      total: num(rawTrades.total),
+      items: Array.isArray(rawTrades.items) ? rawTrades.items : [],
+    } : null,
+  }
+}
+
+export function resolvePeriodView(backtesting, periodId) {
+  const bt = backtesting && typeof backtesting === 'object' ? backtesting : {}
+  const byPeriod = bt.seriesByPeriod && typeof bt.seriesByPeriod === 'object'
+    ? bt.seriesByPeriod[periodId] || null
+    : null
+  const isDefault = periodId === 'dom_2024_2026'
+  const pickSeries = (key, fallback) => {
+    const own = byPeriod?.[key]?.series
+    if (Array.isArray(own) && own.length > 0) return own
+    if (isDefault && Array.isArray(fallback)) return fallback
+    return []
+  }
+  const equity = pickSeries('equity', bt.equity)
+  const drawdown = pickSeries('drawdown', bt.drawdown)
+  const monthly = pickSeries('monthly', bt.monthly)
+  let tradesBlock = byPeriod?.trades || null
+  if (!tradesBlock && isDefault && Array.isArray(bt.trades)) {
+    tradesBlock = {
+      source: bt.tradesSource,
+      generated_at: bt.tradesGeneratedAt,
+      methodology: bt.tradesMethodology,
+      note: bt.tradesNote,
+      total: bt.tradesTotal,
+      items: bt.trades,
+    }
+  }
+  const tradeItems = tradesBlock && Array.isArray(tradesBlock.items) ? tradesBlock.items : []
+  const tradesTotal = tradesBlock && isNum(tradesBlock.total) ? tradesBlock.total : tradeItems.length
+  return {
+    equity,
+    drawdown,
+    monthly,
+    trades: tradeItems,
+    tradesTotal,
+    tradesBlock,
+    equitySource: byPeriod?.equity?.source || (isDefault ? bt.equitySource : null),
+    equityGeneratedAt: byPeriod?.equity?.generated_at || (isDefault ? bt.equityGeneratedAt : null),
+    equityMethodology: byPeriod?.equity?.methodology || (isDefault ? bt.equityMethodology : null),
+    monthlySource: byPeriod?.monthly?.source || (isDefault ? bt.monthlySource : null),
+    monthlyGeneratedAt: byPeriod?.monthly?.generated_at || (isDefault ? bt.monthlyGeneratedAt : null),
+    monthlyMethodology: byPeriod?.monthly?.methodology || (isDefault ? bt.monthlyMethodology : null),
+    tradesSource: tradesBlock?.source || null,
+    tradesGeneratedAt: tradesBlock?.generated_at || null,
+    tradesMethodology: tradesBlock?.methodology || null,
+    tradesNote: tradesBlock?.note || null,
+  }
+}
+
 function mapPeriod(item) {
   const p = item && typeof item === 'object' ? item : {}
   const metrics = p.metrics && typeof p.metrics === 'object' ? p.metrics : {}
@@ -589,6 +705,11 @@ function mapPeriod(item) {
     model: text(p.model),
     source: text(p.source),
     generated_at: text(p.generated_at),
+    costs: p.costs && typeof p.costs === 'object' ? {
+      fee_pct_per_side: num(p.costs.fee_pct_per_side),
+      funding_included: p.costs.funding_included !== false,
+      source: text(p.costs.source),
+    } : null,
   }
 }
 
@@ -636,7 +757,13 @@ export function mapResultsPayload(payload) {
       tradesGeneratedAt: text(tradesBlock.generated_at),
       tradesMethodology: text(tradesBlock.methodology),
       tradesNote: text(tradesBlock.note),
-      seriesByPeriod: raw.series_by_period && typeof raw.series_by_period === 'object' ? raw.series_by_period : null,
+      seriesByPeriod: raw.series_by_period && typeof raw.series_by_period === 'object'
+        ? Object.fromEntries(
+          Object.entries(raw.series_by_period)
+            .filter(([, block]) => block && typeof block === 'object')
+            .map(([id, block]) => [id, mapPerPeriodBlock(block)]),
+        )
+        : null,
       note: text(raw.note),
     }
   }

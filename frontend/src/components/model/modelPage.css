@@ -800,9 +800,54 @@ table.mp-decisions td.mp-mono { font-family: var(--font-mono); color: var(--colo
   color: var(--color-text);
   overflow-wrap: anywhere;
 }
-.mp-metrics-table td .mp-sub { display: block; font-family: var(--font-sans); font-size: 10px; color: var(--color-text-secondary); }
+.mp-metrics-table thead th .mp-sub,
+.mp-metrics-table td .mp-sub {
+  display: block;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  color: var(--color-text-secondary);
+  font-weight: 400;
+  line-height: 1.35;
+  white-space: normal;
+}
+.mp-metrics-table thead th .mp-period-name {
+  display: block;
+  white-space: nowrap;
+  color: var(--color-text);
+}
+.mp-metrics-table td .mp-metric-desc {
+  margin-top: 2px;
+  max-width: 260px;
+}
 .mp-metrics-table tbody tr:nth-child(even) { background: var(--color-row-alt); }
 .mp-details { margin-top: 8px; }
+.mp-technical-details { margin-top: 12px; }
+.mp-technical-details .mp-subcard { margin-top: 8px; }
+.mp-period-selector { margin: 0 0 10px; }
+
+/* model equity + drawdown chart */
+.mp-eq-chart { width: 100%; min-width: 0; }
+.mp-eq-chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.mp-eq-readout {
+  display: flex; align-items: baseline; gap: 4px 14px; flex-wrap: wrap;
+  border: 1px solid var(--color-border); background: var(--color-panel);
+  border-radius: 8px; padding: 6px 10px; margin-bottom: 8px;
+  font-size: 12px; color: var(--color-text-secondary);
+}
+.mp-eq-readout b { color: var(--color-text); font-weight: 650; }
+.mp-axis-text { fill: var(--color-text-secondary); font-family: var(--font-mono); font-size: 11px; }
+.mp-axis-title { fill: var(--color-text-secondary); font-family: var(--font-sans); font-size: 11px; font-weight: 600; }
+.mp-grid-line { stroke: var(--color-border); stroke-width: 1; }
+.mp-series-equity { fill: none; stroke: var(--color-positive); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.mp-series-dd { fill: none; stroke: var(--color-negative); stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+.mp-dd-fill { fill: rgba(239, 68, 68, 0.14); }
+.mp-stag-band { fill: rgba(245, 158, 11, 0.12); }
+.mp-marker-label {
+  font-family: var(--font-mono); font-size: 10.5px; fill: var(--color-text);
+  paint-order: stroke; stroke: var(--color-panel); stroke-width: 3; stroke-linejoin: round;
+}
+.mp-cross-v { stroke: var(--color-text-secondary); stroke-width: 1; stroke-dasharray: 3 3; }
+.mp-cross-dot { fill: var(--color-warning); stroke: var(--color-panel); stroke-width: 1.5; }
 .mp-details summary { cursor: pointer; color: var(--color-focus-ring); font-size: 12px; padding: 4px 0; }
 .mp-heat-wrap { overflow-x: auto; max-width: 100%; }
 .mp-heat {

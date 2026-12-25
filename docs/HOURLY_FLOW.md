@@ -145,9 +145,12 @@ preflight (`OPTIONS`) follows the same rule.
   `results_file_too_large` above 8 MB, `results_file_unreadable`).
   `approved_for_trading` is forced `false`. The payload carries metadata
   (`generated_at`, `source`, `warning`) plus `backtesting` (periods 2018–19
-  spot without DOM, 2021–23 without DOM, 2024–26 with DOM; all metrics; equity,
-  drawdown and monthly series; trades; `source` and `generated_at` per block)
-  and optional `full_replay` from
+  spot without DOM, 2021–23 without DOM, 2024–26 with DOM; all metrics,
+  including commissions and funding paid; equity, drawdown and monthly series
+  separated per period; complete trade lists for both Nautilus periods derived
+  from `full_replay/{P1,P2}/fills.csv` with `build_stats.py`/`stats_core.py` and
+  checked against `stats.json`; `source` and `generated_at` per block) and
+  optional `full_replay` from
   `results/multi_signal/full_replay/stats.json` when present. GET only.
 
 Unknown values are JSON `null`; numbers are JSON numbers, never strings.
@@ -299,6 +302,24 @@ is shown (`muestra insuficiente`). All copy is informational (`Informativo · no
 opera`), positions are `simulado`, Paper and Real stay disabled, and estimates
 carry `estimación, no promesa`. Details are documented in
 `docs/BTC_MULTI_SIGNAL.md`.
+
+The Results tab defaults to **2024–26 con DOM** and offers a per-period
+selector for **2021–23 sin DOM** and **2018–19** (research calculation; only
+metrics exist, no curve or trade list). The selector drives the equity/drawdown
+chart, monthly table and complete trade list; periods are never joined into one
+curve. The chart plots equity in percent with its own drawdown panel below,
+shades the longest stagnation and labels its days; dates omit `00:00 UTC`. The
+equity note takes each period's cost from its data/source (for Nautilus:
+`comisión 0,055 % por lado y funding incluidos`) rather than a shared constant. The
+warning box uses the whole 2024–26 period (221 Nautilus trades): total, ten best
+trades and all the others. File paths and the duplicated `stats.json` summary
+live in a closed **Detalle técnico** section; visible copy shows only the
+friendly source (`Fuente: Nautilus, DD/MM/YYYY`). **Todas las métricas** lists
+common statistics in Spanish with a one-line explanation each, including
+Sortino, total/compounded return, best/worst trade, average/median duration,
+longs/shorts with their profit factor, commissions, funding paid and positive
+months. The response stays under the 8 MB endpoint limit (about 1.0 MB with
+both trade lists).
 
 ### Live model score strip (T3)
 

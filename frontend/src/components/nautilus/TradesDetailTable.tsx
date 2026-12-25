@@ -234,6 +234,7 @@ export default function TradesDetailTable({
   showToolbar = true,
   showFooter = true,
   virtualized = true,
+  spreadWidth = false,
   totalCount = undefined,
   emptyMessage = 'Todavía no hay trades',
 }: any) {
@@ -242,7 +243,7 @@ export default function TradesDetailTable({
   const [reasonFilter, setReasonFilter] = useState('ALL')
   const parentRef = useRef(null)
   const cols = columns || COLUMNS
-  const grid = cols.map((c) => `${c.width}px`).join(' ')
+  const grid = cols.map((c) => (spreadWidth ? `minmax(${c.width}px, 1fr)` : `${c.width}px`)).join(' ')
   const minW = cols.reduce((a, c) => a + c.width, 0)
 
   // Collect unique exit reasons for filter
