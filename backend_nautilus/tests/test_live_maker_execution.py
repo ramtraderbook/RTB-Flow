@@ -824,7 +824,8 @@ def test_mainnet_maker_uses_existing_gates_in_order(tmp_path, monkeypatch, caplo
                         '--strategies-dir', str(tmp_path), '--session-id', 'mock-maker-gates',
                         '--real', '--confirm-mainnet', 'wrong' if stop_at == 'confirm' else 'fake-token'])
     for name in ('_load_dotenv', '_precheck_market_data_or_exit', '_reject_replay_only_depth_live',
-                 '_check_live_feed_coverage', '_check_mainnet_testnet_key_collision'):
+                 '_check_live_feed_coverage', '_check_mainnet_testnet_key_collision',
+                 '_check_latency_receipt', '_check_robustness_receipt'):
         monkeypatch.setattr(live, name, lambda *_a, **_kw: None)
     monkeypatch.setattr(live, '_resolve_session_paths', lambda *_: ('state', 'snapshot', 'tmp', 'stop'))
     monkeypatch.setattr(live, '_resolve_flatten_file', lambda *_: 'flatten')
@@ -914,7 +915,7 @@ def test_mainnet_maker_uses_existing_gates_in_order(tmp_path, monkeypatch, caplo
             'enable': ([], "MAINNET_EXEC_ENABLED is not 'true'"),
             'evidence': (['evidence'], 'evidence gate failed'),
             'confirm': (['evidence', 'confirm'], '--confirm-mainnet does not match'),
-            'reduce_only': (['evidence', 'confirm'], 'Maker execution requires reduce-only exits.'),
+            'reduce_only': (['evidence', 'confirm'], 'MAINNET_USE_REDUCE_ONLY=false is refused'),
             'dirty_venue': (['evidence', 'confirm', 'venue'], 'venue has 1 open order(s)'),
             'market_dirty_venue': (['evidence', 'confirm', 'venue'], 'venue has 1 open order(s)'),
         }[stop_at]

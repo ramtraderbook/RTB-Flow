@@ -731,7 +731,10 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_refusal_emitted: dict[str, set[str]] = {}
         self._last_trade_price: Optional[float] = None
         self._last_trade_ts_ns: int = 0
+        self._last_quote_price: Optional[float] = None
         self._last_quote_ts_ns: int = 0
+        self._last_book_price: Optional[float] = None
+        self._last_book_ts_ns: int = 0
         self._last_full_quote_ts_ns: int = 0
         self._last_snapshot_ts_ns: int = 0
         self._live_depth_session: Any = None
@@ -1190,7 +1193,10 @@ class YAMLSignalStrategy(Strategy):
         self._on_change_refusal_emitted = {}
         self._last_trade_price = None
         self._last_trade_ts_ns = 0
+        self._last_quote_price = None
         self._last_quote_ts_ns = 0
+        self._last_book_price = None
+        self._last_book_ts_ns = 0
         self._last_full_quote_ts_ns = 0
         self._last_snapshot_ts_ns = 0
         self._live_depth_unhealthy_reason = None
@@ -3264,6 +3270,26 @@ class YAMLSignalStrategy(Strategy):
         """
         if getattr(self, "_stopped", False):
             return
+        try:
+            _data_ts = int(getattr(data, "ts_event", 0) or 0)
+            _bid_book = getattr(data, "bid_prices", None)
+            _ask_book = getattr(data, "ask_prices", None)
+            _book_px = None
+            if isinstance(_bid_book, (list, tuple)) and isinstance(_ask_book, (list, tuple)) and _bid_book and _ask_book:
+                _b = float(_bid_book[0])
+                _a = float(_ask_book[0])
+                if math.isfinite(_b) and math.isfinite(_a) and _b > 0 and _a > 0:
+                    _book_px = (_b + _a) / 2.0
+            if _book_px is None:
+                _mark = getattr(data, "mark_price", None)
+                if _mark is not None:
+                    _m = float(_mark)
+                    if math.isfinite(_m) and _m > 0:
+                        _book_px = _m
+            if _book_px is not None and _data_ts > 0:
+                YAMLSignalStrategy._record_book_observation(self, _data_ts, _book_px)
+        except Exception:
+            pass
         cfg = self._evaluation_config()
         if not getattr(cfg, "is_on_change", False):
             return
@@ -3932,6 +3958,9 @@ class YAMLSignalStrategy(Strategy):
             # first bar is skipped, the synthetic-close helper falls back safely.
             self._last_bar_close_price = float(bar.close)
             self._last_bar_close_ms = float(now_ms)
+            YAMLSignalStrategy._record_book_observation(
+                self, int(bar.ts_event), float(price),
+            )
 
             seg_low, seg_high, seg_close = float(bar.low), float(bar.high), float(bar.close)
             entry_bar = getattr(self, "_legacy_limit_bar", None)
@@ -5127,6 +5156,16 @@ class YAMLSignalStrategy(Strategy):
         # quantized notional. None default → backtest/paper paths unchanged.
         gate = getattr(self._config, "execution_gate", None)
         if gate is not None:
+            existing_exposure, open_loss, gate_input_reason = self._native_gate_entry_inputs(
+                gate, price,
+            )
+            if gate_input_reason is not None:
+                gate.last_block_reason = gate_input_reason
+                _refusal_should_emit(self, sig.strategy_name, gate_input_reason)
+                self._current_position = None
+                self._pending_native_entry = None
+                self._open_native_position_id = None
+                return False
             notional = entry_notional
             if not gate.allow_entry(
                 symbol=INSTRUMENT_ID_STR,
@@ -5136,6 +5175,9 @@ class YAMLSignalStrategy(Strategy):
                     "leverage", 5,
                 )),
                 current_equity=self._native_current_equity,
+                existing_exposure_usdt=existing_exposure,
+                open_loss_usdt=open_loss,
+                exchange_ts_ns=self._native_gate_exchange_ts_ns(),
             ):
                 _refusal_should_emit(
                     self, sig.strategy_name,
@@ -5370,11 +5412,21 @@ class YAMLSignalStrategy(Strategy):
                 or type("_", (), {"leverage": 5})(),
                 "leverage", 5,
             ))
+            existing_exposure, open_loss, gate_input_reason = self._native_gate_entry_inputs(
+                gate, gate_price,
+            )
+            if gate_input_reason is not None:
+                gate.last_block_reason = gate_input_reason
+                _refuse(gate_input_reason)
+                return
             if not gate.allow_entry(
                 symbol=INSTRUMENT_ID_STR,
                 notional_usdt=notional,
                 leverage=leverage,
                 current_equity=self._native_current_equity,
+                existing_exposure_usdt=existing_exposure,
+                open_loss_usdt=open_loss,
+                exchange_ts_ns=self._native_gate_exchange_ts_ns(),
             ):
                 _refuse(getattr(gate, "last_block_reason", None) or "execution_gate")
                 return
@@ -5409,6 +5461,23 @@ class YAMLSignalStrategy(Strategy):
         now_ms = ts_event // 1_000_000
         live_mode = bool(getattr(self._config, "live_mode", False))
         intrabar_live = live_mode and self._is_intrabar_mode()
+        try:
+            _bid = float(tick.bid_price) if getattr(tick, "bid_price", None) is not None else None
+            _ask = float(tick.ask_price) if getattr(tick, "ask_price", None) is not None else None
+        except (TypeError, ValueError):
+            _bid = _ask = None
+        _quote_px = None
+        if _bid is not None and _ask is not None and math.isfinite(_bid) and math.isfinite(_ask) and _bid > 0 and _ask > 0:
+            _quote_px = (_bid + _ask) / 2.0
+        elif _bid is not None and math.isfinite(_bid) and _bid > 0:
+            _quote_px = _bid
+        elif _ask is not None and math.isfinite(_ask) and _ask > 0:
+            _quote_px = _ask
+        if _quote_px is not None:
+            prev_quote_ts = int(getattr(self, "_last_quote_ts_ns", 0) or 0)
+            if ts_event >= prev_quote_ts:
+                self._last_quote_price = _quote_px
+                self._last_quote_ts_ns = max(prev_quote_ts, ts_event)
         if intrabar_live:
             YAMLSignalStrategy._record_data_delay(self, "quote", ts_event)
             self._last_quote_ts_ns = max(
@@ -10778,6 +10847,7 @@ class YAMLSignalStrategy(Strategy):
         # go negative, which would cause _native_entry_quantity to return 0 or a
         # meaningless negative quantity and corrupt the sizing ledger.
         self._native_current_equity = max(self._native_current_equity, 0.0)
+        self._record_gate_realized_result(delta, position)
         self._native_peak_equity = max(self._native_peak_equity, self._native_current_equity)
         # F-2: the MTM peak also tracks realized highs (flat periods contribute their
         # realized equity as the running high-water mark for the intra-trade DD).
@@ -10826,12 +10896,319 @@ class YAMLSignalStrategy(Strategy):
             _gate = getattr(getattr(self, "_config", None), "execution_gate", None)
             if _gate is None:
                 return
-            _gate.check_daily_loss_and_maybe_trip(self._native_current_equity)
+            _gate.check_daily_loss_and_maybe_trip(
+                self._native_current_equity,
+                open_loss_usdt=self._native_open_loss_usdt(),
+                exchange_ts_ns=self._native_gate_exchange_ts_ns(),
+            )
         except Exception:
             logger.warning(
                 "[gate] post-close daily-loss check raised — "
                 "ignoring (fail-safe: never crash the strategy "
                 "event thread)",
+                exc_info=True,
+            )
+
+    def _native_gate_exchange_ts_ns(self) -> Optional[int]:
+        """Newest exchange timestamp known to the strategy (nanoseconds)."""
+        newest = 0
+        for attr in (
+            "_last_native_event_ts_ns", "_last_trade_ts_ns",
+            "_last_quote_ts_ns", "_last_snapshot_ts_ns", "_last_book_ts_ns",
+        ):
+            value = getattr(self, attr, None)
+            try:
+                iv = int(value or 0)
+            except (TypeError, ValueError):
+                continue
+            if iv > newest:
+                newest = iv
+        return newest if newest > 0 else None
+
+    @staticmethod
+    def _record_book_observation(strategy: Any, ts_ns: int, price: float) -> None:
+        try:
+            p = float(price)
+            t = int(ts_ns)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(p) and p > 0 and t > 0):
+            return
+        prev_ts = int(getattr(strategy, "_last_book_ts_ns", 0) or 0)
+        if t >= prev_ts:
+            strategy._last_book_price = p
+            strategy._last_book_ts_ns = max(prev_ts, t)
+
+    @staticmethod
+    def _native_valid_price(value: Any) -> Optional[float]:
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            return None
+        if math.isfinite(f) and f > 0:
+            return f
+        return None
+
+    def _native_gate_newest_price(self, fallback: Optional[float] = None) -> Optional[float]:
+        observations: list[tuple[int, int, float]] = []
+        trade_px = self._native_valid_price(getattr(self, "_last_trade_price", None))
+        if trade_px is not None:
+            ts = int(getattr(self, "_last_trade_ts_ns", 0) or 0)
+            if ts > 0:
+                observations.append((ts, 0, trade_px))
+        quote_px = self._native_valid_price(getattr(self, "_last_quote_price", None))
+        if quote_px is not None:
+            ts = int(getattr(self, "_last_quote_ts_ns", 0) or 0)
+            if ts > 0:
+                observations.append((ts, 1, quote_px))
+        book_px = self._native_valid_price(getattr(self, "_last_book_price", None))
+        if book_px is not None:
+            ts = int(getattr(self, "_last_book_ts_ns", 0) or 0)
+            if ts > 0:
+                observations.append((ts, 2, book_px))
+        if observations:
+            newest_ts = max(item[0] for item in observations)
+            tied = [item for item in observations if item[0] == newest_ts]
+            tied.sort(key=lambda item: item[1])
+            return tied[0][2]
+        candidate = self._native_valid_price(fallback)
+        if candidate is not None:
+            return candidate
+        return self._native_valid_price(self._get_current_price())
+
+    def _native_open_exposure_result(
+        self, price: Optional[float] = None, *, strict: bool = False,
+    ) -> tuple[Optional[float], Optional[str]]:
+        trade = getattr(self, "_native_open_trade", None)
+        if trade is not None and trade.get("status") not in (None, "OPEN"):
+            trade = None
+        if trade is not None:
+            qty = self._native_live_open_quantity(trade)
+            if qty is None:
+                qty = self._native_open_trade_quantity()
+            try:
+                qf = float(qty) if qty is not None else 0.0
+            except (TypeError, ValueError):
+                qf = 0.0
+            if not (math.isfinite(qf) and qf > 0):
+                return None, "unknown_open_exposure"
+            try:
+                entry = float(trade.get("entry_price") or 0.0)
+            except (TypeError, ValueError):
+                entry = 0.0
+            newest = self._native_gate_newest_price(price if price is not None else entry)
+            if newest is None:
+                newest = entry if (math.isfinite(entry) and entry > 0) else None
+            if newest is None or not (math.isfinite(float(newest)) and float(newest) > 0):
+                return None, "unknown_open_exposure"
+            notional = qf * float(newest)
+            if not (math.isfinite(notional) and notional > 0):
+                return None, "unknown_open_exposure"
+            return notional, None
+        pos = getattr(self, "_current_position", None)
+        if pos is not None:
+            try:
+                size = float(getattr(pos, "size_usdt", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                size = 0.0
+            if math.isfinite(size) and size > 0:
+                return size, None
+        return 0.0, None
+
+    def _native_open_exposure_usdt(self, price: Optional[float] = None) -> float:
+        """Open position notional at the newest price (0 when flat)."""
+        value, _reason = self._native_open_exposure_result(price, strict=False)
+        return float(value) if value is not None else 0.0
+
+    def _native_open_loss_result(
+        self, price: Optional[float] = None,
+    ) -> tuple[Optional[float], Optional[str]]:
+        trade = getattr(self, "_native_open_trade", None)
+        if trade is None or trade.get("status") not in (None, "OPEN"):
+            return 0.0, None
+        qty = self._native_live_open_quantity(trade)
+        if qty is None:
+            qty = self._native_open_trade_quantity()
+        try:
+            qf = float(qty) if qty is not None else 0.0
+        except (TypeError, ValueError):
+            qf = 0.0
+        if not (math.isfinite(qf) and qf > 0):
+            return None, "unknown_open_loss"
+        try:
+            entry = float(trade.get("entry_price") or 0.0)
+        except (TypeError, ValueError):
+            entry = 0.0
+        if not (math.isfinite(entry) and entry > 0):
+            return None, "unknown_open_loss"
+        direction = self._native_direction_from_side(trade.get("entry_side"))
+        if direction not in ("LONG", "SHORT"):
+            return None, "unknown_open_loss"
+        newest = self._native_gate_newest_price(price if price is not None else entry)
+        if newest is None or not (math.isfinite(float(newest)) and float(newest) > 0):
+            return None, "unknown_open_loss"
+        sign = 1.0 if direction == "LONG" else -1.0
+        unrealized = qf * (float(newest) - entry) * sign
+        if not math.isfinite(unrealized):
+            return None, "unknown_open_loss"
+        return max(0.0, -unrealized), None
+
+    def _native_open_loss_usdt(self, price: Optional[float] = None) -> float:
+        """Open loss of the current position at the newest price (>= 0)."""
+        value, _reason = self._native_open_loss_result(price)
+        return float(value) if value is not None else 0.0
+
+    @staticmethod
+    def _gate_is_armed_venue(gate: Any) -> bool:
+        return bool(
+            gate is not None
+            and getattr(gate, "enabled", False)
+            and not getattr(gate, "dry_run", True)
+            and getattr(gate, "daily_loss_ledger", None) is not None
+        )
+
+    def _native_gate_entry_inputs(
+        self, gate: Any, price: Optional[float],
+    ) -> tuple[float, float, Optional[str]]:
+        armed = self._gate_is_armed_venue(gate)
+        exposure, exposure_reason = self._native_gate_existing_exposure_result(
+            price, strict=armed,
+        )
+        open_loss, loss_reason = self._native_open_loss_result(price)
+        if armed:
+            if exposure_reason is not None:
+                return 0.0, 0.0, exposure_reason
+            if loss_reason is not None:
+                return 0.0, 0.0, loss_reason
+        return (
+            float(exposure) if exposure is not None else 0.0,
+            float(open_loss) if open_loss is not None else 0.0,
+            None,
+        )
+
+    def _native_gate_existing_exposure_result(
+        self, price: Optional[float] = None, *, strict: bool = False,
+    ) -> tuple[Optional[float], Optional[str]]:
+        total, open_reason = self._native_open_exposure_result(price, strict=strict)
+        if open_reason is not None:
+            if strict:
+                return None, open_reason
+            total = 0.0
+        else:
+            total = float(total or 0.0)
+        newest = self._native_gate_newest_price(price)
+        seen_ids: set = set()
+
+        def _add(qty_value, price_value, cid=None) -> None:
+            nonlocal total
+            if cid is not None:
+                text = str(cid)
+                if text in seen_ids:
+                    return
+                seen_ids.add(text)
+            try:
+                q = float(qty_value)
+            except (TypeError, ValueError):
+                return
+            px = price_value if price_value is not None else newest
+            try:
+                p = float(px) if px is not None else 0.0
+            except (TypeError, ValueError):
+                p = 0.0
+            if not (math.isfinite(q) and q > 0 and math.isfinite(p) and p > 0):
+                return
+            notional = q * p
+            if math.isfinite(notional) and notional > 0:
+                total += notional
+
+        # Venue-cache working orders (non-reduce-only entries only).
+        cache = getattr(self, "cache", None)
+        instrument_id = getattr(self, "_instrument_id", None)
+        if cache is not None and instrument_id is not None:
+            try:
+                open_orders = list(cache.orders_open(instrument_id=instrument_id))
+            except Exception:
+                if strict:
+                    return None, "unknown_open_exposure"
+                open_orders = []
+            for order in open_orders:
+                if getattr(order, "is_reduce_only", False):
+                    continue
+                try:
+                    if getattr(order, "is_closed", False):
+                        continue
+                except Exception:
+                    pass
+                leaves = getattr(order, "leaves_qty", None)
+                if leaves is None:
+                    leaves = getattr(order, "quantity", None)
+                _add(
+                    leaves,
+                    getattr(order, "price", None),
+                    getattr(order, "client_order_id", None),
+                )
+
+        # Strategy-local working LIMIT entry.
+        limit_entry = getattr(self, "_limit_entry", None)
+        if limit_entry is not None:
+            order = getattr(limit_entry, "order", None)
+            if order is not None:
+                try:
+                    if not getattr(order, "is_closed", False):
+                        leaves = getattr(order, "leaves_qty", None)
+                        if leaves is None:
+                            leaves = getattr(order, "quantity", None)
+                        _add(
+                            leaves,
+                            getattr(order, "price", None),
+                            getattr(order, "client_order_id", None),
+                        )
+                except Exception:
+                    if strict:
+                        return None, "unknown_open_exposure"
+
+        # Deferred entry intent (still working locally, not yet at the venue).
+        deferred = getattr(self, "_deferred_native_entry", None)
+        if isinstance(deferred, dict):
+            _add(
+                deferred.get("qty"),
+                deferred.get("limit_price", newest),
+                None,
+            )
+
+        # Submitted entry order metadata with a venue/client id (deduped above).
+        pending = getattr(self, "_pending_native_entry", None)
+        if isinstance(pending, dict) and pending.get("client_order_id") is not None:
+            _add(
+                pending.get("intended_quantity"),
+                pending.get("limit_price", pending.get("intended_price", newest)),
+                pending.get("client_order_id"),
+            )
+        return total, None
+
+    def _native_gate_existing_exposure_usdt(self, price: Optional[float] = None) -> float:
+        """Open exposure + working entry orders (excludes the new order)."""
+        value, _reason = self._native_gate_existing_exposure_result(price, strict=False)
+        return float(value) if value is not None else 0.0
+
+    def _record_gate_realized_result(self, delta: float, position: dict) -> None:
+        """Persist a realized result (fees/funding included) into the gate ledger."""
+        gate = getattr(getattr(self, "_config", None), "execution_gate", None)
+        if gate is None or not hasattr(gate, "record_realized_result"):
+            return
+        try:
+            if not math.isfinite(float(delta)) or float(delta) == 0.0:
+                return
+        except (TypeError, ValueError):
+            return
+        try:
+            ts = position.get("ts_event") if isinstance(position, dict) else None
+            if ts is None:
+                ts = self._native_gate_exchange_ts_ns()
+            gate.record_realized_result(float(delta), ts)
+        except Exception:
+            logger.critical(
+                "[gate] could not persist realized result into the daily-loss ledger",
                 exc_info=True,
             )
 

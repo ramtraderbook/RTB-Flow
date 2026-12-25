@@ -1,0 +1,503 @@
+"""Persistent UTC-day daily-loss ledger for real live execution lanes.
+
+S4 (real-operation backend): the daily loss budget belongs to the whole UTC
+day and to the whole lane account, not to one process run or one session id.
+It sums realized results (already net of fees and booked funding in the
+strategy ledger) and the open loss of the current position at the newest
+price.
+
+Design choices:
+  - One ledger file per (lane, account).  ``lane`` is ``testnet`` or
+    ``mainnet`` (never shared); ``account`` identifies the venue account.
+  - Days are keyed by the UTC day of the EXCHANGE timestamp of the event that
+    realized the result, never by wall-clock.
+  - All writes are atomic (same-directory temp file + fsync + os.replace).
+  - Opening a ledger takes an exclusive, non-blocking process lock.  Two
+    armed sessions for the same lane+account at the same time therefore do
+    NOT share a running budget: the second one is refused at arm time.  This
+    is the simpler of the two allowed behaviours (share or refuse) and also
+    makes "locked by another live process" refuse to arm deterministic.
+  - A missing ledger is a clean zero.  An unreadable/corrupt file, a ledger
+    whose day or update timestamp is in the future, and a lock held by
+    another live process all raise ``DailyLossLedgerError`` so the runner
+    refuses to arm.
+  - Updates happen only when a realized result is booked (a trade close /
+    partial close), never on the 0.5 s decision loop: ``used_loss`` is an
+    in-memory constant-time computation with no disk access.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+SCHEMA_VERSION = 1
+FUTURE_SKEW_S = 300.0
+
+
+class DailyLossLedgerError(RuntimeError):
+    """Base error: the runner must refuse to arm when this is raised."""
+
+
+class DailyLossLedgerUnreadable(DailyLossLedgerError):
+    """The ledger file exists but cannot be parsed/validated."""
+
+
+class DailyLossLedgerFuture(DailyLossLedgerError):
+    """The ledger contains a day or timestamp from the future."""
+
+
+class DailyLossLedgerLocked(DailyLossLedgerError):
+    """Another live process (or session) already owns this lane+account."""
+
+
+# In-process guard: OS advisory locks on some platforms are per-process, so a
+# second handle opened in the SAME process could otherwise appear free.
+_HELD_PATHS: set[str] = set()
+_HELD_PATHS_LOCK = threading.Lock()
+
+_VALID_LANES = frozenset({"testnet", "mainnet"})
+
+
+def utc_day_for_ts_ns(exchange_ts_ns: Optional[int], *, now_fn: Callable[[], float] = time.time) -> str:
+    """UTC YYYY-MM-DD for an exchange timestamp in nanoseconds.
+
+    Falls back to the current UTC day only when no exchange timestamp is
+    available (e.g. startup/snapshot before the first trade).
+    """
+    if exchange_ts_ns is not None:
+        try:
+            ts = float(exchange_ts_ns)
+            if math.isfinite(ts) and ts > 0:
+                # Normalize the supported epoch scales: ns (~1e18), ms (~1e12),
+                # seconds (~1e9). Nautilus exchange events use nanoseconds.
+                if ts > 1e17:
+                    seconds = ts / 1_000_000_000.0
+                elif ts > 1e11:
+                    seconds = ts / 1_000.0
+                else:
+                    seconds = ts
+                return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, OSError, OverflowError):
+            pass
+    return datetime.fromtimestamp(float(now_fn()), tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def default_ledger_path(root: str | Path, lane: str, account: str) -> Path:
+    """Deterministic ledger path for a (lane, account) pair."""
+    def _safe(value: str) -> str:
+        text = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in str(value))
+        return text.strip("._") or "_"
+
+    return Path(root) / f"{_safe(lane)}__{_safe(account)}.json"
+
+
+class _ExclusiveFileLock:
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._fd: Optional[int] = None
+        self._key = os.path.realpath(str(path))
+
+    def acquire(self) -> None:
+        with _HELD_PATHS_LOCK:
+            if self._key in _HELD_PATHS:
+                raise DailyLossLedgerLocked(
+                    f"daily-loss ledger is already locked by another live session: {self._path}"
+                )
+            _HELD_PATHS.add(self._key)
+        try:
+            os.makedirs(self._path.parent, exist_ok=True)
+            fd = os.open(str(self._path), os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            with _HELD_PATHS_LOCK:
+                _HELD_PATHS.discard(self._key)
+            raise DailyLossLedgerLocked(
+                f"daily-loss ledger lock could not be opened: {self._path} ({exc})"
+            ) from exc
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+                    os.fsync(fd)
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            try:
+                os.close(fd)
+            finally:
+                with _HELD_PATHS_LOCK:
+                    _HELD_PATHS.discard(self._key)
+            raise DailyLossLedgerLocked(
+                f"daily-loss ledger is locked by another live process: {self._path}"
+            ) from exc
+        self._fd = fd
+
+    def release(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                import fcntl
+
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.close(fd)
+            finally:
+                with _HELD_PATHS_LOCK:
+                    _HELD_PATHS.discard(self._key)
+
+
+class DailyLossLedger:
+    """In-memory view + atomic persistence of one lane/account daily ledger."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        lane: str,
+        account: str,
+        now_fn: Callable[[], float] = time.time,
+        max_future_skew_s: float = FUTURE_SKEW_S,
+    ) -> None:
+        if lane not in _VALID_LANES:
+            raise ValueError(f"unsupported daily-loss lane: {lane!r}")
+        self.path = Path(path)
+        self.lane = str(lane)
+        self.account = str(account)
+        self._now_fn = now_fn
+        self._max_future_skew_s = float(max_future_skew_s)
+        self._days: dict[str, float] = {}
+        self._declared: dict[str, float] = {}
+        self._tripped_days: set[str] = set()
+        self._unresolved_result_day: Optional[str] = None
+        self._lock = _ExclusiveFileLock(self.path.with_suffix(self.path.suffix + ".lock"))
+        self._closed = False
+        self._lock.acquire()
+        try:
+            self._load()
+        except Exception:
+            self._lock.release()
+            self._closed = True
+            raise
+
+    # ── context manager / lifecycle ──────────────────────────────────────────
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._lock.release()
+
+    def __enter__(self) -> "DailyLossLedger":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    # ── load / persist ───────────────────────────────────────────────────────
+    def _load(self) -> None:
+        if not self.path.exists():
+            self._days = {}
+            self._declared = {}
+            self._tripped_days = set()
+            self._unresolved_result_day = None
+            return
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise DailyLossLedgerUnreadable(
+                f"daily-loss ledger could not be read/parsed: {self.path} ({exc})"
+            ) from exc
+        if not isinstance(data, dict):
+            raise DailyLossLedgerUnreadable("daily-loss ledger is not a JSON object")
+        if data.get("schema") != SCHEMA_VERSION:
+            raise DailyLossLedgerUnreadable(
+                f"daily-loss ledger schema mismatch: {data.get('schema')!r}"
+            )
+        if data.get("lane") != self.lane or data.get("account") != self.account:
+            raise DailyLossLedgerUnreadable(
+                "daily-loss ledger lane/account mismatch "
+                f"(file={data.get('lane')!r}/{data.get('account')!r}, "
+                f"expected={self.lane!r}/{self.account!r})"
+            )
+        now_ts = float(self._now_fn())
+        today = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        updated_ts = data.get("updated_at_ts")
+        if updated_ts is not None:
+            if (
+                isinstance(updated_ts, bool)
+                or not isinstance(updated_ts, (int, float))
+                or not math.isfinite(float(updated_ts))
+            ):
+                raise DailyLossLedgerUnreadable("daily-loss ledger updated_at_ts is not numeric")
+            if float(updated_ts) > now_ts + self._max_future_skew_s:
+                raise DailyLossLedgerFuture(
+                    f"daily-loss ledger update timestamp is in the future: {self.path}"
+                )
+        days = data.get("days")
+        if not isinstance(days, dict):
+            raise DailyLossLedgerUnreadable("daily-loss ledger 'days' is missing/not an object")
+        parsed: dict[str, float] = {}
+        declared: dict[str, float] = {}
+        for day, entry in days.items():
+            if not isinstance(day, str):
+                raise DailyLossLedgerUnreadable("daily-loss ledger day key is not a string")
+            try:
+                datetime.strptime(day, "%Y-%m-%d")
+            except ValueError as exc:
+                raise DailyLossLedgerUnreadable(
+                    f"daily-loss ledger has invalid UTC day key: {day!r}"
+                ) from exc
+            if day > today:
+                raise DailyLossLedgerFuture(
+                    f"daily-loss ledger contains a future UTC day ({day}): {self.path}"
+                )
+            if not isinstance(entry, dict):
+                raise DailyLossLedgerUnreadable(f"daily-loss ledger day {day} is not an object")
+            value = entry.get("realized_pnl_usdt", 0.0)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise DailyLossLedgerUnreadable(
+                    f"daily-loss ledger realized_pnl_usdt for {day} is not finite numeric"
+                )
+            parsed[day] = float(value)
+            declared_raw = entry.get("declared_pnl_usdt", 0.0)
+            if (
+                isinstance(declared_raw, bool)
+                or not isinstance(declared_raw, (int, float))
+                or not math.isfinite(float(declared_raw))
+            ):
+                raise DailyLossLedgerUnreadable(
+                    f"daily-loss ledger declared_pnl_usdt for {day} is not finite numeric"
+                )
+            # A declared result may only lower or keep the remaining budget.
+            declared[day] = min(0.0, float(declared_raw))
+        tripped_raw = data.get("tripped_days", [])
+        if not isinstance(tripped_raw, list):
+            raise DailyLossLedgerUnreadable("daily-loss ledger 'tripped_days' is not a list")
+        tripped: set[str] = set()
+        for day in tripped_raw:
+            if not isinstance(day, str):
+                raise DailyLossLedgerUnreadable("daily-loss ledger tripped day is not a string")
+            try:
+                datetime.strptime(day, "%Y-%m-%d")
+            except ValueError as exc:
+                raise DailyLossLedgerUnreadable(
+                    f"daily-loss ledger has invalid tripped UTC day: {day!r}"
+                ) from exc
+            if day > today:
+                raise DailyLossLedgerFuture(
+                    f"daily-loss ledger contains a future tripped day ({day}): {self.path}"
+                )
+            tripped.add(day)
+        unresolved_raw = data.get("unresolved_result_day")
+        if unresolved_raw is not None:
+            if not isinstance(unresolved_raw, str):
+                raise DailyLossLedgerUnreadable(
+                    "daily-loss ledger unresolved_result_day is not a string"
+                )
+            try:
+                datetime.strptime(unresolved_raw, "%Y-%m-%d")
+            except ValueError as exc:
+                raise DailyLossLedgerUnreadable(
+                    f"daily-loss ledger has invalid unresolved_result_day: {unresolved_raw!r}"
+                ) from exc
+            if unresolved_raw > today:
+                raise DailyLossLedgerFuture(
+                    f"daily-loss ledger unresolved_result_day is in the future: {self.path}"
+                )
+        self._days = parsed
+        self._declared = declared
+        self._tripped_days = tripped
+        self._unresolved_result_day = unresolved_raw
+
+    def _persist(self) -> None:
+        all_days = sorted(set(self._days) | set(self._declared))
+        payload = {
+            "schema": SCHEMA_VERSION,
+            "lane": self.lane,
+            "account": self.account,
+            "days": {
+                day: {
+                    "realized_pnl_usdt": round(float(self._days.get(day, 0.0)), 8),
+                    "declared_pnl_usdt": round(float(self._declared.get(day, 0.0)), 8),
+                }
+                for day in all_days
+            },
+            "tripped_days": sorted(self._tripped_days),
+            "unresolved_result_day": self._unresolved_result_day,
+            "updated_at_ts": float(self._now_fn()),
+        }
+        target = os.path.realpath(str(self.path))
+        directory = os.path.dirname(target)
+        os.makedirs(directory, exist_ok=True)
+        tmp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                delete=False,
+                dir=directory,
+                prefix=f".{os.path.basename(target)}.",
+                suffix=".tmp",
+            ) as fh:
+                tmp_path = fh.name
+                json.dump(payload, fh, indent=2, allow_nan=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+
+    # ── runtime API ──────────────────────────────────────────────────────────
+    def utc_day_for_ts(self, exchange_ts_ns: Optional[int]) -> str:
+        return utc_day_for_ts_ns(exchange_ts_ns, now_fn=self._now_fn)
+
+    def realized_for_day(self, day: str) -> float:
+        return float(self._days.get(day, 0.0))
+
+    def record_realized(self, pnl_usdt: float, exchange_ts_ns: Optional[int]) -> None:
+        """Book one realized result (already net of fees/funding) to its UTC day."""
+        if isinstance(pnl_usdt, bool):
+            raise ValueError("realized pnl must be numeric")
+        value = float(pnl_usdt)
+        if not math.isfinite(value):
+            raise ValueError("realized pnl must be finite")
+        day = self.utc_day_for_ts(exchange_ts_ns)
+        if day > self.utc_day_for_ts(None):
+            # Exchange timestamp ahead of the local clock day: keep it on the
+            # exchange day (the spec says exchange UTC day), but a future-day
+            # file will be refused at the next arm as a safety signal.
+            pass
+        self._days[day] = self._days.get(day, 0.0) + value
+        self._persist()
+
+    def used_loss(self, day: str, open_loss_usdt: float = 0.0) -> float:
+        """Used daily loss for ``day``: realized net result + open loss.
+
+        Profitable realized results offset losses; an open position only adds
+        its loss (open profit is never counted as extra budget). Constant cost,
+        no disk access.
+        """
+        try:
+            open_loss = float(open_loss_usdt)
+        except (TypeError, ValueError):
+            open_loss = float("nan")
+        if not math.isfinite(open_loss) or open_loss < 0.0:
+            # Fail closed: an invalid open-loss input is treated as a breach
+            # by the gate's caller (returns a huge number rather than 0).
+            return float("inf")
+        realized = float(self._days.get(day, 0.0))
+        declared = min(0.0, float(self._declared.get(day, 0.0)))
+        signed = realized + declared - open_loss
+        return max(0.0, -signed)
+
+    def remaining(self, day: str, max_loss_usdt: float, open_loss_usdt: float = 0.0) -> float:
+        try:
+            cap = float(max_loss_usdt)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(cap) or cap < 0.0:
+            return 0.0
+        used = self.used_loss(day, open_loss_usdt)
+        if not math.isfinite(used):
+            return 0.0
+        return max(0.0, cap - used)
+
+    # ── operator declarations / kill-switch day state ───────────────────────
+    def declare_result(
+        self, pnl_usdt: float, exchange_ts_ns: Optional[int] = None,
+    ) -> float:
+        """Record an operator-declared realized result for the UTC day.
+
+        The declaration is clamped to <= 0: it can only lower or keep the
+        remaining budget, never increase it. Returns the effective value.
+        """
+        if isinstance(pnl_usdt, bool):
+            raise ValueError("declared pnl must be numeric")
+        value = float(pnl_usdt)
+        if not math.isfinite(value):
+            raise ValueError("declared pnl must be finite")
+        effective = min(0.0, value)
+        day = self.utc_day_for_ts(exchange_ts_ns)
+        self._declared[day] = self._declared.get(day, 0.0) + effective
+        self._persist()
+        return effective
+
+    def declared_for_day(self, day: str) -> float:
+        return min(0.0, float(self._declared.get(day, 0.0)))
+
+    def mark_tripped(self, exchange_ts_ns: Optional[int] = None) -> str:
+        """Record the UTC day in which the kill switch tripped."""
+        day = self.utc_day_for_ts(exchange_ts_ns)
+        self._tripped_days.add(day)
+        self._persist()
+        return day
+
+    def tripped_on(self, day: str) -> bool:
+        return day in self._tripped_days
+
+    def mark_unresolved_result(self, day: Optional[str] = None) -> str:
+        """Record a UTC day refused for an unknown result of a vanished position."""
+        resolved = day or self.utc_day_for_ts(None)
+        try:
+            datetime.strptime(resolved, "%Y-%m-%d")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid UTC day: {resolved!r}") from exc
+        self._unresolved_result_day = resolved
+        self._persist()
+        return resolved
+
+    @property
+    def unresolved_result_day(self) -> Optional[str]:
+        return self._unresolved_result_day
+
+    def snapshot(self) -> dict:
+        all_days = sorted(set(self._days) | set(self._declared))
+        return {
+            "schema": SCHEMA_VERSION,
+            "lane": self.lane,
+            "account": self.account,
+            "days": {
+                day: {
+                    "realized_pnl_usdt": float(self._days.get(day, 0.0)),
+                    "declared_pnl_usdt": self.declared_for_day(day),
+                }
+                for day in all_days
+            },
+            "tripped_days": sorted(self._tripped_days),
+            "unresolved_result_day": self._unresolved_result_day,
+        }

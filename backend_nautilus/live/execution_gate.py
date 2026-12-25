@@ -27,7 +27,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import FrozenSet, Optional
+from typing import Any, FrozenSet, Optional
 
 _log = logging.getLogger("live.execution_gate")
 
@@ -105,7 +105,12 @@ class ExecutionGate:
     allowed_symbols: FrozenSet[str] = field(default_factory=lambda: _DEFAULT_ALLOWED_SYMBOLS)
     max_leverage: int = 5
     session_start_equity: float = 0.0
+    # S4: optional persistent UTC-day lane/account loss ledger. None keeps
+    # the legacy per-session behaviour (paper/backtest and unit tests).
+    daily_loss_ledger: Optional[Any] = field(default=None, repr=False, compare=False)
     _tripped: bool = field(default=False, repr=False)
+    _tripped_utc_day: Optional[str] = field(default=None, repr=False, compare=False)
+    _ledger_persistence_failed: bool = field(default=False, repr=False, compare=False)
     last_block_reason: Optional[str] = field(default=None, repr=False, compare=False)
 
     def allow_entry(
@@ -115,6 +120,10 @@ class ExecutionGate:
         notional_usdt: float,
         leverage: int,
         current_equity: float,
+        existing_exposure_usdt: float = 0.0,
+        open_loss_usdt: float = 0.0,
+        exchange_ts_ns: Optional[int] = None,
+        reduce_only: bool = False,
     ) -> bool:
         """Evaluate whether an entry order may be submitted.
 
@@ -124,14 +133,33 @@ class ExecutionGate:
           3. non-finite money input → block "non_finite_input" (fail-closed)
           3b. non-positive notional/leverage → block "non_positive_input" (fail-closed)
           4. kill-switch check     → latch + block "kill_switch_triggered"
+             (legacy per-session loss AND, when configured, the persisted
+             UTC-day lane/account realized result + open loss)
           5. symbol not in whitelist → block "symbol_not_allowed"
           6. leverage > max        → block "leverage_exceeded"
-          7. notional > max        → block "over_position_cap"
+          7. open exposure + working entries + new order > max
+             → block "over_position_cap"
           8. dry_run               → log intent + return False
           9. else                  → True (allow)
+
+        ``reduce_only=True`` orders are exits/protection, not new entries: they
+        are never blocked by the daily-loss limit or the position cap (they are
+        routed through the same exit policy as ``allow_exit``).
         """
         self.last_block_reason = None
-        # 1. Not enabled
+        if reduce_only:
+            return self.allow_exit(symbol=symbol)
+        # 1. Already tripped (from a previous call) — sticky for the session;
+        # reported before the generic disabled reason so the operator sees the
+        # real cause of the latch.
+        if self._tripped:
+            self.last_block_reason = "kill_switch_triggered"
+            _log.warning(
+                "[gate] Entry blocked — reason=kill_switch_triggered symbol=%s",
+                symbol,
+            )
+            return False
+        # 2. Not enabled
         if not self.enabled:
             self.last_block_reason = "disabled"
             _log.warning(
@@ -140,11 +168,12 @@ class ExecutionGate:
             )
             return False
 
-        # 2. Already tripped (from a previous call)
-        if self._tripped:
-            self.last_block_reason = "kill_switch_triggered"
+        # 2b. S4 persistence fault latch: a ledger that could not persist a
+        # realized result stops new entries for the session (exits stay open).
+        if self._ledger_persistence_failed:
+            self.last_block_reason = "daily_loss_ledger_write_failed"
             _log.warning(
-                "[gate] Entry blocked — reason=kill_switch_triggered symbol=%s",
+                "[gate] Entry blocked — reason=daily_loss_ledger_write_failed symbol=%s",
                 symbol,
             )
             return False
@@ -163,6 +192,8 @@ class ExecutionGate:
             and math.isfinite(self.max_daily_loss_usdt)
             and math.isfinite(self.max_position_usdt)
             and math.isfinite(self.max_leverage)
+            and math.isfinite(existing_exposure_usdt)
+            and math.isfinite(open_loss_usdt)
         ):
             self.last_block_reason = "non_finite_input"
             _log.warning(
@@ -178,7 +209,10 @@ class ExecutionGate:
         # order size or a non-positive leverage is never a legitimate risk
         # input — reject it outright, fail-closed, mirroring the finiteness
         # guard's style. Never log the actual values here either.
-        if notional_usdt <= 0 or leverage <= 0:
+        if (
+            notional_usdt <= 0 or leverage <= 0
+            or existing_exposure_usdt < 0 or open_loss_usdt < 0
+        ):
             self.last_block_reason = "non_positive_input"
             _log.warning(
                 "[gate] Entry blocked — reason=non_positive_input symbol=%s",
@@ -191,6 +225,7 @@ class ExecutionGate:
         if session_loss >= self.max_daily_loss_usdt:
             self.enabled = False
             self._tripped = True
+            self._mark_kill_switch_trip(exchange_ts_ns)
             self.last_block_reason = "kill_switch_triggered"
             _log.warning(
                 "[gate] Kill switch TRIPPED — reason=kill_switch_triggered "
@@ -198,6 +233,19 @@ class ExecutionGate:
                 session_loss, self.max_daily_loss_usdt, symbol,
             )
             return False
+        if self.daily_loss_ledger is not None:
+            ledger_loss = self._ledger_daily_loss(open_loss_usdt, exchange_ts_ns)
+            if ledger_loss >= self.max_daily_loss_usdt:
+                self.enabled = False
+                self._tripped = True
+                self._mark_kill_switch_trip(exchange_ts_ns)
+                self.last_block_reason = "kill_switch_triggered"
+                _log.warning(
+                    "[gate] Kill switch TRIPPED — reason=kill_switch_triggered "
+                    "daily_loss=%.2f max_daily_loss_usdt=%.2f symbol=%s (persisted UTC-day ledger)",
+                    ledger_loss, self.max_daily_loss_usdt, symbol,
+                )
+                return False
 
         # 5. Symbol whitelist
         if symbol not in self.allowed_symbols:
@@ -219,13 +267,15 @@ class ExecutionGate:
             )
             return False
 
-        # 7. Position cap
-        if notional_usdt > self.max_position_usdt:
+        # 7. Position cap: open exposure + working entries + new order
+        total_exposure = existing_exposure_usdt + notional_usdt
+        if total_exposure > self.max_position_usdt:
             self.last_block_reason = "over_position_cap"
             _log.warning(
                 "[gate] Entry blocked — reason=over_position_cap "
-                "notional=%.2f max=%.2f symbol=%s",
-                notional_usdt, self.max_position_usdt, symbol,
+                "existing_exposure=%.2f notional=%.2f total=%.2f max=%.2f symbol=%s",
+                existing_exposure_usdt, notional_usdt, total_exposure,
+                self.max_position_usdt, symbol,
             )
             return False
 
@@ -242,7 +292,29 @@ class ExecutionGate:
         # 9. All checks passed — allow
         return True
 
-    def check_daily_loss_and_maybe_trip(self, current_equity: float) -> bool:
+    def _ledger_daily_loss(
+        self, open_loss_usdt: float, exchange_ts_ns: Optional[int],
+    ) -> float:
+        ledger = self.daily_loss_ledger
+        if ledger is None:
+            return 0.0
+        try:
+            day = ledger.utc_day_for_ts(exchange_ts_ns)
+            used = float(ledger.used_loss(day, open_loss_usdt))
+            if not math.isfinite(used):
+                return float("inf")
+            return used
+        except Exception:
+            # Any ledger problem at decision time is fail-closed.
+            return float("inf")
+
+    def check_daily_loss_and_maybe_trip(
+        self,
+        current_equity: float,
+        *,
+        open_loss_usdt: float = 0.0,
+        exchange_ts_ns: Optional[int] = None,
+    ) -> bool:
         """Evaluate the daily-loss kill-switch OUTSIDE the entry path (G6-a).
 
         `allow_entry`'s step-4 check only fires when a NEW entry is
@@ -306,6 +378,7 @@ class ExecutionGate:
         if session_loss >= self.max_daily_loss_usdt:
             self.enabled = False
             self._tripped = True
+            self._mark_kill_switch_trip(exchange_ts_ns)
             _log.warning(
                 "[gate] Kill switch TRIPPED (post-close) — "
                 "reason=kill_switch_triggered session_loss=%.2f "
@@ -313,7 +386,124 @@ class ExecutionGate:
                 session_loss, self.max_daily_loss_usdt,
             )
             return True
+        if self.daily_loss_ledger is not None:
+            ledger_loss = self._ledger_daily_loss(open_loss_usdt, exchange_ts_ns)
+            if ledger_loss >= self.max_daily_loss_usdt:
+                self.enabled = False
+                self._tripped = True
+                self._mark_kill_switch_trip(exchange_ts_ns)
+                _log.warning(
+                    "[gate] Kill switch TRIPPED (post-close) — "
+                    "reason=kill_switch_triggered daily_loss=%.2f "
+                    "max_daily_loss_usdt=%.2f (persisted UTC-day ledger)",
+                    ledger_loss, self.max_daily_loss_usdt,
+                )
+                return True
         return False
+
+    def _mark_kill_switch_trip(self, exchange_ts_ns: Optional[int]) -> None:
+        """Record the UTC day of the trip and persist it in the ledger."""
+        from backend_nautilus.live.daily_loss_ledger import utc_day_for_ts_ns
+
+        ledger = self.daily_loss_ledger
+        if ledger is not None:
+            try:
+                self._tripped_utc_day = ledger.utc_day_for_ts(exchange_ts_ns)
+            except Exception:
+                self._tripped_utc_day = utc_day_for_ts_ns(exchange_ts_ns)
+            try:
+                ledger.mark_tripped(exchange_ts_ns)
+            except Exception:
+                self._ledger_persistence_failed = True
+                _log.critical(
+                    "[gate] could not persist kill-switch tripped day into the "
+                    "daily-loss ledger — entries latched closed",
+                    exc_info=True,
+                )
+        else:
+            self._tripped_utc_day = utc_day_for_ts_ns(exchange_ts_ns)
+
+    @property
+    def kill_switch_tripped_day(self) -> Optional[str]:
+        return self._tripped_utc_day
+
+    def record_realized_result(
+        self, pnl_usdt: float, exchange_ts_ns: Optional[int],
+    ) -> None:
+        """Persist one realized result (net of fees/funding) into the ledger.
+
+        A persist failure latches new entries closed for the session; the
+        in-memory value is retained so the next successful write includes it.
+        """
+        ledger = self.daily_loss_ledger
+        if ledger is None:
+            return
+        try:
+            ledger.record_realized(pnl_usdt, exchange_ts_ns)
+        except Exception:
+            self._ledger_persistence_failed = True
+            _log.critical(
+                "[gate] could not persist realized result into the daily-loss "
+                "ledger — entries latched closed for this session (exits/stops "
+                "continue); the result stays in memory for the next write",
+                exc_info=True,
+            )
+
+    def daily_loss_status(
+        self,
+        *,
+        open_loss_usdt: float = 0.0,
+        exchange_ts_ns: Optional[int] = None,
+        current_equity: Optional[float] = None,
+    ) -> dict:
+        """Read-only status for the snapshot: UTC day, used/remaining loss."""
+        from backend_nautilus.live.daily_loss_ledger import utc_day_for_ts_ns
+
+        ledger = self.daily_loss_ledger
+        if ledger is not None:
+            try:
+                day = ledger.utc_day_for_ts(exchange_ts_ns)
+                used = float(ledger.used_loss(day, open_loss_usdt))
+                if not math.isfinite(used):
+                    used = None
+                    remaining = 0.0
+                else:
+                    remaining = float(ledger.remaining(day, self.max_daily_loss_usdt, open_loss_usdt))
+            except Exception:
+                day = utc_day_for_ts_ns(exchange_ts_ns)
+                used = None
+                remaining = 0.0
+        else:
+            day = utc_day_for_ts_ns(exchange_ts_ns)
+            eq = current_equity if current_equity is not None else self.session_start_equity
+            try:
+                if (
+                    math.isfinite(float(eq))
+                    and math.isfinite(float(self.session_start_equity))
+                    and math.isfinite(float(self.max_daily_loss_usdt))
+                ):
+                    used = max(0.0, float(self.session_start_equity) - float(eq))
+                    remaining = max(0.0, float(self.max_daily_loss_usdt) - used)
+                else:
+                    used = None
+                    remaining = 0.0
+            except (TypeError, ValueError):
+                used = None
+                remaining = 0.0
+        declared = 0.0
+        if ledger is not None:
+            try:
+                declared = float(ledger.declared_for_day(day))
+            except Exception:
+                declared = 0.0
+        return {
+            "utc_day": day,
+            "daily_loss_used_usdt": used,
+            "daily_loss_remaining_usdt": remaining,
+            "daily_loss_declared_usdt": declared,
+            "daily_loss_ledger_write_failed": bool(self._ledger_persistence_failed),
+            "kill_switch_tripped_day": self._tripped_utc_day,
+        }
 
     def reanchor_session_start_equity(self, venue_equity: Optional[float]) -> None:
         """Fail-safe re-anchor of the kill-switch baseline to a REAL venue
@@ -485,6 +675,11 @@ def validate_mainnet_evidence(
         "mainnet"/"backtest"/missing mode is rejected — this evidence gate
         only accepts sustained TESTNET track record, never mainnet or
         backtest results).
+      - each counted session must also prove that its orders really went to
+        the testnet venue (S2): ``execution_venue == "binance_testnet"`` AND
+        a non-empty ``venue_order_ids`` list of non-empty strings (derived
+        from at least one CLOSED trade carrying venue order ids). An old or
+        hand-written evidence entry without this proof never counts.
       - each counted session's ``ended_at`` parses as a well-formed ISO8601
         timestamp, is not in the future, and is no older than
         ``max_age_days`` relative to ``now`` — a stale evidence file (e.g.
@@ -596,6 +791,16 @@ def validate_mainnet_evidence(
         if s.get("mode") != "testnet":
             # Only a sustained TESTNET track record counts — "mainnet",
             # "backtest", or a missing/other mode is rejected outright.
+            continue
+        if s.get("execution_venue") != "binance_testnet":
+            # S2: a plain --testnet/paper-fill session (or an old snapshot
+            # without the field) cannot prove real testnet venue execution.
+            continue
+        venue_ids = s.get("venue_order_ids")
+        if not isinstance(venue_ids, list) or not any(
+            isinstance(v, str) and v.strip() for v in venue_ids
+        ):
+            # S2: no closed trade with venue ids -> no proof of real fills.
             continue
         ended_at = _parse_ended_at(s.get("ended_at"))
         if ended_at is None:
