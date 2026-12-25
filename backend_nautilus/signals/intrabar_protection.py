@@ -258,6 +258,10 @@ class IntrabarProtection:
         self.deferred_target_creation = False
         self.target_retry_at_ms: Optional[float] = None
         self.target_intended_leaves: dict[int, float] = {}
+        # T14/S21: live non-closed order index (rebuilt on set-size changes or
+        # an order-event counter move; full scan is the fallback on any doubt).
+        self._live_orders_index: Optional[tuple[tuple[int, int, int], list[Any]]] = None
+        self._order_revision = 0
         # Fault guard: report once per position without hiding defects.
         self.fault_logged = False
         self.faults: list[BaseException] = _BoundedFaults(_MAX_RECORDED_FAULTS)
@@ -270,9 +274,14 @@ class IntrabarProtection:
     def _cache(self):
         return getattr(self.s, "cache", None)
 
-    def _all_cache_orders(self) -> list[Any]:
-        cache = self._cache()
-        iid = getattr(self.s, "_instrument_id", None)
+    def note_order_event(self) -> None:
+        """Bump the order-event revision so the live order index rebuilds."""
+        self._order_revision = int(getattr(self, "_order_revision", 0) or 0) + 1
+
+    def _full_cache_orders(self, cache: Any = None, iid: Any = None) -> list[Any]:
+        cache = self._cache() if cache is None else cache
+        if iid is None:
+            iid = getattr(self.s, "_instrument_id", None)
         if cache is None:
             return []
         try:
@@ -282,6 +291,48 @@ class IntrabarProtection:
                 orders = cache.orders() or []
             except Exception:
                 return []
+        return [o for o in orders if o is not None and not _order_is_closed(o)]
+
+    def _all_cache_orders(self) -> list[Any]:
+        """Non-closed cache orders of this instrument, indexed on the hot path.
+
+        Rebuilds when the sizes of ``client_order_ids()`` /
+        ``client_order_ids_closed()`` change or an order-event counter moves;
+        any exception or unexpected cached order falls back to the full scan.
+        """
+        cache = self._cache()
+        iid = getattr(self.s, "_instrument_id", None)
+        if cache is None:
+            return []
+        try:
+            all_ids = cache.client_order_ids()
+            closed_ids = cache.client_order_ids_closed()
+            signature = (
+                len(all_ids),
+                len(closed_ids),
+                int(getattr(self, "_order_revision", 0) or 0),
+            )
+        except Exception:
+            return self._full_cache_orders(cache, iid)
+        state = self._live_orders_index
+        if state is not None and state[0] == signature:
+            orders = state[1]
+            for order in orders:
+                if order is None or _order_is_closed(order):
+                    state = None
+                    break
+                if iid is not None and getattr(order, "instrument_id", None) != iid:
+                    state = None
+                    break
+            if state is not None:
+                return list(orders)
+        # Rebuild from the full scan (closed orders excluded).  The full scan is
+        # authoritative and also sees an order reopened after being canceled.
+        try:
+            orders = self._full_cache_orders(cache, iid)
+        except Exception:
+            return []
+        self._live_orders_index = (signature, list(orders))
         return list(orders)
 
     def _order(self, cid: Any):
@@ -2151,6 +2202,7 @@ class IntrabarProtection:
     def on_stop_accepted(
         self, cid: Any, now_ms: Optional[float] = None,
     ) -> bool:
+        self.note_order_event()
         text = _cid(cid)
         if not text or not self._live():
             return False
@@ -2344,6 +2396,7 @@ class IntrabarProtection:
     def on_stop_terminal(
         self, cid: Any, kind: str, ts_event: Any = None, reason: Any = None,
     ) -> bool:
+        self.note_order_event()
         text = _cid(cid)
         if not text or not self._live():
             return False
@@ -2550,6 +2603,7 @@ class IntrabarProtection:
         return False
 
     def on_order_accepted_event(self, cid: Any, event: Any = None) -> bool:
+        self.note_order_event()
         text = _cid(cid)
         if not text or not self._live():
             return False
@@ -2676,6 +2730,7 @@ class IntrabarProtection:
         self, kind: str, cid: Any, reason: Any = None, ts_event: Any = None,
         *, due_post_only: bool = False,
     ) -> bool:
+        self.note_order_event()
         text = _cid(cid)
         if not text or not self._live():
             return False
@@ -2747,6 +2802,7 @@ class IntrabarProtection:
         return self.on_close_terminal(kind, text, reason, ts_event)
 
     def on_cancel_rejected_event(self, cid: Any, event: Any = None) -> bool:
+        self.note_order_event()
         text = _cid(cid)
         if not text or not self._live():
             return False
@@ -2823,6 +2879,7 @@ class IntrabarProtection:
         return True
 
     def on_order_modify_rejected_event(self, cid: Any, event: Any = None) -> bool:
+        self.note_order_event()
         text = _cid(cid)
         if not text or not self._live():
             return False
@@ -2851,6 +2908,7 @@ class IntrabarProtection:
         return True
 
     def on_order_filled_event(self, fill: dict) -> None:
+        self.note_order_event()
         if not self._live():
             return
         fill = _normalise_fill(fill)
@@ -3804,6 +3862,7 @@ class IntrabarProtection:
     def on_close_terminal(
         self, kind: str, cid: Any, reason: Any = None, ts_event: Any = None,
     ) -> bool:
+        self.note_order_event()
         text = _cid(cid)
         if not self._live():
             return False
@@ -4205,6 +4264,7 @@ class IntrabarProtection:
         ][-32:]
 
     def on_position_closed(self) -> None:
+        self.note_order_event()
         if not self._live():
             return
         self._capture_episode_stop()

@@ -1331,6 +1331,33 @@ def _install_intrabar_mass_status(
     return reconciler
 
 
+def _install_intrabar_data_pump(node: Any, log: Any) -> Any:
+    """Install the yielding data pump for live intrabar paper/testnet sessions.
+
+    Refuses the session with a clear message when the Nautilus data engine does
+    not expose the attributes the pump replaces, rather than silently keeping
+    the stock slow data loop.
+    """
+    from backend_nautilus.live.data_pump import (
+        DATA_PUMP_SLICE_S,
+        SUPERSEDED_QUOTE_MAX_GAP_MS,
+        install_data_pump,
+    )
+
+    try:
+        pump = install_data_pump(node)
+    except Exception as exc:
+        log.error("Intrabar session refused: %s", exc)
+        print(f"ERROR: intrabar session refused: {exc}", file=sys.stderr)
+        sys.exit(2)
+    log.info(
+        "Intrabar live data pump installed: yields every %.0f ms; superseded "
+        "quotes skip strategy service only (max %.0f ms exchange-time gap).",
+        DATA_PUMP_SLICE_S * 1000.0, SUPERSEDED_QUOTE_MAX_GAP_MS,
+    )
+    return pump
+
+
 def _reject_intrabar_evaluation_live(
     loaded_strategy: Any, *, mainnet: bool = False, testnet_exec: bool = False,
 ) -> None:
@@ -4073,6 +4100,32 @@ class _PublisherThread(threading.Thread):
         except Exception:
             mass_status_reconciliation = None
 
+        data_pump_stats: Optional[dict] = None
+        try:
+            node_ref = getattr(self, "_node", None)
+            engine_ref = (
+                getattr(getattr(node_ref, "kernel", None), "data_engine", None)
+                if node_ref is not None else None
+            )
+            pump_ref = getattr(engine_ref, "_data_pump", None) if engine_ref is not None else None
+            pump_getter = getattr(pump_ref, "stats", None)
+            if callable(pump_getter):
+                raw_pump = pump_getter()
+                if isinstance(raw_pump, dict) and raw_pump:
+                    data_pump_stats = raw_pump
+        except Exception:
+            data_pump_stats = None
+
+        data_delay_stats: Optional[dict] = None
+        try:
+            dd_fn = getattr(self._strategy, "data_delay_status", None)
+            if callable(dd_fn):
+                raw_dd = dd_fn()
+                if isinstance(raw_dd, dict) and raw_dd:
+                    data_delay_stats = raw_dd
+        except Exception:
+            data_delay_stats = None
+
         loop_lag_stats: Optional[dict] = None
         loop_lag_startup: Optional[dict] = None
         monitor = getattr(self, "_loop_lag_monitor", None)
@@ -4121,6 +4174,8 @@ class _PublisherThread(threading.Thread):
                 {"loop_lag_startup": loop_lag_startup}
                 if loop_lag_startup is not None else {}
             ),
+            **({"data_delay": data_delay_stats} if data_delay_stats is not None else {}),
+            **({"data_pump": data_pump_stats} if data_pump_stats is not None else {}),
             "indicator_engine": self._indicator_engine,
             "status": _status,
             **({"exit_retry": _exit_retry} if _exit_retry is not None else {}),
@@ -6358,6 +6413,8 @@ def main() -> None:
             node.add_data_client_factory("BINANCE", data_client_factory)
             node.add_exec_client_factory("BINANCE", _exec_factory)
             node.build()
+            if _intrabar_run_requires_brackets:
+                _install_intrabar_data_pump(node, log)
             if armed and maker_strategies:
                 _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
             if _intrabar_run_requires_brackets:
@@ -6524,6 +6581,8 @@ def main() -> None:
             node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
             node.add_exec_client_factory("BINANCE", _exec_factory)
             node.build()
+            if _intrabar_run_requires_brackets:
+                _install_intrabar_data_pump(node, log)
             if not live_config.mainnet_exec_dry_run and maker_strategies:
                 _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
             if _intrabar_run_requires_brackets:
@@ -6627,6 +6686,8 @@ def main() -> None:
             # for TradingNodeBuilder to inject the portfolio into the exec client.
             node.add_exec_client_factory("BINANCE", SandboxLiveExecClientFactory)
             node.build()
+            if _intrabar_run_requires_brackets:
+                _install_intrabar_data_pump(node, log)
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)

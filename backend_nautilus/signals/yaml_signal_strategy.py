@@ -65,6 +65,7 @@ from backend_nautilus.backtest import funding_rates
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.backtest.simulator import TradeSimulator
+from backend_nautilus.live import data_pump as _data_pump
 from backend_nautilus.live.execution_gate import ExecutionGate
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.registry.bridge import RegistryBridge
@@ -731,6 +732,7 @@ class YAMLSignalStrategy(Strategy):
         self._last_trade_price: Optional[float] = None
         self._last_trade_ts_ns: int = 0
         self._last_quote_ts_ns: int = 0
+        self._last_full_quote_ts_ns: int = 0
         self._last_snapshot_ts_ns: int = 0
         self._live_depth_session: Any = None
         self._live_depth_status_provider: Any = None
@@ -1189,6 +1191,7 @@ class YAMLSignalStrategy(Strategy):
         self._last_trade_price = None
         self._last_trade_ts_ns = 0
         self._last_quote_ts_ns = 0
+        self._last_full_quote_ts_ns = 0
         self._last_snapshot_ts_ns = 0
         self._live_depth_unhealthy_reason = None
         self._native_entry_submit_outcome = None
@@ -2051,6 +2054,8 @@ class YAMLSignalStrategy(Strategy):
         """
         if getattr(self, "_stopped", False):
             return
+        if _live_intrabar_active(self):
+            YAMLSignalStrategy._record_data_delay(self, "trade", tick.ts_event)
         # A3-007: a late trade whose exchange time precedes the entry fill
         # belongs to the pre-entry book; never let it trigger the new stop.
         if _live_intrabar_active(self) and getattr(self, "_native_open_trade", None) is not None:
@@ -2837,7 +2842,114 @@ class YAMLSignalStrategy(Strategy):
         except Exception:
             return False
 
+    # -- T14/S21: live data delay telemetry and entry hold ----------------
+    def _live_data_delay_uses_l2(self) -> bool:
+        """True when any strategy in this run declares a depth/L2 input."""
+        try:
+            if getattr(self, "_live_depth_session", None) is not None:
+                return True
+            for strategy in (getattr(self, "_strategies", {}) or {}).values():
+                conditions = list(getattr(strategy, "required_conditions", []) or [])
+                optional = getattr(strategy, "optional_conditions", None)
+                if optional is not None:
+                    conditions.extend(list(getattr(optional, "conditions", []) or []))
+                conditions.extend(list(getattr(strategy, "exit_conditions", []) or []))
+                for cond in conditions:
+                    if str(getattr(cond, "module", "") or "").lower() == "depth":
+                        return True
+                    try:
+                        for ref in condition_operand_refs(cond):
+                            if str(getattr(ref, "module", "") or "").lower() == "depth":
+                                return True
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return False
+
+    def _live_data_delay_monitor(self):
+        if not _live_intrabar_active(self):
+            return None
+        monitor = self.__dict__.get("_live_data_delay_state")
+        if monitor is None:
+            monitor = _data_pump.DataDelayMonitor(
+                use_l2=YAMLSignalStrategy._live_data_delay_uses_l2(self),
+            )
+            self.__dict__["_live_data_delay_state"] = monitor
+        return monitor
+
+    def _record_data_delay(self, kind: str, ts_event_ns: Any) -> None:
+        if not _live_intrabar_active(self):
+            return
+        try:
+            monitor = YAMLSignalStrategy._live_data_delay_monitor(self)
+            if monitor is not None:
+                monitor.record(kind, ts_event_ns)
+        except Exception:
+            pass
+
+    def _record_order_event_delay(self, event: Any) -> None:
+        if not _live_intrabar_active(self):
+            return
+        self.__dict__["_last_delay_order_event"] = event
+        owner = self.__dict__.get("_intrabar_protection_owner")
+        if owner is not None:
+            try:
+                owner.note_order_event()
+            except Exception:
+                pass
+        # OrderInitialized/OrderSubmitted are local strategy/clock events, not
+        # venue round trips; mixing them in would pull the order baseline to 0.
+        if type(event).__name__ in ("OrderInitialized", "OrderSubmitted"):
+            return
+        try:
+            ts = getattr(event, "ts_event", None)
+            monitor = YAMLSignalStrategy._live_data_delay_monitor(self)
+            if monitor is not None and ts is not None:
+                monitor.record("order_events", ts)
+        except Exception:
+            pass
+
+    def data_delay_status(self) -> Optional[dict[str, Any]]:
+        monitor = self.__dict__.get("_live_data_delay_state")
+        if monitor is None:
+            return None
+        try:
+            return monitor.stats()
+        except Exception:
+            return None
+
+    def _data_delay_entry_hold_active(self) -> bool:
+        monitor = self.__dict__.get("_live_data_delay_state")
+        if monitor is None:
+            return False
+        try:
+            return bool(monitor.entry_hold_active())
+        except Exception:
+            return False
+
+    def _quote_superseded_allowed(self, ts_event: int) -> bool:
+        """True when a superseded quote may skip service without breaking the bound."""
+        last_full = int(getattr(self, "_last_full_quote_ts_ns", 0) or 0)
+        if last_full <= 0:
+            # First quote of a burst: allow skipping it, but count the bound
+            # from its exchange time so a never-ending burst still runs due
+            # schedules at most every SUPERSEDED_QUOTE_MAX_GAP_MS.
+            self._last_full_quote_ts_ns = int(ts_event)
+            return True
+        max_gap_ns = int(_data_pump.SUPERSEDED_QUOTE_MAX_GAP_MS * 1_000_000)
+        return (int(ts_event) - last_full) < max_gap_ns
+
+    def on_order_event(self, event: Any) -> None:
+        # Parent Strategy.on_order_event is a no-op; the base handle_event
+        # dispatches the specific callback and then calls this hook.
+        if _live_intrabar_active(self) and getattr(
+            self, "_last_delay_order_event", None
+        ) is not event:
+            YAMLSignalStrategy._record_order_event_delay(self, event)
+
     def _stamp_native_event_time(self, event: Any) -> None:
+        YAMLSignalStrategy._record_order_event_delay(self, event)
         ts = getattr(event, "ts_event", None)
         if ts is None:
             return
@@ -3163,6 +3275,8 @@ class YAMLSignalStrategy(Strategy):
             return
         ts_event = int(data.ts_event)
         self._last_snapshot_ts_ns = ts_event
+        if getattr(getattr(self, "_config", None), "live_mode", False):
+            YAMLSignalStrategy._record_data_delay(self, "l2", ts_event)
         self._maybe_daily_reset(ts_event // 1_000_000)
         if getattr(getattr(self, "_config", None), "live_mode", False):
             self._service_live_close_retry(ts_event / 1_000_000.0)
@@ -4221,6 +4335,13 @@ class YAMLSignalStrategy(Strategy):
                     self._clear_on_change_refusal_state(name)
 
             if evaluation.signal != "HOLD":
+                if (
+                    _live_intrabar_active(self)
+                    and YAMLSignalStrategy._data_delay_entry_hold_active(self)
+                ):
+                    _refusal_should_emit(self, name, "data_delay")
+                    _mark_blocked([name])
+                    continue
                 # A3: naked-SL fail-closed (defense in depth over the load-time SL
                 # type whitelist). An entry with an uncomputable stop
                 # (stop_loss_price None or 0) would be a naked position — never
@@ -4856,6 +4977,14 @@ class YAMLSignalStrategy(Strategy):
         if YAMLSignalStrategy._s37_active(self):
             self._pending_native_entry["native_entry_flow"] = True
 
+        if (
+            _live_intrabar_active(self)
+            and YAMLSignalStrategy._data_delay_entry_hold_active(self)
+        ):
+            _refusal_should_emit(self, sig.strategy_name, "data_delay")
+            self._rollback_tentative_native_entry()
+            return False
+
         qty_value = self._native_entry_quantity(sig, price)
         if qty_value <= 0.0:
             # Non-positive quantity means equity is exhausted (or zero after flooring).
@@ -5193,6 +5322,13 @@ class YAMLSignalStrategy(Strategy):
             return
         self._deferred_native_entry = None
 
+        if (
+            live_mode and self._is_intrabar_mode()
+            and YAMLSignalStrategy._data_delay_entry_hold_active(self)
+        ):
+            _refuse("data_delay")
+            return
+
         guard_reason = self._intrabar_entry_guards_reason(now_ms, ts_event, price)
         if (
             getattr(self, "_pending_native_exit", None) is not None
@@ -5274,8 +5410,17 @@ class YAMLSignalStrategy(Strategy):
         live_mode = bool(getattr(self._config, "live_mode", False))
         intrabar_live = live_mode and self._is_intrabar_mode()
         if intrabar_live:
+            YAMLSignalStrategy._record_data_delay(self, "quote", ts_event)
             self._last_quote_ts_ns = max(
                 int(getattr(self, "_last_quote_ts_ns", 0) or 0), ts_event,
+            )
+            if (
+                _data_pump.current_quote_superseded()
+                and self._quote_superseded_allowed(ts_event)
+            ):
+                return
+            self._last_full_quote_ts_ns = max(
+                int(getattr(self, "_last_full_quote_ts_ns", 0) or 0), ts_event,
             )
         # A quote that preceded the last processed trade is stale for live
         # decisions: never use it to submit an entry or retry protection.
@@ -7727,6 +7872,7 @@ class YAMLSignalStrategy(Strategy):
     # ── Native Nautilus event ledger (nautilus_trade_fill) ────────────────────
 
     def on_order_filled(self, event: Any) -> None:
+        YAMLSignalStrategy._record_order_event_delay(self, event)
         """Record Nautilus OrderFilled events for native execution.
 
         This is the first event-sourced ledger slice. It does not produce final
@@ -11080,6 +11226,7 @@ class YAMLSignalStrategy(Strategy):
                 self._fresh_order_roles[str(cid)] = role
 
     def on_order_initialized(self, event: Any) -> None:
+        YAMLSignalStrategy._record_order_event_delay(self, event)
         """Registra también los cierres de Nautilus antes de que lleguen al venue."""
         YAMLSignalStrategy._track_intrabar_order_id(self, getattr(event, "client_order_id", None))
         drain = getattr(self, "_maker_drain", None)
@@ -11087,6 +11234,7 @@ class YAMLSignalStrategy(Strategy):
             drain.exit_ids.add(event.client_order_id)
 
     def on_order_submitted(self, event: Any) -> None:
+        YAMLSignalStrategy._record_order_event_delay(self, event)
         """Capture intent of framework-created reduce-only close orders."""
         YAMLSignalStrategy._track_intrabar_order_id(self, getattr(event, "client_order_id", None))
         if getattr(self, "_signal_start_ms", None) is None:

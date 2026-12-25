@@ -96,6 +96,23 @@ python scripts\trading_supervisor.py --node strategy=momentum_long,session_id=ml
 
 Corre en primer plano; Ctrl+C solicita parada de los nodos y espera su salida. Para volver a iniciarlo, ejecutar otra vez el comando autorizado. Estado en `logs/fleet/supervisor_state.json` y `logs/sessions/<session_id>/snapshot.json`; log en consola y `logs/trading_supervisor.log`. `--hold` mantiene el supervisor vivo cuando todos los nodos terminan para control Fleet. No habilita órdenes reales ni reemplaza los gates de promoción.
 
+## Retraso de datos en sesiones intrabar (S21)
+
+Las sesiones live con `evaluation.mode: interval` u `on_change` (paper y testnet simulado) instalan el *data pump* que cede el event loop cada 2 ms y mantiene el buffer pendiente acotado al tamaño de la cola (con warning de capacidad). El snapshot de sesión (`logs/sessions/<session_id>/snapshot.json` y la respuesta LIVE/FLEET) publica:
+
+- `data_delay`: `quote`, `trade`, `l2` y `order_events` con `count`, `p50_ms`, `p99_ms`, `max_ms`, `episodes`, `baseline_ms`, `latest_ms` y `warnings`; el valor es tiempo de procesamiento menos tiempo de exchange (incluye el offset de reloj normal de la sesión; los `OrderInitialized`/`OrderSubmitted` locales no entran en la línea base de `order_events`).
+- `baseline_ms`: mínimo observado de la sesión (puede bajar tras un inicio malo, no sube durante un retraso sostenido), con techo `baseline_ceiling_ms` = 500 ms; `absolute_ceiling_ms` = 1000 ms marca el retraso como malo aunque la línea base venga alta. Los campos también están en `data_delay`.
+- `threshold_over_baseline_ms` = 500 ms; `hold_ttl_s` = 1.0 s; `l2_enabled` indica si la estrategia usa profundidad.
+- `entry_hold`: `true` mientras el retraso actual supera la línea base + 500 ms (o el techo absoluto). `quote`/`trade` son los flujos vivos: la primera muestra normal de cualquiera libera el hold; `order_events` y `l2` solo cuentan mientras su última muestra alta tenga <= 1.0 s (`l2` solo si la estrategia lo usa). Las entradas nuevas se rechazan con `data_delay` en `entries_refused_by_reason`; stops, cierres y protección nunca se retienen.
+- `data_pump`: `processed`, `quotes`, `trades`, `max_pending`, `pending_limit`, `yields`, `capacity_warnings` y `errors`.
+
+Cuando aparece el warning `Data delay ...` (limitado por frecuencia, máximo uno cada 5 s por tipo):
+
+1. Revisar `data_delay` y `data_pump` en el snapshot: qué tipo se retrasa, `max_ms`, `episodes`, `baseline_ms`, `pending_limit`/`capacity_warnings` y `errors`.
+2. Comparar con el uso de CPU, memoria libre y carga de la máquina; las pausas externas (otro proceso pesado) suben todos los tipos a la vez. El pump cede cada 2 ms, pero no puede compensar una máquina sin CPU o un bloqueo del event loop.
+3. Si el retraso vuelve cerca de `baseline_ms`, `entry_hold` pasa a `false` y las entradas se reevalúan solas; un stream que se detiene también deja de retener tras `hold_ttl_s`. Si persiste con CPU libre, revisar la cola de datos, la conectividad del feed y los logs de la sesión antes de reiniciar; no hace falta tocar stops ni posiciones.
+4. En `bar_close` y en Replay/Cribado esta medición y el pump no se activan: el snapshot de `bar_close` no añade `data_delay`/`data_pump` y el comportamiento es el histórico.
+
 ## Salud y despliegue de código
 
 - Nodo: `curl http://127.0.0.1:8002/health` (inspeccionar estado y frescura, no solo HTTP).
