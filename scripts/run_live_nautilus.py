@@ -1322,6 +1322,16 @@ def _install_intrabar_mass_status(
         loop=node.get_event_loop(),
         instrument_id=instrument_id,
     )
+    # First read at the first tick: without an anchor no lost fill can be proved.
+    reconciler.request_read()
+    # The adapter measures its clock against Binance server time on connect;
+    # data-delay telemetry uses it so the clock never holds entries.
+    offset_getter = getattr(client, "rtb_clock_offset_ms", None)
+    if callable(offset_getter):
+        try:
+            setattr(strategy, "_live_clock_offset_provider", offset_getter)
+        except Exception:
+            pass
     log.info(
         "Periodic execution mass status installed: every %.0f s (every %.0f s "
         "while a position is exposed), instrument-scoped, complete queries only; "

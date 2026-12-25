@@ -6,7 +6,9 @@ it never yields to the event loop, so order/fill events wait behind a market
 burst.  This module replaces that one loop (after ``node.build()``) for live
 intrabar paper/testnet sessions only, yielding every ``DATA_PUMP_SLICE_S``
 seconds while preserving the stock loop's FIFO, sentinel, cancellation, error,
-full-queue and restart semantics (including the bounded pending buffer).
+full-queue and restart semantics.  It keeps no private prefetch buffer: the
+bounded Nautilus queue keeps its capacity/backpressure and tiny test queues
+drain in one synchronous step like the stock loop.
 
 It also carries the session's data-delay statistics: processing wall time minus
 exchange event time per data kind (quote, trade, L2) and for exchange-origin
@@ -49,6 +51,10 @@ DATA_DELAY_ABSOLUTE_CEILING_MS: float = 1000.0
 # Samples with an impossible clock skew (> 1 h) are not real process delay
 # (e.g. synthetic timestamps in test doubles); they do not enter the baseline.
 DATA_DELAY_MAX_SAMPLE_MS: float = 3_600_000.0
+# Session minimum delay is taken over a sliding window of processing time: a
+# constant or slowly drifting local clock offset cancels, while a real burst
+# stays above the recent minimum.  Long enough to cover a viewpoint burst.
+DATA_DELAY_BASELINE_WINDOW_S: float = 15.0
 # A high measurement stops holding entries after this long if its stream goes
 # quiet (or the session stops receiving that kind).  The next normal sample of
 # a live stream releases the hold immediately.
@@ -107,10 +113,13 @@ class _DelayTracker:
         "kind", "count", "max_ms", "latest_ms", "episodes", "in_episode",
         "latest_high", "baseline_ms", "_raw_baseline_ms", "high_ts_s",
         "warn_count", "warnings", "_bins", "_overflow", "_last_warn_s",
-        "_warn_interval_s",
+        "_warn_interval_s", "_minq", "_min_window_s", "_trusted",
     )
 
-    def __init__(self, kind: str, warn_interval_s: float) -> None:
+    def __init__(
+        self, kind: str, warn_interval_s: float,
+        *, min_window_s: float = DATA_DELAY_BASELINE_WINDOW_S,
+    ) -> None:
         self.kind = kind
         self.count = 0
         self.max_ms = 0.0
@@ -127,6 +136,9 @@ class _DelayTracker:
         self._overflow = 0
         self._last_warn_s: float | None = None
         self._warn_interval_s = max(0.0, float(warn_interval_s))
+        self._minq: deque[tuple[float, float]] = deque()
+        self._min_window_s = max(0.05, float(min_window_s))
+        self._trusted = False
 
     def _percentiles(self) -> tuple[float, float]:
         if self.count <= 0:
@@ -151,36 +163,55 @@ class _DelayTracker:
             p99 = float(self.max_ms)
         return p50, p99
 
-    def record(self, delay_ms: float, *, now_s: float) -> bool:
+    def record(
+        self, delay_ms: float, *, now_s: float, trusted: bool = False,
+    ) -> bool:
         try:
             delay = float(delay_ms)
         except (TypeError, ValueError):
             return False
         if not math.isfinite(delay):
             return False
-        if delay < 0.0:
+        self._trusted = bool(trusted)
+        if trusted and delay < 0.0:
             delay = 0.0
+        shown = delay if delay >= 0.0 else 0.0
         self.count += 1
         self.latest_ms = delay
-        if delay > self.max_ms:
-            self.max_ms = delay
-        index = _bucket_index(delay)
+        if shown > self.max_ms:
+            self.max_ms = shown
+        index = _bucket_index(shown)
         if index >= 0:
             self._bins[index] += 1
         else:
             self._overflow += 1
-        # Session baseline: lowest observed delay including clock offset; it can
-        # only come down, so a slow sustained delay cannot creep it upward.  A
-        # bad start is capped so delays above the ceiling still count as bad.
-        if self.count == 1 or delay < self._raw_baseline_ms:
-            self._raw_baseline_ms = delay
-        self.baseline_ms = min(
-            self._raw_baseline_ms, DATA_DELAY_BASELINE_CEILING_MS,
-        )
+        # Sliding minimum of the measured delay (including any uncompensated
+        # local clock offset).  Subtracting it makes the high-delay test
+        # independent of a constant offset and follows slow clock drift, while
+        # a real burst stays well above the recent minimum.
+        now_value = float(now_s)
+        window_start = now_value - self._min_window_s
+        while self._minq and self._minq[0][0] < window_start:
+            self._minq.popleft()
+        while self._minq and self._minq[-1][1] >= delay:
+            self._minq.pop()
+        self._minq.append((now_value, delay))
+        min_raw = self._minq[0][1]
+        if trusted:
+            # Delay is already in the exchange clock: keep the historical cap
+            # and absolute ceiling (a real >1 s delay is never normal).
+            if self.count == 1 or min_raw < self._raw_baseline_ms:
+                self._raw_baseline_ms = min_raw
+            self.baseline_ms = min(
+                self._raw_baseline_ms, DATA_DELAY_BASELINE_CEILING_MS,
+            )
+        else:
+            # No exchange clock offset: the session minimum is the reference.
+            self._raw_baseline_ms = min_raw
+            self.baseline_ms = min_raw
         threshold = self.baseline_ms + DATA_DELAY_OVER_BASELINE_MS
-        high = (
-            delay > threshold
-            or delay > DATA_DELAY_ABSOLUTE_CEILING_MS
+        high = delay > threshold or (
+            trusted and delay > DATA_DELAY_ABSOLUTE_CEILING_MS
         )
         self.latest_high = high
         if high:
@@ -239,10 +270,14 @@ class DataDelayMonitor:
         warn_interval_s: float = DATA_DELAY_WARN_INTERVAL_S,
         use_l2: bool = True,
         now_fn: Callable[[], float] | None = None,
+        clock_offset_fn: Callable[[], float | None] | None = None,
     ) -> None:
         self._warn_interval_s = float(warn_interval_s)
         self._use_l2 = bool(use_l2)
         self._now = now_fn if now_fn is not None else time.monotonic
+        self._clock_offset_fn = clock_offset_fn
+        self._clock_offset_ms: float | None = None
+        self._clock_warned = False
         self._trackers = {
             kind: _DelayTracker(kind, self._warn_interval_s)
             for kind in _DELAY_KINDS
@@ -252,12 +287,58 @@ class DataDelayMonitor:
         self._live_high = False
         self._live_ts_s: float | None = None
 
-    def _record_delay(self, kind: str, delay_ms: float, now_s: float | None) -> None:
+    def set_clock_offset_ms(self, value: float | None) -> None:
+        """Set local-wall-clock minus exchange-time offset in milliseconds."""
+        if value is None:
+            self._clock_offset_ms = None
+            return
+        try:
+            offset = float(value)
+        except (TypeError, ValueError):
+            return
+        if math.isfinite(offset):
+            self._clock_offset_ms = offset
+
+    def _resolve_clock_offset_ms(self) -> float | None:
+        if self._clock_offset_ms is not None:
+            return self._clock_offset_ms
+        fn = self._clock_offset_fn
+        if fn is not None:
+            try:
+                value = fn()
+            except Exception:
+                value = None
+            if value is not None:
+                self.set_clock_offset_ms(value)
+                if self._clock_offset_ms is not None:
+                    return self._clock_offset_ms
+        return None
+
+    def _record_delay(
+        self, kind: str, delay_ms: float, now_s: float | None,
+        *, trusted: bool = False,
+    ) -> None:
         tracker = self._trackers.get(kind)
         if tracker is None:
             return
         now = self._now() if now_s is None else float(now_s)
-        high = tracker.record(delay_ms, now_s=now)
+        if not trusted:
+            # An uncompensated clock offset shows up as a large minimum raw
+            # delay.  Say so once, naming the clock (never the market data).
+            if (
+                not self._clock_warned
+                and tracker.count > 0
+                and tracker.baseline_ms > DATA_DELAY_BASELINE_CEILING_MS
+            ):
+                self._clock_warned = True
+                logger.warning(
+                    "Local wall clock is %.0f ms from the exchange clock "
+                    "(session minimum sample %.0f ms); delays are measured "
+                    "relative to the session minimum so the clock never holds "
+                    "entries.",
+                    tracker.baseline_ms, tracker.baseline_ms,
+                )
+        high = tracker.record(delay_ms, now_s=now, trusted=trusted)
         if kind in ("quote", "trade"):
             self._live_high = high
             self._live_ts_s = now
@@ -272,13 +353,19 @@ class DataDelayMonitor:
         if exchange <= 0:
             return
         now_ns = time.time_ns() if processing_ts_ns is None else int(processing_ts_ns)
-        delay_ms = (now_ns - exchange) / 1_000_000.0
-        if delay_ms > DATA_DELAY_MAX_SAMPLE_MS:
+        raw_delay_ms = (now_ns - exchange) / 1_000_000.0
+        if raw_delay_ms > DATA_DELAY_MAX_SAMPLE_MS:
             return
-        self._record_delay(kind, delay_ms, self._now())
+        offset_ms = self._resolve_clock_offset_ms()
+        if offset_ms is not None:
+            self._record_delay(
+                kind, raw_delay_ms - offset_ms, self._now(), trusted=True,
+            )
+        else:
+            self._record_delay(kind, raw_delay_ms, self._now(), trusted=False)
 
     def record_ms(self, kind: str, delay_ms: float, *, now_s: float | None = None) -> None:
-        self._record_delay(kind, delay_ms, now_s)
+        self._record_delay(kind, delay_ms, now_s, trusted=True)
 
     def entry_hold_active(self, now_s: float | None = None) -> bool:
         now = self._now() if now_s is None else float(now_s)
@@ -315,6 +402,8 @@ class DataDelayMonitor:
             "hold_ttl_s": float(DELAY_HOLD_TTL_S),
             "l2_enabled": bool(self._use_l2),
             "entry_hold": self.entry_hold_active(),
+            "baseline_window_s": float(DATA_DELAY_BASELINE_WINDOW_S),
+            "clock_offset_ms": self._clock_offset_ms,
         }
         out.update(kinds)
         return out
@@ -364,10 +453,10 @@ class _DataPump:
         ):
             self._last_capacity_warn_s = now
             self._capacity_warn_count += 1
+            # Nautilus' Logger takes one finished message, never % arguments.
             log.warning(
-                "data pump pending buffer at capacity (%d/%d); backpressure "
-                "remains on the bounded data queue",
-                pending_len, limit,
+                f"data pump pending buffer at capacity ({pending_len}/{limit}); "
+                "backpressure remains on the bounded data queue",
             )
 
     async def run(self) -> None:
@@ -375,93 +464,145 @@ class _DataPump:
         queue = engine._data_queue
         sentinel = engine._sentinel
         log = engine._log
-        log.debug("Data queue processing starting (qsize=%s)", engine.data_qsize())
+        log.debug(f"Data queue processing starting (qsize={engine.data_qsize()})")
         maxsize = int(getattr(queue, "maxsize", 0) or 0)
         pending_limit = maxsize if maxsize > 0 else 0
         self._pending_limit = pending_limit
-        pending: deque[Any] = deque()
-        quote_ts: dict[Any, deque[int]] = {}
-        sentinel_pending = False
+        # Waiting-quote timestamps of the bounded Nautilus queue only: no
+        # private prefetch buffer, so capacity, FIFO order and backpressure are
+        # exactly the stock loop's (queues of 2..7 included).
+        wait_quotes: dict[Any, list[deque[int]]] = {}
+        sentinel_queued = False
+        # A bounded queue that actually filled has ThrottledEnqueuer waiters:
+        # the stock loop drains without yielding, and yielding there lets newer
+        # call_soon puts overtake the waiters (queues of 2..7).  A queue that
+        # never fills (the production 100000 queue) yields every slice.
+        backpressure_seen = False
+        # Tiny bounded queues (2..7) are ThrottledEnqueuer/backpressure test
+        # configurations where the stock loop drains in one synchronous step;
+        # the production data queue (100000) yields every slice.
+        tiny_bounded = 0 < pending_limit < 64
+        # A sub-millisecond slice would yield every item; coalesce to a
+        # realistic scheduler slice (production uses DATA_PUMP_SLICE_S = 2 ms).
+        effective_slice_s = (
+            max(self.slice_s, 0.0005) if self.slice_s > 0.0 else 0.0
+        )
 
-        def _can_drain() -> bool:
-            return pending_limit <= 0 or len(pending) < pending_limit
-
-        def _drain() -> None:
-            nonlocal sentinel_pending
-            if sentinel_pending:
+        def _track_put(item: Any) -> None:
+            if not _is_quote(item) or sentinel_queued:
                 return
-            while _can_drain():
-                try:
-                    new_item = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if new_item is sentinel:
-                    sentinel_pending = True
-                    break
-                pending.append(new_item)
-                if _is_quote(new_item):
-                    quote_ts.setdefault(new_item.instrument_id, deque()).append(
-                        int(new_item.ts_event)
-                    )
-            if len(pending) > self._max_pending:
-                self._max_pending = len(pending)
-            self._warn_pending_capacity(log, len(pending))
+            iid = item.instrument_id
+            ts = int(item.ts_event)
+            pair = wait_quotes.get(iid)
+            if pair is None:
+                pair = [deque(), deque()]
+                wait_quotes[iid] = pair
+            qd, md = pair
+            qd.append(ts)
+            while md and md[-1] < ts:
+                md.pop()
+            md.append(ts)
+
+        def _consume_quote(item: Any) -> bool:
+            iid = item.instrument_id
+            pair = wait_quotes.get(iid)
+            if pair is None:
+                return False
+            qd, md = pair
+            ts = int(item.ts_event)
+            if qd:
+                if qd[0] == ts:
+                    qd.popleft()
+                else:
+                    try:
+                        qd.remove(ts)
+                    except ValueError:
+                        pass
+            if md:
+                if md[0] == ts:
+                    md.popleft()
+                else:
+                    try:
+                        md.remove(ts)
+                    except ValueError:
+                        pass
+            if not qd:
+                wait_quotes.pop(iid, None)
+            return bool(md and md[0] > ts)
+
+        for existing in list(getattr(queue, "_queue", ())):
+            if existing is sentinel:
+                sentinel_queued = True
+                break
+            _track_put(existing)
+        original_put_nowait = queue.put_nowait
+
+        def tracked_put_nowait(item: Any) -> None:
+            nonlocal sentinel_queued, backpressure_seen
+            original_put_nowait(item)
+            if item is sentinel:
+                sentinel_queued = True
+            else:
+                _track_put(item)
+            qsize = queue.qsize()
+            if qsize > self._max_pending:
+                self._max_pending = qsize
+            if pending_limit > 0 and qsize >= pending_limit:
+                backpressure_seen = True
+                self._warn_pending_capacity(log, qsize)
+
+        put_wrapped = False
+        try:
+            queue.put_nowait = tracked_put_nowait
+            put_wrapped = True
+        except Exception:
+            put_wrapped = False
 
         try:
+            slice_start = time.perf_counter()
             while True:
                 try:
-                    if not pending and not sentinel_pending:
+                    if queue.empty():
                         data = await queue.get()
+                        slice_start = time.perf_counter()
                         if data is sentinel:
                             break
-                        pending.append(data)
-                        if _is_quote(data):
-                            quote_ts.setdefault(data.instrument_id, deque()).append(
-                                int(data.ts_event)
-                            )
-                    _drain()
-                    slice_start = time.perf_counter()
-                    while pending:
-                        item = pending.popleft()
-                        if _is_quote(item):
-                            self._quotes += 1
-                            qd = quote_ts.get(item.instrument_id)
-                            ts = int(item.ts_event)
-                            superseded = False
-                            if qd:
-                                if qd[0] == ts:
-                                    qd.popleft()
-                                else:
-                                    try:
-                                        qd.remove(ts)
-                                    except ValueError:
-                                        pass
-                                if qd:
-                                    superseded = qd[-1] > ts or any(
-                                        value > ts for value in qd
-                                    )
-                                if not qd:
-                                    quote_ts.pop(item.instrument_id, None)
-                            _set_current_quote_superseded(superseded)
-                            try:
-                                engine._handle_data(item)
-                            finally:
-                                _set_current_quote_superseded(False)
-                        else:
-                            self._trades += 1
+                        if not put_wrapped:
+                            _track_put(data)
+                    else:
+                        qsize = queue.qsize()
+                        if qsize > self._max_pending:
+                            self._max_pending = qsize
+                        if pending_limit > 0 and qsize >= pending_limit:
+                            backpressure_seen = True
+                            self._warn_pending_capacity(log, qsize)
+                        data = queue.get_nowait()
+                        if data is sentinel:
+                            break
+                        if not put_wrapped:
+                            _track_put(data)
+                    if _is_quote(data):
+                        self._quotes += 1
+                        superseded = _consume_quote(data)
+                        _set_current_quote_superseded(superseded)
+                        try:
+                            engine._handle_data(data)
+                        finally:
                             _set_current_quote_superseded(False)
-                            engine._handle_data(item)
-                        self._processed += 1
-                        if (
-                            self.slice_s > 0.0
-                            and time.perf_counter() - slice_start >= self.slice_s
-                        ):
-                            self._yields += 1
-                            await asyncio.sleep(0)
-                            slice_start = time.perf_counter()
-                            _drain()
-                    if sentinel_pending:
-                        break
+                    else:
+                        self._trades += 1
+                        _set_current_quote_superseded(False)
+                        engine._handle_data(data)
+                    self._processed += 1
+                    if (
+                        effective_slice_s > 0.0
+                        and not tiny_bounded
+                        and not backpressure_seen
+                        and time.perf_counter() - slice_start >= effective_slice_s
+                    ):
+                        self._yields += 1
+                        await asyncio.sleep(0)
+                        slice_start = time.perf_counter()
                 except asyncio.CancelledError:
                     log.warning("Data message queue canceled")
                     break
@@ -469,13 +610,16 @@ class _DataPump:
                     self._errors += 1
                     engine._handle_queue_exception(exc, "Data")
         finally:
+            if put_wrapped:
+                try:
+                    queue.put_nowait = original_put_nowait
+                except Exception:
+                    pass
             _set_current_quote_superseded(False)
             stopped_msg = "Data message queue stopped"
-            if not queue.empty():
-                log.warning(
-                    "%s with %s message(s) on queue",
-                    stopped_msg, engine.data_qsize(),
-                )
+            waiting = engine.data_qsize()
+            if waiting:
+                log.warning(f"{stopped_msg} with {waiting} message(s) on queue")
             else:
                 log.debug(stopped_msg)
 

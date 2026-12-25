@@ -18,6 +18,7 @@ site-packages is modified.
 from __future__ import annotations
 
 import asyncio
+import math
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -67,10 +68,66 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
             self._rtb_finished_seq = 0
         if not hasattr(self, "_rtb_algo_synthetic_booked"):
             self._rtb_algo_synthetic_booked: set[str] = set()
+        if not hasattr(self, "_rtb_clock_offset_ms"):
+            self._rtb_clock_offset_ms: float | None = None
 
     # ── X3c: hold synthetic ALGO FINISHED up to 1 s ──────────────────────
     def rtb_held_finished_ids(self) -> set[str]:
         return set(getattr(self, "_rtb_held_finished", {}))
+
+    def rtb_synthetic_algo_booked_ids(self) -> set[str]:
+        self._rtb_state_init()
+        return set(self._rtb_algo_synthetic_booked)
+
+    def rtb_clock_offset_ms(self) -> float | None:
+        """Local wall clock minus exchange server time (ms), once connected."""
+        self._rtb_state_init()
+        return self._rtb_clock_offset_ms
+
+    async def _connect(self) -> None:
+        self._rtb_state_init()
+        market = getattr(self, "_http_market", None)
+        original = (
+            getattr(market, "request_server_time", None)
+            if market is not None else None
+        )
+        if callable(original):
+            async def _rtb_request_server_time():
+                try:
+                    before = int(self._clock.timestamp_ms())
+                except Exception:
+                    before = None
+                server = await original()
+                try:
+                    after = int(self._clock.timestamp_ms())
+                except Exception:
+                    after = None
+                if server is not None and before is not None and after is not None:
+                    try:
+                        offset = (before + after) / 2.0 - float(server)
+                    except (TypeError, ValueError):
+                        offset = None
+                    if offset is not None and math.isfinite(offset):
+                        self._rtb_clock_offset_ms = offset
+                        self._log.info(
+                            f"Exchange clock offset {offset:.0f} ms (local minus "
+                            "Binance server time); data delays are measured "
+                            "against the exchange clock"
+                        )
+                return server
+
+            try:
+                market.request_server_time = _rtb_request_server_time
+            except Exception:
+                original = None
+        try:
+            await super()._connect()
+        finally:
+            if original is not None:
+                try:
+                    market.request_server_time = original
+                except Exception:
+                    pass
 
     @staticmethod
     def _finished_needs_hold(order_data: Any, order: Any) -> bool:

@@ -98,11 +98,11 @@ Corre en primer plano; Ctrl+C solicita parada de los nodos y espera su salida. P
 
 ## Retraso de datos en sesiones intrabar (S21)
 
-Las sesiones live con `evaluation.mode: interval` u `on_change` (paper y testnet simulado) instalan el *data pump* que cede el event loop cada 2 ms y mantiene el buffer pendiente acotado al tamaño de la cola (con warning de capacidad). El snapshot de sesión (`logs/sessions/<session_id>/snapshot.json` y la respuesta LIVE/FLEET) publica:
+Las sesiones live con `evaluation.mode: interval` u `on_change` (paper y testnet simulado) instalan el *data pump* que cede el event loop cada 2 ms sin prefetch privado: la cola acotada de Nautilus conserva su orden FIFO y su backpressure (con warning de capacidad); las colas pequeñas de prueba (2..7) no ceden para igualar el loop stock, la cola de producción (100000) sí. El snapshot de sesión (`logs/sessions/<session_id>/snapshot.json` y la respuesta LIVE/FLEET) publica:
 
-- `data_delay`: `quote`, `trade`, `l2` y `order_events` con `count`, `p50_ms`, `p99_ms`, `max_ms`, `episodes`, `baseline_ms`, `latest_ms` y `warnings`; el valor es tiempo de procesamiento menos tiempo de exchange (incluye el offset de reloj normal de la sesión; los `OrderInitialized`/`OrderSubmitted` locales no entran en la línea base de `order_events`).
-- `baseline_ms`: mínimo observado de la sesión (puede bajar tras un inicio malo, no sube durante un retraso sostenido), con techo `baseline_ceiling_ms` = 500 ms; `absolute_ceiling_ms` = 1000 ms marca el retraso como malo aunque la línea base venga alta. Los campos también están en `data_delay`.
-- `threshold_over_baseline_ms` = 500 ms; `hold_ttl_s` = 1.0 s; `l2_enabled` indica si la estrategia usa profundidad.
+- `data_delay`: `quote`, `trade`, `l2` y `order_events` con `count`, `p50_ms`, `p99_ms`, `max_ms`, `episodes`, `baseline_ms`, `latest_ms` y `warnings`; el valor es tiempo de procesamiento menos tiempo de exchange. El offset de reloj se elimina con el server time que mide el adapter al conectar (`clock_offset_ms`) o, si no está disponible, con el mínimo de la ventana deslizante de 15 s (`baseline_window_s`): un reloj 0,9 s o 2 s adelantado no retiene entradas toda la sesión y uno 2 s atrasado no oculta un burst de 1,5 s; un salto de reloj sostenido se absorbe en 15 s. Los `OrderInitialized`/`OrderSubmitted` locales no entran en `order_events`.
+- `baseline_ms`: mínimo de la ventana deslizante (con reloj medido contra exchange se mantiene el techo `baseline_ceiling_ms` = 500 ms y `absolute_ceiling_ms` = 1000 ms; sin offset se usa el mínimo crudo de la sesión como referencia del reloj). Los campos también están en `data_delay`.
+- `threshold_over_baseline_ms` = 500 ms; `hold_ttl_s` = 1.0 s; `l2_enabled` indica si la estrategia usa profundidad; `clock_offset_ms` es el offset local−exchange cuando se conoce.
 - `entry_hold`: `true` mientras el retraso actual supera la línea base + 500 ms (o el techo absoluto). `quote`/`trade` son los flujos vivos: la primera muestra normal de cualquiera libera el hold; `order_events` y `l2` solo cuentan mientras su última muestra alta tenga <= 1.0 s (`l2` solo si la estrategia lo usa). Las entradas nuevas se rechazan con `data_delay` en `entries_refused_by_reason`; stops, cierres y protección nunca se retienen.
 - `data_pump`: `processed`, `quotes`, `trades`, `max_pending`, `pending_limit`, `yields`, `capacity_warnings` y `errors`.
 
@@ -112,6 +112,15 @@ Cuando aparece el warning `Data delay ...` (limitado por frecuencia, máximo uno
 2. Comparar con el uso de CPU, memoria libre y carga de la máquina; las pausas externas (otro proceso pesado) suben todos los tipos a la vez. El pump cede cada 2 ms, pero no puede compensar una máquina sin CPU o un bloqueo del event loop.
 3. Si el retraso vuelve cerca de `baseline_ms`, `entry_hold` pasa a `false` y las entradas se reevalúan solas; un stream que se detiene también deja de retener tras `hold_ttl_s`. Si persiste con CPU libre, revisar la cola de datos, la conectividad del feed y los logs de la sesión antes de reiniciar; no hace falta tocar stops ni posiciones.
 4. En `bar_close` y en Replay/Cribado esta medición y el pump no se activan: el snapshot de `bar_close` no añade `data_delay`/`data_pump` y el comportamiento es el histórico.
+
+## Reconciliación periódica (S19, S20, S21)
+
+`PeriodicMassStatusReconciler` (`backend_nautilus/live/mass_status.py`) corre en sesiones live intrabar de venue real. El snapshot publica `mass_status_reconciliation` con `anchor_ts`, `anchor_net`, `unproved_in_a_row`, `unproved_difference`, `entries_held`, `entries_hold_reason`, `proof_anchor_history_ms`, `visible_repair_bound_ms`, `stale_proof_bound_ms` y los contadores de lecturas/reparaciones.
+
+- Prueba por identidad de trade: cada trade del venue de una orden de la sesión que el cache no tiene se contabiliza en esa misma orden (nunca como fill separado); un fill sintético `ALGO-*` ya contabilizado no se duplica; solo los trades de órdenes desconocidas usan la prueba neta contra anclas recientes (`PROOF_ANCHOR_HISTORY_MS` = 120 s).
+- Cota de estado incorrecto: una diferencia visible en el venue se repara (o pasa a CRITICAL y retiene entradas) dentro de `VISIBLE_REPAIR_BOUND_MS` = 30 s más el round trip REST (cadencia 10 s + confirmación 1 s + espaciado de reparación 12 s); una respuesta de posición vieja que coincide con un cache incorrecto puede ocultarla como máximo 120 s (`STALE_PROOF_BOUND_MS` = 150 s más REST), cubriendo también trades visibles antes o después que la posición.
+- Diferencia confirmada sin prueba: tras 3 intentos (~36 s) se registra `CRITICAL`, el snapshot marca `unproved_difference`/`entries_held` y las entradas nuevas se rechazan con `mass_status_unproved`; stops, cierres y protección no se retienen.
+- Cancelaciones: un `-2011`/`-2013` para una orden con menos de 5 s se reintenta (la cancelación pudo adelantarse al envío) y no la deja huérfana; al aceptarse se cancela de inmediato.
 
 ## Salud y despliegue de código
 

@@ -37,6 +37,8 @@ _MAX_RECORDED_FAULTS = 10
 _NORMAL_AREA_REQUESTS_PER_SECOND = 5
 _MAX_AREA_REQUESTS_PER_SECOND = 12
 _MAX_CANCELS_PER_SECOND = 4
+# An order younger than this may still be on its way to the venue.
+_YOUNG_ORDER_MS = 5_000.0
 _CANCEL_RETRY_BASE_MS = 1000.0
 _CANCEL_RETRY_MAX_MS = 8000.0
 _VENUE_THROTTLE_BASE_MS = 1000.0
@@ -576,6 +578,7 @@ class IntrabarProtection:
 
     def _cancel_order_cid(
         self, cid: Any, *, is_stop: bool, order: Any = None,
+        force: bool = False,
     ) -> bool:
         text = _cid(cid)
         if not text or text in self.reconciled_missing_ids:
@@ -598,7 +601,11 @@ class IntrabarProtection:
         ):
             return False
         status_name = getattr(getattr(order, "status", None), "name", "").upper()
-        if status_name == "SUBMITTED" and getattr(order, "venue_order_id", None) is None:
+        if (
+            not force
+            and status_name == "SUBMITTED"
+            and getattr(order, "venue_order_id", None) is None
+        ):
             now = self._now_ms(None)
             self._schedule_pending_cancel(now, text, is_stop=is_stop)
             return False
@@ -609,9 +616,11 @@ class IntrabarProtection:
                 return False
             self._schedule_pending_cancel(now, text, is_stop=is_stop)
             return False
-        # The venue throttle delays retries only, never a first cancel.
+        # The venue throttle delays retries only, never a first cancel (or a
+        # forced young-order cancel once its acceptance arrives).
         if not self._request_allowed(
-            now, cancel=True, first_uncovered=text not in self.cancel_attempts,
+            now, cancel=True,
+            first_uncovered=force or text not in self.cancel_attempts,
         ):
             self._schedule_pending_cancel(now, text, is_stop=is_stop)
             return False
@@ -2636,8 +2645,22 @@ class IntrabarProtection:
             and order_ev is not None
             and not _order_is_closed(order_ev)
         ):
-            self.pending_cancels.pop(text, None)
-            self._cancel_order_cid(text, is_stop=is_stop_tag, order=order_ev)
+            pending_rec = self.pending_cancels.pop(text, None)
+            force_cancel = bool(
+                pending_rec is not None and pending_rec.get("young_overtake")
+            )
+            if force_cancel:
+                rec = self.cancel_attempts.get(text)
+                if rec is not None:
+                    rec["awaiting"] = False
+                    rec["done"] = False
+                    rec["next_ms"] = max(
+                        float(self._now_ms(None)),
+                        float(rec.get("last_ms") or 0.0),
+                    )
+            self._cancel_order_cid(
+                text, is_stop=is_stop_tag, order=order_ev, force=force_cancel,
+            )
             return True
         if text in self.processed_stop_accepts:
             return True
@@ -2836,6 +2859,37 @@ class IntrabarProtection:
             else:
                 return False
         order = self._order(text)
+        if no_such and order is not None and not _order_is_closed(order):
+            # A cancel sent in the loop turn that created its order overtakes the
+            # submission: "unknown order" then means "not there yet", not "gone".
+            # Keep it pending and retry as soon as the order is accepted; do not
+            # count the overtaken attempt against the cancel backoff, or an
+            # accepted order would stay (orphan) for the spacing window.
+            born = self._event_ms(getattr(order, "ts_init", None))
+            if born > 0 and 0.0 <= now - born < _YOUNG_ORDER_MS:
+                self._clear_cancel_tracking(text, terminal=False)
+                rec = self.cancel_attempts.get(text)
+                if rec is None:
+                    rec = {"count": 0}
+                    self.cancel_attempts[text] = rec
+                rec["awaiting"] = False
+                rec["done"] = False
+                rec["next_ms"] = max(
+                    float(now) + self._cancel_spacing_ms(
+                        max(1, int(rec.get("count", 1))),
+                    ),
+                    float(self.venue_throttle_at_ms or 0.0),
+                )
+                if is_stop:
+                    self.expected_stop_cancels.discard(text)
+                else:
+                    self.expected_target_cancels.discard(text)
+                self._schedule_pending_cancel(now, text, is_stop=is_stop)
+                pending = self.pending_cancels.get(text)
+                if pending is not None:
+                    pending["young_overtake"] = True
+                return True
+            no_such = True
         if no_such:
             self.reconciled_missing_ids.add(text)
             self._clear_cancel_tracking(text, terminal=True)

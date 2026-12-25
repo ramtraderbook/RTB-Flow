@@ -57,7 +57,10 @@ def test_stop_gone_at_venue_cancels_once(tmp_path, lat):
     v.pump()
     run(s, v, 2010, 25010, 50000.0, dt=100)
     cancels = [t for t, k, c in v.reqt if k == "cancel_stop"]
-    assert len(cancels) <= 2, cancels
+    # T15 V6: an "unknown order" refusal for an order younger than 5 s is
+    # retried (not treated as gone); once it is older it is declared gone.
+    assert 1 <= len(cancels) <= 4, cancels
+    assert max(cancels) >= 1010 + 5_000, cancels
     assert not problems(s, v), (problems(s, v), v.log[-10:])
 
 

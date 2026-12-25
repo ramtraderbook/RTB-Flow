@@ -42,19 +42,34 @@ Rolling anchor and trades proof: the anchor is the last counted read in which
 venue net == cache net with no order in flight and no missing session order; it
 stores the read's exchange time, its net, the filled quantity of each session
 order, and the trade ids already booked at that moment.  A healthy counted read
-refreshes the anchor (every 10 s exposed / 30 s flat).  A confirmed position
-difference queries userTrades from anchor_ms - 1 s overlap to now, in windows
-of at most 7 days (Binance's startTime/endTime limit), 500-trade pages via
-from_id, at most 3 userTrades queries per repair attempt (page limit
-protection: at most 1,500 trades in the window; three empty 7-day windows
-cover up to ~21 days without an anchor).  Trades already booked at the anchor
-are removed by their trade id (overlap handles the same-millisecond edge and
-a trade visible in one query but not yet in the other), and per order the
-remaining venue quantity is compared with the cache booked since the anchor
-(current filled - filled at anchor).  An order with one fill before the anchor
-and a lost fill after it is therefore found.  Before the first anchor or on
-any partial/failed/truncated answer (or more than the page/time budget) no
-position difference is proved.
+refreshes the anchor (every 10 s exposed / 30 s flat) and the recent anchors
+are kept for PROOF_ANCHOR_HISTORY_MS = 120 s, so a late position answer that
+agrees with a wrong cache cannot drop the anchor that precedes a lost fill.
+A confirmed position difference queries userTrades from the oldest kept anchor
+minus 1 s overlap to now, in windows of at most 7 days (Binance's
+startTime/endTime limit), 500-trade pages via from_id, at most 3 userTrades
+queries per repair attempt (page limit protection: at most 1,500 trades in
+the window; three empty 7-day windows cover up to ~21 days without an anchor).
+Every venue trade carries its order id and trade id, so the primary proof
+books each missing trade of a session order on that order itself (never as a
+separate position fill); an order whose synthetic ALGO fill already booked its
+quantity under another trade id is left alone.  Only trades of orders unknown
+to the session are left to the net proof: per candidate anchor (newest to
+oldest) the booked delta since the anchor is compared with the venue trades
+after it.  Before the first anchor or on any partial/failed/truncated answer
+(or more than the page/time budget) no position difference is proved.
+
+Stated wrong-state bounds: a difference visible at the venue is repaired (or
+reported CRITICAL and entries held) within VISIBLE_REPAIR_BOUND_MS = 30 s plus
+the REST round-trip time (10 s exposure cadence + 1 s confirmation + 12 s
+repair spacing).  A stale position answer that agrees with a wrong cache can
+hide a difference for at most PROOF_ANCHOR_HISTORY_MS = 120 s (the pre-loss
+anchor is still kept), giving STALE_PROOF_BOUND_MS = 150 s plus REST round
+trips for that case; the same bound covers trades visible later than the
+position and trades visible before it.  If a difference still cannot be proved
+after 3 repair attempts (~36 s), a CRITICAL is logged, entries are held with
+reason mass_status_unproved (exits and stops are never held), and the status
+snapshot says unproved_difference/entries_held.
 
 Repair budget: a confirmed difference repair attempt is spaced at least
 REPAIR_RETRY_INTERVAL_S = 12 s (max 5 attempts/min).  At most 8 session orders
@@ -149,10 +164,34 @@ USER_TRADES_QUERY_WEIGHT = 5.0
 USER_TRADES_PAGE_LIMIT = 500
 MAX_USER_TRADES_PAGES = 3
 USER_TRADES_OVERLAP_MS = 1_000.0
+# An agreeing read can be wrong: Binance documents positionRisk as possibly late.
+# An anchor becomes the proven fallback only when a later read, at least this
+# much newer, agrees too.
+ANCHOR_MATURITY_MS = 8_000.0
+# The rolling proof keeps the recent anchors so a late agreeing position
+# answer cannot drop the anchor that precedes a lost fill.  120 s covers a
+# stale Binance position answer many times over and keeps the query window
+# small (the userTrades page budget is for the session's own trades).
+PROOF_ANCHOR_HISTORY_MS = 120_000.0
+PROOF_ANCHOR_HISTORY_MAX = 32
+# Stated bounds (S19/T15): once a difference is visible at the venue it is
+# repaired or becomes CRITICAL + entries held within this bound plus the REST
+# round-trip time (cadence 10 s + 1 s confirmation + 12 s repair spacing).
+VISIBLE_REPAIR_BOUND_MS = 30_000.0
+# A stale/agreeing position answer can hide a difference at most this long
+# (proof anchors older than PROOF_ANCHOR_HISTORY_MS are dropped); after that
+# the pre-loss anchor still proves the lost trade, so the total wrong-state
+# bound for a stale agreeing answer is PROOF_ANCHOR_HISTORY_MS +
+# VISIBLE_REPAIR_BOUND_MS (150 s) plus REST round trips.
+STALE_PROOF_BOUND_MS = PROOF_ANCHOR_HISTORY_MS + VISIBLE_REPAIR_BOUND_MS
 USER_TRADES_MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000 - 1_000
 # A confirmed difference repair is spaced so queries stay well below the
 # 2,400/min Binance budget even with missing-order report/trade queries.
 REPAIR_RETRY_INTERVAL_S = 12.0
+# A difference that stays unproved for this many attempts (about 36 s) is said
+# aloud: nothing repairs it and the open quantity may have no stop.
+UNPROVED_CRITICAL_ATTEMPTS = 3
+UNPROVED_CRITICAL_INTERVAL_MS = 300_000.0
 # Live intrabar session order roles: 1 entry + up to 3 stops (active,
 # replacement, corrective) + 2 targets + up to 2 closes = 8 open orders.
 MAX_MISSING_ORDERS_PER_REPAIR = 8
@@ -456,6 +495,11 @@ class PeriodicMassStatusReconciler:
         # Rolling anchor: last counted read where venue net == cache net, with
         # no order in flight and no missing session order.
         self._anchor: Optional[dict[str, Any]] = None
+        # Previous anchor, confirmed by a later agreeing read (late answers).
+        self._mature_anchor: Optional[dict[str, Any]] = None
+        self._anchor_history: list[dict[str, Any]] = []
+        self._unproved_in_a_row = 0
+        self._last_unproved_log_ms: Optional[float] = None
         self._repair_not_before_ms: Optional[float] = None
         self._install_activity_hooks()
         try:
@@ -613,7 +657,11 @@ class PeriodicMassStatusReconciler:
             self._last_attempt_ms = now
             return
         elif self._next_due_ms is not None:
-            if now < self._next_due_ms - 1e-9:
+            due = self._next_due_ms
+            if exposed:
+                # A read scheduled while flat never delays an exposed session.
+                due = min(due, self._last_attempt_ms + self._exposure_interval_ms)
+            if now < due - 1e-9:
                 return
         elif now - self._last_attempt_ms < self.interval_ms(exposed) - 1e-9:
             return
@@ -874,12 +922,23 @@ class PeriodicMassStatusReconciler:
             if cid:
                 filled[cid] = _quantity_float(getattr(order, "filled_qty", 0.0))
             booked_ids.update(self._order_trade_ids(order))
-        self._anchor = {
+        previous = self._anchor
+        if previous is not None and now_ms - previous["ms"] >= ANCHOR_MATURITY_MS:
+            self._mature_anchor = previous
+        anchor = {
             "ms": float(now_ms),
             "net": float(self._venue_net(snapshot)),
             "filled": filled,
             "booked_trade_ids": booked_ids,
         }
+        self._anchor = anchor
+        cutoff = float(now_ms) - PROOF_ANCHOR_HISTORY_MS
+        history = [
+            a for a in self._anchor_history
+            if isinstance(a, dict) and float(a.get("ms", 0.0)) >= cutoff
+        ]
+        history.append(anchor)
+        self._anchor_history = history[-PROOF_ANCHOR_HISTORY_MAX:]
 
     # ── single-order report/trades and per-report repair ──────────────────
     async def _single_order_report(
@@ -1220,14 +1279,16 @@ class PeriodicMassStatusReconciler:
                         mapping.pop(self._instrument_id, None)
                 except Exception:
                     pass
+        self._anchor_history = []
+        self._mature_anchor = None
         self._anchor = None
         return True
 
     async def _session_trades_since_anchor(
-        self, now_ms: float,
+        self, now_ms: float, anchor: Optional[dict[str, Any]] = None,
     ) -> Optional[list]:
         """Venue trades in the rolling-anchor window, paged; None if partial."""
-        anchor = self._anchor
+        anchor = self._anchor if anchor is None else anchor
         if not isinstance(anchor, dict):
             return None
         anchor_ms = anchor.get("ms")
@@ -1340,35 +1401,29 @@ class PeriodicMassStatusReconciler:
             return None
         return trades
 
-    async def _unbooked_venue_qty(
-        self, now_ms: Optional[float] = None,
-    ) -> Optional[float]:
-        """Signed venue quantity since the rolling anchor not booked by cache.
-
-        Uses trades in the anchor window (with overlap, deduplicating trades
-        already booked at the anchor by trade id) minus the cache filled delta
-        since the anchor. Returns None before the first anchor or on any
-        partial/truncated answer.
-        """
-        anchor = self._anchor
-        if not isinstance(anchor, dict):
-            return None
-        if now_ms is None:
-            now_ms = self._last_now_ms or self._exchange_now_ms()
-        trades = await self._session_trades_since_anchor(float(now_ms))
-        if trades is None:
-            return None
-        booked_at_anchor = anchor.get("booked_trade_ids") or set()
-        anchor_filled = anchor.get("filled") or {}
+    def _order_maps(self) -> Optional[dict[str, Any]]:
         cache = getattr(self._strategy, "cache", None)
         if cache is None:
             return None
         filled_by_cid: dict[str, float] = {}
         vid_to_cid: dict[str, str] = {}
+        trade_ids_by_cid: dict[str, set[str]] = {}
+        synthetic_cids: set[str] = set()
         try:
             orders = cache.orders(instrument_id=self._instrument_id) or []
         except Exception:
             return None
+        client_synthetic: set[str] = set()
+        getter = getattr(self._client, "rtb_synthetic_algo_booked_ids", None)
+        if callable(getter):
+            try:
+                client_synthetic = {str(x) for x in getter()}
+            except Exception:
+                client_synthetic = set()
+        else:
+            raw = getattr(self._client, "_rtb_algo_synthetic_booked", None)
+            if raw:
+                client_synthetic = {str(x) for x in raw}
         for order in orders:
             if order is None:
                 continue
@@ -1376,17 +1431,45 @@ class PeriodicMassStatusReconciler:
             if not cid:
                 continue
             filled_by_cid[cid] = _quantity_float(getattr(order, "filled_qty", 0.0))
+            tids = self._order_trade_ids(order)
+            trade_ids_by_cid[cid] = tids
+            if cid in client_synthetic or any(
+                str(tid).upper().startswith("ALGO-") for tid in tids
+            ):
+                synthetic_cids.add(cid)
             vids = {str(v) for v in (getattr(order, "venue_order_ids", None) or [])}
             vid = getattr(order, "venue_order_id", None)
             if vid is not None:
                 vids.add(str(vid))
             for key in vids:
                 vid_to_cid[key] = cid
+        return {
+            "filled_by_cid": filled_by_cid,
+            "vid_to_cid": vid_to_cid,
+            "trade_ids_by_cid": trade_ids_by_cid,
+            "synthetic_cids": synthetic_cids,
+        }
+
+    def _unbooked_from_trades(
+        self, anchor: dict[str, Any], trades: list[Any],
+        filled_by_cid: dict[str, float], vid_to_cid: dict[str, str],
+    ) -> float:
+        anchor_ms = float(anchor.get("ms", 0.0))
+        window_start_ms = anchor_ms - USER_TRADES_OVERLAP_MS
+        booked_at_anchor = anchor.get("booked_trade_ids") or set()
+        anchor_filled = anchor.get("filled") or {}
         per_order: dict[str, float] = {}
         for trade in trades:
             tid = getattr(trade, "id", None)
             if tid is not None and str(tid) in booked_at_anchor:
                 continue
+            ttime = getattr(trade, "time", None)
+            if ttime is not None:
+                try:
+                    if int(ttime) < int(math.floor(window_start_ms)):
+                        continue
+                except (TypeError, ValueError):
+                    pass
             sign = 1.0 if getattr(trade, "buyer", False) else -1.0
             key = str(getattr(trade, "orderId", None))
             per_order[key] = per_order.get(key, 0.0) + sign * float(trade.qty)
@@ -1402,6 +1485,157 @@ class PeriodicMassStatusReconciler:
             if missing > 1e-9:
                 total += missing if qty > 0 else -missing
         return round(total, 9)
+
+    async def _unbooked_venue_qty(
+        self, now_ms: Optional[float] = None,
+        anchor: Optional[dict[str, Any]] = None,
+    ) -> Optional[float]:
+        """Signed venue quantity since the rolling anchor not booked by cache.
+
+        Used by the unknown-order net proof and by direct probes; the primary
+        repair path also books every missing trade of a session order by its
+        own trade id.
+        """
+        anchor = self._anchor if anchor is None else anchor
+        if not isinstance(anchor, dict):
+            return None
+        if now_ms is None:
+            now_ms = self._last_now_ms or self._exchange_now_ms()
+        trades = await self._session_trades_since_anchor(float(now_ms), anchor)
+        if trades is None:
+            return None
+        maps = self._order_maps()
+        if maps is None:
+            return None
+        return self._unbooked_from_trades(
+            anchor, trades, maps["filled_by_cid"], maps["vid_to_cid"],
+        )
+
+    def _proof_anchors(self) -> list[dict[str, Any]]:
+        seen: set[int] = set()
+        anchors: list[dict[str, Any]] = []
+        candidates: list[Any] = []
+        candidates.extend(reversed(self._anchor_history))
+        candidates.append(self._anchor)
+        candidates.append(self._mature_anchor)
+        for anchor in candidates:
+            if not isinstance(anchor, dict) or id(anchor) in seen:
+                continue
+            seen.add(id(anchor))
+            ms = anchor.get("ms")
+            try:
+                if ms is None or not math.isfinite(float(ms)):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            anchors.append(anchor)
+        anchors.sort(key=lambda a: float(a.get("ms", 0.0)), reverse=True)
+        return anchors
+
+    async def _fetch_proof_trades(
+        self, now_ms: float,
+    ) -> Optional[list[Any]]:
+        anchors = self._proof_anchors()
+        if not anchors:
+            return None
+        oldest = min(anchors, key=lambda a: float(a.get("ms", 0.0))) if anchors else None
+        tried: set[int] = set()
+        for anchor in (oldest, anchors[0]):
+            if anchor is None or id(anchor) in tried:
+                continue
+            tried.add(id(anchor))
+            trades = await self._session_trades_since_anchor(float(now_ms), anchor)
+            if trades is not None:
+                return trades
+        return None
+
+    def _book_missing_session_trades(
+        self, trades: list[Any], now_ms: float,
+    ) -> int:
+        """Book every venue trade of a session order whose trade id cache lacks.
+
+        This is the primary proof path: each venue trade carries its order id
+        and trade id, so it is booked on that order itself (never as a separate
+        position fill).  Orders with a synthetic ALGO fill already booked the
+        quantity under another trade id and are left untouched.
+        """
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return 0
+        maps = self._order_maps()
+        if maps is None:
+            return 0
+        vid_to_cid = maps["vid_to_cid"]
+        booked_ids = {k: set(v) for k, v in maps["trade_ids_by_cid"].items()}
+        synthetic = set(maps["synthetic_cids"])
+        def sort_key(trade: Any) -> tuple:
+            ttime = getattr(trade, "time", 0) or 0
+            tid = getattr(trade, "id", 0) or 0
+            try:
+                ttime = int(ttime)
+            except (TypeError, ValueError):
+                ttime = 0
+            try:
+                tid = int(tid)
+            except (TypeError, ValueError):
+                tid = 0
+            return (ttime, tid)
+        booked = 0
+        for trade in sorted(trades, key=sort_key):
+            tid = getattr(trade, "id", None)
+            tid_text = str(tid) if tid is not None else None
+            key = str(getattr(trade, "orderId", None))
+            cid = vid_to_cid.get(key)
+            if cid is None or cid in synthetic:
+                continue
+            if tid_text is None:
+                continue
+            if tid_text in booked_ids.get(cid, set()):
+                continue
+            order = cache.order(ClientOrderId(cid))
+            if order is None:
+                continue
+            if (
+                str(getattr(order, "strategy_id", "")) == "EXTERNAL"
+                or tid_text in self._order_trade_ids(order)
+                or any(
+                    str(t).upper().startswith("ALGO-")
+                    for t in self._order_trade_ids(order)
+                )
+            ):
+                continue
+            try:
+                fill = trade.parse_to_fill_report(
+                    account_id=self._client.account_id,
+                    instrument_id=self._instrument_id,
+                    report_id=UUID4(),
+                    ts_init=int(now_ms * 1_000_000),
+                    use_position_ids=bool(
+                        getattr(self._client, "use_position_ids", False),
+                    ),
+                )
+                fill.client_order_id = order.client_order_id
+                self._engine.reconcile_execution_report(fill)
+                booked_ids.setdefault(cid, set()).add(tid_text)
+                booked += 1
+            except Exception as exc:
+                logger.debug(
+                    "[live] periodic mass status trade %s of %s not booked: %s",
+                    tid, cid, exc,
+                )
+        return booked
+
+    def _prove_unknown_trades(
+        self, remaining: float, trades: list[Any],
+        filled_by_cid: dict[str, float], vid_to_cid: dict[str, str],
+    ) -> bool:
+        for anchor in self._proof_anchors():
+            unbooked = self._unbooked_from_trades(
+                anchor, trades, filled_by_cid, vid_to_cid,
+            )
+            if abs(unbooked - remaining) <= 1e-9:
+                return True
+        return False
 
     async def _repair(
         self, difference: dict[str, Any], snapshot: dict[str, Any], now_ms: float,
@@ -1423,15 +1657,29 @@ class PeriodicMassStatusReconciler:
         cache_net = self._cache_net()
         if cache_net is not None:
             remaining = round(difference["venue_net"] - cache_net, 9)
+        position_unproved = False
         if abs(remaining) > 1e-9 and ok:
-            unbooked = await self._unbooked_venue_qty(now_ms)
-            if (
-                unbooked is None or abs(unbooked - remaining) > 1e-9
-                or self._activity_seq != seq_before
-            ):
-                return False  # stale or partial position answer
-            if not await self._resolve_position_diff(remaining, snapshot, now_ms):
-                ok = False
+            trades = await self._fetch_proof_trades(now_ms)
+            if trades is None or self._activity_seq != seq_before:
+                return False  # stale or partial position/trades answer
+            self._book_missing_session_trades(trades, now_ms)
+            maps = self._order_maps()
+            cache_net = self._cache_net()
+            if maps is None or cache_net is None:
+                return False
+            remaining = round(difference["venue_net"] - cache_net, 9)
+            if abs(remaining) > 1e-9:
+                if not self._prove_unknown_trades(
+                    remaining, trades,
+                    maps["filled_by_cid"], maps["vid_to_cid"],
+                ):
+                    position_unproved = True
+                    ok = False
+                elif not await self._resolve_position_diff(
+                    remaining, snapshot, now_ms,
+                ):
+                    position_unproved = True
+                    ok = False
         after = self._state_signature()
         changed = before is not None and after is not None and before != after
         self._last_difference = {
@@ -1440,10 +1688,35 @@ class PeriodicMassStatusReconciler:
             "position_diff": difference["position_diff"],
             "remaining_position_diff": remaining,
             "changed": changed,
+            "position_unproved": position_unproved,
         }
+        if position_unproved:
+            return False
         if not changed:
             return False
         return True
+
+    def _note_unproved(self, summary: dict[str, Any], now_ms: float) -> None:
+        self._unproved_in_a_row += 1
+        last = self._last_unproved_log_ms
+        if self._unproved_in_a_row < UNPROVED_CRITICAL_ATTEMPTS or (
+            last is not None and now_ms - last < UNPROVED_CRITICAL_INTERVAL_MS
+        ):
+            return
+        self._last_unproved_log_ms = now_ms
+        logger.critical(
+            "[live] venue and session still differ after %d repair attempts and "
+            "the difference cannot be proved: venue_net=%s cache_net=%s "
+            "missing=%s; check the position and its stop by hand",
+            self._unproved_in_a_row, summary["venue_net"], summary["cache_net"],
+            summary["missing"],
+        )
+
+    def entry_hold_reason(self) -> Optional[str]:
+        """Hold new entries while a confirmed difference stays unproved."""
+        if self._unproved_in_a_row > 0:
+            return "mass_status_unproved"
+        return None
 
     # ── one pass ──────────────────────────────────────────────────────────
     async def _run_pass(
@@ -1487,6 +1760,7 @@ class PeriodicMassStatusReconciler:
                 if not context["difference"]:
                     self._pending_difference = None
                     self._last_difference = None
+                    self._unproved_in_a_row = 0
                     self._requested_detection_cutoff_ms = None
                     self._fast_confirmation_available = False
                     self._fast_confirmation_due = False
@@ -1521,6 +1795,7 @@ class PeriodicMassStatusReconciler:
                         )
                         if repaired:
                             self._repairs += 1
+                            self._unproved_in_a_row = 0
                             self._repaired_count += 1
                             self._last_repaired_ts_ms = now_ms
                             result = "repaired"
@@ -1531,6 +1806,7 @@ class PeriodicMassStatusReconciler:
                             )
                         else:
                             self._repair_failures += 1
+                            self._note_unproved(summary, now_ms)
                             result = "repair_deferred"
                             retry_soon = True
                 else:
@@ -1617,6 +1893,14 @@ class PeriodicMassStatusReconciler:
             "confirmed_differences": self._confirmed_differences,
             "repairs": self._repairs,
             "repair_failures": self._repair_failures,
+            "unproved_in_a_row": self._unproved_in_a_row,
+            "unproved_difference": self._unproved_in_a_row > 0,
+            "entries_held": self._unproved_in_a_row > 0,
+            "entries_hold_reason": self.entry_hold_reason(),
+            "anchor_history": len(self._anchor_history),
+            "proof_anchor_history_ms": PROOF_ANCHOR_HISTORY_MS,
+            "visible_repair_bound_ms": VISIBLE_REPAIR_BOUND_MS,
+            "stale_proof_bound_ms": STALE_PROOF_BOUND_MS,
             "last_difference": self._last_difference,
             "last_read_ts": self._last_read_ts_ms,
             "next_due_ts": self._next_due_ms,

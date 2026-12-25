@@ -2872,8 +2872,22 @@ class YAMLSignalStrategy(Strategy):
             return None
         monitor = self.__dict__.get("_live_data_delay_state")
         if monitor is None:
+            provider = self.__dict__.get("_live_clock_offset_provider")
+
+            def _clock_offset_fn():
+                getter = provider or self.__dict__.get("_live_clock_offset_provider")
+                if callable(getter):
+                    try:
+                        value = getter()
+                    except Exception:
+                        value = None
+                    if value is not None:
+                        return value
+                return self.__dict__.get("_live_clock_offset_ms")
+
             monitor = _data_pump.DataDelayMonitor(
                 use_l2=YAMLSignalStrategy._live_data_delay_uses_l2(self),
+                clock_offset_fn=_clock_offset_fn,
             )
             self.__dict__["_live_data_delay_state"] = monitor
         return monitor
@@ -3421,6 +3435,15 @@ class YAMLSignalStrategy(Strategy):
             )
             if res is not YAMLSignalStrategy._OWNER_FAULT and res:
                 return "corrective_close_pending"
+            reconciler = self.__dict__.get("_live_mass_status_reconciler")
+            checker = getattr(reconciler, "entry_hold_reason", None)
+            if callable(checker):
+                try:
+                    hold_reason = checker()
+                except Exception:
+                    hold_reason = None
+                if hold_reason:
+                    return str(hold_reason)
         return None
 
     def _intrabar_entry_guards_allow(

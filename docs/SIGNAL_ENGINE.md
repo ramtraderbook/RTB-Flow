@@ -188,6 +188,19 @@
 > antes). Los cierres de verdad sin cobertura se espacian 2 s (Z4). Una fila de
 > slice tardía que también es el trade activo pertenece al servicio correctivo
 > de cierre/stop; la vía de stop activo nunca apila otro stop (semilla 1801248).
+> T15: cada trade faltante de una orden de la sesión se contabiliza por su
+> trade id en su propia orden (el fill sintético `ALGO-*` no se duplica) y solo
+> los trades de órdenes desconocidas usan la prueba neta; se conservan anclas
+> de 120 s para que una respuesta de posición vieja que coincide con un cache
+> incorrecto no pierda la prueba. Cota: una diferencia visible se repara (o
+> pasa a CRITICAL y retiene entradas) dentro de 30 s más el round trip REST;
+> una respuesta vieja puede ocultarla hasta 120 s (150 s + REST). Tras 3
+> intentos sin prueba (~36 s) hay CRITICAL, el snapshot marca
+> `unproved_difference`/`entries_held`/`entries_hold_reason` y las entradas
+> nuevas se rechazan con `mass_status_unproved` (stops y cierres no se
+> retienen). El primer read se pide al instalar; un read programado estando
+> plano no demora a uno expuesto; un rechazo de cancelación ambiguo para una
+> orden de < 5 s se reintenta y se cancela al aceptarse.
 > Soak REST lento (20 sesiones, REST 1-3 s, stops perdidos, reintentos
 > rechazados): 20/20 recuperadas, peor primera lectura contada 9,4 s (cota 13
 > s); peor posición fantasma sin cobertura viva de stop/cierre del venue 10,25
