@@ -44,6 +44,7 @@ from nautilus_trader.adapters.binance.factories import (
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.core.datetime import millis_to_nanos
+from nautilus_trader.live.factories import LiveExecClientFactory
 from nautilus_trader.model.identifiers import ClientOrderId, PositionId, Venue
 
 SYNTHETIC_ALGO_HOLD_NS = 1_000_000_000  # 1 s of exchange time
@@ -285,7 +286,7 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
         _BASE_GENERATE_ORDER_FILLED(self, *args, **kwargs)
 
 
-class RTBBinanceExecClientFactory:
+class RTBBinanceExecClientFactory(LiveExecClientFactory):
     """Factories using RTBBinanceFuturesExecutionClient for futures accounts."""
 
     @staticmethod

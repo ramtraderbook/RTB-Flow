@@ -144,30 +144,24 @@ def test_cli_paper_and_testnet_accept_intrabar_and_tif_to_live_boundary(
     ("on_change", "limit_fok"),
     ("on_change", "limit_ioc"),
 ])
-def test_cli_testnet_exec_rejects_intrabar_and_tif_before_network(
-    tmp_path, monkeypatch, capsys, testnet_flag, mode, entry_order,
+def test_cli_testnet_exec_accepts_intrabar_and_tif_to_live_boundary(
+    tmp_path, monkeypatch, testnet_flag, mode, entry_order,
 ):
     import scripts.run_live_nautilus as live_runner
 
-    name = f"live_tn_closed_{mode}_{entry_order or 'market'}"
+    name = f"live_tn_open_{mode}_{entry_order or 'market'}"
     _write_live_probe(tmp_path, name, mode=mode, entry_order=entry_order)
     monkeypatch.setattr(live_runner, "_load_dotenv", lambda root: None)
     monkeypatch.setattr(
         live_runner, "_check_live_feed_coverage",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("crossed network/startup boundary")),
+        lambda *a, **k: (_ for _ in ()).throw(_BoundaryReached("reached live boundary")),
     )
     monkeypatch.setattr(sys, "argv", [
         "run_live_nautilus.py", "--strategy", name, "--strategies-dir", str(tmp_path),
-        testnet_flag, "--session-id", "tn-closed-001",
+        testnet_flag, "--session-id", "tn-open-001",
     ])
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(_BoundaryReached):
         live_runner.main()
-    assert exc.value.code == 2
-    err = capsys.readouterr().err
-    assert name in err
-    assert "intrabar execution on testnet is closed until the pending protection work (T8) is verified; use paper" in err
-    if entry_order:
-        assert entry_order in err
 
 
 @pytest.mark.parametrize("testnet_flag", ["--testnet-exec", "--testnet-e"])
@@ -269,7 +263,7 @@ def test_supervisor_mainnet_refuses_intrabar_and_tif_before_spawn(tmp_path):
 
 @pytest.mark.parametrize("flag", ["--testnet-exec", "--testnet-e"])
 @pytest.mark.parametrize("strategy", ["sup_interval_probe", "sup_tif_probe"])
-def test_supervisor_testnet_exec_refuses_intrabar_and_tif_before_spawn(
+def test_supervisor_testnet_exec_allows_intrabar_and_tif_to_spawn(
     tmp_path, flag, strategy,
 ):
     import scripts.trading_supervisor as ts
@@ -286,18 +280,17 @@ def test_supervisor_testnet_exec_refuses_intrabar_and_tif_before_spawn(
     )
     spawned = []
     spec = ts.NodeSpec(
-        name="sup_tn_closed", strategy=strategy, session_id="sup_tn_closed_s",
+        name="sup_tn_open", strategy=strategy, session_id="sup_tn_open_s",
         venv_python="/fake/python", extra_args=[flag],
     )
     node = ts.NodeSupervisor(
         spec, str(tmp_path), spawn_fn=lambda cmd: spawned.append(cmd) or MagicMock(),
     )
-    with pytest.raises(ValueError) as exc:
-        node.start(0.0)
-    assert spawned == []
-    msg = str(exc.value)
-    assert strategy in msg
-    assert "intrabar execution on testnet is closed until the pending protection work (T8) is verified; use paper" in msg
+    node.start(0.0)
+    assert len(spawned) == 1
+    assert flag in spawned[0]
+    assert "--strategy" in spawned[0]
+    assert strategy in spawned[0]
 
 
 # ─────────────────────────────────────────────────────────────────────────────

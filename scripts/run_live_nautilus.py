@@ -1285,10 +1285,14 @@ def _capturing_exec_client_factory(factory_cls: Any, captured: list) -> Any:
     `TradingNode.build()` constructs the execution client internally; the
     periodic mass-status reconciler (T10) needs that client instance for its
     public report generators.  Wrapping the registered factory keeps the
-    public extension point and a reference to the created client.
+    public extension point and a reference to the created client.  The wrapper
+    must be a real `LiveExecClientFactory` subclass: `TradingNodeBuilder.
+    add_exec_client_factory` rejects any other class with an error and the node
+    is built with no execution client (T18 dry1.log).
     """
+    from nautilus_trader.live.factories import LiveExecClientFactory
 
-    class _CapturingExecClientFactory:
+    class _CapturingExecClientFactory(LiveExecClientFactory):
         @staticmethod
         def create(*args: Any, **kwargs: Any) -> Any:
             client = factory_cls.create(*args, **kwargs)
@@ -1296,6 +1300,69 @@ def _capturing_exec_client_factory(factory_cls: Any, captured: list) -> Any:
             return client
 
     return _CapturingExecClientFactory
+
+
+def _registered_exec_client_for_venue(node: Any, venue: str = "BINANCE") -> Any:
+    """Return the execution client registered for `venue` on a built node."""
+    kernel = getattr(node, "kernel", None)
+    engine = getattr(kernel, "exec_engine", None) if kernel is not None else None
+    if engine is None:
+        return None
+    clients = getattr(engine, "_clients", None)
+    if isinstance(clients, dict):
+        for cid, client in clients.items():
+            if str(cid) == venue or str(getattr(client, "venue", "")) == venue:
+                return client
+    try:
+        registered = getattr(engine, "registered_clients", None)
+        if callable(registered):
+            registered = registered()
+    except Exception:
+        registered = None
+    if registered:
+        for cid in registered:
+            if str(cid) == venue:
+                return True
+    return None
+
+
+def _require_live_session_wiring(
+    node: Any, strategy: Any, *, lane: str, intrabar: bool, log: Any,
+) -> None:
+    """Fail closed (exit 2) when the built node cannot trade safely.
+
+    A session with orders must have its BINANCE execution client registered
+    after `node.build()` (a factory the builder rejects leaves the node with
+    no client and only an error log).  An intrabar session must also have the
+    periodic execution mass status and the yielding data pump installed; a
+    missing one used to only warn and let the session run.
+    """
+
+    def fail(message: str) -> None:
+        log.error(message)
+        print(f"ERROR: {message}", file=sys.stderr)
+        sys.exit(2)
+
+    if _registered_exec_client_for_venue(node, "BINANCE") is None:
+        fail(
+            f"{lane}: no execution client registered for BINANCE after node.build(); "
+            "the session would run without an execution client. Check that the "
+            "registered exec client factory is a LiveExecClientFactory subclass."
+        )
+    if not intrabar:
+        return
+    reconciler = getattr(strategy, "_live_mass_status_reconciler", None)
+    if reconciler is None:
+        fail(
+            f"{lane}: intrabar session has no periodic execution mass status "
+            "installed after node.build(); lost reports would not be repaired."
+        )
+    data_engine = getattr(getattr(node, "kernel", None), "data_engine", None)
+    if getattr(data_engine, "_data_pump", None) is None:
+        fail(
+            f"{lane}: intrabar session has no data pump installed after node.build(); "
+            "refusing to run with the stock slow data loop."
+        )
 
 
 def _install_intrabar_mass_status(
@@ -1312,11 +1379,14 @@ def _install_intrabar_mass_status(
     kernel = getattr(node, "kernel", None)
     engine = getattr(kernel, "exec_engine", None)
     if client is None or engine is None:
-        log.warning(
-            "Periodic execution mass status not installed: exec client or "
-            "execution engine unavailable; lost reports wait for a reconnect."
+        message = (
+            "Periodic execution mass status could not be installed for an "
+            "intrabar real-venue session: exec client or execution engine "
+            "unavailable after node.build(); refusing the session."
         )
-        return None
+        log.error(message)
+        print(f"ERROR: {message}", file=sys.stderr)
+        sys.exit(2)
     reconciler = install_periodic_mass_status(
         strategy, engine, client,
         loop=node.get_event_loop(),
@@ -1370,12 +1440,14 @@ def _install_intrabar_data_pump(node: Any, log: Any) -> Any:
 
 def _reject_intrabar_evaluation_live(
     loaded_strategy: Any, *, mainnet: bool = False, testnet_exec: bool = False,
+    native_brackets: bool | None = None,
 ) -> None:
-    """Rechaza intrabar/FOK-IOC en MAINNET o testnet real antes de red o nodo (exit 2).
+    """Rechaza intrabar/FOK-IOC en MAINNET o testnet real sin native brackets (exit 2).
 
-    Paper, --testnet (datos testnet con ejecución simulada) y API mode=testnet
-    corren estos modos con native brackets; el supervisor valida el mismo
-    criterio antes de hacer spawn.
+    Paper, --testnet (datos testnet con ejecución simulada), API mode=testnet y
+    sesiones testnet supervisadas (--testnet-exec) corren estos modos con
+    native brackets; el supervisor valida el mismo criterio antes de hacer
+    spawn.
     """
     if mainnet:
         from backend_nautilus.live.live_scope import mainnet_unsupported_reason
@@ -1387,7 +1459,9 @@ def _reject_intrabar_evaluation_live(
     if testnet_exec:
         from backend_nautilus.live.live_scope import testnet_exec_unsupported_reason
 
-        reason = testnet_exec_unsupported_reason(loaded_strategy)
+        reason = testnet_exec_unsupported_reason(
+            loaded_strategy, native_brackets=native_brackets,
+        )
         if reason:
             print(f"ERROR: {reason}", file=sys.stderr)
             sys.exit(2)
@@ -5877,6 +5951,10 @@ def main() -> None:
         loaded_strategy,
         mainnet=getattr(args, "mainnet_exec", False),
         testnet_exec=getattr(args, "testnet_exec", False),
+        native_brackets=(
+            bool(getattr(args, "native_brackets", False))
+            or _intrabar_run_requires_brackets
+        ),
     )
     if (
         _intrabar_run_requires_brackets
@@ -6483,6 +6561,12 @@ def main() -> None:
             exec_gate.max_position_usdt,
             exec_gate.max_daily_loss_usdt,
         )
+        # Fail closed if the node built without the execution client or the
+        # intrabar protections (checked after build, before node.run/connect).
+        _require_live_session_wiring(
+            node, strategy_inst, lane="TESTNET-EXEC",
+            intrabar=_intrabar_run_requires_brackets, log=log,
+        )
 
         # NOTE (jd-fix per CRITICAL #3): the NAUTILUS_SMOKE_MODE synthetic guard was removed.
         # Synthetic R01 observables for the automated dry_run gate are now supplied by the
@@ -6643,6 +6727,12 @@ def main() -> None:
             exec_gate.dry_run,
             exec_gate.max_position_usdt,
             exec_gate.max_daily_loss_usdt,
+        )
+        # Fail closed if the node built without the execution client (checked
+        # after build, before node.run/connect).
+        _require_live_session_wiring(
+            node, strategy_inst, lane="MAINNET-EXEC",
+            intrabar=_intrabar_run_requires_brackets, log=log,
         )
 
     else:
