@@ -176,7 +176,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills. It is a **fixed-slippage baseline, NOT a pessimistic floor**: `TradeSimulator` fills synchronously at the signal price with no next-tick drift, so it does not bound real execution from below — a live/real fill can still be worse than compat's number.
 
-### Intrabar entry evaluation (opt-in: Replay Nautilus, live paper and simulated testnet)
+### Intrabar entry evaluation (opt-in: Replay Nautilus, live paper and supervised testnet)
 
 A YAML strategy may opt into tick-driven entry evaluation with the optional
 top-level `evaluation` mapping (see `manual/MANUAL_YAML.md` for field syntax and
@@ -192,22 +192,22 @@ evaluation:
 - **Default unchanged:** absent `evaluation` or `mode: bar_close` keeps today's
   5m bar-close evaluation, price source (`ohlcv_close`) and byte-identical
   `metrics.json`, `trades.json` and `equity.json` (no new result keys).
-- **Live available today — backtest and paper; closed for real testnet and
-  mainnet (S17/T5k):** `interval`/`on_change` and `limit_fok`/`limit_ioc` run
+- **Live available today — backtest, paper and supervised testnet; mainnet
+  closed (S17/T18):** `interval`/`on_change` and `limit_fok`/`limit_ioc` run
   in Replay Nautilus and in paper (Sandbox fills). The lane modes are:
   `--testnet` (testnet market data, still Sandbox/SimulatedExchange simulated
-  fills — same execution model as paper, so it also accepts these modes), and
-  `--testnet-exec` (real order submission to Binance testnet). Until the
-  pending protection work (T8) is verified, **real testnet order submission
-  (`--testnet-exec`, including unambiguous argparse abbreviations and the
-  supervisor/API paths that request it) with `interval`/`on_change` or
-  `limit_fok`/`limit_ioc` is rejected with exit 2 before any network or node
-  creation**: `intrabar execution on testnet is closed until the pending
-  protection work (T8) is verified; use paper.` `bar_close` on `--testnet-exec`
-  is unchanged. API `mode` only accepts `paper` or `testnet` (and `testnet`
-  appends only `--testnet`, simulated execution); it can never arm
-  `--testnet-exec`. Mainnet (`--real`/`--mainnet-exec`) likewise rejects these
-  modes/orders before any network or node work. Live intrabar strategies use
+  fills — same execution model as paper, so it also accepts these modes),
+  `--testnet-exec` (real order submission to Binance testnet, accepted for
+  **supervised sessions** with automatic native brackets, the data pump, the
+  periodic mass status and the project's execution client installed in the
+  same session), and `--real`/`--mainnet-exec` (mainnet, which rejects these
+  modes/orders before any network or node work). Unattended testnet use is
+  not recommended until T17 is verified. `bar_close` on `--testnet-exec` is
+  unchanged. The supervisor allows `--testnet-exec` for these modes; HTTP API
+  `mode` only accepts `paper` or `testnet` (and `testnet` appends only
+  `--testnet`, simulated execution); it can never arm `--testnet-exec`.
+  Mainnet likewise rejects these modes/orders before any network or node
+  work. Live intrabar strategies use
   command/event timestamps from the exchange (never wall clock) and always
   enable native bracket exits for these modes (there is no bar-close
   alternative inside the bar); the runner logs that it did so. Live intrabar strategies subscribe to
@@ -696,24 +696,30 @@ evaluation:
   INFO HOLD logging.
 - **Limits (fail-closed, clear message naming the strategy and reason; same for
   `interval` and `on_change`):**
-  - **Cribado, real testnet order submission, and mainnet are rejected.**
+  - **Cribado and mainnet are rejected; testnet is supervised (T18/S17).**
     Cribado (single and batch cache evaluators) rejects intrabar strategies
-    before loading any cache. `--testnet-exec` rejects `interval`/`on_change`
-    and `limit_fok`/`limit_ioc` before any network or node work (exit 2, T8
-    closed), as do the CLI, supervisor and API entry points; plain `--testnet`
-    (testnet market data with simulated fills) and API `mode=testnet` behave
-    like paper. Mainnet (`--real`/`--mainnet-exec`) rejects these modes/orders
-    before any network or node work, as do the API and supervisor entry
-    points. Paper and simulated testnet run these modes with automatic native
-    brackets. Generator/Campaign cache callers inherit the Cribado rejection.
+    before loading any cache. `--testnet-exec` accepts `interval`/`on_change`
+    and `limit_fok`/`limit_ioc` for supervised sessions only with native
+    brackets (the runner installs them automatically, along with the data
+    pump, the periodic mass status and the project's execution client);
+    unattended testnet use is not recommended until T17 is verified. The
+    supervisor allows `--testnet-exec` for these modes; HTTP API `mode` only
+    accepts `paper` or `testnet` simulated and never arms `--testnet-exec`.
+    Plain `--testnet` (testnet market data with simulated fills) and API
+    `mode=testnet` behave like paper. Mainnet (`--real`/`--mainnet-exec`)
+    rejects these modes/orders before any network or node work, as do the API
+    and supervisor entry points. Paper and simulated testnet run these modes
+    with automatic native brackets. Generator/Campaign cache callers inherit
+    the Cribado rejection.
   - **No maker execution:** `execution.entry_order: limit` (and post-only
     maker `tp_order: limit_post_only`) is rejected. Taker LIMIT
     `execution.entry_order: limit_fok` / `limit_ioc` with mandatory
     `max_slippage_bps` (0..1000) is supported here with
-    `nautilus_trade_fill` in Replay and live paper (and simulated `--testnet`);
-    it is rejected clearly in `bar_close`, Cribado, compat, `nautilus_l2_fill`,
-    real testnet (`--testnet-exec`, T8 closed) and mainnet (see "Taker LIMIT
-    FOK/IOC entries" below).
+    `nautilus_trade_fill` in Replay, live paper, simulated `--testnet` and
+    supervised testnet (`--testnet-exec`, native brackets required); it is
+    rejected clearly in `bar_close`, Cribado, compat, `nautilus_l2_fill`, and
+    mainnet (see "Taker LIMIT FOK/IOC entries" below). Unattended testnet use
+    is not recommended until T17 is verified.
   - **Native bracket exits required:** `--legacy-bar-exits` (or
     `native_bracket_exits=False`) is rejected.
   - **No mixed settings in one engine:** loading a whole directory is tolerant
@@ -1084,10 +1090,11 @@ execution:
   top of the fill as a second charge. `max_slippage_bps` bounds the order price
   only.
 - **Scope.** `limit_fok`/`limit_ioc` require `interval` or `on_change` plus
-  `nautilus_trade_fill`. Replay and live paper (and simulated `--testnet`)
-  support them; `bar_close`, Cribado/cache, compat, `nautilus_l2_fill`, real
-  testnet (`--testnet-exec`, T8 closed) and mainnet reject them clearly
-  (testnet-exec/mainnet before any network or node work). `entry_offset_bps`
+  `nautilus_trade_fill`. Replay, live paper, simulated `--testnet` and
+  supervised testnet (`--testnet-exec`, native brackets required; unattended
+  use not recommended until T17 is verified) support them; `bar_close`,
+  Cribado/cache, compat, `nautilus_l2_fill` and mainnet reject them clearly
+  (mainnet before any network or node work). `entry_offset_bps`
   and `entry_timeout_seconds` are rejected together with these order types, and
   `max_slippage_bps` is rejected on `market`/`limit`.
 

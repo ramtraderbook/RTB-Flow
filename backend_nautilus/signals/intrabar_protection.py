@@ -629,6 +629,8 @@ class IntrabarProtection:
         rec["last_ms"] = float(now)
         rec["awaiting"] = True
         rec["done"] = False
+        # Known by the venue when this cancel left: "unknown order" then means gone.
+        rec["accepted"] = getattr(order, "venue_order_id", None) is not None
         rec["next_ms"] = float(now) + self._cancel_spacing_ms(rec["count"])
         self.cancel_attempts[text] = rec
         self._record_request(now, cancel=True)
@@ -2866,7 +2868,11 @@ class IntrabarProtection:
             # count the overtaken attempt against the cancel backoff, or an
             # accepted order would stay (orphan) for the spacing window.
             born = self._event_ms(getattr(order, "ts_init", None))
-            if born > 0 and 0.0 <= now - born < _YOUNG_ORDER_MS:
+            sent = self.cancel_attempts.get(text) or {}
+            if (
+                not sent.get("accepted")
+                and born > 0 and 0.0 <= now - born < _YOUNG_ORDER_MS
+            ):
                 self._clear_cancel_tracking(text, terminal=False)
                 rec = self.cancel_attempts.get(text)
                 if rec is None:

@@ -300,8 +300,7 @@ class DataDelayMonitor:
             self._clock_offset_ms = offset
 
     def _resolve_clock_offset_ms(self) -> float | None:
-        if self._clock_offset_ms is not None:
-            return self._clock_offset_ms
+        # Asked every time: the provider measures again during the session.
         fn = self._clock_offset_fn
         if fn is not None:
             try:
@@ -310,9 +309,7 @@ class DataDelayMonitor:
                 value = None
             if value is not None:
                 self.set_clock_offset_ms(value)
-                if self._clock_offset_ms is not None:
-                    return self._clock_offset_ms
-        return None
+        return self._clock_offset_ms
 
     def _record_delay(
         self, kind: str, delay_ms: float, now_s: float | None,
