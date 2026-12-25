@@ -124,11 +124,15 @@ def test_cli_testnet_exec_interval_reaches_all_four_protections_and_dry_run_send
 
     def fake_data_pump(node, log):
         data_pump_calls.append(node)
-        return SimpleNamespace()
+        pump = SimpleNamespace()
+        node.kernel.data_engine._data_pump = pump
+        return pump
 
     def fake_mass_status(strat, node, captured_clients, instrument_id, log):
         mass_status_calls.append((strat, node, list(captured_clients), instrument_id))
-        return None
+        reconciler = SimpleNamespace(request_read=lambda: None)
+        strat._live_mass_status_reconciler = reconciler
+        return reconciler
 
     monkeypatch.setattr(live, "_build_actors_and_strategy", build_strategy)
     monkeypatch.setattr(live, "_install_intrabar_data_pump", fake_data_pump)
@@ -160,7 +164,10 @@ def test_cli_testnet_exec_interval_reaches_all_four_protections_and_dry_run_send
                 add_actor=lambda actor: None,
                 add_strategy=lambda strat: seen.setdefault("strategy", strat),
             )
-            self.kernel = SimpleNamespace(exec_engine=object())
+            self.kernel = SimpleNamespace(
+                exec_engine=SimpleNamespace(_clients={}),
+                data_engine=SimpleNamespace(),
+            )
             seen["nodes"].append(self)
 
         def add_data_client_factory(self, venue, factory):
@@ -171,9 +178,10 @@ def test_cli_testnet_exec_interval_reaches_all_four_protections_and_dry_run_send
 
         def build(self):
             if self._exec_factory is not None:
-                self._exec_factory.create(
+                client = self._exec_factory.create(
                     None, "BINANCE", self.config, None, None, None,
                 )
+                self.kernel.exec_engine._clients["BINANCE"] = client
 
         def run(self):
             raise AssertionError("node.run() must not be reached before the boundary")

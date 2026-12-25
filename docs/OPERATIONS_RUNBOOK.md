@@ -115,6 +115,8 @@ Cuando aparece el warning `Data delay ...` (limitado por frecuencia, máximo uno
 
 ## Reconciliación periódica (S19, S20, S21)
 
+Las sesiones con órdenes contra un venue real (`--testnet-exec` con cualquier modo de evaluación y `--real`/`--mainnet-exec`) fallan cerradas con exit 2 tras `node.build()` si no hay un cliente de ejecución registrado para `BINANCE` (por ejemplo, una factory que no hereda de `LiveExecClientFactory` y el builder rechaza). En sesiones intrabar, el mismo chequeo exige además el *data pump* y el `PeriodicMassStatusReconciler` instalados; ya no alcanza con un warning. El string de error nombra la protección o el cliente faltante.
+
 `PeriodicMassStatusReconciler` (`backend_nautilus/live/mass_status.py`) corre en sesiones live intrabar de venue real. El snapshot publica `mass_status_reconciliation` con `anchor_ts`, `anchor_net`, `unproved_in_a_row`, `unproved_difference`, `entries_held`, `entries_hold_reason`, `proof_anchor_history_ms`, `visible_repair_bound_ms`, `stale_proof_bound_ms` y los contadores de lecturas/reparaciones.
 
 - Prueba por identidad de trade: cada trade del venue de una orden de la sesión que el cache no tiene se contabiliza en esa misma orden (nunca como fill separado); un fill sintético `ALGO-*` ya contabilizado no se duplica; solo los trades de órdenes desconocidas usan la prueba neta contra anclas recientes (`PROOF_ANCHOR_HISTORY_MS` = 120 s).
