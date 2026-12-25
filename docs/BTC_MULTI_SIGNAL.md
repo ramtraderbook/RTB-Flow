@@ -403,6 +403,27 @@ complete, match the fixed shift plan, and were produced once. Full numbers and l
 `D:/RTB-Flow/results/multi_signal/response/v8/` (`results.json`, `plan.json`, `run.log`,
 `shifts/`, `pred/`, `DECISIONS.md`).
 
+## Maker execution study (V10, 2026-12-25; corrected after verification)
+
+**A cost saving, not a new edge.** Posting post-only limit orders at the minute-5 open can cut trading cost on the frozen signal. The sealed saving metric left out changes carried because price ran away, which favoured P3 in advance: its sealed saving was 4.5 bps by construction and gates E1, E2, E4 and E5 could not fail. With honest saving (total profit difference against the frozen execution divided by frozen turnover), P3 is still best and passes the B gates on honest numbers (E1 3.45 bps, E2 p=0.0001, E3 pass, E4 3.84/3.19/3.43, E5 2.78); on A with 2 bps penetration P3 adds only +0.26 points a year (p 0.26).
+
+| Window | Policy | Honest saving (bps/unit) | Annual gain (points) | Fill rate |
+|---|---|---:|---:|---:|
+| A 2021-2023 | P1 | 1.37 | 0.54 | 92.7% |
+| A | P2 | 1.89 | 0.74 | 96.4% |
+| A | P3 | 2.40 | 0.95 | 98.3% (994/1011) |
+| A | P4 | 1.40 | 0.55 | 100.0% |
+| B 2024-2026 | P1 | 2.62 | 1.46 | 92.4% |
+| B | P2 | 2.98 | 1.67 | 95.9% |
+| B | P3 | 3.45 | 1.93 | 98.5% (1030/1046) |
+| B | P4 | 2.90 | 1.62 | 99.9% |
+
+P3 had 17 and 16 carries, none of which helped; fees add 1.78 and 2.51 points a year, carries cost 0.83 and 0.59. The reference charges 1.5 bps of taker slippage that real small orders do not show (+0.03, -0.10, -0.27 bps at 1, 5, 30 s); against a 5.0 bps taker P3 adds +0.36 points on A (p 0.12) and +1.09 on B (p < 0.001), so planning value is about 0.8 points a year (range 0.4 to 1.1).
+
+A tick replay (2025-11..2026-12-14, 414 orders) gives 3.76/3.53/2.98 bps at 1 tick/0.5/2 bps with a 1 s delay, close to klines (3.51/2.78 at 0.5/2 bps); 98-99% filled, median wait 6-9 s, a 9 BTC queue changes nothing at this size, and 35-62% of posts would be rejected and must be re-posted at once. Three deliberately bad months lost up to 8 bps per unit: tail risk. The gain nearly disappears at 3 bps penetration; without the 5 best episodes A rises 6.93 to 7.79% and B 3.38 to 5.23%; in 2025-04..2026-07 it is still losing (-8.82 to -6.46%/yr). Flips are weak on A only; on B all 29 filled.
+
+P3 with immediate re-posting is the candidate execution for paper. Carries are about 5 a year, so a few months cannot measure the tail; paper fills are simulated and testnet has its own book, so only small real orders show the queue. Measure real fees, taker slippage at size, rejection rate and re-post time, fill rate and wait, partial fills, and profit difference per unit including carries against a shadow taker at the same second.
+
 ## What is missing before paper trading
 
 - A supervised, continuously running collector and scorer with alerts; today the score is a
