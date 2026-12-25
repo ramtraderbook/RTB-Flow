@@ -6982,20 +6982,11 @@ def main() -> None:
         assert_testnet_safe(binance_env)
 
         armed = live_config.exec_enabled and not live_config.exec_dry_run
-        _daily_loss_ledger = None
         if armed:
             # Native-bracket testnet sessions already ran the same REST check.
             if not live_config.native_bracket_exits:
                 _require_flat_live_venue(testnet_exec_api_key, testnet_exec_api_secret, binance_env)
             strategy_inst._armed_venue_start_check = True
-            _daily_loss_ledger = _open_daily_loss_ledger(
-                "testnet", _DAILY_LOSS_ACCOUNT, log,
-                declared_result_usdt=getattr(args, "declare_daily_result", None),
-            )
-            if getattr(args, "declare_daily_result", None) is not None:
-                _apply_declared_daily_result(
-                    _daily_loss_ledger, args.declare_daily_result, log,
-                )
 
         # Import testnet exec client classes (ADR-3)
         try:
@@ -7085,6 +7076,7 @@ def main() -> None:
         # `_resolve_session_start_equity`'s docstring for why anchoring this
         # baseline to real venue equity here was a no-op, and why that is a
         # tracked deferred follow-up rather than built now).
+        _daily_loss_ledger = None
         exec_gate = ExecutionGate(
             enabled=live_config.exec_enabled,
             dry_run=live_config.exec_dry_run,
@@ -7094,7 +7086,7 @@ def main() -> None:
             session_start_equity=_resolve_session_start_equity(
                 strategy_inst, INSTRUMENT_ID, initial_capital, "TESTNET-EXEC"
             ),
-            daily_loss_ledger=_daily_loss_ledger,
+            daily_loss_ledger=None,
         )
 
         # Startup check: --leverage must not exceed the gate's configured ceiling.
@@ -7121,12 +7113,26 @@ def main() -> None:
             exec_gate.max_position_usdt,
             exec_gate.max_daily_loss_usdt,
         )
+
         # Fail closed if the node built without the execution client or the
         # intrabar protections (checked after build, before node.run/connect).
+        # Run BEFORE opening the daily-loss ledger: nothing that holds a lock
+        # (the ledger lock) may stay open when this check exits.
         _require_live_session_wiring(
             node, strategy_inst, lane="TESTNET-EXEC",
             intrabar=_intrabar_run_requires_brackets, log=log,
         )
+
+        if armed:
+            _daily_loss_ledger = _open_daily_loss_ledger(
+                "testnet", _DAILY_LOSS_ACCOUNT, log,
+                declared_result_usdt=getattr(args, "declare_daily_result", None),
+            )
+            exec_gate.daily_loss_ledger = _daily_loss_ledger
+            if getattr(args, "declare_daily_result", None) is not None:
+                _apply_declared_daily_result(
+                    _daily_loss_ledger, args.declare_daily_result, log,
+                )
 
         # NOTE (jd-fix per CRITICAL #3): the NAUTILUS_SMOKE_MODE synthetic guard was removed.
         # Synthetic R01 observables for the automated dry_run gate are now supplied by the
@@ -7174,16 +7180,6 @@ def main() -> None:
         if not live_config.mainnet_exec_dry_run:
             _require_flat_live_venue(mainnet_exec_api_key, mainnet_exec_api_secret, binance_env)
             strategy_inst._armed_venue_start_check = True
-        _daily_loss_ledger = None
-        if live_config.mainnet_exec_enabled and not live_config.mainnet_exec_dry_run:
-            _daily_loss_ledger = _open_daily_loss_ledger(
-                "mainnet", _DAILY_LOSS_ACCOUNT, log,
-                declared_result_usdt=getattr(args, "declare_daily_result", None),
-            )
-            if getattr(args, "declare_daily_result", None) is not None:
-                _apply_declared_daily_result(
-                    _daily_loss_ledger, args.declare_daily_result, log,
-                )
 
         # Import mainnet exec client classes (same stock factory as testnet, only
         # `environment` differs — design decision "Exec-client factory").
@@ -7275,6 +7271,7 @@ def main() -> None:
         # `_resolve_session_start_equity`'s docstring for why anchoring this
         # baseline to real venue equity here was a no-op, and why that is a
         # tracked deferred follow-up rather than built now).
+        _daily_loss_ledger = None
         exec_gate = ExecutionGate(
             enabled=live_config.mainnet_exec_enabled,
             dry_run=live_config.mainnet_exec_dry_run,
@@ -7284,7 +7281,7 @@ def main() -> None:
             session_start_equity=_resolve_session_start_equity(
                 strategy_inst, INSTRUMENT_ID, initial_capital, "MAINNET"
             ),
-            daily_loss_ledger=_daily_loss_ledger,
+            daily_loss_ledger=None,
         )
 
         if args.leverage > exec_gate.max_leverage:
@@ -7305,12 +7302,25 @@ def main() -> None:
             exec_gate.max_position_usdt,
             exec_gate.max_daily_loss_usdt,
         )
+
         # Fail closed if the node built without the execution client (checked
-        # after build, before node.run/connect).
+        # after build, before node.run/connect). Run BEFORE opening the
+        # daily-loss ledger so its lock cannot stay open when this check exits.
         _require_live_session_wiring(
             node, strategy_inst, lane="MAINNET-EXEC",
             intrabar=_intrabar_run_requires_brackets, log=log,
         )
+
+        if live_config.mainnet_exec_enabled and not live_config.mainnet_exec_dry_run:
+            _daily_loss_ledger = _open_daily_loss_ledger(
+                "mainnet", _DAILY_LOSS_ACCOUNT, log,
+                declared_result_usdt=getattr(args, "declare_daily_result", None),
+            )
+            exec_gate.daily_loss_ledger = _daily_loss_ledger
+            if getattr(args, "declare_daily_result", None) is not None:
+                _apply_declared_daily_result(
+                    _daily_loss_ledger, args.declare_daily_result, log,
+                )
 
     else:
         # ── Paper (Sandbox) path — native by default (nautilus-paper-native-same-path) ─

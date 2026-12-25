@@ -41,6 +41,9 @@ def _offline_launcher(monkeypatch, live, tmp_path, name: str, *, mode: str):
     )
     monkeypatch.setattr(live, "_resolve_flatten_file", lambda args: str(tmp_path / "flatten"))
     monkeypatch.setattr(
+        live, "_DAILY_LOSS_LEDGER_DIR", str(tmp_path / "daily_loss_ledger"),
+    )
+    monkeypatch.setattr(
         live, "_read_crash_recovery_state",
         lambda *a: {"capital": 1000.0, "position": None, "recovery_status": "ok"},
     )
@@ -324,6 +327,15 @@ def test_mainnet_exec_branch_fails_closed_when_build_registers_no_exec_client(
     monkeypatch.delenv("BINANCE_FUTURES_TESTNET_API_SECRET", raising=False)
     monkeypatch.setattr(gate, "assert_mainnet_safe", lambda *a, **k: None)
     monkeypatch.setattr(gate, "check_mainnet_confirm_token", lambda *a, **k: True)
+    receipt_calls = []
+    monkeypatch.setattr(
+        live, "_check_latency_receipt",
+        lambda strategy, **kw: receipt_calls.append(("latency", strategy, kw)),
+    )
+    monkeypatch.setattr(
+        live, "_check_robustness_receipt",
+        lambda strategy, **kw: receipt_calls.append(("robustness", strategy, kw)),
+    )
     monkeypatch.setattr(
         live, "_handle_mainnet_reconciliation",
         lambda *a, **k: (_ for _ in ()).throw(_BoundaryReached("reached")),
@@ -349,6 +361,94 @@ def test_mainnet_exec_branch_fails_closed_when_build_registers_no_exec_client(
     assert "ERROR" in err
     assert "BINANCE" in err
     assert "execution client" in err.lower()
+    # The mainnet receipts gate ran with fakes and passed before the real node,
+    # so the refusal comes from the BINANCE wiring check after node.build().
+    assert [call[0] for call in receipt_calls] == ["latency", "robustness"]
+    assert all(call[2]["lane"] == "mainnet-exec" for call in receipt_calls)
+
+
+def test_testnet_exec_wiring_failure_leaves_no_ledger_lock(
+    tmp_path, monkeypatch, live_loop, capsys,
+):
+    from nautilus_trader.live import node as node_module
+
+    import scripts.run_live_nautilus as live
+    from backend_nautilus.live.daily_loss_ledger import (
+        DailyLossLedger,
+        default_ledger_path,
+    )
+
+    name = "t18_testnet_wiring_no_ledger_lock"
+    _offline_launcher(monkeypatch, live, tmp_path, name, mode="interval")
+    _testnet_env(monkeypatch, armed=True)
+    monkeypatch.setattr(
+        live, "_handle_testnet_reconciliation",
+        lambda *a, **k: (_ for _ in ()).throw(_BoundaryReached("reached")),
+    )
+    real_cls = node_module.TradingNode
+
+    class ClearingNode(real_cls):
+        def build(self):
+            super().build()
+            self.kernel.exec_engine._clients.clear()
+
+    monkeypatch.setattr(node_module, "TradingNode", ClearingNode)
+    monkeypatch.setattr(sys, "argv", [
+        "run_live_nautilus.py", *_testnet_argv(name, tmp_path),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        live.main()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "BINANCE" in err
+    assert "execution client" in err.lower()
+
+    # The wiring check failed before the daily-loss ledger was opened, so the
+    # ledger for this temp root is free to open right away in this process.
+    ledger_root = tmp_path / "daily_loss_ledger"
+    path = default_ledger_path(
+        ledger_root, "testnet", live._DAILY_LOSS_ACCOUNT,
+    )
+    with DailyLossLedger(
+        path, lane="testnet", account=live._DAILY_LOSS_ACCOUNT,
+    ) as ledger:
+        assert ledger.realized_for_day(ledger.utc_day_for_ts(None)) == 0.0
+
+
+def test_testnet_exec_armed_keeps_ledger_and_exposure_gate(
+    tmp_path, monkeypatch, live_loop,
+):
+    from nautilus_trader.live import node as node_module
+
+    import scripts.run_live_nautilus as live
+
+    name = "t18_testnet_armed_gate"
+    _offline_launcher(monkeypatch, live, tmp_path, name, mode="interval")
+    _testnet_env(monkeypatch, armed=True)
+    monkeypatch.setenv("TESTNET_MAX_POSITION_USDT", "321")
+    captured = {}
+
+    def boundary(node, strategy_inst, *args, **kwargs):
+        captured["strategy"] = strategy_inst
+        raise _BoundaryReached("reached")
+
+    monkeypatch.setattr(live, "_handle_testnet_reconciliation", boundary)
+    monkeypatch.setattr(sys, "argv", [
+        "run_live_nautilus.py", *_testnet_argv(name, tmp_path),
+    ])
+    ledger_to_close = None
+    try:
+        with pytest.raises(_BoundaryReached, match="reached"):
+            live.main()
+        gate = captured["strategy"]._config.execution_gate
+        assert gate.enabled is True
+        assert gate.dry_run is False
+        assert gate.max_position_usdt == pytest.approx(321.0)
+        assert gate.daily_loss_ledger is not None
+        ledger_to_close = gate.daily_loss_ledger
+    finally:
+        if ledger_to_close is not None:
+            ledger_to_close.close()
 
 
 def test_intrabar_testnet_exec_fails_closed_without_mass_status(

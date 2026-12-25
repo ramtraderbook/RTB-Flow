@@ -579,6 +579,10 @@ The trading supervisor monitors each node independently:
 | Intentional stop | `stop.request` file present | mark `STOPPED`, never restart |
 | Ceiling hit | 5 crashes in 30-minute rolling window | mark node `HALTED`, write `gaveup.json`, other nodes continue |
 
+If a live process dies with an open position, the native stop stays at Binance
+(proved on testnet). The order is: stop the bot, look at the venue read-only,
+and flatten if needed (see `docs/REAL_OPERATION_GUIDE.md`).
+
 The heartbeat staleness threshold (45 s) measures process liveness, not WS connectivity. The
 `_PublisherThread` writes `snapshot.json` every 500 ms regardless of WebSocket state, so a WS
 reconnect (5–60 s) never triggers a false restart.
@@ -735,8 +739,11 @@ synthetic dry_run reachability + emission check.
    `--allow-robustness-unvalidated`.
 5. `--testnet-exec` requires a dedicated `--session-id`, and an armed startup
    refuses a venue that is not flat (see the flatten tool in the operator
-   guide). Event modes (`interval`/`on_change`) and `limit_fok`/`limit_ioc`
-   remain refused on real testnet until a supervised testnet session passes.
+   guide). Supervised testnet accepts `interval`/`on_change` and
+   `limit_fok`/`limit_ioc` with native brackets (automatic for intrabar;
+   refused without them); the supervised testnet sessions passed on
+   2026-12-25. Unattended use is not recommended until T17 of
+   `odd/tasks/event-trading-live.md` is verified; mainnet keeps refusing them.
 
 **Run:**
 ```bash
@@ -876,17 +883,20 @@ local con env vars del operador (ningún endpoint HTTP arma mainnet), y armar el
 además de todos los defaults invertidos, evidencia sostenida de testnet más un enable manual
 multi-paso. Ver el runbook secuencial abajo.
 
-**Intrabar event strategies — available today in backtest and paper; real
-testnet and mainnet closed:** `evaluation.mode: interval` and `on_change`
-(including `limit_fok`/`limit_ioc`) run in Replay Nautilus and in paper with
-the same strategy code; paper (and simulated `--testnet`, which uses testnet
-market data with Sandbox/SimulatedExchange fills; API `mode=testnet` appends
-only `--testnet`) always enables native bracket exits for those modes and the
-runner logs it. Real order submission on testnet (`--testnet-exec`, every
-argparse abbreviation and supervisor path) rejects `interval`/`on_change` and
-`limit_fok`/`limit_ioc` with exit 2 before any network or node work; the
-refusal says what is closed and that a supervised testnet session that passes
-with these modes lifts it. `bar_close` on `--testnet-exec` is unchanged.
+**Intrabar event strategies — available in backtest, paper and supervised real
+testnet; mainnet closed:** `evaluation.mode: interval` and `on_change`
+(including `limit_fok`/`limit_ioc`) run in Replay Nautilus, in paper and in
+supervised testnet with the same strategy code; paper (and simulated
+`--testnet`, which uses testnet market data with Sandbox/SimulatedExchange
+fills; API `mode=testnet` appends only `--testnet`) always enables native
+bracket exits for those modes and the runner logs it. Real order submission on
+testnet (`--testnet-exec`, every argparse abbreviation and supervisor path)
+accepts `interval`/`on_change` and `limit_fok`/`limit_ioc` only with native
+brackets (automatic for intrabar; without them it rejects with exit 2 before
+any network or node work). The supervised testnet sessions passed on
+2026-12-25; unattended use is not recommended until T17 of
+`odd/tasks/event-trading-live.md` is verified. `bar_close` on `--testnet-exec`
+is unchanged.
 Protection faults are visible in the snapshot/API (bounded `owner.faults`,
 per-session count and last fault under
 `protection_faults`/`protection_fault_count`/`protection_fault_last`, one
@@ -899,9 +909,9 @@ than the decision, never from a stale burst. After a TP1 partial the live stop
 is resized to the confirmed remainder for all intrabar entry types. Mainnet
 (`--real`/`--mainnet-exec`) also rejects `interval`/`on_change`,
 `limit_fok`/`limit_ioc` and `--native-brackets` with exit 2 before any network
-or node work (CLI, API and supervisor); it stays refused until the supervised
-testnet session passes and a later task installs their protection in the
-mainnet lane. Depth actors remain SCREENING-only and are rejected outside
+or node work (CLI, API and supervisor); it stays refused until a later task
+installs their protection in the mainnet lane (the supervised testnet session
+already passed). Depth actors remain SCREENING-only and are rejected outside
 paper as documented in the operator guide. Testnet restart with a persisted
 open position still refuses to arm (fail-closed reconciliation); paper Sandbox
 boots flat. Session snapshots/API listings include `evaluation_mode`,

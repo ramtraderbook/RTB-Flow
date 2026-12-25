@@ -21,14 +21,21 @@ def test_testnet_exec_refusal_names_refused_modes_and_what_lifts_it():
             "b": _strategy(mode="on_change", entry_order="limit_fok", name="probe_tif"),
         }
     )
-    reason = live_scope.testnet_exec_unsupported_reason(loaded)
+    # Present rule: supervised testnet accepts these modes with native brackets.
+    assert live_scope.testnet_exec_unsupported_reason(loaded) is None
+    assert live_scope.testnet_exec_unsupported_reason(loaded, native_brackets=True) is None
+    # Without native brackets testnet refuses them and names modes and the lift.
+    reason = live_scope.testnet_exec_unsupported_reason(
+        loaded, native_brackets=False,
+    )
     assert reason is not None
     assert "probe_interval" in reason
     assert "probe_tif" in reason
-    assert "real order submission on TESTNET (--testnet-exec) is closed" in reason
+    assert "real order submission on TESTNET (--testnet-exec)" in reason
     assert "intrabar evaluation" in reason
     assert "taker LIMIT FOK/IOC entries" in reason
-    assert "supervised testnet session" in reason
+    assert "native bracket exits" in reason
+    assert "--native-brackets" in reason
     assert "T8" not in reason
 
 

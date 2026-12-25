@@ -43,8 +43,8 @@ def requires_intrabar_native_brackets(loaded_or_strategies: Any) -> bool:
 def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
     """Return a clear mainnet refusal for intrabar modes / FOK-IOC entries.
 
-    Mainnet keeps refusing them until the supervised testnet session passes and
-    a later task installs their protection in the mainnet lane.
+    Mainnet keeps refusing them: the supervised testnet session has passed,
+    but a later task must install their protection in the mainnet lane.
     """
     strategies = _strategies(loaded_or_strategies)
     intrabar = []
@@ -74,9 +74,9 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             "supported on MAINNET (--real/--mainnet-exec): "
             + ", ".join(intrabar)
             + ". interval/on_change run in paper and testnet only; use "
-            "evaluation.mode=bar_close or omit evaluation. This refusal is "
-            "lifted only after a supervised testnet session passes with these "
-            "modes and a later task installs their protection in the mainnet lane."
+            "evaluation.mode=bar_close or omit evaluation. This refusal stays "
+            "until a later task installs their protection in the mainnet lane "
+            "(the supervised testnet session has passed with these modes)."
         )
     if tif:
         problems.append(
@@ -84,9 +84,9 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             "are not supported on MAINNET (--real/--mainnet-exec): "
             + ", ".join(tif)
             + ". limit_fok/limit_ioc run in paper and testnet only; use "
-            "execution.entry_order=market. This refusal is lifted only after a "
-            "supervised testnet session passes with these modes and a later task "
-            "installs their protection in the mainnet lane."
+            "execution.entry_order=market. This refusal stays until a later task "
+            "installs their protection in the mainnet lane (the supervised "
+            "testnet session has passed with these modes)."
         )
     if not problems:
         return None
