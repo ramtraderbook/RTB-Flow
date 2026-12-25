@@ -151,6 +151,7 @@ def normalize_history_record(data: Any) -> dict | None:
         "contributions_ridge": _normalize_contributions(data.get("contributions_ridge")),
         "decision_ts": _iso_ms(decision_ms) if decision_ms is not None else None,
         "execution_ts": _iso_ms(_parse_ts_ms(data.get("execution_ts"))) if _parse_ts_ms(data.get("execution_ts")) is not None else None,
+        "execution_price": _num(data.get("execution_price")),
         "decision_score_percentile": _num(data.get("decision_score_percentile")),
         "decision_status": _text(data.get("decision_status")),
         "target_exposure": _num(data.get("target_exposure")),
@@ -176,9 +177,33 @@ def empty_model_history(status: str, reason: str | None, hours: int) -> dict:
     }
 
 
+def _execution_prices_by_decision(path: str | Path) -> dict[int, float | int]:
+    """Optional decision_ts -> execution_price map from the positions file."""
+    try:
+        lines, _ = _read_jsonl(Path(path), MAX_POSITIONS_BYTES, MAX_POSITIONS_LINES)
+    except (OSError, UnicodeError):
+        return {}
+    out: dict[int, float | int] = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line, parse_constant=_reject_constant)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        decision_ms = _parse_ts_ms(data.get("decision_ts"))
+        price = _num(data.get("execution_price"))
+        if decision_ms is not None and price is not None:
+            out[decision_ms] = price
+    return out
+
+
 def load_model_history(path: str | Path, now_ms: int, hours: int = 168, *,
                        max_bytes: int = MAX_HISTORY_BYTES,
-                       max_lines: int = MAX_HISTORY_LINES) -> dict:
+                       max_lines: int = MAX_HISTORY_LINES,
+                       positions_path: str | Path | None = None) -> dict:
     hours = int(hours)
     if not (1 <= hours <= MODEL_HISTORY_MAX_HOURS):
         raise ValueError(f"hours must be in 1..{MODEL_HISTORY_MAX_HOURS}")
@@ -216,6 +241,13 @@ def load_model_history(path: str | Path, now_ms: int, hours: int = 168, *,
     start_ms = latest_ms - (hours - 1) * HOUR_MS
     selected = [records_by_hour[ms] for ms in sorted(records_by_hour)
                 if start_ms <= ms <= latest_ms]
+    if positions_path is not None:
+        prices = _execution_prices_by_decision(positions_path)
+        if prices:
+            for rec in selected:
+                dms = _parse_ts_ms(rec.get("decision_ts"))
+                if dms is not None and dms in prices:
+                    rec["execution_price"] = prices[dms]
     if int(now_ms) - latest_ms > MODEL_SCORE_STALE_AFTER_MS:
         status, reason = "stale", "latest_hour_stale"
     else:

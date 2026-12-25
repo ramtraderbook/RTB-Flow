@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "chosen": "01-cabina.html",
+  "handoffs": {
+    "01-cabina.html": {
+      "status": "sent",
+      "queued": false,
+      "sentAt": "2026-12-25T16:40:42.457Z",
+      "startedAt": null,
+      "implementedAt": null
+    }
+  }
+}
