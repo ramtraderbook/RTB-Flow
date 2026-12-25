@@ -1370,12 +1370,14 @@ def _install_intrabar_data_pump(node: Any, log: Any) -> Any:
 
 def _reject_intrabar_evaluation_live(
     loaded_strategy: Any, *, mainnet: bool = False, testnet_exec: bool = False,
+    native_brackets: bool | None = None,
 ) -> None:
-    """Rechaza intrabar/FOK-IOC en MAINNET o testnet real antes de red o nodo (exit 2).
+    """Rechaza intrabar/FOK-IOC en MAINNET o testnet real sin native brackets (exit 2).
 
-    Paper, --testnet (datos testnet con ejecución simulada) y API mode=testnet
-    corren estos modos con native brackets; el supervisor valida el mismo
-    criterio antes de hacer spawn.
+    Paper, --testnet (datos testnet con ejecución simulada), API mode=testnet y
+    sesiones testnet supervisadas (--testnet-exec) corren estos modos con
+    native brackets; el supervisor valida el mismo criterio antes de hacer
+    spawn.
     """
     if mainnet:
         from backend_nautilus.live.live_scope import mainnet_unsupported_reason
@@ -1387,7 +1389,9 @@ def _reject_intrabar_evaluation_live(
     if testnet_exec:
         from backend_nautilus.live.live_scope import testnet_exec_unsupported_reason
 
-        reason = testnet_exec_unsupported_reason(loaded_strategy)
+        reason = testnet_exec_unsupported_reason(
+            loaded_strategy, native_brackets=native_brackets,
+        )
         if reason:
             print(f"ERROR: {reason}", file=sys.stderr)
             sys.exit(2)
@@ -5877,6 +5881,10 @@ def main() -> None:
         loaded_strategy,
         mainnet=getattr(args, "mainnet_exec", False),
         testnet_exec=getattr(args, "testnet_exec", False),
+        native_brackets=(
+            bool(getattr(args, "native_brackets", False))
+            or _intrabar_run_requires_brackets
+        ),
     )
     if (
         _intrabar_run_requires_brackets

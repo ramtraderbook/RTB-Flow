@@ -17,7 +17,8 @@
 > interval` u `on_change`, además de MARKET se admite `execution.entry_order:
 > limit_fok` o `limit_ioc` con `max_slippage_bps` obligatorio (0..1000): LIMIT
 > taker (`post_only=False`) con peor precio redondeado a favor, enviado en la
-> cotización emparejada siguiente en Replay; en live paper (y `--testnet` simulado) se envía en
+> cotización emparejada siguiente en Replay; en live paper (y `--testnet` simulado) y
+> en sesiones testnet supervisadas (`--testnet-exec`) se envía en
 > la decisión si el libro real de cotizaciones no es más viejo que el trade de
 > decisión (y no lo excede por más de 1 s de tiempo de exchange), si no espera la
 > próxima cotización/trade fresco. El libro de paper intrabar se alimenta solo del
@@ -69,27 +70,29 @@
 > cantidad abierta real y las órdenes vivas en cache (no un flag
 > `close_in_flight` obsoleto) y sigue actuando en eventos posteriores bajo el
 > espaciamiento normal. Replay Nautilus
-> fresco y live paper (y `--testnet` simulado) con `nautilus_trade_fill` (native brackets
-> automáticos y stream de cotizaciones real); se rechaza en `bar_close`, Cribado,
-> compat, L2 y mainnet (mainnet antes de red/nodo). Detalle y métricas (`entry_order`,
+> fresco y live paper (y `--testnet` simulado) y en sesiones testnet supervisadas
+> (`--testnet-exec`) con `nautilus_trade_fill` (native brackets automáticos y stream
+> de cotizaciones real); se rechaza en `bar_close`, Cribado, compat, L2 y mainnet
+> (mainnet antes de red/nodo). Detalle y métricas (`entry_order`,
 > `max_slippage_bps`, `liquidity_assumption`, `entries_killed`,
 > `entries_refused`, `entries_refused_by_reason`) en
 > `manual/MANUAL_YAML.md` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
 
-> **Disponibilidad hoy (T5k/S17):** estos modos/órdenes corren en backtest
-> (Replay Nautilus) y en paper (fills Sandbox; `--testnet` simulado usa datos de
+> **Disponibilidad hoy (T18/S17):** estos modos/órdenes corren en backtest
+> (Replay Nautilus), en paper (fills Sandbox; `--testnet` simulado usa datos de
 > testnet con los mismos fills simulados y API `mode=testnet` agrega solo
-> `--testnet`). La **ejecución real en testnet** (`--testnet-exec`, cualquier
-> abreviatura de argparse y el supervisor) queda **cerrada** para
-> `interval`/`on_change` y `limit_fok`/`limit_ioc` hasta verificar T8: sale con
-> código 2 antes de red/nodo con el mensaje "intrabar execution on testnet is
-> closed until the pending protection work (T8) is verified; use paper."
-> `bar_close` sigue igual. **Mainnet** sigue rechazado/bloqueado. Las fallas de
-> protección se ven: `owner.faults` acotado, conteo por sesión y última falla en
-> snapshot/API (`protection_faults`, `protection_fault_count`,
-> `protection_fault_last`), un CRITICAL por posición (se resetea con posición
-> nueva), y `_service_corrective`/`_last_price_fallback` pasan por el mismo
-> guard.
+> `--testnet`) y en **sesiones testnet supervisadas** con `--testnet-exec`
+> (envío real de órdenes a Binance testnet, con native brackets automáticos,
+> data pump, mass status periódico y el cliente de ejecución propio del
+> proyecto instalados en la misma sesión). El supervisor permite
+> `--testnet-exec` para estos modos; la API HTTP sigue aceptando solo `paper` o
+> `testnet` simulado y nunca arma `--testnet-exec`. El uso **desatendido** en
+> testnet no se recomienda hasta verificar T17. `bar_close` sigue igual.
+> **Mainnet** sigue rechazado/bloqueado. Las fallas de protección se ven:
+> `owner.faults` acotado, conteo por sesión y última falla en snapshot/API
+> (`protection_faults`, `protection_fault_count`, `protection_fault_last`), un
+> CRITICAL por posición (se resetea con posición nueva), y
+> `_service_corrective`/`_last_price_fallback` pasan por el mismo guard.
 > **T9 — protección con eventos reales de Nautilus/Binance:** la frontera de
 > callbacks normaliza una sola vez ids (`ClientOrderId`), lados (enum/NUMÉRICO
 > 1/2), tipos y cantidades; la clasificación de stops/cierres se deriva del

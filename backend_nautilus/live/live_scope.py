@@ -85,12 +85,20 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
     return " | ".join(problems)
 
 
-def testnet_exec_unsupported_reason(loaded_or_strategies: Any) -> str | None:
+def testnet_exec_unsupported_reason(
+    loaded_or_strategies: Any, *, native_brackets: bool | None = None,
+) -> str | None:
     """Return a clear refusal for REAL testnet order submission (--testnet-exec).
 
+    Supervised testnet sessions accept intrabar evaluation (interval/on_change)
+    and taker LIMIT FOK/IOC entries only with native brackets. The launcher
+    automatically enables native brackets for these modes in paper/testnet and
+    installs the data pump, the periodic mass status and the project's
+    execution client; callers that spawn it (supervisor) therefore leave
+    ``native_brackets`` as None. Passing ``native_brackets=False`` explicitly
+    refuses these modes so no path can run them on testnet without brackets.
     Testnet market data with simulated execution (--testnet, API mode=testnet)
-    is paper-like and accepts these modes; only real testnet submission is
-    closed until the pending protection work (T8) is verified.
+    remains paper-like. Mainnet has its own refusal.
     """
     strategies = _strategies(loaded_or_strategies)
     intrabar = []
@@ -112,26 +120,15 @@ def testnet_exec_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             name = getattr(strategy, "name", "?")
             tif.append(f"'{name}' (execution.entry_order={order or 'limit_tif'})")
     problems = []
-    if intrabar:
+    if native_brackets is False and (intrabar or tif):
+        targets = ", ".join(intrabar + tif)
         problems.append(
-            "real order submission on TESTNET (--testnet-exec) is closed for "
-            "intrabar evaluation (evaluation.mode=interval/on_change): "
-            + ", ".join(intrabar)
-            + ". intrabar execution on testnet is closed until the pending "
-            "protection work (T8) is verified; use paper. Use --testnet "
-            "without --testnet-exec for simulated execution on testnet market "
-            "data, or evaluation.mode=bar_close."
-        )
-    if tif:
-        problems.append(
-            "real order submission on TESTNET (--testnet-exec) is closed for "
-            "taker LIMIT FOK/IOC entries "
-            "(execution.entry_order=limit_fok/limit_ioc): "
-            + ", ".join(tif)
-            + ". intrabar execution on testnet is closed until the pending "
-            "protection work (T8) is verified; use paper. Use --testnet "
-            "without --testnet-exec for simulated execution on testnet market "
-            "data, or execution.entry_order=market."
+            "real order submission on TESTNET (--testnet-exec) for intrabar "
+            "evaluation or taker LIMIT FOK/IOC entries requires native bracket "
+            "exits: "
+            + targets
+            + ". Use native brackets (--native-brackets, enabled automatically "
+            "for interval/on_change on paper/testnet)."
         )
     if not problems:
         return None
