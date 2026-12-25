@@ -12,6 +12,10 @@ import asyncio
 import importlib.util
 
 import msgspec
+from nautilus_trader.core.uuid import UUID4
+from nautilus_trader.execution.reports import OrderStatusReport
+from nautilus_trader.model.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from nautilus_trader.model.identifiers import PositionId, VenueOrderId
 import logging
 from collections import Counter
 from pathlib import Path
@@ -398,14 +402,15 @@ def test_excess_trades_for_a_single_order_are_rejected(make, direction):
     assert trade_status == "fills_excess"
 
 
-def _add_venue_trade(v, order_id, side, qty, time_ms, price=50_000.0):
+def _add_venue_trade(v, order_id, side, qty, time_ms, price=50_000.0, tid=None):
     v.trades.append((
-        next(v.tid), int(time_ms - D.B),
+        next(v.tid) if tid is None else int(tid), int(time_ms - D.B),
         {"oid": order_id, "S": side}, float(qty), float(price),
     ))
 
 
-def _trade_api(v, *, server_cap=500, default_cap=500, fail_after=None):
+def _trade_api(v, *, server_cap=500, default_cap=500, fail_after=None,
+               max_window_ms=None):
     """Wrap the double's userTrades endpoint like Binance (filters/limit)."""
     original = v.query_user_trades
     calls = []
@@ -421,6 +426,12 @@ def _trade_api(v, *, server_cap=500, default_cap=500, fail_after=None):
         })
         if fail_after is not None and len(calls) > fail_after:
             raise D.err(-1003, "Too many requests.")
+        if (
+            max_window_ms is not None
+            and start_time is not None and end_time is not None
+            and int(end_time) - int(start_time) > int(max_window_ms)
+        ):
+            raise D.err(-1127, "Time range exceeds 7 days.")
         rows = list(await original(symbol=symbol))
         if order_id is not None:
             rows = [
@@ -448,69 +459,80 @@ def _trade_api(v, *, server_cap=500, default_cap=500, fail_after=None):
     return calls
 
 
+def _drain_loop(v, turns=8):
+    for _ in range(turns):
+        v.loop.run_until_complete(asyncio.sleep(0))
+
+
 @DIRS
 @pytest.mark.parametrize("server_cap", [1000, 500])
 @pytest.mark.parametrize("lost", ["entry", "exit"])
-def test_unbooked_trades_use_session_start_and_start_position(
+def test_rolling_anchor_ignores_earlier_history_and_start_position(
     make, direction, server_cap, lost,
 ):
-    """Point 1: earlier/manual history and a cut history must not block repair."""
+    """Rolling anchor: earlier/manual history and a booked start position."""
     s, v = make(direction, lat=20, ack=20)
     sign = 1 if direction == "LONG" else -1
     side = "BUY" if direction == "LONG" else "SELL"
-    # 700 trades of an earlier session that ended flat (complete net 0; a
-    # 500-trade cut leaves a nonzero tail).
     for i in range(700):
         side_i = side if i < 350 else ("SELL" if side == "BUY" else "BUY")
         _add_venue_trade(v, 8_000_000 + i, side_i, 0.001, D.B - 100_000 + i)
-    # One manual trade before this session start leaves a position at start.
     _add_venue_trade(v, 8_900_000, side, 0.02, D.B - 1_000)
-    v.pos = round(sign * 0.02, 3)
-    calls = _trade_api(v, server_cap=server_cap, default_cap=server_cap)
-    D.enter(s, v)
-    _run(s, v, 2_000, dt=50)
-    # A lost entry or exit slice of this session (venue trade without report).
+    _book_startup_position(s, v, direction, 0.02)
+    calls = _trade_api(
+        v, server_cap=server_cap, default_cap=server_cap,
+        max_window_ms=7 * 86_400_000,
+    )
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    reconciler.poll(D.B + 1_000, exposed=True)
+    reconciler.poll(D.B + 11_000, exposed=True)
+    _drain_loop(v)
+    assert reconciler.status()["anchor_ts"] == D.B + 11_000
     if lost == "entry":
-        _add_venue_trade(v, 8_950_001, side, 0.01, D.B + v.t + 10)
+        _add_venue_trade(v, 8_950_001, side, 0.01, D.B + 12_000)
         v.pos = round(v.pos + sign * 0.01, 3)
     else:
         exit_side = "SELL" if side == "BUY" else "BUY"
-        _add_venue_trade(v, 8_950_002, exit_side, 0.01, D.B + v.t + 10)
+        _add_venue_trade(v, 8_950_002, exit_side, 0.01, D.B + 12_000)
         v.pos = round(v.pos - sign * 0.01, 3)
-    reconciler = s.__dict__["_live_mass_status_reconciler"]
-    while v.t < 40_000 and reconciler.status()["repairs"] < 1:
-        D.tick(s, v, v.t + 100, 50_000.0)
-        v.pump()
+    reconciler.poll(D.B + 21_000, exposed=True)
+    _drain_loop(v)
+    reconciler.poll(D.B + 22_000, exposed=True)
+    _drain_loop(v)
     assert reconciler.status()["repairs"] >= 1, reconciler.status()
     assert float(v.pf.net_position(v.inst.id)) == pytest.approx(v.pos, abs=1e-9)
-    # Every session-trade fetch starts with the session-start time filter.
     assert calls and calls[0]["start_time"] is not None, calls[:2]
+    assert calls[0]["start_time"] >= D.B + 10_000
 
 
 @DIRS
 def test_unbooked_trades_paginate_all_pages_and_reject_truncation(make, direction):
-    """Point 1: all pages are read; truncated/failed pages never prove."""
+    """Rolling anchor userTrades paging/truncation protection."""
     s, v = make(direction, lat=20, ack=20)
     D.tick(s, v, 1_000, 50_000.0)
     v.pump()
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    reconciler.poll(D.B + 31_000, exposed=True)
+    _drain_loop(v)
+    assert reconciler.status()["anchor_ts"] == D.B + 31_000
     side = "BUY" if direction == "LONG" else "SELL"
     for i in range(600):
-        _add_venue_trade(v, 8_100_000 + i, side, 0.001, D.B + 2_000 + i)
-    calls = _trade_api(v, server_cap=500, default_cap=500)
-    reconciler = s.__dict__["_live_mass_status_reconciler"]
+        _add_venue_trade(v, 8_100_000 + i, side, 0.001, D.B + 32_000 + i)
+    calls = _trade_api(
+        v, server_cap=500, default_cap=500,
+        max_window_ms=7 * 86_400_000,
+    )
     value = v.loop.run_until_complete(
-        reconciler._unbooked_venue_qty(float(D.B + 4_000))
+        reconciler._unbooked_venue_qty(float(D.B + 40_000))
     )
     assert value == pytest.approx(0.6 if direction == "LONG" else -0.6, abs=1e-9), value
     assert len(calls) >= 2 and calls[0]["start_time"] is not None
     assert any(call["from_id"] is not None for call in calls[1:]), calls
-    # A failed later page (truncated history) never proves a difference.
-    calls_trunc = _trade_api(v, server_cap=500, default_cap=500, fail_after=1)
+    _trade_api(v, server_cap=500, default_cap=500, fail_after=1)
     value2 = v.loop.run_until_complete(
-        reconciler._unbooked_venue_qty(float(D.B + 4_000))
+        reconciler._unbooked_venue_qty(float(D.B + 40_000))
     )
     assert value2 is None
-    # A server that ignores from_id (no progress) is also an incomplete answer.
     _trade_api(v, server_cap=500, default_cap=500)
     original = v.query_user_trades
 
@@ -520,9 +542,78 @@ def test_unbooked_trades_paginate_all_pages_and_reject_truncation(make, directio
 
     v.query_user_trades = ignoring_from_id
     value3 = v.loop.run_until_complete(
-        reconciler._unbooked_venue_qty(float(D.B + 4_000))
+        reconciler._unbooked_venue_qty(float(D.B + 40_000))
     )
     assert value3 is None
+
+
+@DIRS
+def test_anchor_finds_order_fill_before_anchor_and_lost_fill_after(
+    make, direction,
+):
+    """Order with one booked fill before anchor and a lost fill after it."""
+    s, v = make(direction, lat=20, ack=20, entry=[(5, 0.05), (15_000, 0.05)])
+    side = "BUY" if direction == "LONG" else "SELL"
+    calls = _trade_api(
+        v, server_cap=500, default_cap=500,
+        max_window_ms=7 * 86_400_000,
+    )
+    D.enter(s, v)
+    v.run_to(11_000)
+    v.pump()
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    reconciler.poll(D.B + 11_000, exposed=True)
+    _drain_loop(v)
+    status = reconciler.status()
+    assert status["anchor_ts"] == D.B + 11_000
+    entry = next(o for o in v.o.values() if not o.get("r"))
+    cache_order = v.cache.order(
+        next(o.client_order_id for o in v.cache.orders()
+             if str(o.client_order_id) == str(entry["c"])),
+    )
+    assert float(cache_order.filled_qty) == pytest.approx(0.05, abs=1e-9)
+    # A lost fill after the anchor, at the SAME millisecond as the anchor,
+    # on the same order: the pre-anchor booked fill must not be counted.
+    _add_venue_trade(v, entry["oid"], side, 0.05, D.B + 11_000, tid=99_001)
+    v.pos = round(v.pos + (0.05 if direction == "LONG" else -0.05), 3)
+    value = v.loop.run_until_complete(
+        reconciler._unbooked_venue_qty(float(D.B + 12_000))
+    )
+    assert value == pytest.approx(
+        0.05 if direction == "LONG" else -0.05, abs=1e-9,
+    ), value
+    assert calls and calls[0]["start_time"] is not None
+
+
+@DIRS
+def test_position_proof_requires_trades_and_position_answer_to_agree(
+    make, direction,
+):
+    """A trade only in trades query (or only in position) proves nothing."""
+    s, v = make(direction, lat=20, ack=20)
+    side = "BUY" if direction == "LONG" else "SELL"
+    _trade_api(v, server_cap=500, default_cap=500, max_window_ms=7 * 86_400_000)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    reconciler.poll(D.B + 1_000, exposed=True)
+    reconciler.poll(D.B + 31_000, exposed=True)
+    _drain_loop(v)
+    # Trades query has the lost fill, position answer does not yet.
+    _add_venue_trade(v, 9_990_001, side, 0.01, D.B + 32_000)
+    reconciler.request_read()
+    reconciler.poll(D.B + 33_000, exposed=True)
+    _drain_loop(v)
+    reconciler.poll(D.B + 34_000, exposed=True)
+    _drain_loop(v)
+    assert reconciler.status()["repairs"] == 0, reconciler.status()
+    # Position answer catches up: the same difference now proves and repairs.
+    v.pos = round(v.pos + (0.01 if direction == "LONG" else -0.01), 3)
+    reconciler.request_read()
+    reconciler.poll(D.B + 45_000, exposed=True)
+    _drain_loop(v)
+    reconciler.poll(D.B + 46_000, exposed=True)
+    _drain_loop(v)
+    assert reconciler.status()["repairs"] >= 1, reconciler.status()
+    assert float(v.pf.net_position(v.inst.id)) == pytest.approx(v.pos, abs=1e-9)
 
 
 @DIRS
@@ -614,3 +705,147 @@ def test_slow_rest_confirmation_does_not_leave_the_cache_position_uncovered(
     assert ok[0] is not None, reconciler.status()
     assert reconciler.status()["repairs"] >= 1
     assert max_gap[0] <= 15_000, (max_gap[0], ok[0], reconciler.status())
+
+
+def _book_startup_position(s, v, direction, qty=0.1):
+    """Simulate Nautilus startup reconciliation: position already in cache."""
+    from backend_nautilus.tests import test_intrabar_partial_entries as H
+    sign = 1 if direction == "LONG" else -1
+    v.pos = round(sign * qty, 3)
+    now = (D.B + v.t) * 1_000_000
+    inst = v.inst
+    report = OrderStatusReport(
+        account_id=v.client.account_id,
+        instrument_id=inst.id,
+        venue_order_id=VenueOrderId("STARTUP-1"),
+        order_side=OrderSide.BUY if sign > 0 else OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        time_in_force=TimeInForce.GTC,
+        order_status=OrderStatus.FILLED,
+        quantity=inst.make_qty(qty),
+        filled_qty=inst.make_qty(qty),
+        report_id=UUID4(),
+        ts_accepted=now,
+        ts_last=now,
+        ts_init=now,
+        client_order_id=H.ClientOrderId("STARTUP-POS"),
+        venue_position_id=PositionId(f"{inst.id}-BOTH"),
+        price=inst.make_price(50_000.0),
+        avg_px=50_000.0,
+    )
+    assert v.ee.reconcile_execution_report(report)
+
+
+@DIRS
+def test_rolling_anchor_repairs_lost_fill_after_3000_session_trades(make, direction):
+    """Defect: >1,500 session trades since the session anchor must not block proof."""
+    s, v = make(direction, lat=20, ack=20)
+    sign = 1 if direction == "LONG" else -1
+    side = "BUY" if direction == "LONG" else "SELL"
+    _trade_api(v, server_cap=500, default_cap=500, max_window_ms=7 * 86_400_000)
+    _run(s, v, 2_000, dt=50)
+    for i in range(3000):
+        qty = 0.0005 if i < 1500 else 0.0005
+        s_i = side if i < 1500 else ("SELL" if side == "BUY" else "BUY")
+        _add_venue_trade(v, 9_000_000 + i, s_i, qty, D.B + 1_000 + (i % 1500))
+    # First healthy counted read anchors after the 3000 booked flat trades.
+    _run(s, v, 32_000, dt=100)
+    _add_venue_trade(v, 9_950_000, side, 0.01, D.B + v.t + 100)
+    v.pos = round(v.pos + sign * 0.01, 3)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    while v.t < 95_000 and reconciler.status()["repairs"] < 1:
+        D.tick(s, v, v.t + 200, 50_000.0)
+        v.pump()
+    assert reconciler.status()["repairs"] >= 1, reconciler.status()
+    assert float(v.pf.net_position(v.inst.id)) == pytest.approx(v.pos, abs=1e-9)
+
+
+@DIRS
+def test_rolling_anchor_respects_7_day_user_trades_window(make, direction):
+    """Defect: proof after 8 simulated days must not exceed Binance's 7-day query."""
+    s, v = make(direction, lat=20, ack=20)
+    sign = 1 if direction == "LONG" else -1
+    side = "BUY" if direction == "LONG" else "SELL"
+    calls = _trade_api(v, server_cap=500, default_cap=500, max_window_ms=7 * 86_400_000)
+    D.tick(s, v, 1_000, 50_000.0)
+    v.pump()
+    t8 = 8 * 86_400_000
+    D.tick(s, v, t8, 50_000.0)
+    v.pump()
+    _add_venue_trade(v, 9_960_001, side, 0.01, D.B + t8 + 100)
+    v.pos = round(v.pos + sign * 0.01, 3)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    while v.t < t8 + 90_000 and reconciler.status()["repairs"] < 1:
+        D.tick(s, v, v.t + 200, 50_000.0)
+        v.pump()
+    assert reconciler.status()["repairs"] >= 1, reconciler.status()
+    assert float(v.pf.net_position(v.inst.id)) == pytest.approx(v.pos, abs=1e-9)
+    assert calls
+
+
+@DIRS
+def test_rolling_anchor_when_the_start_position_read_failed(make, direction):
+    """Defect: a failed startup position read must not disable proof forever."""
+    s, v = make(direction, lat=20, ack=20)
+    sign = 1 if direction == "LONG" else -1
+    side = "BUY" if direction == "LONG" else "SELL"
+    _trade_api(v, server_cap=500, default_cap=500, max_window_ms=7 * 86_400_000)
+    original = v.query_futures_position_risk
+
+    async def early_fail(symbol=None, **k):
+        if v.t < 5_000:
+            raise D.err(-1021, "Timestamp for this request is outside of the recvWindow.")
+        return await original(symbol)
+    v.query_futures_position_risk = early_fail
+    _run(s, v, 2_000, dt=50)
+    _run(s, v, 32_000, dt=100)
+    _add_venue_trade(v, 9_970_001, side, 0.01, D.B + v.t + 100)
+    v.pos = round(v.pos + sign * 0.01, 3)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    while v.t < 95_000 and reconciler.status()["repairs"] < 1:
+        D.tick(s, v, v.t + 200, 50_000.0)
+        v.pump()
+    assert reconciler.status()["repairs"] >= 1, reconciler.status()
+    assert float(v.pf.net_position(v.inst.id)) == pytest.approx(v.pos, abs=1e-9)
+
+
+@DIRS
+def test_start_position_already_booked_in_cache_is_not_double_counted(make, direction):
+    """Defect: startup reconciliation booked in cache must not count twice."""
+    s, v = make(direction, lat=20, ack=20)
+    sign = 1 if direction == "LONG" else -1
+    side = "BUY" if direction == "LONG" else "SELL"
+    _book_startup_position(s, v, direction, 0.1)
+    calls = _trade_api(v, server_cap=500, default_cap=500, max_window_ms=7 * 86_400_000)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+
+    def drain():
+        for _ in range(8):
+            v.loop.run_until_complete(asyncio.sleep(0))
+
+    reconciler.poll(D.B + 1_000, exposed=True)  # initialize cadence
+    reconciler.poll(D.B + 11_000, exposed=True)
+    drain()
+    assert reconciler.status()["anchor_ts"] == D.B + 11_000
+    _add_venue_trade(v, 9_980_001, side, 0.05, D.B + 12_000)
+    v.pos = round(v.pos + sign * 0.05, 3)
+    reconciler.poll(D.B + 21_000, exposed=True)
+    drain()
+    reconciler.poll(D.B + 22_000, exposed=True)
+    drain()
+    assert reconciler.status()["repairs"] >= 1, reconciler.status()
+    assert float(v.pf.net_position(v.inst.id)) == pytest.approx(v.pos, abs=1e-9)
+    assert calls
+
+
+@DIRS
+def test_no_position_difference_proof_before_first_anchor(make, direction):
+    """Start venue position not booked in cache: no anchor, no position proof."""
+    s, v = make(direction, lat=20, ack=20)
+    sign = 1 if direction == "LONG" else -1
+    _trade_api(v, server_cap=500, default_cap=500, max_window_ms=7 * 86_400_000)
+    v.pos = round(sign * 0.1, 3)
+    _run(s, v, 40_000, dt=100)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    assert reconciler.status()["repairs"] == 0, reconciler.status()
+    assert float(v.pf.net_position(v.inst.id)) == pytest.approx(0.0)

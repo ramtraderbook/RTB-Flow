@@ -35,40 +35,65 @@ most one fast confirmation (the next read may start immediately); every other
 read start is gated at least 1 s after the previous read start, including
 several reconnects in a row.  Worst-case read weight is therefore 2 reads per
 1 s window = 120 reads/min = 1320 weight/min (with no reconnect it is 660/min).
-A session-start position query (5 weight, once per session) records the venue
-position already present at start.  A confirmed position difference may query
-user trades: 5 weight per page, at most 3 pages of 500 trades = 15 weight per
-repair attempt; at the worst repair cadence (one attempt per 1 s pair) that is
-60 * 15 = 900/min.  Comparison reads + position-repair trades are therefore at
-most 1320 + 900 = 2220 weight/min, below Binance's 2400/min; missing-order
-resolution also queries user trades at 5 weight per missing order, only after
-a confirmed missing-order difference.  A read never writes anything.
+No start/position read is issued at session start: the first healthy counted
+read is the first rolling anchor.
+
+Rolling anchor and trades proof: the anchor is the last counted read in which
+venue net == cache net with no order in flight and no missing session order; it
+stores the read's exchange time, its net, the filled quantity of each session
+order, and the trade ids already booked at that moment.  A healthy counted read
+refreshes the anchor (every 10 s exposed / 30 s flat).  A confirmed position
+difference queries userTrades from anchor_ms - 1 s overlap to now, in windows
+of at most 7 days (Binance's startTime/endTime limit), 500-trade pages via
+from_id, at most 3 userTrades queries per repair attempt (page limit
+protection: at most 1,500 trades in the window; three empty 7-day windows
+cover up to ~21 days without an anchor).  Trades already booked at the anchor
+are removed by their trade id (overlap handles the same-millisecond edge and
+a trade visible in one query but not yet in the other), and per order the
+remaining venue quantity is compared with the cache booked since the anchor
+(current filled - filled at anchor).  An order with one fill before the anchor
+and a lost fill after it is therefore found.  Before the first anchor or on
+any partial/failed/truncated answer (or more than the page/time budget) no
+position difference is proved.
+
+Repair budget: a confirmed difference repair attempt is spaced at least
+REPAIR_RETRY_INTERVAL_S = 12 s (max 5 attempts/min).  At most 8 session orders
+can be missing at once under the live intrabar order roles (1 entry + up to 3
+stops (active, S12 replacement, S18 corrective) + 2 targets + up to 2 closes)
+and at most 8 are resolved per attempt.  Each missing order uses at most one
+status/algo query (conservatively 5 weight) and one userTrades query (5
+weight) = 10 weight, so missing-order resolution is at most 8 * 10 = 80
+weight per attempt = 400/min; a position repair uses at most 3 * 5 = 15
+weight per attempt.  Comparison reads + repair queries are therefore at most
+1320 + 400 = 1720 weight/min, leaving 680 weight/min (28 %) of Binance's
+2,400/min budget for the other REST users of the process.  A read never writes
+anything.
 
 Only a difference (a session live order missing at the venue, or the venue
 position differing from the cache) seen by **two counted reads in a row** and
 not explained by an order in flight is repaired, and only that order or
 position.  Each missing order is resolved from its own single-order status
 report and its own trades (each trade once), applied with the engine's public
-per-report reconciliation (``reconcile_execution_report``).  A position difference is trusted only when the venue's own unbooked trades add
-up to it (the difference is what remains after the cached orders' booked
-fills), and it is not repaired if material activity happened during the
-repair.  That check uses only venue trades at/after the session's first
-exchange event (Binance userTrades ``start_time``), fetches all pages with
-``from_id`` (500-trade pages, at most 3), adds the venue position already
-present at session start, and returns no proof on any partial, failed or
-truncated answer.  If a position difference remains after the order repairs,
-the snapshot is older than those repairs and a new read decides; otherwise
-the difference is resolved in the direction of the venue without inventing a
-second position id.  Confirmation compares the underlying venue-cache
-difference, so transient retry orders that make one read explain the position
-half and the next read not explain it no longer alternate the signature and
-block confirmation.  A user-stream reconnect requests this detection read
-immediately instead of the adapter's full mass status; orders active before
-the request are settled for the detection and its confirmation, which runs at
-the next available event (one fast confirmation per accepted reconnect, then
-the normal 1 s retry).  One WARNING is logged per repair.  Snapshot fields
-expose reads, discarded reads, differences and repairs, plus the trade-query
-weight/page cap.
+per-report reconciliation (``reconcile_execution_report``).  If a position
+difference remains after the order repairs, the snapshot is older than those
+repairs and a new read decides; otherwise the difference is resolved in the
+direction of the venue without inventing a second position id.  Confirmation
+compares the underlying venue-cache difference, so transient retry orders that
+make one read explain the position half and the next read not explain it no
+longer alternate the signature and block confirmation.  A user-stream
+reconnect requests this detection read immediately instead of the adapter's
+full mass status; orders active before the request are settled for the
+detection and its confirmation, which runs at the next available event (one
+fast confirmation per accepted reconnect, then the normal 1 s retry).  Paper
+(Sandbox) boots flat; on real/testnet lanes Nautilus startup reconciliation
+runs before strategy on_start, and an existing venue position/order already
+booked in the cache latches entries blocked for the session (exits allowed,
+operator told to flatten/cancel/restart) while the first equal counted read
+anchors it without double counting.  A start position not booked in the cache
+has no equal read, hence no anchor and no position-difference proof (never
+invented by detection).  One WARNING is logged per repair.  Snapshot fields
+expose reads, discarded reads, differences, repairs, the anchor time/net,
+trade-query weight/page cap, repair spacing and the missing-order cap.
 
 The previous full mass status builder stays available as a guarded helper, but
 the periodic reconciler does not use it on a healthy session.
@@ -117,13 +142,22 @@ MASS_STATUS_WEIGHT_BOUND_PER_PASS = 11.0
 COMPARISON_READ_WEIGHT = 11.0
 BINANCE_FUTURES_REQUEST_WEIGHT_PER_MINUTE = 2400.0
 MASS_STATUS_MAX_QUERIES_PER_PASS = 12
-# Binance USD-M userTrades: weight 5 per page, default/max page 500/1000.
+# Binance USD-M userTrades: weight 5 per page, default/max page 500/1000,
+# and startTime/endTime may span at most 7 days.
 # We request 500-trade pages so both server caps are paged correctly.
 USER_TRADES_QUERY_WEIGHT = 5.0
 USER_TRADES_PAGE_LIMIT = 500
 MAX_USER_TRADES_PAGES = 3
-# One-time session-start position read (positionRisk weight 5).
-SESSION_START_POSITION_WEIGHT = 5.0
+USER_TRADES_OVERLAP_MS = 1_000.0
+USER_TRADES_MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000 - 1_000
+# A confirmed difference repair is spaced so queries stay well below the
+# 2,400/min Binance budget even with missing-order report/trade queries.
+REPAIR_RETRY_INTERVAL_S = 12.0
+# Live intrabar session order roles: 1 entry + up to 3 stops (active,
+# replacement, corrective) + 2 targets + up to 2 closes = 8 open orders.
+MAX_MISSING_ORDERS_PER_REPAIR = 8
+# Conservative per-missing-order HTTP weight: status/algo query <=5 + trades 5.
+MISSING_ORDER_QUERY_WEIGHT = 10.0
 
 # Nautilus adapter private attributes holding the HTTP account objects used by
 # the report generators.  Isolated here so a Nautilus rename fails one test.
@@ -419,28 +453,15 @@ class PeriodicMassStatusReconciler:
         # At most one immediate confirmation read per accepted reconnect.
         self._fast_confirmation_available = False
         self._fast_confirmation_due = False
-        # Session anchor for the venue user-trades window and the position that
-        # was already present at session start.
-        self._session_start_ms: Optional[float] = None
-        self._session_start_venue_net: Optional[float] = None
-        self._session_start_position_known = False
+        # Rolling anchor: last counted read where venue net == cache net, with
+        # no order in flight and no missing session order.
+        self._anchor: Optional[dict[str, Any]] = None
+        self._repair_not_before_ms: Optional[float] = None
         self._install_activity_hooks()
         try:
             client.rtb_request_read = self.request_read
         except Exception:
             pass
-        if (
-            callable(getattr(strategy, "_intrabar_event_now_ms", None))
-            and callable(getattr(self._loop, "create_task", None))
-        ):
-            try:
-                task = self._loop.create_task(
-                    self._capture_session_start_position(),
-                )
-                self._tasks.add(task)
-                task.add_done_callback(self._tasks.discard)
-            except Exception:
-                pass
 
     def request_read(self) -> None:
         """Ask for an immediate detection read after a user-stream reconnect."""
@@ -448,21 +469,6 @@ class PeriodicMassStatusReconciler:
         self._requested_detection_cutoff_ms = max(cutoff, self._last_now_ms or 0.0)
         self._read_requested = True
         self._next_due_ms = self._last_now_ms
-
-    async def _capture_session_start_position(self) -> None:
-        """Record the venue position already present when the session starts."""
-        try:
-            account = _futures_account(self._client)
-            method = getattr(account, "query_futures_position_risk", None)
-            if not callable(method):
-                return
-            rows = await method(symbol=self._instrument_id.symbol.value)
-            if rows is None:
-                return
-            self._session_start_venue_net = self._net_from_position_rows(rows)
-            self._session_start_position_known = True
-        except Exception:
-            return
 
     # ── activity hooks ────────────────────────────────────────────────────
     def _exchange_now_ms(self) -> float:
@@ -591,8 +597,6 @@ class PeriodicMassStatusReconciler:
         if not math.isfinite(now) or now <= 0.0 or self._in_flight:
             return
         self._last_now_ms = max(self._last_now_ms, now)
-        if self._session_start_ms is None:
-            self._session_start_ms = now
         fast_due = self._fast_confirmation_due
         requested = self._read_requested
         if fast_due:
@@ -760,9 +764,9 @@ class PeriodicMassStatusReconciler:
                 ids.add(str(cid))
         return ids
 
-    def _compute_difference(
+    def _compare_snapshot(
         self, snapshot: dict[str, Any], now_ms: float,
-    ) -> Optional[dict[str, Any]]:
+    ) -> dict[str, Any]:
         session_orders = self._session_orders()
         venue_ids = self._venue_live_ids(snapshot)
         held: set[str] = set()
@@ -806,8 +810,12 @@ class PeriodicMassStatusReconciler:
                     pos_diff = 0.0  # explained by an order in flight
                 else:
                     pos_diff = raw_diff
-        if not missing and abs(pos_diff) <= 1e-9:
-            return None
+        anchor_eligible = bool(
+            cache_net is not None
+            and abs(raw_pos_diff) <= 1e-9
+            and not missing
+            and not in_flight
+        )
         return {
             "missing": missing,
             "position_diff": pos_diff,
@@ -818,6 +826,59 @@ class PeriodicMassStatusReconciler:
             # one read and not the other (same missing orders).
             "signature": (tuple(missing), raw_pos_diff),
             "in_flight": sorted(in_flight),
+            "difference": bool(missing) or abs(pos_diff) > 1e-9,
+            "anchor_eligible": anchor_eligible,
+        }
+
+    def _compute_difference(
+        self, snapshot: dict[str, Any], now_ms: float,
+    ) -> Optional[dict[str, Any]]:
+        context = self._compare_snapshot(snapshot, now_ms)
+        if not context["difference"]:
+            return None
+        return context
+
+    @staticmethod
+    def _order_trade_ids(order: Any) -> set[str]:
+        ids: set[str] = set()
+        try:
+            for tid in getattr(order, "trade_ids", None) or []:
+                if tid is not None:
+                    ids.add(str(tid))
+        except Exception:
+            pass
+        if not ids:
+            try:
+                for event in getattr(order, "events", None) or []:
+                    tid = getattr(event, "trade_id", None)
+                    if tid is not None:
+                        ids.add(str(tid))
+            except Exception:
+                pass
+        return ids
+
+    def _capture_anchor(self, now_ms: float, snapshot: dict[str, Any]) -> None:
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return
+        filled: dict[str, float] = {}
+        booked_ids: set[str] = set()
+        try:
+            orders = cache.orders(instrument_id=self._instrument_id) or []
+        except Exception:
+            orders = []
+        for order in orders:
+            if order is None:
+                continue
+            cid = _cid_text(getattr(order, "client_order_id", None))
+            if cid:
+                filled[cid] = _quantity_float(getattr(order, "filled_qty", 0.0))
+            booked_ids.update(self._order_trade_ids(order))
+        self._anchor = {
+            "ms": float(now_ms),
+            "net": float(self._venue_net(snapshot)),
+            "filled": filled,
+            "booked_trade_ids": booked_ids,
         }
 
     # ── single-order report/trades and per-report repair ──────────────────
@@ -1159,138 +1220,188 @@ class PeriodicMassStatusReconciler:
                         mapping.pop(self._instrument_id, None)
                 except Exception:
                     pass
+        self._anchor = None
         return True
 
-    async def _session_trades_since_start(
+    async def _session_trades_since_anchor(
         self, now_ms: float,
     ) -> Optional[list]:
-        """All venue trades in this session, paged; None if partial/truncated."""
-        start_ms = self._session_start_ms
-        if start_ms is None or not math.isfinite(float(start_ms)):
+        """Venue trades in the rolling-anchor window, paged; None if partial."""
+        anchor = self._anchor
+        if not isinstance(anchor, dict):
+            return None
+        anchor_ms = anchor.get("ms")
+        if anchor_ms is None or not math.isfinite(float(anchor_ms)):
             return None
         account = _futures_account(self._client)
         method = getattr(account, "query_user_trades", None)
         if not callable(method):
             return None
         symbol = self._instrument_id.symbol.value
-        end_ms = float(now_ms) if math.isfinite(float(now_ms)) else float(start_ms)
-        if end_ms < start_ms:
-            end_ms = float(start_ms)
-        start_i = int(math.floor(float(start_ms)))
-        end_i = int(math.ceil(end_ms))
+        end_ms = float(now_ms) if math.isfinite(float(now_ms)) else float(anchor_ms)
+        if end_ms < float(anchor_ms):
+            end_ms = float(anchor_ms)
+        window_start = max(0.0, float(anchor_ms) - USER_TRADES_OVERLAP_MS)
         limit = USER_TRADES_PAGE_LIMIT
         trades: list[Any] = []
         seen: set[str] = set()
-        from_id: Optional[int] = None
-        previous_max_id: Optional[int] = None
-        first_raw_len = 0
-        for page_index in range(MAX_USER_TRADES_PAGES):
-            if from_id is None:
-                kwargs = {
-                    "symbol": symbol,
-                    "start_time": start_i,
-                    "end_time": end_i,
-                    "limit": limit,
-                }
-            else:
-                kwargs = {
-                    "symbol": symbol,
-                    "from_id": int(from_id),
-                    "limit": limit,
-                }
-            try:
-                page = await method(**kwargs)
-            except Exception:
-                return None
-            if page is None or not isinstance(page, (list, tuple)):
-                return None
-            raw = list(page)
-            if page_index == 0:
-                first_raw_len = len(raw)
-            max_id: Optional[int] = None
-            new_count = 0
-            for trade in raw:
-                tid = getattr(trade, "id", None)
+        queries_used = 0
+        chunk_start = float(window_start)
+        while chunk_start <= end_ms and queries_used < MAX_USER_TRADES_PAGES:
+            chunk_end = min(end_ms, chunk_start + float(USER_TRADES_MAX_WINDOW_MS))
+            chunk_start_i = int(math.floor(chunk_start))
+            chunk_end_i = int(math.ceil(chunk_end))
+            from_id: Optional[int] = None
+            previous_max_id: Optional[int] = None
+            chunk_done = False
+            while not chunk_done:
+                if queries_used >= MAX_USER_TRADES_PAGES:
+                    return None
+                if from_id is None:
+                    kwargs = {
+                        "symbol": symbol,
+                        "start_time": chunk_start_i,
+                        "end_time": chunk_end_i,
+                        "limit": limit,
+                    }
+                else:
+                    kwargs = {
+                        "symbol": symbol,
+                        "from_id": int(from_id),
+                        "limit": limit,
+                    }
+                queries_used += 1
                 try:
-                    tid_int = int(tid) if tid is not None else None
-                except (TypeError, ValueError):
-                    tid_int = None
-                if tid_int is not None:
-                    if previous_max_id is not None and tid_int <= previous_max_id:
-                        continue
-                    if max_id is None or tid_int > max_id:
-                        max_id = tid_int
-                ttime = getattr(trade, "time", None)
-                if ttime is not None:
+                    page = await method(**kwargs)
+                except Exception:
+                    return None
+                if page is None or not isinstance(page, (list, tuple)):
+                    return None
+                raw = list(page)
+                max_id: Optional[int] = None
+                new_count = 0
+                has_after_chunk = False
+                for trade in raw:
+                    tid = getattr(trade, "id", None)
                     try:
-                        tval = int(ttime)
+                        tid_int = int(tid) if tid is not None else None
                     except (TypeError, ValueError):
-                        tval = None
-                    if tval is not None and (tval < start_i or tval > end_i):
+                        tid_int = None
+                    if tid_int is not None:
+                        if previous_max_id is not None and tid_int <= previous_max_id:
+                            continue
+                        if max_id is None or tid_int > max_id:
+                            max_id = tid_int
+                    ttime = getattr(trade, "time", None)
+                    if ttime is not None:
+                        try:
+                            tval = int(ttime)
+                        except (TypeError, ValueError):
+                            tval = None
+                        if tval is not None:
+                            if tval > chunk_end_i:
+                                has_after_chunk = True
+                                continue
+                            if tval < int(math.floor(window_start)):
+                                continue
+                    key = (
+                        str(tid_int) if tid_int is not None else
+                        "|".join(str(getattr(trade, f, None)) for f in (
+                            "orderId", "time", "qty", "price",
+                        ))
+                    )
+                    if key in seen:
                         continue
-                key = (
-                    str(tid_int) if tid_int is not None else
-                    "|".join(str(getattr(trade, f, None)) for f in (
-                        "orderId", "time", "qty", "price",
-                    ))
-                )
-                if key in seen:
-                    continue
-                seen.add(key)
-                trades.append(trade)
-                new_count += 1
-            if len(raw) < limit:
-                return trades
-            if (
-                new_count <= 0
-                or max_id is None
-                or (previous_max_id is not None and max_id <= previous_max_id)
-            ):
-                if first_raw_len > limit:
-                    # A non-conforming server ignored the page limit and
-                    # returned more than one page in a single complete answer.
-                    return trades
-                return None  # truncated / no paging progress
-            previous_max_id = max_id
-            from_id = max_id + 1
-        return None  # more than the bounded page budget: never prove
+                    seen.add(key)
+                    trades.append(trade)
+                    new_count += 1
+                if len(raw) < limit:
+                    chunk_done = True
+                    break
+                if (
+                    new_count <= 0
+                    or max_id is None
+                    or (previous_max_id is not None and max_id <= previous_max_id)
+                ):
+                    if from_id is None and len(raw) > limit:
+                        # Non-conforming server returned more than one page in
+                        # one complete answer.
+                        return trades
+                    return None  # truncated / no paging progress
+                if has_after_chunk:
+                    chunk_done = True
+                    break
+                previous_max_id = max_id
+                from_id = max_id + 1
+            if chunk_end >= end_ms:
+                break
+            chunk_start = chunk_end + 1.0
+        if chunk_start <= end_ms and queries_used >= MAX_USER_TRADES_PAGES:
+            return None
+        return trades
 
     async def _unbooked_venue_qty(
         self, now_ms: Optional[float] = None,
     ) -> Optional[float]:
-        """Signed venue quantity since session start that cache did not book.
+        """Signed venue quantity since the rolling anchor not booked by cache.
 
-        Includes the venue position already present at session start; uses only
-        trades at/after the session's first exchange event, all pages, and
-        returns None for any partial/truncated answer.
+        Uses trades in the anchor window (with overlap, deduplicating trades
+        already booked at the anchor by trade id) minus the cache filled delta
+        since the anchor. Returns None before the first anchor or on any
+        partial/truncated answer.
         """
-        if not self._session_start_position_known:
-            return None
-        start_net = self._session_start_venue_net
-        if start_net is None:
+        anchor = self._anchor
+        if not isinstance(anchor, dict):
             return None
         if now_ms is None:
             now_ms = self._last_now_ms or self._exchange_now_ms()
-        trades = await self._session_trades_since_start(float(now_ms))
+        trades = await self._session_trades_since_anchor(float(now_ms))
         if trades is None:
             return None
-        booked: dict[str, float] = {}
-        for order in self._strategy.cache.orders(instrument_id=self._instrument_id) or []:
-            for vid in {str(v) for v in (getattr(order, "venue_order_ids", None) or [])} | {
-                str(getattr(order, "venue_order_id", None)),
-            }:
-                booked[vid] = _quantity_float(order.filled_qty)
+        booked_at_anchor = anchor.get("booked_trade_ids") or set()
+        anchor_filled = anchor.get("filled") or {}
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return None
+        filled_by_cid: dict[str, float] = {}
+        vid_to_cid: dict[str, str] = {}
+        try:
+            orders = cache.orders(instrument_id=self._instrument_id) or []
+        except Exception:
+            return None
+        for order in orders:
+            if order is None:
+                continue
+            cid = _cid_text(getattr(order, "client_order_id", None))
+            if not cid:
+                continue
+            filled_by_cid[cid] = _quantity_float(getattr(order, "filled_qty", 0.0))
+            vids = {str(v) for v in (getattr(order, "venue_order_ids", None) or [])}
+            vid = getattr(order, "venue_order_id", None)
+            if vid is not None:
+                vids.add(str(vid))
+            for key in vids:
+                vid_to_cid[key] = cid
         per_order: dict[str, float] = {}
         for trade in trades:
+            tid = getattr(trade, "id", None)
+            if tid is not None and str(tid) in booked_at_anchor:
+                continue
             sign = 1.0 if getattr(trade, "buyer", False) else -1.0
             key = str(getattr(trade, "orderId", None))
             per_order[key] = per_order.get(key, 0.0) + sign * float(trade.qty)
         total = 0.0
         for key, qty in per_order.items():
-            missing = abs(qty) - booked.get(key, 0.0)
+            booked_since = 0.0
+            cid = vid_to_cid.get(key)
+            if cid is not None:
+                current = filled_by_cid.get(cid, 0.0)
+                base = _quantity_float(anchor_filled.get(cid, 0.0))
+                booked_since = max(current - base, 0.0)
+            missing = abs(qty) - booked_since
             if missing > 1e-9:
                 total += missing if qty > 0 else -missing
-        return round(float(start_net) + total, 9)
+        return round(total, 9)
 
     async def _repair(
         self, difference: dict[str, Any], snapshot: dict[str, Any], now_ms: float,
@@ -1298,7 +1409,8 @@ class PeriodicMassStatusReconciler:
         before = self._state_signature()
         seq_before = self._activity_seq
         ok = True
-        for cid in difference["missing"]:
+        missing = list(difference["missing"])
+        for cid in missing[:MAX_MISSING_ORDERS_PER_REPAIR]:
             order = self._session_orders().get(cid)
             if order is None:
                 continue
@@ -1340,6 +1452,7 @@ class PeriodicMassStatusReconciler:
         result = "failed"
         retry_soon = False
         retry_fast = False
+        retry_floor_ms: Optional[float] = None
         read_started = False
         try:
             if self._lock.locked():
@@ -1368,8 +1481,10 @@ class PeriodicMassStatusReconciler:
                 self._reads += 1
                 self._counted_reads += 1
                 self._last_read_ts_ms = now_ms
-                difference = self._compute_difference(snapshot, now_ms)
-                if difference is None:
+                context = self._compare_snapshot(snapshot, now_ms)
+                if context["anchor_eligible"]:
+                    self._capture_anchor(now_ms, snapshot)
+                if not context["difference"]:
                     self._pending_difference = None
                     self._last_difference = None
                     self._requested_detection_cutoff_ms = None
@@ -1377,6 +1492,7 @@ class PeriodicMassStatusReconciler:
                     self._fast_confirmation_due = False
                     result = "unchanged"
                     return
+                difference = context
                 self._differences += 1
                 summary = {
                     "missing": list(difference["missing"]),
@@ -1387,23 +1503,36 @@ class PeriodicMassStatusReconciler:
                 difference["summary"] = summary
                 self._last_difference = summary
                 if self._pending_difference == difference["signature"]:
-                    self._confirmed_differences += 1
-                    self._pending_difference = None
-                    repaired = await self._repair(difference, snapshot, now_ms)
-                    if repaired:
-                        self._repairs += 1
-                        self._repaired_count += 1
-                        self._last_repaired_ts_ms = now_ms
-                        result = "repaired"
-                        logger.warning(
-                            "[live] periodic mass status repaired execution state: "
-                            "missing=%s position_diff=%.9f",
-                            list(difference["missing"]), difference["position_diff"],
-                        )
-                    else:
-                        self._repair_failures += 1
+                    if (
+                        self._repair_not_before_ms is not None
+                        and now_ms < self._repair_not_before_ms - 1e-9
+                    ):
                         result = "repair_deferred"
                         retry_soon = True
+                        retry_floor_ms = self._repair_not_before_ms
+                    else:
+                        self._confirmed_differences += 1
+                        self._pending_difference = None
+                        self._repair_not_before_ms = (
+                            now_ms + REPAIR_RETRY_INTERVAL_S * 1000.0
+                        )
+                        repaired = await self._repair(
+                            difference, snapshot, now_ms,
+                        )
+                        if repaired:
+                            self._repairs += 1
+                            self._repaired_count += 1
+                            self._last_repaired_ts_ms = now_ms
+                            result = "repaired"
+                            logger.warning(
+                                "[live] periodic mass status repaired execution state: "
+                                "missing=%s position_diff=%.9f",
+                                list(difference["missing"]), difference["position_diff"],
+                            )
+                        else:
+                            self._repair_failures += 1
+                            result = "repair_deferred"
+                            retry_soon = True
                 else:
                     self._pending_difference = difference["signature"]
                     result = "difference_pending"
@@ -1433,10 +1562,13 @@ class PeriodicMassStatusReconciler:
                 self._fast_confirmation_due = True
                 self._next_due_ms = now_ms
             else:
-                self._next_due_ms = now_ms + (
+                next_due = now_ms + (
                     self._retry_interval_ms if retry_soon
                     else self.interval_ms(exposed)
                 )
+                if retry_floor_ms is not None:
+                    next_due = max(next_due, retry_floor_ms)
+                self._next_due_ms = next_due
 
     # ── repair detection signature ────────────────────────────────────────
     def _state_signature(self) -> Optional[tuple]:
@@ -1494,7 +1626,14 @@ class PeriodicMassStatusReconciler:
             "user_trades_query_weight": USER_TRADES_QUERY_WEIGHT,
             "user_trades_page_limit": USER_TRADES_PAGE_LIMIT,
             "max_user_trades_pages": MAX_USER_TRADES_PAGES,
-            "session_start_ts": self._session_start_ms,
+            "anchor_ts": (
+                self._anchor.get("ms") if isinstance(self._anchor, dict) else None
+            ),
+            "anchor_net": (
+                self._anchor.get("net") if isinstance(self._anchor, dict) else None
+            ),
+            "repair_interval_s": REPAIR_RETRY_INTERVAL_S,
+            "max_missing_orders_per_repair": MAX_MISSING_ORDERS_PER_REPAIR,
         }
 
     def close(self) -> None:
