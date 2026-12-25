@@ -486,7 +486,26 @@ evaluation:
   `last_difference`, `next_due_ts`, `read_weight`, `retry_interval_s`,
   `user_trades_query_weight`, `user_trades_page_limit`,
   `max_user_trades_pages`, `anchor_ts`, `anchor_net`, `repair_interval_s` and
-  `max_missing_orders_per_repair`. Start with an existing position: paper
+  `max_missing_orders_per_repair`. T15 (S19/S20/S21): the primary proof books
+  each missing venue trade of a session order by its own trade id on that
+  order (the synthetic `ALGO-*` fill is never booked twice); recent anchors are
+  kept for 120 s so a late agreeing position answer cannot drop the proof, and
+  only trades of orders unknown to the session use the net-anchor proof. Stated
+  wrong-state bounds: a difference visible at the venue is repaired (or said
+  CRITICAL and entries held) within 30 s plus the REST round trip; a stale
+  position answer agreeing with a wrong cache can hide it at most 120 s
+  (`STALE_PROOF_BOUND_MS` = 150 s plus REST). After 3 unproved attempts
+  (`~36 s`) a CRITICAL is logged, the snapshot exposes `unproved_difference`,
+  `entries_held` and `entries_hold_reason`, and new entries are held with
+  `mass_status_unproved` (exits and stops are never held). The first detection
+  read is requested at install. A read scheduled while flat never delays an
+  exposed read; an ambiguous cancel rejection for an order younger than 5 s
+  is retried (and cancelled as soon as it is accepted) instead of leaving an
+  orphan. The data pump has no private prefetch buffer (bounded queues keep
+  stock FIFO/order; equal-timestamp quotes cost linear time) and the delay
+  monitor removes the exchange clock offset from server time (or the session
+  minimum window), so the clock neither holds entries for a session nor hides
+  a 1.5 s burst. Start with an existing position: paper
   Sandbox boots flat; on real/testnet lanes Nautilus startup reconciliation
   runs before strategy on_start, and a venue position/order already booked in
   the cache makes `_check_native_bracket_start_state` latch entries blocked
