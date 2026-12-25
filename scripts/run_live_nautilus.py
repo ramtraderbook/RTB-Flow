@@ -1934,6 +1934,69 @@ def _sanitize_finite(obj: Any, _path: str = "") -> Any:
     return obj
 
 
+# Bounded wait for the shutdown close fills (T17/S6): after node.stop() the
+# strategy callbacks are stopped; the close order fills are booked from the
+# cache before state/snapshot/dispose. If they do not arrive in time the final
+# snapshot declares the result incomplete instead of publishing a wrong number.
+SHUTDOWN_CLOSE_WAIT_S = 5.0
+
+
+def _resolve_shutdown_close_wait_s() -> float:
+    raw = os.environ.get("RTB_SHUTDOWN_CLOSE_WAIT_S")
+    if not raw:
+        return SHUTDOWN_CLOSE_WAIT_S
+    try:
+        value = float(raw)
+        if not math.isfinite(value) or value < 0:
+            return SHUTDOWN_CLOSE_WAIT_S
+        return value
+    except (TypeError, ValueError):
+        return SHUTDOWN_CLOSE_WAIT_S
+
+
+def _wait_for_shutdown_close_booking(
+    strategy: Any, log: Any = None, *, wait_s: Optional[float] = None,
+) -> Optional[str]:
+    """Book the on_stop close fills with a bounded wait; None if complete."""
+    if strategy is None:
+        return None
+    wait = _resolve_shutdown_close_wait_s() if wait_s is None else max(0.0, float(wait_s))
+    deadline = time.monotonic() + wait
+    last_error = None
+    while True:
+        try:
+            needs = getattr(strategy, "_shutdown_close_needs_booking", None)
+            if callable(needs) and not needs():
+                return None
+            reconcile = getattr(strategy, "reconcile_shutdown_close_from_cache", None)
+            if not callable(reconcile):
+                return None
+            if reconcile():
+                if log is not None:
+                    log.info("Shutdown close booked from cache before final save.")
+                return None
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    pos = getattr(strategy, "_current_position", None)
+    pending = getattr(strategy, "_pending_native_exit", None)
+    reason = (
+        "shutdown_close_not_booked"
+        + (f" position={getattr(pos, 'direction', None)}" if pos is not None else "")
+        + (f" pending_exit={pending.get('reason')}" if isinstance(pending, dict) else "")
+        + (f" error={last_error}" if last_error else "")
+    )
+    if log is not None:
+        log.critical(
+            "[shutdown] result incomplete: %s (waited %.2fs); final snapshot "
+            "will not report a complete PnL",
+            reason, wait,
+        )
+    return reason
+
+
 def _serialize_open_position(pos: Any) -> dict:
     """Serialize OpenPosition management state without pending exchange orders."""
     direction = str(getattr(pos, "direction", getattr(pos, "side", "")) or "")
@@ -3750,6 +3813,12 @@ class _PublisherThread(threading.Thread):
 
         pnl_total = round(capital - self._initial_capital, 4)
         pnl_pct = round((pnl_total / self._initial_capital) * 100, 4) if self._initial_capital else 0.0
+        _incomplete_reason = getattr(self, "_shutdown_incomplete_reason", None)
+        if _incomplete_reason:
+            # A shutdown close whose fills did not arrive leaves the ledger
+            # incomplete; never publish the stale number as a complete result.
+            pnl_total = None
+            pnl_pct = None
 
         # Position
         position_data = None
@@ -4270,6 +4339,13 @@ class _PublisherThread(threading.Thread):
             "initial_capital": round(self._initial_capital, 4),
             "pnl_total": pnl_total,
             "pnl_pct": pnl_pct,
+            **(
+                {
+                    "result_incomplete": True,
+                    "result_incomplete_reason": str(_incomplete_reason),
+                }
+                if _incomplete_reason else {}
+            ),
             "position": position_data,
             "equity_history": [list(p) for p in self._equity_history],
             "trade_history": all_trades,
@@ -4672,6 +4748,30 @@ class _StopFileWatcherThread(threading.Thread):
 
 
 def _flatten_strategy_position(strategy: Any, instrument_id: Any) -> None:
+    from backend_nautilus.signals.yaml_signal_strategy import (
+        ExitSignal,
+        _live_intrabar_active,
+    )
+
+    if _live_intrabar_active(strategy):
+        # Live intrabar sessions own closes through IntrabarProtection
+        # (T17/S6): route the stale-position flatten through that single owner
+        # so a close already in flight is never duplicated by the watchdog.
+        owner = strategy._protection_owner()
+        if owner.close_in_flight or owner._has_live_market_close():
+            return
+        price = strategy._owner_last_price_fallback()
+        now_ms = strategy._owner_now_ms(None)
+        sent = strategy._submit_native_exit(
+            ExitSignal("stale_position_flatten", price), price, now_ms,
+        )
+        if not sent and not (
+            owner.close_in_flight or owner._has_live_market_close()
+        ):
+            raise RuntimeError(
+                "stale-position flatten close was not dispatched by protection",
+            )
+        return
     if getattr(strategy, "_maker_drain", None) is not None:
         strategy.request_maker_flatten()
     else:
@@ -7316,6 +7416,16 @@ def main() -> None:
                 pass
         else:
             log.info("node.stop() already triggered by shutdown signal; skipping duplicate.")
+
+        # T17/S6: wait a bounded time for the on_stop close fills, then book them
+        # from the cache before the final state/snapshot; if they do not arrive
+        # the final snapshot says the result is incomplete instead of a wrong PnL.
+        shutdown_incomplete_reason = _wait_for_shutdown_close_booking(strategy_inst, log)
+        if shutdown_incomplete_reason:
+            try:
+                publisher._shutdown_incomplete_reason = shutdown_incomplete_reason
+            except Exception:
+                pass
 
         # Save paper state AFTER node.stop() (on_stop has fired, updating equity)
         # but BEFORE node.dispose() — on Windows, node.dispose() can hang (asyncio

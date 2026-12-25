@@ -751,3 +751,36 @@ values once. Feed lag coalesces to the newest snapshot, reports skipped counts
 and holds decisions while lagging; status is visible in `depth_feed` in the
 session snapshot/API. This is paper-only behind `--allow-screening-depth-live`,
 SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
+
+
+## T17 — live silence timer, ledger close check and shutdown booking
+
+- **Silence timer (S6/S21, N2).** Live intrabar sessions install one Nautilus
+  clock timer (`rtb_live_intrabar_silence`, 250 ms) on the node's kernel clock;
+  it runs on the event loop thread as a `call_soon` callback (coalescing a
+  clock jump) and only when no quote/trade arrived for at least 250 ms. It
+  runs the protection service, safety net and due venue read (never profit
+  targets) and is cancelled on `on_stop`. Schedules are monotonic exchange
+  time: during silence `exchange = local_clock - measured_offset` and a later
+  data tick can never move schedules backwards. Stop/close orders never wait
+  for a fresh price: stops use the position's stop trigger; market closes use
+  the open quantity and the last trade price (or entry price) only as audit
+  price metadata.
+- **Ledger close check (S6/S20).** At every live-intrabar position close the
+  session rows are compared with the booked fills of their orders (cache
+  `OrderFilled` plus strategy order events, each once): missing exits are
+  booked from the unassigned booked exit fills, quantities and PnL are checked
+  and corrected to the booked cash flow including commissions, and any
+  difference is logged CRITICAL; equity is adjusted by the same delta so the
+  daily-loss gate sees the venue result.
+- **Shutdown (S6/S20).** After `node.stop()` the strategy callbacks are
+  stopped, so the launcher waits a bounded time (`RTB_SHUTDOWN_CLOSE_WAIT_S`,
+  default 5 s) for the cached fills of the `on_stop` close, books them into the
+  ledger/equity, then saves state and the final snapshot. If the fills do not
+  arrive, the final snapshot carries `result_incomplete: true` and
+  `result_incomplete_reason` with `pnl_total`/`pnl_pct` null instead of a wrong
+  number.
+- **Paper delay baseline.** Without a measured clock offset the sliding
+  baseline window is 90 s (was 15 s), so a real delay longer than 15 s is held
+  while it lasts and entries resume when normal data returns; a healthy clock
+  step still adapts within the window.

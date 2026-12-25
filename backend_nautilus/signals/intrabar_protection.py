@@ -263,6 +263,10 @@ class IntrabarProtection:
         # T14/S21: live non-closed order index (rebuilt on set-size changes or
         # an order-event counter move; full scan is the fallback on any doubt).
         self._live_orders_index: Optional[tuple[tuple[int, int, int], list[Any]]] = None
+        # Exchange-time schedules never move backwards (silence timer -> data return).
+        self._last_now_ms: Optional[float] = None
+        self._last_service_now: Optional[float] = None
+        self._last_service_source: Optional[str] = None
         self._order_revision = 0
         # Fault guard: report once per position without hiding defects.
         self.fault_logged = False
@@ -601,15 +605,19 @@ class IntrabarProtection:
         ):
             return False
         status_name = getattr(getattr(order, "status", None), "name", "").upper()
+        now = self._now_ms(None)
         if (
             not force
             and status_name == "SUBMITTED"
             and getattr(order, "venue_order_id", None) is None
         ):
-            now = self._now_ms(None)
-            self._schedule_pending_cancel(now, text, is_stop=is_stop)
-            return False
-        now = self._now_ms(None)
+            # Only an order still young enough may have its cancel overtake
+            # the submission; an old one whose acceptance report was lost is
+            # cancelled by client order id so it cannot stay as an orphan.
+            born = self._event_ms(getattr(order, "ts_init", None))
+            if born <= 0 or now - born < _YOUNG_ORDER_MS:
+                self._schedule_pending_cancel(now, text, is_stop=is_stop)
+                return False
         if not self._cancel_ready(now, text):
             rec = self.cancel_attempts.get(text)
             if rec is not None and rec.get("done"):
@@ -951,20 +959,27 @@ class IntrabarProtection:
         return float(int(value) // 1_000_000) if value > 1e13 else value
 
     def _now_ms(self, supplied: Optional[float] = None) -> float:
+        value = 0.0
         if supplied is not None:
             try:
                 value = float(supplied)
-                if math.isfinite(value) and value > 0:
-                    return value
+                if not (math.isfinite(value) and value > 0):
+                    value = 0.0
             except (TypeError, ValueError):
+                value = 0.0
+        if value <= 0.0:
+            try:
+                raw = float(self.s._intrabar_event_now_ms())
+                if math.isfinite(raw) and raw > 0:
+                    value = raw
+            except Exception:
                 pass
-        try:
-            value = float(self.s._intrabar_event_now_ms())
-            if math.isfinite(value) and value > 0:
-                return value
-        except Exception:
-            pass
-        return 0.0
+        if value <= 0.0:
+            return 0.0
+        if self._last_now_ms is not None and value < self._last_now_ms:
+            value = self._last_now_ms
+        self._last_now_ms = value
+        return value
 
     def _stop_passed(self, direction: Any, stop: Any, price: float) -> bool:
         try:
@@ -1231,6 +1246,16 @@ class IntrabarProtection:
         if not self._live():
             return
         now = self._now_ms(now_ms)
+        if (
+            source != "timer"
+            and self._last_service_source == "timer"
+            and self._last_service_now == now
+        ):
+            # A market tick at the same exchange millisecond as the silence
+            # timer: the timer already advanced every schedule for this now.
+            return
+        self._last_service_now = now
+        self._last_service_source = source
         self._capture_episode_stop()
         # Cancels and the flat-position sweep run even after the position closes.
         self._service_pending_cancels(now)
@@ -1271,7 +1296,11 @@ class IntrabarProtection:
             now, price, source, bid=bid, ask=ask,
         )
         # 6. Deferred target requests blocked by the shared request schedule.
-        self._service_deferred_targets(now)
+        # A silence timer never spends its slots on profit targets: stop/close
+        # protection and the venue read own the silent market; targets resume on
+        # the next real market event.
+        if source != "timer":
+            self._service_deferred_targets(now)
         self._service_pending_cancels(now)
 
     def _service_stop_passed(self, now: float, source: str) -> None:
@@ -1519,6 +1548,23 @@ class IntrabarProtection:
                 now, resize_to_open=True, resize_basis=desired,
             )
             state = self.classification()
+            # A refused shrink replacement leaves the oversized accepted stop
+            # in place; keep the queued target so the timer retries it on its
+            # exchange-time slot even while that old stop still covers.
+            if (
+                self.stop_replacement is None
+                and not state["pending_stops"]
+                and state["accepted_stops"]
+            ):
+                chosen = self._choose_accepted_stop(state["accepted_stops"])
+                if chosen is not None:
+                    leaves = float(chosen["leaves_qty"])
+                    if leaves > float(desired) + leaves * 0.05 + 1e-9:
+                        self.stop_queued_target = desired
+                        if self.stop_retry_at_ms is None:
+                            self.stop_retry_at_ms = (
+                                float(now) + _STOP_RETRY_SPACING_MS
+                            )
         stop_cover = state["executing_qty"] + sum(
             item["leaves_qty"] for item in state["accepted_stops"]
             if not item.get("pending_cancel")
@@ -4909,6 +4955,11 @@ class IntrabarProtection:
                                 "PENDING_UPDATE", "PENDING_CANCEL",
                             }
                         if accepted:
+                            live_stop_qty += leaves
+                        else:
+                            # A stop already submitted and waiting for its
+                            # acceptance is cover in flight; the fallback must
+                            # not stack a second stop of its own on it.
                             live_stop_qty += leaves
                 except Exception:
                     continue
