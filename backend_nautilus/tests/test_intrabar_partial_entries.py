@@ -36,11 +36,6 @@ from backend_nautilus.signals.yaml_signal_strategy import (
     YAMLSignalStrategyConfig,
 )
 
-from backend_nautilus.live.binance_exec_client import (
-    patch_stock_binance_futures_client,
-)
-
-patch_stock_binance_futures_client()
 from backend_nautilus.tests.test_intrabar_evaluation import (
     _BASE_MS,
     _make_trade_tick,

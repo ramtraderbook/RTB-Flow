@@ -141,6 +141,22 @@
 > stops pendientes cuentan como cobertura antes de cualquier reintento forzado
 > (trade tick y quote siguiente no envían dos). Paper (Sandbox) y `bar_close`
 > mantienen la configuración estándar y no instalan reconciliador.
+> **T12 — verdad desde el cache y red de seguridad periódica (S6/S12/S20):**
+> el dueño de protección (`IntrabarProtection`) decide la posición abierta por
+> la posición neta del cache junto con las órdenes de entrada abiertas o de
+> resultado desconocido, nunca por un flag aislado que un evento pudo limpiar.
+> Cualquier cantidad de la sesión que el cache muestre sin cobertura viva de
+> stop/cierre se protege o se cierra reduce-only en el siguiente evento
+> (rebanada tardía, segunda entrada, entrada rechazada que luego llena, reporte
+> duplicado). Además, en cada tick live intrabar los ticks de trade/quote
+> ejecutan una red de seguridad periódica con datos de cache únicamente
+> (tiempo de exchange): compara posición neta, cobertura viva y creencia;
+> si difieren de forma sostenida más de ~1 s inicia la protección normal, deja
+> un solo CRITICAL por episodio y su contador queda en el snapshot
+> (`safety_net_count`, `safety_net_last`); calla en sesiones sanas y no actúa
+> mientras una orden de la sesión explica la diferencia. El rollback de una
+> entrada vencida/rechazada no borra la creencia ni los stops si el cache o una
+> fila abierta todavía muestran exposición.
 >
 > **Tope de pedidos en testnet/mainnet (T9):** el risk engine de Nautilus
 > deniega órdenes nuevas por encima de 5 por segundo: ese es el tope duro de

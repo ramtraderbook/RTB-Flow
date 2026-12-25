@@ -21,7 +21,13 @@ from nautilus_trader.adapters.binance.common.enums import (
 from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
 from backend_nautilus.live.binance_exec_client import (
     RTBBinanceFuturesExecutionClient as BinanceFuturesExecutionClient,
+    patch_stock_binance_futures_client,
 )
+
+# Older external doubles bind the stock class directly; the repository double
+# itself always uses the RTB subclass above. The compatibility patch lives here
+# (with the double), never as an import-time side effect of a test module.
+patch_stock_binance_futures_client()
 from nautilus_trader.adapters.binance.http.error import BinanceClientError
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import MessageBus, TestClock

@@ -2097,6 +2097,8 @@ class YAMLSignalStrategy(Strategy):
                 )
             finally:
                 self._in_intrabar_trade_evaluation = False
+        if _live_intrabar_active(self):
+            self._poll_live_intrabar_safety_net(now_ms)
 
     def _is_intrabar_mode(self) -> bool:
         try:
@@ -2269,6 +2271,8 @@ class YAMLSignalStrategy(Strategy):
                 _add(value)
             for value in getattr(owner, "corrective_close_ids", set()):
                 _add(value)
+            for value in getattr(owner, "truth_close_ids", set()):
+                _add(value)
         except Exception:
             pass
         if not current:
@@ -2281,6 +2285,22 @@ class YAMLSignalStrategy(Strategy):
             and pending_exit.get("exit_client_order_id") is None
         )
         return not full_close_unknown
+
+    def _native_fill_is_entry_order(self, cid) -> bool:
+        text = _order_cid_text(cid)
+        if not text:
+            return False
+        pending = getattr(self, "_pending_native_entry", None)
+        if isinstance(pending, dict) and _order_cid_text(
+            pending.get("client_order_id")
+        ) == text:
+            return True
+        try:
+            order = self.cache.order(ClientOrderId(str(text)))
+        except Exception:
+            order = None
+        tags = getattr(order, "tags", None) or () if order is not None else ()
+        return any(str(tag) == "RTB-LEG:entry" for tag in tags)
 
     def _remember_flat_exit_fill_for_pending_entry(self, fill: dict) -> None:
         cid = _order_cid_text((fill or {}).get("client_order_id"))
@@ -3715,20 +3735,38 @@ class YAMLSignalStrategy(Strategy):
             if getattr(getattr(strategy, "execution", None), "uses_limit_tif_entry", False)
         ]
         if not tif:
-            return {}
-        execution = tif[0].execution
-        stats = getattr(self, "_limit_tif_entry_stats", None) or LimitTifEntryStats()
-        return {
-            "entry_order": execution.entry_order,
-            "max_slippage_bps": float(execution.max_slippage_bps),
-            "liquidity_assumption": "full_order_at_touch",
-            "entries_killed": int(stats.killed),
-            "limit_tif_entry": {
-                "submitted": int(stats.submitted),
-                "filled": int(stats.filled),
-                "killed": int(stats.killed),
-            },
-        }
+            result = {}
+        else:
+            execution = tif[0].execution
+            stats = getattr(self, "_limit_tif_entry_stats", None) or LimitTifEntryStats()
+            result = {
+                "entry_order": execution.entry_order,
+                "max_slippage_bps": float(execution.max_slippage_bps),
+                "liquidity_assumption": "full_order_at_touch",
+                "entries_killed": int(stats.killed),
+                "limit_tif_entry": {
+                    "submitted": int(stats.submitted),
+                    "filled": int(stats.filled),
+                    "killed": int(stats.killed),
+                },
+            }
+        if _live_intrabar_active(self):
+            owner = self.__dict__.get("_intrabar_protection_owner")
+            if owner is not None:
+                try:
+                    safety = owner.safety_net_status()
+                except Exception:
+                    safety = {
+                        "count": 0, "last": None, "active": False, "since": None,
+                    }
+            else:
+                safety = {
+                    "count": 0, "last": None, "active": False, "since": None,
+                }
+            result["safety_net"] = safety
+            result["safety_net_count"] = int(safety.get("count", 0) or 0)
+            result["safety_net_last"] = safety.get("last")
+        return result
 
     def set_signal_start_ms(self, ts_ms: int | None) -> None:
         """Set the holdout boundary; the bar closing at it is pre-roll."""
@@ -5272,17 +5310,19 @@ class YAMLSignalStrategy(Strategy):
                 _ask = None
             self._retry_pending_intrabar_protection_live(now_ms, bid=_bid, ask=_ask)
         deferred = getattr(self, "_deferred_native_entry", None)
-        if deferred is None:
-            return
-        is_limit_tif = deferred.get("entry_order") in ("limit_fok", "limit_ioc")
-        if not is_limit_tif and not (live_mode and self._is_intrabar_mode()):
-            return
-        if stale_quote:
-            return
-        price = float(tick.bid_price) if getattr(tick, "bid_price", None) is not None else 0.0
-        self._flush_deferred_native_entry(
-            now_ms, ts_event, price, quotes_event=True,
-        )
+        if deferred is not None:
+            is_limit_tif = deferred.get("entry_order") in ("limit_fok", "limit_ioc")
+            if is_limit_tif or (live_mode and self._is_intrabar_mode()):
+                if not stale_quote:
+                    price = (
+                        float(tick.bid_price)
+                        if getattr(tick, "bid_price", None) is not None else 0.0
+                    )
+                    self._flush_deferred_native_entry(
+                        now_ms, ts_event, price, quotes_event=True,
+                    )
+        if _live_intrabar_active(self) and not stale_quote:
+            self._poll_live_intrabar_safety_net(now_ms)
 
     def _retry_pending_intrabar_protection_live(
         self, now_ms: float, *, bid: Optional[float] = None,
@@ -5876,17 +5916,73 @@ class YAMLSignalStrategy(Strategy):
         if sig is not None and self.signals and self.signals[-1] is sig:
             self.signals.pop()
 
+    def _native_cache_has_exposure(self) -> bool:
+        """True when the cache/trade still shows exposure of this strategy."""
+        iid = getattr(self, "_instrument_id", None)
+        portfolio = getattr(self, "portfolio", None)
+        if iid is not None and portfolio is not None:
+            try:
+                net = float(portfolio.net_position(iid))
+                if math.isfinite(net) and abs(net) > 1e-9:
+                    return True
+            except Exception:
+                pass
+        cache = getattr(self, "cache", None)
+        if cache is not None and iid is not None:
+            try:
+                positions = cache.positions_open(instrument_id=iid) or []
+            except Exception:
+                positions = []
+            for position in positions:
+                raw = getattr(position, "signed_decimal_qty", None)
+                if raw is None:
+                    raw = getattr(position, "signed_qty", None)
+                if raw is None:
+                    qty = self._native_float(getattr(position, "quantity", 0.0))
+                    side = str(getattr(getattr(position, "side", None), "name", "")).upper()
+                    net_qty = qty if side == "LONG" else (-qty if side == "SHORT" else 0.0)
+                else:
+                    net_qty = self._native_float(raw)
+                if abs(net_qty) > 1e-9:
+                    return True
+        trade = getattr(self, "_native_open_trade", None)
+        if isinstance(trade, dict) and str(trade.get("status") or "OPEN") == "OPEN":
+            qty = self._native_float(trade.get("remaining_quantity"))
+            if qty <= 1e-12:
+                qty = self._native_float(trade.get("opening_quantity")) or self._native_float(
+                    trade.get("entry_quantity")
+                )
+            if qty > 1e-12:
+                return True
+        return False
+
     def _rollback_tentative_native_entry(self) -> None:
-        """Clear tentative native entry state after submit failure/rejection."""
+        """Clear tentative native entry state after submit failure/rejection.
+
+        T12: never clears the belief/protection flags while the cache or the
+        open trade still shows exposure; one entry event cannot make a real
+        position disappear. The owner truth also uses the cache net plus open
+        or unknown entry orders, not these flags.
+        """
+        exposure = YAMLSignalStrategy._native_cache_has_exposure(self)
         if YAMLSignalStrategy._s37_active(self):
             pending = getattr(self, "_pending_native_entry", None) or {}
-            YAMLSignalStrategy._retire_order_ids(
-                self,
-                pending.get("client_order_id"),
-                getattr(self, "_bracket_sl_id", None),
-                getattr(self, "_bracket_tp1_id", None),
-                getattr(self, "_bracket_tp2_id", None),
-            )
+            if exposure:
+                YAMLSignalStrategy._retire_order_ids(
+                    self, pending.get("client_order_id"),
+                )
+            else:
+                YAMLSignalStrategy._retire_order_ids(
+                    self,
+                    pending.get("client_order_id"),
+                    getattr(self, "_bracket_sl_id", None),
+                    getattr(self, "_bracket_tp1_id", None),
+                    getattr(self, "_bracket_tp2_id", None),
+                )
+        if exposure:
+            self._pending_native_entry = None
+            self._pending_entry_cancel_in_flight = False
+            return
         self._current_position = None
         self._pending_native_entry = None
         self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
@@ -7658,6 +7754,15 @@ class YAMLSignalStrategy(Strategy):
                 logger.warning("[live] missing or zero fill commission; imputing instrument fees in strategy ledger")
                 self._commission_imputation_warned = True
         cid = fill.get("client_order_id")
+        _truth_close_fill = False
+        if cid is not None and _live_intrabar_active(self):
+            try:
+                _owner_pre = self._protection_owner()
+                _truth_close_fill = _order_cid_text(cid) in getattr(
+                    _owner_pre, "truth_close_ids", set()
+                )
+            except Exception:
+                _truth_close_fill = False
         if cid and str(cid).startswith("RTB-RECON-POS-"):
             # Detection-first position repair (T11/S19): the engine already
             # aligned the cached position with the venue; this synthetic fill
@@ -7705,6 +7810,28 @@ class YAMLSignalStrategy(Strategy):
             )
             if res is not YAMLSignalStrategy._OWNER_FAULT and res:
                 return
+        if _truth_close_fill and self._native_open_trade is None:
+            # T12 truth close while the strategy had no open trade row: the
+            # fill was recorded above; nothing to book on the trade ledger.
+            return
+
+        # T12: an entry fill belonging to a different entry order while a
+        # position already exists (second entry / late slice / duplicate) is
+        # new exposure, never an exit of the active episode.
+        if cid is not None and _live_intrabar_active(self) and YAMLSignalStrategy._native_fill_is_entry_order(self, cid):
+            _fill_cid = _order_cid_text(cid)
+            _active_trade = getattr(self, "_native_open_trade", None)
+            _active_cid = (
+                _order_cid_text(_active_trade.get("entry_client_order_id"))
+                if isinstance(_active_trade, dict) else None
+            )
+            if _active_trade is not None and _active_cid and _active_cid != _fill_cid:
+                late = self._owner_call(
+                    "on_order_filled_late_entry_active",
+                    "on_late_entry_fill", fill, event,
+                )
+                if late is not YAMLSignalStrategy._OWNER_FAULT and late:
+                    return
 
         # Finding A: a DEFENSIVE flatten fill (see `_guard_bracket_overfill_flip`)
         # unwinds a naked reverse the stale reduce_only clamp opened under latency.
@@ -7745,6 +7872,7 @@ class YAMLSignalStrategy(Strategy):
                     )
                     if late is not YAMLSignalStrategy._OWNER_FAULT and late:
                         return
+        _late_exit_on_current = False
         if cid is not None and YAMLSignalStrategy._is_retired_order_id(self, cid):
             if _live_intrabar_active(self):
                 owner = self._protection_owner()
@@ -7760,16 +7888,50 @@ class YAMLSignalStrategy(Strategy):
                 )
                 if late is not YAMLSignalStrategy._OWNER_FAULT and late:
                     return
-            logger.debug(
-                "[native] OrderFilled for retired order %s — ignoring stale event",
-                cid,
-            )
-            YAMLSignalStrategy._reconcile_ignored_intrabar_fill(
-                self, cid, "retired_order",
-            )
-            return
+                active = getattr(self, "_native_open_trade", None)
+                if isinstance(active, dict) and str(active.get("status") or "OPEN") == "OPEN":
+                    order_obj = YAMLSignalStrategy._cached_order(self, cid)
+                    tags = getattr(order_obj, "tags", None) or () if order_obj is not None else ()
+                    exit_order = bool(
+                        getattr(order_obj, "is_reduce_only", False)
+                        or any(
+                            str(tag) in (
+                                "RTB-LEG:stop_loss",
+                                "RTB-LEG:take_profit_1",
+                                "RTB-LEG:take_profit_2",
+                                "RTB-LEG:reconcile_stale_fill",
+                            )
+                            for tag in tags
+                        )
+                    )
+                    fill_side = _order_side_text(fill.get("order_side"))
+                    entry_side = _order_side_text(active.get("entry_side"))
+                    pos_dir = getattr(getattr(self, "_current_position", None), "direction", None)
+                    reduces = (
+                        fill_side == "SELL"
+                        and (entry_side == "BUY" or pos_dir == "LONG")
+                    ) or (
+                        fill_side == "BUY"
+                        and (entry_side == "SELL" or pos_dir == "SHORT")
+                    )
+                    if exit_order and reduces:
+                        _late_exit_on_current = True
+            if _late_exit_on_current:
+                logger.warning(
+                    "[native] late reduce-only fill %s from a previous episode "
+                    "booked as an exit of the current open trade", cid,
+                )
+            else:
+                logger.debug(
+                    "[native] OrderFilled for retired order %s — ignoring stale event",
+                    cid,
+                )
+                YAMLSignalStrategy._reconcile_ignored_intrabar_fill(
+                    self, cid, "retired_order",
+                )
+                return
 
-        if YAMLSignalStrategy._intrabar_fill_is_stale(self, fill):
+        if not (_truth_close_fill or _late_exit_on_current) and YAMLSignalStrategy._intrabar_fill_is_stale(self, fill):
             if _live_intrabar_active(self):
                 owner = self._protection_owner()
                 if owner.corrective_row is not None and YAMLSignalStrategy._fill_is_reduce_only_order(self, cid):
@@ -8585,7 +8747,6 @@ class YAMLSignalStrategy(Strategy):
         trade = self._native_open_trade
         if (
             _live_intrabar_active(self)
-            and self._current_position is None
             and self._protection_owner().corrective_row is trade
         ):
             self._owner_call(
@@ -9743,6 +9904,22 @@ class YAMLSignalStrategy(Strategy):
             "_on_close_rejection_event", rejection_type, reason, ts_event,
         )
         return bool(res) if res is not YAMLSignalStrategy._OWNER_FAULT else True
+
+    def _poll_live_intrabar_safety_net(self, now_ms: float) -> None:
+        """T12 periodic cached-only safety net on exchange event time."""
+        if not _live_intrabar_active(self):
+            return
+        try:
+            self._owner_call(
+                "_poll_live_intrabar_safety_net", "safety_net_check", float(now_ms),
+            )
+        except Exception as exc:
+            if not self.__dict__.get("_live_safety_net_poll_warned", False):
+                self.__dict__["_live_safety_net_poll_warned"] = True
+                logger.warning(
+                    "[live] safety net poll failed: %s: %s",
+                    type(exc).__name__, exc,
+                )
 
     def _poll_live_mass_status(self, now_ms: float) -> None:
         """Advance the periodic execution mass status on exchange event time.

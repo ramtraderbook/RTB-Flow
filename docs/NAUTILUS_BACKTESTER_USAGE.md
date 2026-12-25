@@ -455,6 +455,22 @@ evaluation:
   detection pass resolves it. Pending stops count as cover before any forced
   retry. Paper (Sandbox) and `bar_close` keep the stock venue configuration
   and install no reconciler.
+  **Cached truth and periodic safety net (T12/S6/S12/S20):** the protection
+  owner derives open exposure from the cache's net position together with
+  entry orders still open or of unknown outcome, never from a single flag that
+  one event may have cleared. Any session quantity the cache shows without
+  live stop/close cover is protected or closed reduce-only on the next event
+  (late slice, second entry, refused entry that fills later, duplicate report).
+  Every live-intrabar trade/quote tick also runs a cached-only safety net on
+  exchange time: it compares net position, live covers and belief, starts
+  normal protection when they disagree for more than about 1 s, logs one
+  CRITICAL per episode and exposes `safety_net_count`/`safety_net_last` in the
+  session snapshot; healthy sessions stay silent and an in-flight order that
+  explains the difference suppresses action. Entry rollback never clears the
+  belief or live stops while cache or an open trade row still shows exposure.
+  A wrong cache is still found by T11 from the venue position/order read and
+  repaired in the venue's direction; the owner truth then protects or closes
+  the repaired exposure.
   **Request ceiling on testnet/mainnet (T9):** the Nautilus risk engine denies
   new orders above 5 per second, which is the hard cap for new orders (at most
   50 per 10 s and 300 per minute). Cancels are capped at 4 per second, and all

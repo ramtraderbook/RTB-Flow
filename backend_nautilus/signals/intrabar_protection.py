@@ -11,6 +11,7 @@ All schedules use exchange event time (milliseconds), never the wall clock.
 from __future__ import annotations
 
 import math
+from decimal import Decimal, ROUND_DOWN
 from typing import Any, Optional
 
 from nautilus_trader.model.enums import OrderSide, OrderType, TriggerType
@@ -224,6 +225,13 @@ class IntrabarProtection:
         self.corrective_stop_ids: set[str] = set()
         self.corrective_stop_retry_at_ms: Optional[float] = None
         self.corrective_stop_beyond = False
+        # T12: truth closes submitted for cached exposure without a cover.
+        self.truth_close_ids: set[str] = set()
+        # T12: periodic safety net observability (one CRITICAL per episode).
+        self.safety_net_count = 0
+        self.safety_net_last: Optional[dict[str, Any]] = None
+        self._safety_net_start_ms: Optional[float] = None
+        self._safety_net_logged = False
         # Episode stop levels (entry order cid -> stop distance) so a late
         # entry slice can carry the stop distance of its own episode (S18).
         self.episode_stops: dict[str, dict[str, Any]] = {}
@@ -248,6 +256,7 @@ class IntrabarProtection:
         self.deferred_target_totals: dict[str, float] = {}
         self.deferred_target_creation = False
         self.target_retry_at_ms: Optional[float] = None
+        self.target_intended_leaves: dict[int, float] = {}
         # Fault guard: report once per position without hiding defects.
         self.fault_logged = False
         self.faults: list[BaseException] = _BoundedFaults(_MAX_RECORDED_FAULTS)
@@ -259,6 +268,20 @@ class IntrabarProtection:
     # ── small adapters to the strategy ────────────────────────────────────
     def _cache(self):
         return getattr(self.s, "cache", None)
+
+    def _all_cache_orders(self) -> list[Any]:
+        cache = self._cache()
+        iid = getattr(self.s, "_instrument_id", None)
+        if cache is None:
+            return []
+        try:
+            orders = cache.orders(instrument_id=iid) or []
+        except Exception:
+            try:
+                orders = cache.orders() or []
+            except Exception:
+                return []
+        return list(orders)
 
     def _order(self, cid: Any):
         try:
@@ -598,13 +621,229 @@ class IntrabarProtection:
     def _venue_net(self) -> Optional[float]:
         iid = getattr(self.s, "_instrument_id", None)
         pf = getattr(self.s, "portfolio", None)
-        if iid is None or pf is None:
+        if iid is None:
             return None
+        if pf is not None:
+            try:
+                value = float(pf.net_position(iid))
+                if math.isfinite(value):
+                    return value
+            except Exception:
+                pass
+        cache = self._cache()
+        if cache is None:
+            return None
+        total = 0.0
         try:
-            value = float(pf.net_position(iid))
+            positions = cache.positions_open(instrument_id=iid) or []
         except Exception:
-            return None
-        return value if math.isfinite(value) else None
+            try:
+                positions = cache.positions_open() or []
+            except Exception:
+                return None
+        for position in positions:
+            if position is None:
+                continue
+            raw = getattr(position, "signed_decimal_qty", None)
+            if raw is None:
+                raw = getattr(position, "signed_qty", None)
+            if raw is None:
+                side = getattr(getattr(position, "side", None), "name", "")
+                qty = _f(getattr(position, "quantity", 0.0))
+                total += qty if str(side).upper() == "LONG" else (-qty if qty else 0.0)
+                continue
+            total += _f(raw)
+        return total if math.isfinite(total) else None
+
+    # ── T12: cached truth (position + open/unknown entries, never a flag) ──
+    def _session_order(self, order: Any) -> bool:
+        sid = str(getattr(self.s, "id", "") or "")
+        osid = str(getattr(order, "strategy_id", "") or "")
+        if osid == "EXTERNAL":
+            return False
+        if sid and osid and osid != sid:
+            return False
+        return True
+
+    def _order_leaves(self, order: Any) -> float:
+        leaves = _f(getattr(order, "leaves_qty", 0.0))
+        if leaves <= 1e-12:
+            leaves = max(
+                _f(getattr(order, "quantity", 0.0))
+                - _f(getattr(order, "filled_qty", 0.0)),
+                0.0,
+            )
+        return max(leaves, 0.0)
+
+    def _live_cover_qty(self) -> float:
+        """Quantity covered by live strategy stops/closes in the cache."""
+        orders = self._all_cache_orders()
+        total = 0.0
+        for order in orders:
+            if order is None or not self._session_order(order):
+                continue
+            if _order_is_closed(order):
+                continue
+            if not bool(getattr(order, "is_reduce_only", False)):
+                continue
+            otype = _order_type(getattr(order, "order_type", None))
+            tags = {str(t) for t in (getattr(order, "tags", None) or ())}
+            if otype not in ("STOP_MARKET", "MARKET") and not (
+                tags & {
+                    "RTB-LEG:stop_loss", "RTB-LEG:corrective_stop",
+                    "RTB-LEG:reconcile_stale_fill", "RTB-LEG:truth_close",
+                }
+            ):
+                continue
+            leaves = self._order_leaves(order)
+            if leaves > 1e-12:
+                total += leaves
+        return total
+
+    def _has_live_market_close(self) -> bool:
+        orders = self._all_cache_orders()
+        for order in orders:
+            if order is None or not self._session_order(order):
+                continue
+            if _order_is_closed(order):
+                continue
+            if not bool(getattr(order, "is_reduce_only", False)):
+                continue
+            if _order_type(getattr(order, "order_type", None)) != "MARKET":
+                continue
+            if self._order_leaves(order) > 1e-12:
+                return True
+        return False
+
+    def _working_entry_orders(self) -> list[Any]:
+        """Entry orders of this strategy still open or of unknown outcome."""
+        out: list[Any] = []
+        seen: set[str] = set()
+        orders = self._all_cache_orders()
+        for order in orders:
+            if order is None or not self._session_order(order):
+                continue
+            if _order_is_closed(order):
+                continue
+            tags = {str(t) for t in (getattr(order, "tags", None) or ())}
+            if "RTB-LEG:entry" not in tags:
+                continue
+            cid = _cid(getattr(order, "client_order_id", None))
+            if cid:
+                seen.add(cid)
+            out.append(order)
+        pending = getattr(self.s, "_pending_native_entry", None)
+        if isinstance(pending, dict):
+            cid = _cid(pending.get("client_order_id"))
+            if cid is None:
+                out.append(pending)
+            elif cid not in seen:
+                order = self._order(cid)
+                if order is None or not _order_is_closed(order):
+                    out.append(order if order is not None else pending)
+        return out
+
+    def truth_flat(self) -> bool:
+        """Owner truth: flat only when cache net is zero and no entry is working."""
+        net = self._venue_net()
+        if net is not None and abs(net) > 1e-9:
+            return False
+        return not self._working_entry_orders()
+
+    def _truth_close(self, now: float, qty: float, net: float, reason: str) -> bool:
+        if qty <= 1e-12:
+            return False
+        if self._has_live_market_close():
+            return False
+        if not self._request_allowed(
+            now, first_uncovered=True, essential=True, new_order=True,
+        ):
+            return False
+        qty_obj = self.s._safe_native_quantity(float(qty))
+        if qty_obj is None:
+            return False
+        side = OrderSide.SELL if net > 0 else OrderSide.BUY
+        cid = None
+        try:
+            order = self.s.order_factory.market(
+                instrument_id=self.s._instrument_id,
+                order_side=side,
+                quantity=qty_obj,
+                reduce_only=True,
+                tags=["RTB-LEG:truth_close"],
+            )
+            cid = _cid(getattr(order, "client_order_id", None))
+            self.s._record_fresh_order_role(order, "exit")
+            self.s._record_submitted_client_order_id(order)
+            if cid:
+                self.truth_close_ids.add(cid)
+            self._record_request(now, new_order=True)
+            if self.s.submit_order(order) is False:
+                raise RuntimeError("truth close dispatch refused")
+            self._note_venue_ok()
+            logger.warning(
+                "[native] uncovered strategy quantity %.6f (net=%.6f) closed "
+                "reduce-only (%s)", qty, net, reason,
+            )
+            return True
+        except Exception as exc:
+            if cid:
+                self.truth_close_ids.discard(cid)
+            self._note_venue_error(now, exc)
+            logger.critical(
+                "[native] truth close failed for uncovered %.6f: %s: %s",
+                qty, type(exc).__name__, exc,
+            )
+            return False
+
+    def _protect_untracked_truth(
+        self, now: float, price: float = 0.0, *, close_covered: bool = False,
+    ) -> bool:
+        """Protect/close any cached strategy quantity not covered by live orders.
+
+        A pending late-entry corrective row already owns its own slice with
+        its own close/stop retries; never race it with a generic truth close.
+        """
+        if self.has_pending_corrective():
+            return False
+        net = self._venue_net()
+        if net is None or abs(net) <= 1e-9:
+            return False
+        abs_net = abs(net)
+        covers = self._live_cover_qty()
+        uncovered = max(abs_net - covers, 0.0)
+        if uncovered <= 1e-9:
+            if not close_covered:
+                return False
+            if covers > 1e-9 or self._has_live_market_close():
+                qty = abs_net
+            else:
+                qty = abs_net
+        else:
+            qty = uncovered
+        if qty <= 1e-9:
+            return False
+        # Never stack a second market close while one is already working.
+        if self._has_live_market_close() and not close_covered:
+            return False
+        if close_covered and self._has_live_market_close():
+            return False
+        return self._truth_close(
+            now, qty, net,
+            "uncovered cache quantity" if uncovered > 1e-9 else "belief mismatch",
+        )
+
+    def _truth_tracks_position(
+        self, pos: Any, trade: Any, net: float,
+    ) -> bool:
+        if pos is None or not isinstance(trade, dict) or abs(net) <= 1e-9:
+            return False
+        direction = getattr(pos, "direction", None)
+        if direction == "LONG" and net <= 0.0:
+            return False
+        if direction == "SHORT" and net >= 0.0:
+            return False
+        return direction in ("LONG", "SHORT")
 
     def _active_corrective_outstanding(self, trade: Optional[dict] = None) -> float:
         """Corrective quantity carried by a previous entry while another episode is open."""
@@ -724,6 +963,22 @@ class IntrabarProtection:
             "count": int(self.fault_count),
             "last": dict(self.last_fault) if isinstance(self.last_fault, dict) else None,
             "recorded": len(self.faults),
+            "safety_net_count": int(self.safety_net_count),
+            "safety_net_last": (
+                dict(self.safety_net_last)
+                if isinstance(self.safety_net_last, dict) else None
+            ),
+        }
+
+    def safety_net_status(self) -> dict[str, Any]:
+        return {
+            "count": int(self.safety_net_count),
+            "last": (
+                dict(self.safety_net_last)
+                if isinstance(self.safety_net_last, dict) else None
+            ),
+            "active": self._safety_net_start_ms is not None,
+            "since": self._safety_net_start_ms,
         }
 
     def _reset_stop_retry(self) -> None:
@@ -917,6 +1172,14 @@ class IntrabarProtection:
         self.service_corrective(now, price)
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
+        # T12: cached truth is the net position plus open/unknown entries,
+        # never a flag that one event may have cleared. Any uncovered cached
+        # quantity is protected/closed on this event.
+        net = self._venue_net()
+        if net is not None and abs(net) > 1e-9:
+            if not self._truth_tracks_position(pos, trade, net):
+                if self._protect_untracked_truth(now, price):
+                    return
         if pos is None or trade is None:
             # Still allow queued close retries if the venue position exists.
             if pos is None and self.pending_stop_exit is None:
@@ -1758,6 +2021,9 @@ class IntrabarProtection:
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
         if pos is None or trade is None:
+            fill = _normalise_fill(fill)
+            now = self._event_ms(fill.get("ts_event"), self._now_ms(None))
+            self._protect_untracked_truth(now, _f(fill.get("price")))
             return
         fill = _normalise_fill(fill)
         fill_ts = int(fill.get("ts_event") or 0)
@@ -2215,6 +2481,14 @@ class IntrabarProtection:
             return
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
+        net = self._venue_net()
+        if net is not None and abs(net) > 1e-9 and not self._truth_tracks_position(pos, trade, net):
+            now = self._event_ms(
+                position.get("ts_event") if isinstance(position, dict) else None,
+                self._now_ms(None),
+            )
+            if self._protect_untracked_truth(now, self._safe_last_price_fallback()):
+                return
         if pos is None or trade is None:
             return
         state = self.classification()
@@ -2348,6 +2622,9 @@ class IntrabarProtection:
                 return True
         if self._is_protection_target_cid(text):
             order = order_ev
+            for _leg in (1, 2):
+                if f"RTB-LEG:take_profit_{_leg}" in tags:
+                    self.target_intended_leaves.pop(_leg, None)
             if pos_now is None or open_now <= 1e-12:
                 if order is not None and not _order_is_closed(order):
                     self._cancel_target(order)
@@ -2413,6 +2690,9 @@ class IntrabarProtection:
         if self._is_protection_target_cid(text):
             if due_post_only:
                 return False
+            for _leg in (1, 2):
+                if f"RTB-LEG:take_profit_{_leg}" in tags:
+                    self.target_intended_leaves.pop(_leg, None)
             self._remember_terminal(text)
             order = self._order(text)
             if order is None or _order_is_closed(order):
@@ -2532,10 +2812,16 @@ class IntrabarProtection:
         ts_event = getattr(event, "ts_event", None)
         now = self._event_ms(ts_event, self._now_ms(None))
         self._note_venue_error(now, reason)
+        if self._is_protection_target_cid(text):
+            order = self._order(text)
+            tags = set(str(t) for t in (getattr(order, "tags", None) or ())) if order is not None else set()
+            for _leg in (1, 2):
+                if f"RTB-LEG:take_profit_{_leg}" in tags:
+                    self.target_intended_leaves.pop(_leg, None)
+            return True
         if (
             text in self.stop_ids
             or text == _cid(getattr(self.s, "_bracket_sl_id", None))
-            or self._is_protection_target_cid(text)
         ):
             return True
         return False
@@ -2551,6 +2837,17 @@ class IntrabarProtection:
             return
         fill = _normalise_fill(fill)
         cid = _cid(fill.get("client_order_id"))
+        if cid and cid in self.truth_close_ids:
+            order = self._order(cid)
+            if order is None or _order_is_closed(order):
+                self.truth_close_ids.discard(cid)
+                self._clear_cancel_tracking(cid, terminal=True)
+        if cid:
+            _ord = self._order(cid)
+            _tags = set(str(t) for t in (getattr(_ord, "tags", None) or ())) if _ord is not None else set()
+            for _leg in (1, 2):
+                if f"RTB-LEG:take_profit_{_leg}" in _tags:
+                    self.target_intended_leaves.pop(_leg, None)
         if cid and cid in self.corrective_stop_ids:
             self.corrective_stop_ids.discard(cid)
             self._clear_cancel_tracking(cid, terminal=True)
@@ -2880,11 +3177,46 @@ class IntrabarProtection:
     def _other_target_leaves(self, leg: int, order: Any) -> float:
         other_leg = 2 if leg == 1 else 1
         other = self._target_leg_order(other_leg)
-        if other is None or other is order:
-            return 0.0
-        if getattr(other, "is_closed", False):
-            return 0.0
-        return max(_f(getattr(other, "leaves_qty", 0.0)), 0.0)
+        leaves = 0.0
+        if other is not None and other is not order and not getattr(other, "is_closed", False):
+            cid = _cid(getattr(other, "client_order_id", None))
+            filled = _f(getattr(other, "filled_qty", 0.0))
+            leaves = max(_f(getattr(other, "leaves_qty", 0.0)), 0.0)
+            pending_totals = getattr(self.s, "_limit_pending_bracket_totals", None) or {}
+            pending_total = pending_totals.get(cid) if cid else None
+            if pending_total is not None:
+                leaves = max(leaves, max(_f(pending_total) - filled, 0.0))
+        intended = self.target_intended_leaves.get(other_leg)
+        if intended is not None:
+            leaves = max(leaves, max(float(intended), 0.0))
+        return leaves
+
+    def _bounded_target_qty(self, desired: float, cap: float, inst: Any) -> Optional[Any]:
+        """Quantize a target quantity without ever exceeding its cap."""
+        cap = max(float(cap), 0.0)
+        desired = max(min(float(desired), cap), 0.0)
+        if desired <= 1e-9 or cap <= 1e-9:
+            return None
+        qty = self.s._safe_native_quantity(desired)
+        if qty is None:
+            return None
+        if float(qty) <= cap + 1e-9:
+            return qty
+        step = getattr(inst, "size_increment", None) if inst is not None else None
+        if step is not None:
+            try:
+                step_d = Decimal(str(step))
+                if step_d > 0:
+                    floor_q = (
+                        Decimal(str(cap)) / step_d
+                    ).to_integral_value(rounding=ROUND_DOWN) * step_d
+                    if floor_q > 0:
+                        qty2 = self.s._safe_native_quantity(float(floor_q))
+                        if qty2 is not None and float(qty2) <= cap + 1e-9:
+                            return qty2
+            except Exception:
+                pass
+        return None
 
     def _apply_target_leg(
         self, leg: int, order: Optional[Any], desired_leaves: Any,
@@ -2903,9 +3235,8 @@ class IntrabarProtection:
         # Hard cap: a target leg (especially TP2) may never exceed the open
         # quantity minus what the sibling target still holds at the venue.
         open_qty = self._open_qty(getattr(self.s, "_native_open_trade", None))
-        if open_qty > 0.0:
-            other_leaves = self._other_target_leaves(leg, order)
-            desired = min(desired, max(open_qty - other_leaves, 0.0))
+        cap = max(open_qty - self._other_target_leaves(leg, order), 0.0) if open_qty > 0.0 else desired
+        desired = min(desired, cap)
         attr = f"_bracket_tp{leg}_id"
         if order is not None and not getattr(order, "is_closed", False):
             if self._target_order_is_canceling(order):
@@ -2913,14 +3244,16 @@ class IntrabarProtection:
             current = _f(getattr(order, "leaves_qty", 0.0))
             if desired <= 1e-9:
                 if desired_raw <= 1e-9 or open_qty > 0.0:
+                    self.target_intended_leaves.pop(leg, None)
                     self._cancel_target(order, attr)
                 return
-            qty_des = self.s._safe_native_quantity(desired)
+            qty_des = self._bounded_target_qty(desired, cap, inst) if open_qty > 0.0 else self.s._safe_native_quantity(desired)
             if qty_des is None:
                 # Sub-minimum calculated size: keep the live working order
                 # rather than cancelling or resizing it to an invalid qty.
                 return
             desired = float(qty_des)
+            self.target_intended_leaves[leg] = desired
             if abs(current - desired) <= 1e-9:
                 return
             filled = _f(getattr(order, "filled_qty", 0.0))
@@ -2947,9 +3280,10 @@ class IntrabarProtection:
             return
         if desired <= 1e-9 or not allow_new:
             return
-        qty = self.s._safe_native_quantity(desired)
+        qty = self._bounded_target_qty(desired, cap, inst) if open_qty > 0.0 else self.s._safe_native_quantity(desired)
         if qty is None:
             return
+        self.target_intended_leaves[leg] = float(qty)
         from nautilus_trader.model.enums import OrderSide
         side_name = _side(side)
         if side_name == "BUY":
@@ -4214,6 +4548,104 @@ class IntrabarProtection:
         if self.corrective_row is not None and self._corrective_desired_qty() <= 1e-12:
             self.corrective_retry_at_ms = None
         return True
+
+    # ── T12: periodic safety net (cached data only, exchange time) ────────
+    def _safety_net_state(self) -> Optional[dict[str, Any]]:
+        net = self._venue_net()
+        if net is None:
+            return None
+        abs_net = abs(net)
+        covers = self._live_cover_qty()
+        uncovered = max(abs_net - covers, 0.0)
+        pos = getattr(self.s, "_current_position", None)
+        trade = getattr(self.s, "_native_open_trade", None)
+        belief_mismatch = False
+        if abs_net > 1e-9:
+            if not self._truth_tracks_position(pos, trade, net):
+                belief_mismatch = True
+            else:
+                if trade.get("remaining_quantity") is not None:
+                    belief_qty = _f(trade.get("remaining_quantity"))
+                else:
+                    belief_qty = _f(trade.get("opening_quantity")) or _f(
+                        trade.get("entry_quantity")
+                    )
+                if belief_qty <= 1e-12 or abs(belief_qty - abs_net) > 1e-9:
+                    belief_mismatch = True
+        else:
+            if pos is not None:
+                belief_mismatch = True
+            elif isinstance(trade, dict) and str(trade.get("status") or "OPEN") == "OPEN":
+                belief_qty = _f(trade.get("remaining_quantity"))
+                if belief_qty <= 1e-12:
+                    belief_qty = _f(trade.get("opening_quantity")) or _f(
+                        trade.get("entry_quantity")
+                    )
+                if belief_qty > 1e-12:
+                    belief_mismatch = True
+        explaining = bool(self._working_entry_orders()) or bool(
+            self.has_pending_corrective()
+        ) or self._has_live_market_close()
+        return {
+            "net": net,
+            "covers": covers,
+            "uncovered": uncovered,
+            "belief_mismatch": belief_mismatch,
+            "disagree": bool(uncovered > 1e-9 or belief_mismatch),
+            "explaining": explaining,
+            "belief_flat": pos is None,
+        }
+
+    def safety_net_check(self, now_ms: Optional[float] = None) -> None:
+        if not self._live():
+            return
+        now = self._now_ms(now_ms)
+        if now <= 0:
+            return
+        state = self._safety_net_state()
+        if state is None:
+            return
+        if not state["disagree"] or state["explaining"]:
+            self._safety_net_start_ms = None
+            self._safety_net_logged = False
+            return
+        if self._safety_net_start_ms is None:
+            self._safety_net_start_ms = now
+            return
+        if now - float(self._safety_net_start_ms) < 1000.0 - 1e-9:
+            return
+        if not self._safety_net_logged:
+            self._safety_net_logged = True
+            self.safety_net_count += 1
+            self.safety_net_last = {
+                "ts": now,
+                "net": state["net"],
+                "covers": state["covers"],
+                "uncovered": state["uncovered"],
+                "belief_mismatch": state["belief_mismatch"],
+                "since": self._safety_net_start_ms,
+            }
+            logger.critical(
+                "[native] safety net: net=%.6f covers=%.6f uncovered=%.6f "
+                "belief_mismatch=%s for %.0f ms; starting normal protection",
+                state["net"], state["covers"], state["uncovered"],
+                state["belief_mismatch"],
+                now - float(self._safety_net_start_ms),
+            )
+        self._safety_net_repair(now, self._safe_last_price_fallback())
+
+    def _safety_net_repair(self, now: float, price: float) -> None:
+        net = self._venue_net()
+        if net is None or abs(net) <= 1e-9:
+            return
+        pos = getattr(self.s, "_current_position", None)
+        trade = getattr(self.s, "_native_open_trade", None)
+        if self._truth_tracks_position(pos, trade, net):
+            state = self.classification()
+            if state["open_qty"] > 1e-12 and state["uncovered_qty"] > 1e-9:
+                self._ensure_stop_cover(now, resize_to_open=True)
+            return
+        self._protect_untracked_truth(now, price, close_covered=True)
 
     # ── exception guard for strategy callbacks ────────────────────────────
     def record_fault(self, label: str, exc: BaseException) -> None:
