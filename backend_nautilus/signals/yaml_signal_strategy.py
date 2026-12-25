@@ -115,6 +115,9 @@ logger = get_logger("signals.yaml_signal_strategy")
 # the due venue read keep advancing during a market-data silence.
 LIVE_INTRABAR_SILENCE_TIMER_NAME = "rtb_live_intrabar_silence"
 LIVE_INTRABAR_SILENCE_TIMER_MS = 250.0
+# S22/T19: on_change time stop cadence — a 500 ms grid of exchange trade time,
+# independent of how many quote or depth events each feed delivers.
+ON_CHANGE_TIME_STOP_GRID_MS = 500
 
 
 def _live_intrabar_active(strategy: object) -> bool:
@@ -716,6 +719,7 @@ class YAMLSignalStrategy(Strategy):
         self._last_day: int = -1  # UTC day index for daily reset
         self._evaluation_config_cache: Optional[object] = None
         self._last_intrabar_step_index: Optional[int] = None
+        self._intrabar_time_stop_step_index: Optional[int] = None
         self._evaluation_scope_validated: bool = False
         self._on_change_watched_keys_cache: Optional[tuple[str, ...]] = None
         self._on_change_depth_data_types_cache: Optional[tuple[type, ...]] = None
@@ -1176,6 +1180,7 @@ class YAMLSignalStrategy(Strategy):
         )
         self._evaluation_config_cache = None
         self._last_intrabar_step_index = None
+        self._intrabar_time_stop_step_index = None
         self._evaluation_scope_validated = False
         if YAMLSignalStrategy._s37_active(self):
             self._retired_order_ids = set()
@@ -1208,6 +1213,7 @@ class YAMLSignalStrategy(Strategy):
         self._last_snapshot_ts_ns = 0
         self._live_market_tick_ms = 0.0
         self._live_silence_last_exchange_ms = 0.0
+        self._intrabar_time_stop_step_index = None
         self.__dict__["_live_silence_timer_installed"] = False
         self.__dict__["_live_silence_timer_active"] = False
         self._cancel_live_intrabar_silence_timer()
@@ -2233,6 +2239,9 @@ class YAMLSignalStrategy(Strategy):
                     "_live_silence_timer_service", "service",
                     now_ms=float(now_ms), price=float(price), source="timer",
                 )
+            self._maybe_evaluate_intrabar_time_stop(
+                now_ms, price, from_timer=True,
+            )
             self._poll_live_intrabar_safety_net(now_ms)
             self._poll_live_mass_status(now_ms)
         finally:
@@ -2312,6 +2321,7 @@ class YAMLSignalStrategy(Strategy):
                 )
             finally:
                 self._in_intrabar_trade_evaluation = False
+            self._maybe_evaluate_intrabar_time_stop(now_ms, tick_price)
         if _live_intrabar_active(self):
             self._poll_live_intrabar_safety_net(now_ms)
 
@@ -3666,6 +3676,86 @@ class YAMLSignalStrategy(Strategy):
     ) -> bool:
         return self._intrabar_entry_guards_reason(now_ms, ts_event, price) is None
 
+    def _intrabar_time_stop_grid_ms(self, cfg: Any = None) -> Optional[int]:
+        """S22 time-stop cadence grid in ms for the strategy's evaluation mode."""
+        cfg = cfg if cfg is not None else self._evaluation_config()
+        if getattr(cfg, "is_interval", False):
+            interval_ms = cfg.interval_ms
+            return int(interval_ms) if interval_ms else None
+        if getattr(cfg, "is_on_change", False):
+            return ON_CHANGE_TIME_STOP_GRID_MS
+        return None
+
+    def _intrabar_time_stop_price(self, price: Optional[float]) -> float:
+        try:
+            value = float(price) if price is not None else 0.0
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0.0:
+            return value
+        last = getattr(self, "_last_trade_price", None)
+        try:
+            value = float(last) if last is not None else 0.0
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0.0:
+            return value
+        trade = getattr(self, "_native_open_trade", None) or {}
+        try:
+            return float(trade.get("entry_price") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _maybe_evaluate_intrabar_time_stop(
+        self, now_ms: float, price: Optional[float] = None,
+        *, from_timer: bool = False,
+    ) -> bool:
+        """S22/T19: evaluate max_hold_time at the intrabar cadence.
+
+        interval uses its own evaluation grid; on_change uses a 500 ms grid of
+        exchange trade time (quote/depth counts never move it). Live calls this
+        from the T17 silence timer too, in exchange-clock time. The close goes
+        through the same native path and ``max_hold_time`` reason as bar close.
+        """
+        if not self._is_intrabar_mode():
+            return False
+        grid_ms = self._intrabar_time_stop_grid_ms()
+        if not grid_ms:
+            return False
+        pos = getattr(self, "_current_position", None)
+        if pos is None:
+            return False
+        if getattr(self, "_pending_intrabar_stop_exit", None) is not None:
+            return False
+        try:
+            step = int(float(now_ms) // grid_ms)
+        except (TypeError, ValueError):
+            return False
+        last_step = getattr(self, "_intrabar_time_stop_step_index", None)
+        if last_step is not None and step <= last_step:
+            return False
+        if (
+            getattr(self, "_sim", None) is None
+            and self._pending_native_exit_blocks_conditions()
+        ):
+            return False
+        exit_manager = getattr(self, "_exit_manager", None)
+        if exit_manager is None:
+            return False
+        config = pos.exit_config or ExitConfig()
+        px = self._intrabar_time_stop_price(price)
+        exit_sig = exit_manager._check_max_hold(
+            pos, px, config, float(now_ms),
+        )
+        if exit_sig is None:
+            # A live silence timer that finds nothing due must not consume the
+            # grid step: a later tick in the same step still evaluates it.
+            if not from_timer:
+                self._intrabar_time_stop_step_index = step
+            return False
+        self._intrabar_time_stop_step_index = step
+        return bool(self._submit_native_exit(exit_sig, px, float(now_ms)))
+
     def _maybe_evaluate_interval(self, now_ms: float, tick: TradeTick) -> None:
         cfg = self._evaluation_config()
         if not getattr(self, "_evaluation_scope_validated", False):
@@ -3686,8 +3776,11 @@ class YAMLSignalStrategy(Strategy):
         )
         if guard is not None:
             self._record_entry_eval_blocked(guard, now_ms)
-            return
-        self._evaluate(now_ms, price_override=float(tick.price))
+        else:
+            self._evaluate(now_ms, price_override=float(tick.price))
+        # S22: the time stop is evaluated at every grid evaluation, also when
+        # entries are blocked (position open, guard, cooldown or daily limit).
+        self._maybe_evaluate_intrabar_time_stop(now_ms, float(tick.price))
 
     def _on_change_watched_keys(self) -> tuple[str, ...]:
         cached = getattr(self, "_on_change_watched_keys_cache", None)
@@ -8489,6 +8582,14 @@ class YAMLSignalStrategy(Strategy):
                 # PRIMARY entry-construction site.
                 "accrued_funding": 0.0,
             }
+            if self._is_intrabar_mode():
+                fill_ms = self._native_float(fill.get("ts_event")) / 1_000_000.0
+                pos = getattr(self, "_current_position", None)
+                if pos is not None and fill_ms > 0.0:
+                    pos.entry_time_ms = fill_ms
+                grid_ms = self._intrabar_time_stop_grid_ms()
+                if grid_ms and fill_ms > 0.0:
+                    self._intrabar_time_stop_step_index = int(fill_ms // grid_ms)
             if limit_entry is not None:
                 self._native_open_trade["limit_entry"] = True
                 self._legacy_limit_bar = LegacyEntryBar(

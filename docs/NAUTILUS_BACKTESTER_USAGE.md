@@ -284,6 +284,20 @@ evaluation:
   even if the venue later rejects or cancels it. A condition on a key that changes
   continuously (for example a VWAP refreshed every 250 ms) makes `on_change`
   evaluate at that key's refresh rate.
+- **Time stop cadence (S22/T19):** `max_hold_seconds` follows the strategy
+  cadence instead of the 5m bar for intrabar modes. In `interval` it is
+  evaluated at every evaluation of its UTC `interval_seconds` grid, even when
+  entry evaluation is blocked (open position, guard, cooldown or daily limit);
+  in `on_change` it uses a 500 ms grid of exchange trade time (first trade of
+  each cell), so it does not depend on how many quotes or depth snapshots each
+  feed delivers and Replay/paper/testnet agree on the same trade stream. Live
+  also evaluates it during a silent market from the T17 silence timer with the
+  exchange clock, without double closes. The close is the same native market
+  reduce-only path with `exit_reason: max_hold_time` (targets and stop cancelled
+  as before), the clock starts at the entry fill, and a remainder after a
+  partial TP1 is included. `bar_close` keeps its 5m-bar evaluation unchanged.
+  Other condition exits (`context_invalidation`, recomputed trailing,
+  `exit_conditions`, tape exhaustion, SL backstop) remain 5m-bar anchored.
 - **No fill on the deciding trade (S24); deferred re-check (S25):** in
   `interval` and `on_change`, a MARKET entry decided on a trade or on a snapshot
   is sent on a later trade and never fills against the trade/snapshot that
@@ -783,8 +797,10 @@ evaluation:
   the intended exit timing.
 - **Still bar-anchored:** absent `cooldown_seconds` is 1 s in `interval` and
   `on_change` (300 s in `bar_close`; explicit values win); funding settlement
-  and the liquidation halt remain 5m bar-close anchored (only entry evaluation
-  moves inside the bar); 4h
+  and the liquidation halt remain 5m bar-close anchored; for intrabar strategies
+  `context_invalidation`, recomputed trailing, YAML `exit_conditions`, tape
+  exhaustion and the live bracket SL backstop also stay 5m bar-close anchored
+  (only entry evaluation and `max_hold_seconds` run inside the bar); 4h
   context refresh, `_last_bar_close_*` EOD/funding metadata, `exit_decision_ms`
   (a bar marker, not the fill timestamp; `exit_fill_time_ms` is the fill time),
   and same-bar diagnostics remain anchored to the bar grid. Maker/limit paths

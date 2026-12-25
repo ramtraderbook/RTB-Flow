@@ -784,3 +784,27 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   baseline window is 90 s (was 15 s), so a real delay longer than 15 s is held
   while it lasts and entries resume when normal data returns; a healthy clock
   step still adapts within the window.
+
+
+## T19 — time stop at the cadence of the strategy (S22)
+
+- `max_hold_seconds` for an `interval` strategy is evaluated at every evaluation
+  of its UTC `interval_seconds` grid by exchange trade time, whether or not
+  entry evaluation runs (open position, entry guard, cooldown, daily limit).
+  For `on_change` it uses a 500 ms grid of exchange trade time (the first trade
+  of each cell), independent of quote/depth publication counts, so Replay,
+  paper and testnet give the same result over the same trade stream.
+- The due close uses the same native path and reason as before (`max_hold_time`,
+  market reduce-only via `_submit_native_exit`/`IntrabarProtection`, targets and
+  stop cancelled as today). The clock starts at the entry fill, and the remaining
+  position after a partial TP1 is included.
+- In live, the T17 silence timer evaluates the same time stop with the exchange
+  clock when no market event arrives, once per due position (no double close).
+  `bar_close` strategies keep the 5m-bar evaluation unchanged (bit-identical
+  Replay/metadata).
+- Other exits by time/condition remain 5m-bar anchored for intrabar strategies
+  (unchanged): `context_invalidation` and `exit_conditions`/`tape_exhaustion`
+  run from `on_bar`'s `_check_exit_at_price(..., conditions_only=True)`, bracket
+  trailing is recomputed by `_recompute_bracket_trailing` on the bar, and the
+  live bracket SL backstop / liquidation halt / funding stay bar-anchored. A
+  strategy of seconds should not rely on those for sub-5m exit timing yet.

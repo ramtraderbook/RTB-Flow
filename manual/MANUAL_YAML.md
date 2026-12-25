@@ -267,13 +267,23 @@ required_conditions:
 ```
 
 - `mode: bar_close` (o bloque ausente): evalúa solo en `on_bar(5m)`, con precio de
-  `ohlcv_close` y sin cambios en los archivos de resultado. Un `evaluation.mode`
+  `ohlcv_close` y sin cambios en los archivos de resultado. `max_hold_seconds`
+  sigue evaluándose solo al cierre de vela 5m, como siempre. Un `evaluation.mode`
   ausente o inválido lista `bar_close`, `interval` y `on_change` entre los
   valores esperados (S31).
 - `mode: interval`: evalúa entradas desde ticks de aggTrade en la grilla UTC de
   `interval_seconds`, una vez por paso (el primer trade en cada paso; los pasos sin
   trade se saltean), con `now_ms` = timestamp del trade y precio = precio de ese
-  trade. Las salidas siguen siendo al cierre de vela 5m (más brackets nativos).
+  trade. Las salidas de precio (SL/TP/trailing) son órdenes nativas intrabar;
+  las salidas por condición (`context_invalidation`, `exit_conditions` YAML,
+  trailing recomputado y backstop de SL) siguen evaluándose al cierre de vela
+  5m. La excepción es `max_hold_seconds`: en `interval` se evalúa en cada paso
+  de la grilla de la estrategia (aunque las entradas estén bloqueadas por
+  posición abierta, guard, cooldown o límite diario), con tiempo de exchange y
+  el mismo camino de cierre nativo market reduce-only (`max_hold_time`), también
+  con mercado silencioso en live por el timer de T17; el reloj arranca en el
+  fill de entrada y cubre el remanente tras un TP1 parcial. `bar_close` no
+  cambia.
   En el cierre de la vela de entrada, el trailing, los chequeos de precio del
   ExitManager, los extremos MTM y el chequeo de liquidación solo usan precios
   desde el fill de entrada en adelante (sin wicks previos). **Excepción por
@@ -323,7 +333,15 @@ required_conditions:
     recuerda los valores actuales. Antes del primer trade no hay nada recordado,
     así que el primer trade evalúa. `None` es igual a `None`; `NaN` es igual a
     `NaN`; cualquier otra diferencia de valor o de tipo es un cambio. Como
-    máximo una evaluación por tick. El cierre de vela 5m hace todo lo de hoy
+    máximo una evaluación por tick. `max_hold_seconds` se evalúa aparte de los
+    cambios, sobre una rejilla de **500 ms de tiempo de exchange de trades**
+    (el primer trade de cada celda; no depende de la cantidad de cotizaciones o
+    snapshots que entregue cada feed, así que Replay y live coinciden sobre el
+    mismo stream de trades). En live, si el mercado queda silencioso, el timer
+    de T17 evalúa el vencimiento con el reloj de exchange y cierra una sola vez
+    por el mismo camino nativo (`max_hold_time`); el reloj arranca en el fill de
+    entrada y cubre el remanente tras TP1 parcial. Las demás salidas por
+    condición siguen al cierre de vela 5m. El cierre de vela 5m hace todo lo de hoy
     salvo llamar a la evaluación de entrada; una clave que solo cambia al
     cierre de vela se detecta en el primer trade posterior al cambio. Aplica los
     mismos guards que `mode: interval` (warm-up, sin liquidation halt, ventana
@@ -1883,6 +1901,23 @@ max_hold_seconds: 1800        # 30 minutos máximo
 ```
 Si el trade no llegó a SL ni a TP en este tiempo, se cierra al precio actual.
 Evita quedar atrapado en trades que no van a ningún lado.
+
+Comportamiento según `evaluation.mode` (S22/T19):
+- `bar_close` (o ausente): se evalúa solo en `on_bar(5m)`, sin cambios.
+- `interval`: se evalúa en cada paso de la grilla `interval_seconds` (tiempo de
+  exchange de trades), incluso cuando la evaluación de entradas está bloqueada
+  (posición abierta, guard, cooldown o límite diario). En live con mercado
+  silencioso lo dispara el timer de T17 a tiempo de exchange.
+- `on_change`: se evalúa en una rejilla de 500 ms de tiempo de exchange de
+  trades (primer trade de cada celda), independiente de la cantidad de
+  cotizaciones/snapshots; en live silencioso lo dispara el timer de T17. Nunca
+  duplica el cierre.
+
+En los modos intrabar el cierre usa el mismo camino nativo market reduce-only
+que hoy (cancela targets y stop, `exit_reason: max_hold_time`), el reloj arranca
+en el fill de entrada y también cubre el remanente después de un TP1 parcial.
+Las demás salidas por tiempo/condición (`context_invalidation`, trailing
+recomputado, `exit_conditions` YAML) siguen ancladas al cierre de vela 5m.
 
 | Valor | Equivalencia | Uso |
 |---|---|---|
