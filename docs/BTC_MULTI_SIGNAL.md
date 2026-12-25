@@ -403,6 +403,109 @@ complete, match the fixed shift plan, and were produced once. Full numbers and l
 `D:/RTB-Flow/results/multi_signal/response/v8/` (`results.json`, `plan.json`, `run.log`,
 `shifts/`, `pred/`, `DECISIONS.md`).
 
+## Unseen BTC years 2018-2019 (V9, 2026-12-25)
+
+**Research check only; NOT approved for paper or real money; v1 is unchanged.** It passed
+the sealed gates, but the profit comes from three trend trades and is not separable from
+plain trend. The protocol was sealed before any download or result and copied byte-identical
+to `scripts/research/btc_multi_signal/reference/PROTOCOL_V9_UNSEEN_BTC.md` (sha256
+`24244720ff71911956ced472c2dc4259b03008f41a0d216aa52d67f8ff7b1509`).
+
+Why this period: V6-V8 had used all of 2021-2026, so new evidence had to come from other
+BTC data. Binance spot BTCUSDT aggTrades exist from 2017-08-17, while the USDT perpetual
+did not exist on Binance until late 2019; no order-flow feature or model of this line had
+used 2018-2019. The spot 1-minute footprint (checksum-verified files, same $10 buckets and
+USD size tiers) and `hourly_spot.npz` were built for 2017-08-17..2019-12-31. The builder
+was proven on one 2024 perpetual day (rows/columns/dtypes equal, max numeric difference
+3.7e-13, within 1e-9), on spot 1-minute volume and taker-buy volume against the local
+`spot_klines_1m` files on 30/30 random days (max minute difference 5.2e-13), and on a
+14-day stretch of `hourly.npz` starting 2020-01-01 (all keys bit-identical; the proof was
+run on January 2020, not on 2024 as item 10 of `DECISIONS.md` had planned, and this is
+corrected there). Fifteen spot outages longer than 1 h were listed; only one exceeded 30 h,
+the 2,010-minute gap around 2018-02-08 (full list in `data_proofs.json`). Outages blank
+`pos*` for up to about 15 days, not 60. The long gap 2019-01-15..2019-05-09 is in `d_1m*`,
+probably because there were no trades over $1M. Stored candles on 2018-02-09/10 are offset
+about 15 s, a negligible effect. The first runner pass stopped before any fake fit on a
+harness mask conversion bug; only that line was fixed and declared, all earlier numbers
+were unchanged, and the resumed pass finished.
+
+What can and cannot be examined: only the frozen 88 order-flow and price features (`flow`
+of `model.py`) exist for spot 2018-2019. DOM, funding, open interest and long/short ratios
+do not exist for those years, so this tests the core of v1, not the full 101-feature base
+or the 31 DOM features. There is no funding cost, shorts are assumed possible, and the
+cost is 6.5 bps per unit change; this measures the signal, not a tradable spot strategy.
+BACKCAST trains once on the perpetual 2020-01..2023-12 (never 2024-2026) and applies that
+model to spot 2018-02-01..2019-12-28. It uses later years to judge earlier years, which is
+not a leak for the question "does the relation learned later also hold earlier?", but it is
+not a tradable simulation. WALK-FORWARD retrains monthly on spot only, past only, 73 h
+purged, tested on 2018-07-01..2019-12-28; training data are small and its result is
+secondary.
+
+Exam 1, core model on BACKCAST (5 seeds; gates fixed in advance):
+
+| Gate | Test | Threshold | Observed | Result |
+|---|---|---|---|---|
+| M1 | net annual return and Sharpe on spot 2018-2019 | annual > 0 and Sharpe >= 0.5 | +20.68%/yr, Sharpe 1.265 | **Pass** |
+| M2 | 5,000 circular shifts of the position (>= 30 days), one-sided | p <= 0.10 | p 0.0154 (observed mean +0.944 bps/4h, null -0.150) | **Pass** |
+| M3 | Spearman of score vs next 72 h return, by year | positive in 2018 and 2019 | 2018 +0.0734 (2,004 pairs), 2019 +0.0686 (2,172) | **Pass** |
+
+**Exam 1 verdict: GENERALIZES (3 of 3), but read it with the concentration and plain-trend
+checks below.** The backcast result was +20.68%/yr, Sharpe 1.265, drawdown 11.32%; years
+2018 +16.21% / 2019 +24.81%. Over the window there were 192 episodes and +39.4% total
+profit; the three best trades made +41.4% together: a short from 2018-11-15 (+17.0%), a
+long from 2019-04-02 (+14.2%) and a long from 2019-05-09 (+10.2%). Without the best 3
+episodes the result is -1.0%/yr; without the best 5 it is -5.2%/yr. 2018 profit was all
+short and 2019 profit all long. Plain-trend benchmark (verifier, after the fact): past
+return through the same 12 rules gives Sharpe 1.24 (72 h), 1.26 (168 h), 1.12 (336 h),
+0.93 (720 h); the model's alpha over BTC plus these trends is +6.9%/yr, t 0.77, so it is
+not separable from plain trend on this sample. On 2024-2026 v1's alpha over plain trend is
++15.9%/yr, t 1.92, in the development years.
+
+Significance and sensitivity (verifier and after-the-fact checks): the study's frozen M2
+gave p 0.0154; the verifier's own shift check gave p 0.010; block bootstrap p 0.02-0.05;
+M3 per-year shift p 0.12 and 0.17, both years combined 0.048. Models trained on shifted
+targets pass M1 22% of the time, so M1 is a weak gate. 1 h and 4 h late execution give
+Sharpe 0.84 and 0.88; trained on 2021-2023 only gives Sharpe 0.66 with shift p 0.14.
+WALK-FORWARD Sharpe 0.11 is ordinary for that little training (13 perpetual periods of
+equal length: mean 0.59, range -0.93 to 2.23); it neither contradicts nor supports the
+signal. Descriptively (never used to choose): no cost +24.07%/yr, Sharpe 1.47; 13 bps cost
++17.30%/yr, Sharpe 1.06; buying and holding BTC over the same window is -28.97% total,
+CAGR -16.4%, drawdown -72.7%; by 60-day market state up +48.75% (813 decisions), sideways
++5.87% (1,912), down +24.48% (1,451). Price versus flow, after the fact: spot 1.83/1.03,
+perpetual 2021-2023 0.04/1.14, 2024-2026 0.69/0.50; the split does not hold, so there is no
+reason to change the model. The 88-feature core alone has Sharpe 0.43 on 2024-2026;
+funding, OI, ratios and DOM bring it to 1.32, and this exam cannot test them. Secondary
+WALK-FORWARD on spot was +1.88%/yr, Sharpe 0.107, drawdown 21.46%, years 2018 -29.81% /
+2019 +17.99%.
+
+Exam 2, flow response (the 12 F2 features of V7 added to the 88) on the same unseen period:
+
+| Gate | Test | Threshold | Observed | Result |
+|---|---|---|---|---|
+| F1 | BACKCAST 5-seed Sharpe with F2 above without F2 | strictly above | 1.038 vs 1.265 (gain -0.227) | **Fail** |
+| F2 | 200 circular shifts of the 12 F2 columns (>= 30 days, separate shifts inside the training and exam periods), one tree seed, one-sided | p <= 0.05 | real 1-seed gain -0.439; fakes mean -0.330, max +0.650; 127/200 >= real; p 0.6368 | **Fail** |
+| F3 | maximum drawdown with F2 not larger than base | <= base | 10.11% vs 11.32% | **Pass** |
+| F4 | WALK-FORWARD Sharpe gain with F2 positive | strictly positive | -0.689 vs +0.107 (gain -0.797) | **Fail** |
+
+**Exam 2 verdict: NOT CONFIRMED (1 of 4).** CONFIRMED required 4 of 4 and MIXED required
+F1 and F2; both failed, so F2 is not adopted and v1 stays frozen. F2's apparent gain in
+V7/V8 did not appear on 2018-2019; its timing carried no useful information here. The real
+and shifted fake models share the same no-F2 base, and the fakes mostly scored above the
+real feature set.
+
+Confidence in v1: slightly higher. Keep the +6% to +12% per year expectation at 1x before
+surprises; losses and flat periods remain likely. Still not approved for paper or real
+money. Limits: two years only; 2018-2019 spot liquidity and microstructure differ from
+2020-2026 perpetual; 1-minute spot data were reconstructed from aggTrades and validated
+against local klines, not exchange-native estimation; the fixed 2018-2019 spot series has
+no funding and shorting is assumed; BACKCAST is not a tradable simulation and WALK-FORWARD
+is noisy and negative in 2018; a positive Exam 1 is evidence that the core relation held on
+old spot data, mostly through three trend trades, not a new approved strategy. Full numbers,
+decisions, proofs, predictions, fakes and logs are in
+`D:/RTB-Flow/results/multi_signal/unseen/v9/` (`results.json`, `exam1.json`, `exam2.json`,
+`reproduction.json`, `data_proofs.json`, `causality_proof.json`, `DECISIONS.md`,
+`run.log`).
+
 ## What is missing before paper trading
 
 - A supervised, continuously running collector and scorer with alerts; today the score is a
