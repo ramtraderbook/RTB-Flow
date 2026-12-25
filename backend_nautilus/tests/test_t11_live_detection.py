@@ -8,6 +8,7 @@ needs two counted reads in a row and is repaired only for that order/position.
 """
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 from collections import Counter
@@ -238,6 +239,77 @@ def test_lost_stop_fill_is_resolved_from_its_own_report_and_trades_once(
     assert v.req["entry"] > before
     assert not D.problems(s, v)
 
+def _slow_queries(v, delay_ms):
+    for name in (
+        "query_open_orders", "query_all_orders",
+        "query_futures_position_risk", "query_open_algo_orders",
+        "query_all_algo_orders", "query_user_trades",
+    ):
+        original = getattr(v, name)
+
+        async def wrapped(*a, _original=original, **k):
+            fut = v.loop.create_future()
+            v.at(delay_ms, lambda: (fut.set_result(None), v.pump()))
+            await fut
+            return await _original(*a, **k)
+
+        setattr(v, name, wrapped)
+
+
+@DIRS
+def test_refused_retries_do_not_starve_the_detection_read(make, direction):
+    """S19 liveness: venue-refused retries do not discard every slow read.
+
+    With a 3 s REST and a position whose stop report was lost, the strategy
+    retries a refused close/stop every 2 s while uncovered.  Those refused
+    requests must not starve the comparison read: a read counts within the
+    10 s exposure cadence plus one query round trip (<= 14 s bound), and the
+    lost state is repaired afterwards.
+    """
+    s, v = make(direction, lat=20, ack=20)
+    D.enter(s, v)
+    _run(s, v, 14_000, dt=50)
+    # The stop fills at the venue while all reports are lost.
+    v.drop = lambda m: True
+    _run(s, v, v.t + 600, px=50_000.0 - v.sign * 300.0, dt=50)
+    v.drop = None
+    # The venue is flat: its reduce-only stop/close retries are refused.
+    v.fail["stop"] = (
+        lambda c: D.err(-2022, "ReduceOnly Order is rejected.")
+        if v.t > 14_500 else None
+    )
+    v.fail["close"] = (
+        lambda c: D.err(-2022, "ReduceOnly Order is rejected.")
+        if v.t > 14_500 else None
+    )
+    s._submit_native_exit(
+        ExitSignal("max_hold_time", 50_000.0), 50_000.0, D.B + v.t,
+    )
+    v.pump()
+    _slow_queries(v, 3_000)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    counted_before = reconciler.status()["counted_reads"]
+    t0 = v.t
+    while (
+        v.t < t0 + 20_000
+        and reconciler.status()["counted_reads"] == counted_before
+    ):
+        D.tick(s, v, v.t + 50, 50_000.0)
+        v.pump()
+    status = reconciler.status()
+    assert status["counted_reads"] > counted_before, status
+    assert v.t - t0 <= 14_000, v.t - t0
+    _run(s, v, t0 + 60_000, dt=50)
+    status = reconciler.status()
+    assert status["repairs"] >= 1, status
+    assert float(v.pf.net_position(v.inst.id)) == pytest.approx(v.pos, abs=1e-9)
+    assert s._current_position is None
+    assert not [
+        p for p in D.problems(s, v)
+        if p not in ("LEDGER",)
+    ], D.problems(s, v)
+
+
 @DIRS
 def test_position_difference_is_resolved_towards_the_venue_single_position(
     make, direction,
@@ -246,6 +318,13 @@ def test_position_difference_is_resolved_towards_the_venue_single_position(
     _run(s, v, 12_000)
     sign = 1 if direction == "LONG" else -1
     v.pos = round(v.pos + sign * 0.05, 3)  # venue drifts, no session order
+    # The extra venue quantity is a real unbooked venue trade (Z3): without it
+    # the position answer is not trusted for a repair.
+    v.trades.append((
+        next(v.tid), v.t,
+        {"oid": next(v.oid), "S": "BUY" if sign > 0 else "SELL"},
+        0.05, v.px,
+    ))
     _run(s, v, 26_000)
     reconciler = s.__dict__["_live_mass_status_reconciler"]
     assert reconciler.status()["repairs"] == 1
@@ -259,3 +338,59 @@ def test_position_difference_is_resolved_towards_the_venue_single_position(
     orders, _ = _external(v)
     assert orders == []
     assert not D.problems(s, v)
+
+
+@DIRS
+def test_recent_order_activity_is_in_flight_and_is_not_missing(make, direction):
+    """Mutation: in-flight settle ignored.
+
+    A session order submitted moments ago may not appear in the open-orders
+    snapshot yet; it must not be declared missing by two reads while it is
+    still inside the in-flight settle window.
+    """
+    s, v = _open(make, direction)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    _run(s, v, 12_000)
+    stop = _stop(v)
+    stop["live"] = False  # absent from the venue open-algo snapshot
+    now = float(D.B + v.t + 1_000)
+    reconciler._order_activity_ms[stop["c"]] = now - 1_000.0
+    reconciler._pending_difference = None
+    for step in range(2):
+        at = now + step * 100.0
+        reconciler._next_due_ms = at
+        reconciler.poll(at, exposed=True)
+        for _ in range(8):
+            v.loop.run_until_complete(asyncio.sleep(0))
+        v.pump()
+    status = reconciler.status()
+    assert status["result"] == "unchanged", status
+    assert status["differences"] == 0, status
+    assert status["repairs"] == 0, status
+    assert v.req["stop"] == 1
+
+
+@DIRS
+def test_excess_trades_for_a_single_order_are_rejected(make, direction):
+    """Mutation: excess trades accepted.
+
+    A status report claiming less filled quantity than its trades sum is
+    inconsistent; the single-order resolver must refuse it instead of booking
+    more than the report says.
+    """
+    s, v = _open(make, direction)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    entry = next(o for o in v.o.values() if not o.get("r"))
+    entry_cid = entry["c"]
+    cache_order = v.cache.order(ClientOrderId(entry_cid))
+    now_ms = float(D.B + v.t)
+    report, status = v.loop.run_until_complete(
+        reconciler._single_order_report(entry_cid, cache_order, now_ms)
+    )
+    assert status == "ok" and report is not None
+    report.filled_qty = v.inst.make_qty(0.05)
+    fills, trade_status = v.loop.run_until_complete(
+        reconciler._single_order_trades(report, cache_order, now_ms)
+    )
+    assert fills is None
+    assert trade_status == "fills_excess"

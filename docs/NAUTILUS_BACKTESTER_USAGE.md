@@ -430,31 +430,58 @@ evaluation:
   event time every 30 s while flat and every 10 s with a position or live
   order. One read queries only the symbol position, open algo orders and open
   normal orders (request weight 11: 22/min flat, 66/min exposed) and writes
-  nothing. A read counts only when all three queries succeeded and no order
-  event, submit, cancel, modify or fill of the session happened from before
-  the first query to after the last answer; a discarded read (failure or
-  activity) is retried after 1 s (continuous worst case 660/min, 27.5 % of
-  Binance's 2,400/min). Only a difference (a live session order missing at the
-  venue or a net position difference) shown by two counted reads in a row and
-  not explained by an order in flight is repaired, and only that order or
-  position: each missing order is resolved from its own single-order report
-  and its own trades (each trade once, no inferred fills) through the engine's
-  public per-report reconciliation; a remaining position difference is applied
-  in the venue's direction on the existing position id without inventing a
-  second one. Repair reconciliation shares one lock with the adapter's own
-  reconnect mass status and never blocks the event loop. One WARNING per
-  repair; `mass_status_reconciliation` keeps the previous fields and adds
-  `reads`, `discarded_reads`, `discarded_by_reason`, `differences`,
-  `confirmed_differences`, `repairs`, `last_difference`, `next_due_ts`,
-  `read_weight` and `retry_interval_s`. Measured worst uncovered time for a
-  stop whose report is lost: 11.2 s (A1 sweep). The Binance client subclass
-  (`backend_nautilus/live/binance_exec_client.py`) holds a synthetic ALGO
-  FINISHED fill up to 1 s for the real trades, booking the fill once in total
-  (also when the stop exceeds the executed quantity), and still books it if no
-  trades arrive. A `-2011` cancel rejection no longer queries the order; the
-  detection pass resolves it. Pending stops count as cover before any forced
-  retry. Paper (Sandbox) and `bar_close` keep the stock venue configuration
-  and install no reconciler.
+  nothing. A read counts only when all three queries succeeded and no material
+  order or position change of the session happened from before the first query
+  to after the last answer (accepted/updated/filled/canceled/expired orders and
+  fills). A request the venue refuses (rejected new order, cancel/modify
+  rejection, denied) does not change an order or the position, so it neither
+  discards a read nor extends the in-flight settle; strategy retry storms over
+  a lost report no longer starve detection. A discarded read (failure or
+  material activity) is retried after 1 s (continuous worst case 660/min,
+  27.5 % of Binance's 2,400/min). Liveness bound: when each query round trip
+  completes within T seconds, a scheduled read completes and counts within one
+  exposure cadence plus T (10 s + T; T <= 3 s with REST at 1 to 3 s = 13 s)
+  even while the venue refuses every strategy retry. Only a difference (a live
+  session order missing at the venue or a net position difference) shown by
+  two counted reads in a row and not explained by an order in flight is
+  repaired, and only that order or position: each missing order is resolved
+  from its own single-order report and its own trades (each trade once, no
+  inferred fills, and a trade total exceeding the report's filled quantity is
+  refused) through the engine's public per-report reconciliation; a position
+  difference is repaired only when the venue's unbooked trades add up to it
+  and no material activity happened during the repair, and after any order
+  repair the snapshot is treated as older than the repair so a new read
+  decides; the remaining difference is applied in the venue's direction on the
+  existing position id without inventing a second one. Repair reconciliation
+  shares one lock with the adapter's fallback mass status and never blocks the
+  event loop. One WARNING per repair; `mass_status_reconciliation` keeps the
+  previous fields and adds `reads`, `discarded_reads`, `discarded_by_reason`,
+  `differences`, `confirmed_differences`, `repairs`, `last_difference`,
+  `next_due_ts`, `read_weight` and `retry_interval_s`. Measured worst uncovered
+  time for a stop whose report is lost: 11.2 s (A1 sweep). The Binance client
+  subclass (`backend_nautilus/live/binance_exec_client.py`) holds a synthetic
+  ALGO FINISHED fill up to 1 s for the real trades, releasing it on the event
+  loop thread (`call_soon_threadsafe`, never the LiveClock thread), booking the
+  fill once in total (also when the stop exceeds the executed quantity), and
+  still books it if no trades arrive. Its single-order status reports carry the
+  one-way venue position id (`{instrument}-BOTH`) when Nautilus omits it, so a
+  fill inferred from a lost entry report books on the session position id,
+  never a second/EXTERNAL position id (Z2). A `-2011` cancel rejection no
+  longer queries the order; the detection pass resolves it. Pending stops count
+  as cover before any forced retry. On a user-stream reconnect the client no
+  longer runs the adapter's full mass status; it requests this detection read
+  at once, orders active before the request are settled for that detection and
+  its confirmation, and the confirmed difference is repaired at the next
+  available read (Z1): an entry whose reports were all lost recovers with its
+  stop about 20 ms after reconnect (the final figure of the unseen-entry probe
+  is 2.0 s total, the pre-reconnect gap, versus 11 s before this repair). Truth
+  closes for cached exposure without a cover are spaced 2 s (Z4). A
+  late-slice row that is also the active trade is owned by the corrective
+  stop/close service; the active stop path never stacks a second stop on it
+  (seed 1801248, S20). Slow-REST soak (20 sessions, REST 1-3 s, lost stop
+  reports, all retries refused): 20/20 recovered, worst first counted read
+  9.4 s (bound 13 s). Paper (Sandbox) and `bar_close` keep the stock venue
+  configuration and install no reconciler.
   **Cached truth and periodic safety net (T12/S6/S12/S20):** the protection
   owner derives open exposure from the cache's net position together with
   entry orders still open or of unknown outcome, never from a single flag that

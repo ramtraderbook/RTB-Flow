@@ -14,13 +14,21 @@ exchange event time), a read asks the venue only what the comparison needs:
     query_open_orders(symbol)            weight 1
     requested read weight                = 11
 
-A read **counts** only when all three queries succeeded and no order event,
-submit, cancel, modify or fill of this session happened from before the first
-query to after the last answer.  A read discarded because a query failed or
-because order activity happened while it was in flight is retried after
-``DIFFERENCE_RETRY_INTERVAL_S`` = 1 s (worst-case continuous retries are
-11 * 60 = 660 weight/min, 27.5 % of Binance's 2,400/min IP budget; a counted
-read at the 10 s exposure cadence is 66 weight/min and at 30 s flat 22/min).
+A read **counts** only when all three queries succeeded and no *material*
+order/position change of this session happened from before the first query to
+after the last answer: accepted/updated/filled/canceled/expired orders and
+fills.  A request the venue refuses (rejected new order, cancel/modify
+rejection, denied) does not change an order or the position, so it neither
+discards a read nor extends the in-flight settle; strategy retry storms over a
+lost report can therefore no longer starve the comparison.  A read discarded
+because a query failed or because a material change happened while it was in
+flight is retried after ``DIFFERENCE_RETRY_INTERVAL_S`` = 1 s (worst-case
+continuous retries are 11 * 60 = 660 weight/min, 27.5 % of Binance's
+2,400/min IP budget; a counted read at the 10 s exposure cadence is 66
+weight/min and at 30 s flat 22/min).  Liveness bound: with each query round
+trip completing within T seconds, a scheduled read completes and counts within
+one exposure cadence plus T (10 s + T; T <= 3 s in the accepted slow-REST
+soak = 13 s) even while the venue refuses every strategy retry.
 A read never writes anything.
 
 Only a difference (a session live order missing at the venue, or the venue
@@ -28,11 +36,17 @@ position differing from the cache) seen by **two counted reads in a row** and
 not explained by an order in flight is repaired, and only that order or
 position.  Each missing order is resolved from its own single-order status
 report and its own trades (each trade once), applied with the engine's public
-per-report reconciliation (``reconcile_execution_report``).  If a position
-difference remains after the order repairs, it is resolved in the direction of
-the venue without inventing a second position id.  One WARNING is logged per
-repair.  Snapshot fields expose reads, discarded reads, differences and
-repairs.
+per-report reconciliation (``reconcile_execution_report``).  A position difference is trusted only when the venue's own unbooked trades add
+up to it (the difference is what remains after the cached orders' booked
+fills), and it is not repaired if material activity happened during the
+repair.  If a position difference remains after the order repairs, the
+snapshot is older than those repairs and a new read decides; otherwise the
+difference is resolved in the direction of the venue without inventing a
+second position id.  A user-stream reconnect requests this detection read
+immediately instead of the adapter's full mass status; orders active before
+the request are settled for the detection and its confirmation, which runs at
+the next available event.  One WARNING is logged per repair.  Snapshot fields
+expose reads, discarded reads, differences and repairs.
 
 The previous full mass status builder stays available as a guarded helper, but
 the periodic reconciler does not use it on a healthy session.
@@ -364,11 +378,27 @@ class PeriodicMassStatusReconciler:
         self._last_difference: Optional[dict[str, Any]] = None
         self._pending_difference: Optional[tuple] = None
         self._last_discarded_reason: Optional[str] = None
-        # Order activity tracking (activity invalidates an in-flight read)
+        # Order activity tracking (accepted order/position changes invalidate a
+        # read; a request the venue refuses does not).
         self._activity_seq = 0
         self._order_activity_ms: dict[str, float] = {}
         self._restore_hooks: list[tuple[Any, str, Any]] = []
+        # Reconnect-requested detection: orders active before the request are
+        # settled for the detection pass and its confirmation reads.
+        self._read_requested = False
+        self._requested_detection_cutoff_ms: Optional[float] = None
         self._install_activity_hooks()
+        try:
+            client.rtb_request_read = self.request_read
+        except Exception:
+            pass
+
+    def request_read(self) -> None:
+        """Ask for an immediate detection read after a user-stream reconnect."""
+        cutoff = self._exchange_now_ms()
+        self._requested_detection_cutoff_ms = max(cutoff, self._last_now_ms or 0.0)
+        self._read_requested = True
+        self._next_due_ms = self._last_now_ms
 
     # ── activity hooks ────────────────────────────────────────────────────
     def _exchange_now_ms(self) -> float:
@@ -380,14 +410,34 @@ class PeriodicMassStatusReconciler:
             pass
         return float(self._last_now_ms or 0.0)
 
-    def _note_activity(self, cid: Any = None, ts_ms: Optional[float] = None) -> None:
-        self._activity_seq += 1
+    def _note_activity(
+        self, cid: Any = None, ts_ms: Optional[float] = None, *,
+        material: bool = True,
+    ) -> None:
+        if material:
+            self._activity_seq += 1
         cid_text = _cid_text(cid)
         if cid_text is None:
             return
         when = ts_ms if ts_ms is not None else self._exchange_now_ms()
         if when > 0:
             self._order_activity_ms[cid_text] = float(when)
+
+    _REFUSAL_EVENTS = (
+        "OrderDenied", "OrderRejected", "OrderCancelRejected", "OrderModifyRejected",
+    )
+    _LOCAL_EVENTS = (
+        "OrderInitialized", "OrderSubmitted", "OrderEmulated", "OrderReleased",
+        "OrderPendingUpdate", "OrderPendingCancel",
+    )
+
+    def _event_material(self, event: Any) -> bool:
+        name = type(event).__name__
+        if name in self._REFUSAL_EVENTS:
+            return False
+        if name in self._LOCAL_EVENTS:
+            return False
+        return True
 
     def _note_event(self, event: Any) -> None:
         instrument_id = getattr(event, "instrument_id", None)
@@ -399,7 +449,18 @@ class PeriodicMassStatusReconciler:
         ts_ms = _ms_from_ts(getattr(event, "ts_event", None))
         if ts_ms is not None:
             self._last_now_ms = max(self._last_now_ms, ts_ms)
-        self._note_activity(getattr(event, "client_order_id", None), ts_ms)
+        name = type(event).__name__
+        cid = getattr(event, "client_order_id", None)
+        if name in self._REFUSAL_EVENTS:
+            # A refused request does not change an order or the position: it
+            # neither invalidates a read nor extends the in-flight settle.
+            cid_text = _cid_text(cid)
+            if cid_text:
+                self._order_activity_ms.pop(cid_text, None)
+            return
+        if not self._event_material(event):
+            return
+        self._note_activity(cid, ts_ms, material=True)
 
     def _install_activity_hooks(self) -> None:
         if self._engine is not None:
@@ -431,7 +492,9 @@ class PeriodicMassStatusReconciler:
             def make_wrapper(orig: Any):
                 def wrapped(*args: Any, **kwargs: Any) -> Any:
                     try:
-                        self._note_activity(_extract_cid(args, kwargs))
+                        self._note_activity(
+                            _extract_cid(args, kwargs), material=False,
+                        )
                     except Exception:
                         pass
                     return orig(*args, **kwargs)
@@ -464,10 +527,13 @@ class PeriodicMassStatusReconciler:
         if not math.isfinite(now) or now <= 0.0 or self._in_flight:
             return
         self._last_now_ms = max(self._last_now_ms, now)
-        if self._last_attempt_ms is None:
+        requested = self._read_requested
+        if requested:
+            pass
+        elif self._last_attempt_ms is None:
             self._last_attempt_ms = now
             return
-        if self._next_due_ms is not None:
+        elif self._next_due_ms is not None:
             if now < self._next_due_ms - 1e-9:
                 return
         elif now - self._last_attempt_ms < self.interval_ms(exposed) - 1e-9:
@@ -479,11 +545,17 @@ class PeriodicMassStatusReconciler:
             self._busy_skips += 1
             return
         self._last_attempt_ms = now
+        if requested:
+            self._read_requested = False
         self._in_flight = True
         try:
-            task = self._loop.create_task(self._run_pass(now, exposed))
+            task = self._loop.create_task(
+                self._run_pass(now, exposed, requested=requested),
+            )
         except Exception:
             self._in_flight = False
+            if requested:
+                self._read_requested = True
             return
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -613,6 +685,7 @@ class PeriodicMassStatusReconciler:
                 held = {str(x) for x in getter()}
         except Exception:
             held = set()
+        cutoff = self._requested_detection_cutoff_ms
         in_flight: set[str] = set()
         for cid, order in session_orders.items():
             if cid in held:
@@ -620,8 +693,9 @@ class PeriodicMassStatusReconciler:
                 continue
             last = self._order_activity_ms.get(cid)
             if last is not None and now_ms - last < self._in_flight_ms:
-                in_flight.add(cid)
-                continue
+                if not (cutoff is not None and last < cutoff):
+                    in_flight.add(cid)
+                    continue
             try:
                 status = getattr(order, "status", None)
                 name = getattr(status, "name", str(status or "")).upper()
@@ -995,10 +1069,41 @@ class PeriodicMassStatusReconciler:
                     pass
         return True
 
+    async def _unbooked_venue_qty(self) -> Optional[float]:
+        """Signed quantity of venue trades that no cached order has booked."""
+        try:
+            trades = await _futures_account(self._client).query_user_trades(
+                symbol=self._instrument_id.symbol.value,
+            )
+        except Exception:
+            return None
+        booked: dict[str, float] = {}
+        for order in self._strategy.cache.orders(instrument_id=self._instrument_id) or []:
+            for vid in {str(v) for v in (getattr(order, "venue_order_ids", None) or [])} | {
+                str(getattr(order, "venue_order_id", None)),
+            }:
+                booked[vid] = _quantity_float(order.filled_qty)
+        seen: set = set()
+        per_order: dict[str, float] = {}
+        for trade in trades or []:
+            if trade.id in seen:
+                continue
+            seen.add(trade.id)
+            sign = 1.0 if trade.buyer else -1.0
+            key = str(trade.orderId)
+            per_order[key] = per_order.get(key, 0.0) + sign * float(trade.qty)
+        total = 0.0
+        for key, qty in per_order.items():
+            missing = abs(qty) - booked.get(key, 0.0)
+            if missing > 1e-9:
+                total += missing if qty > 0 else -missing
+        return round(total, 9)
+
     async def _repair(
         self, difference: dict[str, Any], snapshot: dict[str, Any], now_ms: float,
     ) -> bool:
         before = self._state_signature()
+        seq_before = self._activity_seq
         ok = True
         for cid in difference["missing"]:
             order = self._session_orders().get(cid)
@@ -1006,11 +1111,20 @@ class PeriodicMassStatusReconciler:
                 continue
             if not await self._resolve_missing_order(cid, order, now_ms):
                 ok = False
+        if difference["missing"]:
+            # The snapshot is older than these repairs: a new read decides.
+            ok = False
         remaining = 0.0
         cache_net = self._cache_net()
         if cache_net is not None:
             remaining = round(difference["venue_net"] - cache_net, 9)
         if abs(remaining) > 1e-9 and ok:
+            unbooked = await self._unbooked_venue_qty()
+            if (
+                unbooked is None or abs(unbooked - remaining) > 1e-9
+                or self._activity_seq != seq_before
+            ):
+                return False  # stale or partial position answer
             if not await self._resolve_position_diff(remaining, snapshot, now_ms):
                 ok = False
         after = self._state_signature()
@@ -1027,9 +1141,12 @@ class PeriodicMassStatusReconciler:
         return True
 
     # ── one pass ──────────────────────────────────────────────────────────
-    async def _run_pass(self, now_ms: float, exposed: bool) -> None:
+    async def _run_pass(
+        self, now_ms: float, exposed: bool, *, requested: bool = False,
+    ) -> None:
         result = "failed"
         retry_soon = False
+        retry_fast = False
         read_started = False
         try:
             if self._lock.locked():
@@ -1062,6 +1179,7 @@ class PeriodicMassStatusReconciler:
                 if difference is None:
                     self._pending_difference = None
                     self._last_difference = None
+                    self._requested_detection_cutoff_ms = None
                     result = "unchanged"
                     return
                 self._differences += 1
@@ -1095,6 +1213,7 @@ class PeriodicMassStatusReconciler:
                     self._pending_difference = difference["signature"]
                     result = "difference_pending"
                     retry_soon = True
+                    retry_fast = self._requested_detection_cutoff_ms is not None
             finally:
                 self._lock.release()
         except Exception as exc:
@@ -1108,10 +1227,16 @@ class PeriodicMassStatusReconciler:
             self._last_result = result
             self._in_flight = False
             self._last_attempt_ms = now_ms
-            self._next_due_ms = now_ms + (
-                self._retry_interval_ms if retry_soon
-                else self.interval_ms(exposed)
-            )
+            if self._read_requested:
+                self._next_due_ms = self._last_now_ms
+            elif retry_fast:
+                # Reconnect detection confirms with the next available read.
+                self._next_due_ms = now_ms
+            else:
+                self._next_due_ms = now_ms + (
+                    self._retry_interval_ms if retry_soon
+                    else self.interval_ms(exposed)
+                )
 
     # ── repair detection signature ────────────────────────────────────────
     def _state_signature(self) -> Optional[tuple]:

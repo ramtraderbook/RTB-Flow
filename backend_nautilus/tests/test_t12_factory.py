@@ -50,3 +50,12 @@ def test_factory_returns_the_rtb_futures_execution_client(monkeypatch):
         assert type(client) is BEC.RTBBinanceFuturesExecutionClient
     finally:
         loop.close()
+
+
+def test_runner_intrabar_real_venue_lanes_use_the_rtb_exec_factory():
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "run_live_nautilus.py"
+    src = path.read_text(encoding="utf-8")
+    assert src.count("RTBBinanceExecClientFactory, _captured_exec_clients,") == 2
+    assert "BinanceLiveExecClientFactory, _captured_exec_clients," not in src

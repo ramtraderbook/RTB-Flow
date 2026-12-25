@@ -36,6 +36,13 @@ def test_t11_finds_venue_position_when_cache_is_flat(make, direction):
     sign = 1 if direction == "LONG" else -1
     # Venue holds an open position while the session cache believes it is flat.
     v.pos = round(sign * 0.1, 3)
+    # The venue position is backed by a real unbooked venue trade (Z3: a
+    # position difference is only repaired when unbooked trades add up to it).
+    v.trades.append((
+        next(v.tid), v.t,
+        {"oid": next(v.oid), "S": "BUY" if sign > 0 else "SELL"},
+        0.1, v.px,
+    ))
     reconciler = s.__dict__["_live_mass_status_reconciler"]
     while v.t < 40_000 and reconciler.status()["repairs"] < 1:
         D.tick(s, v, v.t + 100, 50_000.0)
@@ -54,8 +61,8 @@ def test_t11_finds_venue_position_when_cache_is_flat(make, direction):
         if "EXTERNAL" in str(p.id) or "EXTERNAL" in str(p.strategy_id)
     ]
     # The periodic safety net/owner truth protects or closes the repaired cache
-    # exposure; no naked position remains. (The synthetic T11 repair has no
-    # venue trade log, so its ledger quantity is intentionally not compared.)
+    # exposure; no naked position remains. (The synthetic T11 repair is not an
+    # order execution, so the strategy ledger quantity is not compared.)
     D.run(s, v, v.t, v.t + 5_000, 50_000.0, 100)
     assert v.pos == 0 or v.stops() + v.closes() + 1e-9 >= abs(v.pos)
     assert not [p for p in D.problems(s, v) if not p.startswith("LEDGER")]

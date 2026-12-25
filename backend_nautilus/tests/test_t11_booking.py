@@ -195,3 +195,91 @@ def test_cancel_rejected_2011_never_queries_the_order_for_an_inferred_fill(
     assert str(stop.client_order_id) not in owner.stop_ids
     # No inferred fill was created from a single-order query.
     assert float(stop.filled_qty) == 0.0
+
+
+@DIRS
+def test_finished_before_trades_is_held_for_the_hold_window(tmp_path, direction):
+    """Mutation: client no hold.
+
+    The FINISHED report of a triggered stop arrives before its real trades:
+    the client must hold it (no synthetic fill yet) and release it only after
+    the hold, booking the stop fill once.
+    """
+    s, v = D.make(tmp_path, direction)
+    D.enter(s, v)
+    D.run(s, v, v.t, 2_600, 50_000.0, 50)
+    stop = next(o for o in v.o.values() if o.get("algo") and o["live"])
+    sign = 1 if direction == "LONG" else -1
+    v.drop = lambda m: m["e"] == "ORDER_TRADE_UPDATE" and m["o"]["x"] == "TRADE"
+    v.price(50_000.0 - sign * 300.0)
+    D.run(s, v, v.t, 2_700, 50_000.0 - sign * 300.0, 20)
+    v.pump()
+    assert stop["c"] in v.client.rtb_held_finished_ids()
+    cache_order = v.cache.order(ClientOrderId(stop["c"]))
+    assert cache_order.is_open
+    assert float(cache_order.filled_qty) == 0.0
+    D.run(s, v, v.t, v.t + 1_200, 50_000.0 - sign * 300.0, 100)
+    for _ in range(5):
+        v.pump()
+    cache_order = v.cache.order(ClientOrderId(stop["c"]))
+    assert not cache_order.is_open
+    assert float(cache_order.filled_qty) == pytest.approx(0.1, abs=1e-9)
+    assert not v.client.rtb_held_finished_ids()
+
+
+@DIRS
+def test_later_real_fills_after_the_synthetic_algo_fill_are_ignored(
+    tmp_path, direction,
+):
+    """Mutation: later real fills not ignored.
+
+    A synthetic ALGO fill books a partial stop quantity and the order stays
+    open; a real trade for that same order that arrives later describes the
+    quantity already booked and must not book it again.
+    """
+    from nautilus_trader.model.enums import LiquiditySide
+    from nautilus_trader.model.identifiers import TradeId
+    from nautilus_trader.model.objects import Money
+
+    s, v = D.make(tmp_path, direction)
+    D.enter(s, v)
+    D.run(s, v, v.t, 2_600, 50_000.0, 50)
+    stop = next(o for o in v.o.values() if o.get("algo") and o["live"])
+    cache_order = v.cache.order(ClientOrderId(stop["c"]))
+    client, instrument = v.client, v.inst
+
+    def fill(trade_id, qty):
+        client.generate_order_filled(
+            strategy_id=cache_order.strategy_id,
+            instrument_id=cache_order.instrument_id,
+            client_order_id=cache_order.client_order_id,
+            venue_order_id=cache_order.venue_order_id,
+            venue_position_id=None,
+            trade_id=TradeId(trade_id),
+            order_side=cache_order.side,
+            order_type=cache_order.order_type,
+            last_qty=instrument.make_qty(qty),
+            last_px=instrument.make_price(50_000.0),
+            quote_currency=instrument.quote_currency,
+            commission=Money(0, instrument.quote_currency),
+            liquidity_side=LiquiditySide.TAKER,
+            ts_event=(D.B + v.t + 1_000) * 1_000_000,
+        )
+        v.pump()
+
+    fill("ALGO-999", 0.05)
+    cache_order = v.cache.order(ClientOrderId(stop["c"]))
+    assert float(cache_order.filled_qty) == pytest.approx(0.05, abs=1e-9)
+    assert cache_order.is_open
+    trade_ids_before = [
+        str(e.trade_id) for e in cache_order.events if hasattr(e, "trade_id")
+    ]
+    fill("42", 0.05)
+    cache_order = v.cache.order(ClientOrderId(stop["c"]))
+    trade_ids_after = [
+        str(e.trade_id) for e in cache_order.events if hasattr(e, "trade_id")
+    ]
+    assert float(cache_order.filled_qty) == pytest.approx(0.05, abs=1e-9)
+    assert trade_ids_after == trade_ids_before
+    assert not D.EXQ
+    assert not v.exc

@@ -179,3 +179,40 @@ def test_late_reduce_only_fill_of_previous_episode_is_booked_on_open_trade(
     assert sum(float(r.get("entry_fee") or 0.0) + float(r.get("exit_fee") or 0.0) for r in rows) == pytest.approx(
         sum(f["commission"] for f in venue.fills), abs=1e-6,
     )
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_truth_close_never_stacks_on_a_live_market_close(tmp_path, direction):
+    """Mutation: truth close stacks on a live close (S19/S20)."""
+    from backend_nautilus.signals.exit_manager import ExitSignal
+
+    strat, venue, instrument = H._build(
+        tmp_path, f"t12_truth_stack_{direction}",
+        entry_order="market", direction=direction, live=True,
+    )
+    entry = H._place_entry(strat, venue, entry_order="market")
+    venue.fill_order(entry, float(entry.quantity), 50_000.0, 1_500)
+    venue.accept_all(1_600)
+    strat._submit_native_exit(
+        ExitSignal("max_hold_time", 50_000.0), 50_000.0, H._BASE_MS + 1_700,
+    )
+    venue.accept_all(1_710)
+    closes_before = len(venue.close_orders)
+    assert closes_before == 1 and venue.close_orders[-1].is_open
+    owner = strat._protection_owner()
+    now = float(H._BASE_MS + 4_000)
+    submitted = owner._truth_close(now, 0.1, 0.1, "test live close stack")
+    assert submitted is False
+    assert len(venue.close_orders) == closes_before
+    assert not venue.tagged("RTB-LEG:truth_close")
+
+
+def test_bounded_target_qty_never_rounds_above_the_cap(tmp_path):
+    """Mutation: targets rounded up again (S6/S12)."""
+    strat, venue, instrument = H._build(
+        tmp_path, "t12_target_round_up", entry_order="market",
+        direction="LONG", live=True,
+    )
+    owner = strat._protection_owner()
+    qty = owner._bounded_target_qty(0.0496, 0.0496, instrument)
+    assert qty is None or float(qty) <= 0.0496 + 1e-12, float(qty)

@@ -227,6 +227,7 @@ class IntrabarProtection:
         self.corrective_stop_beyond = False
         # T12: truth closes submitted for cached exposure without a cover.
         self.truth_close_ids: set[str] = set()
+        self._truth_close_at_ms: Optional[float] = None
         # T12: periodic safety net observability (one CRITICAL per episode).
         self.safety_net_count = 0
         self.safety_net_last: Optional[dict[str, Any]] = None
@@ -753,6 +754,9 @@ class IntrabarProtection:
     def _truth_close(self, now: float, qty: float, net: float, reason: str) -> bool:
         if qty <= 1e-12:
             return False
+        last = getattr(self, "_truth_close_at_ms", None)
+        if last is not None and 0.0 <= now - last < _CLOSE_UNCOVERED_MAX_MS:
+            return False
         if self._has_live_market_close():
             return False
         if not self._request_allowed(
@@ -777,6 +781,7 @@ class IntrabarProtection:
             self.s._record_submitted_client_order_id(order)
             if cid:
                 self.truth_close_ids.add(cid)
+            self._truth_close_at_ms = float(now)
             self._record_request(now, new_order=True)
             if self.s.submit_order(order) is False:
                 raise RuntimeError("truth close dispatch refused")
@@ -1428,6 +1433,10 @@ class IntrabarProtection:
         trade = getattr(self.s, "_native_open_trade", None)
         if pos is None or trade is None:
             return
+        if trade is self.corrective_row:
+            # A late-slice row is owned by the corrective close/stop service;
+            # never stack an active stop_loss on top of it (S18/S20).
+            return
         force_now = False
         if source == "quote":
             force_now = self._maybe_retry_stop_on_safe_quote(now, bid, ask)
@@ -1568,6 +1577,9 @@ class IntrabarProtection:
         replacement_for: Optional[dict[str, Any]] = None,
         now_ms: Optional[float] = None,
     ) -> Optional[str]:
+        trade = getattr(self.s, "_native_open_trade", None)
+        if trade is not None and trade is self.corrective_row:
+            return None
         from nautilus_trader.model.enums import OrderSide
 
         side_name = _side(side)
@@ -1762,6 +1774,9 @@ class IntrabarProtection:
         trade = getattr(self.s, "_native_open_trade", None)
         if pos is None or trade is None:
             return
+        if trade is self.corrective_row:
+            # Corrective stop/close owns a late-slice row (S18/S20).
+            return
         state = self.classification()
         open_qty = state["open_qty"]
         if open_qty <= 1e-12:
@@ -1949,6 +1964,9 @@ class IntrabarProtection:
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
         if pos is None or trade is None:
+            self.pending_protection = None
+            return
+        if trade is self.corrective_row:
             self.pending_protection = None
             return
         sl = getattr(pos, "current_sl", None)

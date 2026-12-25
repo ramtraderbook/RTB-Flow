@@ -43,7 +43,7 @@ from nautilus_trader.adapters.binance.factories import (
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.core.datetime import millis_to_nanos
-from nautilus_trader.model.identifiers import ClientOrderId, Venue
+from nautilus_trader.model.identifiers import ClientOrderId, PositionId, Venue
 
 SYNTHETIC_ALGO_HOLD_NS = 1_000_000_000  # 1 s of exchange time
 
@@ -125,12 +125,35 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
                             f"Deferred ALGO FINISHED handler failed for {order_cid}: {exc}",
                         )
 
+                def schedule_release(*_args: Any, _release=release) -> None:
+                    try:
+                        self._loop.call_soon_threadsafe(_release)
+                    except RuntimeError:
+                        pass
+
                 try:
-                    self._clock.set_time_alert_ns(timer_name, due_ns, release)
+                    self._clock.set_time_alert_ns(timer_name, due_ns, schedule_release)
                     return
                 except Exception:
                     self._rtb_held_finished.pop(key, None)
         _BASE_HANDLE_ALGO_UPDATE(self, raw)
+
+    async def _reconcile_after_resubscribe(self) -> None:
+        # No full mass status: it races with trading and asks trades twice.
+        request = getattr(self, "rtb_request_read", None)
+        if callable(request):
+            request()
+
+    async def generate_order_status_report(self, command: Any) -> Any:
+        report = await super().generate_order_status_report(command)
+        if (
+            report is not None
+            and report.venue_position_id is None
+            and not getattr(self, "_is_dual_side_position", False)
+            and getattr(self, "use_position_ids", True)
+        ):
+            report.venue_position_id = PositionId(f"{report.instrument_id}-BOTH")
+        return report
 
     def generate_order_filled(self, *args: Any, **kwargs: Any) -> None:
         self._rtb_state_init()
