@@ -18,7 +18,7 @@ Branch `feat/real-operation-backend`, on top of `feat/open-intrabar-testnet` (se
 
 - [x] T1 — S1, S2, S3, S4 — writer — commit: `fix(live): count only real testnet evidence and keep the daily loss`
 - [x] T2 — S1, S5, S6 — writer — commit: `feat(live): flatten from the venue and alert on a dead session`
-- [ ] T3 — S7 — writer, after T1 and T2 — commit: `docs(live): operator guide for real operation`
+- [x] T3 — S7 — writer, after T1 and T2 — commit: `docs(live): operator guide for real operation`
 - [ ] T4 — S8 — after the testnet session — commit: `feat(live): install intrabar protection in the mainnet lane, closed`
 - [ ] T5 — Judgment Day of the whole branch, then merge with the gates closed
 
@@ -29,3 +29,4 @@ Branch `feat/real-operation-backend`, on top of `feat/open-intrabar-testnet` (se
 - L3 (T2, 18b631df): `scripts/flatten_venue.py` and the alerts of the fleet page, session list and Telegram monitor. The parent repeated 77 Python and 53 frontend tests: pass. The command has never spoken to a real venue: first use, read only, on testnet before the supervised session. Fields that no producer writes yet: live orders in the snapshot (`open_orders`), so a dead session with orders and no position is not detected; `unproved_in_a_row` arrives with T15 of the event document.
 - L4 (parent, reading of the first version of T1): suspected and given to a writer to prove: an entry that waits counted twice against the position limit; unknown exposure or open loss read as zero; a failed write of the ledger that does not stop entries; a result realized with the process dead missing from the day.
 - L5 (T1, 5758b046): of the parent's doubts, the double count of a waiting entry was refuted; proved and repaired: overlap of a filled LIMIT entry, unknown exposure or open loss read as zero, failed ledger write, stale price, kill switch across days, and a result realized with the process dead (`--declare-daily-result`). Earlier testnet sessions no longer count as evidence, because they carry no venue proof. The parent repeated the gate, evidence, ledger, maker and reconciliation tests: pass.
+- L6 (T3, f1d6c8bb): docs/REAL_OPERATION_GUIDE.md, and the other documents point to it. The snapshot lists the live orders, so a process that dies with orders and no position is detected. Pending after the merge of the event branch: the old refusal text quoted in docs/SIGNAL_ENGINE.md and docs/NAUTILUS_BACKTESTER_USAGE.md.
