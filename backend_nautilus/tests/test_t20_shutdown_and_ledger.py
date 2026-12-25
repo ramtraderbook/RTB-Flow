@@ -111,6 +111,10 @@ def test_lost_foreign_close_marks_incomplete_without_a_guess(tmp_path, direction
     )
     s, v = R8._open(tmp_path, direction, 16_500)
     v.px = 50_000.0 + v.sign * 40.0
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    monkeypatch.setattr(
+        YAMLSignalStrategy, "record_live_venue_trades", lambda *a, **k: None,
+    )
     o = dict(c="web_lost", S="SELL" if v.sign > 0 else "BUY", k="MARKET",
              q=.1, r=False, p=None, f="GTC", z=0.0, oid=next(v.oid), live=True)
     v.o["web_lost"] = o

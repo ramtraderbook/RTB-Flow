@@ -69,6 +69,7 @@ from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.backtest.simulator import TradeSimulator
 from backend_nautilus.live import data_pump as _data_pump
+from backend_nautilus.live import episode_ledger as _episode_ledger
 from backend_nautilus.live.execution_gate import ExecutionGate
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.registry.bridge import RegistryBridge
@@ -4211,6 +4212,15 @@ class YAMLSignalStrategy(Strategy):
             )
             if res is not YAMLSignalStrategy._OWNER_FAULT and res:
                 return "corrective_close_pending"
+            episode_state = YAMLSignalStrategy._sync_live_episode_state(self)
+            if episode_state:
+                if episode_state.get("intervened_active"):
+                    return "intervened_episode"
+                if (
+                    episode_state.get("foreign_open")
+                    and getattr(self, "_pending_native_entry", None) is None
+                ):
+                    return "foreign_position"
             reconciler = self.__dict__.get("_live_mass_status_reconciler")
             checker = getattr(reconciler, "entry_hold_reason", None)
             if callable(checker):
@@ -8883,7 +8893,36 @@ class YAMLSignalStrategy(Strategy):
                 maker_cycle or _intrabar_retry or _live_intrabar
             )
             try:
-                if (
+                _episode = (
+                    YAMLSignalStrategy._sync_live_episode_state(self)
+                    if _live_intrabar else None
+                )
+                _explicit_close = bool(
+                    isinstance(_episode, dict)
+                    and (_episode.get("intervened_active") or _episode.get("foreign_open"))
+                )
+                _venue_net = YAMLSignalStrategy._live_venue_net(self) if _explicit_close else None
+                if _explicit_close and _venue_net is not None and abs(_venue_net) > 1e-9:
+                    from nautilus_trader.model.enums import OrderSide
+                    _qty = self._safe_native_quantity(abs(float(_venue_net)))
+                    if _qty is None:
+                        raise RuntimeError("close quantity rounded to zero")
+                    _side = OrderSide.SELL if _venue_net > 0 else OrderSide.BUY
+                    _order = self.order_factory.market(
+                        instrument_id=self._instrument_id,
+                        order_side=_side,
+                        quantity=_qty,
+                        reduce_only=True,
+                        tags=[f"RTB-LEG:exit:{exit_signal.reason}"],
+                    )
+                    self._record_fresh_order_role(_order, "exit")
+                    self._record_submitted_client_order_id(_order)
+                    pending_full_exit["exit_client_order_id"] = _order_cid_text(
+                        _order.client_order_id
+                    )
+                    if self.submit_order(_order) is False and _retryable_dispatch:
+                        raise RuntimeError("close dispatch refused")
+                elif (
                     self.close_all_positions(self._instrument_id) is False
                     and _retryable_dispatch
                 ):
@@ -8946,11 +8985,18 @@ class YAMLSignalStrategy(Strategy):
             return False
 
         side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
+        # S24: on an intervened episode the close follows the real side and
+        # size of the venue, never a stale belief (a manual reverse changes it).
+        venue_net = YAMLSignalStrategy._live_venue_net(self)
+        if venue_net is not None and abs(venue_net) > 1e-9:
+            side = OrderSide.SELL if venue_net > 0 else OrderSide.BUY
         # JD PROMPT B F4: size the partial against the LIVE remaining exposure,
         # not the original `entry_quantity` — a strategy partial firing during
         # a deferred multi-slice TP1 window would otherwise close close_pct of
         # the ORIGINAL size and overshoot the true remainder.
         base_qty = self._native_live_open_quantity(self._native_open_trade) or 0.0
+        if venue_net is not None and abs(venue_net) > 1e-9:
+            base_qty = abs(venue_net)
         if base_qty <= 0:
             logger.critical(
                 "[native] partial exit requested without quantity basis; "
@@ -9139,12 +9185,26 @@ class YAMLSignalStrategy(Strategy):
                 self, fill.get("client_order_id"), fill.get("quantity"),
                 fill.get("price"),
             )
+            _comm_obj = getattr(event, "commission", None)
+            _comm_ccy = getattr(getattr(_comm_obj, "currency", None), "code", None)
+            if _comm_ccy is None:
+                _raw_ccy = getattr(_comm_obj, "currency", None)
+                _comm_ccy = str(_raw_ccy) if _raw_ccy is not None else None
             if _repaired_comm is not None:
                 fill["commission"] = float(_repaired_comm)
-                side = None
+                _rep_ccy = YAMLSignalStrategy._lookup_live_repair_commission_ccy(
+                    self, fill.get("client_order_id"), fill.get("quantity"),
+                )
+                if _rep_ccy:
+                    fill["commission_currency"] = _rep_ccy
+            elif _comm_ccy and str(fill.get("trade_id") or "").strip().isdigit():
+                # The venue said zero on a real trade (promotion, maker): a
+                # real zero is not imputed. A synthetic fill without a real
+                # trade id is not a statement of the venue.
+                fill["commission"] = 0.0
+                fill["commission_currency"] = _comm_ccy
             else:
                 side = getattr(event, "liquidity_side", None)
-            if _repaired_comm is None:
                 maker = str(getattr(side, "name", side)).upper().endswith("MAKER")
                 rate_name = "maker_fee" if maker else "taker_fee"
                 try:
@@ -9152,15 +9212,6 @@ class YAMLSignalStrategy(Strategy):
                 except (AttributeError, TypeError):
                     instrument = None
                 rate = getattr(instrument, rate_name, None)
-                if rate is not None:
-                    try:
-                        # The Binance USD-M standard taker rate is 5 bps; an
-                        # instrument built with the app's 5.5 bps default can
-                        # otherwise overcharge an inferred/repaired fill.
-                        if not maker and abs(float(rate) - 0.00055) < 1e-12:
-                            rate = 0.0005
-                    except (TypeError, ValueError):
-                        pass
                 if rate is None:
                     rate = getattr(self._config, "live_maker_fee", 0.0002) if maker else getattr(self._config, "live_taker_fee", None)
                     if rate is None:
@@ -9170,6 +9221,7 @@ class YAMLSignalStrategy(Strategy):
                 if not getattr(self, "_commission_imputation_warned", False):
                     logger.warning("[live] missing or zero fill commission; imputing instrument fees in strategy ledger")
                     self._commission_imputation_warned = True
+        self.__dict__["_episode_state_dirty"] = True
         cid = fill.get("client_order_id")
         _truth_close_fill = False
         if cid is not None and _live_intrabar_active(self):
@@ -12063,7 +12115,68 @@ class YAMLSignalStrategy(Strategy):
     # NautilusTrader. We apply the DELTA each call so TP1 partial-close PnL
     # is not double-counted when the position subsequently closes (FIX 2).
     # ── Ledger close check against booked trades (T17, S6/S20) ─────────────
-    def _settle_flat_belief_from_venue(self, now_ms: Any = None) -> bool:
+    def _settle_belief_to_foreign_position(self, now_ms: Any = None) -> bool:
+        """S24: the bot's episode ended and the venue keeps a foreign position.
+
+        The bot's belief becomes flat (no order stays alive); the hand
+        position is not adopted, not protected and not counted."""
+        if not _live_intrabar_active(self):
+            return False
+        if getattr(self, "_pending_native_entry", None) is not None:
+            return False
+        try:
+            owner = self._protection_owner()
+            if callable(getattr(owner, "_working_entry_orders", None)):
+                if owner._working_entry_orders():
+                    return False
+        except Exception:
+            pass
+        state = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
+        if not state:
+            return False
+        if (
+            not state.get("foreign_open")
+            or state.get("adopted_open")
+            or state.get("intervened_active")
+        ):
+            return False
+        if (
+            getattr(self, "_current_position", None) is None
+            and getattr(self, "_native_open_trade", None) is None
+        ):
+            return False
+        try:
+            ts = int(now_ms) if now_ms is not None else int(
+                (self.clock.timestamp_ns() if self.clock else 0) // 1_000_000
+            )
+        except Exception:
+            ts = 0
+        YAMLSignalStrategy._reconcile_native_ledger_on_close(
+            self, {"ts_event": ts * 1_000_000}, force=True,
+        )
+        self._current_position = None
+        self._native_open_trade = None
+        self._native_ledger_trade_pending_close = None
+        self._pending_native_exit = None
+        self._pending_native_exit_reason = None
+        self._pending_native_exit_dispatch_retry = None
+        self._open_native_position_id = None
+        self.__dict__["_episode_state_dirty"] = True
+        try:
+            owner = self._protection_owner()
+            owner.cancel_brackets()
+            owner.on_position_closed()
+        except Exception:
+            pass
+        try:
+            self._flush_live_snapshot_now()
+        except Exception:
+            pass
+        return True
+
+    def _settle_flat_belief_from_venue(
+        self, now_ms: Any = None, *, drop_pending_exit: bool = False,
+    ) -> bool:
         """The venue is flat while the strategy still believes a position is
         open (a foreign order closed or reversed it): book the real fills,
         clear the belief and its leftover protection orders."""
@@ -12084,7 +12197,7 @@ class YAMLSignalStrategy(Strategy):
             and getattr(self, "_native_open_trade", None) is None
         ):
             return False
-        if getattr(self, "_pending_native_exit", None) is not None:
+        if getattr(self, "_pending_native_exit", None) is not None and not drop_pending_exit:
             return False
         try:
             ts = int(now_ms) if now_ms is not None else int(
@@ -12102,8 +12215,10 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_exit_reason = None
         self._pending_native_exit_dispatch_retry = None
         self._open_native_position_id = None
+        self.__dict__["_episode_state_dirty"] = True
         try:
             owner = self._protection_owner()
+            owner.cancel_brackets()
             owner.on_position_closed()
         except Exception:
             pass
@@ -12119,21 +12234,22 @@ class YAMLSignalStrategy(Strategy):
     ) -> None:
         """Remember the real venue commission of a repaired fill."""
         try:
-            key = (
-                _order_cid_text(cid),
-                f"{self._native_float(qty):.9f}",
-                f"{self._native_float(price):.9f}",
-            )
-            if not key[0]:
+            cid_text = _order_cid_text(cid)
+            qty_text = f"{self._native_float(qty):.9f}"
+            if not cid_text:
                 return
             cur = str(currency or "").upper()
-            if cur and cur not in ("USDT", "USD", ""):
-                return
             value = self._native_float(commission)
             if value <= 0.0 or not math.isfinite(value):
                 return
             store = self.__dict__.setdefault("_live_repaired_commissions", {})
+            key = (cid_text, qty_text, f"{self._native_float(price):.9f}")
             store[key] = value
+            store[(cid_text, qty_text, "*")] = value
+            if cur:
+                self.__dict__.setdefault(
+                    "_live_repaired_commission_ccy", {},
+                )[(cid_text, qty_text, "*")] = cur
             if len(store) > 256:
                 for old in list(store)[:64]:
                     store.pop(old, None)
@@ -12144,15 +12260,421 @@ class YAMLSignalStrategy(Strategy):
         self, cid: Any, qty: Any, price: Any,
     ) -> Optional[float]:
         try:
-            key = (
-                _order_cid_text(cid),
-                f"{self._native_float(qty):.9f}",
-                f"{self._native_float(price):.9f}",
-            )
+            cid_text = _order_cid_text(cid)
+            qty_text = f"{self._native_float(qty):.9f}"
             store = self.__dict__.get("_live_repaired_commissions") or {}
-            return store.get(key)
+            exact = store.get((cid_text, qty_text, f"{self._native_float(price):.9f}"))
+            if exact is not None:
+                return exact
+            return store.get((cid_text, qty_text, "*"))
         except Exception:
             return None
+
+    def _lookup_live_repair_commission_ccy(self, cid: Any, qty: Any) -> Optional[str]:
+        try:
+            cid_text = _order_cid_text(cid)
+            qty_text = f"{self._native_float(qty):.9f}"
+            store = self.__dict__.get("_live_repaired_commission_ccy") or {}
+            return store.get((cid_text, qty_text, "*"))
+        except Exception:
+            return None
+
+    # ── S24: episodes from flat to flat (venue trades are the only source) ─
+    def record_live_venue_trades(self, trades: Any) -> None:
+        """Remember real venue trades read by the mass status, by trade id."""
+        if not isinstance(trades, (list, tuple)) or not trades:
+            return
+        try:
+            store = self.__dict__.setdefault("_live_venue_trades", {})
+            cache = getattr(self, "cache", None)
+            own_ids: set[str] = set()
+            vid_to_cid: dict[str, str] = {}
+            sid = str(getattr(self, "id", "") or "")
+            if cache is not None:
+                try:
+                    orders = list(cache.orders() or [])
+                except Exception:
+                    orders = []
+                for order in orders:
+                    if order is None:
+                        continue
+                    osid = str(getattr(order, "strategy_id", "") or "")
+                    if osid == "EXTERNAL":
+                        continue
+                    if sid and osid and osid != sid:
+                        continue
+                    cid = _order_cid_text(getattr(order, "client_order_id", None))
+                    vids = [getattr(order, "venue_order_id", None)]
+                    vids += list(getattr(order, "venue_order_ids", None) or ())
+                    for vid in vids:
+                        text = str(vid) if vid is not None else ""
+                        if text and text != "None":
+                            own_ids.add(text)
+                            if cid:
+                                vid_to_cid[text] = cid
+            for raw in trades:
+                if isinstance(raw, dict):
+                    get = raw.get
+                else:
+                    get = lambda name, _d=None, _r=raw: getattr(_r, name, _d)
+                tid = get("trade_id", None)
+                if tid is None:
+                    tid = get("id", None)
+                if tid is None:
+                    continue
+                order_id = get("order_id", None)
+                if order_id is None:
+                    order_id = get("orderId", None)
+                order_text = str(order_id) if order_id is not None else ""
+                side = get("side", None)
+                if side is None:
+                    buyer = get("buyer", None)
+                    side = "BUY" if buyer else "SELL"
+                ts_raw = get("ts", None)
+                if ts_raw is None:
+                    ts_raw = get("time", 0)
+                ts = int(self._native_float(ts_raw))
+                if 0 < ts < 10**14:
+                    ts *= 1_000_000
+                ccy = get("commission_currency", None)
+                if ccy is None:
+                    ccy = get("commissionAsset", None)
+                comm = get("commission", None)
+                store[str(tid)] = {
+                    "trade_id": str(tid),
+                    "order_id": order_text,
+                    "cid": vid_to_cid.get(
+                        order_text, str(get("cid", "") or ""),
+                    ),
+                    "qty": self._native_float(get("qty", None)),
+                    "price": self._native_float(get("price", None)),
+                    "side": _order_side_text(side),
+                    "commission": self._native_float(comm),
+                    "commission_currency": (str(ccy).upper() if ccy else None),
+                    "ts": ts,
+                    "own": order_text in own_ids,
+                    "synthetic": False,
+                }
+            if len(store) > 4096:
+                for old in list(store)[:1024]:
+                    store.pop(old, None)
+            self.__dict__["_episode_state_dirty"] = True
+            if _live_intrabar_active(self):
+                state = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
+                if (
+                    isinstance(state, dict)
+                    and not state.get("adopted_open")
+                    and not state.get("intervened_active")
+                    and getattr(self, "_current_position", None) is None
+                    and getattr(self, "_native_open_trade", None) is None
+                ):
+                    YAMLSignalStrategy._reconcile_native_ledger_on_close(
+                        self, {"ts_event": 0}, force=True,
+                    )
+        except Exception as exc:
+            logger.warning(
+                "[native] record_live_venue_trades failed: %s: %s",
+                type(exc).__name__, exc,
+            )
+
+    def record_live_foreign_hand(self, pos_diff: Any, records: Any) -> None:
+        """A hand position while the bot is flat, known by its venue orders."""
+        try:
+            self.__dict__["_live_reported_foreign_net"] = self._native_float(pos_diff)
+            record = getattr(self, "record_live_venue_trades", None)
+            if callable(record) and isinstance(records, (list, tuple)):
+                record(list(records))
+            self.__dict__["_episode_state_dirty"] = True
+            YAMLSignalStrategy._sync_live_episode_state(self)
+        except Exception:
+            pass
+
+    def clear_live_foreign_position(self) -> None:
+        """The venue and the bot are flat again: the hand position is gone."""
+        try:
+            if self.__dict__.get("_live_reported_foreign_net"):
+                self.__dict__["_live_reported_foreign_net"] = 0.0
+                self.__dict__["_foreign_position_warned_key"] = None
+                self.__dict__["_episode_state_dirty"] = True
+        except Exception:
+            pass
+
+    def _instrument_fee_rate(self) -> float:
+        rate = None
+        try:
+            iid = getattr(self, "_instrument_id", None)
+            inst = self.cache.instrument(iid) if iid is not None else None
+            if inst is not None:
+                rate = getattr(inst, "taker_fee", None)
+        except Exception:
+            rate = None
+        if rate is None:
+            rate = getattr(getattr(self, "_config", None), "live_taker_fee", None)
+        if rate is None:
+            rate = getattr(
+                getattr(getattr(self, "_config", None), "backtest_config", None),
+                "taker_fee", None,
+            )
+        try:
+            value = float(rate) if rate is not None else 0.0
+        except (TypeError, ValueError):
+            value = 0.0
+        return value if math.isfinite(value) and value > 0.0 else 0.0
+
+    def _live_account_currency(self) -> str:
+        try:
+            inst = self.cache.instrument(self._instrument_id)
+            code = getattr(getattr(inst, "quote_currency", None), "code", None)
+            if code:
+                return str(code).upper()
+        except Exception:
+            pass
+        return "USDT"
+
+    def _live_base_currency(self) -> Optional[str]:
+        try:
+            inst = self.cache.instrument(self._instrument_id)
+            code = getattr(getattr(inst, "base_currency", None), "code", None)
+            if code:
+                return str(code).upper()
+        except Exception:
+            pass
+        return None
+
+    def _live_venue_net(self) -> Optional[float]:
+        iid = getattr(self, "_instrument_id", None)
+        pf = getattr(self, "portfolio", None)
+        if iid is None or pf is None:
+            return None
+        try:
+            net = float(pf.net_position(iid))
+        except Exception:
+            return None
+        return net if math.isfinite(net) else None
+
+    def _live_episode_ledger(self) -> Optional[dict]:
+        own = []
+        foreign = [dict(f, own=False) for f in YAMLSignalStrategy._native_external_fills(self)]
+        for fill in YAMLSignalStrategy._native_session_booked_fills(self):
+            item = dict(fill)
+            if str(item.get("cid") or "").startswith("RTB-RECON-POS-"):
+                # A position repair is not a trade of the bot: it only stands in
+                # for venue trades the session does not know yet.
+                item["own"] = False
+                item["synthetic"] = True
+                foreign.append(item)
+            else:
+                item["own"] = True
+                own.append(item)
+        journal = list((self.__dict__.get("_live_venue_trades") or {}).values())
+        own_ids = {str(f.get("trade_id")) for f in own if f.get("trade_id")}
+        for fill in journal:
+            if fill.get("own"):
+                own.append(dict(fill))
+                if fill.get("trade_id"):
+                    own_ids.add(str(fill["trade_id"]))
+            elif str(fill.get("trade_id")) not in own_ids:
+                foreign.append(dict(fill))
+        account = self._live_account_currency()
+        real_fills = [
+            t for t in (*own, *foreign)
+            if not t.get("synthetic")
+        ]
+        real_own = {
+            (str(t.get("cid") or ""), round(self._native_float(t.get("qty")), 9))
+            for t in real_fills
+            if str(t.get("cid") or "")
+        }
+        def _same_real_trade(fill: dict) -> bool:
+            side = str(fill.get("side") or "")
+            qty = round(self._native_float(fill.get("qty")), 9)
+            price = self._native_float(fill.get("price"))
+            for real in real_fills:
+                if str(real.get("side") or "") != side:
+                    continue
+                if round(self._native_float(real.get("qty")), 9) != qty:
+                    continue
+                real_px = self._native_float(real.get("price"))
+                if abs(real_px - price) <= max(0.1, abs(real_px) * 1e-6):
+                    return True
+            return False
+
+        if real_own or real_fills:
+            own = [
+                t for t in own
+                if not (
+                    t.get("synthetic")
+                    and (
+                        (str(t.get("cid") or ""), round(self._native_float(t.get("qty")), 9)) in real_own
+                        or _same_real_trade(t)
+                    )
+                )
+            ]
+            foreign = [
+                t for t in foreign
+                if not (
+                    t.get("synthetic")
+                    and (
+                        (str(t.get("cid") or ""), round(self._native_float(t.get("qty")), 9)) in real_own
+                        or _same_real_trade(t)
+                    )
+                )
+            ]
+        merged = _episode_ledger.merge_venue_trades(
+            own, foreign, account_currency=account,
+        )
+        venue = self._live_venue_net()
+        if any(t.get("synthetic") for t in merged):
+            real = [t for t in merged if not t.get("synthetic")]
+            real_net = math.fsum(
+                t["qty"] if t.get("side") == "BUY" else -t["qty"] for t in real
+            )
+            if venue is not None and abs(real_net - venue) <= 1e-6:
+                merged = real
+        rate = self._instrument_fee_rate()
+        for trade in merged:
+            notional = self._native_float(trade.get("qty")) * self._native_float(trade.get("price"))
+            trade["imputed_commission"] = notional * rate
+        prices = self.__dict__.get("_live_commission_prices") or {}
+        return _episode_ledger.build_ledger(
+            [], [], trades=merged, account_currency=account,
+            conversion_prices=prices, fee_rate=rate,
+            base_currency=self._live_base_currency(), venue_net=venue,
+        )
+
+    def _mark_episode_rows(self, ledger: Optional[dict]) -> None:
+        if not ledger:
+            return
+        rows = [
+            r for r in getattr(self, "native_trade_history", []) or []
+            if isinstance(r, dict)
+        ]
+        if not rows:
+            return
+        episodes = list(ledger.get("episodes") or [])
+        if ledger.get("open_episode") is not None:
+            episodes.append(ledger["open_episode"])
+        for ep in episodes:
+            if not ep.get("intervened"):
+                continue
+            keys = {
+                str(k) for k in (
+                    *(ep.get("cids") or []), *(ep.get("trade_ids") or []),
+                    *(ep.get("foreign_cids") or []), *(ep.get("own_cids") or []),
+                ) if k
+            }
+            for row in rows:
+                row_keys = {
+                    _order_cid_text(row.get("entry_client_order_id")),
+                    _order_cid_text(row.get("exit_client_order_id")),
+                }
+                row_keys.discard(None)
+                if keys & row_keys:
+                    row["intervened"] = True
+
+    def _sync_live_episode_state(self, *, force: bool = False) -> Optional[dict]:
+        if not _live_intrabar_active(self) and not force:
+            return None
+        dirty = bool(self.__dict__.get("_episode_state_dirty", True))
+        state = self.__dict__.get("_live_episode_state")
+        live_net = YAMLSignalStrategy._live_venue_net(self)
+        if state is not None and not dirty and not force:
+            cached_net = state.get("venue_net")
+            if live_net is None or cached_net is None or abs(live_net - cached_net) <= 1e-6:
+                return state
+            dirty = True
+        try:
+            ledger = YAMLSignalStrategy._live_episode_ledger(self)
+        except Exception as exc:
+            logger.warning(
+                "[native] episode ledger failed: %s: %s",
+                type(exc).__name__, exc,
+            )
+            return state
+        if ledger is None:
+            return state
+        ledger["venue_net"] = live_net if live_net is not None else ledger.get("venue_net")
+        YAMLSignalStrategy._mark_episode_rows(self, ledger)
+        open_trade = getattr(self, "_native_open_trade", None)
+        open_ep = ledger.get("open_episode")
+        if isinstance(open_trade, dict) and open_ep is not None and open_ep.get("intervened"):
+            open_trade["intervened"] = True
+        # S24/X2: an intervened episode protects the real side of the venue. A
+        # reverse by hand changes the side; the old brackets are not valid.
+        if ledger.get("intervened_active") and live_net is not None and abs(live_net) > 1e-9:
+            pos = getattr(self, "_current_position", None)
+            belief_dir = getattr(pos, "direction", None)
+            real_dir = "LONG" if live_net > 0 else "SHORT"
+            if belief_dir and belief_dir != real_dir:
+                if not self.__dict__.get("_intervened_side_flipped"):
+                    self.__dict__["_intervened_side_flipped"] = True
+                    try:
+                        self._protection_owner().cancel_brackets()
+                    except Exception:
+                        pass
+                    logger.warning(
+                        "[native] intervened episode changed side (belief %s, "
+                        "venue %s %.6f): protecting the real side",
+                        belief_dir, real_dir, live_net,
+                    )
+        elif not ledger.get("intervened_active"):
+            self.__dict__["_intervened_side_flipped"] = False
+        reported = self._native_float(
+            self.__dict__.get("_live_reported_foreign_net")
+        )
+        if (
+            ledger.get("foreign_open") is None
+            and abs(reported) > 1e-9
+            and not ledger.get("intervened_active")
+            and not ledger.get("adopted_open")
+        ):
+            cids = [
+                str(t.get("cid")) for t in ledger.get("trades") or []
+                if not t.get("own") and t.get("cid")
+            ]
+            ledger["foreign_open"] = {
+                "side": "BUY" if reported > 0 else "SELL",
+                "qty": abs(reported),
+                "source": "venue_read",
+                "trade_ids": [],
+                "cids": cids,
+            }
+        foreign = ledger.get("foreign_open")
+        own_in_flight = getattr(self, "_pending_native_entry", None) is not None
+        if not own_in_flight:
+            try:
+                owner = self._protection_owner()
+                if callable(getattr(owner, "_working_entry_orders", None)):
+                    own_in_flight = bool(owner._working_entry_orders())
+            except Exception:
+                own_in_flight = False
+        if foreign and not ledger.get("intervened_active") and not own_in_flight:
+            key = ",".join(str(x) for x in (foreign.get("cids") or foreign.get("trade_ids") or []))
+            if not key:
+                key = f"venue_read:{foreign.get('side')}:{foreign.get('qty')}"
+            if self.__dict__.get("_foreign_position_warned_key") != key:
+                self.__dict__["_foreign_position_warned_key"] = key
+                logger.warning(
+                    "[native] position opened by hand while the bot is flat "
+                    "(%.6f %s): not adopted, not protected, no entry while it exists",
+                    float(foreign.get("qty") or 0.0), foreign.get("side"),
+                )
+        elif not foreign:
+            self.__dict__["_foreign_position_warned_key"] = None
+        self.__dict__["_live_episode_state"] = ledger
+        self.__dict__["_episode_state_dirty"] = False
+        return ledger
+
+    def live_episode_status(self) -> Optional[dict]:
+        ledger = self.__dict__.get("_live_episode_state")
+        if not ledger:
+            return None
+        return {
+            "intervened": bool(ledger.get("intervened_active")),
+            "foreign_position": ledger.get("foreign_open"),
+            "incomplete": ledger.get("incomplete_reason"),
+            "result_incomplete_reason": self.__dict__.get("_native_result_incomplete_reason"),
+        }
 
     def _native_session_booked_fills(self) -> list[dict]:
         """Booked fills of this session's orders, each booked fill once."""
@@ -12246,6 +12768,11 @@ class YAMLSignalStrategy(Strategy):
                             commission = float(_repaired)
                         elif cid.startswith("RTB-RECON-POS-"):
                             commission = float(_repaired)
+                        _rep_ccy = YAMLSignalStrategy._lookup_live_repair_commission_ccy(
+                            self, cid, qty,
+                        )
+                        if _rep_ccy:
+                            _comm_currency = _rep_ccy
                     cache_budget.append((cid, qty, px, len(fills)))
                     fills.append({
                         "trade_id": tid,
@@ -12254,9 +12781,16 @@ class YAMLSignalStrategy(Strategy):
                         "qty": qty,
                         "price": px,
                         "commission": commission,
+                        "commission_imputed": False,
                         "commission_currency": _comm_currency,
                         "synthetic": (
-                            cid.startswith("RTB-RECON-POS-") and _repaired is None
+                            (cid.startswith("RTB-RECON-POS-") and _repaired is None)
+                            or (
+                                _repaired is None
+                                and not str(tid or "").strip().isdigit()
+                                and not str(tid or "").startswith("native-")
+                                and commission <= 0.0
+                            )
                         ),
                         "ts": int(getattr(event, "ts_event", 0) or 0),
                         "side": side,
@@ -12291,6 +12825,9 @@ class YAMLSignalStrategy(Strategy):
                 item = fills[cache_budget.pop(matched)[3]]
                 if not item["commission"]:
                     item["commission"] = commission  # imputed by the strategy
+                    item["commission_imputed"] = bool(fill.get("commission_imputed"))
+                elif fill.get("commission_imputed"):
+                    item["commission_imputed"] = True
                 continue
             order = orders_by_cid.get(cid)
             side = _order_side_text(fill.get("order_side"))
@@ -12303,6 +12840,7 @@ class YAMLSignalStrategy(Strategy):
                 "qty": qty,
                 "price": px,
                 "commission": commission,
+                "commission_imputed": bool(fill.get("commission_imputed")),
                 "commission_currency": fill.get("commission_currency"),
                 "synthetic": cid.startswith("RTB-RECON-POS-"),
                 "ts": int(fill.get("ts_event") or 0),
@@ -12391,92 +12929,22 @@ class YAMLSignalStrategy(Strategy):
         return fills
 
     def _native_known_result(self) -> dict:
-        """Result explained by the real fills the session knows.
-
-        Own fills enter, plus only the part of a foreign fill that closes the
-        session's own net quantity (a foreign add or reverse never enters by
-        itself). A synthetic repair fill, an unexplained own residue or a fee in
-        another currency makes the check inconclusive: the caller keeps the
-        booked result and marks it incomplete instead of writing a guess.
-        """
-        def net_qty(fill: dict) -> float:
-            q = self._native_float(fill.get("qty"))
-            return q if fill.get("side") == "BUY" else -q
-
-        def cash_of(fill: dict) -> float:
-            q = self._native_float(fill.get("qty"))
-            px = self._native_float(fill.get("price"))
-            fee = self._native_float(fill.get("commission"))
-            return (q * px if fill.get("side") == "SELL" else -q * px) - fee
-
-        booked = YAMLSignalStrategy._native_session_booked_fills(self)
-        external = YAMLSignalStrategy._native_external_fills(self)
-        synthetic = any(f.get("synthetic") for f in booked)
-        own_fills = [f for f in booked if not f.get("synthetic")]
-        account_ccy = "USDT"
-        try:
-            inst = self.cache.instrument(self._instrument_id)
-            account_ccy = (
-                getattr(getattr(inst, "quote_currency", None), "code", None)
-                or account_ccy
-            )
-        except Exception:
-            pass
-        for f in (*own_fills, *external):
-            cur = f.get("commission_currency")
-            if cur and str(cur).upper() not in (str(account_ccy).upper(), "USDT"):
-                return {
-                    "explained": False,
-                    "reason": f"commission_in_{cur}",
-                    "cache": 0.0,
-                    "fills": [],
-                    "synthetic": synthetic,
-                }
-        if synthetic:
-            return {
-                "explained": False,
-                "reason": "synthetic_fill_used",
-                "cache": 0.0,
-                "fills": [],
-                "synthetic": True,
-            }
-        own_cash = math.fsum(cash_of(f) for f in own_fills)
-        own_net = math.fsum(net_qty(f) for f in own_fills)
-        needed = -own_net
-        selected: list[dict] = []
-        for fill in external:
-            if abs(needed) <= 1e-9:
-                break
-            side = fill.get("side")
-            if not ((needed > 0 and side == "BUY") or (needed < 0 and side == "SELL")):
-                continue
-            qty = self._native_float(fill.get("qty"))
-            if qty <= 0.0:
-                continue
-            take = min(abs(needed), qty)
-            frac = take / qty if qty > 0.0 else 0.0
-            part = dict(fill)
-            part["qty"] = take
-            part["commission"] = self._native_float(fill.get("commission")) * frac
-            part["partial_foreign"] = True
-            selected.append(part)
-            needed -= take if side == "BUY" else -take
-        if abs(needed) > 1e-9:
-            return {
-                "explained": False,
-                "reason": "own_fills_not_balanced",
-                "cache": 0.0,
-                "fills": [],
-                "synthetic": False,
-            }
-        result_fills = [*own_fills, *selected]
-        cash = math.fsum(cash_of(f) for f in result_fills)
+        """Result explained by the venue trades (S24 episode ledger)."""
+        ledger = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
+        if not ledger:
+            return {"explained": False, "reason": "no_episode", "cache": 0.0,
+                    "fills": [], "synthetic": False}
+        incomplete = ledger.get("incomplete_reason")
+        fills = [
+            t for ep in ledger.get("episodes") or []
+            for t in ep.get("trades") or []
+        ]
         return {
-            "explained": True,
-            "reason": None,
-            "cache": cash,
-            "fills": result_fills,
-            "synthetic": False,
+            "explained": incomplete is None,
+            "reason": incomplete,
+            "cache": float(ledger.get("result_total") or 0.0),
+            "fills": fills,
+            "synthetic": any(t.get("synthetic") for t in fills),
         }
 
     def _native_capture_session_start(self) -> None:
@@ -12632,87 +13100,136 @@ class YAMLSignalStrategy(Strategy):
             return False
 
     @staticmethod
-    def _native_group_booked_fills(fills: list[dict]) -> dict[str, dict]:
-        grouped: dict[str, dict] = {}
-        for fill in fills:
-            cid = fill.get("cid")
-            if not cid:
+    def _episode_rows_for(ep: dict, rows: list[dict]) -> list[dict]:
+        entry_side = str(ep.get("entry_side") or "")
+        entry_keys: set[str] = set()
+        exit_keys: set[str] = set()
+        for trade in ep.get("trades") or []:
+            if not trade.get("own"):
                 continue
-            group = grouped.get(cid)
-            if group is None:
-                group = {
-                    "cid": cid,
-                    "order_id": fill.get("order_id"),
-                    "is_entry": bool(fill.get("is_entry")),
-                    "tags": set(fill.get("tags") or ()),
-                    "qty": 0.0,
-                    "notional": 0.0,
-                    "fee": 0.0,
-                    "ts_first": fill.get("ts") or 0,
-                    "ts_last": fill.get("ts") or 0,
-                    "side": fill.get("side"),
-                    "fills": [],
-                }
-                grouped[cid] = group
-            group["qty"] += fill["qty"]
-            group["notional"] += fill["qty"] * fill["price"]
-            group["fee"] += fill["commission"]
-            group["ts_first"] = min(group["ts_first"] or fill["ts"], fill["ts"])
-            group["ts_last"] = max(group["ts_last"], fill["ts"])
-            group["fills"].append(fill)
-        return grouped
+            target = entry_keys if str(trade.get("side") or "") == entry_side else exit_keys
+            for key in (trade.get("cid"), trade.get("trade_id"), trade.get("order_id")):
+                if key:
+                    target.add(str(key))
+        trade_ts = [
+            int(t.get("ts") or 0) for t in ep.get("trades") or []
+            if int(t.get("ts") or 0) > 0
+        ]
+        strong: list[dict] = []
+        weak: list[dict] = []
 
-    def _native_row_expected_pnl(self, row: dict) -> Optional[float]:
-        if row.get("status") != "CLOSED":
-            return None
-        qty = self._native_float(row.get("entry_quantity"))
-        if qty <= 0.0:
-            return None
-        entry_px = self._native_float(row.get("entry_price"))
-        exit_px = self._native_float(row.get("exit_fill_price"))
-        if exit_px <= 0.0:
-            exit_px = self._native_float(row.get("exit_price"))
-        if entry_px <= 0.0 or exit_px <= 0.0:
-            return None
-        side = _order_side_text(row.get("entry_side"))
-        direction = self._native_direction_from_side(row.get("entry_side"))
-        if side == "BUY" or direction == "LONG":
-            sign = 1.0
-        elif side == "SELL" or direction == "SHORT":
-            sign = -1.0
-        else:
-            return None
-        gross = (exit_px - entry_px) * qty * sign
-        return (
-            gross
-            - self._native_float(row.get("entry_fee"))
-            - self._native_float(row.get("exit_fee"))
-            + self._native_float(row.get("accrued_funding"))
-        )
+        def _time_matches(row: dict) -> bool:
+            if not trade_ts:
+                return True
+            try:
+                row_ts = int(float(row.get("entry_time") or 0))
+            except (TypeError, ValueError):
+                row_ts = 0
+            if row_ts <= 0:
+                return True
+            return any(abs(row_ts - ts) <= 1_000_000 for ts in trade_ts)
 
-    def _native_ledger_is_right(self, fills: list[dict], rows: list[dict]) -> bool:
-        """Every booked fill is in a closed row and the rows add up to the cash:
-        nothing to correct (an exit made of two orders is right as it is)."""
-        f = self._native_float
-        entered = [f(r.get("entry_quantity")) for r in rows]
-        left = [f(r.get("exit_fill_quantity")) for r in rows]
-        cash = math.fsum(
-            (1.0 if x.get("side") == "SELL" else -1.0) * x["qty"] * x["price"]
-            - x["commission"] for x in fills
-        )
-        return (
-            all(r.get("status") == "CLOSED" for r in rows)
-            and all(abs(a - b) <= 1e-9 for a, b in zip(entered, left))
-            and abs(math.fsum(entered) - math.fsum(
-                x["qty"] for x in fills if x.get("is_entry"))) <= 1e-9
-            and abs(math.fsum(left) - math.fsum(
-                x["qty"] for x in fills if not x.get("is_entry"))) <= 1e-9
-            and abs(cash - math.fsum(f(r.get("realized_pnl")) for r in rows)) <= 1e-3
-        )
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            row_entry = {
+                _order_cid_text(row.get("entry_client_order_id")),
+                str(row.get("entry_order_id") or ""),
+            }
+            row_exit = {
+                _order_cid_text(row.get("exit_client_order_id")),
+                str(row.get("exit_order_id") or ""),
+            }
+            row_entry.discard(None)
+            row_entry.discard("")
+            row_exit.discard(None)
+            row_exit.discard("")
+            if entry_keys and row_entry & entry_keys:
+                strong.append(row)
+            elif exit_keys and row_exit & exit_keys:
+                weak.append(row)
+        if strong:
+            timed = [r for r in strong if _time_matches(r)]
+            return timed if timed else strong
+        if weak:
+            timed = [r for r in weak if _time_matches(r)]
+            return timed if timed else weak
+        return []
 
-    def _native_equity_follows_rows(self, position: dict) -> None:
-        """Flat: equity is the start of the session plus its closed rows."""
-        if self.__dict__.get("_native_result_incomplete_reason"):
+    @staticmethod
+    def _episode_side_sums(ep: dict) -> tuple[float, float, float, float]:
+        entry_side = str(ep.get("entry_side") or "")
+        entry_notional = exit_notional = entry_fee = exit_fee = 0.0
+        for trade in ep.get("trades") or []:
+            qty = YAMLSignalStrategy._native_float(trade.get("qty"))
+            price = YAMLSignalStrategy._native_float(trade.get("price"))
+            fee = YAMLSignalStrategy._native_float(
+                trade.get("commission_account", trade.get("commission"))
+            )
+            if str(trade.get("side") or "") == entry_side:
+                entry_notional += qty * price
+                entry_fee += fee
+            else:
+                exit_notional += qty * price
+                exit_fee += fee
+        return entry_notional, exit_notional, entry_fee, exit_fee
+
+    def _new_episode_row(self, ep: dict, result: float) -> dict:
+        entry_qty = self._native_float(ep.get("entry_qty"))
+        exit_qty = self._native_float(ep.get("exit_qty"))
+        entry_notional, exit_notional, entry_fee, exit_fee = (
+            YAMLSignalStrategy._episode_side_sums(ep)
+        )
+        entry_px = entry_notional / entry_qty if entry_qty > 0 else 0.0
+        exit_px = exit_notional / exit_qty if exit_qty > 0 else 0.0
+        entry_side = str(ep.get("entry_side") or "")
+        exit_side = "SELL" if entry_side == "BUY" else ("BUY" if entry_side == "SELL" else "")
+        trades = ep.get("trades") or []
+        entry_cid = next(
+            (t.get("cid") for t in trades if str(t.get("side") or "") == entry_side), None,
+        )
+        exit_cid = next(
+            (t.get("cid") for t in reversed(trades) if str(t.get("side") or "") == exit_side), None,
+        )
+        self._native_trade_counter += 1
+        row = {
+            "id": self._native_trade_counter,
+            "strategy_name": "episode_intervened",
+            "entry_time": ep.get("opened_ts"),
+            "exit_time": ep.get("closed_ts"),
+            "entry_price": entry_px,
+            "exit_price": exit_px,
+            "exit_fill_price": exit_px,
+            "entry_quantity": entry_qty,
+            "opening_quantity": entry_qty,
+            "exit_fill_quantity": exit_qty,
+            "entry_fee": entry_fee,
+            "exit_fee": exit_fee,
+            "entry_side": entry_side,
+            "exit_side": exit_side,
+            "entry_client_order_id": entry_cid,
+            "exit_client_order_id": exit_cid,
+            "status": "CLOSED",
+            "realized_pnl": result,
+            "pnl_net": result,
+            "pnl_gross": result + entry_fee + exit_fee,
+            "intervened": True,
+            "source": "episode_ledger",
+            "exit_reason": (
+                self.__dict__.get("_pending_native_exit_reason") or "intervened"
+            ),
+            "exit_source": "episode_ledger",
+            "accrued_funding": 0.0,
+            "convergence_score": 0,
+            "market_mode": "",
+            "direction": self._native_direction_from_side(entry_side),
+        }
+        self.native_trade_history.append(row)
+        return row
+
+    def _native_equity_follows_rows(self, position: dict, *, force: bool = False) -> None:
+        """Flat: equity is the session start plus its closed rows (S24)."""
+        if self.__dict__.get("_native_result_incomplete_reason") and not force:
             return
         start = self.__dict__.get("_native_session_start_equity")
         rows = [r for r in self.native_trade_history if isinstance(r, dict)]
@@ -12723,7 +13240,8 @@ class YAMLSignalStrategy(Strategy):
         ))
         if abs(target - self._native_current_equity) <= 1e-3:
             return
-        logger.critical(
+        _log_equity = logger.info if force else logger.critical
+        _log_equity(
             "[native] equity %.6f does not follow the closed trades of the "
             "session; corrected to %.6f", self._native_current_equity, target,
         )
@@ -12739,430 +13257,191 @@ class YAMLSignalStrategy(Strategy):
         })
         self._maybe_trip_gate_on_daily_loss()
 
-    def _native_without_hand_closed(
-        self, fills: list[dict], rows: list[dict],
-    ) -> tuple[list[dict], list[dict]]:
-        """Leave out the positions that an order of somebody else took part in.
-
-        The session is flat, so its own fills net to zero unless a manual order
-        or the operator's flatten command opened or closed part of a position.
-        Those fills are not in the list, and their row, booked from the position
-        itself, is right: "correcting" it would add its whole notional."""
-        def net(items):
-            return math.fsum(
-                f["qty"] if f.get("side") == "BUY" else -f["qty"] for f in items
-            )
-
-        if abs(net(fills)) <= 1e-9:
-            return fills, rows
-        by_entry: dict[Any, list[dict]] = {}
-        for row in rows:
-            by_entry.setdefault(
-                _order_cid_text(row.get("entry_client_order_id")), [],
-            ).append(row)
-        dropped: set = set()
-        kept: list[dict] = []
-        for cid, group in by_entry.items():
-            entered = math.fsum(self._native_float(r.get("entry_quantity")) for r in group)
-            left = math.fsum(self._native_float(r.get("exit_fill_quantity")) for r in group)
-            if (
-                all(r.get("status") == "CLOSED" for r in group)
-                and abs(entered - left) > 1e-9
-            ):
-                dropped.add(cid)
-                dropped.update(
-                    _order_cid_text(r.get("exit_client_order_id")) for r in group
-                )
-            else:
-                kept.extend(group)
-        fills = [f for f in fills if f.get("cid") not in dropped]
-        if abs(net(fills)) > 1e-9:
-            if not self.__dict__.get("_ledger_check_unprovable_warned", False):
-                self.__dict__["_ledger_check_unprovable_warned"] = True
-                logger.warning(
-                    "[native] ledger check skipped: the session is flat but its "
-                    "own fills are not; an order from outside took part",
-                )
-            return [], []
-        return fills, [r for r in rows if any(r is k for k in kept)]
-
     def _reconcile_native_ledger_on_close(
         self, position: dict, *, force: bool = False,
     ) -> None:
-        """Check each session row against the booked trades of its orders.
-
-        Runs at the close of a live-intrabar position when flat. A row without
-        its exit, or whose PnL differs from the booked fills of its orders, is
-        logged CRITICAL and corrected; the session ledger and the equity used by
-        the daily-loss gate end equal to the booked trades, commissions included.
-        """
+        """Apply the S24 episode ledger to rows, equity, saved state and daily loss."""
         if not _live_intrabar_active(self) and not force:
             return
         try:
             iid = getattr(self, "_instrument_id", None)
             pf = getattr(self, "portfolio", None)
+            venue_open = False
             if iid is not None and pf is not None:
                 net = float(pf.net_position(iid))
-                if math.isfinite(net) and abs(net) > 1e-9:
-                    return
+                venue_open = math.isfinite(net) and abs(net) > 1e-9
             if getattr(self, "_pending_native_entry", None) is not None:
                 return
             rows = [
                 row for row in getattr(self, "native_trade_history", []) or []
                 if isinstance(row, dict)
             ]
-            if not rows:
+            ledger = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
+            if ledger is None:
                 return
-            known = YAMLSignalStrategy._native_known_result(self)
-            if not known.get("explained"):
-                reason = str(known.get("reason") or "not_explained")
-                self.__dict__["_native_result_incomplete_reason"] = reason
+            if venue_open and (
+                ledger.get("adopted_open") or ledger.get("intervened_active")
+            ):
+                return
+            episodes = ledger.get("episodes") or []
+            if not rows and not episodes:
+                self.__dict__["_native_result_incomplete_reason"] = None
+                return
+            changes: list[str] = []
+            worst_adjustment = 0.0
+            assigned: set[int] = set()
+            complete_rows: list[dict] = []
+            for ep in episodes:
+                free_rows = [r for r in rows if id(r) not in assigned]
+                ep_rows = YAMLSignalStrategy._episode_rows_for(ep, free_rows)
+                result = self._native_float(ep.get("result"))
+                if ep_rows:
+                    booked = math.fsum(
+                        self._native_float(r.get("realized_pnl")) for r in ep_rows
+                    )
+                    if ep.get("incomplete"):
+                        # never better than the truth: count the worst known
+                        # value for the daily loss without rewriting the rows
+                        worst_adjustment += min(0.0, result - booked)
+                    else:
+                        diff = result - booked
+                        if abs(diff) > 1e-4:
+                            adjustable = [
+                                r for r in ep_rows
+                                if r.get("source") != "late_entry_slice"
+                            ] or ep_rows
+                            target = adjustable[-1]
+                            before = self._native_float(target.get("realized_pnl"))
+                            target["realized_pnl"] = before + diff
+                            changes.append(
+                                f"row {target.get('id')} "
+                                f"{target.get('entry_client_order_id')}: "
+                                f"pnl {before:.6f} -> {target['realized_pnl']:.6f}"
+                            )
+                elif ep.get("own"):
+                    row = YAMLSignalStrategy._new_episode_row(self, ep, result)
+                    rows.append(row)
+                    ep_rows = [row]
+                    changes.append(
+                        f"new row {row.get('id')} for episode {ep.get('index')}: "
+                        f"pnl {result:.6f}"
+                    )
+                for row in ep_rows:
+                    assigned.add(id(row))
+                    if ep.get("intervened"):
+                        row["intervened"] = True
+                    if not ep.get("incomplete") and row.get("status") != "CLOSED":
+                        row["status"] = "CLOSED"
+                        row["exit_reason"] = row.get("exit_reason") or (
+                            self.__dict__.get("_pending_native_exit_reason")
+                            or "intervened"
+                        )
+                        row["exit_source"] = row.get("exit_source") or "episode_ledger"
+                        if not ep.get("intervened"):
+                            changes.append(
+                                f"row {row.get('id')} marked CLOSED flat"
+                            )
+                if ep.get("incomplete") or not ep_rows:
+                    continue
+                complete_rows.extend(ep_rows)
+                entry_total = math.fsum(
+                    self._native_float(r.get("entry_quantity")) for r in ep_rows
+                )
+                exit_total = math.fsum(
+                    self._native_float(r.get("exit_fill_quantity")) for r in ep_rows
+                )
+                _, exit_notional, _, exit_fee = (
+                    YAMLSignalStrategy._episode_side_sums(ep)
+                )
+                exit_qty = max(self._native_float(ep.get("exit_qty")), 1e-12)
+                exit_vwap = exit_notional / exit_qty
+                missing_exit_fields = abs(entry_total - exit_total) > 1e-9 or any(
+                    self._native_float(r.get("exit_price")) <= 0.0
+                    or self._native_float(r.get("exit_fill_price")) <= 0.0
+                    for r in ep_rows
+                )
+                if missing_exit_fields:
+                    last = ep_rows[-1]
+                    deficit = entry_total - exit_total
+                    if abs(deficit) > 1e-9:
+                        last["exit_fill_quantity"] = max(
+                            self._native_float(last.get("exit_fill_quantity")) + deficit,
+                            0.0,
+                        )
+                    if self._native_float(last.get("exit_price")) <= 0.0:
+                        last["exit_price"] = exit_vwap
+                    if self._native_float(last.get("exit_fill_price")) <= 0.0:
+                        last["exit_fill_price"] = exit_vwap
+                    if not last.get("exit_fee"):
+                        others_fee = math.fsum(
+                            self._native_float(r.get("exit_fee")) for r in ep_rows[:-1]
+                        )
+                        last["exit_fee"] = max(exit_fee - others_fee, 0.0)
+                    if not last.get("exit_time") and ep.get("closed_ts"):
+                        last["exit_time"] = ep.get("closed_ts")
+                    entry_side = str(ep.get("entry_side") or "")
+                    last.setdefault(
+                        "exit_side",
+                        "SELL" if entry_side == "BUY" else "BUY",
+                    )
+                    if not ep.get("intervened"):
+                        changes.append(
+                            f"row {last.get('id')}: exit quantity "
+                            f"{exit_total:.6f} -> {entry_total:.6f}"
+                        )
+            complete_total = math.fsum(
+                self._native_float(r.get("realized_pnl")) for r in complete_rows
+            )
+            episode_total = math.fsum(
+                self._native_float(ep.get("result"))
+                for ep in episodes if not ep.get("incomplete")
+            )
+            if complete_rows and abs(complete_total - episode_total) > 1e-4:
+                target = complete_rows[-1]
+                before = self._native_float(target.get("realized_pnl"))
+                target["realized_pnl"] = before + (episode_total - complete_total)
+                changes.append(
+                    f"session ledger {complete_total:.6f} -> booked cash "
+                    f"{episode_total:.6f}"
+                )
+            closed_rows = [r for r in rows if r.get("status") == "CLOSED"]
+            incomplete = ledger.get("incomplete_reason")
+            previous_incomplete = self.__dict__.get("_native_result_incomplete_reason")
+            self.__dict__["_native_result_incomplete_reason"] = incomplete
+            if incomplete:
                 if not self.__dict__.get("_ledger_check_incomplete_warned", False):
                     self.__dict__["_ledger_check_incomplete_warned"] = True
                     logger.warning(
-                        "[native] ledger check left the booked result unchanged "
-                        "and marked it incomplete: %s",
-                        reason,
+                        "[native] ledger check left the booked result incomplete: %s",
+                        incomplete,
                     )
-                return
-            fills = known.get("fills") or []
-            if not fills:
-                return
-            if all(r.get("status") == "CLOSED" for r in rows) and abs(
-                math.fsum(
-                    self._native_float(r.get("realized_pnl")) for r in rows
-                ) - self._native_float(known.get("cache"))
-            ) <= 1e-3:
-                referenced = {
-                    _order_cid_text(r.get("exit_client_order_id")) for r in rows
-                }
-                referenced.discard(None)
-                unassigned_own_exit = any(
-                    (not f.get("is_entry")) and not f.get("partial_foreign")
-                    and _order_cid_text(f.get("cid")) not in referenced
-                    for f in fills
+            elif previous_incomplete:
+                self.__dict__["_ledger_check_incomplete_warned"] = False
+                logger.info(
+                    "[native] result complete again: the venue trades explain it",
                 )
-                deficit = any(
-                    self._native_float(r.get("entry_quantity"))
-                    - self._native_float(r.get("exit_fill_quantity")) > 1e-9
-                    for r in rows
-                )
-                if not (deficit and unassigned_own_exit):
-                    YAMLSignalStrategy._native_equity_follows_rows(self, position)
-                    return
-            grouped = YAMLSignalStrategy._native_group_booked_fills(fills)
-            entry_cids = {
-                cid for cid, g in grouped.items() if g.get("is_entry")
-            }
-            exit_cids = {
-                cid for cid, g in grouped.items() if not g.get("is_entry")
-            }
-            old_pnl = {
-                id(row): self._native_float(row.get("realized_pnl"))
-                for row in rows
-            }
-            old_equity = self._native_float(
-                getattr(self, "_native_current_equity", 0.0)
-            )
-            changes: list[str] = []
-
-            def _note(message: str) -> None:
-                changes.append(message)
-
-            # 1. Rows whose exit order is known must carry the booked exit qty.
-            rows_by_exit: dict[str, list[dict]] = {}
-            for row in rows:
-                ecid = _order_cid_text(row.get("exit_client_order_id"))
-                if ecid:
-                    rows_by_exit.setdefault(ecid, []).append(row)
-            for ecid, erows in rows_by_exit.items():
-                group = grouped.get(ecid)
-                if group is None or ecid in entry_cids:
-                    continue
-                existing = sum(
-                    self._native_float(r.get("exit_fill_quantity"))
-                    for r in erows
-                )
-                if abs(existing - group["qty"]) <= 1e-9:
-                    continue
-                target = erows[-1]
-                delta_qty = group["qty"] - existing
-                target["exit_fill_quantity"] = max(
-                    self._native_float(target.get("exit_fill_quantity"))
-                    + delta_qty,
-                    0.0,
-                )
-                if group["qty"] > 0.0:
-                    target["exit_fill_price"] = group["notional"] / group["qty"]
-                    target["exit_price"] = target["exit_fill_price"]
-                if len(erows) == 1:
-                    target["exit_fee"] = group["fee"]
-                target["exit_fill_time"] = group["ts_last"]
-                target["exit_order_id"] = group["order_id"]
-                _note(
-                    f"row {target.get('id')} {ecid}: exit quantity "
-                    f"{existing:.6f} -> booked {group['qty']:.6f}",
-                )
-
-            # 2. Assign still-unassigned booked exits to rows without their exit
-            #    (an open corrective row or a closed row with exit qty missing).
-            used_by_exit: dict[str, float] = {}
-            for row in rows:
-                ecid = _order_cid_text(row.get("exit_client_order_id"))
-                if ecid:
-                    used_by_exit[ecid] = used_by_exit.get(ecid, 0.0) + (
-                        self._native_float(row.get("exit_fill_quantity"))
-                    )
-            pools: list[dict] = []
-            for cid in sorted(
-                exit_cids,
-                key=lambda c: (
-                    grouped[c]["ts_first"], grouped[c].get("order_id") or "",
-                ),
-            ):
-                group = grouped[cid]
-                remaining = group["qty"] - used_by_exit.get(cid, 0.0)
-                if remaining <= 1e-9:
-                    continue
-                skip = max(used_by_exit.get(cid, 0.0), 0.0)
-                queue: list[dict] = []
-                for fill in sorted(
-                    group["fills"], key=lambda f: (f.get("ts") or 0, f.get("trade_id") or ""),
-                ):
-                    item = dict(fill)
-                    if skip >= item["qty"] - 1e-12:
-                        skip -= item["qty"]
-                        continue
-                    if skip > 0.0:
-                        item["qty"] -= skip
-                        skip = 0.0
-                    queue.append(item)
-                if queue:
-                    pools.append({
-                        "cid": cid,
-                        "order_id": group.get("order_id"),
-                        "tags": group.get("tags") or set(),
-                        "remaining": remaining,
-                        "fills": queue,
-                    })
-            deficit_rows = []
-            for row in rows:
-                eq = self._native_float(row.get("entry_quantity"))
-                xq = self._native_float(row.get("exit_fill_quantity"))
-                if row.get("status") != "CLOSED" or xq + 1e-9 < eq:
-                    if eq > 0.0:
-                        deficit_rows.append(row)
-            deficit_rows.sort(
-                key=lambda r: self._native_float(r.get("entry_time")),
-            )
-            for row in deficit_rows:
-                eq = self._native_float(row.get("entry_quantity"))
-                xq = self._native_float(row.get("exit_fill_quantity"))
-                deficit = eq - xq
-                if deficit <= 1e-9:
-                    if row.get("status") != "CLOSED":
-                        row["status"] = "CLOSED"
-                        _note(f"row {row.get('id')} marked CLOSED flat")
-                    continue
-                entry_side = _order_side_text(row.get("entry_side"))
-                want_side = (
-                    "BUY" if entry_side == "SELL"
-                    else ("SELL" if entry_side == "BUY" else None)
-                )
-                for pool in pools:
-                    if deficit <= 1e-9:
-                        break
-                    if pool["remaining"] <= 1e-9 or not pool["fills"]:
-                        continue
-                    take = min(deficit, pool["remaining"])
-                    first_side = _order_side_text(pool["fills"][0].get("side"))
-                    if want_side and first_side and first_side != want_side:
-                        continue
-                    taken: list[dict] = []
-                    left = take
-                    while left > 1e-9 and pool["fills"]:
-                        item = pool["fills"][0]
-                        if item["qty"] <= left + 1e-12:
-                            taken.append(dict(item))
-                            left -= item["qty"]
-                            pool["remaining"] -= item["qty"]
-                            pool["fills"].pop(0)
-                        else:
-                            part = dict(item)
-                            part["qty"] = left
-                            taken.append(part)
-                            pool["fills"][0] = dict(
-                                item, qty=item["qty"] - left,
-                            )
-                            pool["remaining"] -= left
-                            left = 0.0
-                    if not taken:
-                        continue
-                    add_qty = math.fsum(f["qty"] for f in taken)
-                    add_notional = math.fsum(
-                        f["qty"] * f["price"] for f in taken
-                    )
-                    add_fee = math.fsum(f["commission"] for f in taken)
-                    prev_qty = xq
-                    prev_notional = (
-                        self._native_float(row.get("exit_fill_price")) * prev_qty
-                    )
-                    new_qty = prev_qty + add_qty
-                    row["exit_fill_quantity"] = new_qty
-                    if new_qty > 0.0:
-                        row["exit_fill_price"] = (
-                            (prev_notional + add_notional) / new_qty
-                        )
-                        row["exit_price"] = row["exit_fill_price"]
-                    row["exit_fee"] = (
-                        self._native_float(row.get("exit_fee")) + add_fee
-                    )
-                    if not row.get("exit_client_order_id"):
-                        row["exit_client_order_id"] = pool["cid"]
-                    if not row.get("exit_order_id"):
-                        row["exit_order_id"] = pool.get("order_id")
-                    row["exit_fill_time"] = max(
-                        int(row.get("exit_fill_time") or 0),
-                        max(int(f.get("ts") or 0) for f in taken),
-                    )
-                    row["exit_time"] = row.get("exit_time") or row.get(
-                        "exit_fill_time",
-                    )
-                    if not row.get("exit_side"):
-                        row["exit_side"] = taken[-1].get("side")
-                    if not row.get("exit_reason"):
-                        tags = set(pool.get("tags") or ())
-                        if "RTB-LEG:stop_loss" in tags:
-                            reason = "stop_loss"
-                        elif "RTB-LEG:take_profit_1" in tags:
-                            reason = "take_profit_1"
-                        elif "RTB-LEG:take_profit_2" in tags:
-                            reason = "take_profit_2"
-                        else:
-                            reason = "reconcile_stale_fill"
-                        row["exit_reason"] = reason
-                    if new_qty + 1e-9 >= eq:
-                        row["status"] = "CLOSED"
-                        row["exit_source"] = (
-                            row.get("exit_source") or "ledger_close_reconcile"
-                        )
-                    _note(
-                        f"row {row.get('id')} {row.get('entry_client_order_id')}: "
-                        f"missing exit {deficit:.6f} booked from {pool['cid']}",
-                    )
-                    xq = new_qty
-                    deficit = eq - xq
-
-            # 3. Sum of rows per entry order must equal its booked entry qty.
-            rows_by_entry: dict[str, list[dict]] = {}
-            for row in rows:
-                ecid = _order_cid_text(row.get("entry_client_order_id"))
-                if ecid:
-                    rows_by_entry.setdefault(ecid, []).append(row)
-            for ecid, erows in rows_by_entry.items():
-                group = grouped.get(ecid)
-                if group is None or ecid not in entry_cids:
-                    continue
-                total_entry = sum(
-                    self._native_float(r.get("entry_quantity"))
-                    for r in erows
-                )
-                diff_qty = group["qty"] - total_entry
-                if abs(diff_qty) <= 1e-9:
-                    continue
-                target = erows[-1]
-                target["entry_quantity"] = max(
-                    self._native_float(target.get("entry_quantity")) + diff_qty,
-                    0.0,
-                )
-                _note(
-                    f"entry {ecid}: row entry quantity {total_entry:.6f} -> "
-                    f"booked {group['qty']:.6f}",
-                )
-
-            # 4. Each closed row's PnL must equal the booked trades of its orders.
-            for row in rows:
-                if row.get("status") != "CLOSED":
-                    continue
-                expected = YAMLSignalStrategy._native_row_expected_pnl(self, row)
-                if expected is None:
-                    continue
-                realized = self._native_float(row.get("realized_pnl"))
-                if abs(expected - realized) > 1e-4:
-                    row["realized_pnl"] = expected
-                    _note(
-                        f"row {row.get('id')} "
-                        f"{row.get('entry_client_order_id')}: pnl "
-                        f"{realized:.6f} -> booked {expected:.6f}",
-                    )
-
-            # 5. Session ledger total must equal the booked cash flow.
-            booked_cash = math.fsum(
-                (1.0 if f.get("side") == "SELL" else -1.0)
-                * f["qty"] * f["price"] - f["commission"]
-                for f in fills
-            )
-            closed_rows = [r for r in rows if r.get("status") == "CLOSED"]
-            ledger_total = math.fsum(
-                self._native_float(r.get("realized_pnl")) for r in closed_rows
-            )
-            diff_total = booked_cash - ledger_total
-            if closed_rows and abs(diff_total) > 1e-4:
-                target = closed_rows[-1]
-                before = self._native_float(target.get("realized_pnl"))
-                target["realized_pnl"] = before + diff_total
-                _note(
-                    f"session ledger {ledger_total:.6f} -> booked cash "
-                    f"{booked_cash:.6f}",
-                )
-
-            new_pnl = math.fsum(
-                self._native_float(row.get("realized_pnl")) for row in rows
-            )
-            old_total = math.fsum(old_pnl.values())
-            delta_equity = new_pnl - old_total
             if changes:
                 _log_ledger = logger.info if force else logger.critical
                 _log_ledger(
                     "[native] ledger at position close differs from booked "
-                    "trades (%d row(s)): %s; equity %.6f -> %.6f",
+                    "trades (%d row(s)): %s",
                     len(changes), "; ".join(changes),
-                    old_equity,
-                    max(0.0, old_equity + delta_equity),
                 )
-            if abs(delta_equity) > 1e-9:
-                self._native_current_equity = max(
-                    0.0, old_equity + delta_equity,
-                )
-                self._native_peak_equity = max(
-                    self._native_peak_equity, self._native_current_equity,
-                )
-                self._native_mtm_peak_equity = max(
-                    self._native_mtm_peak_equity,
-                    self._native_current_equity,
-                )
-                drawdown_pct = 0.0
-                if self._native_peak_equity > 0.0:
-                    drawdown_pct = (
-                        (self._native_current_equity
-                         - self._native_peak_equity)
-                        / self._native_peak_equity
-                    ) * 100.0
-                self._native_ledger.record_equity({
-                    "timestamp": (position or {}).get("ts_event"),
-                    "equity": self._native_current_equity,
-                    "peak": self._native_peak_equity,
-                    "drawdown_pct": drawdown_pct,
-                })
-                self._maybe_trip_gate_on_daily_loss()
-            YAMLSignalStrategy._native_equity_follows_rows(self, position)
+            if incomplete:
+                start = self.__dict__.get("_native_session_start_equity")
+                if start is not None and worst_adjustment < 0.0:
+                    target = max(0.0, float(start) + math.fsum(
+                        self._native_float(r.get("realized_pnl")) for r in closed_rows
+                    ) + worst_adjustment)
+                    if target < self._native_current_equity:
+                        self._native_current_equity = target
+                        self._maybe_trip_gate_on_daily_loss()
+            else:
+                YAMLSignalStrategy._native_equity_follows_rows(self, position, force=force)
             owner = self.__dict__.get("_intrabar_protection_owner")
             if owner is not None:
                 crow = getattr(owner, "corrective_row", None)
-                if (
-                    isinstance(crow, dict)
-                    and crow.get("status") == "CLOSED"
-                ):
+                if isinstance(crow, dict) and crow.get("status") == "CLOSED":
                     owner.corrective_row = None
                     owner.corrective_close_ids.clear()
                     owner.corrective_retry_at_ms = None
@@ -13375,6 +13654,7 @@ class YAMLSignalStrategy(Strategy):
             "event_type": event_type,
             "ts_event": _ts_event,
             "client_order_id": self._event_value(event, "client_order_id"),
+            "trade_id": self._event_value(event, "trade_id"),
             "order_id": self._event_value(event, "order_id", "venue_order_id"),
             "position_id": self._event_value(event, "position_id"),
             "order_side": self._event_value(event, "order_side", "side"),

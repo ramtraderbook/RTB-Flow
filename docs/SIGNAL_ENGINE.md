@@ -786,6 +786,46 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   step still adapts within the window.
 
 
+## T22 — one rule for orders that are not of the bot (S24, S20)
+
+- **Episodes from flat to flat.** `backend_nautilus/live/episode_ledger.py`
+  builds the account's episodes from the venue trades the session knows: own
+  fills and foreign fills (user stream, cache external orders, or the trades
+  read by the mass status), merged once by trade id with their real commission
+  and currency. An episode in which the bot traded is adopted. If a foreign
+  order took part in it (manual close, add, partial, reverse, operator
+  flatten), the episode is `intervened` and its result is the result of ALL
+  the venue trades of that episode, with their real commissions; the row says
+  `intervened`. A stretch with only foreign trades is a position opened by
+  hand while the bot is flat: not adopted, not protected, not counted; it
+  blocks entries while it exists, logs one warning, appears in the snapshot
+  (`episode_state.foreign_position`) and disappears without a restart.
+- **Intervened position (X2).** While an intervened episode is open the bot
+  enters nothing, protects the whole venue open quantity with a stop on its
+  real side (a manual reverse changes the side; the old brackets are
+  cancelled), closes by its own rules with an explicit reduce-only close on
+  the venue net, and settles the strategy flat one second after the venue is
+  flat with no live market close, cancelling its leftover orders (no stop
+  loop). An entry already in flight when a manual order arrives first is
+  allowed to fill and ends protected for the whole venue quantity.
+- **Incomplete result (X3).** A commission in another currency is converted
+  with a price the session knows; without one the worse of the imputed and
+  known value is taken, so equity is never better than the truth. A real
+  commission of zero on a venue trade id is not imputed; a synthetic fill
+  without a real trade id is imputed at the instrument rate (no constant).
+  Missing venue trades, an unbalanced episode or a commission that could not
+  be converted mark the result `incomplete`: the daily-loss gate counts the
+  worst known value, and the mark clears when the venue trades explain the
+  result (mass status reads user trades for an incomplete episode and the
+  ledger is reconciled on the same loop).
+- **Shutdown and next start.** The snapshot carries `pending_exit` and
+  `result_incomplete_reason` next to `episode_state`; the saved state carries
+  the reason and the unconfirmed-exit marker. `_read_crash_recovery_state`
+  reads them, and paper/testnet/mainnet reconciliation logs the prior
+  unconfirmed close / incomplete result and marks the new session result
+  incomplete (mainnet/testnet still refuse to arm on a persisted position).
+
+
 ## T19 — time stop at the cadence of the strategy (S22)
 
 - `max_hold_seconds` for an `interval` strategy is evaluated at every evaluation

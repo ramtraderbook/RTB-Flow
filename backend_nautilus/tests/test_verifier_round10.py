@@ -100,7 +100,7 @@ def test_second_target_is_placed_when_data_are_always_late(tmp_path, direction, 
 
 @DIRS
 @pytest.mark.parametrize("case", ["closes", "reduces", "adds"])
-def test_an_order_from_outside_never_moves_the_ledger(tmp_path, direction, case):  # S20
+def test_an_intervened_episode_result_is_the_venue_result(tmp_path, direction, case):  # S24
     s, v = R8._open(tmp_path, direction, 16_500)
     buy, sell = ("BUY", "SELL") if v.sign > 0 else ("SELL", "BUY")
     v.px = 50_000.0 + v.sign * 40.0
@@ -112,6 +112,7 @@ def test_an_order_from_outside_never_moves_the_ledger(tmp_path, direction, case)
     assert v.pos == 0 and s._current_position is None
     assert _booked(s) == pytest.approx(_cash(v), abs=.01)
     assert s._native_current_equity == pytest.approx(100_000.0 + _cash(v), abs=.01)
+    assert any(r.get("intervened") for r in s.native_trade_history)
     # The next position of the bot is still checked and booked on its own.
     for x in s._strategies.values():
         x.cooldown_seconds = 0
@@ -134,7 +135,10 @@ def test_imputed_fees_stay_in_the_ledger(tmp_path):  # S20
 
     def without_fee(m, dt=1):
         if m["e"] == "ORDER_TRADE_UPDATE" and m["o"].get("N"):
-            m["o"]["n"] = "0"
+            # missing commission: no amount and no asset (a real zero in a
+            # currency is not imputed; S24/X3)
+            m["o"]["n"] = None
+            m["o"]["N"] = None
         send(m, dt)
     v.ws = without_fee
     D.enter(s, v)

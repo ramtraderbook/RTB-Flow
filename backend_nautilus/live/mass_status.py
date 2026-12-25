@@ -468,6 +468,9 @@ class PeriodicMassStatusReconciler:
         self._last_ts_ms: Optional[float] = None
         self._last_read_ts_ms: Optional[float] = None
         self._last_now_ms: float = 0.0
+        self._session_first_activity_ms: Optional[float] = None
+        self._hand_order_cids: dict[str, str] = {}
+        self._hand_position_explained = False
         self._last_result: Optional[str] = None
         self._count = 0
         self._repaired_count = 0
@@ -543,6 +546,8 @@ class PeriodicMassStatusReconciler:
         when = ts_ms if ts_ms is not None else self._exchange_now_ms()
         if when > 0:
             self._order_activity_ms[cid_text] = float(when)
+            if self._session_first_activity_ms is None:
+                self._session_first_activity_ms = float(when)
 
     _REFUSAL_EVENTS = (
         "OrderDenied", "OrderRejected", "OrderCancelRejected", "OrderModifyRejected",
@@ -648,6 +653,8 @@ class PeriodicMassStatusReconciler:
         if not math.isfinite(now) or now <= 0.0 or self._in_flight:
             return
         self._last_now_ms = max(self._last_now_ms, now)
+        if self._session_first_activity_ms is None:
+            self._session_first_activity_ms = now
         fast_due = self._fast_confirmation_due
         requested = self._read_requested
         if fast_due:
@@ -1058,6 +1065,7 @@ class PeriodicMassStatusReconciler:
             return None, "fills_incomplete"
         if total > needed + 1e-9:
             return None, "fills_excess"
+        self._record_venue_trades(list(by_id.values()))
         return fills, "ok"
 
     def _synthetic_missing_report(
@@ -1222,6 +1230,152 @@ class PeriodicMassStatusReconciler:
             except Exception:
                 pass
 
+    def _record_venue_trades(self, trades: Any) -> None:
+        """Forward real venue trades to the session's episode ledger (S24)."""
+        record = getattr(self._strategy, "record_live_venue_trades", None)
+        if callable(record) and isinstance(trades, (list, tuple)) and trades:
+            try:
+                record(list(trades))
+            except Exception:
+                pass
+
+
+    async def _order_cid_at_venue(self, order_id: int, now_ms: float) -> Optional[str]:
+        """Client order id of a venue order, or None when the venue does not know it."""
+        key = str(order_id)
+        if key in self._hand_order_cids:
+            return self._hand_order_cids[key]
+        account = _futures_account(self._client)
+        symbol = self._instrument_id.symbol.value
+        if account is not None:
+            query = getattr(account, "query_order", None)
+            if callable(query):
+                try:
+                    report = await query(symbol=symbol, order_id=order_id)
+                    cid = getattr(report, "clientOrderId", None)
+                    if cid is None:
+                        cid = getattr(report, "client_order_id", None)
+                    if cid is not None:
+                        text = str(getattr(cid, "value", cid))
+                        if text:
+                            self._hand_order_cids[key] = text
+                            return text
+                    return None
+                except Exception:
+                    pass
+        try:
+            from nautilus_trader.execution.messages import GenerateOrderStatusReport
+            from nautilus_trader.model.identifiers import VenueOrderId, UUID4 as _NsUUID4
+            command = GenerateOrderStatusReport(
+                instrument_id=self._instrument_id,
+                client_order_id=None,
+                venue_order_id=VenueOrderId(str(order_id)),
+                command_id=_NsUUID4(),
+                ts_init=int(now_ms * 1_000_000),
+            )
+        except Exception:
+            return None
+        with _record_query_failures(self._client):
+            try:
+                report = await self._client.generate_order_status_report(command)
+            except Exception:
+                return None
+        if report is None:
+            return None
+        cid = getattr(report, "client_order_id", None)
+        if cid is None:
+            return None
+        text = str(getattr(cid, "value", cid))
+        if not text or text == "None":
+            return None
+        self._hand_order_cids[key] = text
+        return text
+
+    async def _foreign_hand_trades(
+        self, pos_diff: float, trades: list[Any], maps: dict[str, Any],
+        now_ms: float,
+    ) -> Optional[tuple[float, list[dict[str, Any]]]]:
+        """The difference is a hand position the venue knows by its own orders.
+
+        Only when the session cache is flat: every proving unknown trade must
+        belong to a venue order with a client order id that is not a session
+        order. An unknown trade with no venue order (a lost session fill) is
+        left to the normal repair.
+        """
+        cache_net = self._cache_net()
+        if cache_net is None or abs(cache_net) > 1e-9:
+            return None
+        vid_to_cid = maps.get("vid_to_cid") or {}
+        session_cids = {str(v) for v in vid_to_cid.values() if v}
+        want_buy = pos_diff > 0
+        left = abs(float(pos_diff))
+        selected: list[tuple[Any, float]] = []
+        for trade in sorted(
+            trades,
+            key=lambda t: (
+                int(getattr(t, "time", 0) or 0),
+                int(getattr(t, "id", 0) or 0),
+            ),
+        ):
+            oid = str(getattr(trade, "orderId", None))
+            if oid in vid_to_cid:
+                continue
+            if bool(getattr(trade, "buyer", False)) != want_buy:
+                continue
+            try:
+                qty = float(trade.qty)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0.0:
+                continue
+            take = min(left, qty)
+            selected.append((trade, take))
+            left -= take
+            if left <= 1e-9:
+                break
+        if not selected or left > 1e-9:
+            return None
+        records: list[dict[str, Any]] = []
+        for trade, take in selected:
+            try:
+                order_id = int(getattr(trade, "orderId", 0) or 0)
+                qty = float(getattr(trade, "qty", 0.0) or 0.0)
+                px = float(getattr(trade, "price", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return None
+            cid = await self._order_cid_at_venue(order_id, now_ms)
+            if not cid or cid in session_cids:
+                return None
+            if qty <= 0.0 or px <= 0.0:
+                return None
+            comm = getattr(trade, "commission", 0.0)
+            ccy = getattr(trade, "commissionAsset", None)
+            ts = int(getattr(trade, "time", 0) or 0)
+            if 0 < ts < 10 ** 14:
+                ts *= 1_000_000
+            buyer = bool(getattr(trade, "buyer", False))
+            records.append({
+                "trade_id": str(getattr(trade, "id", "") or ""),
+                "order_id": str(order_id),
+                "cid": cid,
+                "qty": take if take < qty - 1e-12 else qty,
+                "price": px,
+                "side": "BUY" if buyer else "SELL",
+                "commission": float(comm or 0.0),
+                "commission_currency": str(ccy).upper() if ccy else None,
+                "ts": ts,
+                "own": False,
+                "synthetic": False,
+            })
+        return float(pos_diff), records
+
+    def _record_foreign_hand(self, pos_diff: float, records: list[dict[str, Any]]) -> None:
+        record = getattr(self._strategy, "record_live_foreign_hand", None)
+        if callable(record):
+            try:
+                record(pos_diff, records)
+            except Exception:
+                pass
     def _unbooked_trade_price(
         self, pos_diff: float, trades: list[Any],
     ) -> Optional[Decimal]:
@@ -1514,6 +1668,7 @@ class PeriodicMassStatusReconciler:
                     if from_id is None and len(raw) > limit:
                         # Non-conforming server returned more than one page in
                         # one complete answer.
+                        self._record_venue_trades(trades)
                         return trades
                     return None  # truncated / no paging progress
                 if has_after_chunk:
@@ -1526,6 +1681,7 @@ class PeriodicMassStatusReconciler:
             chunk_start = chunk_end + 1.0
         if chunk_start <= end_ms and queries_used >= MAX_USER_TRADES_PAGES:
             return None
+        self._record_venue_trades(trades)
         return trades
 
     def _order_maps(self) -> Optional[dict[str, Any]]:
@@ -1657,6 +1813,12 @@ class PeriodicMassStatusReconciler:
                 continue
             anchors.append(anchor)
         anchors.sort(key=lambda a: float(a.get("ms", 0.0)), reverse=True)
+        if not anchors and self._session_first_activity_ms is not None:
+            # No clean read ever anchored the session (a foreign position was
+            # there from the start): prove over the session's own window.
+            anchors = [{
+                "ms": max(0.0, float(self._session_first_activity_ms) - 1000.0),
+            }]
         return anchors
 
     async def _fetch_proof_trades(
@@ -1664,7 +1826,12 @@ class PeriodicMassStatusReconciler:
     ) -> Optional[list[Any]]:
         anchors = self._proof_anchors()
         if not anchors:
-            return None
+            # No clean read ever anchored the session (a foreign position was
+            # there from the first read): prove over the session's own window.
+            first = self._session_first_activity_ms
+            if first is None:
+                first = float(now_ms) - float(PROOF_ANCHOR_HISTORY_MS)
+            anchors = [{"ms": max(0.0, float(first) - 1000.0)}]
         oldest = min(anchors, key=lambda a: float(a.get("ms", 0.0))) if anchors else None
         tried: set[int] = set()
         for anchor in (oldest, anchors[0]):
@@ -1812,6 +1979,14 @@ class PeriodicMassStatusReconciler:
                     position_unproved = True
                     ok = False
                 else:
+                    hand = await self._foreign_hand_trades(
+                        remaining, trades, maps, now_ms,
+                    )
+                    if hand is not None:
+                        hand_diff, records = hand
+                        self._record_foreign_hand(hand_diff, records)
+                        self._hand_position_explained = True
+                        return False
                     proven_price = self._unbooked_trade_price(remaining, trades)
                     if not await self._resolve_position_diff(
                         remaining, snapshot, now_ms,
@@ -1904,7 +2079,38 @@ class PeriodicMassStatusReconciler:
                     self._requested_detection_cutoff_ms = None
                     self._fast_confirmation_available = False
                     self._fast_confirmation_due = False
+                    clear_foreign = getattr(self._strategy, "clear_live_foreign_position", None)
+                    if callable(clear_foreign):
+                        try:
+                            clear_foreign()
+                        except Exception:
+                            pass
                     result = "unchanged"
+                    # S24/X3: an incomplete result (a commission or fill the
+                    # venue knows) clears when the venue trades explain it.
+                    try:
+                        sync = getattr(self._strategy, "_sync_live_episode_state", None)
+                        episode_state = sync() if callable(sync) else None
+                        status = getattr(self._strategy, "live_episode_status", None)
+                        status = status() if callable(status) else None
+                        incomplete = bool(
+                            (isinstance(episode_state, dict) and episode_state.get("incomplete_reason"))
+                            or (isinstance(status, dict) and (status.get("incomplete") or status.get("result_incomplete_reason")))
+                        )
+                        if incomplete:
+                            first = self._session_first_activity_ms
+                            if first is None:
+                                first = now_ms - PROOF_ANCHOR_HISTORY_MS
+                            anchor = {"ms": max(0.0, float(first) - 1000.0)}
+                            trades = await self._session_trades_since_anchor(
+                                float(now_ms), anchor,
+                            )
+                            if trades is None:
+                                trades = await self._fetch_proof_trades(now_ms)
+                            if trades is not None:
+                                self._record_venue_trades(trades)
+                    except Exception:
+                        pass
                     return
                 difference = context
                 self._differences += 1
@@ -1930,9 +2136,17 @@ class PeriodicMassStatusReconciler:
                         self._repair_not_before_ms = (
                             now_ms + REPAIR_RETRY_INTERVAL_S * 1000.0
                         )
+                        self._hand_position_explained = False
                         repaired = await self._repair(
                             difference, snapshot, now_ms,
                         )
+                        if not repaired and self._hand_position_explained:
+                            self._hand_position_explained = False
+                            self._pending_difference = None
+                            self._last_difference = None
+                            self._unproved_in_a_row = 0
+                            result = "unchanged"
+                            return
                         if repaired:
                             self._repairs += 1
                             self._unproved_in_a_row = 0

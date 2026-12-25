@@ -729,6 +729,73 @@ class IntrabarProtection:
             total += _f(raw)
         return total if math.isfinite(total) else None
 
+    def _episode_state_now(self) -> Optional[dict[str, Any]]:
+        cached = getattr(self, "_episode_state", None)
+        sync = getattr(self.s, "_sync_live_episode_state", None)
+        if callable(sync):
+            try:
+                fresh = sync()
+                if isinstance(fresh, dict):
+                    self._episode_state = fresh
+                    return fresh
+            except Exception:
+                pass
+        return cached if isinstance(cached, dict) else None
+
+    def _stop_direction(self) -> Optional[str]:
+        """Real side of the venue position when it disagrees with the belief."""
+        net = self._venue_net()
+        pos = getattr(self.s, "_current_position", None)
+        belief = getattr(pos, "direction", None)
+        if net is not None and abs(net) > 1e-9:
+            real = "LONG" if net > 0 else "SHORT"
+            if belief not in ("LONG", "SHORT") or belief != real:
+                return real
+            return belief
+        return belief
+
+    def _stop_trigger_for(self, direction: Optional[str]) -> Optional[float]:
+        pos = getattr(self.s, "_current_position", None)
+        belief = getattr(pos, "direction", None)
+        sl = getattr(pos, "current_sl", None)
+        if direction == belief and sl is not None:
+            return self._trigger_price(sl)
+        price = _f(self._safe_last_price_fallback())
+        entry = _f((getattr(self.s, "_native_open_trade", None) or {}).get("entry_price"))
+        distance = 0.0
+        for candidate in reversed(list(self.episode_stops.values())):
+            sl_rec = _f(candidate.get("sl"))
+            ep_rec = _f(candidate.get("entry"))
+            if sl_rec > 0 and ep_rec > 0:
+                distance = abs(ep_rec - sl_rec)
+                break
+        if distance <= 1e-9 and sl is not None and entry > 0:
+            distance = abs(entry - _f(sl))
+        if price <= 0:
+            return None
+        if distance <= 1e-9:
+            distance = price * 0.01
+        trigger = price + distance if direction == "SHORT" else price - distance
+        if trigger <= 0:
+            return None
+        try:
+            return self.s._stop_trigger_price(trigger)
+        except Exception:
+            return trigger
+
+    def _foreign_position_untouched(self) -> bool:
+        state = self._episode_state_now()
+        if not state:
+            return False
+        if state.get("intervened_active") or state.get("adopted_open"):
+            return False
+        foreign = state.get("foreign_open")
+        if not foreign:
+            return False
+        # A hand order known by its own identity (user stream / external) is
+        # not adopted. An unknown venue residue is left to the owner truth.
+        return bool(foreign.get("cids"))
+
     # ── T12: cached truth (position + open/unknown entries, never a flag) ──
     def _session_order(self, order: Any) -> bool:
         sid = str(getattr(self.s, "id", "") or "")
@@ -940,6 +1007,15 @@ class IntrabarProtection:
         return amt if self._row_direction(row) == direction else 0.0
 
     def _open_qty(self, trade: Optional[dict] = None) -> float:
+        net = self._venue_net()
+        if net is not None:
+            # S24: the open quantity is the whole venue position; a stale belief
+            # on a flat account must not keep sending stops.
+            qty = abs(net)
+            corr = self._active_corrective_outstanding(trade)
+            if corr > 0.0:
+                qty = max(qty - corr, 0.0)
+            return qty
         try:
             qty = float(self.s._intrabar_protection_open_qty(trade))
         except Exception:
@@ -1260,6 +1336,7 @@ class IntrabarProtection:
         self._last_service_now = now
         self._last_service_source = source
         self._capture_episode_stop()
+        self._episode_state_now()
         # Cancels and the flat-position sweep run even after the position closes.
         self._service_pending_cancels(now)
         # Late-entry corrective close (base position already flat or alongside
@@ -1272,6 +1349,18 @@ class IntrabarProtection:
         # quantity is protected/closed on this event.
         net = self._venue_net()
         if net is not None and abs(net) > 1e-9:
+            if self._foreign_position_untouched():
+                settle_foreign = getattr(
+                    self.s, "_settle_belief_to_foreign_position", None,
+                )
+                if callable(settle_foreign):
+                    try:
+                        settle_foreign(now)
+                    except Exception:
+                        pass
+                self.pending_protection = None
+                self._service_pending_cancels(now)
+                return
             if not self._truth_tracks_position(pos, trade, net):
                 if self._protect_untracked_truth(now, price):
                     return
@@ -1316,7 +1405,10 @@ class IntrabarProtection:
         sl = getattr(pos, "current_sl", None)
         if not sl:
             return
-        direction = getattr(pos, "direction", None)
+        direction = self._stop_direction() or getattr(pos, "direction", None)
+        trigger = self._stop_trigger_for(direction)
+        if trigger is None:
+            trigger = sl
         last_price = getattr(self.s, "_last_trade_price", None)
         if last_price is None:
             return
@@ -1340,10 +1432,10 @@ class IntrabarProtection:
         last_ts = int(getattr(self.s, "_last_trade_ts_ns", 0) or 0)
         if fill_ts and last_ts and last_ts < fill_ts:
             return
-        if not self._stop_passed(direction, sl, float(last_price)):
+        if not self._stop_passed(direction, trigger, float(last_price)):
             return
         self.pending_protection = None
-        self.schedule_stop_close(sl, last_ts or int(now * 1_000_000))
+        self.schedule_stop_close(trigger, last_ts or int(now * 1_000_000))
         # The first close of an episode is immediate; otherwise the scheduled
         # close waits for its exchange-time slot.
         if self._close_due(now):
@@ -2307,13 +2399,16 @@ class IntrabarProtection:
                 if intended > target_total:
                     target_total = intended
         qty = self.s._safe_native_quantity(float(target_total))
+        direction = self._stop_direction() or getattr(pos, "direction", None)
+        trigger = self._stop_trigger_for(direction)
+        if trigger is None:
+            trigger = self._trigger_price(sl)
         if qty is None:
             self.pending_protection = None
-            self.schedule_stop_close(sl, int(now * 1_000_000))
+            self.schedule_stop_close(trigger if trigger is not None else sl, int(now * 1_000_000))
             if self._close_due(now):
                 self._dispatch_scheduled_close(now, self._safe_last_price_fallback())
             return
-        trigger = self._trigger_price(sl)
         if trigger is None:
             return
         # Re-check stop passed from the fill onward before submitting.
@@ -2323,13 +2418,13 @@ class IntrabarProtection:
         last_ts = int(getattr(self.s, "_last_trade_ts_ns", 0) or 0)
         if not ignore_passed and last_price is not None and (
             not fill_ts or not last_ts or last_ts >= fill_ts
-        ) and self._stop_passed(getattr(pos, "direction", None), sl, float(last_price)):
+        ) and self._stop_passed(direction, trigger, float(last_price)):
             self.pending_protection = None
-            self.schedule_stop_close(sl, last_ts or int(now * 1_000_000))
+            self.schedule_stop_close(trigger, last_ts or int(now * 1_000_000))
             if self._close_due(now):
                 self._dispatch_scheduled_close(now, float(last_price))
             return
-        exit_side = OrderSide.SELL if getattr(pos, "direction", None) == "LONG" else OrderSide.BUY
+        exit_side = OrderSide.SELL if direction == "LONG" else OrderSide.BUY
         pending["stage"] = "stop_submitted"
         self.pending_protection = pending
         self.stop_retry_at_ms = None
@@ -2355,7 +2450,8 @@ class IntrabarProtection:
         if pos is None or trade is None:
             fill = _normalise_fill(fill)
             now = self._event_ms(fill.get("ts_event"), self._now_ms(None))
-            self._protect_untracked_truth(now, _f(fill.get("price")))
+            if not self._foreign_position_untouched():
+                self._protect_untracked_truth(now, _f(fill.get("price")))
             return
         fill = _normalise_fill(fill)
         fill_ts = int(fill.get("ts_event") or 0)
@@ -3516,6 +3612,9 @@ class IntrabarProtection:
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
         if pos is None or trade is None:
+            return
+        if self._stop_direction() and self._stop_direction() != getattr(pos, "direction", None):
+            # S24: reversed by hand; targets of the old side are not valid.
             return
         state = self.classification()
         if state["open_qty"] <= 1e-12:
@@ -5101,6 +5200,23 @@ class IntrabarProtection:
         state = self._safety_net_state()
         if state is None:
             return
+        ep_state = self._episode_state_now()
+        if isinstance(ep_state, dict):
+            if self._foreign_position_untouched():
+                # A position opened by hand while the bot is flat is not
+                # adopted: not protected, not closed, not counted.
+                self._safety_net_start_ms = None
+                self._safety_net_logged = False
+                return
+            if (
+                ep_state.get("intervened_active")
+                and abs(float(state.get("net") or 0.0)) > 1e-9
+            ):
+                # S24: on an intervened episode protection follows the venue's
+                # real side and quantity; it is not a safety-net fault.
+                self._safety_net_start_ms = None
+                self._safety_net_logged = False
+                return
         if not state["disagree"] or state["explaining"]:
             self._safety_net_start_ms = None
             self._safety_net_logged = False
@@ -5124,6 +5240,22 @@ class IntrabarProtection:
             return
         if now - float(self._safety_net_start_ms) < 1000.0 - 1e-9:
             return
+        if (
+            abs(float(state.get("net") or 0.0)) <= 1e-9
+            and getattr(self.s, "_current_position", None) is not None
+            and not self._has_live_market_close()
+        ):
+            # S24: flat for a second with no close at work; the pending exit
+            # can never fill. The strategy is flat with no order alive.
+            settle = getattr(self.s, "_settle_flat_belief_from_venue", None)
+            if callable(settle):
+                try:
+                    if settle(now, drop_pending_exit=True):
+                        self._safety_net_start_ms = None
+                        self._safety_net_logged = False
+                        return
+                except Exception:
+                    pass
         if not self._safety_net_logged:
             self._safety_net_logged = True
             self.safety_net_count += 1
