@@ -437,33 +437,53 @@ evaluation:
   rejection, denied) does not change an order or the position, so it neither
   discards a read nor extends the in-flight settle; strategy retry storms over
   a lost report no longer starve detection. A discarded read (failure or
-  material activity) is retried after 1 s (continuous worst case 660/min,
-  27.5 % of Binance's 2,400/min). Liveness bound: when each query round trip
-  completes within T seconds, a scheduled read completes and counts within one
-  exposure cadence plus T (10 s + T; T <= 3 s with REST at 1 to 3 s = 13 s)
-  even while the venue refuses every strategy retry. Only a difference (a live
-  session order missing at the venue or a net position difference) shown by
-  two counted reads in a row and not explained by an order in flight is
-  repaired, and only that order or position: each missing order is resolved
-  from its own single-order report and its own trades (each trade once, no
-  inferred fills, and a trade total exceeding the report's filled quantity is
-  refused) through the engine's public per-report reconciliation; a position
-  difference is repaired only when the venue's unbooked trades add up to it
-  and no material activity happened during the repair, and after any order
-  repair the snapshot is treated as older than the repair so a new read
-  decides; the remaining difference is applied in the venue's direction on the
-  existing position id without inventing a second one. Repair reconciliation
-  shares one lock with the adapter's fallback mass status and never blocks the
-  event loop. One WARNING per repair; `mass_status_reconciliation` keeps the
-  previous fields and adds `reads`, `discarded_reads`, `discarded_by_reason`,
+  material activity) is retried after 1 s. Liveness bound: when each query
+  round trip completes within T seconds, a scheduled read completes and counts
+  within one exposure cadence plus T (10 s + T; T <= 3 s with REST at 1 to 3 s
+  = 13 s) even while the venue refuses every strategy retry.
+  Request budget: one read is 11 weight. A reconnect asks for an immediate
+  detection read and allows at most one fast confirmation (next read may start
+  immediately); every other read start is gated at least 1 s after the previous
+  read start, including several reconnects in a row, so worst-case reads are
+  120/min = 1320 weight/min (660/min without reconnects). A session-start
+  position query (5 weight, once per session) records the venue position
+  already present at start. A confirmed position difference may query user
+  trades: 5 weight per page, at most 3 pages of 500 trades = 15 weight per
+  repair attempt; at the worst repair cadence that is 60 * 15 = 900/min, so
+  reads + position-repair trades are at most 1320 + 900 = 2220 weight/min
+  below Binance's 2,400/min (missing-order resolution also queries user trades
+  at 5 weight per missing order, only after a confirmed missing-order
+  difference). Only a difference (a live session order missing at the venue or
+  a net position difference) shown by two counted reads in a row and not
+  explained by an order in flight is repaired, and only that order or position:
+  each missing order is resolved from its own single-order report and its own
+  trades (each trade once, no inferred fills, and a trade total exceeding the
+  report's filled quantity is refused) through the engine's public per-report
+  reconciliation; a position difference is repaired only when the venue's
+  unbooked trades add up to it and no material activity happened during the
+  repair. That trade check uses only venue trades at/after the session's first
+  exchange event (`start_time`), fetches all pages via `from_id` (500-trade
+  pages, at most 3), adds the venue position already present at session start,
+  and never proves a difference from a partial, failed or truncated answer.
+  Confirmation compares the underlying venue-cache difference, so transient
+  retry orders that make one read suppress the position half and the next read
+  not suppress it no longer alternate the signature; after any order repair the
+  snapshot is treated as older than the repair so a new read decides; the
+  remaining difference is applied in the venue's direction on the existing
+  position id without inventing a second one. Repair reconciliation shares one
+  lock with the adapter's fallback mass status and never blocks the event loop.
+  One WARNING per repair; `mass_status_reconciliation` keeps the previous
+  fields and adds `reads`, `discarded_reads`, `discarded_by_reason`,
   `differences`, `confirmed_differences`, `repairs`, `last_difference`,
-  `next_due_ts`, `read_weight` and `retry_interval_s`. Measured worst uncovered
-  time for a stop whose report is lost: 11.2 s (A1 sweep). The Binance client
-  subclass (`backend_nautilus/live/binance_exec_client.py`) holds a synthetic
-  ALGO FINISHED fill up to 1 s for the real trades, releasing it on the event
-  loop thread (`call_soon_threadsafe`, never the LiveClock thread), booking the
-  fill once in total (also when the stop exceeds the executed quantity), and
-  still books it if no trades arrive. Its single-order status reports carry the
+  `next_due_ts`, `read_weight`, `retry_interval_s`, `user_trades_query_weight`,
+  `user_trades_page_limit`, `max_user_trades_pages` and `session_start_ts`.
+  Measured worst uncovered time for a stop whose report is lost: 11.2 s (A1
+  sweep). The Binance client subclass
+  (`backend_nautilus/live/binance_exec_client.py`) holds a synthetic ALGO
+  FINISHED fill up to 1 s for the real trades, releasing it on the event loop
+  thread (`call_soon_threadsafe`, never the LiveClock thread), booking the fill
+  once in total (also when the stop exceeds the executed quantity), and still
+  books it if no trades arrive. Its single-order status reports carry the
   one-way venue position id (`{instrument}-BOTH`) when Nautilus omits it, so a
   fill inferred from a lost entry report books on the session position id,
   never a second/EXTERNAL position id (Z2). A `-2011` cancel rejection no
@@ -475,13 +495,15 @@ evaluation:
   available read (Z1): an entry whose reports were all lost recovers with its
   stop about 20 ms after reconnect (the final figure of the unseen-entry probe
   is 2.0 s total, the pre-reconnect gap, versus 11 s before this repair). Truth
-  closes for cached exposure without a cover are spaced 2 s (Z4). A
-  late-slice row that is also the active trade is owned by the corrective
-  stop/close service; the active stop path never stacks a second stop on it
-  (seed 1801248, S20). Slow-REST soak (20 sessions, REST 1-3 s, lost stop
-  reports, all retries refused): 20/20 recovered, worst first counted read
-  9.4 s (bound 13 s). Paper (Sandbox) and `bar_close` keep the stock venue
-  configuration and install no reconciler.
+  closes for cached exposure without a cover are spaced 2 s (Z4). A late-slice
+  row that is also the active trade is owned by the corrective stop/close
+  service; the active stop path never stacks a second stop on it (seed 1801248,
+  S20). Slow-REST soak (20 sessions, REST 1-3 s, lost stop reports, all retries
+  refused): 20/20 recovered, worst first counted read 9.4 s (bound 13 s); after
+  the confirmation fix the worst phantom cache position stayed without any live
+  venue stop/close cover 10.25 s at 1.297 s REST versus 7.4 s at fast REST
+  (difference 2.85 s, about two round trips; was 50.6 s). Paper (Sandbox) and
+  `bar_close` keep the stock venue configuration and install no reconciler.
   **Cached truth and periodic safety net (T12/S6/S12/S20):** the protection
   owner derives open exposure from the cache's net position together with
   entry orders still open or of unknown outcome, never from a single flag that

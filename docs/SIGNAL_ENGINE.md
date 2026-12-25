@@ -121,57 +121,81 @@
 > posición, así que no descarta la lectura ni extiende el settle de orden en
 > vuelo; los reintentos propios de la estrategia sobre un reporte perdido ya no
 > pueden hambrear la detección. Si una lectura se descarta (falla o actividad
-> material) se reintenta a 1 s (máximo continuo 660/min = 27,5 % de 2.400/min).
-> Cota de liveness: si cada consulta tarda a lo sumo T segundos, una lectura
-> programada termina y cuenta dentro de una cadencia expuesta más T (10 s + T;
-> con REST de 1 a 3 s, T <= 3 s ⇒ 13 s) aun mientras el venue rechaza todos los
-> reintentos de la estrategia. Solo una diferencia (orden viva de la sesión
-> ausente en el venue o posición neta distinta) vista por dos lecturas contadas
-> seguidas y no explicada por una orden en vuelo se repara, y solo eso: cada
-> orden ausente se resuelve con su reporte de orden único y sus propios trades
-> (cada trade una vez, sin fills inferidos, y un total de trades mayor que la
-> cantidad llenada del reporte se rechaza) vía la reconciliación pública por
-> reporte de Nautilus; una diferencia de posición se repara solo si los trades
-> del venue aún no contabilizados suman esa diferencia y no hubo actividad
-> material durante la reparación, y tras reparar una orden el snapshot es más
-> viejo que la reparación, así que decide una lectura nueva; la diferencia
-> restante se aplica en la dirección del venue sobre el position id existente,
-> sin inventar un segundo id. Un solo lock serializa las reparaciones con el
-> mass status de fallback del adapter; el pase no bloquea el event loop. Un
-> WARNING por reparación; el snapshot `mass_status_reconciliation` conserva
-> `last_ts`, `result`, `count`, `repaired_count`, `last_repaired_ts`,
-> `busy_skips` e intervalos y añade `reads`, `discarded_reads`,
-> `discarded_by_reason`, `differences`, `confirmed_differences`, `repairs`,
-> `last_difference`, `next_due_ts`, `read_weight` y `retry_interval_s`. Peor
-> tiempo descubierto de un stop cuyo reporte se pierde: 11,2 s medidos en A1.
-> En el cliente Binance de nuestras sesiones
-> (`backend_nautilus/live/binance_exec_client.py`, subclase del adapter) un ALGO
-> FINISHED que llega antes de sus trades retiene el fill sintético hasta 1 s y
-> lo libera en el event loop (`call_soon_threadsafe`, nunca en el hilo del
-> LiveClock): los trades reales llegan primero y se contabiliza una sola vez
-> (también si el stop es mayor que la cantidad ejecutada); si no llegan, el
-> fill se registra igual. Sus reportes de estado de orden único llevan el
-> position id one-way (`{instrument}-BOTH`) cuando Nautilus lo omite, así un
-> fill inferido por un reporte de entrada perdido se contabiliza en el position
-> id de la sesión y nunca en un segundo position id/EXTERNAL (Z2). Tras `-2011`
-> al cancelar un stop no se hace `query_order` (evita el fill inferido); lo
-> resuelve la detección. Los stops pendientes cuentan como cobertura antes de
-> cualquier reintento forzado (trade tick y quote siguiente no envían dos). En
-> un reconnect del user stream el cliente ya no corre el mass status completo
-> del adapter: pide esta lectura de detección de inmediato, las órdenes activas
-> antes del pedido quedan settleadas para esa detección y su confirmación, y la
-> diferencia confirmada se repara en la lectura disponible siguiente (Z1): una
-> entrada cuyos reportes se perdieron recupera su stop unos 20 ms después del
-> reconnect (figura final del probe de entrada no vista: 2,0 s totales, el gap
-> previo al reconnect, contra 11 s antes de esta reparación). Los cierres de
-> verdad para exposición del cache sin cobertura se espacian 2 s (Z4). Una
-> fila de slice tardía que también es el trade activo pertenece al servicio
-> correctivo de cierre/stop; la vía de stop activo nunca apila un segundo stop
-> sobre ella (semilla 1801248, S20). Soak de REST lento (20 sesiones, REST 1-3
-> s, reportes de stop perdidos, todos los reintentos rechazados): 20/20
-> recuperadas, peor primera lectura contada 9,4 s (cota 13 s). Paper (Sandbox)
-> y `bar_close` mantienen la configuración estándar y no instalan
-> reconciliador.
+> material) se reintenta a 1 s. Cota de liveness: si cada consulta tarda a lo
+> sumo T segundos, una lectura programada termina y cuenta dentro de una
+> cadencia expuesta más T (10 s + T; con REST de 1 a 3 s, T <= 3 s ⇒ 13 s) aun
+> mientras el venue rechaza todos los reintentos de la estrategia.
+> Presupuesto de pedidos: una lectura pesa 11. Un reconnect pide una lectura de
+> detección inmediata y permite como máximo una confirmación rápida (la lectura
+> siguiente puede empezar enseguida); toda otra lectura espera al menos 1 s
+> desde el inicio de la anterior, también con varios reconnects seguidos, así
+> que el peor caso de lecturas es 120/min = 1320 de peso/min (660/min sin
+> reconnects). Una consulta de posición al inicio de sesión (peso 5, una vez por
+> sesión) registra la posición del venue ya presente al empezar. Una diferencia
+> de posición confirmada puede consultar user trades: peso 5 por página, como
+> máximo 3 páginas de 500 trades = 15 de peso por intento de reparación; a la
+> cadencia máxima de reparación son 60 * 15 = 900/min, así que lecturas +
+> user trades de reparación de posición suman como máximo 1320 + 900 = 2220 de
+> peso/min, bajo los 2.400/min de Binance (la resolución de orden ausente
+> también consulta user trades a peso 5 por orden ausente, solo tras una
+> diferencia de orden ausente confirmada). Solo una diferencia (orden viva de
+> la sesión ausente en el venue o posición neta distinta) vista por dos
+> lecturas contadas seguidas y no explicada por una orden en vuelo se repara, y
+> solo eso: cada orden ausente se resuelve con su reporte de orden único y sus
+> propios trades (cada trade una vez, sin fills inferidos, y un total de trades
+> mayor que la cantidad llenada del reporte se rechaza) vía la reconciliación
+> pública por reporte de Nautilus; una diferencia de posición se repara solo si
+> los trades del venue aún no contabilizados suman esa diferencia y no hubo
+> actividad material durante la reparación. Esa comprobación usa solo trades
+> del venue desde el primer evento de exchange de la sesión (`start_time`),
+> pagina todas las páginas con `from_id` (páginas de 500, máximo 3), suma la
+> posición del venue ya presente al inicio de sesión y nunca prueba una
+> diferencia con una respuesta parcial, fallida o truncada. La confirmación
+> compara la diferencia subyacente venue-cache, así que órdenes de reintento en
+> vuelo que en una lectura suprimen la mitad de posición y en la siguiente no
+> ya no alternan la firma; tras reparar una orden el snapshot es más viejo que
+> la reparación, así que decide una lectura nueva; la diferencia restante se
+> aplica en la dirección del venue sobre el position id existente, sin inventar
+> un segundo id. Un solo lock serializa las reparaciones con el mass status de
+> fallback del adapter; el pase no bloquea el event loop. Un WARNING por
+> reparación; el snapshot `mass_status_reconciliation` conserva `last_ts`,
+> `result`, `count`, `repaired_count`, `last_repaired_ts`, `busy_skips` e
+> intervalos y añade `reads`, `discarded_reads`, `discarded_by_reason`,
+> `differences`, `confirmed_differences`, `repairs`, `last_difference`,
+> `next_due_ts`, `read_weight`, `retry_interval_s`,
+> `user_trades_query_weight`, `user_trades_page_limit`,
+> `max_user_trades_pages` y `session_start_ts`. Peor tiempo descubierto de un
+> stop cuyo reporte se pierde: 11,2 s medidos en A1. En el cliente Binance de
+> nuestras sesiones (`backend_nautilus/live/binance_exec_client.py`, subclase
+> del adapter) un ALGO FINISHED que llega antes de sus trades retiene el fill
+> sintético hasta 1 s y lo libera en el event loop (`call_soon_threadsafe`,
+> nunca en el hilo del LiveClock): los trades reales llegan primero y se
+> contabiliza una sola vez (también si el stop es mayor que la cantidad
+> ejecutada); si no llegan, el fill se registra igual. Sus reportes de estado de
+> orden único llevan el position id one-way (`{instrument}-BOTH`) cuando
+> Nautilus lo omite, así un fill inferido por un reporte de entrada perdido se
+> contabiliza en el position id de la sesión y nunca en un segundo position
+> id/EXTERNAL (Z2). Tras `-2011` al cancelar un stop no se hace `query_order`
+> (evita el fill inferido); lo resuelve la detección. Los stops pendientes
+> cuentan como cobertura antes de cualquier reintento forzado (trade tick y
+> quote siguiente no envían dos). En un reconnect del user stream el cliente ya
+> no corre el mass status completo del adapter: pide esta lectura de detección
+> de inmediato, las órdenes activas antes del pedido quedan settleadas para esa
+> detección y su confirmación, y la diferencia confirmada se repara en la
+> lectura disponible siguiente (Z1): una entrada cuyos reportes se perdieron
+> recupera su stop unos 20 ms después del reconnect (figura final del probe de
+> entrada no vista: 2,0 s totales, el gap previo al reconnect, contra 11 s antes
+> de esta reparación). Los cierres de verdad para exposición del cache sin
+> cobertura se espacian 2 s (Z4). Una fila de slice tardía que también es el
+> trade activo pertenece al servicio correctivo de cierre/stop; la vía de stop
+> activo nunca apila un segundo stop sobre ella (semilla 1801248, S20). Soak de
+> REST lento (20 sesiones, REST 1-3 s, reportes de stop perdidos, todos los
+> reintentos rechazados): 20/20 recuperadas, peor primera lectura contada 9,4 s
+> (cota 13 s); tras el arreglo de confirmación la peor posición fantasma del
+> cache quedó sin ninguna cobertura viva de stop/cierre del venue 10,25 s con
+> REST 1,297 s contra 7,4 s con REST rápido (diferencia 2,85 s, unas dos idas y
+> vueltas; antes 50,6 s). Paper (Sandbox) y `bar_close` mantienen la
+> configuración estándar y no instalan reconciliador.
 > **T12 — verdad desde el cache y red de seguridad periódica (S6/S12/S20):**
 > el dueño de protección (`IntrabarProtection`) decide la posición abierta por
 > la posición neta del cache junto con las órdenes de entrada abiertas o de

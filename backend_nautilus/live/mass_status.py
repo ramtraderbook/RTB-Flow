@@ -22,14 +22,27 @@ rejection, denied) does not change an order or the position, so it neither
 discards a read nor extends the in-flight settle; strategy retry storms over a
 lost report can therefore no longer starve the comparison.  A read discarded
 because a query failed or because a material change happened while it was in
-flight is retried after ``DIFFERENCE_RETRY_INTERVAL_S`` = 1 s (worst-case
-continuous retries are 11 * 60 = 660 weight/min, 27.5 % of Binance's
-2,400/min IP budget; a counted read at the 10 s exposure cadence is 66
-weight/min and at 30 s flat 22/min).  Liveness bound: with each query round
-trip completing within T seconds, a scheduled read completes and counts within
-one exposure cadence plus T (10 s + T; T <= 3 s in the accepted slow-REST
-soak = 13 s) even while the venue refuses every strategy retry.
-A read never writes anything.
+flight is retried after ``DIFFERENCE_RETRY_INTERVAL_S`` = 1 s (a counted read
+at the 10 s exposure cadence is 66 weight/min and at 30 s flat 22/min).
+Liveness bound: with each query round trip completing within T seconds, a
+scheduled read completes and counts within one exposure cadence plus T
+(10 s + T; T <= 3 s in the accepted slow-REST soak = 13 s) even while the
+venue refuses every strategy retry.
+
+Request budget: one comparison read is 11 weight (positionRisk 5 + openAlgo
+<=5 + openOrders 1).  A reconnect asks for an immediate detection read and at
+most one fast confirmation (the next read may start immediately); every other
+read start is gated at least 1 s after the previous read start, including
+several reconnects in a row.  Worst-case read weight is therefore 2 reads per
+1 s window = 120 reads/min = 1320 weight/min (with no reconnect it is 660/min).
+A session-start position query (5 weight, once per session) records the venue
+position already present at start.  A confirmed position difference may query
+user trades: 5 weight per page, at most 3 pages of 500 trades = 15 weight per
+repair attempt; at the worst repair cadence (one attempt per 1 s pair) that is
+60 * 15 = 900/min.  Comparison reads + position-repair trades are therefore at
+most 1320 + 900 = 2220 weight/min, below Binance's 2400/min; missing-order
+resolution also queries user trades at 5 weight per missing order, only after
+a confirmed missing-order difference.  A read never writes anything.
 
 Only a difference (a session live order missing at the venue, or the venue
 position differing from the cache) seen by **two counted reads in a row** and
@@ -39,14 +52,23 @@ report and its own trades (each trade once), applied with the engine's public
 per-report reconciliation (``reconcile_execution_report``).  A position difference is trusted only when the venue's own unbooked trades add
 up to it (the difference is what remains after the cached orders' booked
 fills), and it is not repaired if material activity happened during the
-repair.  If a position difference remains after the order repairs, the
-snapshot is older than those repairs and a new read decides; otherwise the
-difference is resolved in the direction of the venue without inventing a
-second position id.  A user-stream reconnect requests this detection read
+repair.  That check uses only venue trades at/after the session's first
+exchange event (Binance userTrades ``start_time``), fetches all pages with
+``from_id`` (500-trade pages, at most 3), adds the venue position already
+present at session start, and returns no proof on any partial, failed or
+truncated answer.  If a position difference remains after the order repairs,
+the snapshot is older than those repairs and a new read decides; otherwise
+the difference is resolved in the direction of the venue without inventing a
+second position id.  Confirmation compares the underlying venue-cache
+difference, so transient retry orders that make one read explain the position
+half and the next read not explain it no longer alternate the signature and
+block confirmation.  A user-stream reconnect requests this detection read
 immediately instead of the adapter's full mass status; orders active before
 the request are settled for the detection and its confirmation, which runs at
-the next available event.  One WARNING is logged per repair.  Snapshot fields
-expose reads, discarded reads, differences and repairs.
+the next available event (one fast confirmation per accepted reconnect, then
+the normal 1 s retry).  One WARNING is logged per repair.  Snapshot fields
+expose reads, discarded reads, differences and repairs, plus the trade-query
+weight/page cap.
 
 The previous full mass status builder stays available as a guarded helper, but
 the periodic reconciler does not use it on a healthy session.
@@ -95,6 +117,13 @@ MASS_STATUS_WEIGHT_BOUND_PER_PASS = 11.0
 COMPARISON_READ_WEIGHT = 11.0
 BINANCE_FUTURES_REQUEST_WEIGHT_PER_MINUTE = 2400.0
 MASS_STATUS_MAX_QUERIES_PER_PASS = 12
+# Binance USD-M userTrades: weight 5 per page, default/max page 500/1000.
+# We request 500-trade pages so both server caps are paged correctly.
+USER_TRADES_QUERY_WEIGHT = 5.0
+USER_TRADES_PAGE_LIMIT = 500
+MAX_USER_TRADES_PAGES = 3
+# One-time session-start position read (positionRisk weight 5).
+SESSION_START_POSITION_WEIGHT = 5.0
 
 # Nautilus adapter private attributes holding the HTTP account objects used by
 # the report generators.  Isolated here so a Nautilus rename fails one test.
@@ -387,11 +416,31 @@ class PeriodicMassStatusReconciler:
         # settled for the detection pass and its confirmation reads.
         self._read_requested = False
         self._requested_detection_cutoff_ms: Optional[float] = None
+        # At most one immediate confirmation read per accepted reconnect.
+        self._fast_confirmation_available = False
+        self._fast_confirmation_due = False
+        # Session anchor for the venue user-trades window and the position that
+        # was already present at session start.
+        self._session_start_ms: Optional[float] = None
+        self._session_start_venue_net: Optional[float] = None
+        self._session_start_position_known = False
         self._install_activity_hooks()
         try:
             client.rtb_request_read = self.request_read
         except Exception:
             pass
+        if (
+            callable(getattr(strategy, "_intrabar_event_now_ms", None))
+            and callable(getattr(self._loop, "create_task", None))
+        ):
+            try:
+                task = self._loop.create_task(
+                    self._capture_session_start_position(),
+                )
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+            except Exception:
+                pass
 
     def request_read(self) -> None:
         """Ask for an immediate detection read after a user-stream reconnect."""
@@ -399,6 +448,21 @@ class PeriodicMassStatusReconciler:
         self._requested_detection_cutoff_ms = max(cutoff, self._last_now_ms or 0.0)
         self._read_requested = True
         self._next_due_ms = self._last_now_ms
+
+    async def _capture_session_start_position(self) -> None:
+        """Record the venue position already present when the session starts."""
+        try:
+            account = _futures_account(self._client)
+            method = getattr(account, "query_futures_position_risk", None)
+            if not callable(method):
+                return
+            rows = await method(symbol=self._instrument_id.symbol.value)
+            if rows is None:
+                return
+            self._session_start_venue_net = self._net_from_position_rows(rows)
+            self._session_start_position_known = True
+        except Exception:
+            return
 
     # ── activity hooks ────────────────────────────────────────────────────
     def _exchange_now_ms(self) -> float:
@@ -527,9 +591,20 @@ class PeriodicMassStatusReconciler:
         if not math.isfinite(now) or now <= 0.0 or self._in_flight:
             return
         self._last_now_ms = max(self._last_now_ms, now)
+        if self._session_start_ms is None:
+            self._session_start_ms = now
+        fast_due = self._fast_confirmation_due
         requested = self._read_requested
-        if requested:
-            pass
+        if fast_due:
+            pass  # one immediate confirmation for the accepted reconnect
+        elif requested:
+            # A reconnect read starts at once unless the previous read started
+            # less than the normal retry interval ago; reconnects in a row can
+            # never turn into a zero-spacing read loop.
+            if self._last_attempt_ms is not None:
+                min_start = self._last_attempt_ms + self._retry_interval_ms
+                if now < min_start - 1e-9:
+                    return
         elif self._last_attempt_ms is None:
             self._last_attempt_ms = now
             return
@@ -545,17 +620,25 @@ class PeriodicMassStatusReconciler:
             self._busy_skips += 1
             return
         self._last_attempt_ms = now
-        if requested:
+        started_fast = fast_due
+        started_requested = requested and not fast_due
+        if started_fast:
+            self._fast_confirmation_due = False
+        elif started_requested:
             self._read_requested = False
+            self._fast_confirmation_available = True
         self._in_flight = True
         try:
             task = self._loop.create_task(
-                self._run_pass(now, exposed, requested=requested),
+                self._run_pass(now, exposed, requested=started_requested),
             )
         except Exception:
             self._in_flight = False
-            if requested:
+            if started_fast:
+                self._fast_confirmation_due = True
+            if started_requested:
                 self._read_requested = True
+                self._fast_confirmation_available = False
             return
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -648,9 +731,10 @@ class PeriodicMassStatusReconciler:
             "open_algo": open_algo,
         }
 
-    def _venue_net(self, snapshot: dict[str, Any]) -> float:
+    @staticmethod
+    def _net_from_position_rows(rows: Any) -> float:
         total = Decimal(0)
-        for row in snapshot["positions"]:
+        for row in rows or []:
             amount = getattr(row, "positionAmt", None)
             if amount is None:
                 continue
@@ -659,6 +743,9 @@ class PeriodicMassStatusReconciler:
             except (InvalidOperation, TypeError, ValueError):
                 continue
         return float(total)
+
+    def _venue_net(self, snapshot: dict[str, Any]) -> float:
+        return self._net_from_position_rows(snapshot["positions"])
 
     @staticmethod
     def _venue_live_ids(snapshot: dict[str, Any]) -> set[str]:
@@ -710,13 +797,15 @@ class PeriodicMassStatusReconciler:
         venue_net = self._venue_net(snapshot)
         cache_net = self._cache_net()
         pos_diff = 0.0
+        raw_pos_diff = 0.0
         if cache_net is not None:
-            raw_diff = venue_net - cache_net
+            raw_diff = round(venue_net - cache_net, 9)
+            raw_pos_diff = raw_diff
             if abs(raw_diff) > 1e-9:
                 if in_flight:
                     pos_diff = 0.0  # explained by an order in flight
                 else:
-                    pos_diff = round(raw_diff, 9)
+                    pos_diff = raw_diff
         if not missing and abs(pos_diff) <= 1e-9:
             return None
         return {
@@ -724,7 +813,10 @@ class PeriodicMassStatusReconciler:
             "position_diff": pos_diff,
             "venue_net": venue_net,
             "cache_net": cache_net,
-            "signature": (tuple(missing), pos_diff),
+            # Confirmation compares the underlying difference, not whether a
+            # transient retry order happened to explain the position half on
+            # one read and not the other (same missing orders).
+            "signature": (tuple(missing), raw_pos_diff),
             "in_flight": sorted(in_flight),
         }
 
@@ -1069,13 +1161,118 @@ class PeriodicMassStatusReconciler:
                     pass
         return True
 
-    async def _unbooked_venue_qty(self) -> Optional[float]:
-        """Signed quantity of venue trades that no cached order has booked."""
-        try:
-            trades = await _futures_account(self._client).query_user_trades(
-                symbol=self._instrument_id.symbol.value,
-            )
-        except Exception:
+    async def _session_trades_since_start(
+        self, now_ms: float,
+    ) -> Optional[list]:
+        """All venue trades in this session, paged; None if partial/truncated."""
+        start_ms = self._session_start_ms
+        if start_ms is None or not math.isfinite(float(start_ms)):
+            return None
+        account = _futures_account(self._client)
+        method = getattr(account, "query_user_trades", None)
+        if not callable(method):
+            return None
+        symbol = self._instrument_id.symbol.value
+        end_ms = float(now_ms) if math.isfinite(float(now_ms)) else float(start_ms)
+        if end_ms < start_ms:
+            end_ms = float(start_ms)
+        start_i = int(math.floor(float(start_ms)))
+        end_i = int(math.ceil(end_ms))
+        limit = USER_TRADES_PAGE_LIMIT
+        trades: list[Any] = []
+        seen: set[str] = set()
+        from_id: Optional[int] = None
+        previous_max_id: Optional[int] = None
+        first_raw_len = 0
+        for page_index in range(MAX_USER_TRADES_PAGES):
+            if from_id is None:
+                kwargs = {
+                    "symbol": symbol,
+                    "start_time": start_i,
+                    "end_time": end_i,
+                    "limit": limit,
+                }
+            else:
+                kwargs = {
+                    "symbol": symbol,
+                    "from_id": int(from_id),
+                    "limit": limit,
+                }
+            try:
+                page = await method(**kwargs)
+            except Exception:
+                return None
+            if page is None or not isinstance(page, (list, tuple)):
+                return None
+            raw = list(page)
+            if page_index == 0:
+                first_raw_len = len(raw)
+            max_id: Optional[int] = None
+            new_count = 0
+            for trade in raw:
+                tid = getattr(trade, "id", None)
+                try:
+                    tid_int = int(tid) if tid is not None else None
+                except (TypeError, ValueError):
+                    tid_int = None
+                if tid_int is not None:
+                    if previous_max_id is not None and tid_int <= previous_max_id:
+                        continue
+                    if max_id is None or tid_int > max_id:
+                        max_id = tid_int
+                ttime = getattr(trade, "time", None)
+                if ttime is not None:
+                    try:
+                        tval = int(ttime)
+                    except (TypeError, ValueError):
+                        tval = None
+                    if tval is not None and (tval < start_i or tval > end_i):
+                        continue
+                key = (
+                    str(tid_int) if tid_int is not None else
+                    "|".join(str(getattr(trade, f, None)) for f in (
+                        "orderId", "time", "qty", "price",
+                    ))
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                trades.append(trade)
+                new_count += 1
+            if len(raw) < limit:
+                return trades
+            if (
+                new_count <= 0
+                or max_id is None
+                or (previous_max_id is not None and max_id <= previous_max_id)
+            ):
+                if first_raw_len > limit:
+                    # A non-conforming server ignored the page limit and
+                    # returned more than one page in a single complete answer.
+                    return trades
+                return None  # truncated / no paging progress
+            previous_max_id = max_id
+            from_id = max_id + 1
+        return None  # more than the bounded page budget: never prove
+
+    async def _unbooked_venue_qty(
+        self, now_ms: Optional[float] = None,
+    ) -> Optional[float]:
+        """Signed venue quantity since session start that cache did not book.
+
+        Includes the venue position already present at session start; uses only
+        trades at/after the session's first exchange event, all pages, and
+        returns None for any partial/truncated answer.
+        """
+        if not self._session_start_position_known:
+            return None
+        start_net = self._session_start_venue_net
+        if start_net is None:
+            return None
+        if now_ms is None:
+            now_ms = self._last_now_ms or self._exchange_now_ms()
+        trades = await self._session_trades_since_start(float(now_ms))
+        if trades is None:
             return None
         booked: dict[str, float] = {}
         for order in self._strategy.cache.orders(instrument_id=self._instrument_id) or []:
@@ -1083,21 +1280,17 @@ class PeriodicMassStatusReconciler:
                 str(getattr(order, "venue_order_id", None)),
             }:
                 booked[vid] = _quantity_float(order.filled_qty)
-        seen: set = set()
         per_order: dict[str, float] = {}
-        for trade in trades or []:
-            if trade.id in seen:
-                continue
-            seen.add(trade.id)
-            sign = 1.0 if trade.buyer else -1.0
-            key = str(trade.orderId)
+        for trade in trades:
+            sign = 1.0 if getattr(trade, "buyer", False) else -1.0
+            key = str(getattr(trade, "orderId", None))
             per_order[key] = per_order.get(key, 0.0) + sign * float(trade.qty)
         total = 0.0
         for key, qty in per_order.items():
             missing = abs(qty) - booked.get(key, 0.0)
             if missing > 1e-9:
                 total += missing if qty > 0 else -missing
-        return round(total, 9)
+        return round(float(start_net) + total, 9)
 
     async def _repair(
         self, difference: dict[str, Any], snapshot: dict[str, Any], now_ms: float,
@@ -1119,7 +1312,7 @@ class PeriodicMassStatusReconciler:
         if cache_net is not None:
             remaining = round(difference["venue_net"] - cache_net, 9)
         if abs(remaining) > 1e-9 and ok:
-            unbooked = await self._unbooked_venue_qty()
+            unbooked = await self._unbooked_venue_qty(now_ms)
             if (
                 unbooked is None or abs(unbooked - remaining) > 1e-9
                 or self._activity_seq != seq_before
@@ -1180,6 +1373,8 @@ class PeriodicMassStatusReconciler:
                     self._pending_difference = None
                     self._last_difference = None
                     self._requested_detection_cutoff_ms = None
+                    self._fast_confirmation_available = False
+                    self._fast_confirmation_due = False
                     result = "unchanged"
                     return
                 self._differences += 1
@@ -1213,7 +1408,12 @@ class PeriodicMassStatusReconciler:
                     self._pending_difference = difference["signature"]
                     result = "difference_pending"
                     retry_soon = True
-                    retry_fast = self._requested_detection_cutoff_ms is not None
+                    if (
+                        self._fast_confirmation_available
+                        and self._requested_detection_cutoff_ms is not None
+                    ):
+                        self._fast_confirmation_available = False
+                        retry_fast = True
             finally:
                 self._lock.release()
         except Exception as exc:
@@ -1227,10 +1427,10 @@ class PeriodicMassStatusReconciler:
             self._last_result = result
             self._in_flight = False
             self._last_attempt_ms = now_ms
-            if self._read_requested:
-                self._next_due_ms = self._last_now_ms
-            elif retry_fast:
-                # Reconnect detection confirms with the next available read.
+            if retry_fast:
+                # One fast confirmation for the accepted reconnect; poll gates
+                # every other read at least retry_interval apart.
+                self._fast_confirmation_due = True
                 self._next_due_ms = now_ms
             else:
                 self._next_due_ms = now_ms + (
@@ -1291,6 +1491,10 @@ class PeriodicMassStatusReconciler:
             "read_weight": COMPARISON_READ_WEIGHT,
             "retry_interval_s": self._retry_interval_ms / 1000.0,
             "in_flight_settle_s": self._in_flight_ms / 1000.0,
+            "user_trades_query_weight": USER_TRADES_QUERY_WEIGHT,
+            "user_trades_page_limit": USER_TRADES_PAGE_LIMIT,
+            "max_user_trades_pages": MAX_USER_TRADES_PAGES,
+            "session_start_ts": self._session_start_ms,
         }
 
     def close(self) -> None:

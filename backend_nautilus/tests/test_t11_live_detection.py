@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+
+import msgspec
 import logging
 from collections import Counter
 from pathlib import Path
@@ -394,3 +396,221 @@ def test_excess_trades_for_a_single_order_are_rejected(make, direction):
     )
     assert fills is None
     assert trade_status == "fills_excess"
+
+
+def _add_venue_trade(v, order_id, side, qty, time_ms, price=50_000.0):
+    v.trades.append((
+        next(v.tid), int(time_ms - D.B),
+        {"oid": order_id, "S": side}, float(qty), float(price),
+    ))
+
+
+def _trade_api(v, *, server_cap=500, default_cap=500, fail_after=None):
+    """Wrap the double's userTrades endpoint like Binance (filters/limit)."""
+    original = v.query_user_trades
+    calls = []
+
+    async def query_user_trades(
+        symbol=None, order_id=None, start_time=None, end_time=None,
+        from_id=None, limit=None, **k,
+    ):
+        calls.append({
+            "symbol": symbol, "order_id": order_id,
+            "start_time": start_time, "end_time": end_time,
+            "from_id": from_id, "limit": limit,
+        })
+        if fail_after is not None and len(calls) > fail_after:
+            raise D.err(-1003, "Too many requests.")
+        rows = list(await original(symbol=symbol))
+        if order_id is not None:
+            rows = [
+                tr for tr in rows
+                if tr.orderId is not None and int(tr.orderId) == int(order_id)
+            ]
+        if start_time is not None:
+            rows = [tr for tr in rows if tr.time is not None and int(tr.time) >= int(start_time)]
+        if end_time is not None:
+            rows = [tr for tr in rows if tr.time is not None and int(tr.time) <= int(end_time)]
+        if from_id is not None:
+            rows = [tr for tr in rows if tr.id is not None and int(tr.id) >= int(from_id)]
+        rows.sort(key=lambda tr: (int(tr.id) if tr.id is not None else 0))
+        if limit is None:
+            lim = default_cap
+        else:
+            lim = min(int(limit), server_cap)
+        if start_time is None and end_time is None and from_id is None and order_id is None:
+            rows = rows[-lim:] if lim > 0 else []
+        else:
+            rows = rows[:lim] if lim > 0 else []
+        return rows
+
+    v.query_user_trades = query_user_trades
+    return calls
+
+
+@DIRS
+@pytest.mark.parametrize("server_cap", [1000, 500])
+@pytest.mark.parametrize("lost", ["entry", "exit"])
+def test_unbooked_trades_use_session_start_and_start_position(
+    make, direction, server_cap, lost,
+):
+    """Point 1: earlier/manual history and a cut history must not block repair."""
+    s, v = make(direction, lat=20, ack=20)
+    sign = 1 if direction == "LONG" else -1
+    side = "BUY" if direction == "LONG" else "SELL"
+    # 700 trades of an earlier session that ended flat (complete net 0; a
+    # 500-trade cut leaves a nonzero tail).
+    for i in range(700):
+        side_i = side if i < 350 else ("SELL" if side == "BUY" else "BUY")
+        _add_venue_trade(v, 8_000_000 + i, side_i, 0.001, D.B - 100_000 + i)
+    # One manual trade before this session start leaves a position at start.
+    _add_venue_trade(v, 8_900_000, side, 0.02, D.B - 1_000)
+    v.pos = round(sign * 0.02, 3)
+    calls = _trade_api(v, server_cap=server_cap, default_cap=server_cap)
+    D.enter(s, v)
+    _run(s, v, 2_000, dt=50)
+    # A lost entry or exit slice of this session (venue trade without report).
+    if lost == "entry":
+        _add_venue_trade(v, 8_950_001, side, 0.01, D.B + v.t + 10)
+        v.pos = round(v.pos + sign * 0.01, 3)
+    else:
+        exit_side = "SELL" if side == "BUY" else "BUY"
+        _add_venue_trade(v, 8_950_002, exit_side, 0.01, D.B + v.t + 10)
+        v.pos = round(v.pos - sign * 0.01, 3)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    while v.t < 40_000 and reconciler.status()["repairs"] < 1:
+        D.tick(s, v, v.t + 100, 50_000.0)
+        v.pump()
+    assert reconciler.status()["repairs"] >= 1, reconciler.status()
+    assert float(v.pf.net_position(v.inst.id)) == pytest.approx(v.pos, abs=1e-9)
+    # Every session-trade fetch starts with the session-start time filter.
+    assert calls and calls[0]["start_time"] is not None, calls[:2]
+
+
+@DIRS
+def test_unbooked_trades_paginate_all_pages_and_reject_truncation(make, direction):
+    """Point 1: all pages are read; truncated/failed pages never prove."""
+    s, v = make(direction, lat=20, ack=20)
+    D.tick(s, v, 1_000, 50_000.0)
+    v.pump()
+    side = "BUY" if direction == "LONG" else "SELL"
+    for i in range(600):
+        _add_venue_trade(v, 8_100_000 + i, side, 0.001, D.B + 2_000 + i)
+    calls = _trade_api(v, server_cap=500, default_cap=500)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    value = v.loop.run_until_complete(
+        reconciler._unbooked_venue_qty(float(D.B + 4_000))
+    )
+    assert value == pytest.approx(0.6 if direction == "LONG" else -0.6, abs=1e-9), value
+    assert len(calls) >= 2 and calls[0]["start_time"] is not None
+    assert any(call["from_id"] is not None for call in calls[1:]), calls
+    # A failed later page (truncated history) never proves a difference.
+    calls_trunc = _trade_api(v, server_cap=500, default_cap=500, fail_after=1)
+    value2 = v.loop.run_until_complete(
+        reconciler._unbooked_venue_qty(float(D.B + 4_000))
+    )
+    assert value2 is None
+    # A server that ignores from_id (no progress) is also an incomplete answer.
+    _trade_api(v, server_cap=500, default_cap=500)
+    original = v.query_user_trades
+
+    async def ignoring_from_id(symbol=None, **k):
+        k.pop("from_id", None)
+        return await original(symbol=symbol, **k)
+
+    v.query_user_trades = ignoring_from_id
+    value3 = v.loop.run_until_complete(
+        reconciler._unbooked_venue_qty(float(D.B + 4_000))
+    )
+    assert value3 is None
+
+
+@DIRS
+@pytest.mark.parametrize("reconnect_every_ms", [None, 200])
+def test_read_rate_is_bounded_when_the_difference_keeps_changing(
+    make, direction, reconnect_every_ms,
+):
+    """Point 2: one fast confirmation per reconnect, normal 1 s retries afterwards."""
+    s, v = _open(make, direction)
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    _slow_queries(v, 60)
+    base_pos_query = v.query_futures_position_risk
+    counter = [0]
+
+    async def changing(symbol=None, **k):
+        rows = await base_pos_query(symbol)
+        counter[0] += 1
+        amount = "0.200" if counter[0] % 2 else "0.300"
+        row = msgspec.structs.replace(rows[0], positionAmt=amount)
+        return [row]
+
+    v.query_futures_position_risk = changing
+    start_counted = reconciler.status()["counted_reads"]
+    t0 = v.t
+    last_rc = [t0]
+
+    def cb(t):
+        if reconnect_every_ms is None:
+            if t == t0 + 100:
+                reconciler.request_read()
+        elif t - last_rc[0] >= reconnect_every_ms:
+            last_rc[0] = t
+            reconciler.request_read()
+
+    D.run(s, v, v.t, v.t + 60_000, 50_000.0, 50, cb)
+    reads = reconciler.status()["counted_reads"] - start_counted
+    weight_per_minute = reads * 11.0
+    assert weight_per_minute <= 2_400.0, (reads, weight_per_minute)
+    assert reads <= 220, reads
+
+
+@DIRS
+def test_slow_rest_confirmation_does_not_leave_the_cache_position_uncovered(
+    make, direction,
+):
+    """Point 3: changing difference must confirm; cover gap bounded by round trips."""
+    s, v = make(direction, lat=648, ack=648)
+    D.enter(s, v)
+    _run(s, v, 14_000, dt=50)
+    _slow_queries(v, 1_297)
+    v.drop = lambda m: True
+    _run(s, v, v.t + 600, px=50_000.0 - v.sign * 300.0, dt=50)
+    v.drop = None
+    v.fail["stop"] = (
+        lambda c: D.err(-2022, "ReduceOnly Order is rejected.")
+        if v.t > 14_500 else None
+    )
+    v.fail["close"] = (
+        lambda c: D.err(-2022, "ReduceOnly Order is rejected.")
+        if v.t > 14_500 else None
+    )
+    s._submit_native_exit(
+        ExitSignal("max_hold_time", 50_000.0), 50_000.0, D.B + v.t,
+    )
+    v.pump()
+    reconciler = s.__dict__["_live_mass_status_reconciler"]
+    t0 = v.t
+    ok = [None]
+    gap = [0]
+    max_gap = [0]
+    step = 50
+
+    def cb(t):
+        net = abs(float(v.pf.net_position(v.inst.id)))
+        covered = v.stops() + v.closes()
+        if net > 1e-9 and covered + 1e-9 < net:
+            gap[0] += step
+            max_gap[0] = max(max_gap[0], gap[0])
+        else:
+            gap[0] = 0
+        if (
+            ok[0] is None
+            and abs(float(v.pf.net_position(v.inst.id)) - v.pos) < 1e-9
+            and s._current_position is None
+        ):
+            ok[0] = t - t0
+
+    D.run(s, v, v.t, t0 + 60_000, 50_000.0, step, cb)
+    assert ok[0] is not None, reconciler.status()
+    assert reconciler.status()["repairs"] >= 1
+    assert max_gap[0] <= 15_000, (max_gap[0], ok[0], reconciler.status())
