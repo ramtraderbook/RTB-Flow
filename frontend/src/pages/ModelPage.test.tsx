@@ -246,6 +246,119 @@ function makeResults(overrides: Record<string, unknown> = {}) {
   }
 }
 
+function makeNautilusTrade(index: number, pnl: number, side: string, year: number) {
+  const day = String(1 + (index % 28)).padStart(2, '0')
+  const month = String(1 + (index % 12)).padStart(2, '0')
+  return {
+    id: index + 1,
+    open: `${year}-${month}-${day} 00:00:00`,
+    close: `${year}-${month}-${day} 04:00:00`,
+    side,
+    hours: 4,
+    entry: 50000 + index,
+    exit: 50100 + index,
+    max_exposure: 25,
+    pnl_pct: pnl,
+  }
+}
+
+function makeNautilusResults() {
+  const topSum = 71.77248324719336
+  const total = 57.508358581311775
+  const rest = total - topSum
+  const p2Items = Array.from({ length: 221 }, (_, i) =>
+    makeNautilusTrade(i, i < 10 ? 7.177248324719336 : rest / 211, i % 2 ? 'short' : 'long', 2024))
+  const p1Items = [
+    makeNautilusTrade(0, 10, 'long', 2021),
+    makeNautilusTrade(1, -4, 'short', 2021),
+  ]
+  const equityRows = Array.from({ length: 10 }, (_, i) => {
+    const eq = i * 4
+    const dd = i >= 2 && i <= 7 ? 5 : 0
+    return [`2024-01-${String(i + 1).padStart(2, '0')}`, eq, dd]
+  })
+  return makeResults({
+    backtesting: {
+      ...makeResults().backtesting,
+      source: 'results/multi_signal/full_replay/stats.json',
+      main_source: 'Nautilus',
+      generated_at: '2026-12-25T16:58:35+00:00',
+      periods: {
+        source: 'results/multi_signal/full_replay/stats.json',
+        generated_at: '2026-12-25T16:58:35+00:00',
+        items: [
+          {
+            id: 'spot_2018_2019', label: '2018–19 spot · sin DOM', short_label: '2018–19', has_dom: false, market: 'spot',
+            methodology: 'cálculo de investigación', source: 'metrics.json#S', generated_at: '2026-12-25T14:00:00Z',
+            costs: { fee_pct_per_side: 0.065, funding_included: true, source: 'ui_data.json#note' },
+            metrics: {
+              trades: 192, pf: 1.62, wr: 55.73, dd: 11.32, anual: 20.71, total: 39.44, compuesto_total: 44.52,
+              sharpe: 1.27, sortino: 2.13, mejor: 16.98, peor: -5.13, dur_media_h: 60.44, dur_med_h: 36,
+              largos: 82, cortos: 110, pf_largos: 2.42, pf_cortos: 1.26, meses_pos: 17, meses: 23, racha_perd: 5,
+              estanc_dias: 120, estanc_fin: '2019-10-02', ret_dd_anual: 1.83,
+            },
+          },
+          {
+            id: 'nodom_2021_2023', label: '2021–23 sin DOM', short_label: '2021–23', has_dom: false, market: 'perp',
+            methodology: 'Nautilus', source: 'results/multi_signal/full_replay/stats.json#versions.P1', generated_at: '2026-12-25T16:58:35+00:00',
+            costs: { fee_pct_per_side: 0.055, funding_included: true, source: 'full_replay/P1/fills.csv' },
+            metrics: {
+              trades: 171, pf: 2.04, wr: 47.95, dd: 14.8, anual: 22.49, total: 67.46, compuesto_total: 90.5,
+              sharpe: 1.5, sortino: 2.45, mejor: 13.38, peor: -4.13, dur_media_h: 115.6, dur_med_h: 68,
+              largos: 86, cortos: 85, pf_largos: 2.14, pf_cortos: 1.93, comisiones: 5.5, funding_pagado: 0.4,
+              meses_pos: 21, meses: 36, racha_perd: 6, estanc_inicio: '2022-06-19', estanc_fin: '2023-01-19',
+              estanc_dias: 215, ret_dd_anual: 1.52,
+            },
+          },
+          {
+            id: 'dom_2024_2026', label: '2024–26 con DOM', short_label: '2024–26', has_dom: true, market: 'perp',
+            methodology: 'Nautilus', source: 'results/multi_signal/full_replay/stats.json#versions.P2', generated_at: '2026-12-25T16:58:35+00:00',
+            costs: { fee_pct_per_side: 0.055, funding_included: true, source: 'full_replay/P2/fills.csv' },
+            metrics: {
+              trades: 221, pf: 1.66, wr: 47.06, dd: 25.18, anual: 19.45, total: 57.51, compuesto_total: 71.18,
+              sharpe: 1.326, sortino: 1.94, mejor: 10.79, peor: -7.37, dur_media_h: 87.76, dur_med_h: 60,
+              largos: 101, cortos: 120, pf_largos: 1.68, pf_cortos: 1.64, comisiones: 9.07, funding_pagado: -1.32,
+              meses_pos: 20, meses: 36, racha_perd: 9, gan_media: 1.39, perd_media: -0.75,
+              estanc_inicio: '2024-01-03', estanc_fin: '2024-01-08', estanc_dias: 559, ret_dd_anual: 0.77,
+            },
+          },
+        ],
+      },
+      equity: { source: 'results/multi_signal/full_replay/P2/daily.csv', series: equityRows },
+      drawdown: { source: 'results/multi_signal/full_replay/P2/daily.csv', series: equityRows.map((r) => [r[0], r[2]]) },
+      monthly: { source: 'results/multi_signal/full_replay/stats.json#versions.P2.total.monthly', series: [['2024-01', -0.3], ['2024-02', 3.0]] },
+      trades: { source: 'results/multi_signal/full_replay/P2/fills.csv', total: 221, items: p2Items, methodology: 'Nautilus' },
+      series_by_period: {
+        nodom_2021_2023: {
+          equity: { source: 'results/multi_signal/full_replay/P1/daily.csv', series: [['2021-01-01', 10, 0], ['2021-01-02', 20, 0]] },
+          drawdown: { source: 'results/multi_signal/full_replay/P1/daily.csv', series: [['2021-01-01', 0], ['2021-01-02', 0]] },
+          monthly: { source: 'results/multi_signal/full_replay/stats.json#versions.P1.total.monthly', series: [['2021-01', 10.5]] },
+          trades: { source: 'results/multi_signal/full_replay/P1/fills.csv', total: 2, items: p1Items, methodology: 'Nautilus' },
+        },
+        dom_2024_2026: {
+          equity: { source: 'results/multi_signal/full_replay/P2/daily.csv', series: equityRows },
+          drawdown: { source: 'results/multi_signal/full_replay/P2/daily.csv', series: equityRows.map((r) => [r[0], r[2]]) },
+          monthly: { source: 'results/multi_signal/full_replay/stats.json#versions.P2.total.monthly', series: [['2024-01', -0.3], ['2024-02', 3.0]] },
+          trades: { source: 'results/multi_signal/full_replay/P2/fills.csv', total: 221, items: p2Items, methodology: 'Nautilus' },
+        },
+      },
+    },
+    full_replay: {
+      source: 'results/multi_signal/full_replay/stats.json',
+      generated_at: '2026-12-25T16:58:35+00:00',
+      data: {
+        schema: 'btc_multi_signal_full_replay_stats_v1',
+        research_only: true,
+        promotion_warning: 'Research only. Not approved for paper or real money.',
+        versions: {
+          P1: { model: 'P1_no_DOM', window: { start: '2021-01-01', end_exclusive: '2024-01-01' }, total: { trades: { trades: 171 }, total_return_simple_pct: 67.46, annual_return_simple_pct: 22.49, sharpe: 1.5, max_drawdown_pct: 14.8, stagnation_days: 215, stagnation_end: '2023-01-19' } },
+          P2: { model: 'P2_v1_DOM', window: { start: '2024-01-01', end_exclusive: '2026-12-15' }, total: { trades: { trades: 221 }, total_return_simple_pct: 57.51, annual_return_simple_pct: 19.45, sharpe: 1.326, max_drawdown_pct: 25.18, stagnation_days: 559, stagnation_end: '2026-11-12' } },
+        },
+      },
+    },
+  })
+}
+
 function setupFetch(initial: Record<string, unknown> = {}) {
   const controls: any = {
     score: makeScore(),
@@ -513,7 +626,8 @@ describe('ModelPage', () => {
     expect(live2).not.toHaveTextContent('muestra insuficiente')
     expect(live2).toHaveTextContent('2,33')
     expect(live2).toHaveTextContent('60,00')
-    expect(live2).toHaveTextContent('/api/hourly-flow/model-trades')
+    expect(live2).toHaveTextContent('las operaciones simuladas que ya cerraron')
+    expect(live2).not.toHaveTextContent('/api/hourly-flow/model-trades')
   })
 
   it('shows normal/inusual only against available history with the comparison stated', async () => {
@@ -855,6 +969,149 @@ describe('ModelPage', () => {
     expect(replay).toHaveTextContent('171')
     expect(replay).toHaveTextContent('221')
     expect(screen.getByTestId('live-simulated-block')).toBeInTheDocument()
+  })
+
+  it('uses the full Nautilus period for the warning and the period selector for curve, months and trades', async () => {
+    setupFetch({ results: makeNautilusResults() })
+    renderPage('/modelo?tab=resultados')
+    const bt = await screen.findByTestId('backtesting-block')
+
+    // Warning uses the whole 2024–26 period (221 trades): total, ten best, the rest.
+    expect(bt).toHaveTextContent('221 operaciones')
+    expect(bt).toHaveTextContent(/\+57,51 %/)
+    expect(bt).toHaveTextContent(/\+71,77 %/)
+    expect(bt).toHaveTextContent(/-14,26 %/)
+    expect(bt).not.toHaveTextContent(/mejores 4/)
+    expect(bt).not.toHaveTextContent(/últimas 25/)
+
+    // Default period is 2024–26 con DOM.
+    const selector = screen.getByTestId('period-selector')
+    expect(within(selector).getByRole('button', { name: '2024–26 con DOM' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByTestId('backtesting-equity-chart')).toHaveAttribute('data-period', 'dom_2024_2026')
+    expect(bt).toHaveTextContent('-0,30 %')
+    expect(screen.getByTestId('trade-count')).toHaveTextContent('Mostrando 221 de 221')
+
+    // Switching to 2021–23 drives its own curve, months and trades (never joined).
+    await userEvent.click(within(selector).getByRole('button', { name: '2021–23 sin DOM' }))
+    expect(screen.getByTestId('backtesting-equity-chart')).toHaveAttribute('data-period', 'nodom_2021_2023')
+    expect(bt).toHaveTextContent('10,50 %')
+    expect(bt).not.toHaveTextContent('-0,30 %')
+    expect(screen.getByTestId('trade-count')).toHaveTextContent('Mostrando 2 de 2')
+    expect(within(screen.getByTestId('backtesting-trades')).getByText('Largo')).toBeInTheDocument()
+
+    // 2018–19 only has research metrics: no curve, monthly table or trades are invented.
+    await userEvent.click(within(selector).getByRole('button', { name: '2018–19 spot · sin DOM' }))
+    expect(screen.queryByTestId('backtesting-equity-chart')).toBeNull()
+    expect(bt).toHaveTextContent(/Sin serie de equidad disponible/i)
+    expect(bt).toHaveTextContent(/Sin operaciones/i)
+  })
+
+  it('draws a larger percent equity chart with its own drawdown panel and shaded stagnation', async () => {
+    setupFetch({ results: makeNautilusResults() })
+    renderPage('/modelo?tab=resultados')
+    await screen.findByTestId('backtesting-block')
+    const host = screen.getByTestId('backtesting-equity-chart')
+    const svg = within(host).getByTestId('model-equity-svg')
+    expect(Number(svg.getAttribute('height'))).toBeGreaterThanOrEqual(340)
+    expect(within(host).getByTestId('equity-panel')).toBeInTheDocument()
+    expect(within(host).getByTestId('drawdown-panel')).toBeInTheDocument()
+    expect(within(host).getByTestId('stagnation-band')).toBeInTheDocument()
+    expect(host).toHaveTextContent(/Estancamiento: 559 días/)
+    expect(host).toHaveTextContent(/Equidad acumulada/)
+    expect(host).toHaveTextContent(/Caída desde el máximo/)
+    expect(host).toHaveTextContent(/0 %/)
+    expect(host.textContent).not.toContain('00:00 UTC')
+    expect(host.textContent).not.toContain('UTC')
+  })
+
+  it('fixes period headers, ratios and trade dates, and moves paths and English warnings into Detalle técnico', async () => {
+    setupFetch({ results: makeNautilusResults() })
+    renderPage('/modelo?tab=resultados')
+    const bt = await screen.findByTestId('backtesting-block')
+
+    const periodHeaders = screen.getByRole('region', { name: 'Métricas por periodo' })
+    const headers = within(periodHeaders).getAllByRole('columnheader')
+    expect(headers.map((h) => h.textContent).join(' | ')).not.toContain('sin DOMspot')
+    expect(headers.map((h) => h.textContent).join(' | ')).not.toContain('DOMNautilus')
+    expect(headers.map((h) => h.textContent).join(' | ')).not.toContain('spot · sin DOMspot')
+    expect(screen.getByTestId('period-methodology-dom_2024_2026')).toHaveTextContent('Nautilus')
+    expect(bt).toHaveTextContent('0,77')
+    expect(bt).not.toHaveTextContent('+0,77')
+
+    const tableWrap = screen.getByTestId('backtesting-trades')
+    const tradesHeader = within(tableWrap).getByText('#')
+    expect((tradesHeader.parentElement as HTMLElement).style.gridTemplateColumns).toContain('minmax(')
+    const firstOpen = within(tableWrap).getAllByText(/^\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}$/)[0]
+    expect(firstOpen.textContent).not.toContain('UTC')
+
+    // Friendly source visible; technical paths and stats.json block live in a closed section.
+    expect(bt).toHaveTextContent('Fuente: Nautilus, 25/12/2026')
+    const details = screen.getByTestId('technical-details')
+    expect(details.tagName.toLowerCase()).toBe('details')
+    expect(details).not.toHaveAttribute('open')
+    expect(within(details).getByText('Detalle técnico')).toBeInTheDocument()
+    expect(within(details).getByTestId('full-replay-block')).toBeInTheDocument()
+    expect(within(details).getByTestId('full-replay-block')).toHaveTextContent('Replay Nautilus completo')
+    const visibleNotes = Array.from(bt.querySelectorAll('.mp-note')).filter((el) => !details.contains(el))
+    for (const note of visibleNotes) {
+      expect(note.textContent).not.toMatch(/results\/multi_signal|stats\.json|ui_data\.json/)
+    }
+    expect(within(bt).queryByText(/Research only/)).toBeNull()
+    expect(within(bt).queryByText(/not approved for/i)).toBeNull()
+  })
+
+  it('shows the missing common statistics with Spanish one-line explanations in Todas las métricas', async () => {
+    setupFetch({ results: makeNautilusResults() })
+    renderPage('/modelo?tab=resultados')
+    await screen.findByTestId('backtesting-block')
+    const allMetrics = screen.getByText('Todas las métricas de cada periodo').closest('details')!
+    const text = allMetrics.textContent
+    for (const label of [
+      'Sortino', 'Ganancia total', 'Ganancia compuesta', 'Mejor operación', 'Peor operación',
+      'Duración media (h)', 'Duración mediana (h)', 'Largos', 'Cortos', 'PF largos', 'PF cortos',
+      'Comisiones', 'Funding pagado', 'Meses positivos',
+    ]) {
+      expect(text).toContain(label)
+    }
+    expect(text).toContain('Retorno ajustado por la volatilidad de las caídas')
+    expect(text).toContain('Resultado acumulado en % del capital')
+    expect(text).toContain('Comisiones pagadas, en % del capital')
+    expect(text).toContain('Funding neto pagado')
+    expect(text).toContain('9,07 %')
+    expect(text).toContain('-1,32 %')
+  })
+
+  it('takes the equity note cost from each period instead of a shared 6,5 bps constant', async () => {
+    setupFetch({ results: makeNautilusResults() })
+    renderPage('/modelo?tab=resultados')
+    const bt = await screen.findByTestId('backtesting-block')
+    expect(bt).toHaveTextContent('comisión 0,055 % por lado y funding incluidos')
+    expect(bt).not.toHaveTextContent('6,5 bps')
+    const selector = screen.getByTestId('period-selector')
+    await userEvent.click(within(selector).getByRole('button', { name: '2021–23 sin DOM' }))
+    expect(bt).toHaveTextContent('comisión 0,055 % por lado y funding incluidos')
+    expect(bt).not.toHaveTextContent('6,5 bps')
+    await userEvent.click(within(selector).getByRole('button', { name: '2018–19 spot · sin DOM' }))
+    expect(bt).toHaveTextContent('comisión 0,065 % por lado y funding incluidos')
+    expect(bt).not.toHaveTextContent('6,5 bps')
+
+    // A legacy payload without cost data must not invent a shared 6,5 bps rate.
+    cleanup()
+    setupFetch({ results: makeResults() })
+    renderPage('/modelo?tab=resultados')
+    const legacy = await screen.findByTestId('backtesting-block')
+    expect(legacy).not.toHaveTextContent('6,5 bps')
+  })
+
+  it('uses plain wording in trades and live simulated copy without endpoint name or article', async () => {
+    setupFetch({ results: makeNautilusResults() })
+    renderPage('/modelo?tab=resultados')
+    const bt = await screen.findByTestId('backtesting-block')
+    expect(bt).toHaveTextContent('Operaciones según Nautilus')
+    expect(bt).not.toHaveTextContent('Operaciones del Nautilus')
+    const live = screen.getByTestId('live-simulated-block')
+    expect(live).toHaveTextContent('Calculado con las operaciones simuladas que ya cerraron')
+    expect(live).not.toHaveTextContent('/api/hourly-flow/model-trades')
   })
 
   it('shows a clear missing-endpoint message only in the backtesting block', async () => {

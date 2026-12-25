@@ -26,6 +26,10 @@ import {
   mapTradesPayload,
   reasonLabel,
   scoreReason,
+  concentrationStats,
+  formatUtcDateTimeNoUtc,
+  resolvePeriodView,
+  periodCostNote,
 } from './modelFormat'
 
 function historyRecord(hourTs, overrides = {}) {
@@ -323,6 +327,98 @@ describe('modelFormat formatting and mapping', () => {
     expect(out.backtesting.tradesTotal).toBe(221)
     expect(out.backtesting.tradesSource).toBe('ui#trades')
     expect(out.full_replay).toBeNull()
+  })
+
+  it('computes whole-period concentration with the ten best trades and the rest', () => {
+    const values = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, -1, -5]
+    const trades = values.map((pnl_pct) => ({ pnl_pct }))
+    const out = concentrationStats(trades)
+    expect(out.count).toBe(12)
+    expect(out.total).toBeCloseTo(49, 10)
+    expect(out.topSum).toBeCloseTo(55, 10)
+    expect(out.rest).toBeCloseTo(-6, 10)
+    expect(out.topCount).toBe(10)
+    // Long list: still the ten best, never only four or the last 25.
+    const many = Array.from({ length: 221 }, (_, i) => ({ pnl_pct: i < 10 ? 5 : (i === 10 ? -20 : -0.1) }))
+    const outMany = concentrationStats(many)
+    expect(outMany.count).toBe(221)
+    expect(outMany.topCount).toBe(10)
+    expect(outMany.topSum).toBeCloseTo(50, 10)
+    expect(outMany.rest).toBeCloseTo(-41, 10)
+  })
+
+  it('formats the cost note plainly from each period and never invents one', () => {
+    expect(periodCostNote({ costs: { fee_pct_per_side: 0.055, funding_included: true } }))
+      .toBe('comisión 0,055 % por lado y funding incluidos')
+    expect(periodCostNote({ costs: { fee_pct_per_side: 0.065, funding_included: true } }))
+      .toBe('comisión 0,065 % por lado y funding incluidos')
+    expect(periodCostNote({})).toBeNull()
+    expect(periodCostNote({ costs: { fee_pct_per_side: null } })).toBeNull()
+  })
+
+  it('formats trade dates without the UTC suffix that used to be clipped', () => {
+    expect(formatUtcDateTimeNoUtc('2026-12-10 16:00:00')).toBe('10/12/2026 16:00')
+    expect(formatUtcDateTimeNoUtc('2026-12-10 16:00:00')).not.toContain('UTC')
+  })
+
+  it('maps and resolves per-period series and trades without joining periods', () => {
+    const payload = mapResultsPayload({
+      status: 'ok',
+      backtesting: {
+        periods: { items: [
+          { id: 'spot_2018_2019', label: '2018–19 spot · sin DOM', has_dom: false, market: 'spot', metrics: { trades: 192 } },
+          { id: 'nodom_2021_2023', label: '2021–23 sin DOM', has_dom: false, market: 'perp', metrics: { trades: 171 } },
+          { id: 'dom_2024_2026', label: '2024–26 con DOM', has_dom: true, market: 'perp', metrics: { trades: 221 } },
+        ] },
+        equity: { source: 'p2', series: [['2024-01-01', 1, 0]] },
+        drawdown: { source: 'p2', series: [['2024-01-01', 0]] },
+        monthly: { source: 'p2', series: [['2024-01', 1]] },
+        trades: { source: 'p2', total: 221, items: [{ id: 1 }] },
+        series_by_period: {
+          nodom_2021_2023: {
+            equity: { source: 'p1', series: [['2021-01-01', 2, 0]] },
+            drawdown: { source: 'p1', series: [['2021-01-01', 0]] },
+            monthly: { source: 'p1', series: [['2021-01', 2]] },
+            trades: { source: 'p1', total: 171, items: [{ id: 7 }, { id: 8 }], methodology: 'Nautilus' },
+          },
+          dom_2024_2026: {
+            equity: { source: 'p2', series: [['2024-01-01', 1, 0]] },
+            drawdown: { source: 'p2', series: [['2024-01-01', 0]] },
+            monthly: { source: 'p2', series: [['2024-01', 1]] },
+            trades: { source: 'p2', total: 221, items: [{ id: 1 }], methodology: 'Nautilus' },
+          },
+        },
+      },
+    })
+    const mapped = payload.backtesting
+    expect(mapped.seriesByPeriod.nodom_2021_2023.trades.items).toHaveLength(2)
+    expect(mapped.seriesByPeriod.nodom_2021_2023.trades.total).toBe(171)
+    expect(mapped.seriesByPeriod.nodom_2021_2023.equity.series).toEqual([['2021-01-01', 2, 0]])
+
+    const p1 = resolvePeriodView(mapped, 'nodom_2021_2023')
+    expect(p1.equity).toEqual([['2021-01-01', 2, 0]])
+    expect(p1.monthly).toEqual([['2021-01', 2]])
+    expect(p1.trades).toHaveLength(2)
+    expect(p1.tradesTotal).toBe(171)
+
+    const spot = resolvePeriodView(mapped, 'spot_2018_2019')
+    expect(spot.equity).toEqual([])
+    expect(spot.monthly).toEqual([])
+    expect(spot.trades).toEqual([])
+    expect(spot.tradesTotal).toBe(0)
+
+    // Old payloads without series_by_period keep the main curve for the default period only.
+    const legacy = mapResultsPayload({
+      status: 'ok',
+      backtesting: {
+        periods: { items: [{ id: 'dom_2024_2026', label: '2024–26 con DOM', has_dom: true, metrics: {} }] },
+        equity: { series: [['2024-01-01', 3, 0]] },
+        monthly: { series: [['2024-01', 3]] },
+        trades: { total: 2, items: [{ id: 2 }] },
+      },
+    })
+    expect(resolvePeriodView(legacy.backtesting, 'dom_2024_2026').equity).toEqual([['2024-01-01', 3, 0]])
+    expect(resolvePeriodView(legacy.backtesting, 'nodom_2021_2023').equity).toEqual([])
   })
 
   it('maps plain Spanish reasons for unavailable/stale/pending/incomplete states', () => {
