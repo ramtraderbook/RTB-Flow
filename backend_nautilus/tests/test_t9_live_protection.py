@@ -57,6 +57,7 @@ def test_stop_gone_at_venue_cancels_once(tmp_path, lat):
     v.pump()
     run(s, v, 2010, 25010, 50000.0, dt=100)
     cancels = [t for t, k, c in v.reqt if k == "cancel_stop"]
+    # The venue had accepted this stop: "unknown order" means gone, at any age.
     assert len(cancels) <= 2, cancels
     assert not problems(s, v), (problems(s, v), v.log[-10:])
 
@@ -185,8 +186,15 @@ def test_entry_unseen_until_reconciliation_gets_one_stop_and_one_target_set(
     enter(s, v)
     run(s, v, 1010, 3000, 50000.0)
     v.drop = None
+    t_reconnect = v.t
     v.reconnect()
     run(s, v, 3010, 12_000, 50000.0)
+    # T13/Z1+item3: the reconnect asks for a detection read at once (no stock
+    # mass status) and confirms with the next available read; the stop is
+    # placed right after reconnect (new figure: ~20 ms, never the old 2 s /
+    # 11 s wait).
+    stop_times = [t for t, kind, _c in v.reqt if kind == "stop"]
+    assert stop_times and stop_times[0] - t_reconnect <= 2_000, (t_reconnect, stop_times)
     assert not problems(s, v), (problems(s, v), v.log[-10:])
     assert v.req["stop"] == 1 and v.req["target"] == 2, v.req
     assert v.stops() == pytest.approx(abs(v.pos), abs=1e-9)
@@ -540,3 +548,16 @@ def test_protection_is_never_denied_by_targets_in_a_fast_trade(tmp_path, directi
     live = [(o["k"], o["q"] - o["z"]) for o in v.o.values() if o["live"]]
     assert not live, live
     assert not problems(s, v), (problems(s, v), v.log[-10:])
+
+
+def test_seed_1801248_never_submits_two_stops_in_the_same_millisecond(tmp_path):
+    """L50/two4.txt: a late-slice row is both active and corrective.
+
+    Its close and stop retries are refused by the venue; the corrective path
+    and the active stop path must not each submit a stop for the same
+    exposure in the same millisecond (S20).
+    """
+    v = _fuzz_one(tmp_path, 1801248, two=True)
+    stop_times = [t for t, kind, _c in v.reqt if kind == "stop"]
+    assert len(stop_times) == len(set(stop_times)), stop_times
+    assert v.mx <= 2_000, v.mx

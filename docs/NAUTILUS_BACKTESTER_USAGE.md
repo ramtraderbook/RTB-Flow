@@ -418,36 +418,139 @@ evaluation:
   position sweeps all remaining reduce-only orders. While a stop is executing
   no target is modified or resized (excess target legs may only be cancelled),
   and rejected stop-resize retries remain covered by the old accepted stop.
-  **Lost reports without a reconnect (T10/S6/S12):** real testnet/mainnet
-  intrabar sessions keep `LiveExecEngineConfig` `reconciliation=True` but
-  `position_check_interval_secs=None` and `open_check_interval_secs=None`.
-  The Nautilus position check treats a failed/empty position answer as flat
-  and invents a closing fill under another position id (the Binance adapter
-  swallows the failed query into `[]`); the open-only check never resolves a
-  missing order, and the `False` variant mis-handles Binance algo stops
-  (orphans after a silent stream) while costing 500-960 request weight/min.
-  Instead, the session runs `PeriodicMassStatusReconciler`
-  (`backend_nautilus/live/mass_status.py`) on exchange event time: a full,
-  instrument-scoped `ExecutionMassStatus` (the adapter's own report
-  generators, reconciled through the public
-  `LiveExecutionEngine.reconcile_execution_mass_status`) every 30 s while
-  flat and every 10 s while a position or a late-entry corrective slice is
-  exposed. A pass that saw any HTTP query exception (the adapter swallows
-  `BinanceError` into `[]`/partial reports) or did not produce all three
-  report lists is discarded and changes nothing. Passes and the adapter's own
-  reconnect mass status share one lock (never two at once, no overlap); the
-  pass only awaits the adapter's async queries (never blocks the event loop).
-  Worst-case request weight is bounded at 60 per pass (`3 x positionRisk` +
-  `openOrders` + `2 x allOrders` + `openAlgoOrders` + `2 x allAlgoOrders` +
-  `2 x userTrades`): 120/min flat (5 % of Binance's 2,400/min) and 360/min
-  exposed (15 %). A pass that repairs cached execution state (an order
-  status/fill or the net position changed) logs one WARNING; the snapshot
-  carries `mass_status_reconciliation` with `last_ts`, `result`, `count`,
-  `repaired_count`, `last_repaired_ts`, `busy_skips` and both intervals.
-  Worst uncovered time for a stop whose report is lost right after a pass:
-  about 10 s plus the query round trip (measured 10.0 s in the A1 sweep).
-  Paper (Sandbox) and `bar_close` keep the stock venue configuration and
-  install no reconciler.
+  **Lost reports without a reconnect (T11/S6/S12/S19/S20):** real
+  testnet/mainnet intrabar sessions keep `LiveExecEngineConfig`
+  `reconciliation=True` but `position_check_interval_secs=None` and
+  `open_check_interval_secs=None`. Instead, `PeriodicMassStatusReconciler`
+  (`backend_nautilus/live/mass_status.py`) runs detection first on exchange
+  event time every 30 s while flat and every 10 s with a position or live
+  order. One read queries only the symbol position, open algo orders and open
+  normal orders (request weight 11) and writes nothing. A read counts only
+  when all three queries succeeded and no material order/position change of
+  the session happened while it was in flight (accepted/updated/filled/
+  canceled/expired orders and fills). A request the venue refuses (rejected
+  new order, cancel/modify rejection, denied) does not change an order or the
+  position, so it neither discards a read nor extends the in-flight settle;
+  strategy retry storms over a lost report no longer starve detection. A
+  discarded read is retried after 1 s. Liveness bound: with each query round
+  trip completing within T seconds, a scheduled read completes and counts
+  within one exposure cadence plus T (10 s + T; T <= 3 s with REST 1 to 3 s
+  = 13 s) even while the venue refuses every strategy retry.
+  Request budget: one read is 11 weight. A reconnect asks for an immediate
+  detection read and allows at most one fast confirmation; every other read
+  start is gated at least 1 s after the previous read start, including several
+  reconnects in a row, so worst-case reads are 120/min = 1320 weight/min
+  (660/min without reconnects). No start/position read is issued: the first
+  healthy counted read is the first rolling anchor. A confirmed difference
+  repair attempt is spaced 12 s (max 5/min). At most 8 session orders can be
+  missing at once (1 entry + up to 3 stops: active, S12 replacement, S18
+  corrective + 2 targets + up to 2 closes) and at most 8 are resolved per
+  attempt; each missing order uses at most one status/algo query (counted at
+  5 weight) + one userTrades query (5) = 10 weight, so missing-order repair is
+  at most 8 * 10 = 80 per attempt = 400/min; position repair uses at most 3 *
+  5 = 15 per attempt. Total reads + repair queries are at most 1320 + 400 =
+  1720 weight/min, leaving 680/min (28 %) of Binance's 2,400/min budget for
+  other REST users of the process.
+  Rolling anchor and trades proof: the anchor is the last counted read in
+  which venue net == cache net with no order in flight and no missing session
+  order; it stores the exchange time, net, filled quantity of each session
+  order, and the trade ids already booked at that moment. Every healthy
+  counted read refreshes the anchor. A confirmed position difference queries
+  userTrades from anchor time minus 1 s overlap to now, split into windows of
+  at most 7 days (Binance limit), 500-trade pages via from_id, with at most 3
+  userTrades queries per repair attempt (page protection: at most 1,500
+  trades in the window; three empty 7-day windows cover up to ~21 days
+  without an anchor). Trades already booked at the anchor are removed by
+  trade id, which handles the same-millisecond edge and a trade visible in
+  the trades query but not yet in the position answer or reverse; per order
+  the remaining venue quantity is compared with what the cache booked since
+  the anchor (current filled minus filled at anchor), so an order with one
+  fill before the anchor and a lost fill after it is found. Before the first
+  anchor, or on any partial/failed/truncated answer or over budget, no
+  position difference is proved. Only a difference (a live session order
+  missing at the venue or a net position difference) shown by two counted
+  reads in a row and not explained by an order in flight is repaired, and only
+  that order or position: each missing order is resolved from its own
+  single-order report and trades (each trade once, no inferred fills, excess
+  trades refused) through the engine's per-report reconciliation; a position
+  difference is repaired only when the anchor-based unbooked trades add up to
+  it and material activity did not happen during the repair. A remaining
+  position difference after order repairs waits for a new read; otherwise it
+  is applied in the venue's direction on the existing position id without
+  inventing a second one. Confirmation compares the underlying venue-cache
+  difference, so transient retry orders no longer alternate the signature.
+  Repair reconciliation shares one lock with the adapter's fallback mass
+  status and never blocks the event loop. One WARNING per repair;
+  `mass_status_reconciliation` adds `reads`, `discarded_reads`,
+  `discarded_by_reason`, `differences`, `confirmed_differences`, `repairs`,
+  `last_difference`, `next_due_ts`, `read_weight`, `retry_interval_s`,
+  `user_trades_query_weight`, `user_trades_page_limit`,
+  `max_user_trades_pages`, `anchor_ts`, `anchor_net`, `repair_interval_s` and
+  `max_missing_orders_per_repair`. T15 (S19/S20/S21): the primary proof books
+  each missing venue trade of a session order by its own trade id on that
+  order (the synthetic `ALGO-*` fill is never booked twice); recent anchors are
+  kept for 120 s so a late agreeing position answer cannot drop the proof, and
+  only trades of orders unknown to the session use the net-anchor proof. Stated
+  wrong-state bounds: a difference visible at the venue is repaired (or said
+  CRITICAL and entries held) within 30 s plus the REST round trip; a stale
+  position answer agreeing with a wrong cache can hide it at most 120 s
+  (`STALE_PROOF_BOUND_MS` = 150 s plus REST). After 3 unproved attempts
+  (`~36 s`) a CRITICAL is logged, the snapshot exposes `unproved_difference`,
+  `entries_held` and `entries_hold_reason`, and new entries are held with
+  `mass_status_unproved` (exits and stops are never held). The first detection
+  read is requested at install. A read scheduled while flat never delays an
+  exposed read; an ambiguous cancel rejection for an order younger than 5 s
+  is retried (and cancelled as soon as it is accepted) instead of leaving an
+  orphan. The data pump has no private prefetch buffer (bounded queues keep
+  stock FIFO/order; equal-timestamp quotes cost linear time) and the delay
+  monitor removes the exchange clock offset from server time (or the session
+  minimum window), so the clock neither holds entries for a session nor hides
+  a 1.5 s burst. Start with an existing position: paper
+  Sandbox boots flat; on real/testnet lanes Nautilus startup reconciliation
+  runs before strategy on_start, and a venue position/order already booked in
+  the cache makes `_check_native_bracket_start_state` latch entries blocked
+  for the session (exits allowed, operator told to flatten/cancel/restart);
+  its first equal counted read anchors it once, without double counting. A
+  start position not booked in the cache never produces an equal counted
+  read, so no anchor exists and detection proves no position difference
+  (fail-closed; never invents a position). The Binance client subclass holds
+  a synthetic ALGO FINISHED fill up to 1 s for the real trades, releasing it on
+  the event loop thread, books the fill once (also when the stop exceeds the
+  executed quantity), and still books it if no trades arrive. Its single-order
+  status reports carry the one-way venue position id (`{instrument}-BOTH`)
+  when Nautilus omits it (Z2). A `-2011` cancel rejection no longer queries
+  the order; the detection pass resolves it. Pending stops count as cover
+  before any forced retry. On a user-stream reconnect the client no longer
+  runs the adapter's full mass status; it requests detection at once, orders
+  active before the request are settled for the detection and its confirmation
+  (Z1); an entry whose reports were all lost recovers its stop about 20 ms
+  after reconnect (unseen-entry probe final figure 2.0 s total, the
+  pre-reconnect gap, versus 11 s before the repair). Truth closes for cached
+  exposure without a cover are spaced 2 s (Z4). A late-slice row that is also
+  the active trade is owned by the corrective stop/close service; the active
+  stop path never stacks a second stop (seed 1801248). Slow-REST soak (20
+  sessions, REST 1-3 s, lost stop reports, all retries refused): 20/20
+  recovered, worst first counted read 9.4 s (bound 13 s); worst phantom cache
+  position without live venue stop/close cover 10.25 s at 1.297 s REST
+  versus 7.4 s at fast REST (difference 2.85 s, about two round trips; was
+  50.6 s). Paper (Sandbox) and `bar_close` keep the stock venue configuration
+  and install no reconciler.
+  **Cached truth and periodic safety net (T12/S6/S12/S20):** the protection
+  owner derives open exposure from the cache's net position together with
+  entry orders still open or of unknown outcome, never from a single flag that
+  one event may have cleared. Any session quantity the cache shows without
+  live stop/close cover is protected or closed reduce-only on the next event
+  (late slice, second entry, refused entry that fills later, duplicate report).
+  Every live-intrabar trade/quote tick also runs a cached-only safety net on
+  exchange time: it compares net position, live covers and belief, starts
+  normal protection when they disagree for more than about 1 s, logs one
+  CRITICAL per episode and exposes `safety_net_count`/`safety_net_last` in the
+  session snapshot; healthy sessions stay silent and an in-flight order that
+  explains the difference suppresses action. Entry rollback never clears the
+  belief or live stops while cache or an open trade row still shows exposure.
+  A wrong cache is still found by T11 from the venue position/order read and
+  repaired in the venue's direction; the owner truth then protects or closes
+  the repaired exposure.
   **Request ceiling on testnet/mainnet (T9):** the Nautilus risk engine denies
   new orders above 5 per second, which is the hard cap for new orders (at most
   50 per 10 s and 300 per minute). Cancels are capped at 4 per second, and all

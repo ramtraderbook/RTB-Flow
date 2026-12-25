@@ -104,7 +104,8 @@ def test_lost_stop_report_is_repaired_within_the_exposure_interval(
     assert v.stops() + 1e-9 >= abs(v.pos)
     # Worst uncovered time: at most the 10 s exposure cadence plus the query
     # round trip and the next tick.
-    assert v.t - t0 <= 10_500, v.t - t0
+    # 10 s exposure cadence plus the short confirmation/repair reads.
+    assert v.t - t0 <= 12_000, v.t - t0
     warnings = [
         r for r in caplog.records
         if r.levelno == logging.WARNING and "mass status" in r.getMessage()
@@ -143,11 +144,8 @@ def test_flat_session_waits_for_the_30s_cadence(make):
     "failing_query",
     [
         "query_open_orders",
-        "query_all_orders",
         "query_open_algo_orders",
-        "query_all_algo_orders",
         "query_futures_position_risk",
-        "query_user_trades",
     ],
 )
 def test_any_failed_query_discards_the_pass_and_changes_nothing(
@@ -168,18 +166,20 @@ def test_any_failed_query_discards_the_pass_and_changes_nothing(
     before_req = Counter(v.req)
     _run(s, v, 13_000)
     status = reconciler.status()
-    assert status["count"] == 1
+    assert status["count"] >= 1
     assert status["result"] == "incomplete"
-    assert v.req == before_req  # no order was sent from a partial mass status
+    assert status["discarded_reads"] >= 1
+    assert status["last_discarded_reason"] == "incomplete"
+    assert v.req == before_req  # no order was sent from a partial read
     assert v.stops() == 0
     assert v.cache.order(ClientOrderId(stop_cid)).status == before_status
     assert v.cache.positions_open(instrument_id=v.inst.id) is not None
 
-    # Complete answers again: the next complete pass repairs the stop.
+    # Complete answers again: two complete reads repair the stop.
     setattr(v, failing_query, original)
     _run(s, v, 25_000)
     assert v.stops() + 1e-9 >= abs(v.pos)
-    assert reconciler.status()["result"] == "repaired"
+    assert reconciler.status()["repaired_count"] == 1
     assert not D.problems(s, v)
 
 
@@ -227,6 +227,32 @@ class _FakeEngine:
         self.reconciled.append(report)
 
 
+class _SlowAccount:
+    def __init__(self) -> None:
+        self.running = 0
+        self.max_running = 0
+        self.report_queries = 0
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def query_futures_position_risk(self, symbol=None, **k):
+        self.running += 1
+        self.max_running = max(self.max_running, self.running)
+        self.report_queries += 1
+        self.started.set()
+        try:
+            await self.release.wait()
+        finally:
+            self.running -= 1
+        return []
+
+    async def query_open_orders(self, symbol=None, **k):
+        return []
+
+    async def query_open_algo_orders(self, symbol=None, **k):
+        return []
+
+
 class _SlowClient:
     def __init__(self):
         from nautilus_trader.model.identifiers import AccountId, ClientId, Venue
@@ -234,34 +260,25 @@ class _SlowClient:
         self.id = ClientId("BINANCE")
         self.account_id = AccountId("BINANCE-USDT_FUTURES-master")
         self.venue = Venue("BINANCE")
+        self._account = _SlowAccount()
+        self._http_account = self._account
+        self._futures_http_account = self._account
         self.running = 0
         self.max_running = 0
-        self.report_queries = 0
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
+        self.started = self._account.started
+        self.release = self._account.release
         self.reconnect_started = asyncio.Event()
         self.reconnect_release = asyncio.Event()
         self.reconnect_calls = 0
 
-    async def generate_order_status_reports(self, command):
-        self.running += 1
-        self.max_running = max(self.max_running, self.running)
-        self.report_queries += 1
-        self.started.set()
-        await self.release.wait()
-        self.running -= 1
-        return []
-
-    async def generate_fill_reports(self, command):
-        return []
-
-    async def generate_position_status_reports(self, command):
-        return []
+    @property
+    def report_queries(self):
+        return self._account.report_queries
 
     async def generate_mass_status(self, lookback_mins=None):
         self.reconnect_calls += 1
         self.running += 1
-        self.max_running = max(self.max_running, self.running)
+        self.max_running = max(self.max_running, self.running + self._account.running)
         try:
             self.reconnect_started.set()
             await self.reconnect_release.wait()
@@ -287,20 +304,20 @@ def test_pass_and_reconnect_mass_status_never_overlap():
         reconciler.poll(11_500.0, exposed=True)  # first pass is due
         _drain(loop)
         assert client.started.is_set()
-        # While our pass awaits its queries, the adapter's reconnect path
+        # While our read awaits its queries, the adapter's reconnect path
         # requests its own mass status: it must wait, never run concurrently.
         reconnect_task = loop.create_task(client.generate_mass_status(lookback_mins=None))
         _drain(loop)
         assert not reconnect_task.done()
         assert client.reconnect_calls == 0
-        assert client.max_running == 1
+        assert client.running + client._account.running == 1
         # A second poll while the pass is in flight does nothing.
         reconciler.poll(25_000.0, exposed=True)
         _drain(loop)
         assert client.report_queries == 1
         client.release.set()
         _drain(loop)
-        assert len(engine.reconciled) == 1
+        assert reconciler.status()["count"] == 1
         # Our pass released the lock; only now may the reconnect's own mass
         # status start (serialized, never overlapping).
         assert not reconnect_task.done()
@@ -308,8 +325,6 @@ def test_pass_and_reconnect_mass_status_never_overlap():
         _drain(loop)
         loop.run_until_complete(asyncio.wait_for(reconnect_task, 1.0))
         assert reconnect_task.result() == "reconnect-mass-status"
-        assert client.max_running == 1
-        assert reconciler.status()["count"] == 1
         assert reconciler.status()["result"] == "unchanged"
     finally:
         loop.close()
@@ -329,7 +344,7 @@ def test_adapter_mass_status_in_flight_makes_the_pass_skip_busy():
         reconciler.poll(1_000.0, exposed=True)
         reconciler.poll(11_500.0, exposed=True)
         _drain(loop)
-        assert client.report_queries == 0  # never two mass statuses at once
+        assert client.report_queries == 0  # never two reads/reconciliations at once
         assert reconciler.status()["busy_skips"] == 1
         assert reconciler.status()["count"] == 0
         client.reconnect_release.set()
@@ -361,10 +376,11 @@ def test_pass_does_not_block_the_event_loop():
 
         assert loop.run_until_complete(asyncio.wait_for(ticker(), 1.0)) == "ran"
         assert ticks["n"] == 5
-        assert engine.reconciled == []  # our pass is still awaiting its queries
+        assert reconciler.status()["count"] == 0  # our read is still awaiting queries
         client.release.set()
         _drain(loop)
-        assert len(engine.reconciled) == 1
+        assert reconciler.status()["count"] == 1
+        assert reconciler.status()["result"] == "unchanged"
     finally:
         loop.close()
 
@@ -394,15 +410,15 @@ def test_request_weight_is_bounded_against_the_2400_per_minute_budget(make):
             return _orig(*a, **k)
 
         setattr(v, name, wrapper)
-    _run(s, v, 13_000)  # one pass while exposed (at ~11 s)
+    _run(s, v, 13_000)  # one read while exposed (at ~11 s)
     assert s.__dict__["_live_mass_status_reconciler"].status()["count"] == 1
     assert calls["query_open_orders"] == 1
     assert calls["query_open_algo_orders"] == 1
-    assert 1 <= calls["query_futures_position_risk"] <= 3
-    assert 1 <= calls["query_all_orders"] <= 2
-    assert 1 <= calls["query_all_algo_orders"] <= 2
-    assert 1 <= calls["query_user_trades"] <= 2
-    assert sum(calls.values()) <= MASS_STATUS_MAX_QUERIES_PER_PASS
+    assert calls["query_futures_position_risk"] == 1
+    assert calls["query_all_orders"] == 0
+    assert calls["query_all_algo_orders"] == 0
+    assert calls["query_user_trades"] == 0
+    assert sum(calls.values()) == 3 <= MASS_STATUS_MAX_QUERIES_PER_PASS
 
 
 def test_http_account_observer_targets_exist_on_the_real_binance_client(make):

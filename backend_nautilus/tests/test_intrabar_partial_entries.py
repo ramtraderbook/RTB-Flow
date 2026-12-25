@@ -35,6 +35,7 @@ from backend_nautilus.signals.yaml_signal_strategy import (
     YAMLSignalStrategy,
     YAMLSignalStrategyConfig,
 )
+
 from backend_nautilus.tests.test_intrabar_evaluation import (
     _BASE_MS,
     _make_trade_tick,

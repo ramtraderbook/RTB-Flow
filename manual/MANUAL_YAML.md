@@ -754,21 +754,33 @@ entrada tardío de reconciliación programa desde el evento vivo más reciente (
 su `ts_event` viejo), sin apilar un segundo stop; posición plana cancela todo
 reduce-only restante. Con un stop ejecutando no se redimensionan targets (solo
 se cancelan patas sobrantes) y un resize rechazado mantiene el stop viejo
-hasta el reintento cubriente. Las sesiones live intrabar testnet/mainnet usan
-reconciliación Nautilus 1.231 con `reconciliation=True` y SIN open-check ni
-position-check (`position_check_interval_secs=None`: una consulta de posición
-fallida se traga como `[]`, Nautilus la lee como plana e inventa un fill de
-cierre; `open_check_interval_secs=None`: el only-open nunca resuelve una orden
-ausente y el modo `False` deja huérfanos con algo stops de Binance). Los
-reportes perdidos los repara un `ExecutionMassStatus` completo, acotado al
-instrumento, cada 30 s (10 s con posición/slice correctiva expuesta), solo si
-todas las consultas salieron bien (si una falla o queda parcial no cambia
-nada), serializado con el mass status del reconnect, sin bloquear el event
-loop y con peso máximo acotado (60 por pase = 120/min plano / 360/min
-expuesto, contra 2.400/min); un WARNING por pase que repara y estado
-`mass_status_reconciliation` (`last_ts`, `result`, `count`) en el snapshot. Un
-stop cuyo reporte se pierde se repone en ~10 s peor caso. Paper y `bar_close`
-no cambian.
+hasta el reintento cubriente. Las sesiones live intrabar testnet/mainnet usan reconciliación Nautilus 1.231
+con `reconciliation=True` y SIN open-check ni position-check
+(`position_check_interval_secs=None`: una consulta de posición fallida se traga
+como `[]`, Nautilus la lee como plana e inventa un fill de cierre;
+`open_check_interval_secs=None`: el only-open nunca resuelve una orden ausente
+y el modo `False` deja huérfanos con algo stops de Binance). El reconciliador
+(`backend_nautilus/live/mass_status.py`) detecta primero en tiempo de exchange
+cada 30 s plano y cada 10 s con posición u orden viva: lee solo posición,
+órdenes algo abiertas y órdenes normales abiertas (peso 11; 22/min plano,
+66/min expuesto), sin escribir nada. Una lectura cuenta solo si las tres
+consultas salieron bien y no hubo evento de orden, submit, cancel, modify ni
+fill de la sesión durante la lectura; si se descarta se reintenta a 1 s (hasta
+660/min = 27,5 % de 2.400/min). Solo una diferencia vista por dos lecturas
+contadas seguidas y no explicada por una orden en vuelo se repara: cada orden
+ausente con su reporte único y sus trades una sola vez (sin fills inferidos) y
+una diferencia de posición restante en la dirección del venue sobre el position
+id existente. Un lock serializa la reparación con el mass status del reconnect;
+un WARNING por reparación; `mass_status_reconciliation` expone `last_ts`,
+`result`, `count`, `reads`, `discarded_reads`, `differences`, `repairs`,
+`last_difference` y `next_due_ts`. Peor caso medido de stop con reporte perdido:
+11,2 s. La subclase del cliente Binance
+(`backend_nautilus/live/binance_exec_client.py`) retiene el fill sintético de
+ALGO FINISHED hasta 1 s para los trades reales y contabiliza una sola vez
+(también si el stop excede la cantidad ejecutada); si los trades no llegan, el
+fill se registra igual. Un `-2011` al cancelar un stop ya no llama a
+`query_order`; los stops pendientes cuentan como cobertura antes de un
+reintento forzado. Paper y `bar_close` no cambian.
 **Tope de órdenes y prioridad de protección (T9):** el risk engine limita a 5
 órdenes nuevas por segundo; targets y entradas gastan como máximo 2 (entrada
 más un target) y el resto queda reservado para stop protector, reemplazo de
