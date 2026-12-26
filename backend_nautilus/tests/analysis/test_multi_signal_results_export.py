@@ -560,7 +560,7 @@ def test_exporter_derives_all_nautilus_trades_from_fills_and_matches_stats(tmp_p
     assert items_by_id["nodom_2021_2023"]["metrics"]["funding_pagado"] == pytest.approx(-0.02)
     assert items_by_id["dom_2024_2026"]["metrics"]["comisiones"] == pytest.approx(0.11)
     assert items_by_id["spot_2018_2019"]["costs"]["fee_pct_per_side"] == pytest.approx(0.065)
-    assert items_by_id["spot_2018_2019"]["costs"]["funding_included"] is True
+    assert items_by_id["spot_2018_2019"]["costs"]["funding_included"] is False
     assert items_by_id["nodom_2021_2023"]["costs"]["fee_pct_per_side"] == pytest.approx(0.055)
     assert items_by_id["dom_2024_2026"]["costs"]["fee_pct_per_side"] == pytest.approx(0.055)
     assert items_by_id["dom_2024_2026"]["costs"]["funding_included"] is True

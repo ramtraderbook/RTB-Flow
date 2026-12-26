@@ -1,0 +1,875 @@
+#!/usr/bin/env python3
+"""Supervisor and manual controls for the MAREA model paper bot (simulated).
+
+Commands: start, stop, status, pause, resume, flatten.
+No Windows auto-start is registered; everything is started manually.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend_nautilus.model_bot.config import (  # noqa: E402
+    ACCOUNT_IDS,
+    BOT_ID,
+    DEFAULT_STATE_ROOT,
+    DISPLAY_NAME,
+)
+from backend_nautilus.model_bot.state import FileLock  # noqa: E402
+
+SUPERVISOR_DIR_NAME = "_supervisor"
+BACKOFF_SEQUENCE = (5.0, 15.0, 45.0, 120.0, 300.0)
+STABLE_RESET_S = 120.0
+POLL_S = 0.5
+STOP_TIMEOUT_S = 20.0
+HEARTBEAT_STALE_S = 120.0
+STARTUP_GRACE_S = 60.0
+FRESH_HEARTBEAT_S = 30.0
+KILL_WAIT_S = 5.0
+START_TIMEOUT_S = 60.0
+LOG_MAX_BYTES = 1_000_000
+LOG_BACKUPS = 5
+
+
+def _venv_python() -> str:
+    if os.name == "nt":
+        local = ROOT / ".venv-nautilus" / "Scripts" / "python.exe"
+    else:
+        local = ROOT / ".venv-nautilus" / "bin" / "python"
+    if local.is_file():
+        return str(local)
+    return str(sys.executable)
+
+
+def _atomic_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+    last = None
+    for _ in range(30):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            last = exc
+            time.sleep(0.02)
+    if last is not None:
+        raise last
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _supervisor_dir(state_root: Path, bot_id: str) -> Path:
+    return Path(state_root) / bot_id / SUPERVISOR_DIR_NAME
+
+
+def _account_dir(state_root: Path, bot_id: str, account: str) -> Path:
+    return Path(state_root) / bot_id / account
+
+
+def _rotate_log(path: Path) -> None:
+    try:
+        if not path.is_file() or path.stat().st_size < LOG_MAX_BYTES:
+            return
+        for idx in range(LOG_BACKUPS - 1, 0, -1):
+            src = path.with_name(path.name + f".{idx}")
+            dst = path.with_name(path.name + f".{idx + 1}")
+            if src.is_file():
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
+        try:
+            os.replace(path, path.with_name(path.name + ".1"))
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def _is_locked(path: Path) -> bool:
+    lock = FileLock(path)
+    if lock.acquire():
+        lock.release()
+        return False
+    return True
+
+
+def _sanitized_env() -> dict[str, str]:
+    env = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper.startswith(("BINANCE_", "TESTNET_", "MAINNET_")):
+            continue
+        if "API_KEY" in upper or "API_SECRET" in upper or "TOKEN" in upper or "SECRET" in upper:
+            continue
+        env[key] = value
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def _set_low_priority() -> None:
+    try:
+        import psutil
+
+        proc = psutil.Process()
+        if os.name == "nt":
+            proc.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+        else:
+            proc.nice(10)
+    except Exception:
+        pass
+
+
+def _spawn_detached(cmd: list[str], log_path: Path, cwd: Path) -> int:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    _rotate_log(log_path)
+    out = open(log_path, "a", encoding="utf-8")
+    try:
+        kwargs: dict = {
+            "cwd": str(cwd),
+            "stdin": subprocess.DEVNULL,
+            "stdout": out,
+            "stderr": subprocess.STDOUT,
+            "env": _sanitized_env(),
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        else:
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **kwargs)
+        return int(proc.pid)
+    finally:
+        try:
+            out.close()
+        except Exception:
+            pass
+
+
+def _supervisor_state_path(state_root: Path, bot_id: str) -> Path:
+    return _supervisor_dir(state_root, bot_id) / "supervisor_state.json"
+
+
+def _stop_file(state_root: Path, bot_id: str) -> Path:
+    return _supervisor_dir(state_root, bot_id) / "stop.request"
+
+
+def _lock_path(state_root: Path, bot_id: str) -> Path:
+    return _supervisor_dir(state_root, bot_id) / "supervisor.lock"
+
+
+def _write_control(state_root: Path, bot_id: str, accounts, command: str) -> list[str]:
+    written = []
+    for account in accounts:
+        control = _account_dir(state_root, bot_id, account) / "control"
+        control.mkdir(parents=True, exist_ok=True)
+        path = control / f"{command}.request"
+        path.write_text(
+            json.dumps({"command": command, "id": uuid.uuid4().hex, "ts_ms": int(time.time() * 1000)}),
+            encoding="utf-8",
+        )
+        written.append(str(path))
+    return written
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        import psutil
+
+        proc = psutil.Process(int(pid))
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except Exception:
+        return False
+
+
+def _identify_worker(state_root: Path, bot_id: str, account: str):
+    """("ours", process) only when the lock, pid, start time and command all agree.
+
+    Otherwise ("stale", why) with the record removed, ("unverified", why) when the
+    lock is held by someone who cannot be proved to be our worker, or ("none", "").
+    """
+    root = _account_dir(state_root, bot_id, account)
+    record_path = root / "worker.pid"
+    held = _is_locked(root / "worker.lock") if (root / "worker.lock").exists() else False
+    record = _read_json(record_path)
+    if record is None:
+        return ("unverified", "lock held without a process record") if held else ("none", "")
+
+    def stale(why: str):
+        record_path.unlink(missing_ok=True)
+        return ("unverified" if held else "stale"), why
+
+    if not held:
+        return stale("its lock is free")
+    try:
+        import psutil
+
+        process = psutil.Process(int(record["pid"]))
+        born = process.create_time()
+        command = process.cmdline()
+    except Exception:
+        return stale("its process is gone")
+    if abs(born - float(record.get("create_time") or 0.0)) > 1.0:
+        return stale("the pid now belongs to a newer process")
+
+    def option(name: str) -> str | None:
+        return command[command.index(name) + 1] if name in command[:-1] else None
+
+    ours = (
+        any(Path(part).name == "run_model_paper.py" for part in command)
+        and option("--account") == account
+        and option("--bot-id") == bot_id
+        and Path(option("--state-root") or ".").resolve() == Path(state_root).resolve()
+    )
+    if not ours:
+        return stale("its command line is not this worker")
+    return "ours", process
+
+
+def _clear_worker(state_root: Path, bot_id: str, account: str) -> tuple[bool, str]:
+    """Stop a worker this supervisor did not start; kill only what is verified."""
+    kind, detail = _identify_worker(state_root, bot_id, account)
+    if kind == "none":
+        return True, ""
+    if kind == "stale":
+        return True, f"account {account}: stale process record removed ({detail}); nothing killed"
+    if kind == "unverified":
+        return False, f"account {account}: not killed, {detail}"
+    pid = detail.pid
+    if not _kill_and_confirm(detail, []):
+        return False, f"account {account}: orphan worker {pid} did not exit"
+    (_account_dir(state_root, bot_id, account) / "worker.pid").unlink(missing_ok=True)
+    return True, f"account {account}: orphan worker {pid} stopped"
+
+
+# ── supervisor body ──────────────────────────────────────────────────────────
+
+
+def _children(pid: int) -> list:
+    """Processes under a worker: the venv launcher runs Python as its child."""
+    try:
+        import psutil
+
+        return psutil.Process(pid).children(recursive=True)
+    except Exception:
+        return []
+
+
+def _kill_and_confirm(proc, children: list) -> bool:
+    """Kill a worker and its children; True only once all have exited."""
+    for target in (proc, *children):
+        try:
+            target.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=KILL_WAIT_S)
+    except Exception:  # subprocess or psutil timeout
+        return False
+    if not children:
+        return True
+    import psutil
+
+    return not psutil.wait_procs(children, timeout=KILL_WAIT_S)[1]
+
+
+class AccountChild:
+    def __init__(self, account: str, state_root: Path, bot_id: str,
+                 worker_args: list[str], log_path: Path) -> None:
+        self.account = account
+        self.state_root = state_root
+        self.bot_id = bot_id
+        self.worker_args = worker_args
+        self.log_path = log_path
+        self.proc: subprocess.Popen | None = None
+        self.pid: int | None = None
+        self.status = "starting"
+        self.spawn_time = 0.0
+        self.restart_due = 0.0
+        self.backoff_index = 0
+        self.restarts = 0
+        self.last_exit_code: int | None = None
+        self.last_exit_reason: str | None = None
+        self.stable_since: float | None = None
+        self.stopping = False
+        self.heartbeat: float | None = None
+        self.hung_reason: str | None = None
+        self.hung_children: list = []
+
+    def command(self) -> list[str]:
+        return [
+            _venv_python(), "-B", str(ROOT / "scripts" / "run_model_paper.py"),
+            "--account", self.account,
+            "--bot-id", self.bot_id,
+            "--state-root", str(self.state_root),
+            "--log-file", str(self.log_path),
+            *self.worker_args,
+        ]
+
+    def _clear_orphan(self) -> bool:
+        cleared, message = _clear_worker(self.state_root, self.bot_id, self.account)
+        if message:
+            logging.getLogger("model_paper_supervisor").warning("%s %s", DISPLAY_NAME, message)
+        return cleared
+
+    def spawn(self, now: float) -> None:
+        if not self._clear_orphan():
+            delay = BACKOFF_SEQUENCE[min(self.backoff_index, len(BACKOFF_SEQUENCE) - 1)]
+            self.backoff_index = min(self.backoff_index + 1, len(BACKOFF_SEQUENCE) - 1)
+            self.restart_due = now + delay
+            self.status = "blocked"
+            self.last_exit_reason = "lock_held_by_unverified_process"
+            return
+        _rotate_log(self.log_path)
+        cmd = self.command()
+        errors = self.log_path.with_name("worker.err")
+        errors.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_log(errors)
+        with open(errors, "a", encoding="utf-8") as err:
+            self.proc = subprocess.Popen(
+                cmd,
+                cwd=str(ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                env=_sanitized_env(),
+            )
+        self.pid = int(self.proc.pid)
+        self.spawn_time = now
+        self.status = "running"
+        self.restart_due = 0.0
+        self.stable_since = None
+        self.heartbeat = None
+        self.hung_reason = None
+        self.hung_children = []
+
+    def _heartbeat_age(self, now: float) -> float:
+        state = _read_json(_account_dir(self.state_root, self.bot_id, self.account) / "state.json")
+        beat = (state or {}).get("last_heartbeat_ts")
+        if isinstance(beat, (int, float)) and beat / 1000.0 >= self.spawn_time:
+            self.heartbeat = beat / 1000.0
+        since = self.heartbeat or self.spawn_time + STARTUP_GRACE_S
+        return now - since
+
+    def _stop_hung(self, now: float) -> None:
+        if not _kill_and_confirm(self.proc, self.hung_children):
+            self.status = "hung"
+            return
+        self.on_exit(now, self.hung_reason)
+
+    def on_exit(self, now: float, reason: str) -> None:
+        self.last_exit_reason = reason
+        self.last_exit_code = self.proc.returncode if self.proc is not None else None
+        self.proc = None
+        self.pid = None
+        self.hung_reason = None
+        if self.stopping:
+            self.status = "stopped"
+            return
+        delay = BACKOFF_SEQUENCE[min(self.backoff_index, len(BACKOFF_SEQUENCE) - 1)]
+        self.backoff_index = min(self.backoff_index + 1, len(BACKOFF_SEQUENCE) - 1)
+        self.restart_due = now + delay
+        self.restarts += 1
+        self.status = "restarting"
+        logging.getLogger("model_paper_supervisor").warning(
+            "%s account %s exited: %s; restart in %.0f s", DISPLAY_NAME, self.account, reason, delay)
+
+    def tick(self, now: float, stop_requested: bool) -> None:
+        if self.stopping:
+            if self.proc is not None and self.proc.poll() is not None:
+                self.on_exit(now, "stopped")
+            return
+        if self.proc is None:
+            if stop_requested:
+                self.status = "stopped"
+                return
+            if self.restart_due and now < self.restart_due:
+                if self.status != "blocked":
+                    self.status = "restarting"
+                return
+            self.spawn(now)
+            return
+        if self.hung_reason:
+            self._stop_hung(now)
+            return
+        rc = self.proc.poll()
+        if rc is not None:
+            if stop_requested:
+                self.last_exit_code = rc
+                self.last_exit_reason = "stopped"
+                self.proc = None
+                self.pid = None
+                self.status = "stopped"
+            else:
+                self.on_exit(now, f"crashed_exit_{rc}")
+            return
+        age = self._heartbeat_age(now)
+        if age > HEARTBEAT_STALE_S and not stop_requested:
+            self.hung_reason = f"hung_no_heartbeat_{int(age)}s"
+            self.hung_children = _children(self.pid)
+            logging.getLogger("model_paper_supervisor").warning(
+                "%s account %s %s; killing pid %s", DISPLAY_NAME, self.account,
+                self.hung_reason, self.pid)
+            self._stop_hung(now)
+            return
+        # Backoff resets only after a stable run with fresh heartbeats.
+        if self.heartbeat is None or age > FRESH_HEARTBEAT_S:
+            self.stable_since = None
+        elif self.stable_since is None:
+            self.stable_since = now
+        elif now - self.stable_since >= STABLE_RESET_S:
+            self.backoff_index = 0
+        self.status = "running"
+
+    def status_dict(self) -> dict:
+        return {
+            "account": self.account,
+            "status": self.status,
+            "pid": self.pid,
+            "restarts": self.restarts,
+            "backoff_index": self.backoff_index,
+            "restart_due_at": self.restart_due or None,
+            "last_exit_code": self.last_exit_code,
+            "last_exit_reason": self.last_exit_reason,
+            "log": str(self.log_path),
+        }
+
+
+def _worker_common_args(args) -> list[str]:
+    out: list[str] = []
+    if args.decision_source:
+        out += ["--decision-source", str(args.decision_source)]
+    if args.config:
+        out += ["--config", str(args.config)]
+    if args.poll_interval is not None:
+        out += ["--poll-interval", str(args.poll_interval)]
+    if args.dry_run:
+        out.append("--dry-run")
+    if args.synthetic_decisions:
+        out.append("--synthetic-decisions")
+        out += ["--synthetic-stage-seconds", str(args.synthetic_stage_seconds)]
+    out += ["--log-level", str(args.log_level)]
+    return out
+
+
+def _run_supervisor(args) -> int:
+    state_root = Path(args.state_root)
+    bot_id = args.bot_id
+    sup_dir = _supervisor_dir(state_root, bot_id)
+    sup_dir.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(_lock_path(state_root, bot_id))
+    if not lock.acquire():
+        print(f"{DISPLAY_NAME}: another supervisor is already running for {bot_id}", file=sys.stderr)
+        return 4
+    _set_low_priority()
+    logger = logging.getLogger("model_paper_supervisor")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    _rotate_log(sup_dir / "supervisor.log")
+    handler = RotatingFileHandler(
+        sup_dir / "supervisor.log", maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    logger.propagate = False
+    (sup_dir / "supervisor.pid").write_text(str(os.getpid()), encoding="utf-8")
+
+    worker_args = _worker_common_args(args)
+    workers = {
+        account: AccountChild(
+            account,
+            state_root,
+            bot_id,
+            worker_args,
+            _account_dir(state_root, bot_id, account) / "worker.log",
+        )
+        for account in ACCOUNT_IDS
+    }
+    stop_path = _stop_file(state_root, bot_id)
+    for account in ACCOUNT_IDS:
+        # A stop left over from a previous run must not stop this one.
+        (_account_dir(state_root, bot_id, account) / "control" / "stop.request").unlink(missing_ok=True)
+    running = True
+    stop_seen_at: float | None = None
+    logger.info("%s supervisor starting bot_id=%s state_root=%s dry_run=%s",
+                DISPLAY_NAME, bot_id, state_root, bool(args.dry_run))
+
+    def _handle_signal(signum, frame):
+        nonlocal running
+        running = False
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _handle_signal)
+        except Exception:
+            pass
+
+    try:
+        while True:
+            now = time.time()
+            stop_requested = stop_path.is_file() or not running
+            if stop_requested and stop_seen_at is None:
+                stop_seen_at = now
+                for account, child in workers.items():
+                    child.stopping = True
+                    try:
+                        _write_control(state_root, bot_id, [account], "stop")
+                    except Exception:
+                        pass
+                logger.info("%s stop requested for %s", DISPLAY_NAME, bot_id)
+            for child in workers.values():
+                child.tick(now, stop_requested)
+            payload = {
+                "display_name": DISPLAY_NAME,
+                "bot_id": bot_id,
+                "simulated": True,
+                "approved_for_trading": False,
+                "state_root": str(state_root),
+                "dry_run": bool(args.dry_run),
+                "pid": os.getpid(),
+                "heartbeat_ts": int(now * 1000),
+                "stopping": bool(stop_requested),
+                "accounts": {a: c.status_dict() for a, c in workers.items()},
+            }
+            try:
+                _atomic_json(_supervisor_state_path(state_root, bot_id), payload)
+            except Exception:
+                pass
+            if stop_requested:
+                all_done = all(c.proc is None for c in workers.values())
+                if all_done or (stop_seen_at is not None and now - stop_seen_at > STOP_TIMEOUT_S):
+                    for child in workers.values():
+                        if child.proc is not None and child.proc.poll() is None:
+                            # Our own handle, still running: its pid cannot be reused.
+                            _kill_and_confirm(child.proc, _children(child.proc.pid))
+                    break
+            time.sleep(POLL_S)
+        payload = {
+            "display_name": DISPLAY_NAME,
+            "bot_id": bot_id,
+            "simulated": True,
+            "approved_for_trading": False,
+            "state_root": str(state_root),
+            "dry_run": bool(args.dry_run),
+            "pid": None,
+            "heartbeat_ts": int(time.time() * 1000),
+            "stopping": False,
+            "stopped": True,
+            "accounts": {a: c.status_dict() for a, c in workers.items()},
+        }
+        _atomic_json(_supervisor_state_path(state_root, bot_id), payload)
+        logger.info("%s supervisor stopped", DISPLAY_NAME)
+        try:
+            stop_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return 0
+    finally:
+        lock.release()
+        try:
+            (sup_dir / "supervisor.pid").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+# ── CLI commands ─────────────────────────────────────────────────────────────
+
+
+def _account_list(value: str | None) -> list[str]:
+    if not value or value == "all":
+        return list(ACCOUNT_IDS)
+    accounts = [a.strip().upper() for a in str(value).split(",") if a.strip()]
+    for a in accounts:
+        if a not in ACCOUNT_IDS:
+            raise ValueError(f"unknown account: {a}")
+    return accounts
+
+
+def _read_account_state(state_root: Path, bot_id: str, account: str) -> dict | None:
+    return _read_json(_account_dir(state_root, bot_id, account) / "state.json")
+
+
+def cmd_start(args) -> int:
+    state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
+    bot_id = args.bot_id
+    dry_run = bool(args.dry_run)
+    if args.synthetic_decisions and (not dry_run or args.decision_source or args.config):
+        print(f"{DISPLAY_NAME}: --synthetic-decisions needs --dry-run and no "
+              "--decision-source or --config", file=sys.stderr)
+        return 2
+    if dry_run:
+        default_resolved = DEFAULT_STATE_ROOT.resolve()
+        if not args.state_root:
+            state_root = Path(tempfile.mkdtemp(prefix="model_paper_dry_"))
+        else:
+            try:
+                if state_root.resolve() == default_resolved or default_resolved in state_root.resolve().parents:
+                    print(
+                        f"{DISPLAY_NAME}: dry-run refuses the production paper state root; "
+                        "pass a scratch --state-root",
+                        file=sys.stderr,
+                    )
+                    return 2
+            except OSError:
+                pass
+    if _is_locked(_lock_path(state_root, bot_id)):
+        print(f"{DISPLAY_NAME}: supervisor already running (bot_id={bot_id})")
+        return 0
+    sup_dir = _supervisor_dir(state_root, bot_id)
+    sup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _stop_file(state_root, bot_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+    cmd = [
+        sys.executable, "-B", str(ROOT / "scripts" / "model_paper_supervisor.py"),
+        "_supervise",
+        "--bot-id", bot_id,
+        "--state-root", str(state_root),
+        "--synthetic-stage-seconds", str(args.synthetic_stage_seconds),
+        "--log-level", str(args.log_level),
+    ]
+    if args.decision_source:
+        cmd += ["--decision-source", str(args.decision_source)]
+    if args.config:
+        cmd += ["--config", str(args.config)]
+    if args.poll_interval is not None:
+        cmd += ["--poll-interval", str(args.poll_interval)]
+    if dry_run:
+        cmd.append("--dry-run")
+    if args.synthetic_decisions:
+        cmd.append("--synthetic-decisions")
+    log_path = sup_dir / "supervisor_boot.log"
+    started_ms = int(time.time() * 1000)
+    pid = _spawn_detached(cmd, log_path, ROOT)
+
+    def beating() -> list[str]:
+        return [a for a in ACCOUNT_IDS
+                if ((_read_account_state(state_root, bot_id, a) or {}).get("last_heartbeat_ts") or 0)
+                >= started_ms]
+
+    deadline = time.time() + START_TIMEOUT_S
+    while time.time() < deadline and len(beating()) < len(ACCOUNT_IDS):
+        if not _pid_alive(pid) and not _is_locked(_lock_path(state_root, bot_id)):
+            break
+        time.sleep(0.2)
+    silent = [a for a in ACCOUNT_IDS if a not in beating()]
+    if silent:
+        sup = _read_json(_supervisor_state_path(state_root, bot_id)) or {}
+        why = "; ".join(
+            f"{a}: {((sup.get('accounts') or {}).get(a) or {}).get('last_exit_reason') or 'no heartbeat'}"
+            for a in silent)
+        print(f"{DISPLAY_NAME}: did not start ({why}). See {sup_dir} and the account logs; "
+              "run stop to end the supervisor.", file=sys.stderr)
+        return 1
+    print(
+        f"{DISPLAY_NAME}: started, both accounts report a heartbeat (supervisor pid={pid} "
+        f"bot_id={bot_id} dry_run={dry_run} state_root={state_root})"
+    )
+    return 0
+
+
+def cmd_stop(args) -> int:
+    state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
+    bot_id = args.bot_id
+    stop_path = _stop_file(state_root, bot_id)
+    stop_path.parent.mkdir(parents=True, exist_ok=True)
+    stop_path.write_text(json.dumps({"ts_ms": int(time.time() * 1000)}), encoding="utf-8")
+    locked = _is_locked(_lock_path(state_root, bot_id))
+    if locked:
+        deadline = time.time() + STOP_TIMEOUT_S + 5.0
+        while time.time() < deadline and _is_locked(_lock_path(state_root, bot_id)):
+            time.sleep(0.3)
+    if _is_locked(_lock_path(state_root, bot_id)):
+        print(f"{DISPLAY_NAME}: supervisor did not stop within timeout", file=sys.stderr)
+        return 1
+    left = False
+    for account in ACCOUNT_IDS:
+        cleared, message = _clear_worker(state_root, bot_id, account)
+        left = left or not cleared
+        if message:
+            print(f"{DISPLAY_NAME}: {message}")
+    try:
+        stop_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if left:
+        print(f"{DISPLAY_NAME}: stop failed, a worker was left alone", file=sys.stderr)
+        return 1
+    print(f"{DISPLAY_NAME}: stopped supervisor for {bot_id} (simulated positions kept)")
+    return 0
+
+
+def cmd_status(args) -> int:
+    state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
+    bot_id = args.bot_id
+    sup = _read_json(_supervisor_state_path(state_root, bot_id))
+    locked = _is_locked(_lock_path(state_root, bot_id))
+    accounts = {}
+    for account in ACCOUNT_IDS:
+        state = _read_account_state(state_root, bot_id, account) or {}
+        sup_acc = ((sup or {}).get("accounts") or {}).get(account, {})
+        accounts[account] = {
+            "supervisor": sup_acc,
+            "state_status": state.get("status"),
+            "equity": state.get("equity"),
+            "position_qty": state.get("position_qty"),
+            "last_heartbeat_ts": state.get("last_heartbeat_ts"),
+            "pause_reason": state.get("pause_reason"),
+            "end_reason": state.get("end_reason"),
+            "simulated": True,
+        }
+    payload = {
+        "display_name": DISPLAY_NAME,
+        "bot_id": bot_id,
+        "simulated": True,
+        "approved_for_trading": False,
+        "supervisor_running": bool(locked),
+        "supervisor": sup,
+        "accounts": accounts,
+        "dry_run": bool((sup or {}).get("dry_run")),
+        "state_root": str(state_root),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"{DISPLAY_NAME} (bot_id={bot_id}) supervisor_running={locked} dry_run={payload['dry_run']}")
+        for account, data in accounts.items():
+            print(
+                f"  account {account}: state={data['state_status']} equity={data['equity']} "
+                f"position={data['position_qty']} pause={data['pause_reason']} end={data['end_reason']} "
+                f"simulated=true"
+            )
+        if sup and sup.get("accounts"):
+            for account, info in sup["accounts"].items():
+                print(
+                    f"  worker {account}: status={info.get('status')} pid={info.get('pid')} "
+                    f"restarts={info.get('restarts')} last_exit={info.get('last_exit_reason')}"
+                )
+    return 0
+
+
+def cmd_control(args, command: str) -> int:
+    state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
+    bot_id = args.bot_id
+    try:
+        accounts = _account_list(args.account)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    written = _write_control(state_root, bot_id, accounts, command)
+    print(
+        f"{DISPLAY_NAME}: {command} requested for account(s) {','.join(accounts)} "
+        f"(simulated; {len(written)} control file(s))"
+    )
+    if command == "flatten":
+        print("A running account reopens at the next decision; pause it first to stay flat.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description=f"{DISPLAY_NAME} model paper bot supervisor (simulated only, no keys)"
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def add_common(sp):
+        sp.add_argument("--bot-id", default=BOT_ID, choices=[BOT_ID])
+        sp.add_argument("--state-root", default=None)
+        sp.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+
+    sp_start = sub.add_parser("start", help="Start the detached supervisor and both accounts")
+    add_common(sp_start)
+    sp_start.add_argument("--decision-source", default=None)
+    sp_start.add_argument("--config", default=None)
+    sp_start.add_argument("--dry-run", action="store_true")
+    sp_start.add_argument("--synthetic-decisions", action="store_true")
+    sp_start.add_argument("--synthetic-stage-seconds", type=float, default=45.0)
+    sp_start.add_argument("--poll-interval", type=float, default=None)
+    sp_start.add_argument("--log-level", default="info")
+
+    sp_stop = sub.add_parser("stop", help="Stop the supervisor without flattening simulated positions")
+    add_common(sp_stop)
+
+    sp_status = sub.add_parser("status", help="Show supervisor and both account states")
+    add_common(sp_status)
+
+    for name, help_text in (
+        ("pause", "Cancel resting orders and pause new orders for account(s)"),
+        ("resume", "Resume from a pause (never resumes an ended test)"),
+        ("flatten", "Cancel resting orders and close the simulated position"),
+    ):
+        sp = sub.add_parser(name, help=help_text)
+        add_common(sp)
+        sp.add_argument("--account", default="all")
+
+    sp_run = sub.add_parser("_supervise", help=argparse.SUPPRESS)
+    sp_run.add_argument("--bot-id", default=BOT_ID, choices=[BOT_ID])
+    sp_run.add_argument("--state-root", required=True)
+    sp_run.add_argument("--decision-source", default=None)
+    sp_run.add_argument("--config", default=None)
+    sp_run.add_argument("--dry-run", action="store_true")
+    sp_run.add_argument("--synthetic-decisions", action="store_true")
+    sp_run.add_argument("--synthetic-stage-seconds", type=float, default=45.0)
+    sp_run.add_argument("--poll-interval", type=float, default=None)
+    sp_run.add_argument("--log-level", default="info")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "start":
+        return cmd_start(args)
+    if args.command == "stop":
+        return cmd_stop(args)
+    if args.command == "status":
+        return cmd_status(args)
+    if args.command == "pause":
+        return cmd_control(args, "pause")
+    if args.command == "resume":
+        return cmd_control(args, "resume")
+    if args.command == "flatten":
+        return cmd_control(args, "flatten")
+    if args.command == "_supervise":
+        return _run_supervisor(args)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

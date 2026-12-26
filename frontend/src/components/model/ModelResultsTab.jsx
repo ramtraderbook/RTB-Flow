@@ -326,6 +326,8 @@ function BacktestingBlock({ entry }) {
   const warningTrades = (domView.trades.length > 0 ? domView.trades : view.trades) || []
   const concentration = useMemo(() => concentrationStats(warningTrades, 10), [warningTrades])
   const trades = view.trades
+  // Some periods export only metrics: the trade count without the list.
+  const unlisted = trades.length === 0 && selectedPeriod?.metrics?.trades > 0 ? selectedPeriod.metrics.trades : null
   const filteredTrades = useMemo(
     () => filterTradesBySide(trades, sideFilter).map((t, idx) => ({ ...t, id: t.id ?? idx + 1 })),
     [trades, sideFilter],
@@ -622,34 +624,44 @@ function BacktestingBlock({ entry }) {
           <div className="mp-subcard" style={{ marginTop: 12 }}>
             <div className="mp-card-head">
               <h3>Operaciones del backtesting</h3>
-              <span className="mp-chip">
-                {formatNumber(trades.length, 0)} operaciones{view.tradesTotal && view.tradesTotal !== trades.length ? ` de ${formatNumber(view.tradesTotal, 0)}` : ''} · {selectedLabel}
-              </span>
+              {unlisted === null && (
+                <span className="mp-chip">
+                  {formatNumber(trades.length, 0)} operaciones{view.tradesTotal && view.tradesTotal !== trades.length ? ` de ${formatNumber(view.tradesTotal, 0)}` : ''} · {selectedLabel}
+                </span>
+              )}
             </div>
-            <div className="mp-filter-bar">
-              <FilterButtons value={sideFilter} onChange={setSideFilter} testId="backtesting-trade-filter" />
-              <span className="mp-note" data-testid="trade-count" role="status">
-                Mostrando {formatNumber(filteredTrades.length, 0)} de {formatNumber(trades.length, 0)} operaciones
-              </span>
-            </div>
-            <div data-testid="backtesting-trades">
-              <TradesDetailTable
-                trades={filteredTrades}
-                columns={MODEL_TRADE_COLUMNS}
-                renderCell={BacktestingTradeCell}
-                showReasonFilter={false}
-                showToolbar={false}
-                showFooter={false}
-                virtualized={false}
-                spreadWidth
-                totalCount={trades.length}
-                emptyMessage="Sin operaciones en la exportación para este periodo"
-              />
-            </div>
-            <p className="mp-note" style={{ marginTop: 7 }}>
-              Operaciones según {view.tradesMethodology || 'cálculo de investigación'}; resultado por operación en % del capital,
-              curva simple sin capitalizar. {friendlySource}.
-            </p>
+            {unlisted !== null ? (
+              <p className="mp-note">
+                {formatNumber(unlisted, 0)} operaciones; el detalle no está disponible para este período.
+              </p>
+            ) : (
+              <>
+                <div className="mp-filter-bar">
+                  <FilterButtons value={sideFilter} onChange={setSideFilter} testId="backtesting-trade-filter" />
+                  <span className="mp-note" data-testid="trade-count" role="status">
+                    Mostrando {formatNumber(filteredTrades.length, 0)} de {formatNumber(trades.length, 0)} operaciones
+                  </span>
+                </div>
+                <div data-testid="backtesting-trades">
+                  <TradesDetailTable
+                    trades={filteredTrades}
+                    columns={MODEL_TRADE_COLUMNS}
+                    renderCell={BacktestingTradeCell}
+                    showReasonFilter={false}
+                    showToolbar={false}
+                    showFooter={false}
+                    virtualized={false}
+                    spreadWidth
+                    totalCount={trades.length}
+                    emptyMessage="Sin operaciones en la exportación para este periodo"
+                  />
+                </div>
+                <p className="mp-note" style={{ marginTop: 7 }}>
+                  Operaciones según {view.tradesMethodology || 'cálculo de investigación'}; resultado por operación en % del capital,
+                  curva simple sin capitalizar. {friendlySource}.
+                </p>
+              </>
+            )}
           </div>
 
           <details className="mp-details mp-technical-details" data-testid="technical-details">

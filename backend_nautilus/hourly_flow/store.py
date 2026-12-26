@@ -158,6 +158,51 @@ def _replace_with_retry(tmp: Path, path: Path, attempts: int = 50) -> None:
     raise last
 
 
+def read_jsonl_bounded(path: str | Path, *, max_bytes: int = 2_000_000,
+                       max_lines: int = 1000) -> tuple[list[dict], bool, bool]:
+    """Bounded tail read of a JSONL file. Returns (records, truncated, exists)."""
+    p = Path(path)
+    try:
+        size = p.stat().st_size
+    except FileNotFoundError:
+        return [], False, False
+    except OSError:
+        return [], True, True
+    truncated = False
+    if size > max_bytes:
+        truncated = True
+        try:
+            with open(p, "rb") as fh:
+                fh.seek(max(0, size - max_bytes))
+                raw = fh.read(max_bytes)
+            text = raw.decode("utf-8", errors="replace")
+            nl = text.find("\n")
+            if nl >= 0:
+                text = text[nl + 1:]
+        except OSError:
+            return [], True, True
+    else:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return [], True, True
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        truncated = True
+        lines = lines[-max_lines:]
+    out: list[dict] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out, truncated, True
+
+
 class HourlyFlowStore:
     def __init__(self, state_root: str | Path):
         self.root = Path(state_root)

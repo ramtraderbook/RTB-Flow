@@ -40,7 +40,7 @@ export default function ModelScoreStrip({ score }) {
           lineHeight: 1.35,
         }}
       >
-        <span style={{ color: MUTED }}>Modelo</span>
+        <span style={{ color: MUTED }}>MAREA</span>
         <span data-testid="model-score-unavailable" style={{ color: MUTED, fontWeight: 600 }}>
           Sin puntaje
         </span>
@@ -79,7 +79,7 @@ export default function ModelScoreStrip({ score }) {
       }}
     >
       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flex: '1 1 220px', minWidth: 0, maxWidth: '100%' }}>
-        <span style={{ color: TEXT_DIM, whiteSpace: 'nowrap' }}>Modelo</span>
+        <span style={{ color: TEXT_DIM, whiteSpace: 'nowrap' }}>MAREA</span>
         <span
           data-testid="model-score-gauge"
           title={`Puntaje ${scorePct === null ? '—' : formatNumber(scorePct, 2)} de 100`}

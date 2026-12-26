@@ -26,3 +26,13 @@ export async function fetchJson(url) {
   }
   return body
 }
+
+const paper = (path) => `${HOURLY_FLOW_BASE}/api/hourly-flow/${path}`
+
+export const PAPER_URLS = {
+  status: paper('paper-status'),
+  tradesA: paper('paper-trades?account=A'),
+  tradesB: paper('paper-trades?account=B'),
+  equityA: paper('paper-equity?account=A'),
+  equityB: paper('paper-equity?account=B'),
+}

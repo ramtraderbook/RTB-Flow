@@ -582,7 +582,7 @@ def build_model_results(report_dir: str | Path, full_replay_stats_path: str | Pa
             if research_fee_pct is not None:
                 period_item["costs"] = {
                     "fee_pct_per_side": round(research_fee_pct, 6),
-                    "funding_included": True,
+                    "funding_included": spec["market"] != "spot",
                     "source": f"{UI_SOURCE}#note",
                 }
             period_items.append(period_item)
