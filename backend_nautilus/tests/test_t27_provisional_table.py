@@ -401,6 +401,24 @@ def test_table_row(direction, path, row):
         assert res["outcome"] == "flat" and res["book_once"] is False
 
 
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_filled_provisional_stop_flat_event_ends_doubt_once(direction):
+    """A stopped provisional stop (fill_seen) still resolves when flat is
+    proved; ignoring the flat event would leave the hold open for ever."""
+    state = _scenario(PS.FILLED, direction, "missing")
+    assert state["phase"] == PS.FILLED and state["fill_seen"]
+    state, acts = PS.reduce(state, "venue_zero", now_ms=1_100)
+    assert acts == [] and state["phase"] == PS.FILLED
+    state, acts = PS.reduce(
+        state, "own_entry_resolved_without_fills", now_ms=1_110,
+    )
+    assert state["phase"] == PS.NONE
+    assert state["doubt"] is False
+    assert state["resolution"] == "flat"
+    assert _kinds(acts) == ["resolve"]
+    assert acts[0]["outcome"] == "flat" and acts[0]["book_once"] is False
+
+
 class TableDouble:
     """A tiny venue with at most a replacement pair of provisional stops."""
 
@@ -411,11 +429,13 @@ class TableDouble:
         self.path = path
         self.state = PS.new_state()
         self.net = 0.0
-        self.orders = {}  # cid -> {side, qty, trigger, live}
+        self.orders = {}  # cid -> {side, qty, trigger, live, accepted, filled}
         self.adopted = set()
+        self.adopted_orders = {}  # cid -> same shape, now normal protection
         self.books = 0
         self.violations = []
         self.resolved = False
+        self.removed_accepted_by_own = False
 
     def apply_actions(self, actions, now_ms):
         queue = list(actions)
@@ -430,6 +450,8 @@ class TableDouble:
                     "qty": float(action["quantity"]),
                     "trigger": float(action["trigger"]),
                     "live": True,
+                    "accepted": False,
+                    "filled": 0.0,
                 }
                 self.state, more = self.state, []
                 self.state, more = PS.reduce(
@@ -440,7 +462,11 @@ class TableDouble:
             elif kind == "cancel":
                 cid = action["cid"]
                 if cid in self.orders and self.orders[cid]["live"]:
-                    self.orders[cid]["live"] = False
+                    order = self.orders[cid]
+                    if order["accepted"] \
+                            and order["qty"] - order["filled"] > 1e-9:
+                        self.removed_accepted_by_own = True
+                    order["live"] = False
                     self.state, more = PS.reduce(
                         self.state, "stop_cancelled", cid=cid,
                         reason="cancel", now_ms=now_ms,
@@ -452,7 +478,9 @@ class TableDouble:
                     self.adopted.add(cid)
                     # the adopted stop becomes the normal protection; the
                     # provisional table no longer owns it
-                    self.orders.pop(cid, None)
+                    order = self.orders.pop(cid, None)
+                    if order is not None:
+                        self.adopted_orders[cid] = order
             elif kind == "resolve":
                 self.resolved = True
                 if action.get("book_once"):
@@ -464,24 +492,63 @@ class TableDouble:
             elif kind == "leave":
                 pass
 
+    def _accepted_cover(self, net=None):
+        net = self.net if net is None else net
+        if abs(net) <= 1e-9:
+            return 0.0
+        want = "SELL" if net > 0 else "BUY"
+        cover = 0.0
+        for order in list(self.orders.values()) + list(
+            self.adopted_orders.values()
+        ):
+            if not order.get("live", True) or not order.get("accepted"):
+                continue
+            if order["side"] != want:
+                continue
+            cover += max(order["qty"] - order["filled"], 0.0)
+        return cover
+
     def step(self, event, **payload):
         now = payload.get("now_ms", 100 + len(self.orders))
+        self.removed_accepted_by_own = False
+        before_cover = self._accepted_cover()
         if event in ("venue_grow", "venue_shrink", "venue_turn", "venue_zero"):
             if event == "venue_zero":
                 self.net = 0.0
                 payload["net"] = 0.0
             else:
                 self.net = float(payload["net"])
+        if event == "stop_accepted":
+            cid = payload.get("cid")
+            if cid in self.orders:
+                self.orders[cid]["accepted"] = True
+            elif cid in self.adopted_orders:
+                self.adopted_orders[cid]["accepted"] = True
         if event == "stop_filled":
             qty = float(payload["qty"])
             mag = max(0.0, abs(self.net) - qty)
             self.net = self.sign * mag
             cid = payload["cid"]
             if cid in self.orders:
+                self.orders[cid]["filled"] += qty
                 self.orders[cid]["live"] = False
         new_state, actions = PS.reduce(self.state, event, **payload)
         self.state = new_state
         self.apply_actions(actions, now)
+        if (
+            self.removed_accepted_by_own
+            and event not in ("stop_filled", "stop_cancelled")
+            and abs(self.net) > 1e-9
+            and self.state.get("resolution") != "hand"
+        ):
+            after_cover = self._accepted_cover()
+            required = min(abs(self.net), before_cover)
+            if after_cover + 1e-9 < required:
+                self.violations.append((
+                    "accepted_stop_removed_by_own", event, before_cover,
+                    after_cover, required, self.net, self.state,
+                    dict(self.orders), dict(self.adopted_orders),
+                ))
         self.check(event)
 
     def _live_cids(self):

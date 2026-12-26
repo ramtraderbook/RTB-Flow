@@ -293,11 +293,14 @@ def _adopt_live(state: dict[str, Any],
     live = _known_live(state)
     if not live:
         return False
-    # Prefer the newest order (the replacement) when it is known; otherwise
-    # the primary.  Both are known and the other is cleaned up below.
+    # An order is a stop only from its acceptance.  Prefer the replacement
+    # only when the venue already accepted it; otherwise keep the accepted
+    # primary and let normal protection (S12) replace it with the current
+    # trigger, quantity and side.  Both are known and the rest is cleaned up
+    # below.
     adopted = None
     pending = state.get("pending_cid")
-    if pending in live:
+    if pending in live and state.get("pending_accepted"):
         adopted = pending
     elif state.get("cid") in live:
         adopted = state.get("cid")
