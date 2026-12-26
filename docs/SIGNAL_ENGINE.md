@@ -1126,7 +1126,14 @@ sum of quantities and fees, the reason of the leg, the last executed ids in
 `exit_client_order_id`/`exit_order_id` and every id of the leg in
 `exit_client_order_ids`/`exit_order_ids`. Two legs of different reason that
 fill in turns are two rows ordered by their last execution (the terminal row
-is the one with the last fill). Row readers: `native_trades_for_metrics` and
+is the one with the last fill). The tags that name a leg are those of the
+order in the cache (a trade read from the venue journal has none). A
+`close_all_positions` order has no tags: it is a close because it is a
+reduce-only market order of the bot, all closes of one episode are one leg, and
+its reason is the one the strategy recorded when it asked for the close. An
+order with another `RTB-LEG:` tag keeps that tag as its reason. A new row takes
+the strategy name of its episode; `episode_intervened` only names a row of an
+intervened episode. Row readers: `native_trades_for_metrics` and
 the snapshot export `opening_quantity` as `entry_quantity` and pass
 `is_partial` (`closed_quantity` only on partials); the session list and fleet
 page read the snapshot summary (capital/pnl/position), not raw row ids; saved

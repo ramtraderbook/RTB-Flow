@@ -12813,6 +12813,8 @@ class YAMLSignalStrategy(Strategy):
         return proof
 
     def _live_episode_ledger(self) -> Optional[dict]:
+        from nautilus_trader.model.enums import OrderType
+
         own = []
         foreign = [dict(f, own=False) for f in YAMLSignalStrategy._native_external_fills(self)]
         for fill in YAMLSignalStrategy._native_session_booked_fills(self):
@@ -12863,6 +12865,20 @@ class YAMLSignalStrategy(Strategy):
                     t for t in merged
                     if not (t.get("synthetic") and not t.get("own"))
                 ]
+        # Trades read from the venue journal carry no tags: the order has them.
+        for trade in merged:
+            if not trade.get("own"):
+                continue
+            order = YAMLSignalStrategy._cached_order(self, trade.get("cid"))
+            if order is None:
+                continue
+            if order.tags:
+                trade["tags"] = [str(tag) for tag in order.tags]
+            elif order.is_reduce_only and order.order_type == OrderType.MARKET:
+                trade["close_order"] = True
+                trade["close_reason"] = self.__dict__.get(
+                    "_close_order_reasons", {},
+                ).get(str(trade.get("cid")))
         rate = self._instrument_fee_rate()
         prices = self.__dict__.get("_live_commission_prices") or {}
         return _episode_ledger.build_ledger(
@@ -13611,12 +13627,16 @@ class YAMLSignalStrategy(Strategy):
                 reason = exit_tags[0][len("RTB-LEG:exit:"):]
                 if reason in ("stop_loss", "trailing_stop"):
                     return ("leg", "stop")
-                return ("leg", f"exit:{reason}")
+                if reason.startswith("take_profit"):
+                    return ("leg", f"exit:{reason}")
+                return ("leg", "close")
             for tag in sorted(tags):
                 if tag == "RTB-LEG:truth_close":
                     return ("leg", "truth_close")
                 if tag.startswith("RTB-LEG:take_profit"):
                     return ("leg", tag)
+            if trade.get("close_order"):
+                return ("leg", "close")
             return (
                 "order",
                 str(trade.get("cid") or ""),
@@ -13664,6 +13684,12 @@ class YAMLSignalStrategy(Strategy):
                 for key in (trade.get("cid"), trade.get("order_id")):
                     if key:
                         entry_keys.add(str(key))
+            ep_name = next((
+                row["strategy_name"]
+                for row, (row_entry_keys, _) in zip(accounts, row_meta)
+                if row_entry_keys & entry_keys
+                and row.get("strategy_name") not in (None, "", "episode_intervened")
+            ), None)
             groups: list[tuple[tuple, list[dict]]] = []
             group_map: dict[tuple, list[dict]] = {}
             for trade in exit_trades:
@@ -13771,8 +13797,26 @@ class YAMLSignalStrategy(Strategy):
                         )
                     elif leg.startswith("exit:"):
                         leg_reason = leg.split(":", 1)[1]
+                    elif leg == "close":
+                        leg_reason = next((
+                            str(trade["close_reason"]) for trade in group
+                            if trade.get("close_reason")
+                        ), None) or next((
+                            tag[len("RTB-LEG:exit:"):]
+                            for trade in group for tag in _tag_set(trade)
+                            if tag.startswith("RTB-LEG:exit:")
+                        ), None)
                     elif leg == "truth_close":
                         leg_reason = "truth_close"
+                elif any(
+                    tag.startswith("RTB-LEG:")
+                    for trade in group for tag in _tag_set(trade)
+                ):
+                    leg_reason = next(
+                        tag[len("RTB-LEG:"):]
+                        for trade in group for tag in sorted(_tag_set(trade))
+                        if tag.startswith("RTB-LEG:")
+                    )
                 elif (
                     group and ep.get("intervened")
                     and not any(t.get("own") for t in group)
@@ -13833,7 +13877,10 @@ class YAMLSignalStrategy(Strategy):
                     row = dict(base)
                 else:
                     row = {
-                        "strategy_name": "episode_intervened",
+                        "strategy_name": ep_name or (
+                            "episode_intervened" if ep.get("intervened")
+                            else "unknown"
+                        ),
                         "accrued_funding": 0.0,
                         "convergence_score": 0,
                         "market_mode": "",
@@ -14611,6 +14658,12 @@ class YAMLSignalStrategy(Strategy):
     def on_order_initialized(self, event: Any) -> None:
         YAMLSignalStrategy._record_order_event_delay(self, event)
         """Registra también los cierres de Nautilus antes de que lleguen al venue."""
+        # close_all_positions sends no tags: keep the reason it was asked for.
+        reason = self.__dict__.get("_pending_native_exit_reason")
+        if reason and getattr(event, "reduce_only", False) and not event.tags:
+            self.__dict__.setdefault("_close_order_reasons", {})[
+                str(event.client_order_id)
+            ] = reason
         YAMLSignalStrategy._track_intrabar_order_id(self, getattr(event, "client_order_id", None))
         drain = getattr(self, "_maker_drain", None)
         if drain is not None and event.instrument_id == self._instrument_id and event.reduce_only:
