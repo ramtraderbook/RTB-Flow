@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import time
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -71,6 +72,18 @@ _ABSENT_ORDER_CODES = (-2013, -2011)
 # "Send status unknown; execution status unknown": the order may be live or filled.
 _UNKNOWN_SUBMIT = re.compile(r"-100[67]\b")
 ABSENCE_READ_MARGIN_MS = 1000.0
+
+
+def age_ms(clock: Any) -> float:
+    """The one clock that ages of orders, submit windows and pauses are read from.
+
+    Live it is the OS monotonic clock: it always advances, and no wall or
+    exchange clock jump moves it.  A session driven by another node clock
+    (a test clock) is aged by that clock.
+    """
+    if isinstance(clock, LiveClock):
+        return time.monotonic_ns() / 1_000_000.0
+    return float(clock.timestamp_ms())
 
 
 class RTBLookupTransientError(RuntimeError):
@@ -150,14 +163,13 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
             # The same correction is used by the account's signed timestamp.
             cid = str(order.client_order_id)
             measured = self._rtb_clock_offset_ms
-            signed_now = self._rtb_clock_ms() - float(measured or 0.0)
             margin_ms = ABSENCE_READ_MARGIN_MS
             if measured is None:
                 # Unknown clock offset: wait as if it were the largest accepted.
                 margin_ms += CLOCK_OFFSET_MAX_ABS_MS
             self._rtb_lookup_state.pop("c:" + cid, None)
             self._rtb_submit_deadlines[cid] = (
-                signed_now + float(self._recv_window) + margin_ms
+                age_ms(self._clock) + float(self._recv_window) + margin_ms
             )
             return await submit(order, *args, **kwargs)
 
@@ -475,9 +487,8 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
         if cid_obj is None and vid_obj is None:
             return None
         key = self._lookup_key(command)
-        now_ms = self._rtb_clock_ms()
-        # Sample BEFORE either endpoint, not when a slow answer gets back.
-        read_sent_ms = now_ms - float(self._rtb_clock_offset_ms or 0.0)
+        # Sampled BEFORE either endpoint, not when a slow answer gets back.
+        now_ms = age_ms(self._clock)
         state = self._rtb_lookup_state.get(key) if key else None
         if (
             isinstance(state, dict)
@@ -563,12 +574,10 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
             ) from transient_error
         if authoritative and algo_absent:
             deadline = self._rtb_submit_deadlines.get(str(cid_obj))
-            if deadline is not None and read_sent_ms < deadline:
+            if deadline is not None and now_ms < deadline:
                 self._rtb_note_lookup(key, now_ms, "unknown", "submit window open")
                 state = self._rtb_lookup_state[key]
-                state["next_ms"] = min(
-                    state["next_ms"], deadline + float(self._rtb_clock_offset_ms or 0.0),
-                )
+                state["next_ms"] = min(state["next_ms"], deadline)
                 raise RTBLookupTransientError(f"submit window open for {key}")
             self._rtb_note_lookup(key, now_ms, "absent")
             return None

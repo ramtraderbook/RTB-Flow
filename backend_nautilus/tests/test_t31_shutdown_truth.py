@@ -92,3 +92,48 @@ def test_unresolved_entry_at_the_bound_is_named(tmp_path, side):
     why = runner._wait_for_shutdown_close_booking(s, wait_s=0)
     assert "entry_outcome_unresolved=true" in why
     assert v.pos == 0
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("stop_at", range(5_550, 5_800, 50))
+def test_ctrl_c_while_the_owner_is_unresolved_leaves_the_fill_covered(tmp_path, side, stop_at):
+    from backend_nautilus.tests.test_t31_support import make_t31_session, watch_poll
+
+    s, v, watcher, fake = make_t31_session(
+        tmp_path, side, cool=10**7, eo="limit_ioc", entry=[(5, .1)],
+    )
+    original = v.call
+
+    async def call(role, cid, perform):
+        if role != "entry":
+            return await original(role, cid, perform)
+
+        def late():
+            perform()
+            v.pump()
+
+        v.at(4_300, late)
+
+        def unknown():
+            raise D.err(-1007, "unknown")
+
+        return await original(role, cid, unknown)
+
+    v.call = call
+
+    def run(until):
+        while v.t < until:
+            D.tick(s, v, v.t + 50, 50_000.0)
+            watch_poll(v, watcher)
+            if v.t >= 1_100 and not v.drop:
+                fake.allow_connect = lambda: False
+                fake.close_stream(reason="cut")
+                v.drop = lambda message: True
+
+    D.enter(s, v)
+    run(stop_at)
+    s.stop()
+    v.pump()
+    idle(v, 11_000)
+    why = runner._wait_for_shutdown_close_booking(s, wait_s=0)
+    assert v.stops() + 1e-9 >= abs(v.pos) or (why and v.stops() > 0), (v.pos, why, v.reqt)

@@ -600,6 +600,26 @@ class IntrabarProtection:
         elif rec is not None:
             rec["awaiting"] = False
 
+    def _cover_stays_without(self, cid: str) -> bool:
+        """The rule for every stop cancel: the open position stays covered.
+
+        Counted: executing stops, a close on its way and the other accepted
+        stops whose own cancel has not left.
+        """
+        if self._venue_flat_confirmed or self._foreign_position_untouched():
+            return True
+        state = self.classification()
+        accepted = state["accepted_stops"]
+        if state["open_qty"] <= 1e-12 or not any(
+            item["client_order_id"] == cid for item in accepted
+        ):
+            return True
+        cover = state["executing_qty"] + state["close_in_flight_qty"] + sum(
+            item["leaves_qty"] for item in accepted
+            if item["client_order_id"] != cid and not item["pending_cancel"]
+        )
+        return cover + 1e-9 >= state["open_qty"]
+
     def _cancel_order_cid(
         self, cid: Any, *, is_stop: bool, order: Any = None,
         force: bool = False,
@@ -626,6 +646,9 @@ class IntrabarProtection:
             return False
         status_name = getattr(getattr(order, "status", None), "name", "").upper()
         now = self._now_ms(None)
+        if is_stop and not self._cover_stays_without(text):
+            self._schedule_pending_cancel(now, text, is_stop=True)
+            return False
         if (
             not force
             and status_name == "SUBMITTED"
@@ -634,8 +657,8 @@ class IntrabarProtection:
             # Only an order still young enough may have its cancel overtake
             # the submission; an old one whose acceptance report was lost is
             # cancelled by client order id so it cannot stay as an orphan.
-            born = self._event_ms(getattr(order, "ts_init", None))
-            if born <= 0 or now - born < _YOUNG_ORDER_MS:
+            age = self._order_age_ms(order, now)
+            if age is None or age < _YOUNG_ORDER_MS:
                 self._schedule_pending_cancel(now, text, is_stop=is_stop)
                 return False
         if not force and not self._cancel_ready(now, text):
@@ -859,6 +882,17 @@ class IntrabarProtection:
                 0.0,
             )
         return max(leaves, 0.0)
+
+    def _order_age_ms(self, order: Any, now: float) -> Optional[float]:
+        """Age on the node clock that stamped `ts_init`, never across clocks."""
+        born = self._event_ms(getattr(order, "ts_init", None))
+        if born <= 0:
+            return None
+        try:
+            now = self.s.clock.timestamp_ns() / 1_000_000.0
+        except Exception:
+            pass
+        return now - born
 
     def _unproven(self, cid: Any, order: Any) -> bool:
         """A doubted order the venue has still not shown (no venue order id)."""
@@ -3990,14 +4024,14 @@ class IntrabarProtection:
             # Keep it pending and retry as soon as the order is accepted; do not
             # count the overtaken attempt against the cancel backoff, or an
             # accepted order would stay (orphan) for the spacing window.
-            born = self._event_ms(getattr(order, "ts_init", None))
+            age = self._order_age_ms(order, now)
             sent = self.cancel_attempts.get(text) or {}
             reconciler = getattr(self.s, "_live_mass_status_reconciler", None)
             if reconciler is not None:
                 reconciler.request_read()
             if reconciler is not None or (
                 not sent.get("accepted")
-                and born > 0 and 0.0 <= now - born < _YOUNG_ORDER_MS
+                and age is not None and 0.0 <= age < _YOUNG_ORDER_MS
             ):
                 self._clear_cancel_tracking(text, terminal=False)
                 rec = self.cancel_attempts.get(text)

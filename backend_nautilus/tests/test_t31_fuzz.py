@@ -101,7 +101,7 @@ def _inject_faults(v, seed):
     return applied
 
 
-def run_session(seed: int, faults: bool = False) -> dict:
+def run_session(seed: int, faults: bool = False, sparse_events: bool = True) -> dict:
     rng = random.Random(seed)
     direction = DIRECTIONS[seed % 2]
     mode = MODES[seed % len(MODES)] if seed % 17 else rng.choice(MODES)
@@ -144,6 +144,23 @@ def run_session(seed: int, faults: bool = False) -> dict:
         else:
             mode_params["deaf_at"] = entry_t + 5
             fake.stay_deaf = rng.random() < 0.35
+
+        # T34: sparse events are a normal condition.  Nothing arrives for 3 to
+        # 10 s before the entry, then the market speaks and falls quiet in turns,
+        # while the clock timers and the watcher heartbeat keep running.
+        sparse = random.Random(seed * 11 + 5)
+        warm = sparse.randint(3_000, 10_000) // 50 * 50 if sparse_events else 0
+        entry_t += warm
+        stop_at += warm
+        for key in ("down_at", "up_at", "deaf_at"):
+            if key in mode_params:
+                mode_params[key] += warm
+        windows = []  # (start, end) without market data
+        at = entry_t + sparse.randint(100, 1_000)
+        while sparse_events and at < stop_at + 10_000:
+            length = sparse.randint(200, 2_500)
+            windows.append((at, at + length))
+            at += length + sparse.randint(200, 2_000)
 
         state = {"entered": False, "stopped": False, "deaf_set": False,
                  "max_naked": 0, "naked": 0}
@@ -194,6 +211,12 @@ def run_session(seed: int, faults: bool = False) -> dict:
                 v.pump()
                 s.on_quote_tick(H._quote(t, price_start))
                 v.pump()
+            elif not state["stopped"] and (
+                (sparse_events and t < entry_t) or any(a <= t < b for a, b in windows)
+            ):
+                v.run_to(t)
+                v.pump()
+                s._live_status_poll_now()
             elif not state["stopped"]:
                 cycle = ((t - entry_t) / 1000.0) % 4.0
                 if cycle < 1.5:
@@ -293,7 +316,8 @@ def test_late_and_unknown_answers(seed):
     (22000264, 2750),  # unresolved owner at shutdown; own close lost with the stream down
 ])
 def test_pinned_seed(seed, longest_ms):
-    row = run_session(seed)
+    # These pins reproduce old defects with their original, steady timing.
+    row = run_session(seed, sparse_events=False)
     assert not row["naked_at_end"] and not row["entry_while_down"]
     assert not row["result_diff"], row["result_detail"]
     assert row["max_without_stop_ms"] <= longest_ms

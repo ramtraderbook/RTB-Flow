@@ -2465,6 +2465,20 @@ class YAMLSignalStrategy(Strategy):
                 total += float(order.leaves_qty)
         return total
 
+    def _shutdown_own_uncovered(self) -> float:
+        """Our part of the position that no accepted stop covers (S26)."""
+        net = float(self.portfolio.net_position(self._instrument_id))
+        if not math.isfinite(net) or abs(net) <= 1e-9:
+            return 0.0
+        own = abs(YAMLSignalStrategy._own_position_qty(self, net))
+        cover = sum(
+            float(order.leaves_qty)
+            for order in YAMLSignalStrategy._shutdown_unresolved_orders(self).values()
+            if order.is_reduce_only and order.order_type == OrderType.STOP_MARKET
+            and order.venue_order_id is not None and not order.is_pending_cancel
+        )
+        return max(0.0, own - cover)
+
     def _shutdown_protect_late_entry(
         self, net: float, price: float, now_ms: float,
     ) -> bool:
@@ -2860,6 +2874,14 @@ class YAMLSignalStrategy(Strategy):
             )
         )
 
+    def _shutdown_final_after_ms(self, reconciler: Any, deadline: Any) -> float:
+        """A submit window as exchange time: it must survive this process."""
+        left = (
+            11_000.0 if deadline is None
+            else max(0.0, float(deadline) - reconciler._age_now_ms())
+        )
+        return reconciler._signed_now_ms() + left
+
     def _shutdown_unresolved_entry_records(self) -> list[dict[str, Any]]:
         """Entries the venue never answered, for the next session to ask."""
         reconciler = self.__dict__.get("_live_mass_status_reconciler")
@@ -2873,12 +2895,15 @@ class YAMLSignalStrategy(Strategy):
             if order.venue_order_id is not None:
                 continue
             cid = str(order.client_order_id)
-            final_after = deadlines.get(cid)
-            if final_after is None:
-                final_after = float(self._intrabar_event_now_ms()) + 11_000.0
+            final_after = YAMLSignalStrategy._shutdown_final_after_ms(
+                self, reconciler, deadlines.get(cid),
+            )
             records.append({"client_order_id": cid, "final_after_ms": final_after})
         records += [
-            {"client_order_id": cid, "final_after_ms": deadlines.get(cid, 0.0),
+            {"client_order_id": cid,
+             "final_after_ms": YAMLSignalStrategy._shutdown_final_after_ms(
+                 self, reconciler, deadlines.get(cid),
+             ),
              "reduce_only": True}
             for cid in YAMLSignalStrategy._shutdown_own_orders_left(self)
         ]
@@ -3289,12 +3314,17 @@ class YAMLSignalStrategy(Strategy):
                 YAMLSignalStrategy._shutdown_unresolved_orders(self)
                 and now_ms - float(since) < LIVE_SHUTDOWN_CLOSE_BOUND_MS
             ):
-                self._shutdown_service_orders(now_ms)
-                self._poll_live_mass_status(now_ms)
+                if YAMLSignalStrategy._shutdown_own_uncovered(self) <= 1e-9:
+                    self._shutdown_service_orders(now_ms)
+                    self._poll_live_mass_status(now_ms)
+                    return
+            # Never finish while what is proved ours lacks its stop: go on by
+            # the normal protect and close path.
+            if YAMLSignalStrategy._shutdown_own_uncovered(self) <= 1e-9:
+                self.__dict__["_shutdown_retry_done"] = True
+                self._cancel_live_shutdown_close_retry_timer()
                 return
-            self.__dict__["_shutdown_retry_done"] = True
-            self._cancel_live_shutdown_close_retry_timer()
-            return
+            self._poll_live_mass_status(now_ms)
         self.__dict__.pop("_shutdown_foreign_position", None)
         self._shutdown_service_orders(now_ms)
         self._shutdown_service_truth(now_ms)
@@ -3499,7 +3529,9 @@ class YAMLSignalStrategy(Strategy):
         )
         if last_local is None or last_mono_ns is None:
             elapsed = 0.0
-        elif 1.0 <= local_delta <= LIVE_INTRABAR_SILENCE_MAX_STEP_MS:
+        elif 0.0 <= local_delta <= LIVE_INTRABAR_SILENCE_MAX_STEP_MS:
+            # Two readers in one millisecond add nothing: an invented step
+            # here would accumulate and run this clock ahead for ever.
             elapsed = local_delta
         else:
             mono_ms = max(0.0, (now_mono_ns - int(last_mono_ns)) / 1_000_000.0)
@@ -14180,7 +14212,7 @@ class YAMLSignalStrategy(Strategy):
         if _live_intrabar_active(self) and self._shutdown_leave_foreign_position() is not None:
             return False
         if _live_intrabar_active(self) and self._shutdown_leave_unresolved_identity() is not None:
-            return False
+            return YAMLSignalStrategy._shutdown_own_uncovered(self) > 1e-9
         if not getattr(getattr(self, "_config", None), "live_mode", False):
             return False
         if YAMLSignalStrategy._shutdown_own_orders_left(self):
@@ -14980,11 +15012,21 @@ class YAMLSignalStrategy(Strategy):
                 else:
                     changes.append(change)
             if changes:
-                _log_ledger = logger.info if force else logger.critical
+                if not force:
+                    _log_ledger, _what = logger.critical, (
+                        "ledger at position close differs from booked trades"
+                    )
+                elif getattr(self, "_stopped", False):
+                    _log_ledger, _what = logger.info, (
+                        "shutdown close booked from the venue trades"
+                    )
+                else:
+                    _log_ledger, _what = logger.info, (
+                        "closed rows rebuilt from the venue trades"
+                    )
                 _log_ledger(
-                    "[native] ledger at position close differs from booked "
-                    "trades (%d row(s)): %s",
-                    len(changes), "; ".join(changes),
+                    "[native] %s (%d row(s)): %s",
+                    _what, len(changes), "; ".join(changes),
                 )
             info = {
                 "incomplete": incomplete,

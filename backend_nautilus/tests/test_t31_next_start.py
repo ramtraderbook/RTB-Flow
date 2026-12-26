@@ -86,3 +86,37 @@ def test_next_start_does_not_trade_on_a_prior_entry_that_filled(tmp_path, side, 
     assert v.req["entry"] == 0 and v.req["close"] == 0
     assert rec.entry_hold_reason() == "entry_outcome_unresolved"
     assert "O-prior-1 of the earlier session FILLED" in caplog.text
+
+
+def _algo_stop(v, side, cid):
+    order = dict(
+        c=cid, S="SELL" if side == "LONG" else "BUY", k="STOP_MARKET", q=.1,
+        q0=.1, z=0.0, r=True, p=None, f="GTC", oid=None, live=True, algo=True,
+        aid=next(v.aid), sp=49_000.0 if side == "LONG" else 51_000.0,
+    )
+    v.o[cid] = order
+    return order
+
+
+@DIRS
+@pytest.mark.parametrize("hand", [False, True])
+def test_next_start_prior_stop_target_and_a_hand_position(tmp_path, side, hand):
+    s, v = R8._make(tmp_path, side, cool=10**7, eo="limit_fok", entry=[(5, .1)])
+    stop = _algo_stop(v, side, "O-prior-stop")
+    target = _venue_order(
+        v, side, "O-prior-target", r=True, p=60_000.0 if side == "LONG" else 40_000.0,
+        S="SELL" if side == "LONG" else "BUY",
+    )
+    if hand:
+        order = _venue_order(v, side, "web_hand", k="MARKET", p=None)
+        v.drop = lambda message: message.get("o", {}).get("c") == "web_hand"
+        v.fill(order, .1)
+    s._live_mass_status_reconciler.note_prior_unresolved([
+        {"client_order_id": cid, "final_after_ms": 0.0, "reduce_only": True}
+        for cid in ("O-prior-stop", "O-prior-target")
+    ])
+    _idle(s, v, 6_000)
+    assert not target["live"]
+    # A stop is never removed while a position could depend on it.
+    assert stop["live"] is hand
+    assert v.req["close"] == 0 and v.req["stop"] == 0

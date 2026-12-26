@@ -169,7 +169,7 @@ def test_submit_path_sets_the_final_absence_deadline(loop, lane, offset, extra_m
 
     # The same wrapper the adapter's dispatch table now holds.
     wrapped = client._rtb_track_submit(submit)
-    before = client._rtb_clock_ms()
+    before = bec.age_ms(client._clock)
     loop.run_until_complete(wrapped(order, None))
     expected = before + client._recv_window + 1_000 + extra_ms
     assert client._rtb_submit_deadlines["O-9"] == pytest.approx(expected, abs=200)
