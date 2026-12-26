@@ -137,6 +137,8 @@ from nautilus_trader.model.enums import OrderSide, OrderStatus, OrderType, TimeI
 from nautilus_trader.model.identifiers import ClientOrderId, PositionId, VenueOrderId
 from nautilus_trader.model.objects import Quantity
 
+from backend_nautilus.live import provisional_stop as provisional
+
 logger = logging.getLogger("backend_nautilus.live.mass_status")
 
 # Cadence on exchange event time (milliseconds come from the tick timestamp).
@@ -517,6 +519,9 @@ class PeriodicMassStatusReconciler:
         # stays ambiguous: entries held, no booking/close, provisional stop.
         self._ownership_identity_unconfirmed = False
         self._provisional_identity_cid: Optional[str] = None
+        self._suppress_trade_recording = False
+        self._discard_hand_stop_cids: set[str] = set()
+        self._hand_position_expected = False
         self._ambiguous_entry_cid: Optional[str] = None
         self._identity_unconfirmed_since_ms: Optional[float] = None
         self._identity_unconfirmed_attempts = 0
@@ -1456,6 +1461,8 @@ class PeriodicMassStatusReconciler:
 
     def _record_venue_trades(self, trades: Any) -> None:
         """Forward real venue trades to the session's episode ledger (S24)."""
+        if self._suppress_trade_recording:
+            return
         record = getattr(self._strategy, "record_live_venue_trades", None)
         if callable(record) and isinstance(trades, (list, tuple)) and trades:
             try:
@@ -1927,6 +1934,8 @@ class PeriodicMassStatusReconciler:
                 self._record_repair_commission(
                     report.client_order_id, qty, avg_px, commission, currency,
                 )
+        if self._suppress_trade_recording or self._discard_hand_stop_cids:
+            self._discard_hand_stop_fills()
         try:
             engine.reconcile_execution_report(report)
         except Exception as exc:
@@ -2374,6 +2383,8 @@ class PeriodicMassStatusReconciler:
     def _clear_identity_state(self, outcome: str, now_ms: float) -> None:
         was = bool(self._ownership_identity_unconfirmed)
         self._ownership_identity_unconfirmed = False
+        if outcome == "flat":
+            self._hand_position_expected = False
         self._provisional_identity_cid = None
         self._ambiguous_entry_cid = None
         self._identity_unconfirmed_since_ms = None
@@ -2386,12 +2397,59 @@ class PeriodicMassStatusReconciler:
                 outcome,
             )
 
+    def _capture_hand_stop_cids(self) -> None:
+        state = self._prov_owner_state()
+        if not isinstance(state, dict) or not state.get("fill_seen"):
+            return
+        for key in ("cid", "pending_cid", "last_cid"):
+            cid = _cid_text(state.get(key))
+            if cid:
+                self._discard_hand_stop_cids.add(cid)
+        for cid in state.get("retiring") or []:
+            text = _cid_text(cid)
+            if text:
+                self._discard_hand_stop_cids.add(text)
+
+    def _discard_hand_stop_fills(self) -> None:
+        """Hand/flat resolution: the provisional stop fill is not counted (S24).
+
+        A hand position opened while the bot is flat is not adopted and not
+        counted.  The provisional stop that happened to fill during doubt must
+        not become a strategy episode trade in the cache/journal.
+        """
+        if not self._discard_hand_stop_cids:
+            return
+        strategy = self._strategy
+        cache = getattr(strategy, "cache", None)
+        events = getattr(strategy, "native_order_events", None)
+        for cid in list(self._discard_hand_stop_cids):
+            order = None
+            if cache is not None:
+                try:
+                    order = cache.order(ClientOrderId(cid))
+                except Exception:
+                    order = None
+            filled = _quantity_float(getattr(order, "filled_qty", None)) if order is not None else 0.0
+            if order is not None and filled > 1e-12 and not getattr(order, "is_open", False):
+                try:
+                    cache.purge_order(ClientOrderId(cid))
+                except Exception:
+                    pass
+            if isinstance(events, list):
+                events[:] = [
+                    item for item in events
+                    if _cid_text((item or {}).get("client_order_id")) != cid
+                ]
+            self._discard_hand_stop_cids.discard(cid)
+
     def resolve_order_identity(
         self, outcome: str, now_ms: Optional[float] = None,
     ) -> None:
         """Resolve the ambiguous own-entry/provisional-stop episode."""
         now = float(now_ms if now_ms is not None else (self._last_now_ms or 0.0))
         owner = self._provisional_owner()
+        if outcome in ("foreign", "flat"):
+            self._capture_hand_stop_cids()
         if outcome == "confirmed":
             adopt = getattr(owner, "adopt_provisional_stop", None)
             if callable(adopt):
@@ -2506,6 +2564,91 @@ class PeriodicMassStatusReconciler:
         delay = min(16_000.0, 1_000.0 * (2 ** min(attempts - 1, 4)))
         self._repair_not_before_ms = float(now_ms) + delay
 
+    def _prov_owner_apply(self, event: str, **payload: Any) -> list[dict[str, Any]]:
+        owner = self._provisional_owner()
+        dispatch = getattr(owner, "_prov_dispatch", None)
+        if not callable(dispatch):
+            return []
+        try:
+            result = dispatch(event, **payload)
+            return result if isinstance(result, list) else []
+        except Exception as exc:
+            logger.debug("[live] provisional state event %s failed: %s", event, exc)
+            return []
+
+    def _prov_owner_state(self) -> Optional[dict[str, Any]]:
+        owner = self._provisional_owner()
+        state = getattr(owner, "_prov_state", None)
+        return state if isinstance(state, dict) else None
+
+    def _prov_sync_venue(
+        self, now_ms: float, venue_net: float, *,
+        entry_cid: Optional[str] = None,
+    ) -> None:
+        """Feed the authoritative venue net to the provisional stop state."""
+        if not self._ownership_identity_unconfirmed:
+            return
+        state = self._prov_owner_state()
+        if state is None or not state.get("doubt"):
+            if abs(venue_net) > 1e-9:
+                self._enter_provisional_ambiguity(
+                    now_ms, venue_net, entry_cid=entry_cid,
+                )
+            return
+        if abs(venue_net) <= 1e-9:
+            self._prov_owner_apply("venue_zero", now_ms=now_ms)
+        else:
+            event = provisional.classify_venue_event(state, venue_net)
+            owner = self._provisional_owner()
+            trigger = state.get("trigger")
+            get_trigger = getattr(owner, "_stop_trigger_for", None)
+            direction = "LONG" if venue_net > 0 else "SHORT"
+            if callable(get_trigger):
+                try:
+                    value = get_trigger(direction)
+                    if value is not None:
+                        trigger = value
+                except Exception:
+                    pass
+            self._prov_owner_apply(
+                event, net=float(venue_net), trigger=trigger, now_ms=now_ms,
+            )
+        prov = self._provisional_status() or {}
+        self._provisional_identity_cid = (
+            _cid_text(prov.get("client_order_id"))
+            or _cid_text(prov.get("pending_client_order_id"))
+        )
+        self._last_difference = {
+            **(self._last_difference or {}),
+            "order_identity_unconfirmed": True,
+            "provisional_stop": prov or None,
+        }
+
+    def _ambiguous_order(self) -> Any:
+        cid = self._ambiguous_entry_cid
+        cache = getattr(self._strategy, "cache", None)
+        if not cid or cache is None:
+            return None
+        try:
+            return cache.order(ClientOrderId(cid))
+        except Exception:
+            return None
+
+    def _ambiguous_entry_resolved_without_fills(self) -> bool:
+        order = self._ambiguous_order()
+        if order is None:
+            return False
+        if bool(getattr(order, "is_closed", False)) is False:
+            return False
+        if bool(getattr(order, "is_reduce_only", False)):
+            return False
+        return _quantity_float(getattr(order, "filled_qty", None)) <= 1e-12
+
+    def _all_own_orders_resolved(self) -> bool:
+        if getattr(self._strategy, "_pending_native_entry", None) is not None:
+            return False
+        return not self._session_orders()
+
     def _enter_provisional_ambiguity(
         self, now_ms: float, remaining: float, *, entry_cid: Optional[str] = None,
     ) -> Optional[str]:
@@ -2547,13 +2690,19 @@ class PeriodicMassStatusReconciler:
                         type(exc).__name__, exc,
                     )
             elif callable(ensure):
-                logger.critical(
-                    "[live] no entry stop level available to place the "
-                    "provisional stop for %.6f %s", qty, direction,
-                )
+                if qty > 1e-12:
+                    logger.critical(
+                        "[live] no entry stop level available to place the "
+                        "provisional stop for %.6f %s", qty, direction,
+                    )
+                else:
+                    # Rule 1: a flat venue never gets a stop, whatever the
+                    # cache says.
+                    self._prov_owner_apply("venue_zero", now_ms=now_ms)
         prov = self._provisional_status() or {}
         self._provisional_identity_cid = (
             _cid_text(stop_cid) or _cid_text(prov.get("client_order_id"))
+            or _cid_text(prov.get("pending_client_order_id"))
         )
         self._note_identity_wait(now_ms)
         self._last_difference = {
@@ -2573,14 +2722,35 @@ class PeriodicMassStatusReconciler:
         prov = self._provisional_status() or {}
         venue_net = float(context.get("venue_net") or 0.0)
         cache_net = float(context.get("cache_net") or 0.0)
-        if abs(venue_net) <= 1e-9 and abs(cache_net) <= 1e-9:
+        if abs(venue_net) <= 1e-9:
+            self._prov_sync_venue(now_ms, 0.0)
+            if self._ambiguous_entry_resolved_without_fills() or (
+                self._all_own_orders_resolved()
+                and not self._ambiguous_candidate_filled()
+            ):
+                self._suppress_trade_recording = True
+                self._capture_hand_stop_cids()
+                self._prov_owner_apply(
+                    "own_entry_resolved_without_fills", now_ms=now_ms,
+                )
+                self.resolve_order_identity("flat", now_ms)
+                return "flat"
             if prov.get("fill_seen") or float(prov.get("filled_qty") or 0.0) > 1e-9:
                 self._note_identity_wait(now_ms)
                 return "waiting"
-            self.resolve_order_identity("flat", now_ms)
-            return "flat"
+            if abs(cache_net) <= 1e-9:
+                self.resolve_order_identity("flat", now_ms)
+                return "flat"
+        if abs(venue_net) > 1e-9 and self._ambiguous_entry_resolved_without_fills():
+            self._suppress_trade_recording = True
+            self._capture_hand_stop_cids()
+            self._prov_owner_apply(
+                "own_entry_resolved_without_fills", now_ms=now_ms,
+            )
+            self.resolve_order_identity("foreign", now_ms)
+            return "foreign"
         side = "BUY" if venue_net > 0 else "SELL"
-        if not self._unresolved_own_orders(side, abs(venue_net)):
+        if abs(venue_net) > 1e-9 and not self._unresolved_own_orders(side, abs(venue_net)):
             if self._ambiguous_candidate_filled():
                 # The cache order is filled by reconciliation but its
                 # OrderFilled event has not reached the strategy yet: wait for
@@ -2613,6 +2783,45 @@ class PeriodicMassStatusReconciler:
             remaining = round(difference["venue_net"] - cache_net, 9)
         position_unproved = False
         venue_net = float(difference.get("venue_net") or 0.0)
+        if self._ownership_identity_unconfirmed:
+            self._prov_sync_venue(
+                now_ms, venue_net, entry_cid=self._ambiguous_entry_cid,
+            )
+            if abs(venue_net) <= 1e-9 and self._ambiguous_entry_resolved_without_fills():
+                self._suppress_trade_recording = True
+                self._capture_hand_stop_cids()
+                self._prov_owner_apply(
+                    "own_entry_resolved_without_fills", now_ms=now_ms,
+                )
+                self.resolve_order_identity("flat", now_ms)
+            elif abs(venue_net) > 1e-9 and self._ambiguous_entry_resolved_without_fills():
+                self._suppress_trade_recording = True
+                self._hand_position_expected = True
+                self._capture_hand_stop_cids()
+                self._prov_owner_apply(
+                    "own_entry_resolved_without_fills", now_ms=now_ms,
+                )
+                self.resolve_order_identity("foreign", now_ms)
+                cache_now = self._cache_net()
+                if cache_now is not None and abs(cache_now) > 1e-9:
+                    # The hand position is not adopted: cancel only the
+                    # provisional stop phantom in the cache and stay flat.
+                    self._discard_hand_stop_fills()
+                    await self._resolve_position_diff(
+                        -float(cache_now), snapshot, now_ms,
+                        proven_price=None, trades=None,
+                    )
+                    self._last_difference = {
+                        **difference.get("summary", {}),
+                        "missing": list(difference["missing"]),
+                        "position_diff": difference["position_diff"],
+                        "remaining_position_diff": round(
+                            venue_net - float(self._cache_net() or 0.0), 9,
+                        ),
+                        "changed": True,
+                        "position_unproved": False,
+                    }
+                    return True
         # Both ambiguous paths share the same provisional-stop life:
         # (1) a missing order lookup failed while an own entry could explain
         #     the venue position;
@@ -2627,7 +2836,12 @@ class PeriodicMassStatusReconciler:
             if candidates:
                 candidate_cid = candidates[0][0]
                 proof_seq = self._activity_seq
-                rows = await self._fetch_proof_trades(now_ms)
+                prev_suppress = self._suppress_trade_recording
+                self._suppress_trade_recording = True
+                try:
+                    rows = await self._fetch_proof_trades(now_ms)
+                finally:
+                    self._suppress_trade_recording = prev_suppress
                 maps = self._order_maps()
                 latest_net = self._cache_net()
                 if (
@@ -2643,20 +2857,53 @@ class PeriodicMassStatusReconciler:
                     )
                 ):
                     self._enter_provisional_ambiguity(
-                        now_ms, remaining, entry_cid=candidate_cid,
+                        now_ms, venue_net if abs(venue_net) > 1e-9 else remaining,
+                        entry_cid=candidate_cid,
                     )
                     return False
         if abs(remaining) > 1e-9 and ok:
             seq_before = self._activity_seq
-            trades = await self._fetch_proof_trades(now_ms)
+            fetch_suppressed = bool(
+                self._ownership_identity_unconfirmed
+                or self._suppress_trade_recording
+            )
+            if not fetch_suppressed:
+                wanted = "BUY" if remaining > 0 else "SELL"
+                fetch_suppressed = bool(
+                    self._unresolved_own_orders(wanted, abs(remaining))
+                )
+            prev_suppress = self._suppress_trade_recording
+            if fetch_suppressed:
+                self._suppress_trade_recording = True
+            try:
+                trades = await self._fetch_proof_trades(now_ms)
+            finally:
+                self._suppress_trade_recording = prev_suppress
             if trades is None or self._activity_seq != seq_before:
                 return False  # stale or partial position/trades answer
-            self._book_missing_session_trades(trades, now_ms)
+            if not self._ownership_identity_unconfirmed:
+                self._book_missing_session_trades(trades, now_ms)
             maps = self._order_maps()
             cache_net = self._cache_net()
             if maps is None or cache_net is None:
                 return False
             remaining = round(difference["venue_net"] - cache_net, 9)
+            if abs(float(venue_net)) <= 1e-9:
+                self._hand_position_expected = False
+            if (
+                self._hand_position_expected
+                and abs(float(venue_net)) > 1e-9
+                and abs(float(cache_net)) <= 1e-9
+                and abs(remaining) > 1e-9
+            ):
+                hand = await self._foreign_hand_trades(
+                    remaining, trades, maps, now_ms,
+                )
+                if hand is not None:
+                    hand_diff, records = hand
+                    self._record_foreign_hand(hand_diff, records)
+                    self._hand_position_explained = True
+                    return False
             if abs(remaining) > 1e-9:
                 if not self._prove_unknown_trades(
                     remaining, trades,
@@ -2687,10 +2934,16 @@ class PeriodicMassStatusReconciler:
                         self._ownership_identity_unconfirmed = was_ambiguous
                         return False
                     if self._ownership_identity_unconfirmed:
-                        self._enter_provisional_ambiguity(
-                            now_ms, remaining,
-                            entry_cid=self._ambiguous_entry_cid,
-                        )
+                        if abs(venue_net) <= 1e-9:
+                            self._prov_sync_venue(
+                                now_ms, 0.0,
+                                entry_cid=self._ambiguous_entry_cid,
+                            )
+                        else:
+                            self._enter_provisional_ambiguity(
+                                now_ms, venue_net,
+                                entry_cid=self._ambiguous_entry_cid,
+                            )
                         return False
                     if self._own_trade_identity_cid:
                         if was_ambiguous:
@@ -2712,10 +2965,16 @@ class PeriodicMassStatusReconciler:
                         return False
                     elif was_ambiguous:
                         self._ownership_identity_unconfirmed = True
-                        self._enter_provisional_ambiguity(
-                            now_ms, remaining,
-                            entry_cid=self._ambiguous_entry_cid,
-                        )
+                        if abs(venue_net) <= 1e-9:
+                            self._prov_sync_venue(
+                                now_ms, 0.0,
+                                entry_cid=self._ambiguous_entry_cid,
+                            )
+                        else:
+                            self._enter_provisional_ambiguity(
+                                now_ms, venue_net,
+                                entry_cid=self._ambiguous_entry_cid,
+                            )
                         return False
                     if hand is None and not self._own_trade_identity_cid:
                         proven_price = self._unbooked_trade_price(remaining, trades)
@@ -2726,15 +2985,34 @@ class PeriodicMassStatusReconciler:
                         ):
                             position_unproved = True
                             ok = False
+            if (
+                fetch_suppressed
+                and trades is not None
+                and not self._ownership_identity_unconfirmed
+                and not self._suppress_trade_recording
+            ):
+                self._record_venue_trades(trades)
         if (
             self._ownership_identity_unconfirmed
             and abs(float(venue_net)) <= 1e-9
         ):
-            prov = self._provisional_status() or {}
-            if prov.get("fill_seen") or float(prov.get("filled_qty") or 0.0) > 1e-9:
-                self._note_identity_wait(now_ms)
-            else:
+            self._prov_sync_venue(
+                now_ms, 0.0, entry_cid=self._ambiguous_entry_cid,
+            )
+            if self._ambiguous_entry_resolved_without_fills() or (
+                self._all_own_orders_resolved()
+                and not self._ambiguous_candidate_filled()
+            ):
+                self._suppress_trade_recording = True
+                self._capture_hand_stop_cids()
+                self._prov_owner_apply(
+                    "own_entry_resolved_without_fills", now_ms=now_ms,
+                )
                 self.resolve_order_identity("flat", now_ms)
+            else:
+                self._note_identity_wait(now_ms)
+        if self._discard_hand_stop_cids and not self._ownership_identity_unconfirmed:
+            self._discard_hand_stop_fills()
         after = self._state_signature()
         changed = before is not None and after is not None and before != after
         self._last_difference = {
@@ -3062,6 +3340,7 @@ class PeriodicMassStatusReconciler:
             self._last_result = result
             self._in_flight = False
             self._last_attempt_ms = now_ms
+            self._suppress_trade_recording = False
             if retry_fast:
                 # One fast confirmation for the accepted reconnect; poll gates
                 # every other read at least retry_interval apart.

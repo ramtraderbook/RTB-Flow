@@ -1028,3 +1028,42 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   that other episode; it is not stolen by entry id. At close, row
   `entry_quantity`/`exit_fill_quantity` totals are aligned to the episode's
   venue quantities, and the `intervened` mark follows the final episode.
+
+## T27 — one provisional stop from doubt to proof (S6, S24)
+
+The provisional stop life is one pure state machine in
+`backend_nautilus/live/provisional_stop.py`; `intrabar_protection.py` and
+`mass_status.py` are thin callers that execute the actions it returns and feed
+the venue answers back. States: `none`, `sending`, `resting`, `replacing`,
+`filled`, `closing`. Rules: the venue net is what is protected (net zero means
+no stop alive and none armed again, whatever the cache says); one order is the
+stop except for the replacement pair (old goes only when the new is accepted;
+proof in the middle cleans or adopts both); doubt has one end per cause (ours,
+hand/both, or venue flat with every own order resolved, also after the stop
+filled) and the entry hold ends with it; nothing is booked while in doubt and
+once known it is booked once.
+
+| Event | `none` | `sending` | `resting` | `replacing` | `filled` | `closing` |
+|-------|--------|-----------|-----------|-------------|----------|-----------|
+| venue grows | submit -> sending | keep order, update target -> sending | submit replacement -> replacing | update target, wait -> replacing | submit for new net -> sending | wait -> closing |
+| venue shrinks > 0 | none -> none | update target -> sending | keep cover -> resting | update target -> replacing | wait (flat stays filled) | wait -> closing |
+| venue turns | submit new side -> sending | submit replacement -> replacing | submit replacement -> replacing | cancel old-side pending -> replacing | wait -> filled | wait -> closing |
+| venue zero | none -> none | cancel all -> closing | cancel -> closing | cancel pair -> closing | no action -> filled | no action -> closing |
+| stop accepted | — | primary accepted -> resting | duplicate -> resting | new primary, cancel old -> resting | cancel orphan -> filled | cancel again -> closing |
+| stop refused | — | retry -> sending | ignore -> resting | old stays -> resting | ignore -> filled | wait -> closing |
+| stop filled part | — | update fill -> sending | net/order shrink -> resting | update pair -> replacing | ignore -> filled | update fill -> closing |
+| stop filled whole | — | net 0: filled, else retry -> sending/filled | net 0: filled, else retry | cancel other / promote survivor -> filled / resting / sending | ignore -> filled | clear -> filled |
+| stop cancelled | — | retry -> sending | retry if net > 0 -> sending | pending cancelled: old rests; old cancelled: survivor -> resting/sending | ignore -> filled | last gone: clear -> none |
+| price crossed | — | log, wait -> sending | wait fill -> resting | wait -> replacing | wait -> filled | wait -> closing |
+| ownership ours (same/other qty) | — | resolve, adopt -> none | resolve, adopt/resize -> none | resolve, adopt one, cancel other -> none | resolve, book once -> none | resolve, cancel all -> closing |
+| ownership hand | — | resolve, cancel all -> closing | resolve, cancel -> closing | resolve, cancel both -> closing | resolve, no booking -> none | cancel -> closing |
+| ownership both | — | resolve, adopt, book once -> none | resolve, adopt, book once -> none | resolve, adopt one, cancel other, book once -> none | resolve, book once -> none | cancel -> closing |
+| ownership flat | — | resolve, cancel all -> closing | resolve, cancel -> closing | resolve, cancel both -> closing | resolve, no booking -> none | wait -> closing |
+| own entry resolved without fills | — | net 0: flat else hand -> none/closing | same -> none/closing | cancel both -> closing | net 0: flat no booking -> none | wait -> closing |
+| lookups down | — | keep retrying stop -> sending | keep stop -> resting | keep pair -> replacing | no rearm while flat -> filled | wait -> closing |
+| lookups back | — | recheck -> sending | recheck -> resting | recheck -> replacing | recheck -> filled | recheck -> closing |
+| session stop / death | leave | leave | leave | leave | leave | leave |
+
+Disposable/replacement retries keep at least one cover, a late stop accepted
+after resolution is cancelled, and a hand/flat resolution discards the
+provisional stop's cache fill so it never becomes a counted episode row.
