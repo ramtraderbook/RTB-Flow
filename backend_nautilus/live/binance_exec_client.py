@@ -125,6 +125,49 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
             # key -> {"last": "ok"|"absent"|"unknown", "failures": int,
             # "next_ms": float, "last_error": str}
             self._rtb_lookup_state: dict[str, dict[str, Any]] = {}
+        if not getattr(self, "_rtb_ts_wrapped", False):
+            self._rtb_ts_wrapped = True
+            for attr in ("_http_account", "_futures_http_account"):
+                account = getattr(self, attr, None)
+                if account is not None:
+                    self._rtb_wrap_account_timestamp(account)
+
+    def _rtb_wrap_account_timestamp(self, account: Any) -> None:
+        """Signed REST timestamps follow the measured exchange-clock offset.
+
+        BinanceHttpClient measures the server clock once at connect and signs
+        with the local clock for ever; a local clock jump beyond recvWindow
+        (-1021) makes every signed lookup/cancel fail permanently.  Once the
+        periodic measurement knows the offset, account requests use it.
+        """
+        if getattr(account, "_rtb_ts_wrapped", False):
+            return
+        original = getattr(account, "_timestamp", None)
+        if not callable(original):
+            return
+        client = self
+
+        def _timestamp() -> str:
+            try:
+                local = int(client._clock.timestamp_ms())
+            except Exception:
+                return original()
+            offset = getattr(client, "_rtb_clock_offset_ms", None)
+            if offset is None:
+                return original()
+            try:
+                value = int(round(float(local) - float(offset)))
+            except (TypeError, ValueError):
+                return original()
+            if not math.isfinite(float(value)):
+                return original()
+            return str(value)
+
+        try:
+            setattr(account, "_timestamp", _timestamp)
+            setattr(account, "_rtb_ts_wrapped", True)
+        except Exception:
+            pass
 
     # ── X3c: hold synthetic ALGO FINISHED up to 1 s ──────────────────────
     def rtb_held_finished_ids(self) -> set[str]:
@@ -579,6 +622,38 @@ class RTBBinanceExecClientFactory(LiveExecClientFactory):
             api_key=api_key,
             api_secret=api_secret,
         )
+
+
+def install_stock_futures_authoritative_lookup(client: Any) -> bool:
+    """Give a stock-factory futures client the T25 authoritative lookup only.
+
+    The stock ``generate_order_status_report`` emits OrderRejected after three
+    transient failures (-1008/-1003/5xx/timeouts) and deletes its counter,
+    which can mark a filled/live order rejected and leave the position unseen.
+    This binds only the lookup methods of the RTB subclass onto the instance;
+    entry/exit order submission and fills of the stock client are untouched.
+    """
+    if not isinstance(client, BinanceFuturesExecutionClient) or isinstance(
+        client, RTBBinanceFuturesExecutionClient,
+    ):
+        return False
+    if getattr(client, "_rtb_authoritative_lookup", False):
+        return True
+    names = (
+        "_rtb_state_init", "_rtb_wrap_account_timestamp", "_rtb_clock_ms",
+        "_lookup_key", "rtb_lookup_authority", "_rtb_note_lookup",
+        "_rtb_parse_normal_report", "generate_order_status_report",
+        "rtb_refresh_clock_offset", "rtb_clock_offset_ms",
+    )
+    try:
+        for name in names:
+            method = getattr(RTBBinanceFuturesExecutionClient, name)
+            setattr(client, name, method.__get__(client, type(client)))
+        client._rtb_state_init()
+        client._rtb_authoritative_lookup = True
+    except Exception:
+        return False
+    return True
 
 
 def patch_stock_binance_futures_client() -> None:

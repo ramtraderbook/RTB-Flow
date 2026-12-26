@@ -126,6 +126,12 @@ Las sesiones con órdenes contra un venue real (`--testnet-exec` con cualquier m
 - Apagado (T20/S6): el stop protector permanece en el venue hasta que el cierre de `on_stop` llene; un cierre rechazado, parcial o sin respuesta mantiene la cantidad remanente con su stop, reintenta dentro de una cota de 9 s y termina con un `CRITICAL` que nombra `remaining_quantity` y el comando de flatten (`POST /api/nautilus/live/flatten` o `logs/sessions/<id>/flatten.request`). Una entrada en vuelo al Ctrl+C se cancela o se protege (nunca se guarda plana con exposición). Un segundo Ctrl+C omite la espera acotada sin duplicar `node.stop()`.
 - Cancelaciones: un `-2011`/`-2013` para una orden que el venue todavía no había aceptado y con menos de 5 s se reintenta (la cancelación pudo adelantarse al envío) y no la deja huérfana; al aceptarse se cancela de inmediato. Si el venue ya había aceptado la orden, `unknown order` significa que ya no existe, sin importar la edad.
 
+## User stream caído y apagado con órdenes sin respuesta (S25, S26)
+
+- El snapshot publica `user_stream` (`state` = `alive`/`reopening`/`down`, `down_since_ms`, `down_reason`, `attempts`, `reconnects`, `deaf_reopens`, `last_error`). Al caer hay un `CRITICAL` con la hora (uno por episodio) y al volver una línea INFO.
+- Mientras no está vivo no se entra (`entries_refused_by_reason.user_stream_down`); stops, cierres y targets siguen. No hace falta reiniciar: se reabre sin rendirse (primer intento inmediato, espera creciente hasta 30 s).
+- Al apagar se consulta cada orden propia sin resultado, se cancela si sigue viva y, si llenó, se protege y se cierra (cota 9 s). Si el `CRITICAL` dice `NO protective stop` (`protective_stop_kept=false`), la posición está descubierta: aplanar ya con `scripts/flatten_venue.py` o a mano en el venue. El estado guardado lleva `protective_stop_kept` y `shutdown_truth`.
+
 ## Salud y despliegue de código
 
 - Nodo: `curl http://127.0.0.1:8002/health` (inspeccionar estado y frescura, no solo HTTP).

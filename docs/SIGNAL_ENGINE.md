@@ -1105,3 +1105,16 @@ the sum of the row PnLs therefore equals the ledger by construction, including
 the worst known value of an incomplete episode. Ledger and row corrections are
 compared exactly (no 1e-3/1e-4 dead zone) before equity and the daily-loss gate
 read them, and a gate that tripped stays tripped.
+
+## Vigilancia del user stream (T31/S25) y apagado (S26)
+
+`backend_nautilus/live/user_stream.py` (`UserStreamWatcher`) vigila el cliente real de la librería en toda sesión con venue real (intrabar y `bar_close`, testnet y mainnet; mainnet sigue cerrado). NautilusTrader 1.231 deja de intentar tras una reapertura fallida.
+
+- Estados: `alive`, `reopening`, `down` (con la hora). Reapertura: primer intento inmediato, luego 0,5 s, 1 s, 2 s… hasta 30 s con jitter; un stream que se mantuvo arriba menos de 30 s no reinicia la espera. Usa el `_recovery_lock` del adapter, nunca hay dos streams. Cada reapertura pide una lectura de detección.
+- Sordo: una orden propia que REST conoce y el stream no informa en 2 s; cada orden lo prueba una sola vez.
+- Sin stream vivo: no hay entradas nuevas (`user_stream_down`); con posición u orden sin resultado el venue se lee cada 1,5 s (peso 11 por lectura, 440/min de 2.400). Cada reapertura cuesta un `listenKey` (peso 1).
+- Toda entrada sin respuesta en 1,5 s se consulta por REST (con el stream caído, toda orden propia). Una entrada llenada con todos sus reportes perdidos recibe su stop a 1,5 s más dos idas y vueltas REST.
+- `bar_close`: mismo cliente y mismas órdenes de la factory stock. El reconciliador solo lee con el stream caído o al reabrirse; las consultas de estado de una orden ya no publican `OrderRejected` tras fallas transitorias, y los timestamps firmados siguen el reloj del exchange medido (ambos carriles).
+- Apagado (intrabar): `on_stop` consulta cada orden propia sin resultado, cancela la que el venue informa viva, protege y luego cierra lo que llenó, con cota de 9 s. `protective stop kept` solo se dice si la lectura del venue lo muestra.
+
+Fuentes de la librería que aún se rinden y no se tocaron: resuscripción de streams de mercado si el `SUBSCRIBE` falla tras reconectar; la tarea periódica de instrumentos muere ante un error que no sea `BinanceError`; un envío rechazado con `-1007` (resultado desconocido) se publica como `OrderRejected`.

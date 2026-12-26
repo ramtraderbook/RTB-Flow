@@ -1343,11 +1343,20 @@ def _require_live_session_wiring(
         print(f"ERROR: {message}", file=sys.stderr)
         sys.exit(2)
 
-    if _registered_exec_client_for_venue(node, "BINANCE") is None:
+    registered_client = _registered_exec_client_for_venue(node, "BINANCE")
+    if registered_client is None:
         fail(
             f"{lane}: no execution client registered for BINANCE after node.build(); "
             "the session would run without an execution client. Check that the "
             "registered exec client factory is a LiveExecClientFactory subclass."
+        )
+    if (
+        hasattr(registered_client, "_ws_client")
+        and getattr(strategy, "_live_user_stream_watcher", None) is None
+    ):
+        fail(
+            f"{lane}: real-venue session has no user-stream watcher after "
+            "node.build(); new entries could be sent blind to our own reports."
         )
     if not intrabar:
         return
@@ -1388,6 +1397,13 @@ def _install_intrabar_mass_status(
         log.error(message)
         print(f"ERROR: {message}", file=sys.stderr)
         sys.exit(2)
+    # A stock-factory client (bar_close) gets the authoritative order lookup
+    # before the reconciler guards the engine with it.
+    from backend_nautilus.live.binance_exec_client import (
+        install_stock_futures_authoritative_lookup,
+    )
+
+    install_stock_futures_authoritative_lookup(client)
     reconciler = install_periodic_mass_status(
         strategy, engine, client,
         loop=node.get_event_loop(),
@@ -1411,6 +1427,64 @@ def _install_intrabar_mass_status(
         MASS_STATUS_INTERVAL_S, MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S,
     )
     return reconciler
+
+
+def _install_user_stream_watch(strategy: Any, node: Any, captured_clients: list, log: Any) -> Any:
+    """Attach the S25 user-stream watcher to a real-venue execution client.
+
+    Works for both the RTB project subclass (intrabar) and the stock factory
+    lanes (bar_close on testnet-exec and mainnet): the client instance is
+    captured from the registered factory without replacing its class or
+    changing any of its entry/exit behaviour.  The watcher arms in
+    ``YAMLSignalStrategy.on_start`` once the node has connected.
+    """
+    from backend_nautilus.live.user_stream import UserStreamWatcher
+
+    client = captured_clients[-1] if captured_clients else None
+    ws_client = getattr(client, "_ws_client", None) if client is not None else None
+    if client is None or ws_client is None:
+        return None
+    try:
+        loop = node.get_event_loop() if hasattr(node, "get_event_loop") else None
+    except Exception:
+        loop = None
+
+    async def _recovery_read():
+        reader = getattr(client, "rtb_request_read", None)
+        if callable(reader):
+            try:
+                reader()
+                return
+            except Exception:
+                pass
+        original = getattr(client, "_reconcile_after_resubscribe", None)
+        if callable(original):
+            import inspect
+            result = original()
+            if inspect.isawaitable(result):
+                await result
+
+    poll_now = getattr(strategy, "_live_status_poll_now", None)
+    watcher = UserStreamWatcher(
+        ws_client,
+        loop=loop,
+        on_recovery=_recovery_read,
+        on_heartbeat=poll_now if callable(poll_now) else None,
+    )
+    try:
+        setattr(client, "rtb_user_stream_watcher", watcher)
+    except Exception:
+        pass
+    try:
+        setattr(strategy, "_live_user_stream_watcher", watcher)
+    except Exception:
+        pass
+    log.info(
+        "User-stream watcher installed (%s): bounded reopen with jitter "
+        "(first try at once, <=30 s), no entries while down, deaf-order proof.",
+        type(client).__name__,
+    )
+    return watcher
 
 
 def _install_intrabar_data_pump(node: Any, log: Any) -> Any:
@@ -1945,8 +2019,8 @@ SHUTDOWN_CLOSE_WAIT_S = 5.0
 # honest non-flat/incomplete state at once (never a second node.stop()).
 _SHUTDOWN_FORCE = threading.Event()
 SHUTDOWN_FLATTEN_HINT = (
-    "flatten command: POST /api/nautilus/live/flatten (or write "
-    "logs/sessions/<id>/flatten.request)"
+    "flatten command: scripts/flatten_venue.py (or POST /api/nautilus/live/flatten "
+    "or write logs/sessions/<id>/flatten.request)"
 )
 
 
@@ -2006,21 +2080,50 @@ def _wait_for_shutdown_close_booking(
             remaining_qty = float(pending_dict.get("remaining_quantity") or 0.0)
         except Exception:
             remaining_qty = 0.0
+    truth = {}
+    summary = getattr(strategy, "_shutdown_truth_summary", None)
+    if callable(summary):
+        try:
+            summary_value = summary()
+            if isinstance(summary_value, dict):
+                truth = summary_value
+        except Exception:
+            truth = {}
+    stop_kept = truth.get("protective_stop_kept") is True
+    venue_truth = truth.get("venue_truth")
+    verified = isinstance(venue_truth, dict) and not venue_truth.get("error")
+    stop_state = ("true" if stop_kept else "false") if verified else "unverified"
     reason = (
         "shutdown_close_not_booked"
         + f" remaining_quantity={remaining_qty:.6f}"
+        + f" protective_stop_kept={stop_state}"
         + (f" position={getattr(pos, 'direction', None)}" if pos is not None else "")
         + (f" pending_exit={pending.get('reason')}" if isinstance(pending, dict) else "")
         + (f" error={last_error}" if last_error else "")
         + f"; {SHUTDOWN_FLATTEN_HINT}"
     )
     _log = log if log is not None else logging.getLogger("live.main")
-    _log.critical(
-        "[shutdown] result incomplete: %s (waited %.2fs); protective stop "
-        "kept at venue for the remaining quantity; %s; final snapshot "
-        "will not report a complete PnL",
-        reason, wait, SHUTDOWN_FLATTEN_HINT,
-    )
+    if stop_kept:
+        _log.critical(
+            "[shutdown] result incomplete: %s (waited %.2fs); protective stop "
+            "kept at venue for the remaining quantity; %s; final snapshot "
+            "will not report a complete PnL",
+            reason, wait, SHUTDOWN_FLATTEN_HINT,
+        )
+    elif not verified:
+        _log.critical(
+            "[shutdown] result incomplete: %s (waited %.2fs); protective stop "
+            "NOT VERIFIED at venue for the remaining quantity; operator: %s; "
+            "final snapshot will not report a complete PnL",
+            reason, wait, SHUTDOWN_FLATTEN_HINT,
+        )
+    else:
+        _log.critical(
+            "[shutdown] result incomplete: %s (waited %.2fs); NO protective stop "
+            "at venue for the remaining quantity; operator: %s; final snapshot "
+            "will not report a complete PnL",
+            reason, wait, SHUTDOWN_FLATTEN_HINT,
+        )
     return reason
 
 
@@ -3471,6 +3574,12 @@ def _save_state(
             if isinstance(extra, dict):
                 result_incomplete_reason = extra.get("result_incomplete_reason")
                 pending_exit = extra.get("pending_exit")
+        protective_stop_kept = (
+            extra.get("protective_stop_kept") if isinstance(extra, dict) else None
+        )
+        shutdown_truth = (
+            extra.get("shutdown_truth") if isinstance(extra, dict) else None
+        )
         state = _sanitize_finite({
             "indicator_engine": provenance,
             "strategy": strategy,
@@ -3480,6 +3589,10 @@ def _save_state(
                if result_incomplete_reason else {}),
             **({"pending_exit": pending_exit} if pending_exit else {}),
             **({"foreign_position": foreign_position} if foreign_position else {}),
+            **({"protective_stop_kept": bool(protective_stop_kept)}
+               if protective_stop_kept is not None else {}),
+            **({"shutdown_truth": shutdown_truth}
+               if shutdown_truth is not None else {}),
             "saved_at": datetime.now(timezone.utc).isoformat(),
         })
         _atomic_write_json(state_file, state)
@@ -4404,6 +4517,17 @@ class _PublisherThread(threading.Thread):
         except Exception:
             mass_status_reconciliation = None
 
+        user_stream_status: Optional[dict] = None
+        try:
+            watcher = getattr(self._strategy, "_live_user_stream_watcher", None)
+            status_getter = getattr(watcher, "status", None)
+            if callable(status_getter):
+                raw_watch = status_getter()
+                if isinstance(raw_watch, dict):
+                    user_stream_status = raw_watch
+        except Exception:
+            user_stream_status = None
+
         data_pump_stats: Optional[dict] = None
         try:
             node_ref = getattr(self, "_node", None)
@@ -4556,6 +4680,10 @@ class _PublisherThread(threading.Thread):
             **(
                 {"mass_status_reconciliation": mass_status_reconciliation}
                 if mass_status_reconciliation is not None else {}
+            ),
+            **(
+                {"user_stream": user_stream_status}
+                if user_stream_status is not None else {}
             ),
         }
         # Phase 6: sanitize non-finite values before JSON serialization.
@@ -6762,7 +6890,10 @@ def main() -> None:
                 RTBBinanceExecClientFactory, _captured_exec_clients,
             )
         else:
-            _exec_factory = BinanceLiveExecClientFactory
+            _stock_factory = BinanceLiveExecClientFactory
+            _exec_factory = _capturing_exec_client_factory(
+                _stock_factory, _captured_exec_clients,
+            )
         try:
             node = TradingNode(config=node_config)
             node.add_data_client_factory("BINANCE", data_client_factory)
@@ -6772,10 +6903,17 @@ def main() -> None:
                 _install_intrabar_data_pump(node, log)
             if armed and maker_strategies:
                 _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
-            if _intrabar_run_requires_brackets:
+            if _intrabar_run_requires_brackets or (
+                _captured_exec_clients
+                and getattr(getattr(node, "kernel", None), "exec_engine", None)
+                is not None
+            ):
                 _install_intrabar_mass_status(
                     strategy_inst, node, _captured_exec_clients, INSTRUMENT_ID, log,
                 )
+            _install_user_stream_watch(
+                strategy_inst, node, _captured_exec_clients, log,
+            )
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
@@ -6936,7 +7074,10 @@ def main() -> None:
                 RTBBinanceExecClientFactory, _captured_exec_clients,
             )
         else:
-            _exec_factory = BinanceLiveExecClientFactory
+            _stock_factory = BinanceLiveExecClientFactory
+            _exec_factory = _capturing_exec_client_factory(
+                _stock_factory, _captured_exec_clients,
+            )
         try:
             node = TradingNode(config=node_config)
             node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
@@ -6946,10 +7087,17 @@ def main() -> None:
                 _install_intrabar_data_pump(node, log)
             if not live_config.mainnet_exec_dry_run and maker_strategies:
                 _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
-            if _intrabar_run_requires_brackets:
+            if _intrabar_run_requires_brackets or (
+                _captured_exec_clients
+                and getattr(getattr(node, "kernel", None), "exec_engine", None)
+                is not None
+            ):
                 _install_intrabar_mass_status(
                     strategy_inst, node, _captured_exec_clients, INSTRUMENT_ID, log,
                 )
+            _install_user_stream_watch(
+                strategy_inst, node, _captured_exec_clients, log,
+            )
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
@@ -7707,6 +7855,17 @@ def main() -> None:
                     _shutdown_foreign = getter()
                 except Exception:
                     _shutdown_foreign = None
+        _shutdown_truth = None
+        _truth_summary = getattr(strategy_inst, "_shutdown_truth_summary", None)
+        if callable(_truth_summary):
+            try:
+                _shutdown_truth = _truth_summary()
+            except Exception:
+                _shutdown_truth = None
+        _protective_stop_kept = bool(
+            isinstance(_shutdown_truth, dict)
+            and _shutdown_truth.get("protective_stop_kept") is True
+        )
         globals()["_SHUTDOWN_SAVE_EXTRA"] = {
             "result_incomplete_reason": (
                 shutdown_incomplete_reason
@@ -7714,6 +7873,8 @@ def main() -> None:
             ),
             "pending_exit": getattr(strategy_inst, "_pending_native_exit", None),
             "foreign_position": _shutdown_foreign,
+            "protective_stop_kept": _protective_stop_kept,
+            "shutdown_truth": _shutdown_truth,
         }
         try:
             _save_state(_state_file, args.strategy, final_capital, position_data)

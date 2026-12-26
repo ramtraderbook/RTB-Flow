@@ -148,6 +148,18 @@ MASS_STATUS_EXPOSURE_INTERVAL_S = 10.0
 # T20/S6: the production live intrabar session reads the venue every 5 s with
 # an exposed position (the budget still holds: reconnect gate caps at 120/min).
 MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S = 5.0
+# T31/S25/S26: an entry sent and not answered by the venue (stream alive or
+# not) is asked by REST after this stated time, not at the next periodic read.
+ENTRY_ANSWER_TIMEOUT_S = 1.5
+ENTRY_ANSWER_TIMEOUT_MS = ENTRY_ANSWER_TIMEOUT_S * 1000.0
+ENTRY_LOOKUP_RETRY_MAX_S = 5.0
+# While the user stream is known down: with an exposed position or an own
+# order without an answer, the venue is read at this cadence.  A comparison
+# read is COMPARISON_READ_WEIGHT = 11 (positionRisk 5 + openAlgo <=5 +
+# openOrders 1), so 1.5 s is at most 40 reads/min = 440 weight/min, leaving
+# room for repairs inside Binance's 2,400/min budget.
+USER_STREAM_DOWN_READ_INTERVAL_S = 1.5
+USER_STREAM_DOWN_READ_INTERVAL_MS = USER_STREAM_DOWN_READ_INTERVAL_S * 1000.0
 
 # A discarded/incomplete/activity read is retried after this spacing.
 DIFFERENCE_RETRY_INTERVAL_S = 1.0
@@ -161,6 +173,9 @@ IN_FLIGHT_SETTLE_MS = 5_000.0
 # weight bound (see build_execution_mass_status docstring).
 MASS_STATUS_WEIGHT_BOUND_PER_PASS = 11.0
 COMPARISON_READ_WEIGHT = 11.0
+USER_STREAM_DOWN_READ_WEIGHT_PER_MIN = (
+    COMPARISON_READ_WEIGHT * (60.0 / USER_STREAM_DOWN_READ_INTERVAL_S)
+)
 BINANCE_FUTURES_REQUEST_WEIGHT_PER_MINUTE = 2400.0
 MASS_STATUS_MAX_QUERIES_PER_PASS = 12
 # Binance USD-M userTrades: weight 5 per page, default/max page 500/1000,
@@ -533,6 +548,12 @@ class PeriodicMassStatusReconciler:
         self._own_trade_identity_cid: Optional[str] = None
         self._restore_lookup_guard = lambda: None
         self._last_clock_refresh_ms: Optional[float] = None
+        # T31/S25: own entries whose venue answer has not arrived yet.
+        self._unanswered_entries: dict[str, dict[str, Any]] = {}
+        self._unanswered_inflight: set[str] = set()
+        self._unanswered_tasks: set = set()
+        self._unanswered_failures: dict[str, dict[str, Any]] = {}
+        self._order_apply_locks: dict[str, asyncio.Lock] = {}
         self._install_activity_hooks()
         try:
             client.rtb_request_read = self.request_read
@@ -620,10 +641,19 @@ class PeriodicMassStatusReconciler:
             self._last_now_ms = max(self._last_now_ms, ts_ms)
         name = type(event).__name__
         cid = getattr(event, "client_order_id", None)
+        cid_text = _cid_text(cid)
+        if name == "OrderSubmitted" and cid_text:
+            self._note_entry_submitted(cid_text, ts_ms)
+            return
+        if cid_text and name in (
+            "OrderAccepted", "OrderUpdated", "OrderFilled", "OrderRejected",
+            "OrderDenied", "OrderCanceled", "OrderExpired",
+        ):
+            self._unanswered_entries.pop(cid_text, None)
+            self._unanswered_failures.pop(cid_text, None)
         if name in self._REFUSAL_EVENTS:
             # A refused request does not change an order or the position: it
             # neither invalidates a read nor extends the in-flight settle.
-            cid_text = _cid_text(cid)
             if cid_text:
                 self._order_activity_ms.pop(cid_text, None)
             return
@@ -635,6 +665,257 @@ class PeriodicMassStatusReconciler:
         self._note_activity(
             cid, ts_ms, material=self._event_changes_position(event),
         )
+
+    def _order_apply_lock(self, cid: str) -> asyncio.Lock:
+        lock = self._order_apply_locks.get(cid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._order_apply_locks[cid] = lock
+        return lock
+
+    def _note_entry_submitted(self, cid: str, ts_ms: Optional[float]) -> None:
+        """Track an own entry sent and waiting for its venue answer."""
+        info: dict[str, Any] = {}
+        cache = getattr(self._strategy, "cache", None)
+        order = None
+        if cache is not None:
+            try:
+                order = cache.order(ClientOrderId(cid))
+            except Exception:
+                order = None
+        tags = {str(t) for t in (getattr(order, "tags", None) or ())}
+        pending = getattr(self._strategy, "_pending_native_entry", None)
+        pending_cid = None
+        if isinstance(pending, dict):
+            pending_cid = str(pending.get("client_order_id") or "")
+        if "RTB-LEG:entry" not in tags and pending_cid != cid:
+            # With the stream down every own order is asked, closes included.
+            watcher = getattr(self._strategy, "_live_user_stream_watcher", None)
+            try:
+                if watcher is None or watcher.is_alive():
+                    return
+            except Exception:
+                pass
+        when = float(ts_ms) if ts_ms is not None else float(self._exchange_now_ms())
+        if when <= 0.0:
+            when = float(self._last_now_ms or 0.0)
+        info["submitted_ms"] = when
+        info["attempts"] = 0
+        self._unanswered_entries[cid] = info
+        self._unanswered_failures.pop(cid, None)
+
+    def _service_unanswered_entries(self, now_ms: float) -> None:
+        """Ask REST for every entry whose answer is overdue (1 to 2 s)."""
+        if not self._unanswered_entries:
+            return
+        for cid, info in list(self._unanswered_entries.items()):
+            if cid in self._unanswered_inflight:
+                continue
+            backoff = self._unanswered_failures.get(cid)
+            if backoff is not None and now_ms < float(backoff.get("next_ms", 0.0)):
+                continue
+            submitted = float(info.get("submitted_ms", now_ms) or 0.0)
+            if now_ms - submitted < ENTRY_ANSWER_TIMEOUT_MS - 1e-9:
+                continue
+            self._unanswered_inflight.add(cid)
+            try:
+                task = self._loop.create_task(
+                    self._answer_unanswered_entry(cid, info, now_ms),
+                )
+            except Exception:
+                self._unanswered_inflight.discard(cid)
+                continue
+            self._unanswered_tasks.add(task)
+            task.add_done_callback(self._unanswered_tasks.discard)
+
+    def _note_watcher_rest_status(self, cid: str, report: Any) -> None:
+        watcher = getattr(self._strategy, "_live_user_stream_watcher", None)
+        if watcher is None or report is None:
+            return
+        note = getattr(watcher, "note_rest_order_status", None)
+        if callable(note):
+            try:
+                note(cid, getattr(report, "order_status", None))
+            except Exception:
+                pass
+
+    async def _answer_unanswered_entry(
+        self, cid: str, info: dict[str, Any], now_ms: float,
+    ) -> None:
+        try:
+            async with self._lock:
+                async with self._order_apply_lock(cid):
+                    report, status = await self._single_order_report(
+                        cid, None, now_ms,
+                    )
+                    cache = getattr(self._strategy, "cache", None)
+                    order = None
+                    if cache is not None:
+                        try:
+                            order = cache.order(ClientOrderId(cid))
+                        except Exception:
+                            order = None
+                    if report is not None:
+                        self._note_watcher_rest_status(cid, report)
+                    if report is None:
+                        if status == "not_found":
+                            if order is not None:
+                                synthetic = self._synthetic_missing_report(
+                                    order, cid, now_ms,
+                                )
+                                if synthetic is not None:
+                                    await self._apply_order_report(
+                                        cid, order, synthetic, now_ms,
+                                    )
+                            self._unanswered_entries.pop(cid, None)
+                            self._unanswered_failures.pop(cid, None)
+                            return
+                        failures = self._unanswered_failures.get(cid, {})
+                        attempts = int(failures.get("attempts", 0) or 0) + 1
+                        delay_s = min(
+                            ENTRY_LOOKUP_RETRY_MAX_S,
+                            ENTRY_ANSWER_TIMEOUT_S * (2 ** min(attempts - 1, 4)),
+                        )
+                        self._unanswered_failures[cid] = {
+                            "attempts": attempts,
+                            "next_ms": now_ms + delay_s * 1000.0,
+                        }
+                        logger.warning(
+                            "[live] unanswered entry %s lookup failed (%s); "
+                            "retrying in %.1f s",
+                            cid, status, delay_s,
+                        )
+                        return
+                    ok = await self._apply_order_report(
+                        cid, order, report, now_ms,
+                    )
+                    if ok:
+                        self._unanswered_entries.pop(cid, None)
+                        self._unanswered_failures.pop(cid, None)
+                    else:
+                        failures = self._unanswered_failures.get(cid, {})
+                        attempts = int(failures.get("attempts", 0) or 0) + 1
+                        delay_s = min(
+                            ENTRY_LOOKUP_RETRY_MAX_S,
+                            ENTRY_ANSWER_TIMEOUT_S * (2 ** min(attempts - 1, 4)),
+                        )
+                        self._unanswered_failures[cid] = {
+                            "attempts": attempts,
+                            "next_ms": now_ms + delay_s * 1000.0,
+                        }
+        except Exception as exc:
+            logger.warning(
+                "[live] unanswered entry %s lookup error: %s: %s",
+                cid, type(exc).__name__, exc,
+            )
+        finally:
+            self._unanswered_inflight.discard(cid)
+
+    async def _apply_order_report(
+        self, cid: str, cache_order: Any, report: Any, now_ms: float,
+    ) -> bool:
+        """Apply one authoritative REST report (open or terminal) to the engine."""
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return False
+        if cache_order is None:
+            try:
+                cache_order = cache.order(ClientOrderId(cid))
+            except Exception:
+                cache_order = None
+        if cache_order is None:
+            return False
+        try:
+            current_filled = cache_order.filled_qty
+            report_filled = report.filled_qty
+        except Exception:
+            return False
+        if _quantity_float(current_filled) > _quantity_float(report_filled) + 1e-9:
+            return True
+        fills: list[Any] = []
+        if (
+            _quantity_float(report_filled) > _quantity_float(current_filled) + 1e-9
+        ):
+            fills, trade_status = await self._single_order_trades(
+                report, cache_order, now_ms,
+            )
+            if fills is None:
+                logger.debug(
+                    "[live] order report %s trades unavailable: %s", cid, trade_status,
+                )
+                return False
+        # A reduce-only order cannot fill more than the open position: a fill
+        # the cache has no position for was already booked by a position repair.
+        if fills and getattr(cache_order, "is_reduce_only", False):
+            net = self._cache_net()
+            sign = 1.0 if cache_order.side == OrderSide.SELL else -1.0
+            delta = _quantity_float(report_filled) - _quantity_float(current_filled)
+            if net is None or sign * net + 1e-9 < delta:
+                return False
+        venue_order_id = report.venue_order_id
+        if venue_order_id is not None:
+            try:
+                cache.add_venue_order_id(
+                    cache_order.client_order_id, venue_order_id, overwrite=True,
+                )
+            except Exception:
+                pass
+        intermediate = self._with_filled(report, current_filled)
+        try:
+            order_status = getattr(cache_order, "status", None)
+            if getattr(report, "is_open", False):
+                if order_status in (
+                    OrderStatus.INITIALIZED, OrderStatus.SUBMITTED,
+                    OrderStatus.ACCEPTED,
+                ):
+                    intermediate.order_status = OrderStatus.PARTIALLY_FILLED if (
+                        _quantity_float(current_filled) > 1e-12
+                    ) else OrderStatus.ACCEPTED
+            elif order_status in (
+                OrderStatus.INITIALIZED, OrderStatus.SUBMITTED, OrderStatus.ACCEPTED,
+            ):
+                intermediate.order_status = OrderStatus.ACCEPTED
+            else:
+                intermediate.order_status = OrderStatus.PARTIALLY_FILLED
+            self._engine.reconcile_execution_report(intermediate)
+        except Exception as exc:
+            logger.debug(
+                "[live] order report intermediate reconcile failed for %s: %s",
+                cid, exc,
+            )
+            return False
+        for fill in fills:
+            try:
+                fill.client_order_id = cache_order.client_order_id
+                comm = getattr(fill, "commission", None)
+                cur = getattr(getattr(comm, "currency", None), "code", None)
+                if comm is not None:
+                    self._record_repair_commission(
+                        cache_order.client_order_id,
+                        getattr(fill, "last_qty", None),
+                        getattr(fill, "last_px", None),
+                        comm, cur,
+                    )
+                self._engine.reconcile_execution_report(fill)
+            except Exception as exc:
+                logger.debug(
+                    "[live] order report fill reconcile failed for %s: %s", cid, exc,
+                )
+                return False
+        if not getattr(report, "is_open", False):
+            try:
+                cache_order = cache.order(ClientOrderId(cid))
+                if cache_order is None:
+                    return False
+                terminal = self._with_filled(report, cache_order.filled_qty)
+                self._engine.reconcile_execution_report(terminal)
+            except Exception as exc:
+                logger.debug(
+                    "[live] order report terminal reconcile failed for %s: %s",
+                    cid, exc,
+                )
+                return False
+        return True
 
     def _install_activity_hooks(self) -> None:
         if self._engine is not None:
@@ -692,19 +973,67 @@ class PeriodicMassStatusReconciler:
     def interval_ms(self, exposed: bool) -> float:
         return self._exposure_interval_ms if exposed else self._interval_ms
 
+    def _has_unresolved_own_order(self) -> bool:
+        if self._unanswered_entries:
+            return True
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return False
+        for method in ("orders_open", "orders_inflight"):
+            getter = getattr(cache, method, None)
+            if not callable(getter):
+                continue
+            try:
+                orders = getter(instrument_id=self._instrument_id) or []
+            except Exception:
+                try:
+                    orders = getter() or []
+                except Exception:
+                    continue
+            for order in orders:
+                if order is None:
+                    continue
+                if str(getattr(order, "strategy_id", "")) == "EXTERNAL":
+                    continue
+                return True
+        return False
+
     def poll(self, now_ms: float, *, exposed: bool = False) -> None:
         """Schedule a read when the exchange clock reaches the next cadence."""
         try:
             now = float(now_ms)
         except (TypeError, ValueError):
             return
-        if not math.isfinite(now) or now <= 0.0 or self._in_flight:
+        if not math.isfinite(now) or now <= 0.0:
             return
         self._last_now_ms = max(self._last_now_ms, now)
         if self._session_first_activity_ms is None:
             self._session_first_activity_ms = now
+        self._service_unanswered_entries(now)
+        if self._in_flight:
+            return
+        watcher = getattr(self._strategy, "_live_user_stream_watcher", None)
+        stream_down = False
+        if watcher is not None:
+            try:
+                stream_down = not watcher.is_alive()
+            except Exception:
+                stream_down = False
+        down_fast = stream_down and (
+            exposed or self._has_unresolved_own_order()
+        )
         fast_due = self._fast_confirmation_due
         requested = self._read_requested
+        # bar_close lanes keep their behaviour while the stream is alive: they
+        # read only when it is down or after it was reopened.
+        intrabar = getattr(
+            type(self._strategy), "_live_intrabar_protection_active", None,
+        )
+        if (
+            intrabar is not None and not intrabar(self._strategy)
+            and not (stream_down or requested or fast_due)
+        ):
+            return
         if fast_due:
             pass  # one immediate confirmation for the accepted reconnect
         elif requested:
@@ -723,10 +1052,18 @@ class PeriodicMassStatusReconciler:
             if exposed:
                 # A read scheduled while flat never delays an exposed session.
                 due = min(due, self._last_attempt_ms + self._exposure_interval_ms)
+            if down_fast:
+                due = min(
+                    due,
+                    self._last_attempt_ms + USER_STREAM_DOWN_READ_INTERVAL_MS,
+                )
             if now < due - 1e-9:
                 return
         elif now - self._last_attempt_ms < self.interval_ms(exposed) - 1e-9:
-            return
+            if not down_fast:
+                return
+            if now - self._last_attempt_ms < USER_STREAM_DOWN_READ_INTERVAL_MS - 1e-9:
+                return
         if self._lock.locked():
             # The adapter's own reconnect reconciliation is running.
             self._last_attempt_ms = now
@@ -957,12 +1294,38 @@ class PeriodicMassStatusReconciler:
             and isinstance(open_algo, list)
         ):
             return {"discarded": True, "reason": "incomplete"}
+        self._note_rest_open_orders(open_orders, open_algo)
         return {
             "discarded": False,
             "positions": positions,
             "open_orders": open_orders,
             "open_algo": open_algo,
         }
+
+    def _note_rest_open_orders(self, open_orders: Any, open_algo: Any) -> None:
+        watcher = getattr(self._strategy, "_live_user_stream_watcher", None)
+        if watcher is None:
+            return
+        session = set(self._session_orders() or {})
+        if not session:
+            return
+        note = getattr(watcher, "note_rest_order_status", None)
+        if not callable(note):
+            return
+        for report in list(open_orders or []):
+            cid = str(getattr(report, "clientOrderId", "") or "")
+            if cid and cid in session:
+                try:
+                    note(cid, "open_order")
+                except Exception:
+                    pass
+        for report in list(open_algo or []):
+            cid = str(getattr(report, "clientAlgoId", "") or "")
+            if cid and cid in session:
+                try:
+                    note(cid, "open_algo")
+                except Exception:
+                    pass
 
     @staticmethod
     def _net_from_position_rows(rows: Any) -> float:
@@ -1355,7 +1718,15 @@ class PeriodicMassStatusReconciler:
     async def _resolve_missing_order(
         self, cid: str, order: Any, now_ms: float,
     ) -> bool:
+        async with self._order_apply_lock(cid):
+            return await self._resolve_missing_order_unlocked(cid, order, now_ms)
+
+    async def _resolve_missing_order_unlocked(
+        self, cid: str, order: Any, now_ms: float,
+    ) -> bool:
         report, status = await self._single_order_report(cid, order, now_ms)
+        if report is not None:
+            self._note_watcher_rest_status(cid, report)
         if report is None and status == "not_found":
             report = self._synthetic_missing_report(order, cid, now_ms)
         if report is None:
@@ -3667,6 +4038,10 @@ class PeriodicMassStatusReconciler:
             ),
             "repair_interval_s": REPAIR_RETRY_INTERVAL_S,
             "max_missing_orders_per_repair": MAX_MISSING_ORDERS_PER_REPAIR,
+            "entry_answer_timeout_s": ENTRY_ANSWER_TIMEOUT_S,
+            "unanswered_entries": sorted(self._unanswered_entries),
+            "stream_down_read_interval_s": USER_STREAM_DOWN_READ_INTERVAL_S,
+            "stream_down_read_weight_per_min": USER_STREAM_DOWN_READ_WEIGHT_PER_MIN,
         }
 
     def close(self) -> None:
