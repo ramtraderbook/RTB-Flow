@@ -358,7 +358,7 @@ describe('HourlyFlowPanel', () => {
     const data = screen.getByTestId('hourly-flow-data')
     expect(strip.compareDocumentPosition(data) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
-    expect(within(strip).getByText('Modelo')).toBeInTheDocument()
+    expect(within(strip).getByText('MAREA')).toBeInTheDocument()
     expect(screen.getByTestId('model-score-value')).toHaveTextContent('74,1')
     expect(screen.getByTestId('model-score-label')).toHaveTextContent('neutral')
     expect(screen.getByTestId('model-score-gauge')).toBeInTheDocument()

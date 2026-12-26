@@ -156,6 +156,56 @@ preflight (`OPTIONS`) follows the same rule.
 Unknown values are JSON `null`; numbers are JSON numbers, never strings.
 The current developing hour has `"closed": false` and its averages use the
 samples available so far (up to `depth_as_of`, the latest recorded depth row).
+- `GET /api/hourly-flow/paper-status` and
+  `GET /api/hourly-flow/paper-trades?account=A|B` — read-only state, fills,
+  orders and decisions of the simulated model paper bot (`docs/MODEL_PAPER.md`).
+  Optional `bot_id` (default `btc_multi_signal_v1`). Every payload has
+  `simulated: true` and `approved_for_trading: false`; a missing state is
+  `not_available`, a heartbeat older than 90 s is `stale`; trade lists are
+  bounded to the last 1000 lines. GET only.
+  Each account in `paper-status` also has `initial_capital`, `leverage`,
+  `day_start_equity`, `day_result_usdt`, `day_result_pct` (signed),
+  `peak_equity` and, inside `limits`, `pause_day_loss_pct`,
+  `warn_drawdown_pct`, `pause_drawdown_pct`, `end_drawdown_pct`
+  (`limits.day_loss_pct` and `limits.drawdown_pct` are the current values).
+  Unknown values are `null`.
+- `GET /api/hourly-flow/paper-equity?account=A|B&hours=N` (1..2160, default
+  720): `{status, account, simulated, points: [{ts, equity}], downsampled,
+  truncated}` from the account's `equity.jsonl` (`ts` in epoch ms, one point a
+  minute). Above 2000 points each time bucket keeps its minimum and last value.
+  Corrupt lines are skipped; no file or no point in the window is
+  `not_available`; reads are bounded to the last 48 MB.
+  `model_points: [{ts, result_pct}]` is the model line (below), one point at
+  each hour and one now; `model_status` is `ok` or why it cannot be built.
+- `paper-trades` adds `round_trips`: `{id, side, status, opened_at, closed_at,
+  entry_avg, exit_avg, max_size_btc, max_exposure_pct, additions, gross_usdt,
+  fees_usdt, funding_usdt, net_usdt, net_pct_initial}` (times in epoch ms). One
+  trade per same-side position; a flip closes one and opens the next, splitting
+  the fee by quantity; funding goes to the trade open at the settlement; the open
+  trade is marked at the last price, so the sum of `net_usdt` is equity minus
+  initial capital. `null` with `round_trips_reason` when the records cannot
+  rebuild the position.
+- `paper-status` adds `s10_difference_pct` (account result minus model result
+  now, in percent of initial capital) and `s10_computed_at_ms`.
+
+**Model line versus taker shadow account.** Both are takers with the account's
+size rules and taker fee. The shadow (kept by the bot, `shadow` in the status)
+applies only the decisions the account actually used, when it used them. The
+model line (computed by this service) applies every decision the scorer
+published since the account's first used one, including those missed while off,
+paused or ended, each at its publication time and the price of that moment, so
+time off shows in the difference. The bot records that price; for decisions it
+did not see live it asks Binance's public 1m candles (first candle at or after
+publication). Without a price the next known one is used and `model_flags` says
+`price_approximated:<decision_ts>` (`price_pending:<decision_ts>` when there is
+none yet). Funding uses the settlements the account recorded; hourly marks use
+the scorer's hourly close, else the bot's minute price.
+
+`s10` in `paper-status` is the success verdict: `{decisions_ok, fills_ok,
+difference_ok, decisions_source_late, verdict: pass|fail|not_yet, reasons}`
+(rules and reason codes in `docs/MODEL_PAPER.md`). Each account also has
+`closing` (`null`, or the running close with `waiting`: `waiting_for_data`). The optional `bot_id` accepts only configured ids
+(422 otherwise).
 
 ### Fields
 

@@ -141,7 +141,7 @@ export default function Header() {
               fontFamily: 'monospace',
             })}
           >
-            MODELO
+            MAREA
           </NavLink>
           {profile !== 'data' && <>
           <NavLink

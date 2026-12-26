@@ -29,7 +29,7 @@ export default function ModelLiveTab({ state, hours, selectedIndex, onSelect, se
           <p className="mp-eyebrow">En vivo · control del modelo</p>
           <h1>Qué piensa el modelo ahora</h1>
           <p>
-            Puntaje, estimaciones y posición simulada del modelo <code>btc_multi_signal v1</code>.
+            Puntaje, estimaciones y posición simulada de MAREA.
             Todo lo que se ve es hasta {latestHour ? formatUtcDateTime(latestHour) : 'la última hora disponible'}; nada posterior.
           </p>
         </div>

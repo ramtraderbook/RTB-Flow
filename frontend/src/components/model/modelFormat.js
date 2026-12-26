@@ -149,7 +149,9 @@ export function periodCostNote(period) {
   if (!costs || !isNum(costs.fee_pct_per_side)) return null
   const fee = costs.fee_pct_per_side
   const decimals = Math.abs(fee) < 0.1 ? 3 : 2
-  const funding = costs.funding_included === false ? '' : ' y funding incluidos'
+  // Spot has no funding, whatever the export declares.
+  const funding = period.market === 'spot' ? ', sin funding (spot)'
+    : costs.funding_included === false ? '' : ' y funding incluidos'
   return `comisión ${formatNumber(fee, decimals)} % por lado${funding}`
 }
 

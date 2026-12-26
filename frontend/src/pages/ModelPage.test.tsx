@@ -4,6 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import ModelPage from './ModelPage'
+import paperRunning from '../components/model/__fixtures__/paper-running.json'
+import paperNever from '../components/model/__fixtures__/paper-never-started.json'
 
 const HOUR = 3_600_000
 const T0 = Date.UTC(2026, 11, 24, 0, 0, 0)
@@ -562,23 +564,25 @@ describe('ModelPage', () => {
         </Profiler>
       </MemoryRouter>,
     )
+    // The paper state has its own 30 s poll: count only the model reads here.
+    const modelCalls = () => c.fetchMock.mock.calls.filter(([url]) => !String(url).includes('/paper-')).length
     await flush(0)
-    expect(c.fetchMock.mock.calls.length).toBe(4)
+    expect(modelCalls()).toBe(4)
     const before = onRender.mock.calls.length
     await flush(60_000)
-    expect(c.fetchMock.mock.calls.length).toBe(8)
-    expect(onRender.mock.calls.length - before).toBeLessThanOrEqual(1)
+    expect(modelCalls()).toBe(8)
+    expect(onRender.mock.calls.length - before).toBeLessThanOrEqual(3) // one model commit and two paper state reads
 
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
-    const hiddenCalls = c.fetchMock.mock.calls.length
+    const hiddenCalls = modelCalls()
     await flush(180_000)
-    expect(c.fetchMock.mock.calls.length).toBe(hiddenCalls)
+    expect(modelCalls()).toBe(hiddenCalls)
 
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
     await flush(0)
-    expect(c.fetchMock.mock.calls.length).toBe(hiddenCalls + 4)
+    expect(modelCalls()).toBe(hiddenCalls + 4)
   })
 
   it('renders backtesting and live simulated apart, no closed trades, sample rule and trade filter', async () => {
@@ -795,11 +799,11 @@ describe('ModelPage', () => {
     await screen.findByTestId('model-page')
     const topbar = document.querySelector('.mp-topbar')!
     expect(topbar).not.toHaveTextContent('RTB · FLOW')
-    expect(topbar).toHaveTextContent('Modelo multifactor')
+    expect(topbar).toHaveTextContent('MAREA')
     const tabs = topbar.querySelector('.mp-tabs')!
     const modes = topbar.querySelector('.mp-modes')!
     expect(tabs.compareDocumentPosition(modes) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(topbar.textContent.indexOf('Modelo multifactor')).toBeLessThan(topbar.textContent.indexOf('En vivo'))
+    expect(topbar.textContent.indexOf('MAREA')).toBeLessThan(topbar.textContent.indexOf('En vivo'))
   })
 
   it('measures the real chart width with fixed heights and a compact variant', async () => {
@@ -1003,7 +1007,9 @@ describe('ModelPage', () => {
     await userEvent.click(within(selector).getByRole('button', { name: '2018–19 spot · sin DOM' }))
     expect(screen.queryByTestId('backtesting-equity-chart')).toBeNull()
     expect(bt).toHaveTextContent(/Sin serie de equidad disponible/i)
-    expect(bt).toHaveTextContent(/Sin operaciones/i)
+    expect(bt).toHaveTextContent('192 operaciones; el detalle no está disponible para este período')
+    expect(bt).not.toHaveTextContent('0 de 0 operaciones')
+    expect(screen.queryByTestId('trade-count')).toBeNull()
   })
 
   it('draws a larger percent equity chart with its own drawdown panel and shaded stagnation', async () => {
@@ -1092,7 +1098,8 @@ describe('ModelPage', () => {
     expect(bt).toHaveTextContent('comisión 0,055 % por lado y funding incluidos')
     expect(bt).not.toHaveTextContent('6,5 bps')
     await userEvent.click(within(selector).getByRole('button', { name: '2018–19 spot · sin DOM' }))
-    expect(bt).toHaveTextContent('comisión 0,065 % por lado y funding incluidos')
+    expect(bt).toHaveTextContent('comisión 0,065 % por lado, sin funding (spot)')
+    expect(bt).not.toHaveTextContent('0,065 % por lado y funding incluidos')
     expect(bt).not.toHaveTextContent('6,5 bps')
 
     // A legacy payload without cost data must not invent a shared 6,5 bps rate.
@@ -1126,5 +1133,86 @@ describe('ModelPage', () => {
     await waitFor(() => expect(live).toHaveTextContent('2,33'))
     expect(live).not.toHaveTextContent(/No se pudieron cargar los resultados de backtesting/i)
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+})
+
+describe('MAREA', () => {
+  const stubPaper = (fx: any) => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url)
+      const id = u.endsWith('account=B') ? 'B' : 'A'
+      const body = u.includes('/paper-status') ? fx.status
+        : u.includes('/paper-trades') ? fx.trades[id]
+          : u.includes('/paper-equity') ? fx.equity[id] : null
+      if (!body) return { ok: false, status: 404, json: async () => ({ detail: 'Not Found' }) }
+      return { ok: true, status: 200, json: async () => body }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+  const modes = () => within(screen.getByRole('group', { name: 'Modo de operación' }))
+
+  it('is called MAREA and keeps the technical name inside Detalle técnico', async () => {
+    setupFetch()
+    renderPage('/modelo')
+    await screen.findByTestId('selected-hour-readout')
+    expect(document.title).toBe('MAREA')
+    expect(document.querySelector('.mp-brand')).toHaveTextContent('MAREA')
+    const page = screen.getByTestId('model-page').cloneNode(true) as HTMLElement
+    const detail = Array.from(page.querySelectorAll('details')).find((d) => d.querySelector('summary')?.textContent === 'Detalle técnico')!
+    expect(detail).toHaveTextContent('btc_multi_signal_v1')
+    detail.remove()
+    expect(page.textContent).not.toMatch(/btc_multi_signal|Modelo multifactor/)
+  })
+
+  it('opens the Paper tab and marks Paper active only when an account runs', async () => {
+    stubPaper(paperRunning)
+    renderPage('/modelo?tab=paper')
+    expect(await screen.findByTestId('paper-money-A')).toHaveTextContent('10.085,40 USDT')
+    expect(screen.getByRole('link', { name: 'Paper' })).toHaveAttribute('aria-current', 'page')
+    expect(modes().getByRole('button', { name: /Paper/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(modes().getByRole('button', { name: /Informativo/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(modes().getByRole('button', { name: /Real/ })).toBeDisabled()
+  })
+
+  it('says apagado in the mode switch before the first start', async () => {
+    stubPaper(paperNever)
+    renderPage('/modelo?tab=paper')
+    expect(await screen.findByText('MAREA todavía no se encendió')).toBeInTheDocument()
+    const paper = modes().getByRole('button', { name: /Paper/ })
+    expect(paper).toBeDisabled()
+    expect(paper).toHaveTextContent('apagado')
+  })
+})
+
+describe('demo data', () => {
+  const urls = (mock: any) => mock.mock.calls.map((c: any) => String(c[0])).filter((u: string) => u.includes('/paper-'))
+  afterEach(() => vi.unstubAllEnvs())
+
+  it.each([
+    ['running', 'paper-money-A', '10.085,40 USDT'],
+    ['paused', 'paper-state-A', 'pausada'],
+    ['never', 'paper-empty', 'todavía no se encendió'],
+    ['closing', 'paper-state-A', 'cerrando la posición'],
+  ])('shows the %s fixture in development without reading the paper endpoints', async (demo, testId, text) => {
+    vi.stubEnv('DEV', true)
+    const c = setupFetch()
+    renderPage(`/modelo?tab=paper&demo=${demo}`)
+    await waitFor(() => expect(screen.getByTestId(testId)).toHaveTextContent(text))
+    expect(screen.getByText('Datos de demostración')).toBeInTheDocument()
+    expect(urls(c.fetchMock)).toEqual([])
+    await userEvent.click(screen.getByRole('link', { name: 'En vivo' }))
+    expect(screen.getByTestId('location')).toHaveTextContent(`demo=${demo}`)
+    expect(screen.getByText('Datos de demostración')).toBeInTheDocument()
+  })
+
+  it('cannot be activated outside development', async () => {
+    vi.stubEnv('DEV', false)
+    const c = setupFetch()
+    renderPage('/modelo?tab=paper&demo=running')
+    await screen.findByTestId('paper-status-error')
+    expect(screen.queryByText('Datos de demostración')).toBeNull()
+    expect(screen.getByTestId('paper-money-A')).not.toHaveTextContent('10.085,40')
+    expect(urls(c.fetchMock).some((u: string) => u.includes('paper-status'))).toBe(true)
   })
 })
