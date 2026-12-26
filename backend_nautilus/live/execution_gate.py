@@ -26,12 +26,32 @@ import os
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 from typing import FrozenSet, Optional
 
 _log = logging.getLogger("live.execution_gate")
 
 _DEFAULT_ALLOWED_SYMBOLS: FrozenSet[str] = frozenset({"BTCUSDT-PERP.BINANCE"})
+# Venue account resolution (1e-8 USDT). A loss resolves UP and the cap DOWN
+# to this grid, always towards tripping (S20/S24).
+_DAILY_LOSS_RESOLUTION = Decimal("0.00000001")
+
+
+def daily_loss_reached(
+    session_start_equity: float,
+    current_equity: float,
+    max_daily_loss_usdt: float,
+) -> bool:
+    """Single daily-loss threshold rule used by every reader of the limit."""
+    start = Decimal(str(session_start_equity))
+    current = Decimal(str(current_equity))
+    limit = Decimal(str(max_daily_loss_usdt))
+    loss = (start - current).quantize(
+        _DAILY_LOSS_RESOLUTION, rounding=ROUND_CEILING,
+    )
+    cap = limit.quantize(_DAILY_LOSS_RESOLUTION, rounding=ROUND_FLOOR)
+    return loss >= cap
 
 
 def resolve_kill_switch_baseline(
@@ -188,7 +208,9 @@ class ExecutionGate:
 
         # 4. Kill-switch: daily loss check
         session_loss = self.session_start_equity - current_equity
-        if session_loss >= self.max_daily_loss_usdt:
+        if daily_loss_reached(
+            self.session_start_equity, current_equity, self.max_daily_loss_usdt,
+        ):
             self.enabled = False
             self._tripped = True
             self.last_block_reason = "kill_switch_triggered"
@@ -303,7 +325,9 @@ class ExecutionGate:
             return False
 
         session_loss = self.session_start_equity - current_equity
-        if session_loss >= self.max_daily_loss_usdt:
+        if daily_loss_reached(
+            self.session_start_equity, current_equity, self.max_daily_loss_usdt,
+        ):
             self.enabled = False
             self._tripped = True
             _log.warning(

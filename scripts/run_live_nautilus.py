@@ -1372,6 +1372,7 @@ def _install_intrabar_mass_status(
     from backend_nautilus.live.mass_status import (
         MASS_STATUS_EXPOSURE_INTERVAL_S,
         MASS_STATUS_INTERVAL_S,
+        MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S,
         install_periodic_mass_status,
     )
 
@@ -1391,6 +1392,7 @@ def _install_intrabar_mass_status(
         strategy, engine, client,
         loop=node.get_event_loop(),
         instrument_id=instrument_id,
+        exposure_interval_s=MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S,
     )
     # First read at the first tick: without an anchor no lost fill can be proved.
     reconciler.request_read()
@@ -1406,7 +1408,7 @@ def _install_intrabar_mass_status(
         "Periodic execution mass status installed: every %.0f s (every %.0f s "
         "while a position is exposed), instrument-scoped, complete queries only; "
         "position/open checks disabled.",
-        MASS_STATUS_INTERVAL_S, MASS_STATUS_EXPOSURE_INTERVAL_S,
+        MASS_STATUS_INTERVAL_S, MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S,
     )
     return reconciler
 
@@ -1934,6 +1936,94 @@ def _sanitize_finite(obj: Any, _path: str = "") -> Any:
     return obj
 
 
+# Bounded wait for the shutdown close fills (T17/S6): after node.stop() the
+# strategy callbacks are stopped; the close order fills are booked from the
+# cache before state/snapshot/dispose. If they do not arrive in time the final
+# snapshot declares the result incomplete instead of publishing a wrong number.
+SHUTDOWN_CLOSE_WAIT_S = 5.0
+# T20/S6: a second Ctrl+C skips the bounded shutdown wait and persists the
+# honest non-flat/incomplete state at once (never a second node.stop()).
+_SHUTDOWN_FORCE = threading.Event()
+SHUTDOWN_FLATTEN_HINT = (
+    "flatten command: POST /api/nautilus/live/flatten (or write "
+    "logs/sessions/<id>/flatten.request)"
+)
+
+
+def _resolve_shutdown_close_wait_s() -> float:
+    raw = os.environ.get("RTB_SHUTDOWN_CLOSE_WAIT_S")
+    if not raw:
+        return SHUTDOWN_CLOSE_WAIT_S
+    try:
+        value = float(raw)
+        if not math.isfinite(value) or value < 0:
+            return SHUTDOWN_CLOSE_WAIT_S
+        return value
+    except (TypeError, ValueError):
+        return SHUTDOWN_CLOSE_WAIT_S
+
+
+def _wait_for_shutdown_close_booking(
+    strategy: Any, log: Any = None, *, wait_s: Optional[float] = None,
+) -> Optional[str]:
+    """Book the on_stop close fills with a bounded wait; None if complete."""
+    if strategy is None:
+        return None
+    wait = _resolve_shutdown_close_wait_s() if wait_s is None else max(0.0, float(wait_s))
+    deadline = time.monotonic() + wait
+    last_error = None
+    while True:
+        try:
+            needs = getattr(strategy, "_shutdown_close_needs_booking", None)
+            if callable(needs) and not needs():
+                return None
+            reconcile = getattr(strategy, "reconcile_shutdown_close_from_cache", None)
+            if not callable(reconcile):
+                return None
+            if reconcile():
+                if log is not None:
+                    log.info("Shutdown close booked from cache before final save.")
+                return None
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+        if _SHUTDOWN_FORCE.is_set():
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    pos = getattr(strategy, "_current_position", None)
+    pending = getattr(strategy, "_pending_native_exit", None)
+    remaining_qty = 0.0
+    getter = getattr(strategy, "_shutdown_remaining_quantity", None)
+    if callable(getter):
+        try:
+            remaining_qty = float(getter() or 0.0)
+        except Exception:
+            remaining_qty = 0.0
+    if remaining_qty <= 0.0:
+        try:
+            pending_dict = pending if isinstance(pending, dict) else {}
+            remaining_qty = float(pending_dict.get("remaining_quantity") or 0.0)
+        except Exception:
+            remaining_qty = 0.0
+    reason = (
+        "shutdown_close_not_booked"
+        + f" remaining_quantity={remaining_qty:.6f}"
+        + (f" position={getattr(pos, 'direction', None)}" if pos is not None else "")
+        + (f" pending_exit={pending.get('reason')}" if isinstance(pending, dict) else "")
+        + (f" error={last_error}" if last_error else "")
+        + f"; {SHUTDOWN_FLATTEN_HINT}"
+    )
+    _log = log if log is not None else logging.getLogger("live.main")
+    _log.critical(
+        "[shutdown] result incomplete: %s (waited %.2fs); protective stop "
+        "kept at venue for the remaining quantity; %s; final snapshot "
+        "will not report a complete PnL",
+        reason, wait, SHUTDOWN_FLATTEN_HINT,
+    )
+    return reason
+
+
 def _serialize_open_position(pos: Any) -> dict:
     """Serialize OpenPosition management state without pending exchange orders."""
     direction = str(getattr(pos, "direction", getattr(pos, "side", "")) or "")
@@ -2048,12 +2138,21 @@ def _load_state(state_file: str, default_capital: float) -> dict:
                 "Loaded paper state: capital=%.2f strategy=%s position=%s",
                 capital, strategy, position,
             )
-            return {"capital": capital, "position": position, "strategy": strategy}
+            foreign = state.get("foreign_position")
+            return {
+                "capital": capital, "position": position, "strategy": strategy,
+                "pending_exit": state.get("pending_exit"),
+                "result_incomplete_reason": state.get("result_incomplete_reason"),
+                **({"foreign_position": foreign} if isinstance(foreign, dict) and foreign else {}),
+            }
         except Exception as exc:
             logging.getLogger(__name__).warning(
                 "Could not load state from %s: %s — starting fresh", state_file, exc
             )
-    return {"capital": default_capital, "position": None, "strategy": ""}
+    return {
+        "capital": default_capital, "position": None, "strategy": "",
+        "pending_exit": None, "result_incomplete_reason": None,
+    }
 
 
 def _read_crash_recovery_state(state_file: str, snapshot_file: str, default_capital: float) -> dict:
@@ -2087,7 +2186,14 @@ def _read_crash_recovery_state(state_file: str, snapshot_file: str, default_capi
                 "Loaded crash-recovery state from snapshot: capital=%.2f position=%s",
                 capital, position,
             )
-            return {"capital": capital, "position": position, "strategy": snap.get("strategy", "")}
+            foreign = snap.get("foreign_position")
+            return {
+                "capital": capital, "position": position,
+                "strategy": snap.get("strategy", ""),
+                "pending_exit": snap.get("pending_exit"),
+                "result_incomplete_reason": snap.get("result_incomplete_reason"),
+                **({"foreign_position": foreign} if isinstance(foreign, dict) and foreign else {}),
+            }
         except Exception as exc:
             log.warning(
                 "Could not load crash-recovery state from %s: %s — falling back to %s",
@@ -2233,12 +2339,14 @@ def _read_crash_recovery_state_mainnet(
                     "recovery_status": "ambiguous",
                     "kill_switch_tripped": kill_switch_tripped,
                 }
+            _foreign = snap.get("foreign_position")
             return {
                 "capital": capital,
                 "position": position,
                 "strategy": snap.get("strategy", ""),
                 "recovery_status": "loaded",
                 "kill_switch_tripped": kill_switch_tripped,
+                **({"foreign_position": _foreign} if isinstance(_foreign, dict) and _foreign else {}),
             }
         # status == "offline" and position is None: fall through to the
         # state_file branch below, exactly like the paper reader does.
@@ -2273,11 +2381,13 @@ def _read_crash_recovery_state_mainnet(
                 "recovery_status": "ambiguous", "kill_switch_tripped": False,
             }
         capital = _finite_float_or_default(state.get("capital", default_capital), default_capital)
+        _foreign = state.get("foreign_position")
         return {
             "capital": capital,
             "position": state.get("position", None),
             "strategy": state.get("strategy", ""),
             "recovery_status": "loaded",
+            **({"foreign_position": _foreign} if isinstance(_foreign, dict) and _foreign else {}),
             # Propagate the sticky kill-switch signal already computed from
             # the offline snapshot's gate_status (round-2 forensic fix, F2)
             # — a graceful /stop after a trip must not lose the trip when
@@ -2297,6 +2407,19 @@ def _read_crash_recovery_state_mainnet(
         # Same propagation as above (round-2 forensic fix, F2).
         "kill_switch_tripped": kill_switch_tripped,
     }
+
+
+def _prior_session_incomplete_reason(persisted_state: dict) -> Optional[str]:
+    """What the prior session left unconfirmed: close in flight or a marker."""
+    reason = persisted_state.get("result_incomplete_reason")
+    position = persisted_state.get("position")
+    if not reason and isinstance(position, dict) and position.get("unconfirmed_exit"):
+        reason = str(position.get("exit_reason") or "unconfirmed_exit")
+    if not reason:
+        pending = persisted_state.get("pending_exit")
+        if isinstance(pending, dict) and pending:
+            reason = f"close_in_flight:{pending.get('reason') or 'unconfirmed'}"
+    return str(reason) if reason else None
 
 
 def _reconcile_paper_state(
@@ -2335,7 +2458,26 @@ def _reconcile_paper_state(
     log = logging.getLogger(__name__)
     persisted_position = persisted_state.get("position")
     persisted_capital = persisted_state.get("capital")
+    persisted_foreign = persisted_state.get("foreign_position")
+    if isinstance(persisted_foreign, dict) and persisted_foreign:
+        log.warning(
+            "reconciliation: prior session left a position opened by hand "
+            "untouched (%s %.6f); the bot starts flat and does not adopt it.",
+            persisted_foreign.get("side"),
+            float(persisted_foreign.get("qty") or 0.0),
+        )
+    else:
+        persisted_foreign = None
     portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
+    prior_incomplete = _prior_session_incomplete_reason(persisted_state)
+    if prior_incomplete:
+        log.warning(
+            "reconciliation: PRIOR SESSION ENDED WITH AN UNCONFIRMED CLOSE "
+            "(%s) — persisted=%s, portfolio=%s; the close may have filled "
+            "afterwards and the prior result stays incomplete until the venue "
+            "trades explain it.",
+            prior_incomplete, persisted_position, portfolio_state,
+        )
 
     if persisted_position is None and portfolio_position is None:
         # Case 1: no persisted state / flat, portfolio flat — fresh start, no-op.
@@ -2368,11 +2510,25 @@ def _reconcile_paper_state(
         strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
         outcome_name = "flat_restart"
 
+    if prior_incomplete:
+        try:
+            strategy._native_result_incomplete_reason = prior_incomplete
+        except Exception:
+            pass
     outcome = {
         "outcome": outcome_name,
         "persisted_position": persisted_position,
         "portfolio": portfolio_state,
+        **({"prior_result_incomplete_reason": prior_incomplete}
+           if prior_incomplete else {}),
+        **({"prior_foreign_position": persisted_foreign}
+           if persisted_foreign else {}),
     }
+    if persisted_foreign:
+        try:
+            strategy.__dict__["_prior_session_foreign_position"] = dict(persisted_foreign)
+        except Exception:
+            pass
 
     # A+C invariant: for flat outcomes the strategy MUST be flat; for resume,
     # _current_position is set but _pending_native_exit must still be None.
@@ -2921,11 +3077,24 @@ def _reconcile_real_state(
     persisted_position = persisted_state.get("position")
     persisted_capital = persisted_state.get("capital")
     portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
+    prior_incomplete = _prior_session_incomplete_reason(persisted_state)
+    if prior_incomplete:
+        log.warning(
+            "real reconciliation: PRIOR SESSION ENDED WITH AN UNCONFIRMED "
+            "CLOSE (%s) — persisted=%s, portfolio=%s; the close may have "
+            "filled afterwards and the prior result stays incomplete.",
+            prior_incomplete, persisted_position, portfolio_state,
+        )
 
     if persisted_position is None and portfolio_position is None:
         # Case 1: genuinely fresh start — no-op, safe to arm.
         log.info("real reconciliation: fresh start — no prior state")
         strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
+        if prior_incomplete:
+            try:
+                strategy._native_result_incomplete_reason = prior_incomplete
+            except Exception:
+                pass
         outcome_name = "fresh_start"
     elif persisted_position is not None:
         # Cases 2/3 collapsed: ANY persisted open position on a mainnet
@@ -2934,10 +3103,11 @@ def _reconcile_real_state(
         # (abandons a live position) or resume from an unverifiable read.
         log.warning(
             "real reconciliation: REFUSING TO ARM — persisted open position=%s "
-            "found on mainnet restart; the real venue position cannot be "
-            "safely reconciled before node.run() (pre-run portfolio read=%s). "
-            "Flatten/verify the position manually or start a fresh session.",
-            persisted_position, portfolio_state,
+            "found on mainnet restart (prior unconfirmed close: %s); the real "
+            "venue position cannot be safely reconciled before node.run() "
+            "(pre-run portfolio read=%s). Flatten/verify the position manually "
+            "or start a fresh session.",
+            persisted_position, prior_incomplete, portfolio_state,
         )
         raise RealReconciliationRefusedError(
             "mainnet mid-trade restart: real venue position cannot be safely "
@@ -3146,11 +3316,24 @@ def _reconcile_testnet_state(
     persisted_position = persisted_state.get("position")
     persisted_capital = persisted_state.get("capital")
     portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
+    prior_incomplete = _prior_session_incomplete_reason(persisted_state)
+    if prior_incomplete:
+        log.warning(
+            "testnet-exec reconciliation: PRIOR SESSION ENDED WITH AN "
+            "UNCONFIRMED CLOSE (%s) — persisted=%s, portfolio=%s; the close "
+            "may have filled afterwards and the prior result stays incomplete.",
+            prior_incomplete, persisted_position, portfolio_state,
+        )
 
     if persisted_position is None and portfolio_position is None:
         # Case 1: genuinely fresh start — no-op, safe to arm.
         log.info("testnet-exec reconciliation: fresh start — no prior state")
         strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
+        if prior_incomplete:
+            try:
+                strategy._native_result_incomplete_reason = prior_incomplete
+            except Exception:
+                pass
         outcome_name = "fresh_start"
     elif persisted_position is not None:
         # Cases 2/3 collapsed (G1): ANY persisted open position on a
@@ -3159,11 +3342,11 @@ def _reconcile_testnet_state(
         # it) or resume from an unverifiable pre-run read.
         log.warning(
             "testnet-exec reconciliation: REFUSING TO ARM — persisted open "
-            "position=%s found on restart; the testnet venue position cannot "
-            "be safely reconciled before node.run() (pre-run portfolio "
-            "read=%s). Flatten/verify the position manually on the testnet "
-            "venue or start a fresh session.",
-            persisted_position, portfolio_state,
+            "position=%s found on restart (prior unconfirmed close: %s); the "
+            "testnet venue position cannot be safely reconciled before "
+            "node.run() (pre-run portfolio read=%s). Flatten/verify the "
+            "position manually on the testnet venue or start a fresh session.",
+            persisted_position, prior_incomplete, portfolio_state,
         )
         raise TestnetReconciliationRefusedError(
             "testnet-exec mid-trade restart: testnet venue position cannot "
@@ -3265,7 +3448,12 @@ def _handle_testnet_reconciliation(
         sys.exit(2)
 
 
-def _save_state(state_file: str, strategy: str, capital: float, position: Any) -> None:
+def _save_state(
+    state_file: str, strategy: str, capital: float, position: Any, *,
+    result_incomplete_reason: Optional[str] = None,
+    pending_exit: Optional[dict] = None,
+    foreign_position: Optional[dict] = None,
+) -> None:
     """Persist paper state to disk (best-effort)."""
     # Phase 6: round and sanitize capital. round(math.nan, 4) is still NaN,
     # so we sanitize the whole state dict before the atomic write.
@@ -3276,11 +3464,22 @@ def _save_state(state_file: str, strategy: str, capital: float, position: Any) -
         logging.getLogger(__name__).warning("Indicator engine provenance unavailable: %s", exc)
         provenance = None
     try:
+        extra = globals().get("_SHUTDOWN_SAVE_EXTRA")
+        if isinstance(extra, dict) and foreign_position is None:
+            foreign_position = extra.get("foreign_position")
+        if result_incomplete_reason is None and pending_exit is None:
+            if isinstance(extra, dict):
+                result_incomplete_reason = extra.get("result_incomplete_reason")
+                pending_exit = extra.get("pending_exit")
         state = _sanitize_finite({
             "indicator_engine": provenance,
             "strategy": strategy,
             "capital": round(capital, 4),
             "position": position,
+            **({"result_incomplete_reason": str(result_incomplete_reason)}
+               if result_incomplete_reason else {}),
+            **({"pending_exit": pending_exit} if pending_exit else {}),
+            **({"foreign_position": foreign_position} if foreign_position else {}),
             "saved_at": datetime.now(timezone.utc).isoformat(),
         })
         _atomic_write_json(state_file, state)
@@ -3644,6 +3843,7 @@ class _PublisherThread(threading.Thread):
                 "leverage": int(t.get("leverage") or 1),
                 "capital_at_entry": float(t.get("capital_at_entry") or 0.0),
                 "is_partial": bool(t.get("is_partial", False)),
+                "intervened": bool(t.get("intervened", False)),
             }
         # Compat path: SimulatedTrade object with attribute access
         return {
@@ -3687,6 +3887,7 @@ class _PublisherThread(threading.Thread):
             "leverage": int(getattr(t, "leverage", 1)),
             "capital_at_entry": float(getattr(t, "capital_at_entry", 0.0)),
             "is_partial": bool(getattr(t, "is_partial", False)),
+            "intervened": bool(getattr(t, "intervened", False)),
         }
 
     def _update_ohlc_buffer(self) -> None:
@@ -3750,6 +3951,17 @@ class _PublisherThread(threading.Thread):
 
         pnl_total = round(capital - self._initial_capital, 4)
         pnl_pct = round((pnl_total / self._initial_capital) * 100, 4) if self._initial_capital else 0.0
+        _incomplete_reason = getattr(self, "_shutdown_incomplete_reason", None)
+        if not _incomplete_reason:
+            _incomplete_reason = getattr(
+                getattr(self, "_strategy", None),
+                "_native_result_incomplete_reason", None,
+            )
+        if _incomplete_reason:
+            # A shutdown close whose fills did not arrive leaves the ledger
+            # incomplete; never publish the stale number as a complete result.
+            pnl_total = None
+            pnl_pct = None
 
         # Position
         position_data = None
@@ -3896,6 +4108,14 @@ class _PublisherThread(threading.Thread):
 
         # Rolling metrics computed from trade history
         rolling_metrics = self._rolling_metrics(trade_history)
+
+        episode_status = None
+        try:
+            getter = getattr(self._strategy, "live_episode_status", None)
+            if callable(getter):
+                episode_status = getter()
+        except Exception:
+            episode_status = None
 
         # PR2: surface exit-wedge visibility in snapshot status.
         # When native exit rejection retries exceed the ceiling, report
@@ -4270,7 +4490,20 @@ class _PublisherThread(threading.Thread):
             "initial_capital": round(self._initial_capital, 4),
             "pnl_total": pnl_total,
             "pnl_pct": pnl_pct,
+            **(
+                {
+                    "result_incomplete": True,
+                    "result_incomplete_reason": str(_incomplete_reason),
+                }
+                if _incomplete_reason else {}
+            ),
             "position": position_data,
+            **({"episode_state": episode_status} if episode_status is not None else {}),
+            **({"pending_exit": {
+                "reason": pending.get("reason"),
+                "exit_client_order_id": str(pending.get("exit_client_order_id") or "") or None,
+                "intended_price": pending.get("intended_price"),
+            }} if (pending := getattr(self._strategy, "_pending_native_exit", None)) else {}),
             "equity_history": [list(p) for p in self._equity_history],
             "trade_history": all_trades,
             **({"maker_cycle_undrained": True}
@@ -4672,6 +4905,35 @@ class _StopFileWatcherThread(threading.Thread):
 
 
 def _flatten_strategy_position(strategy: Any, instrument_id: Any) -> None:
+    from backend_nautilus.signals.yaml_signal_strategy import (
+        ExitSignal,
+        _live_intrabar_active,
+    )
+
+    if (
+        _live_intrabar_active(strategy)
+        and getattr(strategy, "_current_position", None) is not None
+    ):
+        # Live intrabar sessions own closes through IntrabarProtection
+        # (T17/S6): route the stale-position flatten through that single owner
+        # so a close already in flight is never duplicated by the watchdog.
+        owner = strategy._protection_owner()
+        if owner.close_in_flight or owner._has_live_market_close():
+            return
+        price = strategy._owner_last_price_fallback()
+        now_ms = strategy._owner_now_ms(None)
+        sent = strategy._submit_native_exit(
+            ExitSignal("stale_position_flatten", price), price, now_ms,
+        )
+        if not sent and not (
+            owner.close_in_flight or owner._has_live_market_close()
+            # A refused close is waiting for its next slot: it is on its way.
+            or owner.close_retry_at_ms is not None
+        ):
+            raise RuntimeError(
+                "stale-position flatten close was not dispatched by protection",
+            )
+        return
     if getattr(strategy, "_maker_drain", None) is not None:
         strategy.request_maker_flatten()
     else:
@@ -5144,6 +5406,11 @@ class _StalePositionWatchdogThread(threading.Thread):
                 # depend on submission or confirmation of the entry cancel.
                 self._strategy.request_maker_flatten(cancel_entry=False)
             else:
+                guard = getattr(
+                    self._strategy, "_live_foreign_position_untouched", None,
+                )
+                if callable(guard) and guard():
+                    return
                 _flatten_strategy_position(self._strategy, instrument_id)
             # G1 (JD RONDA 2 re-audit): a successful SUBMISSION is NOT a
             # confirmed flat — the venue fill is async, and during the exact
@@ -7201,6 +7468,7 @@ def main() -> None:
     strategy_inst._config.live_snapshot_flush_callback = publisher.flush_now
 
     # ── Signal handler for graceful shutdown ───────────────────────────────────
+    _SHUTDOWN_FORCE.clear()
     _handle_signal = _build_signal_handler(node, _shutdown_requested, log)
 
     signal.signal(signal.SIGINT, _handle_signal)
@@ -7317,6 +7585,16 @@ def main() -> None:
         else:
             log.info("node.stop() already triggered by shutdown signal; skipping duplicate.")
 
+        # T17/S6: wait a bounded time for the on_stop close fills, then book them
+        # from the cache before the final state/snapshot; if they do not arrive
+        # the final snapshot says the result is incomplete instead of a wrong PnL.
+        shutdown_incomplete_reason = _wait_for_shutdown_close_booking(strategy_inst, log)
+        if shutdown_incomplete_reason:
+            try:
+                publisher._shutdown_incomplete_reason = shutdown_incomplete_reason
+            except Exception:
+                pass
+
         # Save paper state AFTER node.stop() (on_stop has fired, updating equity)
         # but BEFORE node.dispose() — on Windows, node.dispose() can hang (asyncio
         # event-loop bug, commit d6c4056), which would prevent _save_state() from
@@ -7352,6 +7630,7 @@ def main() -> None:
             if (
                 pending_exit is not None
                 and getattr(strategy_inst, "_instrument_id", None) is not None
+                and not getattr(strategy_inst, "_live_foreign_position_untouched", lambda: False)()
             ):
                 log.warning(
                     "[shutdown] pending native exit still unconfirmed at "
@@ -7403,13 +7682,43 @@ def main() -> None:
                     "next arm — see docs NEEDS-LIVE-EVIDENCE note.",
                     pending_exit.get("reason"),
                 )
+            elif shutdown_incomplete_reason:
+                # Nothing tracked, but the account is not proved flat (an entry
+                # filled after on_stop): never persist a false flat.
+                position_data = {
+                    "unconfirmed_exit": True,
+                    "exit_reason": "shutdown_incomplete",
+                    "intended_price": None,
+                    "intended_time_ms": None,
+                }
             else:
                 position_data = None
         except Exception:
             final_capital = initial_capital
             position_data = None
 
-        _save_state(_state_file, args.strategy, final_capital, position_data)
+        _shutdown_foreign = getattr(
+            strategy_inst, "_shutdown_foreign_position", None,
+        )
+        if _shutdown_foreign is None:
+            getter = getattr(strategy_inst, "_shutdown_leave_foreign_position", None)
+            if callable(getter):
+                try:
+                    _shutdown_foreign = getter()
+                except Exception:
+                    _shutdown_foreign = None
+        globals()["_SHUTDOWN_SAVE_EXTRA"] = {
+            "result_incomplete_reason": (
+                shutdown_incomplete_reason
+                or getattr(strategy_inst, "_native_result_incomplete_reason", None)
+            ),
+            "pending_exit": getattr(strategy_inst, "_pending_native_exit", None),
+            "foreign_position": _shutdown_foreign,
+        }
+        try:
+            _save_state(_state_file, args.strategy, final_capital, position_data)
+        finally:
+            globals().pop("_SHUTDOWN_SAVE_EXTRA", None)
 
         # Persist the FULL final snapshot (status='offline', includes the final
         # force-closed trade appended by on_stop) so /sessions/{id}/state serves
@@ -7544,7 +7853,14 @@ def _build_signal_handler(
     """
     def handler(signum: int, frame: Any) -> None:
         if shutdown_requested.is_set():
-            return  # already shutting down — double-stop guard
+            # Second Ctrl+C: never stop the node twice; only skip the bounded
+            # shutdown wait so the honest state is persisted at once.
+            _SHUTDOWN_FORCE.set()
+            log.warning(
+                "Second shutdown signal (%s) — skipping the bounded close wait.",
+                signum,
+            )
+            return
         shutdown_requested.set()
         log.info("Shutdown signal received (%s) — stopping TradingNode...", signum)
         node.kernel.loop.call_soon_threadsafe(node.stop)

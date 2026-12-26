@@ -201,14 +201,44 @@ def test_real_trading_node_testnet_exec_wires_project_client_pump_and_mass_statu
 
 
 def test_overridden_client_methods_match_installed_nautilus_1231_signatures():
-    """The subclass overrides must match the installed adapter signatures."""
-    import inspect
+    """The subclass overrides must match the installed adapter signatures.
 
-    from nautilus_trader.adapters.binance.futures.execution import (
-        BinanceFuturesExecutionClient,
-    )
+    The stock adapter class can be patched in-process by other test modules'
+    doubles (patch_stock_binance_futures_client), so the stock signatures are
+    inspected in a clean subprocess that imports nothing from this suite.
+    """
+    import inspect
+    import json
+    import subprocess
+    import sys
 
     import backend_nautilus.live.binance_exec_client as bec
+
+    methods = [
+        "_handle_algo_update",
+        "generate_order_status_report",
+        "_reconcile_after_resubscribe",
+        "_connect",
+        "generate_order_filled",
+    ]
+    script = (
+        "import inspect, json\n"
+        "from nautilus_trader.adapters.binance.futures.execution import (\n"
+        "    BinanceFuturesExecutionClient,\n"
+        ")\n"
+        f"methods = {methods!r}\n"
+        "print(json.dumps({\n"
+        "    m: list(inspect.signature(getattr(\n"
+        "        BinanceFuturesExecutionClient, m\n"
+        "    )).parameters)\n"
+        "    for m in methods\n"
+        "}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        capture_output=True, text=True, check=True,
+    )
+    base_signatures = json.loads(proc.stdout)
 
     rtb = bec.RTBBinanceFuturesExecutionClient
     for method, expected in (
@@ -217,9 +247,7 @@ def test_overridden_client_methods_match_installed_nautilus_1231_signatures():
         ("_reconcile_after_resubscribe", ["self"]),
         ("_connect", ["self"]),
     ):
-        base_params = list(inspect.signature(
-            getattr(BinanceFuturesExecutionClient, method)
-        ).parameters)
+        base_params = base_signatures[method]
         own_params = list(inspect.signature(getattr(rtb, method)).parameters)
         assert base_params == expected, method
         assert own_params == expected, method
@@ -227,9 +255,7 @@ def test_overridden_client_methods_match_installed_nautilus_1231_signatures():
     # generate_order_filled is a Cython cpdef; the override reads client_order_id
     # at positional index 2 and trade_id at positional index 5 as a fallback to
     # the keyword arguments the adapter passes.
-    base_params = list(inspect.signature(
-        BinanceFuturesExecutionClient.generate_order_filled
-    ).parameters)
+    base_params = base_signatures["generate_order_filled"]
     # inspect.signature on the class method includes `self`; the bound call the
     # adapter makes arrives without it, so args[2] == client_order_id and
     # args[5] == trade_id.

@@ -284,6 +284,41 @@ evaluation:
   even if the venue later rejects or cancels it. A condition on a key that changes
   continuously (for example a VWAP refreshed every 250 ms) makes `on_change`
   evaluate at that key's refresh rate.
+- **Time stop cadence (S22/T19):** `max_hold_seconds` follows the strategy
+  cadence instead of the 5m bar for intrabar modes. In `interval` it is
+  evaluated at every evaluation of its UTC `interval_seconds` grid, even when
+  entry evaluation is blocked (open position, guard, cooldown or daily limit);
+  in `on_change` it uses a 500 ms grid of exchange trade time (first trade of
+  each cell), so it does not depend on how many quotes or depth snapshots each
+  feed delivers and Replay/paper/testnet agree on the same trade stream. Live
+  also evaluates it during a silent market from the T17 silence timer with the
+  exchange clock, without double closes. The close is the same native market
+  reduce-only path with `exit_reason: max_hold_time` (targets and stop cancelled
+  as before), the clock starts at the entry fill, and a remainder after a
+  partial TP1 is included. `bar_close` keeps its 5m-bar evaluation unchanged.
+- **Trailing and YAML `exit_conditions` cadence (S23/T21):** in `interval`
+  and `on_change` the trailing stop (all YAML types: `structure`, `percentage`,
+  `breakeven`) and the YAML `exit_conditions` are evaluated at the same grid as
+  the time stop, in Replay, paper and testnet, and also in a silent live market
+  through the T17 silence timer. Within one step the order is: time stop,
+  crossed trailing level, YAML `exit_conditions`, move of the stop, with at
+  most one action per step. The watermark follows every processed trade; the
+  level is recomputed at each step with `ExitManager`'s present functions, but
+  the venue stop only moves in favour of the position, by at least one tick and
+  at most once per second of exchange time (the same rule in Replay and live).
+  If the new level is already crossed by the last price, the position closes as
+  `trailing_stop` (the old stop stays alive until the close is accepted in
+  live). In live (paper/testnet) the new STOP_MARKET with the new trigger is
+  submitted first and the old one is cancelled only after its acceptance; one
+  replacement is in flight at a time and a TP1 resize or a late slice coalesces
+  into it with the right quantity and newest level. A refused new stop leaves
+  the old stop alive and retries with the existing exchange-time backoff; a
+  trailing stop filled at the venue is booked `trailing_stop` in every lane.
+  After a dead process the venue keeps the last accepted trailing level.
+  YAML `exit_conditions` keep their present freshness and depth-hold rules; a
+  cadence close keeps the stop at the venue until the close is accepted and
+  never sends a second close. `context_invalidation` and `tape_exhaustion`
+  remain on the 5m bar. `bar_close` strategies are unchanged.
 - **No fill on the deciding trade (S24); deferred re-check (S25):** in
   `interval` and `on_change`, a MARKET entry decided on a trade or on a snapshot
   is sent on a later trade and never fills against the trade/snapshot that
@@ -418,12 +453,22 @@ evaluation:
   position sweeps all remaining reduce-only orders. While a stop is executing
   no target is modified or resized (excess target legs may only be cancelled),
   and rejected stop-resize retries remain covered by the old accepted stop.
-  **Lost reports without a reconnect (T11/S6/S12/S19/S20):** real
+  **Shutdown (T20/S6):** on a live intrabar stop the protective stop stays at the
+  venue until the `on_stop` close has filled; a refused, partial or unanswered
+  close keeps the remaining quantity covered, retries within a bounded 9 s and
+  ends with a CRITICAL naming the remaining quantity and the flatten command
+  (`POST /api/nautilus/live/flatten` or `logs/sessions/<id>/flatten.request`).
+  An entry in flight at Ctrl+C is cancelled or protected and never persisted as
+  flat; a second Ctrl+C skips the bounded wait without a second `node.stop()`.
+  **Foreign orders and the ledger (T20/S20):** only the session's own fills and
+  the part of a foreign close that ends its position enter the result; an
+  unexplained check marks the result incomplete and keeps the previous numbers
+  instead of writing a guess. **Lost reports without a reconnect (T11/S6/S12/S19/S20):** real
   testnet/mainnet intrabar sessions keep `LiveExecEngineConfig`
   `reconciliation=True` but `position_check_interval_secs=None` and
   `open_check_interval_secs=None`. Instead, `PeriodicMassStatusReconciler`
   (`backend_nautilus/live/mass_status.py`) runs detection first on exchange
-  event time every 30 s while flat and every 10 s with a position or live
+  event time every 30 s while flat and every 5 s with a position or live
   order. One read queries only the symbol position, open algo orders and open
   normal orders (request weight 11) and writes nothing. A read counts only
   when all three queries succeeded and no material order/position change of
@@ -434,7 +479,7 @@ evaluation:
   strategy retry storms over a lost report no longer starve detection. A
   discarded read is retried after 1 s. Liveness bound: with each query round
   trip completing within T seconds, a scheduled read completes and counts
-  within one exposure cadence plus T (10 s + T; T <= 3 s with REST 1 to 3 s
+  within one exposure cadence plus T (5 s + T in the production launcher; T <= 3 s with REST 1 to 3 s
   = 13 s) even while the venue refuses every strategy retry.
   Request budget: one read is 11 weight. A reconnect asks for an immediate
   detection read and allows at most one fast confirmation; every other read
@@ -783,8 +828,12 @@ evaluation:
   the intended exit timing.
 - **Still bar-anchored:** absent `cooldown_seconds` is 1 s in `interval` and
   `on_change` (300 s in `bar_close`; explicit values win); funding settlement
-  and the liquidation halt remain 5m bar-close anchored (only entry evaluation
-  moves inside the bar); 4h
+  and the liquidation halt remain 5m bar-close anchored; for intrabar strategies
+  `context_invalidation` and tape exhaustion also stay 5m bar-close anchored,
+  while entry evaluation, `max_hold_seconds`, trailing and YAML
+  `exit_conditions` run at the strategy cadence; the legacy live bracket SL
+  backstop is skipped for intrabar (the cadence hook and protection owner own
+  the venue stop) and unchanged for `bar_close`; 4h
   context refresh, `_last_bar_close_*` EOD/funding metadata, `exit_decision_ms`
   (a bar marker, not the fill timestamp; `exit_fill_time_ms` is the fill time),
   and same-bar diagnostics remain anchored to the bar grid. Maker/limit paths
@@ -2469,9 +2518,13 @@ Safety rules in force with the flag (testnet/paper):
   STOP_MARKET modify. In intrabar live modes a stop resize submits the new
   reduce-only STOP_MARKET first and cancels the old one only after the new one
   is accepted; a rejected replacement leaves the old accepted stop in place.
-  Bar-close/live trailing keeps the venue stop at its last accepted trigger (a
-  fill there is booked `stop_loss`) and enforces the moved level at bar close
-  (as legacy live does). The bar-close SL check also covers a captured
+  In intrabar live modes trailing also reaches the venue stop through that
+  replacement rule (in favour, >= 1 tick, at most once per second of exchange
+  time; old stop cancelled after the new one is accepted; full details in the
+  intrabar evaluation section). `bar_close` with native brackets in live is
+  unchanged: the venue stop stays at its last accepted trigger (a fill there is
+  booked `stop_loss`) and the trailing level is still enforced only at the bar
+  close (as legacy live does). The bar-close SL check also covers a captured
   rejected/cancelled venue stop and a stuck partial TP fill.
 - A bracket order id is kept until the venue confirms the order closed; when
   flat, leftover reduce-only orders are cancelled at bar close, and no new entry

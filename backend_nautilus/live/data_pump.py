@@ -53,8 +53,10 @@ DATA_DELAY_ABSOLUTE_CEILING_MS: float = 1000.0
 DATA_DELAY_MAX_SAMPLE_MS: float = 3_600_000.0
 # Session minimum delay is taken over a sliding window of processing time: a
 # constant or slowly drifting local clock offset cancels, while a real burst
-# stays above the recent minimum.  Long enough to cover a viewpoint burst.
-DATA_DELAY_BASELINE_WINDOW_S: float = 15.0
+# stays above the recent minimum.  Long enough that a real delay longer than
+# 15 s (the old window) is not absorbed as the normal baseline; a healthy
+# clock step still adapts within this window.
+DATA_DELAY_BASELINE_WINDOW_S: float = 90.0
 # A high measurement stops holding entries after this long if its stream goes
 # quiet (or the session stops receiving that kind).  The next normal sample of
 # a live stream releases the hold immediately.
