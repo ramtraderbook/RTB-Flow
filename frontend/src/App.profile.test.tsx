@@ -28,6 +28,7 @@ vi.mock('./pages/FleetPage', () => ({ default: () => <div>Fleet page</div> }))
 vi.mock('./pages/SetupProbabilityPage', () => ({ default: () => <div>Probability page</div> }))
 vi.mock('./pages/CampaignPage', () => ({ default: () => <div>Campaign page</div> }))
 vi.mock('./pages/CampaignReportPage', () => ({ default: () => <div>Report page</div> }))
+vi.mock('./pages/ModelPage', () => ({ default: () => <div>Model page</div> }))
 
 const labRoutes = ['/analysis', '/generator', '/indicator-cache', '/nautilus', '/nautilus/live', '/nautilus/compare', '/robustness', '/setup-probability', '/fleet', '/campaigns', '/campaigns/a/candidates/b/report']
 const labLabels = ['AI', 'GEN', 'CACHE', 'NAUTILUS', 'LIVE', 'COMPARE', 'ROBUSTNESS', 'PROBABILIDAD', 'FLEET', 'CAMPAIGNS']
@@ -41,6 +42,7 @@ describe('app profiles', () => {
     show('/')
     expect(screen.getByText('Trading page')).toBeTruthy()
     expect(screen.getByRole('link', { name: 'TRADING' })).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'MODELO' })).toBeTruthy()
     for (const name of labLabels) expect(screen.queryByRole('link', { name })).toBeNull()
     expect(hooks.market).toHaveBeenCalled()
     expect(hooks.progress).not.toHaveBeenCalled()
@@ -57,6 +59,7 @@ describe('app profiles', () => {
     show('/')
     expect(screen.getByText('Generator page')).toBeTruthy()
     expect(screen.queryByRole('link', { name: 'TRADING' })).toBeNull()
+    expect(screen.getByRole('link', { name: 'MODELO' })).toBeTruthy()
     for (const name of labLabels) expect(screen.getByRole('link', { name })).toBeTruthy()
     expect(hooks.market).toHaveBeenCalled()
     expect(hooks.progress).toHaveBeenCalled()
@@ -67,6 +70,7 @@ describe('app profiles', () => {
     show('/')
     expect(screen.getByText('Trading page')).toBeTruthy()
     expect(screen.getByRole('link', { name: 'TRADING' })).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'MODELO' })).toBeTruthy()
     for (const name of labLabels) expect(screen.getByRole('link', { name })).toBeTruthy()
     expect(hooks.market).toHaveBeenCalled()
     expect(hooks.progress).toHaveBeenCalled()
@@ -79,5 +83,10 @@ describe('app profiles', () => {
       expect(screen.getByText(/^(Analysis|Generator|Cache|Nautilus|Live|Compare|Robustness|Probability|Fleet|Campaign|Report) page$/)).toBeTruthy()
       view.unmount()
     }
+  })
+  it.each(['data', 'lab', ''])('exposes the lazy /modelo route in profile %s', async (profile) => {
+    vi.stubEnv('VITE_APP_PROFILE', profile)
+    show('/modelo')
+    expect(await screen.findByText('Model page')).toBeTruthy()
   })
 })

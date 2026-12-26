@@ -74,14 +74,93 @@ sends no order, has no exchange keys and nothing consumes it. It runs only when 
 PY=D:/RTB-Flow/results/multi_signal/venv/Scripts/python.exe
 CLI=scripts/research/btc_multi_signal/live/cli.py
 $PY -B $CLI train     # once at the start of each month (about 1 minute)
-$PY -B $CLI score     # one shot: score.json + one history.jsonl line per decision
+$PY -B $CLI score     # one shot: score.json, history.jsonl, live hourly record, positions
+$PY -B $CLI score --backfill-hours 168   # same, then fill missing last-7-day hours
+$PY -B $CLI backfill --hours 168         # only fill missing hourly records (1..168, default 168)
 $PY -B $CLI status
 $PY -B $CLI parity --from 2026-12-01 --to 2026-12-15   # needs 2026-11 and 2026-12 models
 ```
 
 State lives in `D:/RTB-Flow/results/multi_signal/live` (`--state-dir`); the research files
 and the hourly-flow state are only read. A new month needs its `train`; a missing or
-mismatched model is refused.
+mismatched model is refused. `history.jsonl` keeps its one-line-per-decision format.
+
+The scorer also maintains two atomic files in the same state directory:
+
+- `model_history.jsonl` — one record per closed UTC hour keyed by `hour_ts` (at least 60
+  days kept, duplicates replaced by hour; a `live` record is never overwritten by a
+  recalculation). Each run writes the current hour with `source: "live"`; `backfill`
+  fills missing hours of the last 1..168 h (default 168) with `source: "recalculated"`
+  using only data up to that hour, skipping existing hours. Every record has
+  `approved_for_trading: false`, `score_status`/`reason`, `score_percentile`, `label`,
+  hour `price_close`/`price_high`/`price_low`, `forecasts` (`8h`/`24h`/`72h` percent),
+  `contributions_ridge`, the last decision's `decision_ts`/`execution_ts`/
+  `decision_score_percentile`/`decision_status`/`target_exposure`/`previous_exposure`/
+  `rules` and compact observed `inputs` (large/small trade delta BTC, 24 h delta ratio,
+  DOM imbalance 1 %/2 %, open interest, funding bps, top/global ratios, prior-day VPOC
+  and distance %). Forecasts are `((ridge + mean(5 tree seeds)) / 2) * trailing hourly
+  log-return volatility (rolling 720 h) * sqrt(horizon) * 100`; a missing input or model
+  marks the hour `not_available` with a reason and null model fields, never an invented
+  value. An hour's month model missing from `models/` marks it `not_available`
+  (`model_not_available_for_month`). Existing decisions from `history.jsonl` are kept
+  as the authoritative decision block so backfilled records match them exactly.
+- `model_positions.jsonl` — one virtual per-decision record (`virtual: true`,
+  `approved_for_trading: false`) with `decision_ts`, `execution_ts`, `execution_price`
+  (minute-5 open: local `klines_1m`, then the first trade at or after minute 5 in the
+  local trade tape/`aggTrades`, then the scorer's assembled minute-5 open),
+  `exposure_before`/`exposure_after`, `rules`, `decision_score_percentile`,
+  `decision_status`, `model_month` and `funding_bps` known over the holding interval
+  (`null` if a settlement in the interval was missing). The hourly-flow service derives
+  open and closed virtual trades (consecutive same-sign exposure) from these records,
+  with entry, average entry, additions, 6.5 bps cost per unit exposure traded and known
+  funding. A missing execution price never drops an interval: the previous exposure is
+  valued from its last known price to the next known price (or the current price) and
+  the trade carries `pending_execution_price: true`; unpriced entries/additions are
+  flagged `entry_provisional`/`average_entry_provisional` (and addition `provisional`)
+  instead of silently reusing the old average, and unknown funding marks
+  `funding_complete: false`. When no price at all is available the percent fields are
+  `null` with a `reason` (`no_price_available`, `no_current_price` or
+  `no_price_after_pending_close`). Nothing here trades.
+
+The hourly-flow service (port 8003, read-only GET) exposes the files as
+`GET /api/hourly-flow/model-history?hours=168` (1..1440) and
+`GET /api/hourly-flow/model-trades`; see `docs/HOURLY_FLOW.md`.
+
+### Model page and results export (display only)
+
+The frontend page `/modelo` (available from the Trading and Lab profiles, tab
+in the URL: `?tab=decisiones`, `?tab=operacion`, `?tab=resultados`; default En
+vivo) shows the live score, the 7-day hourly history, the per-hour
+contributions, the simulated open operation and the results. It is lazy
+loaded, polls every 60 s only while visible, and always shows `Informativo ·
+no opera` with Paper and Real disabled.
+
+The Results tab keeps two blocks apart: **Backtesting** (from
+`GET /api/hourly-flow/model-results`) and **En vivo (simulado)** (computed in
+the browser from closed `/api/hourly-flow/model-trades`). The results JSON is
+read from `results/multi_signal/live/model_results.json` and built from
+`results/multi_signal/report/{metrics.json,ui_data.json}` plus, when present,
+`results/multi_signal/full_replay/stats.json` (absence is tolerated). Each block
+carries `source` and `generated_at`. Build it to a scratch path first, or to the
+live path only when the service should expose it:
+
+```bash
+D:/RTB-Flow/.venv-nautilus/Scripts/python.exe -B \
+  scripts/research/btc_multi_signal/live/export_results.py \
+  --report-dir D:/RTB-Flow/results/multi_signal/report \
+  --full-replay-stats D:/RTB-Flow/results/multi_signal/full_replay/stats.json \
+  --out D:/Temp/model_results.json
+```
+
+With fewer than 10 closed simulated trades the En vivo block shows `muestra
+insuficiente` instead of a ratio, and `Todavía no hay operaciones cerradas`
+while there are none. Estimates are labelled `estimación, no promesa` and are
+visually separated from the historical series. The Operación exit card and the
+Decisiones votes follow the side: a long rule with exit X leaves when the score
+falls below X (40/50/60), a short rule leaves when it rises above 100 − X
+(60/50/40), with no fixed stop; with no open position only the entry zones are
+shown. The decision table lists one row per 4 h decision, uses the decision's
+execution price when available and otherwise labels the hourly close price.
 
 Reading `score.json`: `score_percentile` (0-100) places the score of the last closed hour
 (`hour_ts`, the hour's end) against the previous 180 days; 90 or more is `compra fuerte`, 10

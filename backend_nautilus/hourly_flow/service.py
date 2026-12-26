@@ -15,10 +15,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import (
     BANDS, CORS_ORIGIN_REGEX, CORS_ORIGINS, DAY_MS, DEFAULT_HOST, DEFAULT_PORT, FINALIZE_GRACE_MS,
-    HOUR_MS, MODEL_SCORE_RELATIVE_PATH, STALE_AFTER_MS, SYMBOL,
+    HOUR_MS, MODEL_HISTORY_MAX_HOURS, MODEL_HISTORY_RELATIVE_PATH,
+    MODEL_POSITIONS_RELATIVE_PATH, MODEL_RESULTS_RELATIVE_PATH,
+    MODEL_SCORE_RELATIVE_PATH, STALE_AFTER_MS, SYMBOL,
 )
 from .depth import compute_depth_hour
 from .hour import assemble_row, build_hour
+from .model_history import empty_model_history, empty_model_trades, load_model_history, load_model_trades
+from .model_results import empty_model_results, load_model_results
 from .model_score import empty_model_score, load_model_score
 from .positioning import sync_positioning
 from .store import HourlyFlowStore, missing_row, normalize_row, row_to_api
@@ -119,6 +123,9 @@ class HourlyFlowService:
                  positioning_client_factory=None, positioning_backfill_days: int = 30,
                  finalize_grace_ms: int = FINALIZE_GRACE_MS,
                  model_score_file: str | Path | None = None,
+                 model_history_file: str | Path | None = None,
+                 model_positions_file: str | Path | None = None,
+                 model_results_file: str | Path | None = None,
                  background_rebuild: bool = True,
                  rebuild_max_attempts: int = REBUILD_MAX_ATTEMPTS,
                  rebuild_backoff_base_s: float = REBUILD_BACKOFF_BASE_S,
@@ -135,6 +142,18 @@ class HourlyFlowService:
         self.model_score_file = (
             Path(model_score_file) if model_score_file is not None
             else self.data_root.joinpath(*MODEL_SCORE_RELATIVE_PATH)
+        )
+        self.model_history_file = (
+            Path(model_history_file) if model_history_file is not None
+            else self.data_root.joinpath(*MODEL_HISTORY_RELATIVE_PATH)
+        )
+        self.model_positions_file = (
+            Path(model_positions_file) if model_positions_file is not None
+            else self.data_root.joinpath(*MODEL_POSITIONS_RELATIVE_PATH)
+        )
+        self.model_results_file = (
+            Path(model_results_file) if model_results_file is not None
+            else self.data_root.joinpath(*MODEL_RESULTS_RELATIVE_PATH)
         )
         self.background_rebuild = bool(background_rebuild)
         self.rebuild_max_attempts = max(1, int(rebuild_max_attempts))
@@ -472,6 +491,33 @@ class HourlyFlowService:
         except Exception:
             return empty_model_score("error")
 
+    def model_history(self, hours: int = 168, now_ms: int | None = None) -> dict:
+        """Read-only hourly model history; read per request, never raises."""
+        now = int(now_ms if now_ms is not None else self.clock())
+        try:
+            return load_model_history(self.model_history_file, now, int(hours),
+                                      positions_path=self.model_positions_file)
+        except ValueError:
+            return empty_model_history("error", "invalid_hours", int(hours))
+        except Exception:
+            return empty_model_history("error", "read_error", int(hours))
+
+    def model_trades(self, now_ms: int | None = None) -> dict:
+        """Read-only virtual trades derived from position decisions; never raises."""
+        now = int(now_ms if now_ms is not None else self.clock())
+        try:
+            return load_model_trades(self.model_positions_file, self.model_history_file, now)
+        except Exception:
+            return empty_model_trades("error", "read_error")
+
+    def model_results(self, now_ms: int | None = None) -> dict:
+        """Read-only exported results JSON; read per request, never raises."""
+        now = int(now_ms if now_ms is not None else self.clock())
+        try:
+            return load_model_results(self.model_results_file, now)
+        except Exception:
+            return empty_model_results("error", "read_error")
+
     def health(self) -> dict:
         now_ms = int(self.clock())
         with self._state_lock:
@@ -530,5 +576,19 @@ def create_app(service: HourlyFlowService) -> FastAPI:
     @app.get("/api/hourly-flow/model-score")
     async def get_hourly_flow_model_score():
         return service.model_score()
+
+    @app.get("/api/hourly-flow/model-history")
+    async def get_hourly_flow_model_history(
+        hours: int = Query(default=168, ge=1, le=MODEL_HISTORY_MAX_HOURS),
+    ):
+        return service.model_history(hours)
+
+    @app.get("/api/hourly-flow/model-trades")
+    async def get_hourly_flow_model_trades():
+        return service.model_trades()
+
+    @app.get("/api/hourly-flow/model-results")
+    async def get_hourly_flow_model_results():
+        return service.model_results()
 
     return app
