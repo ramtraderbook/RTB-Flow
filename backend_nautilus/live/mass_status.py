@@ -529,6 +529,7 @@ class PeriodicMassStatusReconciler:
         self._identity_last_log_ms: Optional[float] = None
         self._lookup_backoff: dict[str, dict[str, Any]] = {}
         self._proof_stale = False
+        self._flat_answer_seq: Optional[int] = None
         self._own_trade_identity_cid: Optional[str] = None
         self._restore_lookup_guard = lambda: None
         self._last_clock_refresh_ms: Optional[float] = None
@@ -3284,15 +3285,27 @@ class PeriodicMassStatusReconciler:
                         not bool(getattr(report, "reduceOnly", False))
                         for report in snapshot.get("open_orders") or []
                     )
+                    flat_confirmed = (
+                        self._flat_answer_seq is not None
+                        and self._flat_answer_seq == self._activity_seq
+                    )
                     trust_flat_direct = (
                         abs(venue_net) <= 1e-9
                         and cache_net is not None
                         and abs(float(cache_net)) <= 1e-9
                         and not live_own_entry
-                        and not self._cache_has_booked_fills()
+                        and (
+                            flat_confirmed
+                            or not self._cache_has_booked_fills()
+                        )
+                    )
+                    flat_missing = (
+                        abs(venue_net) <= 1e-9
+                        and bool(context.get("missing"))
                     )
                     needs_evidence = (
                         not trust_flat_direct
+                        and not flat_missing
                         and (
                             abs(venue_net) <= 1e-9
                             or differs
@@ -3338,7 +3351,16 @@ class PeriodicMassStatusReconciler:
                     else:
                         flat_answer_ok = corroborated is True
                         if flat_answer_ok:
-                            self._note_owner_venue_net(now_ms, 0.0)
+                            self._flat_answer_seq = self._activity_seq
+                            owner = self._provisional_owner()
+                            already_flat = bool(
+                                getattr(owner, "_venue_flat_confirmed", False)
+                            )
+                            if (
+                                not already_flat
+                                or self._snapshot_has_protective_order(snapshot)
+                            ):
+                                self._note_owner_venue_net(now_ms, 0.0)
                 if context["anchor_eligible"]:
                     self._capture_anchor(now_ms, snapshot)
                 if not context["difference"]:
@@ -3497,6 +3519,10 @@ class PeriodicMassStatusReconciler:
                             self._unproved_in_a_row = 0
                             self._repaired_count += 1
                             self._last_repaired_ts_ms = now_ms
+                            if abs(float(context.get("venue_net") or 0.0)) <= 1e-9:
+                                repaired_net = self._cache_net()
+                                if repaired_net is not None and abs(repaired_net) <= 1e-9:
+                                    self._flat_answer_seq = self._activity_seq
                             result = "repaired"
                             logger.warning(
                                 "[live] periodic mass status repaired execution state: "
