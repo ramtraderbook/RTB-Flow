@@ -12898,6 +12898,12 @@ class YAMLSignalStrategy(Strategy):
                     _order_cid_text(row.get("entry_client_order_id")),
                     _order_cid_text(row.get("exit_client_order_id")),
                 }
+                for extra in (
+                    row.get("entry_client_order_ids") or []
+                ):
+                    row_keys.add(_order_cid_text(extra))
+                for extra in row.get("exit_client_order_ids") or []:
+                    row_keys.add(_order_cid_text(extra))
                 row_keys.discard(None)
                 if keys & row_keys:
                     row["intervened"] = True
@@ -13080,10 +13086,16 @@ class YAMLSignalStrategy(Strategy):
         row_entry_cids = {
             _order_cid_text(row.get("entry_client_order_id")) for row in rows
         }
+        for row in rows:
+            for extra in row.get("entry_client_order_ids") or []:
+                row_entry_cids.add(_order_cid_text(extra))
         row_entry_cids.discard(None)
         row_exit_cids = {
             _order_cid_text(row.get("exit_client_order_id")) for row in rows
         }
+        for row in rows:
+            for extra in row.get("exit_client_order_ids") or []:
+                row_exit_cids.add(_order_cid_text(extra))
         row_exit_cids.discard(None)
 
         def _tags(order):
@@ -13539,7 +13551,7 @@ class YAMLSignalStrategy(Strategy):
         next_id: int,
         default_exit_reason: Optional[str] = None,
     ) -> tuple[list[dict], int, dict[int, Optional[float]]]:
-        """Project the episode ledger to one row per episode and exit order."""
+        """Project the episode ledger to one row per episode and exit leg."""
         _f = YAMLSignalStrategy._native_float
         accounts = [
             dict(row) for row in existing_rows if isinstance(row, dict)
@@ -13550,10 +13562,18 @@ class YAMLSignalStrategy(Strategy):
                 _order_cid_text(row.get("entry_client_order_id")),
                 str(row.get("entry_order_id") or ""),
             }
+            for extra in row.get("entry_client_order_ids") or []:
+                entry_keys.add(_order_cid_text(extra))
+            for extra in row.get("entry_order_ids") or []:
+                entry_keys.add(str(extra))
             exit_keys = {
                 _order_cid_text(row.get("exit_client_order_id")),
                 str(row.get("exit_order_id") or ""),
             }
+            for extra in row.get("exit_client_order_ids") or []:
+                exit_keys.add(_order_cid_text(extra))
+            for extra in row.get("exit_order_ids") or []:
+                exit_keys.add(str(extra))
             entry_keys.discard(None)
             entry_keys.discard("")
             exit_keys.discard(None)
@@ -13569,6 +13589,39 @@ class YAMLSignalStrategy(Strategy):
             fee = _f(trade.get("commission_account", trade.get("commission")))
             side = str(trade.get("side") or "").upper()
             return (-qty * px if side == "BUY" else qty * px) - fee
+
+        def _tag_set(trade: dict) -> set[str]:
+            raw = trade.get("tags") or ()
+            if isinstance(raw, str):
+                raw = (raw,)
+            return {str(tag) for tag in raw}
+
+        def _leg_key(trade: dict) -> tuple:
+            tags = _tag_set(trade)
+            if "RTB-LEG:take_profit_1" in tags:
+                return ("leg", "take_profit_1")
+            if "RTB-LEG:take_profit_2" in tags:
+                return ("leg", "take_profit_2")
+            if tags & {"RTB-LEG:stop_loss", "RTB-LEG:provisional_stop"}:
+                return ("leg", "stop")
+            exit_tags = sorted(
+                tag for tag in tags if tag.startswith("RTB-LEG:exit:")
+            )
+            if exit_tags:
+                reason = exit_tags[0][len("RTB-LEG:exit:"):]
+                if reason in ("stop_loss", "trailing_stop"):
+                    return ("leg", "stop")
+                return ("leg", f"exit:{reason}")
+            for tag in sorted(tags):
+                if tag == "RTB-LEG:truth_close":
+                    return ("leg", "truth_close")
+                if tag.startswith("RTB-LEG:take_profit"):
+                    return ("leg", tag)
+            return (
+                "order",
+                str(trade.get("cid") or ""),
+                str(trade.get("order_id") or ""),
+            )
 
         def _pick_base(entry_keys: set[str], exit_keys: set[str]) -> Optional[dict]:
             best: Optional[tuple[int, int]] = None
@@ -13611,18 +13664,30 @@ class YAMLSignalStrategy(Strategy):
                 for key in (trade.get("cid"), trade.get("order_id")):
                     if key:
                         entry_keys.add(str(key))
-            groups: list[tuple[tuple[str, str], list[dict]]] = []
-            group_map: dict[tuple[str, str], list[dict]] = {}
+            groups: list[tuple[tuple, list[dict]]] = []
+            group_map: dict[tuple, list[dict]] = {}
             for trade in exit_trades:
-                key = (str(trade.get("cid") or ""), str(trade.get("order_id") or ""))
-                if not key[0] and not key[1]:
-                    key = ("", "")
+                key = _leg_key(trade)
                 if key not in group_map:
                     group_map[key] = []
                     groups.append((key, group_map[key]))
                 group_map[key].append(trade)
             if not groups:
-                groups = [((str(ep.get("exit_cid") or ""), ""), [])]
+                groups = [(
+                    ("order", str(ep.get("exit_cid") or ""), ""), [],
+                )]
+            indexed_groups = list(enumerate(groups))
+            indexed_groups.sort(key=lambda item: (
+                max(
+                    (
+                        int(_f(t.get("ts"))) for t in item[1][1]
+                        if _f(t.get("ts")) > 0
+                    ),
+                    default=0,
+                ),
+                item[0],
+            ))
+            groups = [pair for _, pair in indexed_groups]
 
             entry_qty = math.fsum(_f(t.get("qty")) for t in entry_trades)
             entry_notional = math.fsum(
@@ -13670,10 +13735,49 @@ class YAMLSignalStrategy(Strategy):
                     for t in group
                 )
                 exit_cash = math.fsum(_cash(t) for t in group)
-                exit_keys = {k for k in key if k}
+                group_cids: list[str] = []
+                group_oids: list[str] = []
+                for trade in group:
+                    cid = _order_cid_text(trade.get("cid"))
+                    oid = str(trade.get("order_id") or "")
+                    if cid and cid not in group_cids:
+                        group_cids.append(cid)
+                    if oid and oid not in group_oids:
+                        group_oids.append(oid)
+                if not group and key and key[0] == "order":
+                    cid = _order_cid_text(key[1]) if len(key) > 1 else None
+                    oid = str(key[2] or "") if len(key) > 2 else ""
+                    if cid:
+                        group_cids.append(cid)
+                    if oid:
+                        group_oids.append(oid)
+                exit_keys = {k for k in (*group_cids, *group_oids) if k}
                 base = _pick_base(entry_keys, exit_keys)
                 if base is not None:
                     prev_values.append(_f(base.get("realized_pnl")))
+                leg_reason = None
+                if key and key[0] == "leg":
+                    leg = key[1]
+                    if leg in ("take_profit_1", "take_profit_2"):
+                        leg_reason = leg
+                    elif leg == "stop":
+                        tags = set()
+                        for trade in group:
+                            tags |= _tag_set(trade)
+                        leg_reason = (
+                            "trailing_stop"
+                            if "RTB-LEG:exit:trailing_stop" in tags
+                            else "stop_loss"
+                        )
+                    elif leg.startswith("exit:"):
+                        leg_reason = leg.split(":", 1)[1]
+                    elif leg == "truth_close":
+                        leg_reason = "truth_close"
+                elif (
+                    group and ep.get("intervened")
+                    and not any(t.get("own") for t in group)
+                ):
+                    leg_reason = "intervened"
                 if is_last:
                     entry_qty_part = entry_qty - allocated_qty
                     entry_notional_part = entry_notional - allocated_notional
@@ -13706,11 +13810,11 @@ class YAMLSignalStrategy(Strategy):
                         else ("BUY" if entry_side == "SELL" else "")
                     )
                 )
-                exit_cid = key[0] or (
+                exit_cid = group_cids[-1] if group_cids else (
                     _order_cid_text(base.get("exit_client_order_id"))
                     if base else None
                 )
-                exit_oid = key[1] or (
+                exit_oid = group_oids[-1] if group_oids else (
                     str(base.get("exit_order_id") or "") if base else ""
                 ) or None
                 row_id = None
@@ -13737,7 +13841,8 @@ class YAMLSignalStrategy(Strategy):
                 reason = row.get("exit_reason")
                 if not reason or reason == "reconcile_stale_fill":
                     reason = (
-                        default_exit_reason
+                        leg_reason
+                        or default_exit_reason
                         or ("intervened" if ep.get("intervened") else "episode_ledger")
                     )
                 row.update({
@@ -13749,7 +13854,7 @@ class YAMLSignalStrategy(Strategy):
                     "exit_price": exit_px,
                     "exit_fill_price": exit_px,
                     "entry_quantity": entry_qty_part,
-                    "opening_quantity": entry_qty_part,
+                    "opening_quantity": row.get("opening_quantity") or entry_qty,
                     "exit_fill_quantity": exit_qty,
                     "entry_fee": entry_fee_part,
                     "exit_fee": exit_fee,
@@ -13759,6 +13864,8 @@ class YAMLSignalStrategy(Strategy):
                     "entry_order_id": entry_oid,
                     "exit_client_order_id": exit_cid,
                     "exit_order_id": exit_oid,
+                    "exit_client_order_ids": group_cids,
+                    "exit_order_ids": group_oids,
                     "status": "CLOSED",
                     "realized_pnl": pnl,
                     "pnl_net": pnl,
@@ -13770,7 +13877,9 @@ class YAMLSignalStrategy(Strategy):
                     "direction": YAMLSignalStrategy._native_direction_from_side(
                         entry_side,
                     ),
-                    "is_partial": len(groups) > 1,
+                    "is_partial": bool(
+                        group and exit_trades and group[-1] is not exit_trades[-1]
+                    ),
                 })
                 new_rows.append(row)
             previous_booked[ep_pos] = (
@@ -13926,7 +14035,8 @@ class YAMLSignalStrategy(Strategy):
                 return
             episodes = ledger.get("episodes") or []
             if not rows and not episodes:
-                self.__dict__["_native_result_incomplete_reason"] = None
+                # An empty current journal cannot prove a prior incomplete
+                # result is now explained; keep the persisted mark (S24).
                 return
             changes: list[str] = []
             worst_adjustment = 0.0

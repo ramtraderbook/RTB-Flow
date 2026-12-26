@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
+from decimal import Decimal
 from typing import Any
 
 _EPS = 1e-9
@@ -271,6 +272,16 @@ def _drop_generated_duplicates(
     stay as reported unless a real surplus proves them aliases.
     """
     proof = _proof_map(ordered, order_filled_qty)
+    token_cids: dict[tuple[str, str], set[str]] = {}
+    for trade in ordered:
+        cid = str(trade.get("cid") or "")
+        if not cid:
+            continue
+        for token in _execution_identities(trade):
+            token_cids.setdefault(token, set()).add(cid)
+    ambiguous = {
+        token for token, cids in token_cids.items() if len(cids) > 1
+    }
     parent = list(range(len(ordered)))
 
     def find(index: int) -> int:
@@ -287,6 +298,8 @@ def _drop_generated_duplicates(
     token_owner: dict[tuple[str, str], int] = {}
     for index, trade in enumerate(ordered):
         for token in _execution_identities(trade):
+            if token in ambiguous:
+                continue
             if token in token_owner:
                 union(index, token_owner[token])
             else:
@@ -309,6 +322,8 @@ def _drop_generated_duplicates(
             values = []
             for index in indices:
                 for token in _execution_identities(ordered[index]):
+                    if token in ambiguous:
+                        continue
                     value = proof.get(token[1])
                     if value is not None and value > 0.0:
                         values.append(value)
@@ -400,6 +415,8 @@ def merge_venue_trades(
             if key in merged:
                 if _better(merged[key], trade):
                     trade["own"] = bool(merged[key].get("own")) or bool(trade.get("own"))
+                    if not trade.get("tags") and merged[key].get("tags"):
+                        trade["tags"] = merged[key]["tags"]
                     merged[key] = trade
                     for pos, item in enumerate(ordered):
                         if item.get("_key") == key:
@@ -521,6 +538,22 @@ def _touch(ep: dict[str, Any], part: dict[str, Any]) -> None:
         ep["intervened"] = True
 
 
+def _trades_result(trades: Iterable[Mapping[str, Any]]) -> float:
+    """Exact decimal cash sum of venue trades, converted once to float (S20)."""
+    total = Decimal("0")
+    for trade in trades:
+        qty = Decimal(str(_f(trade.get("qty"))))
+        price = Decimal(str(_f(trade.get("price"))))
+        commission = Decimal(str(_f(
+            trade.get("commission_account", trade.get("commission", 0.0))
+        )))
+        if str(trade.get("side") or "").upper() == "BUY":
+            total += -(qty * price) - commission
+        else:
+            total += qty * price - commission
+    return float(total)
+
+
 def _finish_episode(
     ep: dict[str, Any], *,
     incomplete_extra: str | None = None,
@@ -536,7 +569,7 @@ def _finish_episode(
     if result_override is not None:
         ep["result"] = result_override
     else:
-        ep["result"] = math.fsum(t["cash"] for t in ep["trades"])
+        ep["result"] = _trades_result(ep["trades"])
     ep["trade_ids"] = [t.get("trade_id") for t in ep["trades"] if t.get("trade_id")]
     ep["cids"] = [t.get("cid") for t in ep["trades"] if t.get("cid")]
     ep["order_ids"] = [t.get("order_id") for t in ep["trades"] if t.get("order_id")]
@@ -549,7 +582,7 @@ def _conservative_result(
     ep: dict[str, Any], running: float, fee_rate: float | None, booked: float | None,
 ) -> float:
     """Worst known value of an episode whose closing trades the session lacks."""
-    known = math.fsum(t["cash"] for t in ep["trades"])
+    known = _trades_result(ep["trades"])
     rate = fee_rate if (fee_rate and fee_rate > 0.0) else _fee_rate_of(ep["trades"])
     last_px = _f(ep["trades"][-1].get("price")) if ep["trades"] else 0.0
     if last_px <= 0.0 or abs(running) <= _EPS:
@@ -740,7 +773,7 @@ def build_ledger(
             current["qty"] = running
             current["incomplete"] = bool(current["reasons"])
             current["reason"] = "; ".join(dict.fromkeys(current["reasons"])) or None
-            current["result"] = math.fsum(t["cash"] for t in current["trades"])
+            current["result"] = _trades_result(current["trades"])
             current["trade_ids"] = [t.get("trade_id") for t in current["trades"] if t.get("trade_id")]
             current["cids"] = [t.get("cid") for t in current["trades"] if t.get("cid")]
             current["order_ids"] = [t.get("order_id") for t in current["trades"] if t.get("order_id")]
@@ -754,7 +787,10 @@ def build_ledger(
                     troubled.append(current)
 
     closed_adopted = episodes
-    result_total = math.fsum(ep["result"] for ep in closed_adopted)
+    result_total = float(sum(
+        (Decimal(str(_f(ep.get("result")))) for ep in closed_adopted),
+        Decimal("0"),
+    ))
     incomplete_reasons = [ep["reason"] for ep in closed_adopted if ep.get("incomplete")]
     if open_episode is not None and open_episode.get("incomplete"):
         incomplete_reasons.append(open_episode["reason"])
