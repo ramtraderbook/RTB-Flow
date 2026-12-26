@@ -44,7 +44,64 @@ def _configure_exit(s, rng):
         cfg.max_hold_seconds = rng.choice([0, 2, 3, 4])
 
 
-def run_session(seed: int) -> dict:
+FAULTS = ("none", "late", "unknown_done", "unknown_lost", "unknown_late")
+
+
+def _inject_faults(v, seed):
+    """Late acceptance (within recvWindow) and unknown answers, one per role.
+
+    Its own random stream, so that sessions without faults stay as they were.
+    """
+    rng = random.Random(seed * 7 + 1)
+    plans = {
+        role: (rng.choice(FAULTS), rng.choice([-1007, -1006]),
+               rng.randint(0, 4_900), rng.choice([0, 0, 0, 1]))
+        for role in ("entry", "stop", "close")
+    }
+    seen = dict.fromkeys(plans, 0)
+    applied = []
+    original = v.call
+    v.client._rtb_clock_offset_ms = 0.0  # a session measures it on connect
+
+    async def call(role, cid, perform):
+        plan = plans.get(role)
+        if plan is None:
+            return await original(role, cid, perform)
+        kind, code, delay, nth = plan
+        index = seen[role]
+        seen[role] += 1
+        if index != nth or kind == "none":
+            return await original(role, cid, perform)
+        applied.append((role, kind, code, delay, v.t))
+
+        def unknown():
+            raise D.err(code, "unknown")
+
+        if kind == "late":
+            arrived = v.loop.create_future()
+            v.at(delay, lambda: arrived.set_result(None))
+            await arrived
+            return await original(role, cid, perform)
+        if kind == "unknown_done":
+            def done():
+                perform()
+                unknown()
+            return await original(role, cid, done)
+        if kind == "unknown_late":
+            def land():
+                try:
+                    perform()
+                except Exception:
+                    pass  # the venue refuses it on arrival
+                v.pump()
+            v.at(delay, land)
+        return await original(role, cid, unknown)
+
+    v.call = call
+    return applied
+
+
+def run_session(seed: int, faults: bool = False) -> dict:
     rng = random.Random(seed)
     direction = DIRECTIONS[seed % 2]
     mode = MODES[seed % len(MODES)] if seed % 17 else rng.choice(MODES)
@@ -62,6 +119,7 @@ def run_session(seed: int) -> dict:
             lat=rng.choice([20, 40]), ack=rng.choice([20, 40]),
         )
         _configure_exit(s, rng)
+        applied = _inject_faults(v, seed) if faults else []
         for strategy in s._strategies.values():
             strategy.max_daily_trades = 20
         sign = 1 if direction == "LONG" else -1
@@ -198,7 +256,14 @@ def run_session(seed: int) -> dict:
             "eo": eo,
             "entry_plan": entry_plan,
             "entries_sent": int(v.req.get("entry", 0)),
-            "entry_while_down": list(v.entry_while_down),
+            "entry_while_down": [
+                # A delayed request reaches the venue later than its decision.
+                (at, cid) for at, cid in v.entry_while_down
+                if not any(
+                    f[0] == "entry" and f[1] in ("late", "unknown_late")
+                    and f[4] <= at <= f[4] + f[3] + 100 for f in applied
+                )
+            ],
             "naked_at_end": bool(end_no_stop),
             "venue_pos_at_end": v.pos,
             "result_diff": bool(result_diff),
@@ -209,9 +274,17 @@ def run_session(seed: int) -> dict:
             "venue_cash": venue_cash,
             "booked": booked,
             "problems": problems,
+            "faults": applied,
         }
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+@pytest.mark.parametrize("seed", range(26_000_000, 26_000_012))
+def test_late_and_unknown_answers(seed):
+    row = run_session(seed, faults=True)
+    assert not row["naked_at_end"] and not row["entry_while_down"]
+    assert not row["result_diff"], (row["result_detail"], row["faults"])
 
 
 @pytest.mark.parametrize("seed,longest_ms", [

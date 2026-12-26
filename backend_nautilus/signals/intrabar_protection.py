@@ -259,6 +259,9 @@ class IntrabarProtection:
         self.venue_throttle_at_ms: Optional[float] = None
         self.venue_throttle_step = 0
         self.reconciled_missing_ids: set[str] = set()
+        # S25: reduce-only orders that once had no proof of life.  Kept across
+        # episodes: the venue can still execute or show one of them later.
+        self.doubted_ids: set[str] = set()
         self.handled_terminal_ids: set[str] = set()
         self.processed_stop_accepts: set[str] = set()
         self.uncovered_attempted = False
@@ -857,6 +860,106 @@ class IntrabarProtection:
             )
         return max(leaves, 0.0)
 
+    def _unproven(self, cid: Any, order: Any) -> bool:
+        """A doubted order the venue has still not shown (no venue order id)."""
+        if _cid(cid) not in self.doubted_ids or order is None:
+            return False
+        if getattr(order, "venue_order_id", None) is not None:
+            return False
+        status = getattr(getattr(order, "status", None), "name", "")
+        return status in ("INITIALIZED", "SUBMITTED", "PENDING_CANCEL")
+
+    def note_doubtful(self, cid: Any, now_ms: Optional[float] = None) -> None:
+        """S25: a reduce-only order without proof of life is not cover.
+
+        It stays tracked (and asked by the reconciler).  A stop is replaced by
+        a new one and a close is sent again: a second reduce-only order can
+        never open the opposite side, time without a stop can lose money.
+        """
+        text = _cid(cid)
+        if not text or not self._live() or text in self.doubted_ids:
+            return
+        order = self._order(text)
+        if (
+            order is None or _order_is_closed(order)
+            or not getattr(order, "is_reduce_only", False)
+            or getattr(order, "venue_order_id", None) is not None
+            # A provisional stop has its own owner and replacement rules.
+            or "RTB-LEG:provisional_stop" in (getattr(order, "tags", None) or ())
+        ):
+            return
+        now = self._now_ms(now_ms)
+        otype = _order_type(getattr(order, "order_type", None))
+        if otype == "STOP_MARKET":
+            self.doubted_ids.add(text)
+            self.stop_ids.add(text)
+            rep = self.stop_replacement
+            if isinstance(rep, dict) and text == _cid(rep.get("client_order_id")):
+                self.stop_replacement = None
+                if rep.get("trailing") and _f(rep.get("target_trigger")) > 0:
+                    self.stop_queued_trigger = _f(rep.get("target_trigger"))
+                    self.stop_queued_trailing = True
+            pending = self.pending_protection
+            if isinstance(pending, dict) and pending.get("stage") == "stop_submitted":
+                pending["stage"] = "waiting"
+            self.stop_retry_at_ms = None
+            logger.warning(
+                "[native] stop %s has no proof of life; sending another "
+                "reduce-only stop while it is asked", text,
+            )
+            self._ensure_stop_cover(now, resize_to_open=True, ignore_passed=True)
+            return
+        if otype == "LIMIT" and self._is_protection_target_cid(text):
+            # Not cover: it stays where it is until its absence is final.
+            self.doubted_ids.add(text)
+            return
+        if otype != "MARKET":
+            return
+        pending = getattr(self.s, "_pending_native_exit", None)
+        is_pending = (
+            isinstance(pending, dict)
+            and _cid(pending.get("exit_client_order_id")) == text
+        )
+        self.doubted_ids.add(text)
+        logger.warning(
+            "[native] close %s has no proof of life; sending another "
+            "reduce-only close while it is asked", text,
+        )
+        if self.classification()["close_in_flight"]:
+            return
+        if not (is_pending or text in self.active_close_ids):
+            # A shutdown or corrective close: its own service sends the next
+            # one; until then the position must have its stop.
+            self.restore_stop_after_close_rejection(now)
+            return
+        if isinstance(pending, dict):
+            pending["_dispatch_rejected"] = True
+        self._close_terminal_schedule(
+            now, "unanswered", "result unknown", restore_stop=True,
+        )
+
+    def _cancel_extra_stops(self) -> None:
+        """Both a doubted stop and its substitute are alive: cancel the extra."""
+        if not self.doubted_ids:
+            return
+        state = self.classification()
+        open_qty = state["open_qty"]
+        items = [i for i in state["accepted_stops"] if not i["pending_cancel"]]
+        if open_qty <= 1e-12 or len(items) < 2 or not any(
+            i["client_order_id"] in self.doubted_ids for i in items
+        ):
+            return
+        covered = state["executing_qty"]
+        kept = None
+        for item in sorted(items, key=lambda i: i["client_order_id"] in self.doubted_ids):
+            if covered + 1e-9 >= open_qty:
+                self._cancel_stop(item["order"])
+                continue
+            covered += item["leaves_qty"]
+            kept = item["client_order_id"]
+        if kept is not None:
+            self.s._bracket_sl_id = kept
+
     def _live_cover_qty(self) -> float:
         """Quantity covered by live strategy stops/closes in the cache."""
         orders = self._all_cache_orders()
@@ -872,6 +975,8 @@ class IntrabarProtection:
             if _order_is_closed(order):
                 continue
             if not bool(getattr(order, "is_reduce_only", False)):
+                continue
+            if self._unproven(getattr(order, "client_order_id", None), order):
                 continue
             if protect_side and _side(getattr(order, "side", None)) not in (None, protect_side):
                 continue
@@ -899,6 +1004,8 @@ class IntrabarProtection:
             if not bool(getattr(order, "is_reduce_only", False)):
                 continue
             if _order_type(getattr(order, "order_type", None)) != "MARKET":
+                continue
+            if self._unproven(getattr(order, "client_order_id", None), order):
                 continue
             if self._order_leaves(order) > 1e-12:
                 return True
@@ -1281,6 +1388,8 @@ class IntrabarProtection:
                 # position does not protect it; never count it as cover.
                 wrong_side_stops.append(entry)
                 continue
+            if self._unproven(oid, order):
+                continue
             live_stop_ids.add(oid)
             if self._executing(order):
                 executing_stops.append(entry)
@@ -1312,6 +1421,8 @@ class IntrabarProtection:
                 continue
             if _order_is_closed(order):
                 self.active_close_ids.discard(cid)
+                continue
+            if self._unproven(cid, order):
                 continue
             leaves = _f(getattr(order, "leaves_qty", 0.0))
             if leaves <= eps:
@@ -3079,6 +3190,7 @@ class IntrabarProtection:
             self.s._bracket_sl_id = _cid(getattr(order, "client_order_id", None)) or text
             self.processed_stop_accepts.add(text)
             self._on_replacement_accepted(text, order, rep, now)
+            self._cancel_extra_stops()
             return True
         # Initial / restored stop acceptance.
         pending = self.pending_protection
@@ -3121,6 +3233,7 @@ class IntrabarProtection:
                 pass
         # First accepted stop arms the one target set for this position.
         self.processed_stop_accepts.add(text)
+        self._cancel_extra_stops()
         self._ensure_targets(now, initial=True)
         return True
 
@@ -3242,7 +3355,7 @@ class IntrabarProtection:
                 if order is None or getattr(order, "is_closed", False):
                     self.stop_ids.discard(oid)
                     continue
-                if self._executing(order):
+                if self._executing(order) or self._unproven(oid, order):
                     continue
                 if not getattr(order, "is_pending_cancel", False):
                     self._cancel_stop(order)
@@ -3406,6 +3519,23 @@ class IntrabarProtection:
             if _cid(getattr(self.s, "_bracket_sl_id", None)) == text:
                 self.s._bracket_sl_id = None
             return True
+        if text in self.doubted_ids and text in self.stop_ids:
+            self.stop_ids.discard(text)
+            state = self.classification()
+            cover = (
+                state["close_in_flight_qty"] + state["executing_qty"]
+                + sum(
+                    i["leaves_qty"]
+                    for i in state["accepted_stops"] + state["pending_stops"]
+                    if not i["pending_cancel"]
+                )
+            )
+            if state["open_qty"] <= 1e-12 or cover + 1e-9 >= state["open_qty"]:
+                self._remember_terminal(text)
+                self._clear_cancel_tracking(text, terminal=True)
+                self.processed_stop_accepts.discard(text)
+                return True
+            self.stop_ids.add(text)
         rep = self.stop_replacement
         rep_match = isinstance(rep, dict) and text == _cid(rep.get("client_order_id"))
         primary = _cid(getattr(self.s, "_bracket_sl_id", None))
@@ -3787,6 +3917,9 @@ class IntrabarProtection:
                 for attr in ("_bracket_tp1_id", "_bracket_tp2_id"):
                     if _cid(getattr(self.s, attr, None)) == text:
                         setattr(self.s, attr, None)
+                if text in self.doubted_ids:
+                    # Its absence is now final: put the missing leg back.
+                    self._ensure_targets(now, grow=True)
             return True
         is_close = (
             text in self.corrective_close_ids
@@ -3859,7 +3992,10 @@ class IntrabarProtection:
             # accepted order would stay (orphan) for the spacing window.
             born = self._event_ms(getattr(order, "ts_init", None))
             sent = self.cancel_attempts.get(text) or {}
-            if (
+            reconciler = getattr(self.s, "_live_mass_status_reconciler", None)
+            if reconciler is not None:
+                reconciler.request_read()
+            if reconciler is not None or (
                 not sent.get("accepted")
                 and born > 0 and 0.0 <= now - born < _YOUNG_ORDER_MS
             ):

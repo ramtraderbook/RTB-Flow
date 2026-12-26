@@ -113,4 +113,5 @@ def test_authoritative_absence_still_allows_present_resolution(tmp_path):
         if order.is_closed:
             break
     assert order.is_closed
-    assert order.status == OrderStatus.REJECTED
+    # CANCELED, not REJECTED: a fill proved later can still be applied (S26).
+    assert order.status == OrderStatus.CANCELED

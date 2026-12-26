@@ -34,6 +34,7 @@ JITTER_FRACTION = 0.25
 # reported by the stream proves the stream is deaf.
 DEAF_PROOF_S = 2.0
 # A stream that stayed up this long starts a new outage with an immediate try.
+REOPEN_TIMEOUT_S = 10.0  # one reopening attempt, listenKey request included
 STABLE_ALIVE_S = 30.0
 # Poll period of the background loop.
 POLL_INTERVAL_S = 0.1
@@ -180,6 +181,7 @@ class UserStreamWatcher:
                 pass
 
     async def run(self) -> None:
+        poll: Optional[asyncio.Task] = None
         try:
             while not self._stopped:
                 delay = self._poll_interval_s
@@ -189,7 +191,13 @@ class UserStreamWatcher:
                             self._on_heartbeat()
                         except Exception:
                             pass
-                    await self.poll_once()
+                    # A reopening that hangs must not stop the heartbeat:
+                    # it drives the venue reads while the stream is down.
+                    if poll is None or poll.done():
+                        poll = asyncio.ensure_future(self.poll_once())
+                    await asyncio.wait({poll}, timeout=self._poll_interval_s)
+                    if poll.done():
+                        poll.result()
                     if self._armed and self._state == "down" and self._next_retry_at is not None:
                         wait = float(self._next_retry_at) - float(self._time_fn())
                         delay = max(0.005, min(self._poll_interval_s, wait))
@@ -200,6 +208,9 @@ class UserStreamWatcher:
                 await asyncio.sleep(delay)
         except asyncio.CancelledError:
             pass
+        finally:
+            if poll is not None and not poll.done():
+                poll.cancel()
 
     # ── observations from the session ─────────────────────────────────────
     def note_stream_message(self, raw: Any) -> None:
@@ -479,7 +490,18 @@ class UserStreamWatcher:
             if self._next_retry_at is not None and current < self._next_retry_at - 1e-9:
                 return self.status()
             self._state = "reopening"
-            ok = await self._reopen_once(force=deaf_down)
+            try:
+                ok = await asyncio.wait_for(
+                    self._reopen_once(force=deaf_down), REOPEN_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                ok = False
+                self._last_error = f"reopen timed out after {REOPEN_TIMEOUT_S:.0f} s"
+                try:
+                    self._ws._is_recovery_failed = True
+                    self._ws._subscription_id = None
+                except Exception:
+                    pass
             self._attempts += 1
             self._episode_attempts += 1
             if ok and self._transport_healthy():

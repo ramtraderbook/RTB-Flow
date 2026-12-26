@@ -1412,6 +1412,10 @@ def _install_intrabar_mass_status(
     )
     # First read at the first tick: without an anchor no lost fill can be proved.
     reconciler.request_read()
+    # Entries an earlier session left unanswered are asked before trading.
+    prior = globals().get("_PRIOR_UNRESOLVED_ENTRIES")
+    if prior:
+        reconciler.note_prior_unresolved(prior)
     # The adapter measures its clock against Binance server time on connect;
     # data-delay telemetry uses it so the clock never holds entries.
     offset_getter = getattr(client, "rtb_clock_offset_ms", None)
@@ -2115,6 +2119,16 @@ def _wait_for_shutdown_close_booking(
     stop_state = ("true" if stop_kept else "false") if verified else "unverified"
     reason = (
         "shutdown_close_not_booked"
+        + (
+            " entry_outcome_unresolved=true"
+            if callable(getattr(strategy, "_shutdown_unanswered_entry_orders", None))
+            and strategy._shutdown_unanswered_entry_orders() else ""
+        )
+        + (
+            " own_orders_left=" + ",".join(strategy._shutdown_own_orders_left())
+            if callable(getattr(strategy, "_shutdown_own_orders_left", None))
+            and strategy._shutdown_own_orders_left() else ""
+        )
         + f" remaining_quantity={remaining_qty:.6f}"
         + f" protective_stop_kept={stop_state}"
         + (f" position={getattr(pos, 'direction', None)}" if pos is not None else "")
@@ -2271,6 +2285,8 @@ def _load_state(state_file: str, default_capital: float) -> dict:
                 "capital": capital, "position": position, "strategy": strategy,
                 "pending_exit": state.get("pending_exit"),
                 "result_incomplete_reason": state.get("result_incomplete_reason"),
+                **({"unresolved_entries": state["unresolved_entries"]}
+                   if state.get("unresolved_entries") else {}),
                 **({"foreign_position": foreign} if isinstance(foreign, dict) and foreign else {}),
             }
         except Exception as exc:
@@ -3618,6 +3634,8 @@ def _save_state(
                if protective_stop_kept is not None else {}),
             **({"shutdown_truth": shutdown_truth}
                if shutdown_truth is not None else {}),
+            **({"unresolved_entries": extra["unresolved_entries"]}
+               if isinstance(extra, dict) and extra.get("unresolved_entries") else {}),
             "saved_at": datetime.now(timezone.utc).isoformat(),
         })
         _atomic_write_json(state_file, state)
@@ -6137,7 +6155,15 @@ def _install_live_maker_rejection_guard(engine, strategy, *, binance_client=None
 def _install_armed_maker_guard(engine, strategy) -> None:
     from nautilus_trader.model.identifiers import Venue
 
-    _install_live_maker_rejection_guard(engine, strategy, binance_client=engine._routing_map[Venue("BINANCE")])
+    from backend_nautilus.live.binance_exec_client import (
+        install_stock_futures_authoritative_lookup,
+    )
+
+    client = engine._routing_map[Venue("BINANCE")]
+    # The guard wraps the status lookup: the authoritative one must be in place
+    # first, or a later install would replace the guard's wrapper.
+    install_stock_futures_authoritative_lookup(client)
+    _install_live_maker_rejection_guard(engine, strategy, binance_client=client)
 
 
 def main() -> None:
@@ -6510,6 +6536,10 @@ def main() -> None:
     paper_state = _read_crash_recovery_state(
         _state_file, _snapshot_file, args.capital
     )
+    # Only the shutdown state file carries these; the snapshot never does.
+    globals()["_PRIOR_UNRESOLVED_ENTRIES"] = _load_state(
+        _state_file, args.capital,
+    ).get("unresolved_entries")
     initial_capital = paper_state["capital"]
 
     log.info(
@@ -7900,7 +7930,18 @@ def main() -> None:
             isinstance(_shutdown_truth, dict)
             and _shutdown_truth.get("protective_stop_kept") is True
         )
+        _unresolved = []
+        _records = getattr(strategy_inst, "_shutdown_unresolved_entry_records", None)
+        if callable(_records):
+            try:
+                _unresolved = _records()
+            except Exception as _unresolved_exc:
+                log.critical(
+                    "Unresolved entries not saved for the next start: %s",
+                    _unresolved_exc,
+                )
         globals()["_SHUTDOWN_SAVE_EXTRA"] = {
+            "unresolved_entries": _unresolved,
             "result_incomplete_reason": (
                 shutdown_incomplete_reason
                 or getattr(strategy_inst, "_native_result_incomplete_reason", None)

@@ -132,6 +132,13 @@ Las sesiones con órdenes contra un venue real (`--testnet-exec` con cualquier m
 - Mientras no está vivo no se entra (`entries_refused_by_reason.user_stream_down`); stops, cierres y targets siguen. No hace falta reiniciar: se reabre sin rendirse (primer intento inmediato, espera creciente hasta 30 s).
 - `entries_refused_by_reason.market_stream_resubscribing`: un stream de mercado no volvió tras reconectar; la sesión lo sigue pidiendo sola (`market_stream.pending` en el snapshot).
 - Al apagar se consulta cada orden propia sin resultado, se cancela si sigue viva y, si llenó, se protege y se cierra (cota 9 s). En `bar_close` sin native brackets no existe stop: si queda cantidad abierta el mensaje lo dice. Si el `CRITICAL` dice `NO protective stop` (`protective_stop_kept=false`), la posición está descubierta: aplanar ya con `scripts/flatten_venue.py` o a mano en el venue. El estado guardado lleva `protective_stop_kept` y `shutdown_truth`.
+- Solo cuenta la última lectura del venue: si falló, el stop es `NOT VERIFIED` (`shutdown_truth.protective_stop = "not_verified"`), aunque una lectura anterior lo haya visto. Verificar a mano.
+- `entry_outcome_unresolved=true` en el mensaje y `entries_refused_by_reason.entry_outcome_unresolved`: hay una entrada sin respuesta. `own_orders_left=<ids>`: órdenes reduce-only propias que no se pudo probar que ya no existan. Ambas quedan en `unresolved_entries` del estado guardado; el próximo arranque las consulta antes de operar, cancela las vivas y, si la entrada había llenado, no entra en toda la sesión (revisar posición y stop, aplanar y reiniciar).
+
+## Respuestas desconocidas del venue (S25)
+
+- Un `-2013` sobre un envío propio es definitivo solo pasados el `recvWindow` configurado más 1 s (más 5 s si el desfase de reloj no está medido), y leído con una consulta enviada después. Hasta entonces la orden sigue `SUBMITTED` y no hay entradas nuevas. Una ausencia probada queda `CANCELED` (no `REJECTED`): un fill probado después todavía se aplica.
+- Un stop o cierre `reduce-only` sin prueba de vida (~1,5 a 2,5 s) se reemplaza por otro con id nuevo mientras el dudoso se sigue consultando; si ambos están vivos se cancela el sobrante. Ver dos stops en el venue durante unos segundos es esperado.
 
 ## Salud y despliegue de código
 

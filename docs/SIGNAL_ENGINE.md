@@ -397,6 +397,12 @@ depth stale?
 
 ---
 
+### Órdenes de resultado desconocido (live, S24–S26)
+
+- Entrada: nunca se reenvía; su ausencia es final solo después de la ventana de `recvWindow`.
+- Stop/cierre `reduce-only`: sin prueba de vida deja de contar como cobertura (`IntrabarProtection.note_doubtful`; en `bar_close`, `_note_doubtful_order`).
+- Apagado: el stop de una entrada tardía cubre solo lo que las órdenes propias prueban haber llenado (`_own_position_qty`); una respuesta plana con dudas pendientes necesita una segunda lectura para quitar un stop (`_flat_answer_may_strip`); el apagado no termina limpio con órdenes propias sin probar (`_shutdown_own_orders_left`).
+
 ## ContextEvaluator y MarketModeClassifier
 
 **Archivos:** `backend/signals/context_evaluator.py`, `backend/signals/market_mode.py`

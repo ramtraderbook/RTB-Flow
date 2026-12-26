@@ -159,6 +159,9 @@ def _user_stream_down_reason(strategy: object) -> Optional[str]:
         reason = market.hold_reason()
         if reason:
             return reason
+    reconciler = getattr(strategy, "_live_mass_status_reconciler", None)
+    if reconciler is not None and reconciler.entry_hold_reason() == "entry_outcome_unresolved":
+        return "entry_outcome_unresolved"
     watcher = getattr(strategy, "_live_user_stream_watcher", None)
     if watcher is None:
         return None
@@ -525,6 +528,24 @@ class YAMLSignalStrategy(Strategy):
             except Exception:
                 pass
             return YAMLSignalStrategy._OWNER_FAULT
+
+    def _note_doubtful_order(self, client_order_id: Any) -> None:
+        """S25: an own reduce-only order whose outcome nobody can prove yet."""
+        cid = str(client_order_id)
+        if _live_intrabar_active(self):
+            self._owner_call("note_doubtful", "note_doubtful", cid)
+            return
+        noted = self.__dict__.setdefault("_doubted_order_ids", set())
+        order = YAMLSignalStrategy._cached_order(self, ClientOrderId(cid))
+        if (
+            cid in noted or order is None or order.is_closed
+            or not order.is_reduce_only or order.venue_order_id is not None
+        ):
+            return
+        noted.add(cid)
+        # bar_close: same route as a refused close or bracket leg, which sends
+        # it again; the order itself is not terminal and stays asked.
+        self._handle_exit_rejection("rejected", "result unknown", client_order_id=cid)
 
     def _note_live_intrabar_request(self) -> None:
         if not _live_intrabar_active(self):
@@ -1662,7 +1683,11 @@ class YAMLSignalStrategy(Strategy):
                     logger.exception("[maker] Could not verify drain at live shutdown.")
             else:
                 self._maker_replay_stopped = True
-        if getattr(self, "_limit_entry", None) is not None:
+        resting = getattr(self, "_limit_entry", None)
+        if resting is not None and not (
+            self.__dict__.get("_live_mass_status_reconciler") is not None
+            and resting.order.venue_order_id is None
+        ):
             self._cancel_limit_entry()
         # Preserve the final bar-close decision on rows that are still open
         # while the native backtest stops. Do not infer this for closed rows.
@@ -2363,6 +2388,9 @@ class YAMLSignalStrategy(Strategy):
     def _shutdown_stop_working_entry_orders(self) -> None:
         for order in YAMLSignalStrategy._live_working_entry_orders(self):
             try:
+                if (self.__dict__.get("_live_mass_status_reconciler") is not None
+                        and getattr(order, "venue_order_id", None) is None):
+                    continue  # ask before cancel: the submit may still land
                 if getattr(order, "is_pending_cancel", False):
                     continue
                 self.cancel_order(order)
@@ -2405,6 +2433,38 @@ class YAMLSignalStrategy(Strategy):
                 qty = max(qty, remaining)
         return max(qty, working_qty)
 
+    def _own_position_qty(self, net: float) -> float:
+        """The part of the venue net that is ours (signed): S24.
+
+        An intervened episode is ours as a whole.  Otherwise only what own
+        orders have evidence of having filled, never more than the venue net.
+        """
+        net = float(net)
+        if YAMLSignalStrategy._shutdown_intervened_active(self):
+            return net
+        from nautilus_trader.model.enums import OrderSide
+
+        own = 0.0
+        for order in self.cache.orders(
+            instrument_id=self._instrument_id, strategy_id=self.id,
+        ):
+            filled = float(order.filled_qty)
+            own += filled if order.side == OrderSide.BUY else -filled
+        if own * net <= 0.0:
+            return 0.0
+        return math.copysign(min(abs(own), abs(net)), net)
+
+    def _shutdown_stop_quantity(self) -> float:
+        """Leaves of own reduce-only stops that are live or on their way."""
+        total = 0.0
+        for order in YAMLSignalStrategy._shutdown_unresolved_orders(self).values():
+            if (
+                order.is_reduce_only and order.order_type == OrderType.STOP_MARKET
+                and not order.is_pending_cancel
+            ):
+                total += float(order.leaves_qty)
+        return total
+
     def _shutdown_protect_late_entry(
         self, net: float, price: float, now_ms: float,
     ) -> bool:
@@ -2425,24 +2485,27 @@ class YAMLSignalStrategy(Strategy):
             inst = None
         if inst is None:
             return False
-        cid = self.__dict__.get("_shutdown_late_stop_cid")
-        existing = None
-        if cid is not None:
-            try:
-                existing = self.cache.order(ClientOrderId(str(cid)))
-            except Exception:
-                existing = None
-        if existing is not None:
-            if not getattr(existing, "is_closed", False):
-                return True
-            self.__dict__["_shutdown_late_stop_refused"] = True
-            # A refused stop is tried again once a second, not every step.
-            sent = float(self.__dict__.get("_shutdown_late_stop_ms", 0.0) or 0.0)
-            if now_ms - sent < LIVE_SHUTDOWN_CLOSE_RETRY_MS - 1e-9:
-                return True
-        qty = self._safe_native_quantity(abs(float(net)))
-        if qty is None:
+        net = YAMLSignalStrategy._own_position_qty(self, float(net))
+        if net == 0.0:
             return False
+        cid = self.__dict__.get("_shutdown_late_stop_cid")
+        if cid is not None:
+            existing = self.cache.order(ClientOrderId(str(cid)))
+            if existing is not None and getattr(existing, "is_closed", False):
+                self.__dict__["_shutdown_late_stop_refused"] = True
+        # A later slice grows the position: cover what is not covered yet.
+        missing = abs(net) - YAMLSignalStrategy._shutdown_stop_quantity(self)
+        if missing <= 1e-9:
+            return True
+        # A refused stop is tried again once a second, not every step.
+        sent = self.__dict__.get("_shutdown_late_stop_ms")
+        if sent is not None and now_ms - float(sent) < (
+            LIVE_SHUTDOWN_CLOSE_RETRY_MS - 1e-9
+        ):
+            return True
+        qty = self._safe_native_quantity(missing)
+        if qty is None:
+            return cid is not None
         try:
             from nautilus_trader.model.enums import OrderSide
             trigger = self._stop_trigger_price(sl, inst)
@@ -2772,6 +2835,55 @@ class YAMLSignalStrategy(Strategy):
             if not bool(getattr(order, "is_reduce_only", False))
         ]
 
+    def _shutdown_own_orders_left(self) -> list[str]:
+        """Own reduce-only orders not proved gone.
+
+        Gone: closed in the cache (its absence proved), or, once the venue
+        showed it, missing from a successful read sent after its last event
+        (its own report may be lost).  One never shown can still arrive.
+        """
+        if (
+            not getattr(getattr(self, "_config", None), "live_mode", False)
+            or self.__dict__.get("_live_mass_status_reconciler") is None
+        ):
+            return []
+        truth = self.__dict__.get("_shutdown_venue_truth") or {}
+        listed = truth.get("open_ids")
+        read_ns = float(truth.get("ts_ms") or 0.0) * 1_000_000
+        return sorted(
+            cid for cid, order in
+            YAMLSignalStrategy._shutdown_unresolved_orders(self).items()
+            if order.is_reduce_only and not (
+                order.venue_order_id is not None
+                and listed is not None and cid not in listed
+                and read_ns > order.ts_last
+            )
+        )
+
+    def _shutdown_unresolved_entry_records(self) -> list[dict[str, Any]]:
+        """Entries the venue never answered, for the next session to ask."""
+        reconciler = self.__dict__.get("_live_mass_status_reconciler")
+        if reconciler is None:
+            return []
+        deadlines = getattr(
+            getattr(reconciler, "_client", None), "_rtb_submit_deadlines", {},
+        )
+        records = list(reconciler.prior_unresolved_records())
+        for order in YAMLSignalStrategy._shutdown_unanswered_entry_orders(self):
+            if order.venue_order_id is not None:
+                continue
+            cid = str(order.client_order_id)
+            final_after = deadlines.get(cid)
+            if final_after is None:
+                final_after = float(self._intrabar_event_now_ms()) + 11_000.0
+            records.append({"client_order_id": cid, "final_after_ms": final_after})
+        records += [
+            {"client_order_id": cid, "final_after_ms": deadlines.get(cid, 0.0),
+             "reduce_only": True}
+            for cid in YAMLSignalStrategy._shutdown_own_orders_left(self)
+        ]
+        return records
+
     def _shutdown_service_orders(self, now_ms: float) -> None:
         if getattr(self, "_sim", None) is not None:
             return
@@ -2780,6 +2892,9 @@ class YAMLSignalStrategy(Strategy):
         reconciler = self.__dict__.get("_live_mass_status_reconciler")
         if reconciler is None:
             return
+        # A stopped strategy no longer polls: the answer bound (and with it the
+        # replacement of a doubtful stop or close) still applies.
+        reconciler._service_unanswered_entries(now_ms)
         orders = YAMLSignalStrategy._shutdown_unresolved_orders(self)
         if not orders:
             return
@@ -2931,6 +3046,7 @@ class YAMLSignalStrategy(Strategy):
                     "ts_ms": now_ms, "error": repr(results[0])[:160],
                     "protective_stop_kept": False,
                 }
+                self.__dict__["_shutdown_protective_stop_kept"] = None
                 return
             positions, open_orders, open_algo = results
             net = 0.0
@@ -2972,6 +3088,11 @@ class YAMLSignalStrategy(Strategy):
                 "stop_qty": stop_qty,
                 "open_orders": len(list(open_orders or [])),
                 "open_algo": len(list(open_algo or [])),
+                "open_ids": sorted(
+                    str(getattr(row, "clientOrderId", None)
+                        or getattr(row, "clientAlgoId", None))
+                    for row in list(open_orders or []) + list(open_algo or [])
+                ),
                 "protective_stop_kept": bool(protective),
                 "error": None,
             }
@@ -2980,6 +3101,7 @@ class YAMLSignalStrategy(Strategy):
             elif self._current_position is None and not YAMLSignalStrategy._shutdown_unresolved_orders(self):
                 self.__dict__["_shutdown_protective_stop_kept"] = False
         except Exception as exc:
+            self.__dict__["_shutdown_protective_stop_kept"] = None
             self.__dict__["_shutdown_venue_truth"] = {
                 "ts_ms": now_ms, "error": f"{type(exc).__name__}: {exc}",
                 "protective_stop_kept": False,
@@ -3006,6 +3128,8 @@ class YAMLSignalStrategy(Strategy):
         orders = YAMLSignalStrategy._shutdown_unresolved_orders(self)
         sent = self.__dict__.setdefault("_shutdown_cancel_sent", {})
         for cid, order in list(orders.items()):
+            if not getattr(order, "is_reduce_only", False) and order.venue_order_id is None:
+                continue  # _shutdown_lookup_order resolves unanswered entries
             if getattr(order, "is_pending_cancel", False):
                 continue
             last = sent.get(cid)
@@ -3017,6 +3141,15 @@ class YAMLSignalStrategy(Strategy):
             except Exception:
                 pass
 
+    def _shutdown_stop_words(self) -> str:
+        """What the latest venue read proves about the protective stop."""
+        if self.__dict__.get("_shutdown_protective_stop_kept") is True:
+            return "protective stop kept at the venue"
+        truth = self.__dict__.get("_shutdown_venue_truth")
+        if isinstance(truth, dict) and truth.get("error"):
+            return "protective stop NOT VERIFIED at the venue"
+        return "NO protective stop at the venue"
+
     def _shutdown_truth_summary(self) -> dict[str, Any]:
         truth = self.__dict__.get("_shutdown_venue_truth")
         kept = self.__dict__.get("_shutdown_protective_stop_kept")
@@ -3026,6 +3159,11 @@ class YAMLSignalStrategy(Strategy):
                 or getattr(self, "_native_bracket_exits", False)
             ),
             "protective_stop_kept": bool(kept is True),
+            "protective_stop": (
+                "kept" if kept is True
+                else "not_verified" if isinstance(truth, dict) and truth.get("error")
+                else "none"
+            ),
             "venue_truth": dict(truth) if isinstance(truth, dict) else None,
         }
 
@@ -3058,15 +3196,19 @@ class YAMLSignalStrategy(Strategy):
         net = float(self.portfolio.net_position(self._instrument_id))
         if abs(net) <= 1e-9:
             if not self._shutdown_unanswered_entry_orders():
-                self._shutdown_finish_unanswered_entry(now_ms)
-                return
+                self._shutdown_cancel_all_own_orders(now_ms)
+                if not YAMLSignalStrategy._shutdown_own_orders_left(self):
+                    self._shutdown_finish_unanswered_entry(now_ms)
+                    return
         else:
             stops = bool(self._native_bracket_exits)
             if stops:
                 self._shutdown_protect_late_entry(net, 0.0, now_ms)
             closing = any(
                 order.is_reduce_only and order.order_type == OrderType.MARKET
-                for order in self._shutdown_unresolved_orders(self).values()
+                # A close without proof of life does not stop the next one.
+                and cid not in self.__dict__.get("_doubted_order_ids", ())
+                for cid, order in self._shutdown_unresolved_orders(self).items()
             )
             last = float(self.__dict__.get("_shutdown_retry_last_close_ms", 0.0))
             if (
@@ -3077,12 +3219,10 @@ class YAMLSignalStrategy(Strategy):
                 self.__dict__["_shutdown_retry_last_close_ms"] = now_ms
                 self.close_all_positions(self._instrument_id)
         if now_ms - float(started) >= LIVE_SHUTDOWN_CLOSE_BOUND_MS - 1e-9:
-            kept = self.__dict__.get("_shutdown_protective_stop_kept") is True
             logger.critical(
                 "[shutdown] %s; entry outcome or close not confirmed after "
                 "%.1f s: remaining_quantity=%.6f; %s",
-                "protective stop kept at the venue" if kept
-                else "NO protective stop at the venue",
+                YAMLSignalStrategy._shutdown_stop_words(self),
                 (now_ms - float(started)) / 1000.0,
                 self._shutdown_remaining_quantity(), LIVE_SHUTDOWN_FLATTEN_HINT,
             )
@@ -3309,29 +3449,21 @@ class YAMLSignalStrategy(Strategy):
                 booked = bool(self.reconcile_shutdown_close_from_cache())
             except Exception:
                 booked = False
-            if booked:
+            if booked and not YAMLSignalStrategy._shutdown_own_orders_left(self):
                 self.__dict__["_shutdown_retry_done"] = True
                 self._cancel_live_shutdown_close_retry_timer()
                 return
         if now_ms - float(started) >= LIVE_SHUTDOWN_CLOSE_BOUND_MS - 1e-9:
             qty = YAMLSignalStrategy._shutdown_remaining_quantity(self)
-            truth_kept = self.__dict__.get("_shutdown_protective_stop_kept") is True
             if not self.__dict__.get("_shutdown_retry_critical_logged", False):
                 self.__dict__["_shutdown_retry_critical_logged"] = True
-                if truth_kept:
-                    logger.critical(
-                        "[shutdown] protective stop kept at the venue; close still "
-                        "not filled after %.1f s: remaining_quantity=%.6f (%.3f); %s",
-                        (now_ms - float(started)) / 1000.0, qty, qty,
-                        LIVE_SHUTDOWN_FLATTEN_HINT,
-                    )
-                else:
-                    logger.critical(
-                        "[shutdown] NO protective stop at the venue; close still "
-                        "not filled after %.1f s: remaining_quantity=%.6f (%.3f); %s",
-                        (now_ms - float(started)) / 1000.0, qty, qty,
-                        LIVE_SHUTDOWN_FLATTEN_HINT,
-                    )
+                logger.critical(
+                    "[shutdown] %s; close still not filled after %.1f s: "
+                    "remaining_quantity=%.6f (%.3f); %s",
+                    YAMLSignalStrategy._shutdown_stop_words(self),
+                    (now_ms - float(started)) / 1000.0, qty, qty,
+                    LIVE_SHUTDOWN_FLATTEN_HINT,
+                )
             self.__dict__["_shutdown_retry_done"] = True
             self._cancel_live_shutdown_close_retry_timer()
             task = self.__dict__.get("_shutdown_real_task")
@@ -14051,6 +14183,8 @@ class YAMLSignalStrategy(Strategy):
             return False
         if not getattr(getattr(self, "_config", None), "live_mode", False):
             return False
+        if YAMLSignalStrategy._shutdown_own_orders_left(self):
+            return True
         if self.__dict__.get("_shutdown_unanswered_entry", False):
             return not self.__dict__.get("_shutdown_unanswered_done", False)
         if getattr(self, "_current_position", None) is not None:

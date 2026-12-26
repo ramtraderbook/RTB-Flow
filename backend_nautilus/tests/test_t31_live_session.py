@@ -630,10 +630,17 @@ def test_entry_answered_1007_and_never_placed_ends_rejected(
     else:
         s._bridge._adapter.set("ohlcv_close", 50_000.0)
         s._evaluate(float(B + v.t))
-    run_with_watch(s, v, watcher, v.t, 6_000, 50_000.0, dt=50)
+    # Inside the recvWindow the venue can still accept the submit.
+    reconciler = s._live_mass_status_reconciler
+    run_with_watch(s, v, watcher, v.t, 4_500, 50_000.0, dt=50)
+    assert [o.status.name for o in v.cache.orders()] == ["SUBMITTED"]
+    assert len(reconciler.status()["unanswered_entries"]) == 1
+    assert reconciler.entry_hold_reason() == "entry_outcome_unresolved"
+    run_with_watch(s, v, watcher, v.t, 20_000, 50_000.0, dt=50)
     assert v.pos == 0 and v.req["entry"] == 1
-    assert [o.status.name for o in v.cache.orders()] == ["REJECTED"]
-    assert s._live_mass_status_reconciler.status()["unanswered_entries"] == []
+    # CANCELED, not REJECTED: a fill proved later can still be applied.
+    assert [o.status.name for o in v.cache.orders()] == ["CANCELED"]
+    assert reconciler.status()["unanswered_entries"] == []
     assert s._current_position is None and not s.native_trade_history
 
 
