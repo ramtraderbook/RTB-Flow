@@ -91,9 +91,13 @@ def _sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, str, int]:
 
 
 def _is_venue_trade_id(trade: Mapping[str, Any]) -> bool:
-    """Binance venue trade ids are numeric; generated/synthetic ids are not."""
+    """Real venue trade ids: Binance numeric, Sandbox T- and native- fills."""
     text = str(trade.get("trade_id") or "").strip()
-    return bool(text) and text.isdigit()
+    if not text:
+        return False
+    if text.isdigit():
+        return True
+    return text.startswith("T-")
 
 
 def _execution_identities(trade: Mapping[str, Any]) -> set[tuple[str, str]]:
@@ -107,36 +111,240 @@ def _execution_identities(trade: Mapping[str, Any]) -> set[tuple[str, str]]:
     return out
 
 
-def _drop_generated_duplicates(ordered: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop a generated fill id when a real venue trade is the same execution.
+def _proof_map(
+    ordered: list[dict[str, Any]],
+    order_filled_qty: Mapping[Any, Any] | None,
+) -> dict[str, float]:
+    """Known filled quantity per order identity, capped by a known order size."""
+    proof: dict[str, float] = {}
+    sizes: dict[str, float] = {}
 
-    A lost report can be booked first from a lookup with a generated trade id
-    (UUID) and later from the venue trade id (numeric).  Matching by order/cid,
-    side, quantity and price keeps the venue record only.
-    """
-    real_keys: set[tuple[tuple[str, str], str, float, float]] = set()
+    def _put(mapping: dict[str, float], key: Any, value: Any) -> None:
+        qty = _f(value)
+        if qty <= 0.0:
+            return
+        text = str(key or "")
+        if text:
+            mapping[text] = max(mapping.get(text, 0.0), qty)
+
+    if order_filled_qty:
+        for key, value in order_filled_qty.items():
+            if isinstance(key, tuple) and len(key) >= 2:
+                _put(proof, key[1], value)
+            else:
+                _put(proof, key, value)
     for trade in ordered:
-        if not _is_venue_trade_id(trade):
-            continue
-        side = str(trade.get("side") or "")
-        qty = round(_f(trade.get("qty")), 9)
-        price = round(_f(trade.get("price")), 9)
-        for token in _execution_identities(trade):
-            real_keys.add((token, side, qty, price))
-    if not real_keys:
-        return ordered
-    out: list[dict[str, Any]] = []
-    for trade in ordered:
-        if not _is_venue_trade_id(trade):
-            side = str(trade.get("side") or "")
-            qty = round(_f(trade.get("qty")), 9)
-            price = round(_f(trade.get("price")), 9)
-            if any(
-                (token, side, qty, price) in real_keys
-                for token in _execution_identities(trade)
-            ):
+        size = None
+        for field in ("order_qty", "order_size", "order_quantity"):
+            value = trade.get(field)
+            if value is not None:
+                size = _f(value) if size is None else max(size, _f(value))
+        for field in (
+            "order_filled_qty", "filled_qty", "filled_quantity", "order_filled",
+        ):
+            value = trade.get(field)
+            if value is None:
                 continue
-        out.append(trade)
+            for token in _execution_identities(trade):
+                _put(proof, token[1], value)
+                if size is not None and size > 0.0:
+                    _put(sizes, token[1], size)
+    for key, size in sizes.items():
+        if key in proof and proof[key] > size:
+            proof[key] = size
+    return proof
+
+
+def _invented_residual(
+    ordered: list[dict[str, Any]],
+    real_indices: list[int],
+    gen_indices: list[int],
+    needed: float,
+    filled: float,
+) -> dict[str, Any]:
+    """One invented residual for the quantity neither real nor reported trades cover.
+
+    Price is derived from the invented report(s) after the real trades replace
+    their own quantity; if that cannot determine it, it is marked unknown.
+    """
+    real_qty = math.fsum(_f(ordered[i].get("qty")) for i in real_indices)
+    real_notional = math.fsum(
+        _f(ordered[i].get("qty")) * _f(ordered[i].get("price"))
+        for i in real_indices
+    )
+    gen_qty = math.fsum(_f(ordered[i].get("qty")) for i in gen_indices)
+    gen_notional = math.fsum(
+        _f(ordered[i].get("qty")) * _f(ordered[i].get("price"))
+        for i in gen_indices
+    )
+    rep_index = None
+    aggregates = [
+        i for i in gen_indices
+        if abs(_f(ordered[i].get("qty")) - filled) <= max(1e-7, abs(filled) * 1e-7)
+    ]
+    if aggregates:
+        rep_index = aggregates[0]
+    elif gen_indices:
+        rep_index = gen_indices[0]
+
+    price_known = True
+    residual_notional: float | None = None
+    if rep_index is not None and rep_index in aggregates:
+        ni = _f(ordered[rep_index].get("qty")) * _f(ordered[rep_index].get("price"))
+        rn = ni - real_notional
+        if rn > _EPS and math.isfinite(rn):
+            residual_notional = rn
+        else:
+            price_known = False
+    elif gen_qty > _EPS:
+        if needed <= gen_qty + _EPS:
+            if abs(needed - gen_qty) <= max(_EPS, 1e-9 * max(1.0, gen_qty)):
+                residual_notional = gen_notional
+            else:
+                remove_qty = gen_qty - needed
+                removed = (
+                    real_notional * min(1.0, remove_qty / real_qty)
+                    if real_qty > _EPS else 0.0
+                )
+                rn = gen_notional - removed
+                if rn > _EPS and math.isfinite(rn):
+                    residual_notional = rn
+                else:
+                    price_known = False
+        else:
+            price_known = False
+            residual_notional = gen_notional * (needed / gen_qty)
+    else:
+        price_known = False
+
+    fallback = gen_notional / gen_qty if gen_qty > _EPS else (
+        real_notional / real_qty if real_qty > _EPS else 0.0
+    )
+    if residual_notional is not None and residual_notional > _EPS:
+        price = residual_notional / needed
+        if not math.isfinite(price) or price <= 0.0:
+            price = fallback
+            price_known = False
+    else:
+        price = fallback
+        price_known = False
+
+    if rep_index is not None:
+        base = dict(ordered[rep_index])
+        base_own = bool(ordered[rep_index].get("own"))
+        ts = int(_f(ordered[rep_index].get("ts")))
+    elif real_indices:
+        base = dict(ordered[real_indices[-1]])
+        base_own = bool(ordered[real_indices[-1]].get("own"))
+        ts = max(int(_f(ordered[i].get("ts"))) for i in real_indices)
+    else:
+        base = {}
+        base_own = True
+        ts = 0
+    base["qty"] = needed
+    base["price"] = price if math.isfinite(price) and price > 0.0 else 0.0
+    base["commission"] = 0.0
+    base["commission_currency"] = None
+    base["synthetic"] = True
+    base["commission_imputed"] = True
+    base["invented_residual"] = True
+    base["residual_price_known"] = bool(price_known and base["price"] > 0.0)
+    base["own"] = base_own
+    base["ts"] = ts
+    base["seq"] = 0
+    if rep_index is None:
+        cid = str(base.get("cid") or "")
+        oid = str(base.get("order_id") or "")
+        base["trade_id"] = f"residual-{cid or oid}-{base.get('side', '')}"
+    return base
+
+
+def _drop_generated_duplicates(
+    ordered: list[dict[str, Any]],
+    order_filled_qty: Mapping[Any, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Book each own order/side at the greater of real and order proof.
+
+    Real numeric venue trades stay as individual fills. Invented reports are
+    reduced to one residual of the quantity the order proof still requires,
+    with its price and an imputed fee; without order proof, invented reports
+    stay as reported unless a real surplus proves them aliases.
+    """
+    proof = _proof_map(ordered, order_filled_qty)
+    parent = list(range(len(ordered)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    token_owner: dict[tuple[str, str], int] = {}
+    for index, trade in enumerate(ordered):
+        for token in _execution_identities(trade):
+            if token in token_owner:
+                union(index, token_owner[token])
+            else:
+                token_owner[token] = index
+
+    groups: dict[tuple[int, str], list[int]] = {}
+    for index, trade in enumerate(ordered):
+        side = str(trade.get("side") or "")
+        groups.setdefault((find(index), side), []).append(index)
+
+    drops: set[int] = set()
+    replacements: dict[int, dict[str, Any]] = {}
+    inserts_after: dict[int, list[dict[str, Any]]] = {}
+    for indices in groups.values():
+        real_indices = [i for i in indices if _is_venue_trade_id(ordered[i])]
+        gen_indices = [i for i in indices if not _is_venue_trade_id(ordered[i])]
+        is_own = any(bool(ordered[i].get("own")) for i in indices)
+        filled = None
+        if is_own:
+            values = []
+            for index in indices:
+                for token in _execution_identities(ordered[index]):
+                    value = proof.get(token[1])
+                    if value is not None and value > 0.0:
+                        values.append(value)
+            filled = max(values) if values else None
+        if filled is None:
+            # No order proof: reported real and invented fills are all kept;
+            # only the caller's known identity (trade id) can deduplicate them.
+            continue
+        real_qty = math.fsum(_f(ordered[i].get("qty")) for i in real_indices)
+        booked = max(real_qty, filled)
+        needed = booked - real_qty
+        if needed <= _EPS:
+            drops.update(gen_indices)
+            continue
+        residual = _invented_residual(
+            ordered, real_indices, gen_indices, needed, filled,
+        )
+        if gen_indices:
+            pos = min(gen_indices)
+            drops.update(gen_indices)
+            drops.discard(pos)
+            replacements[pos] = residual
+        elif real_indices:
+            pos = max(real_indices)
+            inserts_after.setdefault(pos, []).append(residual)
+        else:
+            inserts_after.setdefault(-1, []).append(residual)
+
+    out: list[dict[str, Any]] = []
+    for index, trade in enumerate(ordered):
+        if index in drops:
+            continue
+        out.append(replacements.get(index, trade))
+        out.extend(inserts_after.get(index, ()))
+    out.extend(inserts_after.get(-1, ()))
+    out.sort(key=lambda t: _sort_key((0, t))[:3])
     return out
 
 
@@ -145,14 +353,16 @@ def merge_venue_trades(
     foreign_fills: Iterable[Mapping[str, Any]] = (),
     *,
     account_currency: str = "USDT",
+    order_filled_qty: Mapping[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """One list of venue trades, each booked once by trade id (own first).
 
     A duplicate trade seen from the REST read replaces a synthetic repair fill
     or a fill without a commission currency; the richer record wins. A record
     whose commission is in the account currency wins over another currency.
-    A generated trade id of the same order execution is dropped beside its real
-    numeric venue trade id.
+    Generated trade ids collapse into real numeric venue ids one for one per
+    order/side/quantity/price without going below the order's proven filled
+    quantity; an unproven invented slice is kept until real ids explain it.
     """
     account = str(account_currency or "USDT").upper()
     merged: dict[str, dict[str, Any]] = {}
@@ -200,7 +410,7 @@ def merge_venue_trades(
             ordered.append(trade)
     sorted_items = [_sort_key(item) for item in enumerate(ordered)]
     ordered = [trade for _, trade in sorted(zip(sorted_items, ordered), key=lambda x: x[0])]
-    return _drop_generated_duplicates(ordered)
+    return _drop_generated_duplicates(ordered, order_filled_qty)
 
 
 def _fee_rate_of(trades: Iterable[Mapping[str, Any]]) -> float:
@@ -385,6 +595,7 @@ def build_ledger(
     base_currency: str | None = None,
     venue_net: float | None = None,
     booked_results: Mapping[Any, float] | None = None,
+    order_filled_qty: Mapping[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the episodes from flat to flat of the known venue trades."""
     if trades is not None:
@@ -397,17 +608,32 @@ def build_ledger(
     else:
         trades = merge_venue_trades(
             own_fills, foreign_fills, account_currency=account_currency,
+            order_filled_qty=order_filled_qty,
         )
+    observed_rate = _fee_rate_of(trades)
+    effective_rate = max(
+        float(fee_rate) if fee_rate and fee_rate > 0.0 else 0.0,
+        observed_rate,
+    )
     for trade in trades:
         commission, reason = commission_in_account(
             trade,
             account_currency=account_currency,
             conversion_prices=conversion_prices,
-            fee_rate=fee_rate,
+            fee_rate=effective_rate,
             base_currency=base_currency,
         )
         if trade.get("commission_imputed") and reason is None:
             reason = "commission_imputed"
+        if trade.get("invented_residual"):
+            extra = []
+            if trade.get("residual_price_known") is False:
+                extra.append("residual_price_unknown")
+            if effective_rate <= 0.0:
+                extra.append("residual_fee_unknown")
+            if extra:
+                suffix = "; ".join(extra)
+                reason = f"{reason}; {suffix}" if reason else suffix
         trade["commission_account"] = commission
         trade["commission_reason"] = reason
 
@@ -532,6 +758,22 @@ def build_ledger(
     incomplete_reasons = [ep["reason"] for ep in closed_adopted if ep.get("incomplete")]
     if open_episode is not None and open_episode.get("incomplete"):
         incomplete_reasons.append(open_episode["reason"])
+    proof = _proof_map(trades, order_filled_qty)
+    if proof and any(t.get("own") for t in trades):
+        booked_by_token: dict[str, float] = {}
+        for trade in trades:
+            if not trade.get("own"):
+                continue
+            qty = _f(trade.get("qty"))
+            for token in _execution_identities(trade):
+                booked_by_token[token[1]] = (
+                    booked_by_token.get(token[1], 0.0) + qty
+                )
+        if any(
+            booked_by_token.get(key, 0.0) + _EPS < value
+            for key, value in proof.items()
+        ):
+            incomplete_reasons.append("order_filled_qty_missing")
     incomplete_reason = "; ".join(dict.fromkeys(r for r in incomplete_reasons if r)) or None
     foreign_open = None
     open_source = open_troubled if open_troubled is not None else (

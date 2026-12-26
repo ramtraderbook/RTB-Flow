@@ -1011,9 +1011,12 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
 - **One booking per venue fill, whatever its id.** A fill whose stream reports
   were lost can be booked first from an order lookup with a generated trade id
   (UUID) and later from the venue trade id (numeric) in the user-trades journal.
-  `merge_venue_trades` drops the generated record when the same order/cid, side,
-  quantity and price already has a real numeric venue trade, so the episode is
-  not split and no synthetic repair fill is kept to close a phantom episode.
+  `merge_venue_trades` replaces generated records by real numeric venue trades
+  only one for one, matched by count within the same order/cid, side, quantity
+  and price, and never drops below the filled quantity proven by the order (or
+  supplied as proof). Distinct equal slices survive; an unproven lookup slice
+  stays with its present fee/imputation marking until real ids arrive; when the
+  real slice ids cover the proven fill they replace the invented ones.
 - **Journal slices recover their own identity.** A journal slice read before its
   venue order id was mapped to the session (`own=False`) is attributed to the
   bot when its order id matches an already booked own fill. It is not treated as
@@ -1028,6 +1031,18 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   that other episode; it is not stolen by entry id. At close, row
   `entry_quantity`/`exit_fill_quantity` totals are aligned to the episode's
   venue quantities, and the `intervened` mark follows the final episode.
+- **Gate reads the reconciled close value.** In live intrabar sessions the
+  episode rows are reconciled before `_record_native_equity_snapshot` and
+  before `_maybe_trip_gate_on_daily_loss`, so a sticky daily-loss trip uses the
+  corrected close value, not the first Nautilus value. An incomplete episode
+  counts for the daily loss and equity with its worst known value. When a later
+  correction arrives (venue trades read after the close or an incomplete result
+  becomes complete), equity is recorded with the new value and the gate is
+  checked again; a trip is never cleared. In the merged real-operation branch
+  the close snapshot still emits the single corrected delta through
+  `_record_gate_realized_result`; later corrections forward only their equity
+  difference once with the exchange timestamp of the closed row, so the
+  persistent ledger neither loses the correction nor counts it twice.
 
 ## T27 — one provisional stop from doubt to proof (S6, S24)
 
@@ -1067,3 +1082,26 @@ once known it is booked once.
 Disposable/replacement retries keep at least one cover, a late stop accepted
 after resolution is cancelled, and a hand/flat resolution discards the
 provisional stop's cache fill so it never becomes a counted episode row.
+
+## T29 — one rule for the episode ledger and its projected rows (S20, S24)
+
+Per own order and side, the booked quantity is the greater of what the real
+venue trades prove and what the order itself proves (its filled quantity,
+never more than its size); real trades replace invented ones up to their own
+quantity, and the rest stays as one invented residual with its price and an
+imputed fee; an episode is complete only if every quantity in it comes from
+real trades, or if no invented residual remains and the net and the filled
+quantity of every own order agree. An aggregate, a split, equal slices and a
+repeated report are then the same case. A residual's price is derived from the
+invented report after the real trades (the aggregate notional minus the real
+notional, or the invented pool's notional); its fee is imputed at the greater
+of the instrument rate and the real fee rate observed in the trades. When the
+price or the fee cannot be determined the incomplete reason names
+`residual_price_unknown` or `residual_fee_unknown`, so the daily loss never
+silently reads an optimistic value. The rows of a live intrabar session are a
+projection of the closed episodes, one row per episode and exit order, rebuilt
+from the ledger on every reconciliation instead of patched by matching ids;
+the sum of the row PnLs therefore equals the ledger by construction, including
+the worst known value of an incomplete episode. Ledger and row corrections are
+compared exactly (no 1e-3/1e-4 dead zone) before equity and the daily-loss gate
+read them, and a gate that tripped stays tripped.
