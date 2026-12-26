@@ -123,6 +123,7 @@ import math
 from collections import Counter
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from nautilus_trader.core.uuid import UUID4
@@ -2581,6 +2582,122 @@ class PeriodicMassStatusReconciler:
         state = getattr(owner, "_prov_state", None)
         return state if isinstance(state, dict) else None
 
+    def _note_owner_venue_net(self, now_ms: float, venue_net: float) -> None:
+        owner = self._provisional_owner()
+        note = getattr(owner, "note_venue_net", None)
+        if not callable(note):
+            return
+        try:
+            note(float(venue_net), now_ms)
+        except Exception as exc:
+            logger.debug("[live] note_venue_net failed: %s", exc)
+
+    @staticmethod
+    def _snapshot_has_protective_order(snapshot: dict[str, Any]) -> bool:
+        if snapshot.get("open_algo"):
+            return True
+        for report in snapshot.get("open_orders") or []:
+            if bool(getattr(report, "reduceOnly", False)):
+                return True
+        return False
+
+    def _cache_has_booked_fills(self) -> bool:
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return False
+        try:
+            orders = cache.orders(instrument_id=self._instrument_id) or []
+        except Exception:
+            return False
+        for order in orders:
+            if order is None:
+                continue
+            if _quantity_float(getattr(order, "filled_qty", 0.0)) > 1e-12:
+                return True
+        return False
+
+    def _booked_net_since(self, anchor: dict[str, Any]) -> Optional[float]:
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return None
+        try:
+            orders = cache.orders(instrument_id=self._instrument_id) or []
+        except Exception:
+            return None
+        anchor_filled = anchor.get("filled") or {}
+        total = 0.0
+        for order in orders:
+            if order is None:
+                continue
+            cid = _cid_text(getattr(order, "client_order_id", None))
+            if not cid:
+                continue
+            side = getattr(order, "side", None)
+            side_name = str(getattr(side, "name", side) or "").upper()
+            sign = 1.0 if side_name == "BUY" else (-1.0 if side_name == "SELL" else 0.0)
+            if sign == 0.0:
+                continue
+            current = _quantity_float(getattr(order, "filled_qty", 0.0))
+            base = _quantity_float(anchor_filled.get(cid, 0.0))
+            if current > base + 1e-12:
+                total += sign * (current - base)
+        return round(total, 9)
+
+    async def _position_answer_evidence(
+        self, now_ms: float, context: dict[str, Any], venue_answer: float,
+    ) -> tuple[Optional[bool], Optional[float]]:
+        """Whether the venue trades corroborate one position answer.
+
+        Returns (True, venue_answer) when an anchor proves the answer,
+        (False, expected_net) when the trades contradict it and derive the
+        expected venue net, or (None, None) when the trades cannot be checked.
+        """
+        cache_net = context.get("cache_net")
+        if cache_net is None:
+            return None, None
+        cash = float(cache_net)
+        anchor = self._anchor
+        if isinstance(anchor, dict):
+            booked_delta = self._booked_net_since(anchor)
+            if booked_delta is not None:
+                try:
+                    anchor_net = float(anchor.get("net", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    anchor_net = cash
+                if abs((anchor_net + booked_delta) - cash) > 1e-9:
+                    return None, None
+        seq = self._activity_seq
+        prev_suppress = self._suppress_trade_recording
+        self._suppress_trade_recording = True
+        try:
+            trades = await self._fetch_proof_trades(now_ms)
+        finally:
+            self._suppress_trade_recording = prev_suppress
+        if not trades or self._activity_seq != seq:
+            return None, None
+        latest = self._cache_net()
+        if latest is None or abs(latest - cash) > 1e-9:
+            return None, None
+        maps = self._order_maps()
+        if maps is None:
+            return None, None
+        remaining = round(float(venue_answer) - cash, 9)
+        if self._prove_unknown_trades(
+            remaining, trades, maps["filled_by_cid"], maps["vid_to_cid"],
+            maps.get("synthetic_repair_net", 0.0),
+        ):
+            return True, float(venue_answer)
+        anchors = self._proof_anchors()
+        expected = None
+        for proof_anchor in anchors:
+            unbooked = self._unbooked_from_trades(
+                proof_anchor, trades, maps["filled_by_cid"],
+                maps["vid_to_cid"], maps.get("synthetic_repair_net", 0.0),
+            )
+            expected = round(cash + unbooked, 9)
+            break
+        return False, expected
+
     def _prov_sync_venue(
         self, now_ms: float, venue_net: float, *,
         entry_cid: Optional[str] = None,
@@ -2714,6 +2831,7 @@ class PeriodicMassStatusReconciler:
 
     async def _handle_ambiguity_no_difference(
         self, now_ms: float, snapshot: dict[str, Any], context: dict[str, Any],
+        *, flat_answer_ok: bool = True,
     ) -> str:
         """Resolve or keep an ambiguous episode when venue and cache agree."""
         if self._identity_confirmed_by_own_fill():
@@ -2723,6 +2841,9 @@ class PeriodicMassStatusReconciler:
         venue_net = float(context.get("venue_net") or 0.0)
         cache_net = float(context.get("cache_net") or 0.0)
         if abs(venue_net) <= 1e-9:
+            if not flat_answer_ok:
+                self._note_identity_wait(now_ms)
+                return "waiting"
             self._prov_sync_venue(now_ms, 0.0)
             if self._ambiguous_entry_resolved_without_fills() or (
                 self._all_own_orders_resolved()
@@ -3117,6 +3238,7 @@ class PeriodicMassStatusReconciler:
         retry_soon = False
         retry_fast = False
         retry_floor_ms: Optional[float] = None
+        retry_override_ms: Optional[float] = None
         read_started = False
         try:
             if self._lock.locked():
@@ -3146,6 +3268,77 @@ class PeriodicMassStatusReconciler:
                 self._counted_reads += 1
                 self._last_read_ts_ms = now_ms
                 context = self._compare_snapshot(snapshot, now_ms)
+                flat_answer_ok = True
+                positions = snapshot.get("positions") or []
+                if any(
+                    getattr(row, "positionAmt", None) is not None
+                    for row in positions
+                ):
+                    venue_net = float(context.get("venue_net") or 0.0)
+                    cache_net = context.get("cache_net")
+                    differs = (
+                        cache_net is not None
+                        and abs(venue_net - float(cache_net)) > 1e-9
+                    )
+                    live_own_entry = any(
+                        not bool(getattr(report, "reduceOnly", False))
+                        for report in snapshot.get("open_orders") or []
+                    )
+                    trust_flat_direct = (
+                        abs(venue_net) <= 1e-9
+                        and cache_net is not None
+                        and abs(float(cache_net)) <= 1e-9
+                        and not live_own_entry
+                        and not self._cache_has_booked_fills()
+                    )
+                    needs_evidence = (
+                        not trust_flat_direct
+                        and (
+                            abs(venue_net) <= 1e-9
+                            or differs
+                            or self._ownership_identity_unconfirmed
+                        )
+                    )
+                    corroborated: Optional[bool] = (
+                        True if trust_flat_direct else None
+                    )
+                    if needs_evidence:
+                        corroborated, expected_net = await self._position_answer_evidence(
+                            now_ms, context, venue_net,
+                        )
+                        if corroborated is False:
+                            if expected_net is not None:
+                                venue_net = float(expected_net)
+                                snapshot["positions"] = [
+                                    SimpleNamespace(
+                                        positionAmt="%.3f" % venue_net,
+                                    ),
+                                ]
+                                context = self._compare_snapshot(snapshot, now_ms)
+                                cache_net = context.get("cache_net")
+                                corroborated = True
+                            else:
+                                self._discarded_reads += 1
+                                self._discarded_reasons["stale_position"] += 1
+                                self._last_discarded_reason = "stale_position"
+                                result = "stale"
+                                retry_soon = True
+                                last_fast = getattr(self, "_stale_fast_retry_ms", None)
+                                fast = last_fast is None or now_ms - last_fast > 1000.0
+                                if fast:
+                                    self._stale_fast_retry_ms = now_ms
+                                retry_override_ms = now_ms + (50.0 if fast else 1000.0)
+                                logger.debug(
+                                    "[live] periodic mass status read discarded (stale_position)"
+                                )
+                                return
+                    if abs(venue_net) > 1e-9:
+                        flat_answer_ok = True
+                        self._note_owner_venue_net(now_ms, venue_net)
+                    else:
+                        flat_answer_ok = corroborated is True
+                        if flat_answer_ok:
+                            self._note_owner_venue_net(now_ms, 0.0)
                 if context["anchor_eligible"]:
                     self._capture_anchor(now_ms, snapshot)
                 if not context["difference"]:
@@ -3214,6 +3407,7 @@ class PeriodicMassStatusReconciler:
                     if self._ownership_identity_unconfirmed:
                         outcome = await self._handle_ambiguity_no_difference(
                             now_ms, snapshot, context,
+                            flat_answer_ok=flat_answer_ok,
                         )
                         if outcome == "waiting":
                             self._pending_difference = None
@@ -3353,6 +3547,8 @@ class PeriodicMassStatusReconciler:
                 )
                 if retry_floor_ms is not None:
                     next_due = max(next_due, retry_floor_ms)
+                if retry_override_ms is not None:
+                    next_due = retry_override_ms
                 self._next_due_ms = next_due
 
     # ── repair detection signature ────────────────────────────────────────

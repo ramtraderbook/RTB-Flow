@@ -266,6 +266,9 @@ class IntrabarProtection:
         # venue position is still being verified (attempted own entry).
         self.provisional_stop: Optional[dict[str, Any]] = None
         self._prov_state: Optional[dict[str, Any]] = None
+        # T28/S24: a counted venue read proved the venue flat; no stop may be
+        # placed (or re-armed) until a new fill or a non-flat read arrives.
+        self._venue_flat_confirmed = False
         self.deferred_target_totals: dict[str, float] = {}
         self.deferred_target_creation = False
         self.target_retry_at_ms: Optional[float] = None
@@ -2213,6 +2216,8 @@ class IntrabarProtection:
         trade = getattr(self.s, "_native_open_trade", None)
         if trade is not None and trade is self.corrective_row:
             return None
+        if self._venue_flat_confirmed:
+            return None
         from nautilus_trader.model.enums import OrderSide
 
         side_name = _side(side)
@@ -2612,6 +2617,8 @@ class IntrabarProtection:
         if trade is self.corrective_row:
             # Corrective stop/close owns a late-slice row (S18/S20).
             return
+        if self._venue_flat_confirmed:
+            return
         state = self.classification()
         open_qty = state["open_qty"]
         if open_qty <= 1e-12:
@@ -2876,6 +2883,7 @@ class IntrabarProtection:
     ) -> None:
         if not self._live():
             return
+        self._venue_flat_confirmed = False
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
         if pos is None or trade is None:
@@ -4056,11 +4064,39 @@ class IntrabarProtection:
         cid = _cid(getattr(order, "client_order_id", None))
         return self._cancel_order_cid(cid, is_stop=False, order=order)
 
+    def note_venue_net(self, net: Any, now_ms: Optional[float] = None) -> None:
+        """A counted venue read proved the venue net; flat cancels its stops."""
+        if not self._live():
+            return
+        try:
+            value = float(net)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(value):
+            return
+        if abs(value) > 1e-9:
+            self._venue_flat_confirmed = False
+            return
+        self._venue_flat_confirmed = True
+        now = self._now_ms(now_ms)
+        prov = self._prov_state
+        if (
+            isinstance(prov, dict)
+            and not prov.get("fill_seen")
+            and not prov.get("cancelling")
+            and (prov.get("doubt") or prov.get("phase") != provisional.NONE)
+        ):
+            # The provisional table owns its cancel and must know the venue is
+            # flat so a cancel report cannot re-arm the stop.
+            self.cancel_provisional_stop(now, reason="flat")
+        self.cancel_brackets()
+
     def cancel_brackets(self, exclude_cid: Any = None) -> None:
         if not self._live():
             return
         exclude = _cid(exclude_cid) if exclude_cid is not None else None
         position_open = getattr(self.s, "_current_position", None) is not None
+        prov_cancel = self._prov_state
         ids = set(self.stop_ids)
         primary = _cid(getattr(self.s, "_bracket_sl_id", None))
         if primary:
@@ -4068,6 +4104,12 @@ class IntrabarProtection:
         for oid in sorted(ids):
             if oid == exclude:
                 continue
+            if (
+                isinstance(prov_cancel, dict)
+                and prov_cancel.get("cancelling")
+                and provisional.is_cid(prov_cancel, oid)
+            ):
+                continue  # the provisional table already owns this cancel
             order = self._order(oid)
             if order is None:
                 continue
@@ -5372,6 +5414,18 @@ class IntrabarProtection:
         self.note_order_event()
         if not self._live():
             return
+        # Nautilus itself closed the position: the venue is flat, so no stop
+        # may be re-armed and a provisional stop stops re-arming as well.
+        self._venue_flat_confirmed = True
+        now_flat = self._now_ms(None)
+        prov_flat = self._prov_state
+        if (
+            isinstance(prov_flat, dict)
+            and not prov_flat.get("fill_seen")
+            and not prov_flat.get("cancelling")
+            and (prov_flat.get("doubt") or prov_flat.get("phase") != provisional.NONE)
+        ):
+            self.cancel_provisional_stop(now_flat, reason="flat")
         self._capture_episode_stop()
         # Cancel any still-working protection/target/close order that is not
         # already canceling; once flat nothing may stay active.
@@ -5504,6 +5558,7 @@ class IntrabarProtection:
             and active_trade is not self.corrective_row
         ):
             return False  # normal slice of the current position episode
+        self._venue_flat_confirmed = False
         self._capture_episode_stop()
         now = self._event_ms(fill.get("ts_event"), self._now_ms(None))
         commission = _f(fill.get("commission"))
