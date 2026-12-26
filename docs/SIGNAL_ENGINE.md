@@ -826,6 +826,34 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   incomplete (mainnet/testnet still refuse to arm on a persisted position).
 
 
+## T24 — hand position at shutdown and lost manual add (S24, S6)
+
+- **Hand position at shutdown.** When the bot is flat and a position opened by
+  hand exists (known by its own id, with or without its report), shutdown
+  leaves the venue position and every one of its orders exactly as they are: no
+  close, stop, cancel or modification is sent by `on_stop`, `close_all_positions`,
+  the shutdown-close retry timer, the stale-position watchdog or the safety net.
+  One WARNING line names the side and quantity (`[shutdown] leaving position
+  opened by hand untouched: ...`). The saved state has `position: null` for the
+  bot and `foreign_position: {side, qty, source, operator_action}`; the next
+  start reads it, logs it and stays flat for the bot (it never adopts it). The
+  explicit operator flatten (`POST /api/nautilus/live/flatten` or the
+  `flatten.request` file) keeps today's behaviour: it calls
+  `close_all_positions`, which closes the venue position, including a hand one.
+- **Intervened episode at shutdown.** A position of the bot with a manual add,
+  partial close or reverse is the bot's episode (row `intervened`). On shutdown
+  the bot closes the whole venue quantity on its real side with a reduce-only
+  market order; before submitting it ensures a stop on the real side covers the
+  whole venue open quantity (replacing a smaller or wrong-side stop), keeps the
+  stop alive while the close is refused or unanswered, and books the result from
+  all venue trades of the episode (including a manual reverse).
+- **Lost manual add found by one read + confirmation.** When a position closes
+  without a strategy exit, or with trailing enabled, and no venue read has seen
+  the lost add, the session schedules one venue read at the exposure cadence
+  (`request_close_confirmation_read`, production exposure interval 5 s); the
+  second counted read confirms it (1 s retry), so the hidden remainder is
+  detected and closed in about 6 s instead of waiting for the 30 s idle read.
+
 ## T19 — time stop at the cadence of the strategy (S22)
 
 - `max_hold_seconds` for an `interval` strategy is evaluated at every evaluation

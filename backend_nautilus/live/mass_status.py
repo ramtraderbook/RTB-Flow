@@ -524,6 +524,20 @@ class PeriodicMassStatusReconciler:
         self._read_requested = True
         self._next_due_ms = self._last_now_ms
 
+    def request_close_confirmation_read(self) -> None:
+        """Schedule one venue read at the exposure cadence after a close.
+
+        A venue-initiated or trailing close can leave a lost manual add at the
+        venue that the session never saw.  The read and its confirmation run
+        at the exposure interval instead of the idle cadence (S24/T24).
+        """
+        now = self._exchange_now_ms()
+        if now <= 0.0:
+            return
+        due = now + self._exposure_interval_ms
+        if self._next_due_ms is None or due < self._next_due_ms - 1e-9:
+            self._next_due_ms = due
+
     # ── activity hooks ────────────────────────────────────────────────────
     def _exchange_now_ms(self) -> float:
         try:

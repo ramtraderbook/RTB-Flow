@@ -2138,10 +2138,12 @@ def _load_state(state_file: str, default_capital: float) -> dict:
                 "Loaded paper state: capital=%.2f strategy=%s position=%s",
                 capital, strategy, position,
             )
+            foreign = state.get("foreign_position")
             return {
                 "capital": capital, "position": position, "strategy": strategy,
                 "pending_exit": state.get("pending_exit"),
                 "result_incomplete_reason": state.get("result_incomplete_reason"),
+                **({"foreign_position": foreign} if isinstance(foreign, dict) and foreign else {}),
             }
         except Exception as exc:
             logging.getLogger(__name__).warning(
@@ -2184,11 +2186,13 @@ def _read_crash_recovery_state(state_file: str, snapshot_file: str, default_capi
                 "Loaded crash-recovery state from snapshot: capital=%.2f position=%s",
                 capital, position,
             )
+            foreign = snap.get("foreign_position")
             return {
                 "capital": capital, "position": position,
                 "strategy": snap.get("strategy", ""),
                 "pending_exit": snap.get("pending_exit"),
                 "result_incomplete_reason": snap.get("result_incomplete_reason"),
+                **({"foreign_position": foreign} if isinstance(foreign, dict) and foreign else {}),
             }
         except Exception as exc:
             log.warning(
@@ -2335,12 +2339,14 @@ def _read_crash_recovery_state_mainnet(
                     "recovery_status": "ambiguous",
                     "kill_switch_tripped": kill_switch_tripped,
                 }
+            _foreign = snap.get("foreign_position")
             return {
                 "capital": capital,
                 "position": position,
                 "strategy": snap.get("strategy", ""),
                 "recovery_status": "loaded",
                 "kill_switch_tripped": kill_switch_tripped,
+                **({"foreign_position": _foreign} if isinstance(_foreign, dict) and _foreign else {}),
             }
         # status == "offline" and position is None: fall through to the
         # state_file branch below, exactly like the paper reader does.
@@ -2375,11 +2381,13 @@ def _read_crash_recovery_state_mainnet(
                 "recovery_status": "ambiguous", "kill_switch_tripped": False,
             }
         capital = _finite_float_or_default(state.get("capital", default_capital), default_capital)
+        _foreign = state.get("foreign_position")
         return {
             "capital": capital,
             "position": state.get("position", None),
             "strategy": state.get("strategy", ""),
             "recovery_status": "loaded",
+            **({"foreign_position": _foreign} if isinstance(_foreign, dict) and _foreign else {}),
             # Propagate the sticky kill-switch signal already computed from
             # the offline snapshot's gate_status (round-2 forensic fix, F2)
             # — a graceful /stop after a trip must not lose the trip when
@@ -2450,6 +2458,16 @@ def _reconcile_paper_state(
     log = logging.getLogger(__name__)
     persisted_position = persisted_state.get("position")
     persisted_capital = persisted_state.get("capital")
+    persisted_foreign = persisted_state.get("foreign_position")
+    if isinstance(persisted_foreign, dict) and persisted_foreign:
+        log.warning(
+            "reconciliation: prior session left a position opened by hand "
+            "untouched (%s %.6f); the bot starts flat and does not adopt it.",
+            persisted_foreign.get("side"),
+            float(persisted_foreign.get("qty") or 0.0),
+        )
+    else:
+        persisted_foreign = None
     portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
     prior_incomplete = _prior_session_incomplete_reason(persisted_state)
     if prior_incomplete:
@@ -2503,7 +2521,14 @@ def _reconcile_paper_state(
         "portfolio": portfolio_state,
         **({"prior_result_incomplete_reason": prior_incomplete}
            if prior_incomplete else {}),
+        **({"prior_foreign_position": persisted_foreign}
+           if persisted_foreign else {}),
     }
+    if persisted_foreign:
+        try:
+            strategy.__dict__["_prior_session_foreign_position"] = dict(persisted_foreign)
+        except Exception:
+            pass
 
     # A+C invariant: for flat outcomes the strategy MUST be flat; for resume,
     # _current_position is set but _pending_native_exit must still be None.
@@ -3427,6 +3452,7 @@ def _save_state(
     state_file: str, strategy: str, capital: float, position: Any, *,
     result_incomplete_reason: Optional[str] = None,
     pending_exit: Optional[dict] = None,
+    foreign_position: Optional[dict] = None,
 ) -> None:
     """Persist paper state to disk (best-effort)."""
     # Phase 6: round and sanitize capital. round(math.nan, 4) is still NaN,
@@ -3438,8 +3464,10 @@ def _save_state(
         logging.getLogger(__name__).warning("Indicator engine provenance unavailable: %s", exc)
         provenance = None
     try:
+        extra = globals().get("_SHUTDOWN_SAVE_EXTRA")
+        if isinstance(extra, dict) and foreign_position is None:
+            foreign_position = extra.get("foreign_position")
         if result_incomplete_reason is None and pending_exit is None:
-            extra = globals().get("_SHUTDOWN_SAVE_EXTRA")
             if isinstance(extra, dict):
                 result_incomplete_reason = extra.get("result_incomplete_reason")
                 pending_exit = extra.get("pending_exit")
@@ -3451,6 +3479,7 @@ def _save_state(
             **({"result_incomplete_reason": str(result_incomplete_reason)}
                if result_incomplete_reason else {}),
             **({"pending_exit": pending_exit} if pending_exit else {}),
+            **({"foreign_position": foreign_position} if foreign_position else {}),
             "saved_at": datetime.now(timezone.utc).isoformat(),
         })
         _atomic_write_json(state_file, state)
@@ -5377,6 +5406,11 @@ class _StalePositionWatchdogThread(threading.Thread):
                 # depend on submission or confirmation of the entry cancel.
                 self._strategy.request_maker_flatten(cancel_entry=False)
             else:
+                guard = getattr(
+                    self._strategy, "_live_foreign_position_untouched", None,
+                )
+                if callable(guard) and guard():
+                    return
                 _flatten_strategy_position(self._strategy, instrument_id)
             # G1 (JD RONDA 2 re-audit): a successful SUBMISSION is NOT a
             # confirmed flat — the venue fill is async, and during the exact
@@ -7596,6 +7630,7 @@ def main() -> None:
             if (
                 pending_exit is not None
                 and getattr(strategy_inst, "_instrument_id", None) is not None
+                and not getattr(strategy_inst, "_live_foreign_position_untouched", lambda: False)()
             ):
                 log.warning(
                     "[shutdown] pending native exit still unconfirmed at "
@@ -7662,12 +7697,23 @@ def main() -> None:
             final_capital = initial_capital
             position_data = None
 
+        _shutdown_foreign = getattr(
+            strategy_inst, "_shutdown_foreign_position", None,
+        )
+        if _shutdown_foreign is None:
+            getter = getattr(strategy_inst, "_shutdown_leave_foreign_position", None)
+            if callable(getter):
+                try:
+                    _shutdown_foreign = getter()
+                except Exception:
+                    _shutdown_foreign = None
         globals()["_SHUTDOWN_SAVE_EXTRA"] = {
             "result_incomplete_reason": (
                 shutdown_incomplete_reason
                 or getattr(strategy_inst, "_native_result_incomplete_reason", None)
             ),
             "pending_exit": getattr(strategy_inst, "_pending_native_exit", None),
+            "foreign_position": _shutdown_foreign,
         }
         try:
             _save_state(_state_file, args.strategy, final_capital, position_data)

@@ -1528,7 +1528,8 @@ class YAMLSignalStrategy(Strategy):
             # The base stop cancelled every timer after on_stop armed it.
             self.__dict__["_shutdown_retry_armed"] = False
             self.__dict__["_shutdown_retry_scheduled"] = False
-            self._arm_live_shutdown_close_retry_timer()
+            if self.__dict__.get("_shutdown_foreign_position") is None:
+                self._arm_live_shutdown_close_retry_timer()
 
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
@@ -1549,6 +1550,7 @@ class YAMLSignalStrategy(Strategy):
             self._intrabar_stop_queued_trigger = None
             self._intrabar_stop_retry_reset()
         else:
+            self._shutdown_leave_foreign_position()
             if (
                 getattr(self, "_pending_native_entry", None) is not None
                 and getattr(self, "_native_open_trade", None) is None
@@ -1637,7 +1639,21 @@ class YAMLSignalStrategy(Strategy):
             _live_intrabar_stop = _live_intrabar_active(self)
             if _live_intrabar_stop:
                 self.__dict__["_shutdown_keep_stop"] = True
-            if self._pending_native_exit is not None and self._live_partial_bracket_stop():
+            if _live_intrabar_stop and self._shutdown_intervened_active():
+                try:
+                    now_ms = int(self.clock.timestamp_ns() // 1_000_000)
+                except Exception:
+                    now_ms = int(getattr(self, "_last_eval_ms", 0) or 0)
+                try:
+                    intended_price = self._get_current_price()
+                except Exception:
+                    intended_price = None
+                if not intended_price:
+                    intended_price = self._owner_last_price_fallback()
+                self._shutdown_intervened_close(
+                    now_ms, float(intended_price or 0.0),
+                )
+            elif self._pending_native_exit is not None and self._live_partial_bracket_stop():
                 pass  # live T7: a partial bracket leg is not a full close
             # A maker bracket_fill intent describes a resting leg, not a
             # submitted flatten. Cancel that leg before the unscored EOF close.
@@ -1688,7 +1704,11 @@ class YAMLSignalStrategy(Strategy):
                         type(exc).__name__,
                         exc,
                     )
-        if _live_intrabar_active(self) and getattr(self, "_instrument_id", None) is not None:
+        if (
+            _live_intrabar_active(self)
+            and getattr(self, "_instrument_id", None) is not None
+            and self.__dict__.get("_shutdown_foreign_position") is None
+        ):
             self._arm_live_shutdown_close_retry_timer()
         # ── Native END_OF_DATA synthetic close (NED-1, NED-2) ────────────────
         # Runs for the native lane (_sim is None) regardless of whether
@@ -2523,6 +2543,10 @@ class YAMLSignalStrategy(Strategy):
         now_ms = ts_ns // 1_000_000
         if now_ms <= 0:
             return
+        if YAMLSignalStrategy._shutdown_leave_foreign_position(self) is not None:
+            self.__dict__["_shutdown_retry_done"] = True
+            self._cancel_live_shutdown_close_retry_timer()
+            return
         started = self.__dict__.get("_shutdown_retry_started_ms")
         if started is None:
             started = now_ms
@@ -2623,7 +2647,12 @@ class YAMLSignalStrategy(Strategy):
                     }
                     self._pending_native_exit_reason = "end_of_data_force_close"
                 try:
-                    self.close_all_positions(self._instrument_id)
+                    if YAMLSignalStrategy._shutdown_intervened_active(self):
+                        YAMLSignalStrategy._shutdown_intervened_close(
+                            self, now_ms, price,
+                        )
+                    else:
+                        self.close_all_positions(self._instrument_id)
                 except Exception as exc:
                     logger.critical(
                         "[shutdown] close retry failed: %s: %s",
@@ -10825,6 +10854,16 @@ class YAMLSignalStrategy(Strategy):
                     closing_pid, _net,
                 )
                 return
+            if YAMLSignalStrategy._native_close_wants_confirmation_read(self):
+                reconciler = self.__dict__.get("_live_mass_status_reconciler")
+                requester = getattr(
+                    reconciler, "request_close_confirmation_read", None,
+                )
+                if callable(requester):
+                    try:
+                        requester()
+                    except Exception:
+                        pass
         self._native_ledger.record_position_event(position)
 
         # Liquidation-halt guard (D-008, position-id-scoped): this event is the
@@ -11550,7 +11589,19 @@ class YAMLSignalStrategy(Strategy):
                     else:
                         if abs(_net) > 1e-9:
                             _still_reverse = True
-                if _still_reverse:
+                _overfill_order = YAMLSignalStrategy._cached_order(self, client_order_id)
+                _overfill_tags = set(
+                    getattr(_overfill_order, "tags", None) or ()
+                ) if _overfill_order is not None else set()
+                # Only the overfill guard's own flatten halts entries; a rejected
+                # stale-fill reconciliation (tag reconcile_stale_fill) is benign on
+                # an already-flat venue.  A direct id without a cached order keeps
+                # the legacy fail-closed behaviour for lightweight harnesses.
+                _is_overfill_flatten = (
+                    _overfill_order is None
+                    or "RTB-LEG:flatten_overfill" in _overfill_tags
+                )
+                if _still_reverse and _is_overfill_flatten:
                     self._native_overfill_unrecovered = True
                 logger.critical(
                     "[native][bracket] compensating overfill-flatten %s (reason=%s) "
@@ -12122,6 +12173,163 @@ class YAMLSignalStrategy(Strategy):
     # NautilusTrader. We apply the DELTA each call so TP1 partial-close PnL
     # is not double-counted when the position subsequently closes (FIX 2).
     # ── Ledger close check against booked trades (T17, S6/S20) ─────────────
+    _SHUTDOWN_HAND_ACTION = (
+        "Close/flatten the position by hand at the venue (the bot does not "
+        "adopt, protect or count it); entries stay held while it exists."
+    )
+
+    def _live_foreign_position_untouched(self) -> bool:
+        """S24/T24: a hand position while the bot is flat, with its own id."""
+        if not _live_intrabar_active(self):
+            return False
+        if getattr(self, "_pending_native_entry", None) is not None:
+            return False
+        if getattr(self, "_pending_native_exit", None) is not None:
+            return False
+        if getattr(self, "_current_position", None) is not None:
+            return False
+        if getattr(self, "_native_open_trade", None) is not None:
+            return False
+        try:
+            state = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
+        except Exception:
+            return False
+        if not isinstance(state, dict):
+            return False
+        if state.get("intervened_active") or state.get("adopted_open"):
+            return False
+        foreign = state.get("foreign_open")
+        if not isinstance(foreign, dict):
+            return False
+        return bool(foreign.get("cids"))
+
+    def _shutdown_leave_foreign_position(self) -> Optional[dict]:
+        """Log once and remember the hand position left untouched at shutdown."""
+        if not self._live_foreign_position_untouched():
+            return None
+        state = YAMLSignalStrategy._sync_live_episode_state(self, force=True) or {}
+        foreign = state.get("foreign_open") or {}
+        side = str(foreign.get("side") or "")
+        qty = abs(self._native_float(foreign.get("qty")))
+        if qty <= 1e-12:
+            net = self._live_venue_net()
+            if net is not None and abs(net) > 1e-12:
+                side = "BUY" if net > 0 else "SELL"
+                qty = abs(net)
+        if side not in ("BUY", "SELL") or qty <= 1e-12:
+            return None
+        payload = {
+            "side": side,
+            "qty": qty,
+            "source": "hand_position",
+            "operator_action": YAMLSignalStrategy._SHUTDOWN_HAND_ACTION,
+        }
+        self.__dict__["_shutdown_foreign_position"] = payload
+        if not self.__dict__.get("_shutdown_foreign_logged", False):
+            self.__dict__["_shutdown_foreign_logged"] = True
+            logger.warning(
+                "[shutdown] leaving position opened by hand untouched: "
+                "%.6f %s (not adopted, not protected, not closed); %s",
+                qty, side, YAMLSignalStrategy._SHUTDOWN_HAND_ACTION,
+            )
+        return payload
+
+    def _shutdown_intervened_active(self) -> bool:
+        if not _live_intrabar_active(self):
+            return False
+        try:
+            state = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
+        except Exception:
+            return False
+        return bool(isinstance(state, dict) and state.get("intervened_active"))
+
+    def _shutdown_intervened_close(self, now_ms: float, price: float) -> bool:
+        """S24/T24: close the whole intervened venue position, stop alive."""
+        if not self._shutdown_intervened_active():
+            return False
+        net = self._live_venue_net()
+        if net is None or abs(net) <= 1e-9:
+            return False
+        owner = None
+        try:
+            owner = self._protection_owner()
+            owner.keep_stop_while_closing = True
+            ensure = getattr(owner, "ensure_venue_stop_cover", None)
+            if callable(ensure):
+                ensure(now_ms, price)
+        except Exception as exc:
+            logger.warning(
+                "[shutdown] could not ensure the whole stop for the "
+                "intervened position: %s: %s", type(exc).__name__, exc,
+            )
+        prior_pending = getattr(self, "_pending_native_exit", None)
+        prior_reason = getattr(self, "_pending_native_exit_reason", None)
+        pending = prior_pending if isinstance(prior_pending, dict) else None
+        if pending is not None:
+            cid = _order_cid_text(pending.get("exit_client_order_id"))
+            if cid:
+                order = None
+                try:
+                    order = self.cache.order(ClientOrderId(str(cid)))
+                except Exception:
+                    order = None
+                if order is not None and not getattr(order, "is_closed", False):
+                    return True
+        try:
+            if owner is not None and owner._has_live_market_close():
+                return True
+        except Exception:
+            pass
+        from nautilus_trader.model.enums import OrderSide
+        qty = self._safe_native_quantity(abs(float(net)))
+        if qty is None:
+            return False
+        side = OrderSide.SELL if net > 0 else OrderSide.BUY
+        self._pending_native_exit_reason = "end_of_data_force_close"
+        pending_full = {
+            "reason": "end_of_data_force_close",
+            "intended_price": price,
+            "exit_price": None,
+            "intended_time": now_ms,
+            "close_pct": 100.0,
+            "source": "on_stop",
+        }
+        self._pending_native_exit = pending_full
+        try:
+            order = self.order_factory.market(
+                instrument_id=self._instrument_id,
+                order_side=side,
+                quantity=qty,
+                reduce_only=True,
+                tags=["RTB-LEG:exit:end_of_data_force_close"],
+            )
+            cid = _order_cid_text(getattr(order, "client_order_id", None))
+            pending_full["exit_client_order_id"] = cid
+            self._record_fresh_order_role(order, "exit")
+            self._record_submitted_client_order_id(order)
+            if self.submit_order(order) is False:
+                raise RuntimeError("close dispatch refused")
+        except Exception as exc:
+            if self._pending_native_exit is pending_full:
+                self._pending_native_exit = prior_pending
+                self._pending_native_exit_reason = prior_reason
+            logger.critical(
+                "[shutdown] intervened close failed: %s: %s",
+                type(exc).__name__, exc,
+            )
+            return False
+        return True
+
+    def _native_close_wants_confirmation_read(self) -> bool:
+        """A close without a strategy exit (or with trailing) checks the venue."""
+        if getattr(self, "_pending_native_exit", None) is None:
+            return True
+        for strategy in (getattr(self, "_strategies", None) or {}).values():
+            cfg = getattr(strategy, "exit_config", None)
+            if getattr(cfg, "trailing_enabled", False):
+                return True
+        return False
+
     def _settle_belief_to_foreign_position(self, now_ms: Any = None) -> bool:
         """S24: the bot's episode ended and the venue keeps a foreign position.
 
@@ -13022,6 +13230,8 @@ class YAMLSignalStrategy(Strategy):
     def _shutdown_close_needs_booking(self) -> bool:
         if getattr(self, "_sim", None) is not None:
             return False
+        if _live_intrabar_active(self) and self._shutdown_leave_foreign_position() is not None:
+            return False
         if not getattr(getattr(self, "_config", None), "live_mode", False):
             return False
         if getattr(self, "_current_position", None) is not None:
@@ -13051,6 +13261,8 @@ class YAMLSignalStrategy(Strategy):
         exactly as a normal close would. Returns True when flat and every row is
         closed; False when the fills have not arrived yet.
         """
+        if _live_intrabar_active(self) and self._shutdown_leave_foreign_position() is not None:
+            return True
         if not self._shutdown_close_needs_booking():
             return True
         try:
@@ -13067,6 +13279,55 @@ class YAMLSignalStrategy(Strategy):
                     net = None
             if net is None or not math.isfinite(net) or abs(net) > 1e-9:
                 return False
+            if _live_intrabar_active(self):
+                try:
+                    ledger = YAMLSignalStrategy._sync_live_episode_state(
+                        self, force=True,
+                    )
+                    if (
+                        isinstance(ledger, dict)
+                        and ledger.get("episodes")
+                        and not ledger.get("incomplete_reason")
+                    ):
+                        latest_ts = max(
+                            (
+                                int(t.get("ts") or 0)
+                                for ep in ledger.get("episodes") or []
+                                for t in ep.get("trades") or []
+                            ),
+                            default=0,
+                        )
+                        YAMLSignalStrategy._reconcile_native_ledger_on_close(
+                            self, {"ts_event": latest_ts}, force=True,
+                        )
+                        rows = [
+                            r for r in getattr(self, "native_trade_history", []) or []
+                            if isinstance(r, dict)
+                        ]
+                        if rows and not any(
+                            str(r.get("status") or "OPEN") == "OPEN" for r in rows
+                        ) and not getattr(self, "_native_result_incomplete_reason", None):
+                            self._current_position = None
+                            self._native_open_trade = None
+                            self._native_ledger_trade_pending_close = None
+                            self._pending_native_exit = None
+                            self._pending_native_exit_reason = None
+                            self._pending_native_exit_dispatch_retry = None
+                            self._open_native_position_id = None
+                            self._native_exit_rejection_count = 0
+                            self._native_last_realized_pnl = 0.0
+                            if self.__dict__.get("_shutdown_keep_stop", False):
+                                try:
+                                    self._protection_owner().cancel_brackets()
+                                except Exception:
+                                    pass
+                            self._flush_live_snapshot_now()
+                            return True
+                except Exception as exc:
+                    logger.warning(
+                        "[shutdown] could not book shutdown close from episodes: %s: %s",
+                        type(exc).__name__, exc,
+                    )
             row = self._shutdown_open_row()
             if row is None:
                 # No open ledger row but tracked position/pending exit remains:

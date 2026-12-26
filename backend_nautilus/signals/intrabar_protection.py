@@ -2221,6 +2221,46 @@ class IntrabarProtection:
                 return item
         return pool[0]
 
+    def ensure_venue_stop_cover(
+        self, now_ms: Optional[float] = None, price: Optional[float] = None,
+    ) -> bool:
+        """S24/T24: a stop on the real side covering the whole venue position.
+
+        Used at shutdown of an intervened episode: the close is submitted after
+        this and the stop stays alive until it fills.  An existing accepted stop
+        that already covers the whole venue quantity is left untouched.
+        """
+        if not self._live():
+            return False
+        now = self._now_ms(now_ms)
+        if now <= 0:
+            return False
+        net = self._venue_net()
+        if net is None or abs(net) <= 1e-9:
+            return False
+        self._cancel_wrong_side_stops(now)
+        state = self.classification()
+        cover = state["executing_qty"] + sum(
+            item["leaves_qty"] for item in state["accepted_stops"]
+            if not item.get("pending_cancel")
+        )
+        if cover + 1e-9 >= abs(net):
+            return True
+        self.stop_retry_at_ms = None
+        self._ensure_stop_cover(
+            now, resize_to_open=True, resize_basis=abs(net),
+            ignore_passed=True, ignore_close=True,
+        )
+        state = self.classification()
+        total = state["executing_qty"] + sum(
+            item["leaves_qty"] for item in state["accepted_stops"]
+            if not item.get("pending_cancel")
+        ) + sum(
+            item["leaves_qty"] for item in state["pending_stops"]
+            if not item.get("pending_cancel")
+        )
+        return total + 1e-9 >= abs(net)
+
     def _ensure_stop_cover(
         self, now: float, *, resize_to_open: bool = False,
         order: Any = None, requested_total: Optional[float] = None,
