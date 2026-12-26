@@ -14673,6 +14673,26 @@ class YAMLSignalStrategy(Strategy):
                 type(exc).__name__, exc,
             )
 
+    def _is_ledger_rounding(self, old: float, new: float) -> bool:
+        """True when a money difference is explained by Nautilus rounding."""
+        # Money rounds each fill to 1e-8 and each float addition adds one ulp.
+        # A tick times a lot on BTCUSDT is 1e-5: 1000 fills of rounding.
+        fills = max(1, self.__dict__.get("_native_ledger_fill_count", 0))
+        return abs(new - old) <= fills * (1e-8 + math.ulp(max(abs(old), abs(new))))
+
+    def _log_equity_correction(self, old: float, target: float, *, force: bool) -> None:
+        if YAMLSignalStrategy._is_ledger_rounding(self, old, target):
+            logger.info(
+                "[native] equity rounding absorbed: %.8f -> %.8f (diff %+.3e)",
+                old, target, target - old,
+            )
+            return
+        _log_equity = logger.info if force else logger.critical
+        _log_equity(
+            "[native] equity %.8f does not follow the closed trades of the "
+            "session; corrected to %.8f", old, target,
+        )
+
     def _apply_incomplete_ledger_equity(
         self, position: dict, info: dict, *, force: bool = False,
     ) -> None:
@@ -14683,11 +14703,7 @@ class YAMLSignalStrategy(Strategy):
         old = self._native_current_equity
         if target == old:
             return
-        _log_equity = logger.info if force else logger.critical
-        _log_equity(
-            "[native] equity %.6f does not follow the closed trades of the "
-            "session; corrected to %.6f", old, target,
-        )
+        YAMLSignalStrategy._log_equity_correction(self, old, target, force=force)
         self._native_current_equity = target
         self._native_peak_equity = max(self._native_peak_equity, target)
         self._native_mtm_peak_equity = max(self._native_mtm_peak_equity, target)
@@ -14715,11 +14731,7 @@ class YAMLSignalStrategy(Strategy):
         if target == self._native_current_equity:
             return
         old = self._native_current_equity
-        _log_equity = logger.info if force else logger.critical
-        _log_equity(
-            "[native] equity %.6f does not follow the closed trades of the "
-            "session; corrected to %.6f", old, target,
-        )
+        YAMLSignalStrategy._log_equity_correction(self, old, target, force=force)
         self._native_current_equity = target
         self._native_peak_equity = max(self._native_peak_equity, target)
         self._native_mtm_peak_equity = max(self._native_mtm_peak_equity, target)
@@ -14760,6 +14772,9 @@ class YAMLSignalStrategy(Strategy):
             ):
                 return
             episodes = ledger.get("episodes") or []
+            self.__dict__["_native_ledger_fill_count"] = sum(
+                len(ep.get("trades") or ()) for ep in episodes
+            )
             if not rows and not episodes:
                 # An empty current journal cannot prove a prior incomplete
                 # result is now explained; keep the persisted mark (S24).
@@ -14818,11 +14833,18 @@ class YAMLSignalStrategy(Strategy):
                 logger.info(
                     "[native] result complete again: the venue trades explain it",
                 )
-            if not incomplete and abs(new_total - old_total) > 1e-9:
-                changes.append(
-                    f"row pnl {old_total:.6f} -> {new_total:.6f} "
+            if not incomplete and new_total != old_total:
+                change = (
+                    f"row pnl {old_total:.8f} -> {new_total:.8f} "
                     f"({len(old_rows)} -> {len(new_rows)} row(s))"
                 )
+                if YAMLSignalStrategy._is_ledger_rounding(self, old_total, new_total):
+                    logger.info(
+                        "[native] ledger rounding absorbed: %s (diff %+.3e)",
+                        change, new_total - old_total,
+                    )
+                else:
+                    changes.append(change)
             if changes:
                 _log_ledger = logger.info if force else logger.critical
                 _log_ledger(

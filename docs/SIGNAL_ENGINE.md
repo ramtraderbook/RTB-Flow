@@ -773,6 +773,11 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   and corrected to the booked cash flow including commissions, and any
   difference is logged CRITICAL; equity is adjusted by the same delta so the
   daily-loss gate sees the venue result.
+- **Rounding is not a difference (T33).** The ledger value is always booked,
+  however small the change. Only the log level depends on size: up to
+  `venue trades x (1e-8 + float ulp)` (Nautilus `Money` rounds every fill to
+  1e-8) it is an INFO `rounding absorbed` line; above that it stays CRITICAL.
+  The same rule covers the row PnL and the equity correction.
 - **Shutdown (S6/S20).** After `node.stop()` the strategy callbacks are
   stopped, so the launcher waits a bounded time (`RTB_SHUTDOWN_CLOSE_WAIT_S`,
   default 5 s) for the cached fills of the `on_stop` close, books them into the
