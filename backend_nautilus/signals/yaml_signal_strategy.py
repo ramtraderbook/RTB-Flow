@@ -12799,10 +12799,11 @@ class YAMLSignalStrategy(Strategy):
                 continue
             keys: list[str] = []
             cid = _order_cid_text(getattr(order, "client_order_id", None))
+            if cid and cid.startswith("RTB-RECON-POS-"):
+                continue
             if cid:
                 keys.append(cid)
             vids = [getattr(order, "venue_order_id", None)]
-            vids += list(getattr(order, "venue_order_ids", None) or ())
             for vid in vids:
                 text = str(vid) if vid is not None else ""
                 if text and text != "None":
@@ -12846,71 +12847,29 @@ class YAMLSignalStrategy(Strategy):
             elif str(fill.get("trade_id")) not in own_ids:
                 foreign.append(dict(fill))
         account = self._live_account_currency()
-        real_fills = [
-            t for t in (*own, *foreign)
-            if not t.get("synthetic")
-        ]
-        real_own = {
-            (str(t.get("cid") or ""), round(self._native_float(t.get("qty")), 9))
-            for t in real_fills
-            if str(t.get("cid") or "")
-        }
-        def _same_real_trade(fill: dict) -> bool:
-            side = str(fill.get("side") or "")
-            qty = round(self._native_float(fill.get("qty")), 9)
-            price = self._native_float(fill.get("price"))
-            for real in real_fills:
-                if str(real.get("side") or "") != side:
-                    continue
-                if round(self._native_float(real.get("qty")), 9) != qty:
-                    continue
-                real_px = self._native_float(real.get("price"))
-                if abs(real_px - price) <= max(0.1, abs(real_px) * 1e-6):
-                    return True
-            return False
-
-        if real_own or real_fills:
-            own = [
-                t for t in own
-                if not (
-                    t.get("synthetic")
-                    and (
-                        (str(t.get("cid") or ""), round(self._native_float(t.get("qty")), 9)) in real_own
-                        or _same_real_trade(t)
-                    )
-                )
-            ]
-            foreign = [
-                t for t in foreign
-                if not (
-                    t.get("synthetic")
-                    and (
-                        (str(t.get("cid") or ""), round(self._native_float(t.get("qty")), 9)) in real_own
-                        or _same_real_trade(t)
-                    )
-                )
-            ]
+        proof = YAMLSignalStrategy._live_order_filled_quantities(self)
         merged = _episode_ledger.merge_venue_trades(
             own, foreign, account_currency=account,
-            order_filled_qty=YAMLSignalStrategy._live_order_filled_quantities(self),
+            order_filled_qty=proof,
         )
         venue = self._live_venue_net()
-        if any(t.get("synthetic") for t in merged):
+        if any(t.get("synthetic") and not t.get("own") for t in merged):
             real = [t for t in merged if not t.get("synthetic")]
             real_net = math.fsum(
                 t["qty"] if t.get("side") == "BUY" else -t["qty"] for t in real
             )
             if venue is not None and abs(real_net - venue) <= 1e-6:
-                merged = real
+                merged = [
+                    t for t in merged
+                    if not (t.get("synthetic") and not t.get("own"))
+                ]
         rate = self._instrument_fee_rate()
-        for trade in merged:
-            notional = self._native_float(trade.get("qty")) * self._native_float(trade.get("price"))
-            trade["imputed_commission"] = notional * rate
         prices = self.__dict__.get("_live_commission_prices") or {}
         return _episode_ledger.build_ledger(
             [], [], trades=merged, account_currency=account,
             conversion_prices=prices, fee_rate=rate,
             base_currency=self._live_base_currency(), venue_net=venue,
+            order_filled_qty=proof,
         )
 
     def _mark_episode_rows(self, ledger: Optional[dict]) -> None:
@@ -13246,8 +13205,11 @@ class YAMLSignalStrategy(Strategy):
             side = _order_side_text(fill.get("order_side"))
             if side not in ("BUY", "SELL") and order is not None:
                 side = _order_side_text(getattr(order, "side", None))
+            raw_tid = fill.get("trade_id")
             fills.append({
-                "trade_id": f"native-{index}",
+                "trade_id": (
+                    str(raw_tid) if raw_tid not in (None, "") else f"native-{index}"
+                ),
                 "cid": cid,
                 "order_id": str(fill.get("order_id") or ""),
                 "qty": qty,
@@ -13570,139 +13532,251 @@ class YAMLSignalStrategy(Strategy):
             return False
 
     @staticmethod
-    def _episode_rows_for(
-        ep: dict, rows: list[dict], reserved_exit_keys: set[str] | None = None,
-    ) -> list[dict]:
-        entry_side = str(ep.get("entry_side") or "")
-        entry_keys: set[str] = set()
-        exit_keys: set[str] = set()
-        for trade in ep.get("trades") or []:
-            if not trade.get("own"):
-                continue
-            target = entry_keys if str(trade.get("side") or "") == entry_side else exit_keys
-            for key in (trade.get("cid"), trade.get("trade_id"), trade.get("order_id")):
-                if key:
-                    target.add(str(key))
-        trade_ts = [
-            int(t.get("ts") or 0) for t in ep.get("trades") or []
-            if int(t.get("ts") or 0) > 0
+    def _project_episode_rows(
+        episodes: list[dict],
+        existing_rows: list[dict],
+        *,
+        next_id: int,
+        default_exit_reason: Optional[str] = None,
+    ) -> tuple[list[dict], int, dict[int, Optional[float]]]:
+        """Project the episode ledger to one row per episode and exit order."""
+        _f = YAMLSignalStrategy._native_float
+        accounts = [
+            dict(row) for row in existing_rows if isinstance(row, dict)
         ]
-        matched: list[dict] = []
-
-        def _time_matches(row: dict) -> bool:
-            if not trade_ts:
-                return True
-            try:
-                row_ts = int(float(row.get("entry_time") or 0))
-            except (TypeError, ValueError):
-                row_ts = 0
-            if row_ts <= 0:
-                return True
-            return any(abs(row_ts - ts) <= 1_000_000 for ts in trade_ts)
-
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            row_entry = {
+        row_meta = []
+        for row in accounts:
+            entry_keys = {
                 _order_cid_text(row.get("entry_client_order_id")),
                 str(row.get("entry_order_id") or ""),
             }
-            row_exit = {
+            exit_keys = {
                 _order_cid_text(row.get("exit_client_order_id")),
                 str(row.get("exit_order_id") or ""),
             }
-            row_entry.discard(None)
-            row_entry.discard("")
-            row_exit.discard(None)
-            row_exit.discard("")
-            exit_hit = bool(exit_keys and row_exit & exit_keys)
-            entry_hit = bool(entry_keys and row_entry & entry_keys)
-            # Rows split from the same entry order (partial exits) share the
-            # entry cid; a different non-empty exit cid proves the row belongs
-            # to another episode of that entry order.
-            if (
-                row_exit and not exit_hit
-                and reserved_exit_keys and row_exit & reserved_exit_keys
-                and row.get("source") != "late_entry_slice"
-            ):
-                continue
-            if entry_hit or exit_hit:
-                matched.append(row)
-        if matched:
-            timed = [r for r in matched if _time_matches(r)]
-            return timed if timed else matched
-        return []
+            entry_keys.discard(None)
+            entry_keys.discard("")
+            exit_keys.discard(None)
+            exit_keys.discard("")
+            row_meta.append((entry_keys, exit_keys))
+        used_base: set[int] = set()
+        used_ids: set[int] = set()
+        counter = int(next_id or 0)
 
-    @staticmethod
-    def _episode_side_sums(ep: dict) -> tuple[float, float, float, float]:
-        entry_side = str(ep.get("entry_side") or "")
-        entry_notional = exit_notional = entry_fee = exit_fee = 0.0
-        for trade in ep.get("trades") or []:
-            qty = YAMLSignalStrategy._native_float(trade.get("qty"))
-            price = YAMLSignalStrategy._native_float(trade.get("price"))
-            fee = YAMLSignalStrategy._native_float(
-                trade.get("commission_account", trade.get("commission"))
+        def _cash(trade: dict) -> float:
+            qty = _f(trade.get("qty"))
+            px = _f(trade.get("price"))
+            fee = _f(trade.get("commission_account", trade.get("commission")))
+            side = str(trade.get("side") or "").upper()
+            return (-qty * px if side == "BUY" else qty * px) - fee
+
+        def _pick_base(entry_keys: set[str], exit_keys: set[str]) -> Optional[dict]:
+            best: Optional[tuple[int, int]] = None
+            for idx, row in enumerate(accounts):
+                if idx in used_base:
+                    continue
+                rentry, rexit = row_meta[idx]
+                exit_hit = bool(exit_keys and rexit & exit_keys)
+                entry_hit = bool(entry_keys and rentry & entry_keys)
+                if exit_hit:
+                    rank = 0 if entry_hit else 1
+                elif entry_hit and not exit_keys:
+                    rank = 2
+                elif entry_hit and not rexit:
+                    rank = 2
+                else:
+                    continue
+                if best is None or rank < best[0]:
+                    best = (rank, idx)
+            if best is None:
+                return None
+            used_base.add(best[1])
+            return accounts[best[1]]
+
+        new_rows: list[dict] = []
+        previous_booked: dict[int, Optional[float]] = {}
+        for ep_pos, ep in enumerate(episodes):
+            entry_side = str(ep.get("entry_side") or "")
+            trades = ep.get("trades") or []
+            entry_trades = [
+                t for t in trades if str(t.get("side") or "") == entry_side
+            ]
+            exit_trades = [
+                t for t in trades if str(t.get("side") or "") != entry_side
+            ]
+            entry_keys: set[str] = set()
+            for trade in entry_trades:
+                if not trade.get("own"):
+                    continue
+                for key in (trade.get("cid"), trade.get("order_id")):
+                    if key:
+                        entry_keys.add(str(key))
+            groups: list[tuple[tuple[str, str], list[dict]]] = []
+            group_map: dict[tuple[str, str], list[dict]] = {}
+            for trade in exit_trades:
+                key = (str(trade.get("cid") or ""), str(trade.get("order_id") or ""))
+                if not key[0] and not key[1]:
+                    key = ("", "")
+                if key not in group_map:
+                    group_map[key] = []
+                    groups.append((key, group_map[key]))
+                group_map[key].append(trade)
+            if not groups:
+                groups = [((str(ep.get("exit_cid") or ""), ""), [])]
+
+            entry_qty = math.fsum(_f(t.get("qty")) for t in entry_trades)
+            entry_notional = math.fsum(
+                _f(t.get("qty")) * _f(t.get("price")) for t in entry_trades
             )
-            if str(trade.get("side") or "") == entry_side:
-                entry_notional += qty * price
-                entry_fee += fee
-            else:
-                exit_notional += qty * price
-                exit_fee += fee
-        return entry_notional, exit_notional, entry_fee, exit_fee
-
-    def _new_episode_row(self, ep: dict, result: float) -> dict:
-        entry_qty = self._native_float(ep.get("entry_qty"))
-        exit_qty = self._native_float(ep.get("exit_qty"))
-        entry_notional, exit_notional, entry_fee, exit_fee = (
-            YAMLSignalStrategy._episode_side_sums(ep)
-        )
-        entry_px = entry_notional / entry_qty if entry_qty > 0 else 0.0
-        exit_px = exit_notional / exit_qty if exit_qty > 0 else 0.0
-        entry_side = str(ep.get("entry_side") or "")
-        exit_side = "SELL" if entry_side == "BUY" else ("BUY" if entry_side == "SELL" else "")
-        trades = ep.get("trades") or []
-        entry_cid = next(
-            (t.get("cid") for t in trades if str(t.get("side") or "") == entry_side), None,
-        )
-        exit_cid = next(
-            (t.get("cid") for t in reversed(trades) if str(t.get("side") or "") == exit_side), None,
-        )
-        self._native_trade_counter += 1
-        row = {
-            "id": self._native_trade_counter,
-            "strategy_name": "episode_intervened",
-            "entry_time": ep.get("opened_ts"),
-            "exit_time": ep.get("closed_ts"),
-            "entry_price": entry_px,
-            "exit_price": exit_px,
-            "exit_fill_price": exit_px,
-            "entry_quantity": entry_qty,
-            "opening_quantity": entry_qty,
-            "exit_fill_quantity": exit_qty,
-            "entry_fee": entry_fee,
-            "exit_fee": exit_fee,
-            "entry_side": entry_side,
-            "exit_side": exit_side,
-            "entry_client_order_id": entry_cid,
-            "exit_client_order_id": exit_cid,
-            "status": "CLOSED",
-            "realized_pnl": result,
-            "pnl_net": result,
-            "pnl_gross": result + entry_fee + exit_fee,
-            "intervened": True,
-            "source": "episode_ledger",
-            "exit_reason": (
-                self.__dict__.get("_pending_native_exit_reason") or "intervened"
-            ),
-            "exit_source": "episode_ledger",
-            "accrued_funding": 0.0,
-            "convergence_score": 0,
-            "market_mode": "",
-            "direction": self._native_direction_from_side(entry_side),
-        }
-        self.native_trade_history.append(row)
-        return row
+            entry_fee = math.fsum(
+                _f(t.get("commission_account", t.get("commission")))
+                for t in entry_trades
+            )
+            entry_cash = math.fsum(_cash(t) for t in entry_trades)
+            exit_qty_total = math.fsum(_f(t.get("qty")) for t in exit_trades)
+            entry_price = entry_notional / entry_qty if entry_qty > 0 else 0.0
+            episode_result = _f(ep.get("result"))
+            entry_cid = next(
+                (
+                    _order_cid_text(t.get("cid")) for t in entry_trades
+                    if t.get("own") and t.get("cid")
+                ),
+                None,
+            ) or next(
+                (_order_cid_text(t.get("cid")) for t in entry_trades if t.get("cid")),
+                None,
+            )
+            entry_oid = next(
+                (
+                    str(t.get("order_id")) for t in entry_trades
+                    if t.get("own") and t.get("order_id")
+                ),
+                None,
+            ) or next(
+                (str(t.get("order_id")) for t in entry_trades if t.get("order_id")),
+                None,
+            )
+            allocated_qty = allocated_notional = 0.0
+            allocated_fee = allocated_cash = allocated_pnl = 0.0
+            prev_values: list[float] = []
+            for group_pos, (key, group) in enumerate(groups):
+                is_last = group_pos == len(groups) - 1
+                exit_qty = math.fsum(_f(t.get("qty")) for t in group)
+                exit_notional = math.fsum(
+                    _f(t.get("qty")) * _f(t.get("price")) for t in group
+                )
+                exit_fee = math.fsum(
+                    _f(t.get("commission_account", t.get("commission")))
+                    for t in group
+                )
+                exit_cash = math.fsum(_cash(t) for t in group)
+                exit_keys = {k for k in key if k}
+                base = _pick_base(entry_keys, exit_keys)
+                if base is not None:
+                    prev_values.append(_f(base.get("realized_pnl")))
+                if is_last:
+                    entry_qty_part = entry_qty - allocated_qty
+                    entry_notional_part = entry_notional - allocated_notional
+                    entry_fee_part = entry_fee - allocated_fee
+                    entry_cash_part = entry_cash - allocated_cash
+                    pnl = episode_result - allocated_pnl
+                else:
+                    share = (
+                        exit_qty / exit_qty_total if exit_qty_total > 0 else 0.0
+                    )
+                    entry_qty_part = entry_qty * share
+                    entry_notional_part = entry_notional * share
+                    entry_fee_part = entry_fee * share
+                    entry_cash_part = entry_cash * share
+                    pnl = exit_cash + entry_cash_part
+                allocated_qty += entry_qty_part
+                allocated_notional += entry_notional_part
+                allocated_fee += entry_fee_part
+                allocated_cash += entry_cash_part
+                allocated_pnl += pnl
+                exit_px = exit_notional / exit_qty if exit_qty > 0 else 0.0
+                group_ts = [
+                    int(_f(t.get("ts"))) for t in group if _f(t.get("ts")) > 0
+                ]
+                exit_time = max(group_ts) if group_ts else ep.get("closed_ts")
+                exit_side = (
+                    str(group[0].get("side") or "")
+                    if group else (
+                        "SELL" if entry_side == "BUY"
+                        else ("BUY" if entry_side == "SELL" else "")
+                    )
+                )
+                exit_cid = key[0] or (
+                    _order_cid_text(base.get("exit_client_order_id"))
+                    if base else None
+                )
+                exit_oid = key[1] or (
+                    str(base.get("exit_order_id") or "") if base else ""
+                ) or None
+                row_id = None
+                if base is not None:
+                    try:
+                        cand = int(base.get("id"))
+                        if cand not in used_ids:
+                            row_id = cand
+                    except (TypeError, ValueError):
+                        row_id = None
+                if row_id is None:
+                    counter += 1
+                    row_id = counter
+                used_ids.add(row_id)
+                if base is not None:
+                    row = dict(base)
+                else:
+                    row = {
+                        "strategy_name": "episode_intervened",
+                        "accrued_funding": 0.0,
+                        "convergence_score": 0,
+                        "market_mode": "",
+                    }
+                reason = row.get("exit_reason")
+                if not reason or reason == "reconcile_stale_fill":
+                    reason = (
+                        default_exit_reason
+                        or ("intervened" if ep.get("intervened") else "episode_ledger")
+                    )
+                row.update({
+                    "id": row_id,
+                    "entry_time": ep.get("opened_ts"),
+                    "exit_time": exit_time,
+                    "exit_fill_time": exit_time,
+                    "entry_price": entry_price,
+                    "exit_price": exit_px,
+                    "exit_fill_price": exit_px,
+                    "entry_quantity": entry_qty_part,
+                    "opening_quantity": entry_qty_part,
+                    "exit_fill_quantity": exit_qty,
+                    "entry_fee": entry_fee_part,
+                    "exit_fee": exit_fee,
+                    "entry_side": entry_side,
+                    "exit_side": exit_side,
+                    "entry_client_order_id": entry_cid,
+                    "entry_order_id": entry_oid,
+                    "exit_client_order_id": exit_cid,
+                    "exit_order_id": exit_oid,
+                    "status": "CLOSED",
+                    "realized_pnl": pnl,
+                    "pnl_net": pnl,
+                    "pnl_gross": pnl + entry_fee_part + exit_fee,
+                    "intervened": bool(ep.get("intervened")),
+                    "source": row.get("source") or "episode_ledger",
+                    "exit_reason": reason,
+                    "exit_source": row.get("exit_source") or "episode_ledger",
+                    "direction": YAMLSignalStrategy._native_direction_from_side(
+                        entry_side,
+                    ),
+                    "is_partial": len(groups) > 1,
+                })
+                new_rows.append(row)
+            previous_booked[ep_pos] = (
+                math.fsum(prev_values) if prev_values else None
+            )
+        return new_rows, counter, previous_booked
 
     def _ledger_equity_target(self, info: dict | None) -> Optional[float]:
         """Equity consistent with the reconciled rows (worst known if incomplete)."""
@@ -13772,7 +13846,7 @@ class YAMLSignalStrategy(Strategy):
         if target is None:
             return
         old = self._native_current_equity
-        if abs(target - old) <= 1e-3:
+        if target == old:
             return
         _log_equity = logger.info if force else logger.critical
         _log_equity(
@@ -13803,7 +13877,7 @@ class YAMLSignalStrategy(Strategy):
         target = max(0.0, float(start) + math.fsum(
             self._native_float(r.get("realized_pnl")) for r in rows
         ))
-        if abs(target - self._native_current_equity) <= 1e-3:
+        if target == self._native_current_equity:
             return
         old = self._native_current_equity
         _log_equity = logger.info if force else logger.critical
@@ -13856,171 +13930,42 @@ class YAMLSignalStrategy(Strategy):
                 return
             changes: list[str] = []
             worst_adjustment = 0.0
-            assigned: set[int] = set()
-            complete_rows: list[dict] = []
-            episode_exit_keys: list[set[str]] = []
-            for ep_item in episodes:
-                keys: set[str] = set()
-                entry_side_item = str(ep_item.get("entry_side") or "")
-                for trade in ep_item.get("trades") or []:
-                    if not trade.get("own"):
-                        continue
-                    if str(trade.get("side") or "") == entry_side_item:
-                        continue
-                    for key in (
-                        trade.get("cid"), trade.get("trade_id"), trade.get("order_id"),
-                    ):
-                        if key:
-                            keys.add(str(key))
-                episode_exit_keys.append(keys)
-            for ep_index, ep in enumerate(episodes):
-                free_rows = [r for r in rows if id(r) not in assigned]
-                other_exits = set().union(*(
-                    keys for j, keys in enumerate(episode_exit_keys)
-                    if j != ep_index
-                )) if len(episode_exit_keys) > 1 else set()
-                ep_rows = YAMLSignalStrategy._episode_rows_for(
-                    ep, free_rows, reserved_exit_keys=other_exits,
+            default_exit_reason = self.__dict__.get("_pending_native_exit_reason")
+            old_rows = list(rows)
+            old_fin = {
+                r.get("id"): (
+                    r.get("realized_pnl"),
+                    r.get("entry_quantity"),
+                    r.get("exit_fill_quantity"),
                 )
-                result = self._native_float(ep.get("result"))
-                if ep_rows:
-                    booked = math.fsum(
-                        self._native_float(r.get("realized_pnl")) for r in ep_rows
-                    )
-                    if ep.get("incomplete"):
-                        # never better than the truth: count the worst known
-                        # value for the daily loss without rewriting the rows
-                        worst_adjustment += min(0.0, result - booked)
-                    else:
-                        diff = result - booked
-                        if abs(diff) > 1e-4:
-                            adjustable = [
-                                r for r in ep_rows
-                                if r.get("source") != "late_entry_slice"
-                            ] or ep_rows
-                            target = adjustable[-1]
-                            before = self._native_float(target.get("realized_pnl"))
-                            target["realized_pnl"] = before + diff
-                            changes.append(
-                                f"row {target.get('id')} "
-                                f"{target.get('entry_client_order_id')}: "
-                                f"pnl {before:.6f} -> {target['realized_pnl']:.6f}"
-                            )
-                elif ep.get("own"):
-                    row = YAMLSignalStrategy._new_episode_row(self, ep, result)
-                    rows.append(row)
-                    ep_rows = [row]
-                    changes.append(
-                        f"new row {row.get('id')} for episode {ep.get('index')}: "
-                        f"pnl {result:.6f}"
-                    )
-                for row in ep_rows:
-                    assigned.add(id(row))
-                    if ep.get("intervened"):
-                        row["intervened"] = True
-                    if not ep.get("incomplete") and row.get("status") != "CLOSED":
-                        row["status"] = "CLOSED"
-                        row["exit_reason"] = row.get("exit_reason") or (
-                            self.__dict__.get("_pending_native_exit_reason")
-                            or "intervened"
-                        )
-                        row["exit_source"] = row.get("exit_source") or "episode_ledger"
-                        if not ep.get("intervened"):
-                            changes.append(
-                                f"row {row.get('id')} marked CLOSED flat"
-                            )
-                if ep.get("incomplete") or not ep_rows:
+                for r in old_rows
+            }
+            new_rows, counter, previous_booked = (
+                YAMLSignalStrategy._project_episode_rows(
+                    episodes, rows,
+                    next_id=int(self.__dict__.get("_native_trade_counter", 0) or 0),
+                    default_exit_reason=default_exit_reason,
+                )
+            )
+            old_total = math.fsum(
+                self._native_float(r.get("realized_pnl")) for r in old_rows
+            )
+            new_total = math.fsum(
+                self._native_float(r.get("realized_pnl")) for r in new_rows
+            )
+            self.native_trade_history[:] = new_rows
+            self.__dict__["_native_trade_counter"] = max(
+                int(self.__dict__.get("_native_trade_counter", 0) or 0),
+                counter,
+            )
+            rows = new_rows
+            for ep_pos, ep in enumerate(episodes):
+                if not ep.get("incomplete"):
                     continue
-                for row in ep_rows:
-                    row["intervened"] = bool(ep.get("intervened"))
-                complete_rows.extend(ep_rows)
-                ep_entry_qty = max(self._native_float(ep.get("entry_qty")), 0.0)
-                ep_exit_qty = max(self._native_float(ep.get("exit_qty")), 0.0)
-                for field, target in (
-                    ("entry_quantity", ep_entry_qty),
-                    ("exit_fill_quantity", ep_exit_qty),
-                ):
-                    current = math.fsum(
-                        self._native_float(r.get(field)) for r in ep_rows
-                    )
-                    # Over-counts are repaired here; deficits stay with the
-                    # existing missing-exit/remainder-row path so a late slice
-                    # that still has to arrive is not double-counted early.
-                    over = target > 0.0 and current > target + 1e-9
-                    under_intervened = bool(ep.get("intervened")) and (
-                        target > 0.0 and current + 1e-9 < target
-                    )
-                    if over or (under_intervened and current > 0.0):
-                        factor = target / current
-                        for row in ep_rows:
-                            row[field] = self._native_float(row.get(field)) * factor
-                        if over:
-                            changes.append(
-                                f"episode {ep.get('index')} {field} "
-                                f"{current:.6f} -> {target:.6f}"
-                            )
-                    elif under_intervened and current <= 0.0:
-                        ep_rows[-1][field] = target
-                entry_total = math.fsum(
-                    self._native_float(r.get("entry_quantity")) for r in ep_rows
-                )
-                exit_total = math.fsum(
-                    self._native_float(r.get("exit_fill_quantity")) for r in ep_rows
-                )
-                _, exit_notional, _, exit_fee = (
-                    YAMLSignalStrategy._episode_side_sums(ep)
-                )
-                exit_qty = max(self._native_float(ep.get("exit_qty")), 1e-12)
-                exit_vwap = exit_notional / exit_qty
-                missing_exit_fields = abs(entry_total - exit_total) > 1e-9 or any(
-                    self._native_float(r.get("exit_price")) <= 0.0
-                    or self._native_float(r.get("exit_fill_price")) <= 0.0
-                    for r in ep_rows
-                )
-                if missing_exit_fields:
-                    last = ep_rows[-1]
-                    deficit = entry_total - exit_total
-                    if abs(deficit) > 1e-9:
-                        last["exit_fill_quantity"] = max(
-                            self._native_float(last.get("exit_fill_quantity")) + deficit,
-                            0.0,
-                        )
-                    if self._native_float(last.get("exit_price")) <= 0.0:
-                        last["exit_price"] = exit_vwap
-                    if self._native_float(last.get("exit_fill_price")) <= 0.0:
-                        last["exit_fill_price"] = exit_vwap
-                    if not last.get("exit_fee"):
-                        others_fee = math.fsum(
-                            self._native_float(r.get("exit_fee")) for r in ep_rows[:-1]
-                        )
-                        last["exit_fee"] = max(exit_fee - others_fee, 0.0)
-                    if not last.get("exit_time") and ep.get("closed_ts"):
-                        last["exit_time"] = ep.get("closed_ts")
-                    entry_side = str(ep.get("entry_side") or "")
-                    last.setdefault(
-                        "exit_side",
-                        "SELL" if entry_side == "BUY" else "BUY",
-                    )
-                    if not ep.get("intervened"):
-                        changes.append(
-                            f"row {last.get('id')}: exit quantity "
-                            f"{exit_total:.6f} -> {entry_total:.6f}"
-                        )
-            complete_total = math.fsum(
-                self._native_float(r.get("realized_pnl")) for r in complete_rows
-            )
-            episode_total = math.fsum(
-                self._native_float(ep.get("result"))
-                for ep in episodes if not ep.get("incomplete")
-            )
-            if complete_rows and abs(complete_total - episode_total) > 1e-4:
-                target = complete_rows[-1]
-                before = self._native_float(target.get("realized_pnl"))
-                target["realized_pnl"] = before + (episode_total - complete_total)
-                changes.append(
-                    f"session ledger {complete_total:.6f} -> booked cash "
-                    f"{episode_total:.6f}"
-                )
+                prev = previous_booked.get(ep_pos)
+                result = self._native_float(ep.get("result"))
+                if prev is not None and prev < result:
+                    worst_adjustment += prev - result
             closed_rows = [r for r in rows if r.get("status") == "CLOSED"]
             incomplete = ledger.get("incomplete_reason")
             previous_incomplete = self.__dict__.get("_native_result_incomplete_reason")
@@ -14036,6 +13981,11 @@ class YAMLSignalStrategy(Strategy):
                 self.__dict__["_ledger_check_incomplete_warned"] = False
                 logger.info(
                     "[native] result complete again: the venue trades explain it",
+                )
+            if not incomplete and abs(new_total - old_total) > 1e-9:
+                changes.append(
+                    f"row pnl {old_total:.6f} -> {new_total:.6f} "
+                    f"({len(old_rows)} -> {len(new_rows)} row(s))"
                 )
             if changes:
                 _log_ledger = logger.info if force else logger.critical

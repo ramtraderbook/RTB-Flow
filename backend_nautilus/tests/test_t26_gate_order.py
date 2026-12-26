@@ -270,7 +270,7 @@ def test_incomplete_close_counts_the_worst_known_value_before_the_gate(
     v.price(px)
     R8._run(s, v, 4_500, px)
     assert v.pos == 0
-    worst_equity = 100_000.0 + float(s.native_trade_history[-1]["realized_pnl"]) - 20.0
+    worst_equity = 100_000.0 + float(s.native_trade_history[-1]["realized_pnl"])
     assert gate._tripped is True
     assert s._native_current_equity == pytest.approx(worst_equity, abs=.01)
     assert s._native_ledger.equity_snapshots[-1]["equity"] == pytest.approx(

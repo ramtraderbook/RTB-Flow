@@ -1082,3 +1082,26 @@ once known it is booked once.
 Disposable/replacement retries keep at least one cover, a late stop accepted
 after resolution is cancelled, and a hand/flat resolution discards the
 provisional stop's cache fill so it never becomes a counted episode row.
+
+## T29 — one rule for the episode ledger and its projected rows (S20, S24)
+
+Per own order and side, the booked quantity is the greater of what the real
+venue trades prove and what the order itself proves (its filled quantity,
+never more than its size); real trades replace invented ones up to their own
+quantity, and the rest stays as one invented residual with its price and an
+imputed fee; an episode is complete only if every quantity in it comes from
+real trades, or if no invented residual remains and the net and the filled
+quantity of every own order agree. An aggregate, a split, equal slices and a
+repeated report are then the same case. A residual's price is derived from the
+invented report after the real trades (the aggregate notional minus the real
+notional, or the invented pool's notional); its fee is imputed at the greater
+of the instrument rate and the real fee rate observed in the trades. When the
+price or the fee cannot be determined the incomplete reason names
+`residual_price_unknown` or `residual_fee_unknown`, so the daily loss never
+silently reads an optimistic value. The rows of a live intrabar session are a
+projection of the closed episodes, one row per episode and exit order, rebuilt
+from the ledger on every reconciliation instead of patched by matching ids;
+the sum of the row PnLs therefore equals the ledger by construction, including
+the worst known value of an incomplete episode. Ledger and row corrections are
+compared exactly (no 1e-3/1e-4 dead zone) before equity and the daily-loss gate
+read them, and a gate that tripped stays tripped.

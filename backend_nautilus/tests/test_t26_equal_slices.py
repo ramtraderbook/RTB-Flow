@@ -70,7 +70,12 @@ def test_three_equal_slices_are_not_collapsed(with_proof, reverse_arrival):
     if reverse_arrival:
         fills.reverse()
     result = ledger.build_ledger(fills, [], venue_net=0.0, fee_rate=.0005)
-    assert result["incomplete_reason"] is None
+    # With an order proof the remaining invented lookup slice is a residual
+    # until the real trade id arrives; without a proof its reported fill stays.
+    if with_proof:
+        assert result["incomplete_reason"]
+    else:
+        assert result["incomplete_reason"] is None
     assert result["result_total"] == pytest.approx(-7.5)
     assert len(result["episodes"]) == 1
     assert result["episodes"][0]["entry_qty"] == pytest.approx(.15)

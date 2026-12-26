@@ -168,20 +168,22 @@ def test_journal_slice_of_a_booked_own_order_is_not_foreign(monkeypatch):
 def test_episode_rows_sharing_an_entry_order_are_kept_by_exit(monkeypatch):
     from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
 
-    ep1 = {
-        "entry_side": "SELL",
-        "trades": [
-            {"own": True, "side": "SELL", "cid": "E", "order_id": "1", "trade_id": "1", "ts": 1},
-            {"own": True, "side": "BUY", "cid": "X1", "order_id": "2", "trade_id": "2", "ts": 2},
-        ],
-    }
-    ep2 = {
-        "entry_side": "SELL",
-        "trades": [
-            {"own": True, "side": "SELL", "cid": "E", "order_id": "1", "trade_id": "3", "ts": 3},
-            {"own": True, "side": "BUY", "cid": "X2", "order_id": "3", "trade_id": "4", "ts": 4},
-        ],
-    }
+    def ep(entry_side, exit_cid, exit_oid, entry_ts, exit_ts):
+        return {
+            "entry_side": entry_side, "own": True, "intervened": False,
+            "opened_ts": entry_ts, "closed_ts": exit_ts, "result": -1.0,
+            "trades": [
+                {"own": True, "side": entry_side, "cid": "E", "order_id": "1",
+                 "trade_id": str(entry_ts), "qty": .1, "price": 50000.0,
+                 "commission_account": .5, "ts": entry_ts},
+                {"own": True, "side": "BUY" if entry_side == "SELL" else "SELL",
+                 "cid": exit_cid, "order_id": exit_oid,
+                 "trade_id": str(exit_ts), "qty": .1, "price": 50000.0,
+                 "commission_account": .5, "ts": exit_ts},
+            ],
+        }
+    ep1 = ep("SELL", "X1", "2", 1, 2)
+    ep2 = ep("SELL", "X2", "3", 3, 4)
     row1 = {
         "id": 10, "entry_client_order_id": "E", "entry_order_id": "1",
         "exit_client_order_id": "X1", "exit_order_id": "2", "entry_time": 1,
@@ -190,12 +192,12 @@ def test_episode_rows_sharing_an_entry_order_are_kept_by_exit(monkeypatch):
         "id": 11, "entry_client_order_id": "E", "entry_order_id": "1",
         "exit_client_order_id": "X2", "exit_order_id": "3", "entry_time": 3,
     }
-    assert YAMLSignalStrategy._episode_rows_for(
-        ep1, [row1, row2], reserved_exit_keys={"X2", "3"},
-    ) == [row1]
-    assert YAMLSignalStrategy._episode_rows_for(
-        ep2, [row1, row2], reserved_exit_keys={"X1", "2"},
-    ) == [row2]
+    rows, _counter, _prev = YAMLSignalStrategy._project_episode_rows(
+        [ep1, ep2], [row1, row2], next_id=11,
+    )
+    assert [r["exit_client_order_id"] for r in rows] == ["X1", "X2"]
+    assert [r["id"] for r in rows] == [10, 11]
+    assert sum(r["realized_pnl"] for r in rows) == pytest.approx(-2.0)
 
 
 def test_episode_reconciliation_aligns_row_quantities(monkeypatch):
@@ -248,11 +250,14 @@ def test_episode_reconciliation_aligns_row_quantities(monkeypatch):
         lambda self, position, force=False: None,
     )
     y.YAMLSignalStrategy._reconcile_native_ledger_on_close(st, {"ts_event": 0})
-    assert row_a["entry_quantity"] + row_b["entry_quantity"] == pytest.approx(.1)
-    assert row_a["exit_fill_quantity"] + row_b["exit_fill_quantity"] == pytest.approx(.1)
-    assert row_a["entry_quantity"] == pytest.approx(.03)
-    assert row_b["entry_quantity"] == pytest.approx(.07)
-    assert not row_a.get("intervened")
+    rows = st.native_trade_history
+    assert len(rows) == 2
+    assert sum(r["entry_quantity"] for r in rows) == pytest.approx(.1)
+    assert sum(r["exit_fill_quantity"] for r in rows) == pytest.approx(.1)
+    assert rows[0]["entry_quantity"] == pytest.approx(.03)
+    assert rows[1]["entry_quantity"] == pytest.approx(.07)
+    assert sum(r["realized_pnl"] for r in rows) == pytest.approx(-26.443416)
+    assert not any(r.get("intervened") for r in rows)
 
 
 def test_truth_close_retry_does_not_hide_the_position_difference(tmp_path):
@@ -316,7 +321,8 @@ def test_intervened_episode_aligns_row_quantities_to_all_venue_trades(monkeypatc
         lambda self, position, force=False: None,
     )
     y.YAMLSignalStrategy._reconcile_native_ledger_on_close(st, {"ts_event": 0})
-    assert row["entry_quantity"] == pytest.approx(.12)
-    assert row["exit_fill_quantity"] == pytest.approx(.12)
-    assert row["intervened"] is True
-    assert row["realized_pnl"] == pytest.approx(-11.419563)
+    rows = st.native_trade_history
+    assert sum(r["entry_quantity"] for r in rows) == pytest.approx(.12)
+    assert sum(r["exit_fill_quantity"] for r in rows) == pytest.approx(.12)
+    assert all(r["intervened"] is True for r in rows)
+    assert sum(r["realized_pnl"] for r in rows) == pytest.approx(-11.419563)
