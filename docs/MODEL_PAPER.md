@@ -1,0 +1,164 @@
+# MAREA: model paper bot
+
+MAREA runs the frozen `btc_multi_signal v1` decisions on two simulated accounts.
+It is paper only: it reads no API key, can only build the Nautilus sandbox
+execution client, and never sends a real or testnet order. Bot id (used in files
+and endpoints): `btc_multi_signal_v1`. It does not start with Windows.
+
+| | Account A | Account B |
+|---|---|---|
+| Capital / leverage | 10,000 USDT / 1x | 250 USDT / 3x |
+| Day loss that pauses | 8% | 24% |
+| Below peak: warns / pauses / ends | 10 / 15 / 20% | 30 / 45 / 60% |
+
+Target size is exposure x leverage x equity / price, rounded to the nearest
+0.001 BTC (halves up, as in the research). Orders that open or increase need 50
+USDT; reductions have no minimum. A target that rounds to zero or is below the
+minimum is recorded as skipped, with the target, rounded size and reason.
+
+## Commands
+
+Run from the repository root.
+
+```bat
+scripts\start_model_paper.cmd
+scripts\stop_model_paper.cmd
+.venv-nautilus\Scripts\python.exe scripts\model_paper_supervisor.py status
+.venv-nautilus\Scripts\python.exe scripts\model_paper_supervisor.py pause   --account A
+.venv-nautilus\Scripts\python.exe scripts\model_paper_supervisor.py resume  --account A
+.venv-nautilus\Scripts\python.exe scripts\model_paper_supervisor.py flatten --account all
+```
+
+- **start** launches a detached supervisor with one process per account and
+  reports success only after both accounts send a heartbeat (up to 60 seconds;
+  otherwise it exits 1 and says why). A crashed
+  account is restarted after 5, 15, 45, 120, then 300 seconds. So is a hung one:
+  no heartbeat for 120 seconds (180 from launch if it never sends one). It is
+  killed and confirmed gone before the new one starts; the reason
+  (`hung_no_heartbeat_…s`) is in `supervisor.log` and in `status`. A paused or
+  ended account keeps its heartbeat and is left alone.
+- A process is only ever killed when its lock is held and its pid, start time and
+  command line all match the worker's record. Otherwise nothing is killed: a
+  stale record is removed, and an unprovable lock holder is reported (`blocked`).
+  A worker left by a dead supervisor is verified, stopped and replaced.
+- **stop** cancels the resting order and keeps the simulated position. It does not
+  clear a pause or an ended test. If a worker
+  cannot be verified it is left running and `stop` says so and exits 1.
+- **pause** cancels the resting order and keeps the position. **resume** lets the
+  bot act again at the next decision. After a loss pause, resume accepts only the
+  breach that paused it (a day loss for that UTC day, a drawdown until it
+  recovers); any other limit still pauses.
+- The **end limit always applies**, also after a resume and to a paused account
+  (including a position mismatch): the position is closed and the test is over.
+- **flatten** closes the position. A running account reopens it at the next
+  decision; pause first to stay flat. Repeating it during a close does nothing.
+
+## Closing (loss limits and flatten)
+
+The account shows `closing` until the position is really zero; only then is it
+`paused`, `ended` or back to `running`. The resting order is cancelled first, and
+a fill that beats the cancel is included. Each later trade fills at most its own
+size, at its price worsened by 1.5 bps (the research's taker slippage), taker fee
+0.05%. If something is still open 10 seconds after the first trade of the close,
+the rest fills at the last trade price worsened by 5 bps, whatever its size.
+A flatten needs a trade after the request before those 10 seconds start; a loss
+limit is raised by a current trade and counts from the request. A close never uses
+a resting limit, and never fills without data: with no trade for 60 seconds, or
+none since a restart, it waits and reports `closing.waiting` =
+`waiting_for_data`. Decisions and restarts do not interrupt it, and resume is
+refused until it ends.
+
+Dry run (scratch folder, live public data, made-up decisions):
+
+```bat
+scripts\start_model_paper.cmd --dry-run --synthetic-decisions --synthetic-stage-seconds 45 --state-root <scratch folder>
+scripts\stop_model_paper.cmd --state-root <scratch folder>
+```
+
+Pass the same `--state-root` to `status`. Dry runs refuse the production folder.
+
+## Behaviour
+
+- **Decisions** come from `results\multi_signal\live` (read-only). Each is used
+  once, only if `applied`, first published within 60 minutes of its decision time
+  and equal in `score.json` and `history.jsonl`. On start, the latest decision is
+  still taken if it was published no more than 60 minutes earlier and was never
+  used (counted as `decisions_late`). Older ones are missed and the account waits
+  for the next decision.
+- **Orders** are post-only limits at the last price, moved to the passive side if
+  they would cross (bid and ask older than 10 seconds are ignored). They wait until the next decision; the unfilled part is
+  cancelled and merged into the new target.
+- **Fills** need a trade executed after the order was posted that goes at least
+  0.5 bps through the price. A touch never fills. Only that trade's volume fills,
+  at the limit price, so partial fills are normal. Maker fee 0.02%, taker 0.05%.
+- **Data safety**: with a missing or stale decision, or no trade for 60 seconds,
+  nothing opens or increases; reductions are allowed. Order events are judged
+  against the current time, not the time of the last trade. A blocked change is
+  logged and counted once, not on every trade.
+- **Retries**: an order blocked by missing trades or rejected is tried again when
+  trades return (a rejection after 5 seconds). One cancelled for a missing or
+  stale decision returns at the next decision, even with the same target. So
+  does the position after a resume.
+- **Logs**: a failed write is retried after 0.1, 0.2, 0.4 and 0.8 seconds without
+  blocking the process. A resting order whose intent is not on disk yet is held
+  back (closes are sent; their intent is in `state.json`). After 1.5 seconds the
+  account pauses (`log_write_failed`) and keeps the unwritten lines in
+  `state.json`. It resumes by itself once they are written and the position equals
+  the fill records, with no engine mismatch. A manual pause or a position mismatch
+  replaces that reason and is never lifted this way.
+- **Funding** is charged at 00:00, 08:00 and 16:00 UTC from Binance's public rate,
+  on the position held at that moment (rebuilt from the fill records), at
+  Binance's mark price. Requests run in the background and back off on failure.
+- **Position mismatch** between the engine and the records pauses the account and
+  keeps the position.
+- **Shadow account**: the same decisions filled at once as a taker, for comparison.
+
+## Success after one month
+
+`paper-status` reports `s10` per account: `decisions_ok` (every published
+decision since the first used one was used, with the same target), `fills_ok`
+(at least 95% of resting orders filled, counting filled against filled plus
+unfilled at the next decision), `difference_ok` (account A: result within 0.5% of
+capital of the model line), `decisions_source_late`, `verdict` and `reasons`.
+A change left unfilled counts once, however many decisions it stays open. The
+verdict is `not_yet` until 25 decisions, 10 filled orders and 48 hours holding a
+position; then `pass` only if all checks pass. Account B's difference is shown
+but not judged. A decision the scorer published more than 60 minutes after its
+decision time is counted in `decisions_source_late` and does not fail
+`decisions_ok`.
+
+The verdict is `fail` without waiting for that evidence when, after 25 decisions,
+at least 5 orders were posted and fewer than half of the changes filled, or when
+orders have been posted for 72 hours without any fill.
+
+| Reason | Meaning |
+|---|---|
+| `decisions_not_matching:N` | decisions missed or used with another target |
+| `decisions_source_late:N` | published too late by the scorer; not held against the bot |
+| `decisions:N/25`, `filled_orders:N/10`, `hours_with_position:N/48` | evidence still missing |
+| `orders_filled:F/E` | fewer than 95% filled |
+| `fill_rate_below_half:F/E` | fails: fewer than half filled |
+| `no_fill_for_72h` | fails: posted orders, no fill |
+| `difference_pct:X`, `difference_unavailable` | account A difference |
+| `difference_judged_on_account_A` | shown on account B |
+| `records_unreadable` | the records could not be read |
+
+Account reasons: `pause_reason` `log_write_failed`; `closing.waiting`
+`waiting_for_data`.
+
+## Files
+
+`D:\RTB-Flow\results\multi_signal\paper\btc_multi_signal_v1\<A|B>\` holds
+`state.json`, the append-only `events`, `decisions`, `orders`, `fills`, `equity`
+and `limits` `.jsonl` files, `worker.log` and `worker.err`. Supervisor state and
+log are in `_supervisor\`. Do not edit these while the bot runs.
+
+The hourly-flow service (port 8003) serves them read-only at
+`/api/hourly-flow/paper-status` and `/api/hourly-flow/paper-trades?account=A|B`.
+
+## Limits of the simulation
+
+- No order-book queue: a real order can wait behind others at the same price.
+- Trades that happen while the bot is off do not fill its resting order.
+- A close fills each trade's size at one price per trade; it does not model the
+  book's depth beyond the slippage above.

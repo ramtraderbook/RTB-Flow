@@ -17,13 +17,15 @@ from .config import (
     BANDS, CORS_ORIGIN_REGEX, CORS_ORIGINS, DAY_MS, DEFAULT_HOST, DEFAULT_PORT, FINALIZE_GRACE_MS,
     HOUR_MS, MODEL_HISTORY_MAX_HOURS, MODEL_HISTORY_RELATIVE_PATH,
     MODEL_POSITIONS_RELATIVE_PATH, MODEL_RESULTS_RELATIVE_PATH,
-    MODEL_SCORE_RELATIVE_PATH, STALE_AFTER_MS, SYMBOL,
+    MODEL_SCORE_RELATIVE_PATH, PAPER_BOT_ID_PATTERN, PAPER_EQUITY_MAX_HOURS,
+    STALE_AFTER_MS, SYMBOL,
 )
 from .depth import compute_depth_hour
 from .hour import assemble_row, build_hour
 from .model_history import empty_model_history, empty_model_trades, load_model_history, load_model_trades
 from .model_results import empty_model_results, load_model_results
 from .model_score import empty_model_score, load_model_score
+from .paper import load_paper_equity, load_paper_status, load_paper_trades
 from .positioning import sync_positioning
 from .store import HourlyFlowStore, missing_row, normalize_row, row_to_api
 from .trades import compute_trade_hour_result
@@ -126,6 +128,7 @@ class HourlyFlowService:
                  model_history_file: str | Path | None = None,
                  model_positions_file: str | Path | None = None,
                  model_results_file: str | Path | None = None,
+                 paper_root: str | Path | None = None,
                  background_rebuild: bool = True,
                  rebuild_max_attempts: int = REBUILD_MAX_ATTEMPTS,
                  rebuild_backoff_base_s: float = REBUILD_BACKOFF_BASE_S,
@@ -154,6 +157,10 @@ class HourlyFlowService:
         self.model_results_file = (
             Path(model_results_file) if model_results_file is not None
             else self.data_root.joinpath(*MODEL_RESULTS_RELATIVE_PATH)
+        )
+        self.paper_root = (
+            Path(paper_root) if paper_root is not None
+            else self.data_root / "results" / "multi_signal" / "paper"
         )
         self.background_rebuild = bool(background_rebuild)
         self.rebuild_max_attempts = max(1, int(rebuild_max_attempts))
@@ -518,6 +525,61 @@ class HourlyFlowService:
         except Exception:
             return empty_model_results("error", "read_error")
 
+    def paper_status(self, now_ms: int | None = None, bot_id: str | None = None) -> dict:
+        """Read-only model paper status; never raises."""
+        now = int(now_ms if now_ms is not None else self.clock())
+        try:
+            return load_paper_status(
+                self.paper_root, now,
+                bot_id=(bot_id or "btc_multi_signal_v1"),
+            )
+        except Exception:
+            return {
+                "status": "error",
+                "reason": "read_error",
+                "simulated": True,
+                "approved_for_trading": False,
+                "bot_id": bot_id or "btc_multi_signal_v1",
+                "display_name": "MAREA" if (bot_id or "btc_multi_signal_v1") == "btc_multi_signal_v1" else (bot_id or "btc_multi_signal_v1"),
+                "accounts": {},
+                "generated_at_ms": now,
+            }
+
+    def paper_trades(self, account: str, now_ms: int | None = None,
+                     bot_id: str | None = None) -> dict:
+        """Read-only model paper fills/orders/decisions; never raises."""
+        now = int(now_ms if now_ms is not None else self.clock())
+        try:
+            return load_paper_trades(
+                self.paper_root, account, now,
+                bot_id=(bot_id or "btc_multi_signal_v1"),
+            )
+        except Exception:
+            return {
+                "status": "error",
+                "reason": "read_error",
+                "account": account,
+                "simulated": True,
+                "approved_for_trading": False,
+                "fills": [],
+                "orders": [],
+                "decisions": [],
+                "truncated": False,
+            }
+
+    def paper_equity(self, account: str, hours: int, bot_id: str,
+                     now_ms: int | None = None) -> dict:
+        """Read-only model paper equity series; never raises."""
+        now = int(now_ms if now_ms is not None else self.clock())
+        try:
+            return load_paper_equity(self.paper_root, account, now, hours=hours, bot_id=bot_id,
+                                     history_path=self.model_history_file)
+        except Exception:
+            return {"status": "error", "reason": "read_error", "account": account,
+                    "bot_id": bot_id, "simulated": True, "approved_for_trading": False,
+                    "points": [], "downsampled": False, "truncated": False,
+                    "model_status": "read_error", "model_points": []}
+
     def health(self) -> dict:
         now_ms = int(self.clock())
         with self._state_lock:
@@ -590,5 +652,27 @@ def create_app(service: HourlyFlowService) -> FastAPI:
     @app.get("/api/hourly-flow/model-results")
     async def get_hourly_flow_model_results():
         return service.model_results()
+
+    @app.get("/api/hourly-flow/paper-status")
+    async def get_hourly_flow_paper_status(
+        bot_id: str = Query(default="btc_multi_signal_v1", pattern=PAPER_BOT_ID_PATTERN),
+    ):
+        return service.paper_status(bot_id=bot_id)
+
+    @app.get("/api/hourly-flow/paper-trades")
+    async def get_hourly_flow_paper_trades(
+        account: str = Query(default="A", pattern="^(A|B)$"),
+        bot_id: str = Query(default="btc_multi_signal_v1", pattern=PAPER_BOT_ID_PATTERN),
+    ):
+        return service.paper_trades(account, bot_id=bot_id)
+
+    # Plain def: a long series is parsed in the threadpool, not on the event loop.
+    @app.get("/api/hourly-flow/paper-equity")
+    def get_hourly_flow_paper_equity(
+        account: str = Query(default="A", pattern="^(A|B)$"),
+        hours: int = Query(default=720, ge=1, le=PAPER_EQUITY_MAX_HOURS),
+        bot_id: str = Query(default="btc_multi_signal_v1", pattern=PAPER_BOT_ID_PATTERN),
+    ):
+        return service.paper_equity(account, hours, bot_id)
 
     return app
