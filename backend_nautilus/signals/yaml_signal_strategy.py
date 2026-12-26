@@ -12663,7 +12663,8 @@ class YAMLSignalStrategy(Strategy):
                 self.__dict__["_foreign_position_warned_key"] = key
                 logger.warning(
                     "[native] position opened by hand while the bot is flat "
-                    "(%.6f %s): not adopted, not protected, no entry while it exists",
+                    "(%.6f %s): not adopted, not protected, no entry while it "
+                    "exists; operator: close/flatten it by hand at the venue",
                     float(foreign.get("qty") or 0.0), foreign.get("side"),
                 )
         elif not foreign:
@@ -12675,10 +12676,51 @@ class YAMLSignalStrategy(Strategy):
     def live_episode_status(self) -> Optional[dict]:
         ledger = self.__dict__.get("_live_episode_state")
         if not ledger:
-            return None
+            reconciler = self.__dict__.get("_live_mass_status_reconciler")
+            getter = getattr(reconciler, "status", None)
+            try:
+                read_status = getter() if callable(getter) else None
+            except Exception:
+                read_status = None
+            read_foreign = (
+                read_status.get("foreign_position")
+                if isinstance(read_status, dict) else None
+            )
+            if not isinstance(read_foreign, dict):
+                return None
+            return {
+                "intervened": False,
+                "foreign_position": read_foreign,
+                "operator_action": read_foreign.get("operator_action"),
+                "incomplete": None,
+                "result_incomplete_reason": self.__dict__.get(
+                    "_native_result_incomplete_reason",
+                ),
+            }
+        foreign = ledger.get("foreign_open")
+        operator_action = (
+            "Close/flatten the position by hand at the venue (the bot does "
+            "not adopt, protect or count it); entries stay held while it "
+            "exists."
+        ) if foreign is not None else None
+        if foreign is None:
+            # S24: an unproved venue difference while the bot is flat is a
+            # foreign/hand position the venue read proves at least by existing.
+            reconciler = self.__dict__.get("_live_mass_status_reconciler")
+            getter = getattr(reconciler, "status", None)
+            try:
+                status = getter() if callable(getter) else None
+            except Exception:
+                status = None
+            if isinstance(status, dict):
+                read_foreign = status.get("foreign_position")
+                if isinstance(read_foreign, dict):
+                    foreign = read_foreign
+                    operator_action = read_foreign.get("operator_action")
         return {
             "intervened": bool(ledger.get("intervened_active")),
-            "foreign_position": ledger.get("foreign_open"),
+            "foreign_position": foreign,
+            "operator_action": operator_action,
             "incomplete": ledger.get("incomplete_reason"),
             "result_incomplete_reason": self.__dict__.get("_native_result_incomplete_reason"),
         }

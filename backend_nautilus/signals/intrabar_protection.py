@@ -444,6 +444,7 @@ class IntrabarProtection:
     def _next_request_slot(
         self, now: float, *, first_uncovered: bool = False, cancel: bool = False,
         essential: bool = False, new_order: Optional[bool] = None,
+        bypass_venue_throttle: bool = False,
     ) -> float:
         now = float(now)
         self._prune_request_windows(now)
@@ -456,6 +457,7 @@ class IntrabarProtection:
             slots.append(sorted(self.request_times)[-cap] + 1000.0)
         if (
             not first_uncovered
+            and not bypass_venue_throttle
             and self.venue_throttle_at_ms is not None
             and now < float(self.venue_throttle_at_ms) - 1e-9
         ):
@@ -469,11 +471,13 @@ class IntrabarProtection:
     def _request_allowed(
         self, now: float, *, first_uncovered: bool = False, cancel: bool = False,
         essential: bool = False, new_order: Optional[bool] = None,
+        bypass_venue_throttle: bool = False,
     ) -> bool:
         now = float(now)
         return self._next_request_slot(
             now, first_uncovered=first_uncovered, cancel=cancel,
             essential=essential or first_uncovered, new_order=new_order,
+            bypass_venue_throttle=bypass_venue_throttle,
         ) <= now
 
     def _record_request(
@@ -742,6 +746,33 @@ class IntrabarProtection:
                 pass
         return cached if isinstance(cached, dict) else None
 
+    def _cancel_wrong_side_stops(self, now: float) -> None:
+        """S24: a hand reverse flips the venue side; the old stop is wrong side."""
+        direction = self._stop_direction()
+        if direction not in ("LONG", "SHORT"):
+            return
+        want = "SELL" if direction == "LONG" else "BUY"
+        ids = {_cid(x) for x in self.stop_ids if _cid(x)}
+        primary = _cid(getattr(self.s, "_bracket_sl_id", None))
+        if primary:
+            ids.add(primary)
+        rep = self.stop_replacement
+        rep_cid = _cid(rep.get("client_order_id")) if isinstance(rep, dict) else None
+        if rep_cid:
+            ids.add(rep_cid)
+        for oid in sorted(ids):
+            order = self._order(oid)
+            if order is None or _order_is_closed(order):
+                continue
+            side = _side(getattr(order, "side", None))
+            if side not in (None, want) and not getattr(order, "is_pending_cancel", False):
+                self._cancel_stop(order)
+                self.stop_ids.discard(oid)
+                if isinstance(rep, dict) and oid == rep_cid:
+                    self.stop_replacement = None
+                if primary == oid:
+                    self.s._bracket_sl_id = None
+
     def _stop_direction(self) -> Optional[str]:
         """Real side of the venue position when it disagrees with the belief."""
         net = self._venue_net()
@@ -820,12 +851,19 @@ class IntrabarProtection:
         """Quantity covered by live strategy stops/closes in the cache."""
         orders = self._all_cache_orders()
         total = 0.0
+        protect_direction = self._stop_direction()
+        protect_side = (
+            "SELL" if protect_direction == "LONG" else
+            ("BUY" if protect_direction == "SHORT" else None)
+        )
         for order in orders:
             if order is None or not self._session_order(order):
                 continue
             if _order_is_closed(order):
                 continue
             if not bool(getattr(order, "is_reduce_only", False)):
+                continue
+            if protect_side and _side(getattr(order, "side", None)) not in (None, protect_side):
                 continue
             otype = _order_type(getattr(order, "order_type", None))
             tags = {str(t) for t in (getattr(order, "tags", None) or ())}
@@ -1187,7 +1225,13 @@ class IntrabarProtection:
         executing_stops = []
         accepted_stops = []
         pending_stops = []
+        wrong_side_stops = []
         live_stop_ids: set[str] = set()
+        protect_direction = self._stop_direction()
+        protect_side = (
+            "SELL" if protect_direction == "LONG" else
+            ("BUY" if protect_direction == "SHORT" else None)
+        )
         for oid in sorted(stop_ids):
             order = self._order(oid)
             if order is None:
@@ -1220,6 +1264,11 @@ class IntrabarProtection:
                 "order": order,
                 "pending_cancel": pending_cancel,
             }
+            if protect_side and _side(getattr(order, "side", None)) not in (None, protect_side):
+                # S24: an order of the bot on the opposite side of the venue
+                # position does not protect it; never count it as cover.
+                wrong_side_stops.append(entry)
+                continue
             live_stop_ids.add(oid)
             if self._executing(order):
                 executing_stops.append(entry)
@@ -1289,6 +1338,7 @@ class IntrabarProtection:
             "executing_stops": executing_stops,
             "accepted_stops": accepted_stops,
             "pending_stops": pending_stops,
+            "wrong_side_stops": wrong_side_stops,
             "executing_qty": executing_qty,
             "accepted_qty": accepted_qty,
             "covered_qty": covered_qty,
@@ -1339,6 +1389,7 @@ class IntrabarProtection:
         self._episode_state_now()
         # Cancels and the flat-position sweep run even after the position closes.
         self._service_pending_cancels(now)
+        self._cancel_wrong_side_stops(now)
         # Late-entry corrective close (base position already flat or alongside
         # a newer position episode).
         self.service_corrective(now, price)
@@ -1791,6 +1842,7 @@ class IntrabarProtection:
         if open_qty <= 0.0 or deficit <= 1e-9:
             return False
         now_f = self._now_ms(now)
+        event_ms = _f(now)
         count = self.stop_retry_count + 1
         self.stop_retry_count = count
         if count > _MAX_STOP_RETRIES:
@@ -1811,6 +1863,9 @@ class IntrabarProtection:
                 self._dispatch_scheduled_close(now_f, self._safe_last_price_fallback())
             return True
         self.stop_retry_at_ms = now_f + _STOP_RETRY_SPACING_MS
+        if count == 1 and 0.0 < event_ms < now_f:
+            # The stop ended when the venue says, not when the report arrived.
+            self.stop_retry_at_ms = max(event_ms + _STOP_RETRY_SPACING_MS, now_f)
         if count >= 2:
             self.stop_bypass_used = True
         else:
@@ -2484,7 +2539,14 @@ class IntrabarProtection:
         last_ts = int(getattr(self.s, "_last_trade_ts_ns", 0) or 0)
         passed = False
         if sl:
-            if fill_price > 0 and self._stop_passed(direction, sl, fill_price):
+            # A slice reported late is older than the market already seen: its
+            # price says nothing about a stop that the trailing has moved since.
+            fill_is_newest = not fill_ts or not last_ts or fill_ts >= last_ts
+            if (
+                fill_is_newest
+                and fill_price > 0
+                and self._stop_passed(direction, sl, fill_price)
+            ):
                 passed = True
             elif last_price is not None and (
                 not fill_ts or last_ts >= fill_ts
@@ -4275,12 +4337,18 @@ class IntrabarProtection:
         first_uncovered = bool(
             not state["close_in_flight"] and self._lasting_uncovered(state)
         )
+        # An essential close (S23 crossed level, exit condition) is risk
+        # reducing: a venue throttle raised by earlier stop rejections must
+        # not delay it past the strategy cadence. Its own close backoff
+        # (`_close_terminal_schedule`) still spaces rejected retries.
         if not self._request_allowed(
             now, first_uncovered=first_uncovered, essential=True, new_order=True,
+            bypass_venue_throttle=True,
         ):
             next_at = self._next_request_slot(
                 now, first_uncovered=first_uncovered,
                 essential=True, new_order=True,
+                bypass_venue_throttle=True,
             )
             self.close_retry_at_ms = max(
                 float(self.close_retry_at_ms or 0.0), float(next_at),

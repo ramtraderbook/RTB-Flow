@@ -877,3 +877,45 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   enforced only at the bar close (present behaviour, not changed here).
 - Session metadata records the management cadence (`intrabar_management_grid_ms`,
   `trailing_cadence_ms`, `exit_conditions_cadence_ms`).
+
+## T23 — lost reports during trailing and manual orders (S6, S21, S23, S24)
+
+- **Foreign position vs intervened episode (Y1).** `_foreign_hand_trades` only
+  classifies a hand position opened while flat when the open stretch walked
+  back from the venue open quantity to the last flat moment contains no trade
+  of a session order (the flat moment may be inside a crossing trade). A hand
+  add that joined a bot position whose own part the bot closed first is still
+  the intervened episode: protected, closed by its rules, row `intervened`.
+- **Late slice price (Y2).** A recovered entry slice whose exchange timestamp
+  is older than the last trade already seen is not the present price: it can
+  never say a trailed stop was crossed; only the latest market price can.
+- **Stop retry origin (Y4).** The first stop retry after a stop ended at the
+  venue counts from the venue event time, clamped to the current exchange
+  clock, not from the late report of its end.
+- **What an in-flight order may explain (Y3).** An order in flight explains a
+  venue-cache position difference only when its side is the direction of that
+  difference, its possible fill quantity alone covers it, and its report is
+  still inside the settle window a report normally takes. A stop order
+  (accepted or submitted, trigger not reached) explains nothing. A trailing
+  stop move (accepted/cancelled stop that changes no position) never discards
+  a comparison read; only fills and position events do. A real position
+  difference keeps its confirmation signature while trailing replacements make
+  a missing order flicker, and the same repair attempt can resolve missing
+  orders and then the position difference. Within those rules the longest time
+  a real difference stays unproved while the trailing moves every second is
+  the same as without trailing.
+- **Synthetic repair fills are not counted twice.** A position repair already
+  booked part of the unknown trades (`RTB-RECON-POS-*`); the net proof subtracts
+  that synthetic net (relative to the anchor) so a later lost manual close is
+  still proved instead of staying unproved.
+- **Real side and foreign position naming (S24).** A stop on the opposite side
+  of the venue position never counts as cover, is cancelled and replaced on
+  the real side; uncovered cache quantity beyond the belief is closed. When a
+  difference stays unproved while the bot is flat and has no session orders,
+  the CRITICAL and the snapshot (`mass_status_reconciliation.foreign_position`,
+  `operator_action` and `episode_state.foreign_position`) name it as a
+  FOREIGN/HAND position, not adopted, not protected, not counted, and tell the
+  operator to close/flatten it by hand at the venue (entries stay held).
+- **Essential close vs venue throttle.** A crossed-level or exit-condition
+  close is risk-reducing and is not delayed by a venue throttle raised by
+  earlier stop rejections; its own rejected-close backoff still spaces retries.

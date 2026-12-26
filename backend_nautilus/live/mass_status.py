@@ -565,6 +565,13 @@ class PeriodicMassStatusReconciler:
             return False
         return True
 
+    _POSITION_EVENTS = (
+        "OrderFilled", "PositionOpened", "PositionChanged", "PositionClosed",
+    )
+
+    def _event_changes_position(self, event: Any) -> bool:
+        return type(event).__name__ in self._POSITION_EVENTS
+
     def _note_event(self, event: Any) -> None:
         instrument_id = getattr(event, "instrument_id", None)
         if instrument_id is not None and str(instrument_id) != str(self._instrument_id):
@@ -586,7 +593,12 @@ class PeriodicMassStatusReconciler:
             return
         if not self._event_material(event):
             return
-        self._note_activity(cid, ts_ms, material=True)
+        # A trailing move is an accepted/canceled stop that changes no
+        # position: it stays tracked as recent order activity (in flight for
+        # its settle window) but never discards a comparison read (S23/S19).
+        self._note_activity(
+            cid, ts_ms, material=self._event_changes_position(event),
+        )
 
     def _install_activity_hooks(self) -> None:
         if self._engine is not None:
@@ -842,6 +854,51 @@ class PeriodicMassStatusReconciler:
                 ids.add(str(cid))
         return ids
 
+    def _in_flight_explains_position(
+        self, in_flight: set[str], session_orders: dict[str, Any],
+        raw_diff: float, now_ms: float,
+    ) -> bool:
+        """Only an in-flight order whose possible fills match the difference.
+
+        An order explains a venue-cache position difference only when its
+        side is the direction of that difference, its remaining quantity can
+        account for it, and its report is still inside the settle window that
+        a report normally takes.  An accepted resting stop (waiting at the
+        venue, trigger not reached) is excluded by the caller.
+        """
+        wanted = "BUY" if raw_diff > 0.0 else "SELL"
+        for cid in in_flight:
+            order = session_orders.get(cid)
+            if order is None:
+                continue
+            last = self._order_activity_ms.get(cid)
+            if last is None or now_ms - float(last) >= self._in_flight_ms:
+                continue
+            order_type = getattr(order, "order_type", None)
+            type_name = str(
+                getattr(order_type, "name", order_type) or "",
+            ).upper()
+            if "STOP" in type_name:
+                # A stop order whose trigger the price has not reached (an
+                # accepted or just submitted replacement) cannot fill.
+                continue
+            side = getattr(order, "side", None)
+            side_name = str(
+                getattr(side, "name", side) or "",
+            ).upper()
+            if side_name != wanted:
+                continue
+            leaves = _quantity_float(getattr(order, "leaves_qty", None))
+            if leaves <= 0.0:
+                total = _quantity_float(getattr(order, "quantity", None))
+                filled = _quantity_float(getattr(order, "filled_qty", None))
+                leaves = max(total - filled, 0.0)
+            if leaves <= 0.0:
+                continue
+            if leaves + 1e-9 >= abs(raw_diff):
+                return True
+        return False
+
     def _compare_snapshot(
         self, snapshot: dict[str, Any], now_ms: float,
     ) -> dict[str, Any]:
@@ -878,13 +935,22 @@ class PeriodicMassStatusReconciler:
         )
         venue_net = self._venue_net(snapshot)
         cache_net = self._cache_net()
+        # A stop that the venue still lists as waiting has not filled: its
+        # recent activity (a trailing move) cannot explain a difference.
+        waiting_stops = {
+            str(getattr(report, "clientAlgoId", None))
+            for report in snapshot["open_algo"]
+        }
+        unsettled = in_flight - waiting_stops
         pos_diff = 0.0
         raw_pos_diff = 0.0
         if cache_net is not None:
             raw_diff = round(venue_net - cache_net, 9)
             raw_pos_diff = raw_diff
             if abs(raw_diff) > 1e-9:
-                if in_flight:
+                if self._in_flight_explains_position(
+                    unsettled, session_orders, raw_diff, now_ms,
+                ):
                     pos_diff = 0.0  # explained by an order in flight
                 else:
                     pos_diff = raw_diff
@@ -892,7 +958,7 @@ class PeriodicMassStatusReconciler:
             cache_net is not None
             and abs(raw_pos_diff) <= 1e-9
             and not missing
-            and not in_flight
+            and not unsettled
         )
         return {
             "missing": missing,
@@ -901,8 +967,13 @@ class PeriodicMassStatusReconciler:
             "cache_net": cache_net,
             # Confirmation compares the underlying difference, not whether a
             # transient retry order happened to explain the position half on
-            # one read and not the other (same missing orders).
-            "signature": (tuple(missing), raw_pos_diff),
+            # one read and not the other (same missing orders).  A real
+            # position difference is confirmed on its own signature even while
+            # trailing replacements make a missing order appear between reads.
+            "signature": (
+                () if abs(raw_pos_diff) > 1e-9 else tuple(missing),
+                raw_pos_diff,
+            ),
             "in_flight": sorted(in_flight),
             "difference": bool(missing) or abs(pos_diff) > 1e-9,
             "anchor_eligible": anchor_eligible,
@@ -941,6 +1012,7 @@ class PeriodicMassStatusReconciler:
             return
         filled: dict[str, float] = {}
         booked_ids: set[str] = set()
+        synthetic_repair_net = 0.0
         try:
             orders = cache.orders(instrument_id=self._instrument_id) or []
         except Exception:
@@ -951,6 +1023,16 @@ class PeriodicMassStatusReconciler:
             cid = _cid_text(getattr(order, "client_order_id", None))
             if cid:
                 filled[cid] = _quantity_float(getattr(order, "filled_qty", 0.0))
+                if cid.startswith("RTB-RECON-POS-"):
+                    side = getattr(order, "side", None)
+                    side_name = str(
+                        getattr(side, "name", side) or "",
+                    ).upper()
+                    qty = filled[cid]
+                    if side_name == "BUY":
+                        synthetic_repair_net += qty
+                    elif side_name == "SELL":
+                        synthetic_repair_net -= qty
             booked_ids.update(self._order_trade_ids(order))
         previous = self._anchor
         if previous is not None and now_ms - previous["ms"] >= ANCHOR_MATURITY_MS:
@@ -960,6 +1042,7 @@ class PeriodicMassStatusReconciler:
             "net": float(self._venue_net(snapshot)),
             "filled": filled,
             "booked_trade_ids": booked_ids,
+            "synthetic_repair_net": synthetic_repair_net,
         }
         self._anchor = anchor
         cutoff = float(now_ms) - PROOF_ANCHOR_HISTORY_MS
@@ -1291,6 +1374,47 @@ class PeriodicMassStatusReconciler:
         self._hand_order_cids[key] = text
         return text
 
+    @staticmethod
+    def _open_stretch_has_session_trade(
+        venue_net: float, trades: list[Any], vid_to_cid: dict[str, str],
+    ) -> bool:
+        """True when the open stretch since the venue's last flat moment
+        includes a trade of a session order.
+
+        The walk goes backwards from the open quantity and stops at the last
+        flat moment, which may sit inside a trade that crossed zero.  A
+        session trade inside that stretch means the venue was never flat when
+        the hand order joined (S24): the rest is the intervened episode and
+        must be protected.
+        """
+        running = float(venue_net)
+        ordered = sorted(
+            trades,
+            key=lambda t: (
+                int(getattr(t, "time", 0) or 0),
+                int(getattr(t, "id", 0) or 0),
+            ),
+            reverse=True,
+        )
+        for trade in ordered:
+            if abs(running) <= 1e-9:
+                return False
+            if str(getattr(trade, "orderId", None)) in vid_to_cid:
+                return True
+            try:
+                qty = float(getattr(trade, "qty", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0.0:
+                continue
+            signed = qty if bool(getattr(trade, "buyer", False)) else -qty
+            before = running
+            running = before - signed
+            if abs(running) <= 1e-9 or before * running < 0.0:
+                # The last flat moment is at or inside this foreign trade.
+                return False
+        return False
+
     async def _foreign_hand_trades(
         self, pos_diff: float, trades: list[Any], maps: dict[str, Any],
         now_ms: float,
@@ -1334,6 +1458,13 @@ class PeriodicMassStatusReconciler:
             if left <= 1e-9:
                 break
         if not selected or left > 1e-9:
+            return None
+        if self._open_stretch_has_session_trade(
+            float(cache_net) + float(pos_diff), trades, vid_to_cid,
+        ):
+            # The hand order joined a position of the bot and the bot closed
+            # its own part before the read: the venue was never flat, so the
+            # rest is still the intervened episode (S24) and must be protected.
             return None
         records: list[dict[str, Any]] = []
         for trade, take in selected:
@@ -1692,6 +1823,7 @@ class PeriodicMassStatusReconciler:
         vid_to_cid: dict[str, str] = {}
         trade_ids_by_cid: dict[str, set[str]] = {}
         synthetic_cids: set[str] = set()
+        synthetic_repair_net = 0.0
         try:
             orders = cache.orders(instrument_id=self._instrument_id) or []
         except Exception:
@@ -1726,16 +1858,30 @@ class PeriodicMassStatusReconciler:
                 vids.add(str(vid))
             for key in vids:
                 vid_to_cid[key] = cid
+            if cid.startswith("RTB-RECON-POS-"):
+                # A position repair already booked part of the unknown trades:
+                # never count those quantities twice in the net proof.
+                side = getattr(order, "side", None)
+                side_name = str(
+                    getattr(side, "name", side) or "",
+                ).upper()
+                qty = filled_by_cid.get(cid, 0.0)
+                if side_name == "BUY":
+                    synthetic_repair_net += qty
+                elif side_name == "SELL":
+                    synthetic_repair_net -= qty
         return {
             "filled_by_cid": filled_by_cid,
             "vid_to_cid": vid_to_cid,
             "trade_ids_by_cid": trade_ids_by_cid,
             "synthetic_cids": synthetic_cids,
+            "synthetic_repair_net": synthetic_repair_net,
         }
 
     def _unbooked_from_trades(
         self, anchor: dict[str, Any], trades: list[Any],
         filled_by_cid: dict[str, float], vid_to_cid: dict[str, str],
+        synthetic_repair_net: float = 0.0,
     ) -> float:
         anchor_ms = float(anchor.get("ms", 0.0))
         window_start_ms = anchor_ms - USER_TRADES_OVERLAP_MS
@@ -1767,6 +1913,10 @@ class PeriodicMassStatusReconciler:
             missing = abs(qty) - booked_since
             if missing > 1e-9:
                 total += missing if qty > 0 else -missing
+        drift = float(synthetic_repair_net) - float(
+            anchor.get("synthetic_repair_net", 0.0) or 0.0
+        )
+        total -= drift
         return round(total, 9)
 
     async def _unbooked_venue_qty(
@@ -1792,6 +1942,7 @@ class PeriodicMassStatusReconciler:
             return None
         return self._unbooked_from_trades(
             anchor, trades, maps["filled_by_cid"], maps["vid_to_cid"],
+            maps.get("synthetic_repair_net", 0.0),
         )
 
     def _proof_anchors(self) -> list[dict[str, Any]]:
@@ -1931,10 +2082,12 @@ class PeriodicMassStatusReconciler:
     def _prove_unknown_trades(
         self, remaining: float, trades: list[Any],
         filled_by_cid: dict[str, float], vid_to_cid: dict[str, str],
+        synthetic_repair_net: float = 0.0,
     ) -> bool:
         for anchor in self._proof_anchors():
             unbooked = self._unbooked_from_trades(
                 anchor, trades, filled_by_cid, vid_to_cid,
+                synthetic_repair_net,
             )
             if abs(unbooked - remaining) <= 1e-9:
                 return True
@@ -1953,15 +2106,16 @@ class PeriodicMassStatusReconciler:
                 continue
             if not await self._resolve_missing_order(cid, order, now_ms):
                 ok = False
-        if difference["missing"]:
-            # The snapshot is older than these repairs: a new read decides.
-            ok = False
         remaining = 0.0
         cache_net = self._cache_net()
         if cache_net is not None:
             remaining = round(difference["venue_net"] - cache_net, 9)
         position_unproved = False
         if abs(remaining) > 1e-9 and ok:
+            # The missing-order reports just reconciled are this repair's own
+            # activity; the position proof still compares the same snapshot
+            # with the cache after them.
+            seq_before = self._activity_seq
             trades = await self._fetch_proof_trades(now_ms)
             if trades is None or self._activity_seq != seq_before:
                 return False  # stale or partial position/trades answer
@@ -1975,6 +2129,7 @@ class PeriodicMassStatusReconciler:
                 if not self._prove_unknown_trades(
                     remaining, trades,
                     maps["filled_by_cid"], maps["vid_to_cid"],
+                    maps.get("synthetic_repair_net", 0.0),
                 ):
                     position_unproved = True
                     ok = False
@@ -2011,6 +2166,43 @@ class PeriodicMassStatusReconciler:
             return False
         return True
 
+    FOREIGN_POSITION_OPERATOR_ACTION = (
+        "Close/flatten the position by hand at the venue (the bot does not "
+        "adopt, protect or count it); entries stay held while it exists."
+    )
+
+    def _unexplained_foreign_position(
+        self, summary: Any,
+    ) -> Optional[dict[str, Any]]:
+        """A venue position the bot's flat cache and closed orders cannot own."""
+        if not isinstance(summary, dict):
+            return None
+        try:
+            venue = float(summary.get("venue_net"))
+            cache = float(summary.get("cache_net"))
+        except (TypeError, ValueError):
+            return None
+        if abs(cache) > 1e-9 or abs(venue) <= 1e-9:
+            return None
+        if summary.get("missing"):
+            return None
+        if self._session_orders():
+            return None
+        if getattr(self._strategy, "_current_position", None) is not None:
+            return None
+        if getattr(self._strategy, "_native_open_trade", None) is not None:
+            return None
+        if getattr(self._strategy, "_pending_native_entry", None) is not None:
+            return None
+        return {
+            "side": "BUY" if venue > 0.0 else "SELL",
+            "qty": abs(venue),
+            "venue_net": venue,
+            "cache_net": cache,
+            "source": "unproved_venue_read",
+            "operator_action": self.FOREIGN_POSITION_OPERATOR_ACTION,
+        }
+
     def _note_unproved(self, summary: dict[str, Any], now_ms: float) -> None:
         self._unproved_in_a_row += 1
         last = self._last_unproved_log_ms
@@ -2019,6 +2211,18 @@ class PeriodicMassStatusReconciler:
         ):
             return
         self._last_unproved_log_ms = now_ms
+        foreign = self._unexplained_foreign_position(summary)
+        if foreign is not None:
+            logger.critical(
+                "[live] venue position %.6f %s is a FOREIGN/HAND position, not "
+                "of the bot (venue_net=%s cache_net=%s, difference unproved "
+                "after %d repair attempts, missing=%s): not adopted, not "
+                "protected, not counted. Operator: %s",
+                foreign["qty"], foreign["side"], summary["venue_net"],
+                summary["cache_net"], self._unproved_in_a_row,
+                summary["missing"], self.FOREIGN_POSITION_OPERATOR_ACTION,
+            )
+            return
         logger.critical(
             "[live] venue and session still differ after %d repair attempts and "
             "the difference cannot be proved: venue_net=%s cache_net=%s "
@@ -2256,6 +2460,15 @@ class PeriodicMassStatusReconciler:
             "visible_repair_bound_ms": VISIBLE_REPAIR_BOUND_MS,
             "stale_proof_bound_ms": STALE_PROOF_BOUND_MS,
             "last_difference": self._last_difference,
+            "foreign_position": self._unexplained_foreign_position(
+                self._last_difference,
+            ) if self._unproved_in_a_row > 0 else None,
+            "operator_action": (
+                self.FOREIGN_POSITION_OPERATOR_ACTION
+                if self._unproved_in_a_row > 0
+                and self._unexplained_foreign_position(self._last_difference)
+                else None
+            ),
             "last_read_ts": self._last_read_ts_ms,
             "next_due_ts": self._next_due_ms,
             "read_weight": COMPARISON_READ_WEIGHT,
