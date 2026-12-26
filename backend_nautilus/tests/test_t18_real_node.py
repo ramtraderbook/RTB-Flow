@@ -485,6 +485,15 @@ def test_real_trading_node_bar_close_testnet_exec_stock_factory_gets_user_stream
     reconciler = strategy.__dict__.get("_live_mass_status_reconciler")
     assert isinstance(reconciler, PeriodicMassStatusReconciler)
     assert getattr(client, "rtb_request_read").__self__ is reconciler
+    # Both market clients of the real data client are subscribed again after a
+    # reconnect, and entries are held meanwhile.
+    data_client = next(iter(node.kernel.data_engine._clients.values()))
+    markets = strategy._live_market_resubscribers
+    assert len(markets) == 2
+    assert {m._ws for m in markets} == {
+        data_client._ws_client, data_client._ws_public_client,
+    }
+    assert data_client._ws_client._resubscribe_client.__self__ in markets
     # Order lookups no longer give up with OrderRejected, and the engine is
     # guarded by the same authority.
     assert client.generate_order_status_report.__func__ is (

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -67,6 +68,8 @@ CLOCK_OFFSET_AGREE_MS = 200.0
 LOOKUP_BACKOFF_BASE_MS = 1_000
 LOOKUP_BACKOFF_MAX_MS = 30_000
 _ABSENT_ORDER_CODES = (-2013, -2011)
+# "Send status unknown; execution status unknown": the order may be live or filled.
+_UNKNOWN_SUBMIT = re.compile(r"-1007\b")
 
 
 class RTBLookupTransientError(RuntimeError):
@@ -103,6 +106,7 @@ def _is_authoritative_absence(exc: BaseException) -> bool:
 # stock instance call the real adapter implementations.
 _BASE_HANDLE_ALGO_UPDATE = BinanceFuturesExecutionClient._handle_algo_update
 _BASE_GENERATE_ORDER_FILLED = BinanceFuturesExecutionClient.generate_order_filled
+_BASE_GENERATE_ORDER_REJECTED = BinanceFuturesExecutionClient.generate_order_rejected
 
 
 class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
@@ -537,6 +541,26 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
             f"order status lookup incomplete for {key}"
         )
 
+    def generate_order_rejected(
+        self, strategy_id: Any, instrument_id: Any, client_order_id: Any,
+        reason: str, ts_event: int, due_post_only: bool = False,
+    ) -> None:
+        """An entry whose submit has no known outcome is asked, not rejected."""
+        note = getattr(self, "rtb_note_unknown_submit", None)
+        if note is not None and _UNKNOWN_SUBMIT.search(str(reason)):
+            order = self._cache.order(client_order_id)
+            if order is not None and not order.is_reduce_only:
+                self._log.warning(
+                    f"Submit of {client_order_id} has an unknown outcome "
+                    f"({reason}); asking the venue instead of rejecting it",
+                )
+                note(client_order_id)
+                return
+        _BASE_GENERATE_ORDER_REJECTED(
+            self, strategy_id, instrument_id, client_order_id, reason,
+            ts_event, due_post_only,
+        )
+
     def generate_order_filled(self, *args: Any, **kwargs: Any) -> None:
         self._rtb_state_init()
         cid = kwargs.get("client_order_id")
@@ -644,6 +668,7 @@ def install_stock_futures_authoritative_lookup(client: Any) -> bool:
         "_lookup_key", "rtb_lookup_authority", "_rtb_note_lookup",
         "_rtb_parse_normal_report", "generate_order_status_report",
         "rtb_refresh_clock_offset", "rtb_clock_offset_ms",
+        "generate_order_rejected",
     )
     try:
         for name in names:

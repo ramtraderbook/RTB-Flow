@@ -150,14 +150,30 @@ def test_imputed_fees_stay_in_the_ledger(tmp_path):  # S20
 
 
 @DIRS
-def test_entry_that_fills_after_the_stop_is_not_reported_flat(tmp_path, direction):  # S6
-    s, v = R8._make(tmp_path, direction, entry=[(400, .1)])
+def test_entry_that_fills_after_the_stop_is_not_reported_flat(tmp_path, direction):  # S6, S26
+    s, v = R8._make(tmp_path / "closed", direction, entry=[(400, .1)])
+    D.enter(s, v)
+    s.stop()
+    v.pump()
+    assert runner._wait_for_shutdown_close_booking(s, None, wait_s=.05)  # unanswered
+    assert _silence(v, 10_000) <= 500
+    assert v.pos == 0 and not [o for o in v.o.values() if o["live"]]
+    assert sum(q for _, _, o, q, _ in v.trades if not o["r"]) == pytest.approx(.1)
+    assert runner._wait_for_shutdown_close_booking(s, None, wait_s=.05) is None
+    assert sum(float(r["realized_pnl"]) for r in s.native_trade_history) == (
+        pytest.approx(_cash(v), abs=.01)
+    )
+    # A refused close: the position stays with its stop and is said to be open.
+    s, v = R8._make(tmp_path / "refused", direction, entry=[(400, .1)])
+    v.fail["close"] = lambda c: D.err(-1008, "x")
     D.enter(s, v)
     s.stop()
     v.pump()
     _silence(v, 10_000)
-    assert v.pos and s._current_position is None
-    assert runner._wait_for_shutdown_close_booking(s, None, wait_s=.05)
+    assert abs(v.pos) == pytest.approx(.1) and v.stops() + 1e-9 >= abs(v.pos)
+    reason = runner._wait_for_shutdown_close_booking(s, None, wait_s=.05)
+    assert reason and "remaining_quantity=0.100" in reason
+    assert "protective_stop_kept=true" in reason
 
 
 @DIRS

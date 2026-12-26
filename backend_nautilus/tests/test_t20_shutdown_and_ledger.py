@@ -196,19 +196,72 @@ def test_unanswered_close_keeps_stop_until_the_bound(tmp_path, direction):
 
 
 @DIRS
-def test_entry_in_flight_is_protected_after_stop_never_flat(tmp_path, direction):
+@pytest.mark.parametrize(
+    "outcome", ["filled", "close_refused", "close_partial", "stop_refused", "stop_lost"],
+)
+def test_entry_in_flight_is_protected_after_stop_never_flat(tmp_path, direction, outcome):
     s, v = R8._make(tmp_path, direction, entry=[(5, .1)])
     D.tick(s, v, 1_000, 50_000.0)
     s._bridge._adapter.set("ohlcv_close", 50_001.0)
     s._bridge._adapter.set("ohlcv_close", 50_003.0)
     D.tick(s, v, 1_010, 50_000.0)
+    if outcome == "close_refused":
+        v.fail["close"] = lambda c: D.err(-1008, "x")
+    elif outcome == "close_partial":
+        v.fills = lambda o, plan, fin: (
+            v.at(3, lambda: v.fill(o, .04)) if o["r"] else D.Venue.fills(v, o, plan, fin)
+        )
+    elif outcome == "stop_refused":
+        v.fail["stop"] = lambda c: D.err(-1008, "x")
+    elif outcome == "stop_lost":
+        v.fail["stop:after"] = lambda c: TimeoutError("lost")
+        v.drop = lambda m: m.get("e") == "ALGO_UPDATE"
+
+        async def silent(*a, **k):
+            raise TimeoutError("lost")
+
+        v.query_algo_order = silent
+        v.query_open_algo_orders = silent
+    stop_at_venue_at_close = []
+    call = v.call
+
+    def spy(kind, c, f):
+        if kind == "close":
+            stop_at_venue_at_close.append((v.t, v.stops(), abs(v.pos)))
+        return call(kind, c, f)
+
+    v.call = spy
+    t0 = v.t
     s.stop()
     v.pump()
-    _silence(v, 3_000)
-    assert v.pos
-    assert v.stops() + 1e-9 >= abs(v.pos)
-    reason = runner._wait_for_shutdown_close_booking(s, _Log(), wait_s=0.05)
-    assert reason and "remaining_quantity=0.100" in reason
+    _silence(v, 8_000 if outcome in ("close_refused", "close_partial") else 4_000)
+    assert stop_at_venue_at_close, v.reqt
+    first_close = stop_at_venue_at_close[0]
+    if outcome in ("filled", "close_refused", "close_partial"):
+        # The stop is at the venue before the first close leaves, and the close
+        # does not wait for a timer once the stop is accepted.
+        assert first_close[1] + 1e-9 >= first_close[2] > 0, stop_at_venue_at_close
+        assert first_close[0] - t0 <= 1_000, stop_at_venue_at_close
+    elif outcome == "stop_refused":
+        assert first_close[0] - t0 <= 1_000, stop_at_venue_at_close
+    else:
+        stop_t = next(t for t, k, c in v.reqt if k == "stop")
+        assert 1_400 <= first_close[0] - stop_t <= 2_000, (stop_t, first_close)
+    log = _Log()
+    reason = runner._wait_for_shutdown_close_booking(s, log, wait_s=0.05)
+    if outcome in ("close_refused", "close_partial"):
+        left = .1 if outcome == "close_refused" else .06
+        assert abs(v.pos) == pytest.approx(left, abs=1e-9)
+        assert v.stops() + 1e-9 >= abs(v.pos)
+        assert reason and f"remaining_quantity={left:.3f}" in reason
+        assert "protective_stop_kept=true" in reason
+        assert any("protective stop kept" in m for m in log.critical_messages)
+    else:
+        assert abs(v.pos) <= 1e-9, v.reqt
+        assert not [o for o in v.o.values() if o["live"]], v.reqt
+        assert reason is None, (reason, v.reqt)
+        assert _booked(s) == pytest.approx(_cash(v), abs=.02)
+        assert s._native_current_equity == pytest.approx(100_000.0 + _cash(v), abs=.05)
 
 
 def test_second_ctrl_c_skips_the_bounded_wait_without_a_second_stop(monkeypatch):

@@ -1487,6 +1487,26 @@ def _install_user_stream_watch(strategy: Any, node: Any, captured_clients: list,
     return watcher
 
 
+def _install_market_resubscribe(node: Any, strategy: Any, log: Any) -> list:
+    """Repeat the SUBSCRIBE the data client loses on a bad reconnect (S25)."""
+    from backend_nautilus.live.user_stream import MarketStreamResubscriber
+
+    engine = getattr(getattr(node, "kernel", None), "data_engine", None)
+    installed = []
+    for data_client in list(getattr(engine, "_clients", {}).values()):
+        for name in ("_ws_client", "_ws_public_client"):
+            ws = getattr(data_client, name, None)
+            if ws is not None and hasattr(ws, "_resubscribe_client"):
+                installed.append(MarketStreamResubscriber(ws))
+    if installed:
+        strategy._live_market_resubscribers = tuple(installed)
+        log.info(
+            "Market stream resubscribe installed on %d client(s): entries held "
+            "until every stream sends again.", len(installed),
+        )
+    return installed
+
+
 def _install_intrabar_data_pump(node: Any, log: Any) -> Any:
     """Install the yielding data pump for live intrabar paper/testnet sessions.
 
@@ -2118,6 +2138,11 @@ def _wait_for_shutdown_close_booking(
             reason, wait, SHUTDOWN_FLATTEN_HINT,
         )
     else:
+        if truth.get("lane_places_stops") is False:
+            reason += (
+                "; this lane places no stop order (bar_close without native "
+                "brackets)"
+            )
         _log.critical(
             "[shutdown] result incomplete: %s (waited %.2fs); NO protective stop "
             "at venue for the remaining quantity; operator: %s; final snapshot "
@@ -4685,6 +4710,12 @@ class _PublisherThread(threading.Thread):
                 {"user_stream": user_stream_status}
                 if user_stream_status is not None else {}
             ),
+            **(
+                {"market_stream": [m.status() for m in market_streams]}
+                if (market_streams := getattr(
+                    self._strategy, "_live_market_resubscribers", (),
+                )) else {}
+            ),
         }
         # Phase 6: sanitize non-finite values before JSON serialization.
         # _atomic_write_json uses allow_nan=False as final defense; this
@@ -6914,6 +6945,7 @@ def main() -> None:
             _install_user_stream_watch(
                 strategy_inst, node, _captured_exec_clients, log,
             )
+            _install_market_resubscribe(node, strategy_inst, log)
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
@@ -7098,6 +7130,7 @@ def main() -> None:
             _install_user_stream_watch(
                 strategy_inst, node, _captured_exec_clients, log,
             )
+            _install_market_resubscribe(node, strategy_inst, log)
         except Exception as exc:
             log.error("TradingNode build failed: %s", exc, exc_info=True)
             sys.exit(1)
@@ -7201,6 +7234,7 @@ def main() -> None:
             # for TradingNodeBuilder to inject the portfolio into the exec client.
             node.add_exec_client_factory("BINANCE", SandboxLiveExecClientFactory)
             node.build()
+            _install_market_resubscribe(node, strategy_inst, log)
             if _intrabar_run_requires_brackets:
                 _install_intrabar_data_pump(node, log)
         except Exception as exc:

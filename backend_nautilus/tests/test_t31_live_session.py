@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 
 import pytest
+from nautilus_trader.model.identifiers import ClientOrderId
 
 import scripts.run_live_nautilus as runner
 from backend_nautilus.tests import _t9_live_venue_double as D
@@ -383,3 +384,364 @@ def test_shutdown_message_does_not_claim_a_stop_state_it_never_read():
     assert "NOT VERIFIED" in message and "scripts/flatten_venue.py" in message
     assert "NO protective stop" not in message
     assert "protective stop kept at venue" not in message
+
+
+# ── S26 for bar_close: an entry without answer at shutdown ────────────────
+
+BRACKETS = pytest.mark.parametrize("brackets", [True, False])
+
+
+def _bar_close_unanswered(
+    tmp_path, direction, monkeypatch, *, brackets, resting=False, maker=False,
+):
+    s, v, watcher, fake = _bar_close_session(
+        tmp_path, direction, monkeypatch,
+        entry=[(999_999 if resting else 5, 0.1)],
+    )
+    s._native_bracket_exits = brackets  # the double arms them by default
+    if maker:
+        from backend_nautilus.signals.models import ExecutionConfig
+
+        for strategy in s._strategies.values():
+            strategy.execution = ExecutionConfig(
+                entry_order="limit", entry_offset_bps=1.0,
+                entry_timeout_seconds=600,
+            )
+    D.tick(s, v, 1_000, 50_000.0)
+    v.drop = lambda m: True
+    s._bridge._adapter.set("ohlcv_close", 50_000.0)
+    s._evaluate(float(B + v.t))
+    v.pump()  # the submit task starts before venue time moves
+    v.run_to(v.t + 40)
+    v.pump()
+    assert v.req["entry"] + v.req["target"] >= 1, v.reqt
+    assert s._native_open_trade is None
+    return s, v
+
+
+def _stop_and_wait(s, v, ms=8_000):
+    n = len(v.reqt)
+    s.stop()
+    v.pump()
+    _idle(v, ms)
+    log = _Log()
+    reason = runner._wait_for_shutdown_close_booking(s, log, wait_s=0.05)
+    return reason, log, [k for _t, k, _c in v.reqt[n:]]
+
+
+def _idle(v, ms):
+    end = v.t + ms
+    while v.t < end:
+        v.run_to(v.t + 50)
+        v.pump()
+
+
+@DIRS
+@BRACKETS
+def test_bar_close_shutdown_entry_filled_with_reports_lost_is_closed(
+    tmp_path, direction, brackets, monkeypatch,
+):
+    s, v = _bar_close_unanswered(tmp_path, direction, monkeypatch, brackets=brackets)
+    assert abs(v.pos) == pytest.approx(0.1)
+    reason, log, kinds = _stop_and_wait(s, v)
+    assert v.pos == 0 and not [o for o in v.o.values() if o["live"]], v.reqt
+    assert reason is None, (reason, v.reqt)
+    assert kinds.count("close") == 1
+    if brackets:
+        assert kinds.index("stop") < kinds.index("close"), kinds
+    else:
+        assert "stop" not in kinds, kinds
+    assert _booked(s) == pytest.approx(_cash(v), abs=0.02)
+    assert s._native_current_equity == pytest.approx(100_000.0 + _cash(v), abs=0.05)
+    assert s._current_position is None
+
+
+@DIRS
+@BRACKETS
+@pytest.mark.parametrize("maker", [False, True])
+def test_bar_close_shutdown_entry_still_resting_is_cancelled(
+    tmp_path, direction, brackets, maker, monkeypatch,
+):
+    s, v = _bar_close_unanswered(
+        tmp_path, direction, monkeypatch, brackets=brackets,
+        resting=True, maker=maker,
+    )
+    assert v.pos == 0
+    reason, log, kinds = _stop_and_wait(s, v, 4_000)
+    assert v.pos == 0 and not [o for o in v.o.values() if o["live"]], v.reqt
+    assert reason is None, (reason, v.reqt)
+    assert "close" not in kinds and "stop" not in kinds, kinds
+    assert not s.native_trade_history and s._current_position is None
+
+
+@DIRS
+@BRACKETS
+def test_bar_close_shutdown_close_refused_says_what_protects(
+    tmp_path, direction, brackets, monkeypatch,
+):
+    s, v = _bar_close_unanswered(tmp_path, direction, monkeypatch, brackets=brackets)
+    v.fail["close"] = lambda c: D.err(-1008, "x")
+    reason, log, kinds = _stop_and_wait(s, v, 11_000)
+    assert abs(v.pos) == pytest.approx(0.1)
+    assert reason and "remaining_quantity=0.100" in reason
+    message = " ".join(log.critical_messages)
+    assert "scripts/flatten_venue.py" in message
+    if brackets:
+        assert v.stops() + 1e-9 >= abs(v.pos)
+        assert "protective_stop_kept=true" in reason
+    else:
+        assert v.stops() == 0
+        assert "protective_stop_kept=false" in reason
+        assert "NO protective stop" in message
+        assert "this lane places no stop order" in message
+
+
+@DIRS
+def test_bar_close_shutdown_entry_fill_is_still_on_its_way(
+    tmp_path, direction, monkeypatch,
+):
+    s, v, watcher, fake = _bar_close_session(
+        tmp_path, direction, monkeypatch, entry=[(400, 0.1)],
+    )
+    D.tick(s, v, 1_000, 50_000.0)
+    s._bridge._adapter.set("ohlcv_close", 50_000.0)
+    s._evaluate(float(B + v.t))
+    reason, log, kinds = _stop_and_wait(s, v)
+    assert v.pos == 0 and not [o for o in v.o.values() if o["live"]], v.reqt
+    assert reason is None, (reason, v.reqt)
+    assert _booked(s) == pytest.approx(_cash(v), abs=0.02)
+
+
+@DIRS
+@BRACKETS
+@pytest.mark.parametrize("state", ["flat", "open"])
+def test_bar_close_normal_shutdown_sends_what_it_sent_before(
+    tmp_path, direction, brackets, state, monkeypatch,
+):
+    s, v, watcher, fake = _bar_close_session(
+        tmp_path, direction, monkeypatch, entry=[(5, 0.1)],
+    )
+    s._native_bracket_exits = brackets  # the double arms them by default
+    D.tick(s, v, 1_000, 50_000.0)
+    if state == "open":
+        s._bridge._adapter.set("ohlcv_close", 50_000.0)
+        s._evaluate(float(B + v.t))
+        _idle(v, 2_000)
+        assert abs(v.pos) == pytest.approx(0.1)
+    queries = v.position_queries
+    reason, log, kinds = _stop_and_wait(s, v)
+    # Requests, order and rows as measured on the pre-T31 base (19ec7fed).
+    cancels = ["cancel_stop", "cancel", "cancel"] if brackets else []
+    assert kinds == (cancels + ["close"] if state == "open" else []), kinds
+    assert v.pos == 0 and not [o for o in v.o.values() if o["live"]]
+    assert [(r["status"], r["exit_reason"]) for r in s.native_trade_history] == (
+        [("CLOSED", "end_of_data_force_close")] if state == "open" else []
+    )
+    assert v.position_queries == queries  # no shutdown read on a normal stop
+
+
+@DIRS
+def test_entries_are_held_while_market_streams_are_not_subscribed(tmp_path, direction):
+    from types import SimpleNamespace
+
+    s, v, watcher, fake = make_t31_session(tmp_path, direction, cool=10**7)
+    s._live_market_resubscribers = (
+        SimpleNamespace(hold_reason=lambda: "market_stream_resubscribing"),
+    )
+    D.enter(s, v, 1000)
+    run_with_watch(s, v, watcher, 1000, 1300)
+    assert v.req["entry"] == 0
+    refusals = s.evaluation_result_metadata()["entries_refused_by_reason"]
+    assert refusals.get("market_stream_resubscribing", 0) >= 1, refusals
+
+
+# ── -1007 on a submit: the venue may have executed the order ──────────────
+
+def _unknown(c):
+    return D.err(-1007, "Timeout waiting for response from backend server.")
+
+
+@DIRS
+@pytest.mark.parametrize("lane", ["intrabar", "bar_close"])
+@pytest.mark.parametrize("reports", ["delivered", "lost"])
+def test_entry_answered_1007_is_found_protected_and_booked(
+    tmp_path, direction, lane, reports, monkeypatch,
+):
+    if lane == "intrabar":
+        s, v, watcher, fake = make_t31_session(
+            tmp_path, direction, cool=10**7, entry=[(5, 0.1)],
+        )
+    else:
+        s, v, watcher, fake = _bar_close_session(
+            tmp_path, direction, monkeypatch, entry=[(5, 0.1)],
+        )
+    reconciler = s._live_mass_status_reconciler
+    reconciler._exposure_interval_ms = reconciler._interval_ms = 60_000.0
+    v.fail["entry:after"] = _unknown
+    if reports == "lost":
+        v.drop = lambda m: m.get("o", {}).get("c", "").endswith("-1")
+    D.tick(s, v, 1_000, 50_000.0)
+    if lane == "intrabar":
+        D.enter(s, v, 1_010)
+    else:
+        s._bridge._adapter.set("ohlcv_close", 50_000.0)
+        s._evaluate(float(B + v.t))
+    run_with_watch(s, v, watcher, v.t, 6_000, 50_000.0, dt=50)
+    assert abs(v.pos) == pytest.approx(0.1)
+    assert float(v.pf.net_position(v.inst.id)) == pytest.approx(v.pos)
+    assert v.stops() + 1e-9 >= abs(v.pos), v.reqt
+    fill = v.trades[0][1]
+    assert next(t for t, k, _ in v.reqt if k == "stop") - fill <= 2_500
+    assert v.req["entry"] == 1
+    assert [r["status"] for r in s.native_trade_history] == ["OPEN"]
+
+
+@DIRS
+def test_stop_answered_1007_and_never_placed_is_replaced(tmp_path, direction):
+    s, v, watcher, fake = make_t31_session(tmp_path, direction, cool=10**7)
+    refused = []
+
+    def once(c):
+        if refused:
+            return None
+        refused.append(c)
+        return _unknown(c)
+
+    v.fail["stop"] = once  # -1007 and the venue has no such order
+    D.enter(s, v, 1_000)
+    _, naked = run_with_watch(s, v, watcher, 1_000, 8_000, 50_000.0, dt=50)
+    assert refused and v.stops() + 1e-9 >= abs(v.pos) > 0, v.reqt
+    assert naked <= 3_000, (naked, v.reqt)
+
+
+@DIRS
+@pytest.mark.parametrize("lane", ["intrabar", "bar_close"])
+def test_entry_answered_1007_and_never_placed_ends_rejected(
+    tmp_path, direction, lane, monkeypatch,
+):
+    if lane == "intrabar":
+        s, v, watcher, fake = make_t31_session(tmp_path, direction, cool=10**7)
+    else:
+        s, v, watcher, fake = _bar_close_session(tmp_path, direction, monkeypatch)
+    v.fail["entry"] = _unknown
+    D.tick(s, v, 1_000, 50_000.0)
+    if lane == "intrabar":
+        D.enter(s, v, 1_010)
+    else:
+        s._bridge._adapter.set("ohlcv_close", 50_000.0)
+        s._evaluate(float(B + v.t))
+    run_with_watch(s, v, watcher, v.t, 6_000, 50_000.0, dt=50)
+    assert v.pos == 0 and v.req["entry"] == 1
+    assert [o.status.name for o in v.cache.orders()] == ["REJECTED"]
+    assert s._live_mass_status_reconciler.status()["unanswered_entries"] == []
+    assert s._current_position is None and not s.native_trade_history
+
+
+@DIRS
+def test_fill_of_a_reduce_only_order_is_not_booked_on_a_position_already_gone(
+    tmp_path, direction,
+):
+    s, v, watcher, fake = make_t31_session(tmp_path, direction, cool=10**7)
+    D.enter(s, v, 1_000)
+    run_with_watch(s, v, watcher, 1_000, 1_500, 50_000.0)
+    stop = next(o for o in v.o.values() if o.get("algo") and o["live"])
+    v.drop = lambda m: True
+    v.price(50_000.0 - v_sign(direction) * 300.0)  # the stop fills, unreported
+    for _ in range(20):
+        v.run_to(v.t + 10)
+        v.pump()
+    assert v.pos == 0
+    rec = s._live_mass_status_reconciler
+    order = v.cache.order(ClientOrderId(stop["c"]))
+    rec._cache_net = lambda: 0.0  # a position repair has already booked it
+
+    async def apply():
+        report, _ = await rec._single_order_report(stop["c"], order, float(B + v.t))
+        return await rec._apply_order_report(stop["c"], order, report, float(B + v.t))
+
+    task = v.loop.create_task(apply())
+    for _ in range(40):
+        v.run_to(v.t + 10)
+        v.pump()
+    assert task.result() is False
+    assert v.cache.order(ClientOrderId(stop["c"])).filled_qty.as_double() == 0.0
+
+
+def v_sign(direction):
+    return 1 if direction == "LONG" else -1
+
+
+@DIRS
+@pytest.mark.parametrize("lane", ["intrabar", "bar_close"])
+def test_second_ctrl_c_and_next_start_with_an_unanswered_entry(
+    tmp_path, direction, lane, monkeypatch,
+):
+    import logging
+    import threading
+    import time as _time
+
+    if lane == "intrabar":
+        s, v, watcher, fake = make_t31_session(
+            tmp_path, direction, cool=10**7, eo="limit_fok", entry=[(5, 0.1)],
+        )
+        v.drop = lambda m: True
+        s._live_mass_status_reconciler.poll = lambda *a, **k: None
+        D.enter(s, v, 1_000)
+    else:
+        s, v = _bar_close_unanswered(tmp_path, direction, monkeypatch, brackets=False)
+
+    async def silent(*a, **k):
+        raise TimeoutError("venue not answering")
+
+    for name in ("query_order", "query_algo_order", "query_futures_position_risk"):
+        setattr(v, name, silent)
+    s.stop()
+    v.pump()
+
+    # Second Ctrl+C: the node is stopped once and the bounded wait is skipped.
+    stops = []
+    node = type("Node", (), {})()
+    node.stop = lambda: stops.append(1)
+    node.kernel = type("K", (), {})()
+    node.kernel.loop = type("L", (), {})()
+    node.kernel.loop.call_soon_threadsafe = lambda fn: fn()
+    requested = threading.Event()
+    handler = runner._build_signal_handler(node, requested, logging.getLogger("t31"))
+    runner._SHUTDOWN_FORCE.clear()
+    try:
+        handler(2, None)
+        handler(2, None)
+        started = _time.monotonic()
+        log = _Log()
+        reason = runner._wait_for_shutdown_close_booking(s, log, wait_s=30.0)
+        assert _time.monotonic() - started < 1.0
+    finally:
+        runner._SHUTDOWN_FORCE.clear()
+    assert stops == [1]
+    assert reason and "shutdown_close_not_booked" in reason
+    assert "NOT VERIFIED" in " ".join(log.critical_messages)
+
+    # main() saves the open position, or the unconfirmed marker while an exit
+    # is pending; one of the two must be there for it never to save "flat".
+    if s._current_position is not None:
+        position = runner._serialize_open_position(s._current_position)
+    else:
+        assert s._pending_native_exit is not None
+        position = {"unconfirmed_exit": True, "exit_reason": "end_of_data_force_close"}
+    state_file = tmp_path / "state.json"
+    runner._save_state(
+        str(state_file), "bd", s._native_current_equity, position,
+        result_incomplete_reason=reason,
+    )
+    monkeypatch.undo()  # the next start builds its own, intrabar, strategy
+    state = runner._read_crash_recovery_state_mainnet(
+        str(state_file), str(tmp_path / "snapshot.json"), 100_000.0,
+    )
+    assert state["position"] is not None
+    for reconcile, refusal in (
+        (runner._reconcile_testnet_state, runner.TestnetReconciliationRefusedError),
+        (runner._reconcile_real_state, runner.RealReconciliationRefusedError),
+    ):
+        fresh, _ = R8._make(tmp_path / refusal.__name__, direction, cool=10**7)
+        with pytest.raises(refusal):
+            reconcile(fresh, state, portfolio_position=None)

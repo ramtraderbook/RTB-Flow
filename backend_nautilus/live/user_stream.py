@@ -551,3 +551,107 @@ def _extract_client_order_ids(obj: Any) -> list[str]:
     if isinstance(obj, (dict, list)):
         walk(obj)
     return found
+
+
+# Time the venue gets to send data for a stream after SUBSCRIBE was sent.
+MARKET_DATA_WAIT_S = 5.0
+MARKET_HOLD_REASON = "market_stream_resubscribing"
+
+
+class MarketStreamResubscriber:
+    """Repeat the SUBSCRIBE of a market client until every stream sends again.
+
+    After a reconnect the library sends SUBSCRIBE once and only warns when the
+    send fails; only the stream named in the URL comes back.  Entries are held
+    from the reconnect until each stream has delivered a message.
+    """
+
+    def __init__(
+        self,
+        ws_client: Any,
+        *,
+        retry_s: float = 0.5,
+        max_retry_s: float = MAX_RETRY_DELAY_S,
+        data_wait_s: float = MARKET_DATA_WAIT_S,
+    ) -> None:
+        self._ws = ws_client
+        self._retry_s = float(retry_s)
+        self._max_retry_s = float(max_retry_s)
+        self._data_wait_s = float(data_wait_s)
+        self._pending: dict[int, set[str]] = {}
+        self._generation: dict[int, int] = {}
+        self._episodes = 0
+        self._sends = 0
+        deliver = ws_client._handler
+
+        def watched(raw: bytes) -> Any:
+            if self._pending:
+                self._note(raw)
+            return deliver(raw)
+
+        # Set before connect: the socket keeps the handler it was built with.
+        ws_client._handler = watched
+        ws_client._resubscribe_client = self._resubscribe
+
+    def _note(self, raw: bytes) -> None:
+        try:
+            stream = json.loads(raw).get("stream")
+        except Exception:
+            return
+        for streams in self._pending.values():
+            streams.discard(stream)
+
+    def hold_reason(self) -> Optional[str]:
+        return MARKET_HOLD_REASON if any(self._pending.values()) else None
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "pending": sorted(s for v in self._pending.values() for s in v),
+            "episodes": self._episodes,
+            "subscribe_attempts": self._sends,
+        }
+
+    async def _resubscribe(self, client_id: int, streams: list[str]) -> None:
+        generation = self._generation.get(client_id, 0) + 1
+        self._generation[client_id] = generation
+        if not any(self._pending.values()):
+            self._episodes += 1
+        self._pending[client_id] = set(streams)
+        delay = self._retry_s
+        reported = False
+        while self._generation.get(client_id) == generation:
+            client = self._ws._clients.get(client_id)
+            if client is None:  # disconnected on purpose
+                self._pending.pop(client_id, None)
+                return
+            pending = self._pending.get(client_id)
+            if not pending:
+                break
+            self._sends += 1
+            try:
+                await client.send_text(json.dumps(
+                    self._ws._create_subscribe_msg(streams=sorted(pending)),
+                ).encode())
+                wait = self._data_wait_s
+                error = f"no data {wait:.1f} s after SUBSCRIBE"
+            except Exception as exc:
+                wait = delay * (1.0 - JITTER_FRACTION * random.random())
+                delay = min(self._max_retry_s, delay * 2)
+                error = f"{type(exc).__name__}: {exc}"
+            end = time.monotonic() + wait
+            while self._pending.get(client_id) and time.monotonic() < end:
+                await asyncio.sleep(min(0.05, wait))
+            if self._pending.get(client_id) and not reported:
+                reported = True
+                logger.critical(
+                    "[market_stream] market streams not subscribed since the "
+                    "reconnect (%s): %s; entries held, trying until they are",
+                    error, ", ".join(sorted(self._pending[client_id])),
+                )
+        if self._generation.get(client_id) == generation:
+            self._pending.pop(client_id, None)
+            if reported:
+                logger.info(
+                    "[market_stream] market streams flowing again (%d subscribe "
+                    "attempt(s) so far)", self._sends,
+                )

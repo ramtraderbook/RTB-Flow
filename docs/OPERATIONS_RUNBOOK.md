@@ -130,7 +130,8 @@ Las sesiones con órdenes contra un venue real (`--testnet-exec` con cualquier m
 
 - El snapshot publica `user_stream` (`state` = `alive`/`reopening`/`down`, `down_since_ms`, `down_reason`, `attempts`, `reconnects`, `deaf_reopens`, `last_error`). Al caer hay un `CRITICAL` con la hora (uno por episodio) y al volver una línea INFO.
 - Mientras no está vivo no se entra (`entries_refused_by_reason.user_stream_down`); stops, cierres y targets siguen. No hace falta reiniciar: se reabre sin rendirse (primer intento inmediato, espera creciente hasta 30 s).
-- Al apagar se consulta cada orden propia sin resultado, se cancela si sigue viva y, si llenó, se protege y se cierra (cota 9 s). Si el `CRITICAL` dice `NO protective stop` (`protective_stop_kept=false`), la posición está descubierta: aplanar ya con `scripts/flatten_venue.py` o a mano en el venue. El estado guardado lleva `protective_stop_kept` y `shutdown_truth`.
+- `entries_refused_by_reason.market_stream_resubscribing`: un stream de mercado no volvió tras reconectar; la sesión lo sigue pidiendo sola (`market_stream.pending` en el snapshot).
+- Al apagar se consulta cada orden propia sin resultado, se cancela si sigue viva y, si llenó, se protege y se cierra (cota 9 s). En `bar_close` sin native brackets no existe stop: si queda cantidad abierta el mensaje lo dice. Si el `CRITICAL` dice `NO protective stop` (`protective_stop_kept=false`), la posición está descubierta: aplanar ya con `scripts/flatten_venue.py` o a mano en el venue. El estado guardado lleva `protective_stop_kept` y `shutdown_truth`.
 
 ## Salud y despliegue de código
 

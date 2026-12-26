@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from nautilus_trader.model.identifiers import ClientOrderId
 
 import scripts.run_live_nautilus as runner
 from backend_nautilus.tests import _t9_live_venue_double as D
@@ -359,6 +360,12 @@ def test_provisional_stop_process_stop_and_death_before_identity_known(
     before_eq = s._native_current_equity
     before_req = len(v.reqt)
     # Graceful stop: leave the venue position and provisional stop untouched.
+    # S26: an own entry still live at the venue is cancelled, and nothing else.
+    own = [
+        o["c"] for o in v.o.values()
+        if o["live"] and not o["r"] and not o["c"].startswith("web")
+    ]
+    assert len(own) == (1 if path == "live_own" else 0)
     s.stop()
     v.pump()
     for _ in range(60):
@@ -368,7 +375,9 @@ def test_provisional_stop_process_stop_and_death_before_identity_known(
         (k, c) for _t, k, c in v.reqt[before_req:]
         if k in ("close", "stop", "cancel", "cancel_stop", "modify", "target")
     ]
-    assert requests == [], requests
+    assert requests == [("cancel", c) for c in own], requests
+    assert all(not v.o[c]["live"] and v.o[c]["z"] == 0 for c in own)
+    assert all(v.cache.order(ClientOrderId(c)).is_closed for c in own)
     assert v.pos == pytest.approx(expected)
     assert _covers(v) and len(_live_stops(v)) == 1
     assert s._native_current_equity == pytest.approx(before_eq)

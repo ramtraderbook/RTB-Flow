@@ -134,7 +134,13 @@ from nautilus_trader.execution.messages import (
     GeneratePositionStatusReports,
 )
 from nautilus_trader.execution.reports import ExecutionMassStatus, OrderStatusReport
-from nautilus_trader.model.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from nautilus_trader.model.enums import (
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TimeInForce,
+    TriggerType,
+)
 from nautilus_trader.model.identifiers import ClientOrderId, PositionId, VenueOrderId
 from nautilus_trader.model.objects import Quantity
 
@@ -557,6 +563,7 @@ class PeriodicMassStatusReconciler:
         self._install_activity_hooks()
         try:
             client.rtb_request_read = self.request_read
+            client.rtb_note_unknown_submit = self.note_unknown_submit
         except Exception:
             pass
 
@@ -566,6 +573,14 @@ class PeriodicMassStatusReconciler:
         self._requested_detection_cutoff_ms = max(cutoff, self._last_now_ms or 0.0)
         self._read_requested = True
         self._next_due_ms = self._last_now_ms
+
+    def note_unknown_submit(self, client_order_id: Any) -> None:
+        """An entry submit without outcome: ask for it at the stated time."""
+        cid = _cid_text(client_order_id)
+        if cid and cid not in self._unanswered_entries:
+            self._unanswered_entries[cid] = {
+                "submitted_ms": self._exchange_now_ms(), "attempts": 0,
+            }
 
     def request_close_confirmation_read(self) -> None:
         """Schedule one venue read at the exposure cadence after a close.
@@ -1701,7 +1716,7 @@ class PeriodicMassStatusReconciler:
                 trigger_price=trigger_price if has_trigger else None,
                 trigger_type=(
                     getattr(cache_order, "trigger_type", None)
-                    if has_trigger else None
+                    if has_trigger else TriggerType.NO_TRIGGER
                 ),
                 reduce_only=bool(getattr(cache_order, "is_reduce_only", False)),
             )

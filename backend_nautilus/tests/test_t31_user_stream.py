@@ -552,3 +552,128 @@ def test_first_try_of_a_later_outage_is_at_once_and_a_flapping_one_backs_off():
         assert watcher.is_alive()
 
     asyncio.run(scenario())
+
+
+# ── market streams: a SUBSCRIBE lost after a reconnect ────────────────────
+
+STREAMS = ["btcusdt@aggTrade", "btcusdt@kline_5m", "btcusdt@kline_1h"]
+
+
+class _FailingSends:
+    """The real client, whose first ``fail`` sends are refused as on testnet."""
+
+    def __init__(self, client, fail):
+        self._client, self.fail, self.sends = client, fail, 0
+
+    async def send_text(self, data, *args):
+        from nautilus_trader.core.nautilus_pyo3 import WebSocketClientError
+
+        self.sends += 1
+        if self.sends <= self.fail:
+            raise WebSocketClientError("Cannot send text: connection not active")
+        await self._client.send_text(data, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+
+def _market_reconnect(*, watched, fail, ignore=0):
+    """Reconnect the real market client; report what the server was asked."""
+    from nautilus_trader.adapters.binance.websocket.client import (
+        BinanceWebSocketClient,
+    )
+    from nautilus_trader.common.component import LiveClock
+
+    async def scenario():
+        asked, conns, delivered = [], [], []
+        ignored = [ignore]
+
+        async def handler(ws):
+            conns.append(ws)
+            subscribed = [ws.request.path.split("streams=")[1]]
+
+            async def feed():
+                while True:
+                    for stream in subscribed:
+                        await ws.send(json.dumps({"stream": stream, "data": {}}))
+                    await asyncio.sleep(0.02)
+
+            task = asyncio.ensure_future(feed())
+            try:
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    if msg.get("method") == "SUBSCRIBE":
+                        asked.append((len(conns), sorted(msg["params"])))
+                        if len(conns) > 1 and ignored[0]:
+                            ignored[0] -= 1
+                            continue
+                        subscribed.extend(
+                            p for p in msg["params"] if p not in subscribed
+                        )
+            except Exception:
+                pass
+            finally:
+                task.cancel()
+
+        async with ws_serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            loop = asyncio.get_running_loop()
+            client = BinanceWebSocketClient(
+                clock=LiveClock(), base_url=f"ws://127.0.0.1:{port}",
+                handler=delivered.append, handler_reconnect=None, loop=loop,
+            )
+            watcher = None
+            if watched:
+                from backend_nautilus.live.user_stream import (
+                    MarketStreamResubscriber,
+                )
+
+                watcher = MarketStreamResubscriber(
+                    client, retry_s=0.05, data_wait_s=0.4,
+                )
+            client._streams = list(STREAMS)
+            await client.connect()
+            await asyncio.sleep(0.2)
+            sends = _FailingSends(client._clients[0], fail)
+            client._clients[0] = sends
+            await conns[0].close()
+            assert await _wait_for(lambda: len(conns) >= 2, timeout=8.0)
+            held = []
+            if watcher is not None:
+                await _wait_for(lambda: watcher.hold_reason(), timeout=2.0)
+                held.append(watcher.hold_reason())
+                await _wait_for(lambda: not watcher.hold_reason(), timeout=8.0)
+                held.append(watcher.hold_reason())
+            else:
+                await asyncio.sleep(1.5)
+            delivered.clear()
+            await asyncio.sleep(0.3)
+            alive = {json.loads(raw)["stream"] for raw in delivered}
+            status = watcher.status() if watcher is not None else None
+            await client.disconnect()
+            return [a for a in asked if a[0] > 1], alive, held, status
+
+    return asyncio.run(scenario())
+
+
+def test_library_never_subscribes_again_when_the_send_after_a_reconnect_fails():
+    asked, alive, _held, _status = _market_reconnect(watched=False, fail=1)
+    assert asked == []
+    assert alive == {STREAMS[0]}  # only the stream in the URL comes back
+
+
+@pytest.mark.parametrize("fail,ignore", [(1, 0), (4, 0), (0, 1)])
+def test_market_streams_are_asked_again_and_entries_held_until_data_arrive(
+    fail, ignore, caplog,
+):
+    caplog.set_level(logging.INFO, logger="backend_nautilus.live.user_stream")
+    asked, alive, held, status = _market_reconnect(
+        watched=True, fail=fail, ignore=ignore,
+    )
+    assert alive == set(STREAMS)
+    assert held == ["market_stream_resubscribing", None]
+    assert asked and len(asked) == 1 + ignore
+    assert status["pending"] == [] and status["episodes"] == 1
+    lines = [r.getMessage() for r in caplog.records]
+    assert sum("market streams not subscribed" in m for m in lines) == 1
+    assert sum("market streams flowing again" in m for m in lines) == 1
