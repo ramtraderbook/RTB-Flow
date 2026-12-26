@@ -93,7 +93,7 @@ def test_unknown_residual_fee_is_declared_when_no_rate_is_known():
     assert "residual_price_unknown" not in (led["incomplete_reason"] or "")
 
 
-def test_row_projection_has_one_row_per_episode_and_exit_order():
+def test_row_projection_has_one_row_per_episode_and_exit_leg():
     ep = {
         "entry_side": "BUY", "own": True, "intervened": False,
         "opened_ts": 10, "closed_ts": 30, "result": -7.5,
@@ -101,15 +101,19 @@ def test_row_projection_has_one_row_per_episode_and_exit_order():
             {"own": True, "side": "BUY", "cid": "E", "order_id": "1",
              "qty": .1, "price": 100.0, "commission_account": .005, "ts": 10},
             {"own": True, "side": "SELL", "cid": "X1", "order_id": "2",
-             "qty": .04, "price": 110.0, "commission_account": .0022, "ts": 20},
+             "qty": .04, "price": 110.0, "commission_account": .0022, "ts": 20,
+             "close_order": True, "close_reason": "max_hold_time"},
             {"own": True, "side": "SELL", "cid": "X2", "order_id": "3",
-             "qty": .06, "price": 90.0, "commission_account": .0027, "ts": 30},
+             "qty": .06, "price": 90.0, "commission_account": .0027, "ts": 30,
+             "close_order": True, "close_reason": "max_hold_time"},
         ],
     }
     rows, _counter, _prev = YAMLSignalStrategy._project_episode_rows(
         [ep], [], next_id=0,
     )
-    assert [r["exit_client_order_id"] for r in rows] == ["X1", "X2"]
+    # Two closes of the bot are one exit leg: one row with both order ids.
+    assert [r["exit_client_order_ids"] for r in rows] == [["X1", "X2"]]
+    assert [r["exit_reason"] for r in rows] == ["max_hold_time"]
     assert sum(r["entry_quantity"] for r in rows) == pytest.approx(.1)
     assert sum(r["exit_fill_quantity"] for r in rows) == pytest.approx(.1)
     assert sum(r["realized_pnl"] for r in rows) == pytest.approx(-7.5)
@@ -117,7 +121,7 @@ def test_row_projection_has_one_row_per_episode_and_exit_order():
     rows2, _c2, _p2 = YAMLSignalStrategy._project_episode_rows(
         [ep], rows, next_id=10,
     )
-    assert len(rows2) == len(rows) == 2
+    assert len(rows2) == len(rows) == 1
     assert sum(r["realized_pnl"] for r in rows2) == pytest.approx(-7.5)
 
 

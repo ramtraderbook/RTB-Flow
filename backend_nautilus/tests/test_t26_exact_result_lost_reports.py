@@ -225,8 +225,8 @@ def test_episode_reconciliation_aligns_row_quantities(monkeypatch):
         "result": -26.443416, "trades": [
             {"own": True, "side": "BUY", "cid": "E", "order_id": "1", "qty": .03, "price": 49986.3, "commission_account": .749795},
             {"own": True, "side": "BUY", "cid": "E", "order_id": "1", "qty": .07, "price": 50007.9, "commission_account": 1.750277},
-            {"own": True, "side": "SELL", "cid": "X1", "order_id": "2", "qty": .03, "price": 49996.6, "commission_account": .749949},
-            {"own": True, "side": "SELL", "cid": "X2", "order_id": "3", "qty": .07, "price": 49697.0, "commission_account": 1.739395},
+            {"own": True, "side": "SELL", "cid": "X1", "order_id": "2", "qty": .03, "price": 49996.6, "commission_account": .749949, "close_order": True},
+            {"own": True, "side": "SELL", "cid": "X2", "order_id": "3", "qty": .07, "price": 49697.0, "commission_account": 1.739395, "close_order": True},
         ],
     }
     ledger = {
@@ -251,11 +251,11 @@ def test_episode_reconciliation_aligns_row_quantities(monkeypatch):
     )
     y.YAMLSignalStrategy._reconcile_native_ledger_on_close(st, {"ts_event": 0})
     rows = st.native_trade_history
-    assert len(rows) == 2
+    # X1 and X2 are both closes of the bot: one exit leg, one row (S24).
+    assert len(rows) == 1
     assert sum(r["entry_quantity"] for r in rows) == pytest.approx(.1)
     assert sum(r["exit_fill_quantity"] for r in rows) == pytest.approx(.1)
-    assert rows[0]["entry_quantity"] == pytest.approx(.03)
-    assert rows[1]["entry_quantity"] == pytest.approx(.07)
+    assert rows[0]["exit_client_order_ids"] == ["X1", "X2"]
     assert sum(r["realized_pnl"] for r in rows) == pytest.approx(-26.443416)
     assert not any(r.get("intervened") for r in rows)
 

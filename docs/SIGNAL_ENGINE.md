@@ -1099,12 +1099,49 @@ of the instrument rate and the real fee rate observed in the trades. When the
 price or the fee cannot be determined the incomplete reason names
 `residual_price_unknown` or `residual_fee_unknown`, so the daily loss never
 silently reads an optimistic value. The rows of a live intrabar session are a
-projection of the closed episodes, one row per episode and exit order, rebuilt
+projection of the closed episodes, one row per episode and exit leg, rebuilt
 from the ledger on every reconciliation instead of patched by matching ids;
 the sum of the row PnLs therefore equals the ledger by construction, including
 the worst known value of an incomplete episode. Ledger and row corrections are
 compared exactly (no 1e-3/1e-4 dead zone) before equity and the daily-loss gate
 read them, and a gate that tripped stays tripped.
+
+Episode cash is summed in Decimal from quantity, price and commission, then
+converted once to float. The daily-loss threshold is one pure rule,
+`execution_gate.daily_loss_reached`, used by the entry check, the close check
+and the late correction: loss is resolved UP and the cap DOWN at 1e-8 USDT
+(the venue resolution), so a float artifact at the exact cap still trips while
+a loss 0.00005 below the cap does not. A conflicting venue order id shared by
+two client ids no longer consumes the second order's client proof: the shared
+id is left ambiguous, the second proof stays and the episode remains marked
+incomplete. An empty current journal on restart does not erase a persisted
+incomplete mark.
+
+Each projected row keeps the original `opening_quantity` on every leg and sets
+`is_partial` true only on the legs that are not terminal. Exits of one episode
+that belong to the same leg are one row: a stop with its replacements and
+trailing stops, or a close with its retries; `take_profit_1` and
+`take_profit_2` stay separate. The row carries the weighted `exit_price`, the
+sum of quantities and fees, the reason of the leg, the last executed ids in
+`exit_client_order_id`/`exit_order_id` and every id of the leg in
+`exit_client_order_ids`/`exit_order_ids`. Two legs of different reason that
+fill in turns are two rows ordered by their last execution (the terminal row
+is the one with the last fill). The tags that name a leg are those of the
+order in the cache (a trade read from the venue journal has none). A
+`close_all_positions` order has no tags: it is a close because it is a
+reduce-only market order of the bot, all closes of one episode are one leg, and
+its reason is the one the strategy recorded when it asked for the close. An
+order with another `RTB-LEG:` tag keeps that tag as its reason. A new row takes
+the strategy name of its episode; `episode_intervened` only names a row of an
+intervened episode. Row readers: `native_trades_for_metrics` and
+the snapshot export `opening_quantity` as `entry_quantity` and pass
+`is_partial` (`closed_quantity` only on partials); the session list and fleet
+page read the snapshot summary (capital/pnl/position), not raw row ids; saved
+state persists capital, position, pending exit and the incomplete reason;
+`derive_mainnet_evidence.py` reads `pnl_total` and `CLOSED` rows;
+`compare_paper_replay.py` reads direction, exit reason, `pnl_net`, fees and
+`is_partial`; the daily trade count and cooldown come from `_daily_count` and
+`_last_signal_time`, never from the projected rows.
 
 ## Vigilancia del user stream (T31/S25) y apagado (S26)
 
