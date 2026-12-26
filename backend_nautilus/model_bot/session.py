@@ -46,6 +46,7 @@ QUOTE_MAX_AGE_MS = 10_000
 RETRY_AFTER_REJECT_MS = 5_000
 LOG_RETRY_DELAYS_S = (0.1, 0.2, 0.4, 0.8)
 LOG_PAUSE_AFTER_MS = 1500
+MAX_QUEUED_SAMPLES = 500
 
 
 class ExecutionPort(Protocol):
@@ -141,11 +142,30 @@ class PaperSession:
         self._log_failed_ms: int | None = None
         self._log_tries = 0
         self._last_tick_persist: int | None = None
+        self._steps_seen = 0
 
     # ── persistence helpers ──────────────────────────────────────────────
 
     def _now(self, now_ms: int | None = None) -> int:
         return int(now_ms if now_ms is not None else self.now_fn())
+
+    def _rebase_after_a_step(self, now_ms: int) -> None:
+        """A clock that went backwards must not leave anything waiting for the old time."""
+        if self.gate.steps == self._steps_seen:
+            return
+        self._steps_seen = self.gate.steps
+        state = self.state
+        state["retry_after_ms"] = min(int(state.get("retry_after_ms") or 0), now_ms)
+        if state.get("closing"):
+            state["closing"]["traded_ms"] = None
+        if state.get("open_order"):
+            state["open_order"]["posted_ts_ms"] = min(
+                int(state["open_order"].get("posted_ts_ms") or now_ms), now_ms)
+        state["last_equity_log_ts"] = self._last_tick_persist = self._history_wait = None
+        self.on_since_ms = min(int(self.on_since_ms or now_ms), now_ms)
+        if self._log_failed_ms is not None:
+            self._log_failed_ms = min(self._log_failed_ms, now_ms)
+        self._backoff.clear()
 
     def _persist(self, label: str) -> None:
         assert self.state is not None
@@ -175,7 +195,10 @@ class PaperSession:
         if state is None:
             return
         backlog.append([kind, payload])
-        del backlog[:-1000]
+        samples = [i for i, (queued, _) in enumerate(backlog) if queued == "equity"]
+        if len(samples) > MAX_QUEUED_SAMPLES:  # everything else is kept
+            for index in reversed(samples[1::2]):
+                del backlog[index]
         if self._log_failed_ms is None:
             self._log_failed_ms, self._log_tries = self._now(), 0
             self._schedule_log_retry(self._log_failed_ms)
@@ -253,7 +276,8 @@ class PaperSession:
         signed = float(order["quantity"]) * (1 if order["side"] == "BUY" else -1)
         # Its price is from when it was planned: not sent after an interruption.
         if (state["status"] != "running" or int(order.get("posted_ts_ms") or 0) + 60_000 < now_ms
-                or not self.gate.may_submit(now_ms, current, current + signed)):
+                or not self.gate.may_submit(now_ms, current, current + signed)
+                or (self._decision_withheld() and not is_reduction(current, current + signed))):
             self._drop_held_order()
             self._persist("order_withheld")
             return
@@ -324,6 +348,17 @@ class PaperSession:
             previous_status = "running"
 
         self.gate.bind(state)
+        self._steps_seen = 0
+        # Times left by a clock that was ahead must not make anything wait.
+        state["retry_after_ms"] = min(int(state.get("retry_after_ms") or 0), now)
+        if int(state.get("last_equity_log_ts") or 0) > now:
+            state["last_equity_log_ts"] = None
+        if state.get("closing"):  # any trade of this run is after the request
+            closing = state["closing"]
+            closing["requested_ms"] = min(int(closing.get("requested_ms") or now), now)
+            closing["steps"] = 0
+            if int(closing.get("traded_ms") or 0) > now:
+                closing["traded_ms"] = None
         self.store.repair_logs()
         state["log_seq"] = max(int(state.get("log_seq") or 0), self.store.last_log_seq())
         qty = float(state.get("position_qty", 0.0) or 0.0)
@@ -415,14 +450,16 @@ class PaperSession:
         self.state["data_safety"].update(self.gate.report(now_ms))
 
     def on_tick(self, price: float, ts_ms: int, now_ms: int | None = None,
-                size: float | None = None) -> None:
+                size: float | None = None, *, trade_id: str | None = None,
+                side: str | None = None) -> None:
         state = self.state
         if state is None:
             return
         now = self._now(now_ms)
-        trade = self.gate.observe_trade(price, size, ts_ms, now)
+        trade = self.gate.observe_trade(price, size, ts_ms, now, trade_id=trade_id, side=side)
         if not trade.accepted:
-            return  # older than the last one seen
+            return  # older than the last one seen, or repeated
+        self._rebase_after_a_step(now)
         self._withdraw_broken_order(now, increases_only=True)  # before the trade counts
         was_closing = state["status"] == "closing"
         self._update_data_safety_market(now)
@@ -487,7 +524,10 @@ class PaperSession:
         state = self.state
         assert state is not None
         price = self.gate.mark()
-        today = utc_date(now_ms)
+        if not self.gate.fresh(now_ms):  # limits, peak and day wait for a current mark
+            state["equity"] = equity_mark(state, price)
+            return {}
+        today = max(utc_date(self.gate.exchange_time(now_ms)), state.get("day_date") or "")
         if state.get("day_date") != today:
             eq_now = equity_mark(state, price)
             state["day_date"] = today
@@ -575,6 +615,8 @@ class PaperSession:
     def _request_close(self, reason: str, then: str, now_ms: int) -> None:
         """Cancel the resting order, sell or buy until flat, then become ``then``."""
         state = self.state
+        self.gate.see(now_ms)
+        self._rebase_after_a_step(now_ms)
         state["pending_decision"] = None
         state["retry_change"] = False
         state["last_target_handled_exposure"] = state["interrupted_change"] = None
@@ -585,7 +627,8 @@ class PaperSession:
             # Only trades from after this moment can close.
             state["closing"] = {
                 "then": then, "reason": reason, "requested_ms": int(now_ms),
-                "requested_ex_ms": self.gate.exchange_time(now_ms),
+                "after_ts": self.gate.newest_ts(),
+                "steps": self.gate.steps,
                 "traded_ms": None, "waiting": "waiting_for_data",
             }
             state["status"] = "closing"
@@ -614,7 +657,12 @@ class PaperSession:
         if state is None or state["status"] != "closing":
             return
         closing = state["closing"]
-        requested_ex = int(closing.get("requested_ex_ms") or closing.get("requested_ms") or now_ms)
+        self.gate.see(now_ms)
+        self._rebase_after_a_step(now_ms)
+        requested_ex = int(closing.get("after_ts") or 0)
+        if closing.get("steps") == self.gate.steps:  # else the request's clock was wrong
+            requested_ex = max(requested_ex,
+                               self.gate.to_exchange(closing.get("requested_ms") or now_ms))
         if price is not None and not self.gate.after(requested_ex):
             price = None
         if price is not None and closing.get("traded_ms") is None:
@@ -722,7 +770,7 @@ class PaperSession:
         if published_ms is None:
             return None
         price = self.gate.price(now_ms)
-        if price is not None and int(now_ms) - int(published_ms) <= 60_000:
+        if price is not None and self.gate.exchange_time(now_ms) - int(published_ms) <= 60_000:
             return price
         requests = state.setdefault("price_requests", [])
         if all(r[0] != int(decision_ts_ms) for r in requests):
@@ -783,12 +831,22 @@ class PaperSession:
         state = self.state
         assert state is not None
         now = self._now(now_ms)
-        check = validate_decision(loaded, now, max_age_ms=self.config.decision_max_age_ms)
+        self.gate.see(now)
+        self._rebase_after_a_step(now)
+        now_ex = self.gate.exchange_time(now)
+        check = validate_decision(loaded, now_ex, max_age_ms=self.config.decision_max_age_ms)
         dms = check.get("decision_ts_ms")
-        if dms is None:
-            return self.process_decision(check, now)
         last = state.get("last_processed_decision_ts")
+        gone = dms is None or (dms == last and not any(
+            parse_iso_ms(r.get("decision_ts")) == dms for r in loaded.get("history") or []))
+        if gone:
+            self._decision_gone(check.get("reason") or "history_missing", now)
+            return "unavailable"
+        if (last is None or dms > int(last)) and self.gate.untrusted(now):
+            return "waiting"  # its times cannot be judged by a wrong clock
         if last is not None and dms <= int(last):
+            if state.get("decision_gone") and dms == int(last):
+                self._decision_back()
             return "already_processed"
         if check["reason"] in ("history_missing", "history_inconsistent"):
             # The scorer writes score.json just before history.jsonl.
@@ -796,13 +854,13 @@ class PaperSession:
                 self._history_wait = (dms, now)
             if now - self._history_wait[1] < HISTORY_WAIT_MS:
                 return "waiting"
-        on_since = int(self.on_since_ms or now)
+        on_since = self.gate.to_exchange(self.on_since_ms or now)
         if check["usable"] and check["generated_at_ms"] < on_since:
             if on_since - check["generated_at_ms"] <= self.config.decision_max_age_ms:
                 check = {**check, "late": True}
             else:
                 check = {**check, "usable": False, "reason": "published_while_off"}
-        if not self.gate.seen_fresh and now - on_since < self.config.market_data_stale_ms:
+        if not self.gate.seen_fresh and now_ex - on_since < self.config.market_data_stale_ms:
             return "waiting"
         if last is not None:
             for rec in decisions_between(loaded.get("history") or [], int(last) + 1, dms - 1):
@@ -825,11 +883,43 @@ class PaperSession:
         })
         self._persist("decision_not_seen")
 
+    def _decision_withheld(self) -> bool:
+        """Missing or stale decision data: nothing opens or increases."""
+        return bool(self.state.get("decision_gone")
+                    or self.state["data_safety"]["decision_status"] == "stale")
+
+    def _decision_gone(self, reason: str, now_ms: int) -> None:
+        state = self.state
+        state["data_safety"]["decision_status"] = reason
+        state["data_safety"]["decision_reason"] = reason
+        state["decision_gone"] = True
+        order = state.get("open_order")
+        if (order and order.get("order_type") == "LIMIT" and order.get("status") != "canceling"
+                and self._resting_increase(order)):
+            state["interrupted_change"] = order.get("target_exposure")
+            self._begin_cancel_open_order("decision_unavailable", now_ms, merge=False)
+        self._persist("decision_unavailable")
+
+    def _decision_back(self) -> None:
+        """The same decision can be read again: plan its change at the current price."""
+        state = self.state
+        state["decision_gone"] = False
+        state["data_safety"]["decision_status"] = "ok"
+        state["data_safety"]["decision_reason"] = None
+        state["retry_change"], state["retry_after_ms"] = True, 0
+        state["last_target_handled_exposure"] = state["blocked_change"] = None
+        self._persist("decision_back")
+
     def check_decision_age(self, now_ms: int) -> None:
         state = self.state
         assert state is not None
         last = state.get("last_processed_decision_ts")
-        if last is None or int(now_ms) - int(last) <= DECISION_PERIOD_MS + self.config.decision_max_age_ms:
+        limit = DECISION_PERIOD_MS + self.config.decision_max_age_ms
+        if last is None or self.gate.untrusted(now_ms):
+            return
+        if self.gate.exchange_time(now_ms) - int(last) <= limit:
+            if state["data_safety"]["decision_reason"] == "no_new_decision":
+                self._decision_back()  # it only looked old on a wrong clock
             return
         state["data_safety"]["decision_status"] = "stale"
         state["data_safety"]["decision_reason"] = "no_new_decision"
@@ -940,6 +1030,7 @@ class PaperSession:
             return "already_processed"
 
         state["counters"]["decisions_received"] += 1
+        state["decision_gone"] = False
         state["data_safety"]["decision_ts"] = dms
         usable = bool(check.get("usable"))
         if not usable:
@@ -1126,7 +1217,7 @@ class PaperSession:
             size_increment=self.config.size_increment,
             min_notional=self.config.min_notional_usdt,
         )
-        data_safe = self.gate.fresh(now_ms)
+        data_safe = self.gate.fresh(now_ms) and not self._decision_withheld()
         if plan.skip_reason == "min_notional":
             state["counters"]["changes_skipped_minimum"] += 1
             state["unfilled_since_ms"] = state["blocked_change"] = None
@@ -1312,7 +1403,8 @@ class PaperSession:
             remaining = float(order["remaining_qty"])
             after = current + (remaining if side == "BUY" else -remaining)
             price = self.gate.reference_price()
-            if reposts <= 5 and price is not None and self.gate.may_submit(now, current, after):
+            if (reposts <= 5 and price is not None and self.gate.may_submit(now, current, after)
+                    and (is_reduction(current, after) or not self._decision_withheld())):
                 best_bid, best_ask = self.gate.quote(now)
                 limit, events = choose_limit_price(
                     side=side,
@@ -1552,6 +1644,9 @@ class PaperSession:
             state["last_target_handled_exposure"] = None
         if merge and float(order.get("remaining_qty", 0.0)) > SIZE_EPS:
             self._count_unfilled(order)
+        if reason in ("market_data_stale", "decision_unavailable", "decision_stale") \
+                and self._resting_increase(order):
+            self.gate.revoke(order["client_order_id"])
         order["status"] = "canceling"
         order["cancel_reason"] = reason
         self._log(
@@ -1646,6 +1741,9 @@ class PaperSession:
         if state is None:
             return 0
         now = self._now(now_ms)
+        if self.gate.untrusted(now):
+            return 0
+        now = self.gate.exchange_time(now)
         last = state.get("funding", {}).get("last_settlement_ts")
         if last is None:
             state["funding"]["last_settlement_ts"] = int(now)

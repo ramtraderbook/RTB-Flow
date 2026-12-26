@@ -1,7 +1,9 @@
 """500 account lives against an adversarial market; invariants after every step.
 
 The harness keeps its own truth (the exchange clock, what was delivered and
-when), so no invariant relies on what the freshness module believes.
+when), so no invariant relies on what the freshness module believes. The bot
+runs on the runner's SteadyClock while the host wall clock steps both ways.
+Every life ends with a liveness check: three minutes of good data.
 """
 from __future__ import annotations
 
@@ -13,6 +15,8 @@ import random
 import pytest
 
 from backend_nautilus.model_bot import session as session_module
+from backend_nautilus.model_bot.decisions import iso_ms
+from backend_nautilus.model_bot.freshness import SteadyClock
 from backend_nautilus.model_bot import state as state_module
 from backend_nautilus.tests.model_bot.conftest import make_config
 from backend_nautilus.tests.model_bot.venue import NOW
@@ -22,6 +26,7 @@ FIRST_SEED = int(os.environ.get("MAREA_SEED", "0"))
 STEPS = 45
 LATENCY_MS = 500   # the most a current trade takes to arrive
 FOUR_H = 4 * 3_600_000
+OWNER_PAUSES = ("manual_pause", "day_loss_pause", "drawdown_pause")
 
 
 class Killed(BaseException):
@@ -46,17 +51,24 @@ class Life:
         self.price = 50000.0
         self.backlog: list = []                  # trades not delivered yet
         self.history: list = []                  # delivered ones, for out-of-order repeats
-        self.decisions = 0
+        self.trades = 0
+        self.spent: dict = {}                    # exchange trade id -> volume filled
+        self.history_rows: list = []             # the scorer's history.jsonl
+        self.score = None                        # the scorer's score.json
+        self.missing = None                      # "score" or "history"
         self.cids: set = set()
         self.boot()
 
     # ── the machine ──────────────────────────────────────────────────────
 
-    def host(self):
+    def wall(self):
         return self.exchange + self.skew
 
+    def host(self):
+        return self.clock()
+
     def append(self, kind, row):
-        if self.host() < self.locked_until:
+        if self.exchange < self.locked_until:
             self.totals["locked_writes"] += 1
             raise PermissionError("sharing violation")
         self.real_append(kind, row)
@@ -68,6 +80,10 @@ class Life:
         self.rejections: list = []   # post-only rejections that come back late
         self.seen: list = []      # (exchange ts, arrival) accepted since this start
         self.close_asked = None
+        self.clock = SteadyClock(wall=lambda: self.wall() / 1000,
+                                 mono=lambda: (self.exchange - NOW + 5000) / 1000)
+        if self.skew:
+            self.totals["wrong_clock_starts"] += 1
         self.session = session_module.PaperSession(
             self.cfg, self.acc, self.store, self, now_fn=self.host,
             funding_provider=lambda ts: 0.0)
@@ -82,7 +98,7 @@ class Life:
         if not self.seen:
             return False
         ts, arrival = self.seen[-1]
-        return self.host() - arrival <= 60_000 and self.exchange - ts <= 65_000
+        return self.exchange - arrival <= 60_000 and self.exchange - ts <= 65_000
 
     def outage_since(self, posted_ex):
         """A hole of over 60 s in the delivered trades that ended after ``posted_ex``."""
@@ -133,6 +149,10 @@ class Life:
     def prepare_restore(self, price, quantity):
         pass
 
+    def spend(self, tid, size, quantity):
+        self.spent[tid] = self.spent.get(tid, 0.0) + quantity
+        assert self.spent[tid] <= size + 1e-9, ("trade volume spent twice", self.seed)
+
     def fill(self, order, quantity, price, rate):
         self.session.on_order_filled({
             "client_order_id": order["client_order_id"], "side": order["side"],
@@ -154,7 +174,7 @@ class Life:
             if self.resting.pop(cid, None):
                 self.session.on_order_rejected(cid, "POST_ONLY would cross", self.host())
 
-    def match(self, ts, price, size):
+    def match(self, ts, price, size, tid):
         for cid, order in list(self.resting.items()):
             if cid in self.rejections:
                 continue  # never reached the book
@@ -173,6 +193,7 @@ class Life:
                 assert not self.outage_since(order["posted_ex"]), \
                     ("increase filled after an outage", self.seed)
             self.filled[cid] = self.filled.get(cid, 0.0) + quantity
+            self.spend(tid, size, quantity)
             self.totals["limit_fills"] += 1
             self.fill(order, quantity, order["price"], 0.0002)
 
@@ -185,24 +206,30 @@ class Life:
         if r.random() < 0.04:
             move = r.choice([-1, 1]) * r.uniform(0.02, 0.12)  # gap either way
         self.price = round(self.price * (1 + move), 1)
+        self.trades += 1
         return (self.exchange, self.price,
-                round(r.choice([0.001, 0.002, 0.004, 0.05, 1.0]), 3))
+                round(r.choice([0.001, 0.002, 0.004, 0.05, 1.0]), 3), f"t{self.trades}")
 
     def arrive(self, trade):
-        ts, price, size = trade
-        arrival = self.host()
+        ts, price, size, tid = trade
+        arrival, now = self.exchange, self.host()
         last = self.seen[-1][0] if self.seen else self.session.state.get("last_trade_ts")
         if last is None or ts >= last:
             self.seen.append((ts, arrival))
             self.seen_price = price
         sandbox_first = self.rng.random() < 0.6
         if sandbox_first:
-            if self.session.gate.observe_trade(price, size, ts, arrival).accepted:
-                self.match(ts, price, size)
-        self.session.on_tick(price, ts, arrival, size)
+            self.venue_trade(trade, now)
+        self.session.on_tick(price, ts, now, size, trade_id=tid)
         if not sandbox_first:
-            self.match(ts, price, size)
+            self.venue_trade(trade, self.host())
         self.history = (self.history + [trade])[-20:]
+
+    def venue_trade(self, trade, now):
+        ts, price, size, tid = trade
+        if self.session.gate.observe_trade(price, size, ts, now, trade_id=tid,
+                                           consumer="venue").accepted:
+            self.match(ts, price, size, tid)
 
     def trade(self):
         trade = self.tick()
@@ -217,7 +244,8 @@ class Life:
         for _ in range(r.randint(1, 5)):
             self.exchange += length // 5
             self.price = round(self.price * (1 + r.gauss(0, 0.02)), 1)
-            made.append((self.exchange, self.price, 1.0))
+            self.trades += 1
+            made.append((self.exchange, self.price, 1.0, f"t{self.trades}"))
             if r.random() < 0.5:
                 self.session.maintain(self.host())
             if r.random() < 0.3:
@@ -238,6 +266,9 @@ class Life:
         if self.backlog:
             self.arrive(self.backlog.pop(0))
             self.totals["buffered"] += 1
+        elif self.history and self.rng.random() < 0.5:
+            self.arrive(self.history[-1])  # the newest again, after a reconnection
+            self.totals["repeated"] += 1
         elif self.history:
             self.arrive(self.rng.choice(self.history))  # out of order or repeated
             self.totals["out_of_order"] += 1
@@ -248,14 +279,59 @@ class Life:
                               self.host())
 
     def decide(self):
-        self.decisions += 1
         if self.rng.random() < 0.3:
             self.exchange += FOUR_H  # nothing arrives until this decision is read
-        dms = NOW + self.decisions * FOUR_H
-        self.session.process_decision({
-            "usable": True, "reason": None, "decision_ts_ms": dms, "decision_status": "applied",
-            "generated_at_ms": self.host(), "target_exposure": round(self.rng.uniform(-1, 1), 3),
-        }, self.host())
+        self.publish()
+        self.poll()
+
+    def publish(self):
+        dms = self.exchange - 720_000
+        row = {"decision_ts": iso_ms(dms // 1000 * 1000), "generated_at": iso_ms(self.exchange),
+               "decision_status": "applied", "previous_exposure": 0.0,
+               "target_exposure": round(self.rng.uniform(-1, 1), 3)}
+        self.score, self.missing = dict(row), None
+        self.history_rows = self.history_rows[-5:] + [row]
+
+    def source(self):
+        history = [] if self.missing == "history" else list(self.history_rows)
+        if self.missing == "score" or self.score is None:
+            return {"status": "missing", "reason": "missing_score", "score": None,
+                    "history": history}
+        return {"status": "ok", "score": self.score, "history": history}
+
+    def poll(self):
+        """What the strategy's timer does."""
+        now = self.host()
+        self.session.consume_source(self.source(), now)
+        self.session.check_decision_age(now)
+        self.session.maintain(now)
+        self.session.log_equity(now)
+
+    def lose_the_files(self):
+        self.missing = self.rng.choice(["score", "history", None])
+        self.totals["missing_files"] += self.missing is not None
+        self.poll()
+
+    def long_log_failure(self):
+        self.locked_until = float("inf")
+        for _ in range(5):  # fills and orders queue first
+            self.trade()
+            self.deliver()
+            self.poll()
+        def queued():
+            return {row["id"] for kind, row in self.session.state["log_backlog"]
+                    if kind != "equity"}
+
+        self.session._log("events", {"event": "marker"})  # something is always queued
+        before = queued()
+        for _ in range(self.rng.choice([30] * 9 + [1100])):  # then equity samples pile up
+            self.session.log_equity(self.host())
+            self.exchange += 61_000
+            if self.rng.random() < 0.02:
+                self.trade()
+        assert before <= queued(), ("orders, fills or events evicted", self.seed)
+        self.locked_until = self.exchange + self.rng.choice([1000, 600_000])
+        self.totals["long_log_failures"] += 1
 
     def command(self):
         name = self.rng.choice(["flatten", "flatten", "pause", "resume", "stop", "start"])
@@ -266,6 +342,12 @@ class Life:
 
     def step(self):
         roll = self.rng.random()
+        if self.rng.random() < 0.05:
+            self.lose_the_files()
+        if self.rng.random() < 0.006:
+            self.long_log_failure()
+        if self.rng.random() < 0.3:
+            self.poll()
         if roll < 0.12:
             self.decide()
         elif roll < 0.20:
@@ -282,14 +364,17 @@ class Life:
             self.exchange += self.rng.choice([2000, 11_000, 61_000])
             self.session.maintain(self.host())
         elif roll < 0.47:
-            self.locked_until = self.host() + self.rng.choice([100, 1000, 10_000])
+            self.locked_until = self.exchange + self.rng.choice([100, 1000, 10_000])
         elif roll < 0.49:
-            self.skew = self.rng.choice([0, 2000, -2000, 30_000, -30_000, 0])
+            self.skew = self.rng.choice([0, 2000, -2000, 30_000, -30_000, 3_600_000,
+                                         -3_600_000, 0])
+            self.totals["clock_steps"] += 1
         else:
             self.trade()
         if self.rng.random() < 0.8:
             self.deliver()
-        self.session.maintain(self.host()) if self.rng.random() < 0.3 else None
+        if self.rng.random() < 0.3:
+            self.session.maintain(self.host())
 
     def guarded(self, action, kill_chance):
         """Run one action, maybe dying at one of its writes, then restart."""
@@ -367,24 +452,64 @@ class Life:
             mark - Decimal(str(state["avg_entry_price"])))
         assert float(mine) == pytest.approx(float(cash + held * mark), abs=1e-5), self.seed
 
-    def finish(self):
-        """A healthy market again: everything closes, every line lands once."""
-        self.locked_until, self.backlog = 0, []
-        self.skew = 0
-        self.exchange += 120_000
-        self.trade()
-        self.deliver()
-        self.close_asked = self.close_asked or self.exchange
-        self.session.process_command("flatten", self.host())
-        for _ in range(60):
-            if self.session.state["status"] != "closing":
-                break
-            self.guarded(self.trade, 0.1)
-            self.guarded(self.deliver, 0.1)
-        for _ in range(3):
+    def good_data(self, minutes=3):
+        """Healthy market and logs; the host clock stays however wrong it is."""
+        end = self.exchange + minutes * 60_000
+        while self.exchange < end:
+            self.exchange += 2000
             self.trade()
             self.deliver()
+            while self.rejections:
+                self.reject()
+            self.deliver()
+            self.poll()
+            self.deliver()
+
+    def finish(self):
+        """Liveness: within 3 minutes of good data everything works again."""
+        self.locked_until, self.backlog = 0, []
+        if self.seed % 3 == 0:  # the files vanish and come back with the same decision
+            self.missing = "score"
+            self.poll()
+            self.deliver()
+        self.missing = None
+        self.exchange += 120_000
+        self.close_asked = self.close_asked or self.exchange
+        new_decision = self.seed % 3 != 0 or self.score is None
+        was_gone = self.session.state.get("decision_gone")
+        if new_decision:
+            self.publish()
+        self.good_data()
         state = self.session.state
+        closing = state["closing"] or {}
+        if closing and self.host() - closing["requested_ms"] < 30_000:
+            self.good_data(0.5)  # a limit crossed at the very end of the window
+        last = state.get("last_processed_decision_ts")
+        if self.score is not None and last is not None and self.exchange - last < 4 * 3_600_000:
+            assert not state["decision_gone"] \
+                and state["data_safety"]["decision_status"] != "missing_score", \
+                ("decision data never came back", self.seed)
+        assert state["status"] != "closing", ("close never done", self.seed, state["closing"])
+        assert state["status"] in ("running", "ended", "stopped") or (
+            state["status"] == "paused" and state["pause_reason"] in OWNER_PAUSES), \
+            ("stuck", self.seed, state["status"], state["pause_reason"])
+        assert self.session.gate.fresh(self.host()), ("data still unsafe", self.seed)
+        if state["status"] == "running" and (new_decision or was_gone) \
+                and state["data_safety"]["decision_status"] == "ok":
+            self.totals["live_running"] += 1
+            assert state["last_target_handled_exposure"] == state["target_exposure"], \
+                ("target not posted", self.seed, state["open_order"], state["retry_change"])
+            order = state["open_order"]
+            assert not order or order["client_order_id"] in self.resting, ("phantom", self.seed)
+        elif state["status"] == "running" and new_decision:
+            raise AssertionError(("decision not taken", self.seed, state["data_safety"]))
+        self.session.process_command("flatten", self.host())
+        self.close_asked = self.exchange
+        self.good_data()
+        state = self.session.state
+        closing = state["closing"] or {}
+        if closing and self.host() - closing["requested_ms"] < 30_000:
+            self.good_data(0.5)  # a limit crossed at the very end of the window
         assert state["status"] != "closing", ("never closed", self.seed)
         self.session.flush_logs(self.host())
         assert state["log_backlog"] == [], self.seed
@@ -401,7 +526,9 @@ class Life:
 def test_adversarial_market_never_breaks_an_invariant(tmp_path, monkeypatch):
     monkeypatch.setattr(state_module.os, "fsync", lambda fd: None)
     totals = dict.fromkeys(("limits", "limit_fills", "closes", "kills", "torn_lines", "outages",
-                            "buffered", "out_of_order", "locked_writes"), 0)
+                            "buffered", "out_of_order", "repeated", "locked_writes",
+                            "long_log_failures", "missing_files", "clock_steps",
+                            "wrong_clock_starts", "live_running"), 0)
     for seed in range(FIRST_SEED, FIRST_SEED + LIVES):
         life = Life(tmp_path / str(seed), seed, totals)
         life.guarded(life.trade, 0.0)

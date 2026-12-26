@@ -29,6 +29,7 @@ from backend_nautilus.model_bot.config import (  # noqa: E402
     load_bot_config,
 )
 from backend_nautilus.model_bot.decisions import write_decision_pair  # noqa: E402
+from backend_nautilus.model_bot.freshness import SteadyClock  # noqa: E402
 from backend_nautilus.model_bot.sandbox import (  # noqa: E402
     SandboxLiveExecClientFactory,
     build_node_config,
@@ -273,7 +274,8 @@ def main(argv: list[str] | None = None) -> int:
         data_clients={"BINANCE": data_config}, log_level=str(args.log_level).upper(),
     )
 
-    session = PaperSession(cfg, account, store, port=None, dry_run=args.dry_run)
+    clock = SteadyClock()  # a host clock step cannot distort ages or durations
+    session = PaperSession(cfg, account, store, port=None, now_fn=clock, dry_run=args.dry_run)
     session.fetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="model-paper-fetch")
     strategy = ModelPaperStrategy(
         bot_config=cfg,
@@ -281,6 +283,8 @@ def main(argv: list[str] | None = None) -> int:
         store=store,
         decision_source=cfg.decision_source,
         session=session,
+        now_fn=clock,
+        wall_fn=lambda: int(time.time() * 1000),
         dry_run=args.dry_run,
     )
     session.port = strategy

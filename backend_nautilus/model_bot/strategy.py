@@ -34,6 +34,7 @@ class ModelPaperStrategy(Strategy):
         session: PaperSession | None = None,
         port: Any = None,
         now_fn: Callable[[], int] | None = None,
+        wall_fn: Callable[[], int] | None = None,
         poll_interval_s: float | None = None,
         funding_provider: Callable[[int], float | None] | None = None,
         dry_run: bool = False,
@@ -46,6 +47,7 @@ class ModelPaperStrategy(Strategy):
         self.store = store
         self.decision_source = Path(decision_source)
         self._now_fn = now_fn if now_fn is not None else (lambda: int(time.time() * 1000))
+        self._wall_fn = wall_fn  # the heartbeat is read by others, so wall time
         self.poll_interval_s = float(
             poll_interval_s if poll_interval_s is not None else bot_config.poll_interval_s
         )
@@ -150,7 +152,8 @@ class ModelPaperStrategy(Strategy):
             return
         ts_ms = int(tick.ts_event) // 1_000_000
         try:
-            self.session.on_tick(float(tick.price), ts_ms, int(self._now_fn()), float(tick.size))
+            self.session.on_tick(float(tick.price), ts_ms, int(self._now_fn()), float(tick.size),
+                                 trade_id=str(tick.trade_id), side=str(tick.aggressor_side))
         except Exception as exc:
             self.session._log(
                 "events",
@@ -352,7 +355,8 @@ class ModelPaperStrategy(Strategy):
         if not self._started or self.session.state is None:
             return
         now = int(now_ms if now_ms is not None else self._now_fn())
-        self.session.state["last_heartbeat_ts"] = now
+        beat = int(self._wall_fn()) if self._wall_fn and now_ms is None else now
+        self.session.state["last_heartbeat_ts"] = beat
         if self.session.state["status"] == "restoring":
             self.session._persist("heartbeat_restoring")
             return
@@ -373,5 +377,5 @@ class ModelPaperStrategy(Strategy):
                     {"event": "funding_error", "error": f"{type(exc).__name__}: {exc}"},
                 )
             self._check_engine_position(now)
-            self.session.state["last_heartbeat_ts"] = int(now)
+            self.session.state["last_heartbeat_ts"] = beat
             self.session._persist("heartbeat")

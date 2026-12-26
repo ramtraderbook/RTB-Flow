@@ -207,8 +207,10 @@ class ModelPaperExecutionClient(SandboxExecutionClient):
             standalone = self.gate.now_fn == self._standalone_now
             arrival = ts_ms if standalone else self.gate.now_fn()
             if not self.gate.observe_trade(
-                    float(data.price), float(data.size), ts_ms, arrival).accepted:
-                return  # an older trade can neither fill nor move the book
+                    float(data.price), float(data.size), ts_ms, arrival,
+                    trade_id=str(data.trade_id), side=str(data.aggressor_side),
+                    consumer="venue").accepted:
+                return  # an older or repeated trade can neither fill nor move the book
             self._own_gate = (ts_ms, time.monotonic())
             self._last_data_ts_ns = max(self._last_data_ts_ns, ts)
             # trade_execution=False updates L1 book/last without matching.

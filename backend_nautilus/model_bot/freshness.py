@@ -1,23 +1,28 @@
 """The one place that answers whether market data is current enough to act on.
 
 Every trade and quote enters here with its exchange event time and its arrival
-(host) time. Orders are submitted, and resting orders filled, only through here.
+time. Orders are submitted, and resting orders filled, only through here. All
+times given to it come from one clock that the runner keeps step-free.
 
-Rules:
-* fresh: the newest accepted trade arrived within 60 s, its exchange time is
-  within 60 s of now, and the clock difference is tolerable;
+Rules (all limits inclusive):
+* fresh: the newest accepted trade arrived at most 60,000 ms ago, its exchange
+  time is at most 60,000 ms old, and the clock relation is trusted;
+* each exchange trade counts once (by trade id, else time, price, size, side);
 * a trade older than the last accepted one is ignored;
-* clock difference: the smallest ``arrival - exchange time`` of the trades that
-  arrived in the last 60 s. Up to 5 s either way is tolerated; more is unsafe
-  (``clock_difference``), whether the host clock or the feed is late;
+* clock relation: ``arrival - exchange time``, the smallest of the last 60 s.
+  It is trusted when within 5 s of the host clock, or after three trades that
+  agree over at least 10 s (a wrong host clock). Once trusted, data more than
+  5 s later than it is unsafe (``clock_difference``). A clock that goes
+  backwards is a step: unsafe until a trade agrees again;
 * quotes are used only if at most 10 s old by exchange time and by arrival;
-* a gap over 60 s between accepted trades, or a trade that is not current,
+* a gap over 60,000 ms between accepted trades, or a trade that is not current,
   breaks the feed: an order posted before that moment may only reduce, and an
   increase can never fill.
 """
 from __future__ import annotations
 
 from collections import deque
+import time
 from typing import Any, Callable, NamedTuple
 
 from .rules import is_reduction, through_price_reached
@@ -30,6 +35,18 @@ CLOCK_TOLERANCE_MS = 5_000
 class Trade(NamedTuple):
     accepted: bool
     fresh: bool
+
+
+class SteadyClock:
+    """Milliseconds from the wall clock at start, advanced only by monotonic time."""
+
+    def __init__(self, wall: Callable[[], float] = time.time,
+                 mono: Callable[[], float] = time.monotonic) -> None:
+        self._mono = mono
+        self._start = int(wall() * 1000) - int(mono() * 1000)
+
+    def __call__(self) -> int:
+        return self._start + int(self._mono() * 1000)
 
 
 def persisted_mark(state: dict[str, Any]) -> float:
@@ -49,32 +66,54 @@ class MarketGate:
         self.data = state
         self._arrival: int | None = None
         self._delays: deque = deque()  # (arrival, delay), delays increasing
+        self._base: int | None = None  # the trusted arrival - exchange time
+        self._run: tuple | None = None  # (delay, since, count) towards trusting one
+        self._latest = 0
+        self._stepped = False
+        self.steps = 0
         self._quote: tuple | None = None
         self._broken_ex = 0
-        self._last_key: tuple | None = None
-        self._last = Trade(False, False)
+        self._at_ts: tuple[int, dict] = (0, {})  # identities seen at the newest time
         self._orders: dict[str, tuple[int, bool]] = {}  # cid -> (posted, reduces only)
+        self._revoked: set[str] = set()
         self.seen_fresh = False
+
+    def see(self, now_ms: int) -> None:
+        """Notice a clock that went backwards."""
+        if int(now_ms) < self._latest - CLOCK_TOLERANCE_MS:
+            self.steps += 1
+            self._stepped = True
+            self._delays.clear()
+            self._run = None
+            self._arrival = None if self._arrival is None else int(now_ms)
+            self._latest = int(now_ms)
+        self._latest = max(self._latest, int(now_ms))
 
     # ── incoming data ────────────────────────────────────────────────────
 
     def observe_trade(self, price: float, size: float | None, ts_ms: int,
-                      arrival_ms: int) -> Trade:
-        key = (int(ts_ms), float(price), size)
-        if key == self._last_key:
-            return self._last  # the same trade, seen by the other consumer
+                      arrival_ms: int, *, trade_id: str | None = None,
+                      side: str | None = None, consumer: str = "session") -> Trade:
+        """Each consumer (session, venue) gets every exchange trade at most once."""
         ts, arrival = int(ts_ms), int(arrival_ms)
         previous = self.data.get("last_trade_ts")
         if previous is not None and ts < int(previous):
             return Trade(False, False)
+        key = str(trade_id) if trade_id else (float(price), size, side)
+        newest, seen = self._at_ts
+        if ts != newest:
+            seen = {}
+            self._at_ts = (ts, seen)
+        if key in seen:
+            verdict, consumers = seen[key]
+            if consumer in consumers:
+                return Trade(False, False)  # repeated: its volume was used
+            consumers.add(consumer)
+            return verdict
+        self.see(arrival)
         gap = previous is not None and ts - int(previous) > self.stale_ms
         gap = gap or (self._arrival is not None and arrival - self._arrival > self.stale_ms)
-        delay = arrival - ts
-        while self._delays and self._delays[-1][1] >= delay:
-            self._delays.pop()
-        self._delays.append((arrival, delay))
-        while self._delays[0][0] < arrival - self.stale_ms:
-            self._delays.popleft()
+        self._relate(arrival, arrival - ts)
         self._arrival = arrival
         self.data["last_price"] = float(price)
         self.data["last_price_ts"] = ts
@@ -83,8 +122,35 @@ class MarketGate:
         if gap or not fresh:
             self._broken_ex = ts
         self.seen_fresh = self.seen_fresh or fresh
-        self._last_key, self._last = key, Trade(True, fresh)
-        return self._last
+        seen[key] = (Trade(True, fresh), {consumer})
+        return seen[key][0]
+
+    def _relate(self, arrival: int, delay: int) -> None:
+        """Keep the recent smallest delay and decide which one is trusted."""
+        while self._delays and self._delays[-1][1] >= delay:
+            self._delays.pop()
+        self._delays.append((arrival, delay))
+        while self._delays[0][0] < arrival - self.stale_ms:
+            self._delays.popleft()
+        least = self._delays[0][1]
+        if self._base is None:
+            if abs(least) <= CLOCK_TOLERANCE_MS:
+                self._base, self._stepped = least, False
+        elif self._stepped:
+            if abs(least - self._base) <= CLOCK_TOLERANCE_MS:
+                self._base, self._stepped = least, False
+        elif least - self._base <= CLOCK_TOLERANCE_MS:
+            self._base = least
+        if self._base is not None and not self._stepped:
+            self._run = None
+            return
+        if self._run is None or abs(delay - self._run[0]) > CLOCK_TOLERANCE_MS:
+            self._run = (delay, arrival, 1)
+            return
+        agreed, since, count = min(delay, self._run[0]), self._run[1], self._run[2] + 1
+        self._run = (agreed, since, count)
+        if count >= 3 and arrival - since >= 10_000:
+            self._base, self._stepped, self._run = agreed, False, None
 
     def observe_quote(self, bid: float | None, ask: float | None, ts_ms: int,
                       arrival_ms: int) -> None:
@@ -96,14 +162,18 @@ class MarketGate:
     # ── answers ──────────────────────────────────────────────────────────
 
     def offset(self) -> int:
+        if self._base is not None:
+            return self._base
         return self._delays[0][1] if self._delays else 0
 
     def status(self, now_ms: int) -> tuple[bool, str | None]:
+        self.see(now_ms)
         if self._arrival is None or int(now_ms) - self._arrival > self.stale_ms:
             return False, "no_recent_trade"
-        if abs(self.offset()) > CLOCK_TOLERANCE_MS:
+        late = self._delays and self._delays[0][1] - self.offset() > CLOCK_TOLERANCE_MS
+        if self._base is None or self._stepped or late:
             return False, "clock_difference"
-        if int(now_ms) - int(self.data["last_trade_ts"]) > self.stale_ms:
+        if int(now_ms) - self.offset() - int(self.data["last_trade_ts"]) > self.stale_ms:
             return False, "no_recent_trade"
         return True, None
 
@@ -144,10 +214,15 @@ class MarketGate:
         return {"best_bid": self.data.get("best_bid"), "best_ask": self.data.get("best_ask")}
 
     def exchange_time(self, now_ms: int) -> int:
-        """Exchange time of ``now``, never earlier than it can be."""
-        if self._arrival is None:
+        """Exchange time of ``now``."""
+        if self._base is None:
             return int(now_ms)
-        return max(int(now_ms) - min(self.offset(), 0), int(self.data["last_trade_ts"]))
+        newest = int(self.data.get("last_trade_ts") or 0) if self._arrival is not None else 0
+        return max(int(now_ms) - self._base, newest)
+
+    def to_exchange(self, moment_ms: int) -> int:
+        """Exchange time of a past moment of the same clock."""
+        return int(moment_ms) - (self._base or 0)
 
     def after(self, moment_ex: int) -> bool:
         """Did the last trade of this run happen after ``moment_ex``?"""
@@ -165,6 +240,18 @@ class MarketGate:
 
     def knows(self, client_order_id: str) -> bool:
         return str(client_order_id) in self._orders
+
+    def untrusted(self, now_ms: int) -> bool:
+        """Trades are arriving but their clock relation is not settled yet."""
+        return (self._arrival is not None and (self._base is None or self._stepped)
+                and int(now_ms) - self._arrival <= self.stale_ms)
+
+    def newest_ts(self) -> int:
+        return int(self.data.get("last_trade_ts") or 0)
+
+    def revoke(self, client_order_id: str) -> None:
+        """A withdrawn increase cannot fill while its cancel is on the way."""
+        self._revoked.add(str(client_order_id))
 
     def lived_through_a_break(self, client_order_id: str) -> bool:
         posted = self._orders.get(str(client_order_id))
@@ -214,4 +301,5 @@ class MarketGate:
         # Through the limit: the fill is never better than the trade itself.
         if not through_price_reached(side, limit, trade_price, penetration_bps):
             return False
-        return posted[1] or (posted[0] >= self._broken_ex and self.fresh(now_ms))
+        return posted[1] or (str(client_order_id) not in self._revoked
+                             and posted[0] >= self._broken_ex and self.fresh(now_ms))

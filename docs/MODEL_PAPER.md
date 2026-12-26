@@ -81,17 +81,30 @@ Pass the same `--state-root` to `status`. Dry runs refuse the production folder.
 
 One module (`model_bot/freshness.py`) decides this for every order and fill.
 
-- **Fresh** means the newest trade arrived less than 60 seconds ago **and** its
-  exchange time is less than 60 seconds old. A trade older than the last accepted
+- **Fresh** means the newest trade arrived at most 60,000 ms ago **and** its
+  exchange time is at most 60,000 ms old. A trade older than the last accepted
   one is ignored. A quote is used only if at most 10 seconds old by exchange time.
-- **Clock difference**: the smallest (arrival time - exchange time) among the
-  trades of the last 60 seconds. Up to 5 seconds either way is accepted. More is
-  unsafe data, reason `clock_difference`, whether the computer clock is wrong or
-  the feed is that late.
+- **Each exchange trade counts once**, also if it is delivered again after a
+  reconnection. It is identified by the exchange trade id; without one, by time,
+  price, size and side, so two truly equal trades in the same millisecond count
+  as one (a fill is missed rather than invented).
+- **Clocks**: the bot runs on the wall time at its start plus monotonic time, so
+  a change of the computer clock while it runs changes nothing (the heartbeat
+  alone uses wall time). If the computer clock is more than 5 seconds wrong at
+  start, data is unsafe (`clock_difference`) until three trades agree over at
+  least 10 seconds; then exchange time is used and everything continues. After
+  that, data arriving more than 5 seconds late is unsafe.
 - **Without fresh data** nothing opens or increases. A resting increase is
   cancelled as soon as this is noticed. If an outage ended before it was noticed
-  (more than 60 seconds between two trades), the order counts as cancelled before
+  (more than 60,000 ms between two trades), the order counts as cancelled before
   the returning trade, so that trade cannot fill it.
+- **Without decision data** (score file missing or unreadable, history gone, or
+  no new decision for over 5 hours) a resting increase is withdrawn too. When the
+  same decision can be read again it is posted at the current price. Between the
+  decision hour and its publication the previous decision stays in force and its
+  order keeps resting.
+- **Loss limits, the end of the test and the day change** act only on a fresh
+  price. The day is the exchange's UTC day and never goes backwards.
 - A resting **reduction** may stay; it fills only at a price the returning trade
   is already through (never better than that trade).
 - When data returns, the change is posted again at the current price.
@@ -125,7 +138,8 @@ One module (`model_bot/freshness.py`) decides this for every order and fill.
   blocking the process. A resting order whose intent is not on disk yet is held
   back (closes are sent; their intent is in `state.json`). After 1.5 seconds the
   account pauses (`log_write_failed`) and keeps the unwritten lines in
-  `state.json`. Every line has an `id` (account-sequence), fixed before it is first
+  `state.json`. Orders, fills, events, decisions and limits are all kept; only
+  the minute equity samples are thinned. Every line has an `id` (account-sequence), fixed before it is first
   written: after a crash a line is never written twice, readers ignore a repeated
   id, and a half line left by a power cut is removed at start. It resumes by itself once they are written and the position equals
   the fill records, with no engine mismatch. A manual pause or a position mismatch
@@ -189,6 +203,21 @@ The hourly-flow service (port 8003) serves them read-only at
 `/api/hourly-flow/paper-status` and `/api/hourly-flow/paper-trades?account=A|B`.
 
 ## Limits of the simulation
+
+Known and accepted:
+
+- A trade that arrives up to 60,000 ms late but happened after the order was
+  posted may fill it.
+- A kill during a replay of queued log lines longer than 64 KB can leave
+  repeated physical rows; readers ignore them by `id`.
+- A torn line longer than 64 KB is not repaired.
+- The test that scans the source for direct use of market data is a guard
+  against mistakes, not against intent.
+- A feed that is already late when the bot starts cannot be told from a wrong
+  computer clock: after three agreeing trades over 10 seconds it is taken as
+  current.
+
+Other limits:
 
 - No order-book queue: a real order can wait behind others at the same price.
 - Trades that happen while the bot is off do not fill its resting order.
