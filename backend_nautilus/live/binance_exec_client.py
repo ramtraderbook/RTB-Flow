@@ -41,9 +41,14 @@ from nautilus_trader.adapters.binance.factories import (
     get_cached_binance_http_client,
     get_ws_base_url,
 )
+from nautilus_trader.adapters.binance.http.error import (
+    BinanceError,
+    get_binance_error_code,
+)
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.core.datetime import millis_to_nanos
+from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.live.factories import LiveExecClientFactory
 from nautilus_trader.model.identifiers import ClientOrderId, PositionId, Venue
 
@@ -56,6 +61,43 @@ CLOCK_OFFSET_MAX_ABS_MS = 5_000.0
 # A changed offset is adopted only when two measurements agree within this
 # tolerance (a real clock jump is accepted at once, a stray answer is ignored).
 CLOCK_OFFSET_AGREE_MS = 200.0
+# T25/Z6: a transient lookup failure (server busy, rate limit, clock, 5xx,
+# timeout, network) proves nothing about an order.  Retry it with exponential
+# backoff; never publish an OrderRejected or terminal state from it.
+LOOKUP_BACKOFF_BASE_MS = 1_000
+LOOKUP_BACKOFF_MAX_MS = 30_000
+_ABSENT_ORDER_CODES = (-2013, -2011)
+
+
+class RTBLookupTransientError(RuntimeError):
+    """A transient venue lookup failure: no order state may change from it."""
+
+
+def _is_authoritative_absence(exc: BaseException) -> bool:
+    try:
+        code = get_binance_error_code(exc)
+        if code is not None and int(code.value) in _ABSENT_ORDER_CODES:
+            return True
+    except Exception:
+        pass
+    message = getattr(exc, "message", None)
+    code = None
+    if isinstance(message, dict):
+        code = message.get("code")
+    elif isinstance(message, str):
+        import json as _json
+        try:
+            parsed = _json.loads(message)
+            if isinstance(parsed, dict):
+                code = parsed.get("code")
+        except Exception:
+            pass
+    if code is None:
+        code = getattr(exc, "code", None)
+    try:
+        return int(code) in _ABSENT_ORDER_CODES
+    except (TypeError, ValueError):
+        return "does not exist" in str(message).lower() or "unknown order" in str(message).lower()
 
 # Captured before any compatibility patch so both the subclass and a patched
 # stock instance call the real adapter implementations.
@@ -79,6 +121,10 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
             self._rtb_algo_synthetic_booked: set[str] = set()
         if not hasattr(self, "_rtb_clock_offset_ms"):
             self._rtb_clock_offset_ms: float | None = None
+        if not hasattr(self, "_rtb_lookup_state"):
+            # key -> {"last": "ok"|"absent"|"unknown", "failures": int,
+            # "next_ms": float, "last_error": str}
+            self._rtb_lookup_state: dict[str, dict[str, Any]] = {}
 
     # ── X3c: hold synthetic ALGO FINISHED up to 1 s ──────────────────────
     def rtb_held_finished_ids(self) -> set[str]:
@@ -253,16 +299,200 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
         if callable(request):
             request()
 
-    async def generate_order_status_report(self, command: Any) -> Any:
-        report = await super().generate_order_status_report(command)
-        if (
-            report is not None
-            and report.venue_position_id is None
-            and not getattr(self, "_is_dual_side_position", False)
-            and getattr(self, "use_position_ids", True)
+    def _rtb_clock_ms(self) -> float:
+        try:
+            return float(self._clock.timestamp_ms())
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _lookup_key(command: Any) -> str | None:
+        cid = getattr(command, "client_order_id", None)
+        if cid is not None:
+            text = str(getattr(cid, "value", cid))
+            if text and text != "None":
+                return "c:" + text
+        vid = getattr(command, "venue_order_id", None)
+        if vid is not None:
+            text = str(getattr(vid, "value", vid))
+            if text and text != "None":
+                return "v:" + text
+        return None
+
+    def rtb_lookup_authority(self, key: Any) -> str | None:
+        """Last answer authority for an order lookup key (cid text or v:<id>)."""
+        self._rtb_state_init()
+        text = str(getattr(key, "value", key) or "")
+        state = self._rtb_lookup_state.get("c:" + text)
+        if state is None:
+            state = self._rtb_lookup_state.get("v:" + text)
+        return state.get("last") if isinstance(state, dict) else None
+
+    def _rtb_note_lookup(
+        self, key: str | None, now_ms: float, last: str, error: Any = None,
+    ) -> None:
+        if not key:
+            return
+        self._rtb_state_init()
+        state = self._rtb_lookup_state.setdefault(key, {})
+        state["last"] = last
+        if last == "unknown":
+            failures = int(state.get("failures", 0) or 0) + 1
+            state["failures"] = failures
+            delay = min(
+                LOOKUP_BACKOFF_MAX_MS,
+                LOOKUP_BACKOFF_BASE_MS * (2 ** min(failures - 1, 5)),
+            )
+            state["next_ms"] = float(now_ms) + float(delay)
+            state["last_error"] = str(error)[:160] if error is not None else ""
+            if failures == 1 or failures % 5 == 0:
+                self._log.warning(
+                    f"Order status lookup {key} unavailable ({state['last_error']}); "
+                    f"no terminal state published; retry in {int(delay)} ms"
+                )
+        else:
+            state["failures"] = 0
+            state["next_ms"] = None
+            state["last_error"] = None
+
+    async def _rtb_parse_normal_report(self, command: Any) -> tuple[Any, str]:
+        cid_obj = getattr(command, "client_order_id", None)
+        vid_obj = getattr(command, "venue_order_id", None)
+        if vid_obj is not None:
+            binance_order = await self._http_account.query_order(
+                symbol=command.instrument_id.symbol.value,
+                order_id=int(vid_obj.value),
+            )
+        else:
+            binance_order = await self._http_account.query_order(
+                symbol=command.instrument_id.symbol.value,
+                orig_client_order_id=(
+                    cid_obj.value if cid_obj is not None else None
+                ),
+            )
+        if not binance_order or (
+            getattr(binance_order, "origQty", None)
+            and Decimal(binance_order.origQty) == 0
         ):
-            report.venue_position_id = PositionId(f"{report.instrument_id}-BOTH")
-        return report
+            return None, "absent"
+        report = binance_order.parse_to_order_status_report(
+            account_id=self.account_id,
+            instrument_id=self._get_cached_instrument_id(binance_order.symbol),
+            report_id=UUID4(),
+            enum_parser=self._enum_parser,
+            treat_expired_as_canceled=self._treat_expired_as_canceled,
+            ts_init=self._clock.timestamp_ns(),
+        )
+        return report, "ok"
+
+    async def generate_order_status_report(self, command: Any) -> Any:
+        """Authoritative-only order status lookup (T25/Z6).
+
+        A real report or the venue's -2013/-2011 answer may change order state.
+        Any other failure (server busy -1008, disconnected -1001, rate limit
+        -1003, clock -1021, 5xx, timeout, network) proves nothing: it is
+        retried with backoff and never becomes an OrderRejected or terminal
+        state.  Binance algo stops are tried after the normal endpoint, as the
+        stock futures adapter does.
+        """
+        self._rtb_state_init()
+        cid_obj = getattr(command, "client_order_id", None)
+        vid_obj = getattr(command, "venue_order_id", None)
+        if cid_obj is None and vid_obj is None:
+            return None
+        key = self._lookup_key(command)
+        now_ms = self._rtb_clock_ms()
+        state = self._rtb_lookup_state.get(key) if key else None
+        if (
+            isinstance(state, dict)
+            and state.get("next_ms") is not None
+            and now_ms < float(state["next_ms"])
+        ):
+            raise RTBLookupTransientError(
+                f"order status lookup backing off for {key} "
+                f"(next in {int(float(state['next_ms']) - now_ms)} ms)"
+            )
+        report = None
+        authoritative = False
+        transient_error: BaseException | None = None
+        # 1) Normal order endpoint.
+        try:
+            report, status = await self._rtb_parse_normal_report(command)
+            if status == "ok":
+                authoritative = True
+            else:
+                authoritative = True  # venue answered: no such normal order yet
+        except (BinanceError, OSError, TimeoutError, asyncio.TimeoutError) as exc:
+            if _is_authoritative_absence(exc):
+                authoritative = True
+            else:
+                transient_error = exc
+        if report is not None:
+            self._rtb_note_lookup(key, now_ms, "ok")
+            if (
+                report.venue_position_id is None
+                and not getattr(self, "_is_dual_side_position", False)
+                and getattr(self, "use_position_ids", True)
+            ):
+                report.venue_position_id = PositionId(f"{report.instrument_id}-BOTH")
+            return report
+        # 2) Algo order endpoint (stops): a real status wins even if the normal
+        # endpoint failed; only the arena's own answer can prove absence.
+        try:
+            algo_order = await self._futures_http_account.query_algo_order(
+                algo_id=int(vid_obj.value) if vid_obj is not None else None,
+                client_algo_id=cid_obj.value if cid_obj is not None else None,
+            )
+        except (BinanceError, OSError, TimeoutError, asyncio.TimeoutError) as exc:
+            if _is_authoritative_absence(exc):
+                algo_order = None
+                algo_absent = True
+            else:
+                algo_order = None
+                algo_absent = False
+                if transient_error is None:
+                    transient_error = exc
+        except Exception as exc:
+            # Non-network exceptions (e.g. a caller's explicit lookup stop)
+            # propagate: they must not be confused with a venue answer.
+            raise
+        else:
+            algo_absent = algo_order is None
+        if algo_order is not None:
+            try:
+                report = algo_order.parse_to_order_status_report(
+                    account_id=self.account_id,
+                    instrument_id=self._get_cached_instrument_id(algo_order.symbol),
+                    report_id=UUID4(),
+                    enum_parser=self._futures_enum_parser,
+                    ts_init=self._clock.timestamp_ns(),
+                )
+            except ValueError as exc:
+                self._rtb_note_lookup(key, now_ms, "unknown", exc)
+                raise RTBLookupTransientError(
+                    f"cannot parse algo order status for {key}: {exc}"
+                ) from exc
+            self._rtb_note_lookup(key, now_ms, "ok")
+            if (
+                report.venue_position_id is None
+                and not getattr(self, "_is_dual_side_position", False)
+                and getattr(self, "use_position_ids", True)
+            ):
+                report.venue_position_id = PositionId(f"{report.instrument_id}-BOTH")
+            return report
+        if transient_error is not None:
+            self._rtb_note_lookup(key, now_ms, "unknown", transient_error)
+            raise RTBLookupTransientError(
+                f"order status lookup failed for {key}: {transient_error}"
+            ) from transient_error
+        if authoritative and algo_absent:
+            self._rtb_note_lookup(key, now_ms, "absent")
+            return None
+        # Should not be reached; treat as unknown rather than absence.
+        self._rtb_note_lookup(key, now_ms, "unknown", "no authoritative answer")
+        raise RTBLookupTransientError(
+            f"order status lookup incomplete for {key}"
+        )
 
     def generate_order_filled(self, *args: Any, **kwargs: Any) -> None:
         self._rtb_state_init()

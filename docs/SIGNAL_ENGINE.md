@@ -947,3 +947,61 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
 - **Essential close vs venue throttle.** A crossed-level or exit-condition
   close is risk-reducing and is not delayed by a venue throttle raised by
   earlier stop rejections; its own rejected-close backoff still spaces retries.
+
+## T25 — unanswered lookups, provisional stop and shared trailing clock (S6, S19, S23, S24)
+
+- **Z5 ownership (S19/S24).** An unknown venue trade is of the bot only when
+  an own order with an unresolved outcome can explain it: same side, entry
+  (non-reduce-only), and remaining quantity at least the trade quantity. A
+  locally terminal order counts as unresolved only when a complete venue
+  trades answer shows an execution deficit on its own order. With every own
+  order resolved the unknown trade is foreign, also when the identity lookup
+  fails; an authoritative -2013 with no foreign identity and no own candidate
+  is left to the existing net-position proof. Capacity is never reused for
+  two unrelated venue orders. Every `await` in the hand/identity path is
+  followed by a fresh activity-sequence and cache-net check before anything is
+  written (a report arriving during the lookup is not repaired twice).
+- **Z6 lookup authority.** Only a real status or an authoritative absence
+  (-2013/-2011 under the present rules) changes an order. `-1008`, `-1001`,
+  `-1003`, `-1021`, 5xx, timeouts and network errors publish no `OrderRejected`
+  and no terminal state: the execution client (`binance_exec_client.py`)
+  retries the normal and algo endpoints with per-order exponential backoff
+  (1, 2, 4, 8, 16, 30 s, inside the request budget) and raises a transient
+  lookup error; a transient error on either endpoint never proves absence.
+  `_single_order_report` reports `query_failed` (no synthetic terminal report);
+  `_order_cid_at_venue` reports `unknown` with the same backoff; Nautilus'
+  in-flight checks (`_resolve_inflight_order` and
+  `_resolve_order_not_found_at_venue`) are guarded by the last lookup
+  authority: an unanswered lookup resets the retry counter and leaves the
+  order open, while authoritative absence still resolves under the present
+  rules. The stock full `generate_order_status_reports` remains error-swallowing
+  (`[]`) and is not used by the periodic reconciler; the maker-only guard keeps
+  its own `-1008`/timeout hold and -2013 absence path. Each behaviour is
+  exercised by `test_t25_lookup_authority.py`.
+- **Provisional protection (point 3).** Both ambiguous paths share one life:
+  (1) a missing order lookup failed while an own entry could explain the venue
+  position, and (2) a compatible own order is still live and the unknown venue
+  trade cannot be identified. While undecided the session holds new entries,
+  books nothing and sends no close; it places one reduce-only stop for the
+  whole venue quantity at the entry stop level, tagged
+  `RTB-LEG:provisional_stop` (submitted 250 ms after the first read so a
+  normal in-flight report can still arrive first). The provisional stop
+  becomes the normal stop when the entry is confirmed, is cancelled when the
+  position proves foreign or the venue turns flat, and if it fills while
+  undecided it is booked once when the entry identity is known (no second
+  close). A refused/crossed stop retries with bounded exchange-time spacing
+  without closing/booking; a long REST outage logs a periodic CRITICAL naming
+  the provisional stop/quantity/trigger and the operator action, and status
+  exposes `order_identity_unconfirmed`, `order_identity_hold_reason` and
+  `provisional_stop`. At shutdown or process death the venue position and its
+  real provisional stop are left untouched: no close, no booking, state saved
+  as flat for the bot with `foreign_position.source =
+  unresolved_order_identity`; the next start never adopts it. The orphan sweep
+  and late-stop sweep skip only the active provisional stop, stale-fill
+  rejection logs say whether entries are really halted and
+  `entry_execution_result_metadata`/snapshot exposes `entries_halted`.
+- **Z7 trailing dispatch clock (S23).** The normal grid move and a successful
+  queued/replacement retry share one dispatch clock
+  (`_intrabar_trailing_last_move_ms`) and enforce at least 1 s between two
+  moves in favour. A quantity change, a restored stop and the first stop of a
+  position never wait for it.

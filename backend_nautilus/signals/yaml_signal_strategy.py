@@ -1550,9 +1550,14 @@ class YAMLSignalStrategy(Strategy):
             self._intrabar_stop_queued_trigger = None
             self._intrabar_stop_retry_reset()
         else:
-            self._shutdown_leave_foreign_position()
+            _foreign_shutdown = self._shutdown_leave_foreign_position()
+            _unresolved_shutdown = (
+                None if _foreign_shutdown is not None
+                else self._shutdown_leave_unresolved_identity()
+            )
             if (
-                getattr(self, "_pending_native_entry", None) is not None
+                _unresolved_shutdown is None
+                and getattr(self, "_pending_native_entry", None) is not None
                 and getattr(self, "_native_open_trade", None) is None
             ):
                 self.__dict__["_shutdown_late_position"] = getattr(
@@ -1633,6 +1638,7 @@ class YAMLSignalStrategy(Strategy):
         elif (
             self._sim is None
             and not getattr(self, "_suppress_native_eod_close", False)
+            and self.__dict__.get("_shutdown_foreign_position") is None
             and self._current_position is not None
             and self._instrument_id is not None
         ):
@@ -2544,6 +2550,10 @@ class YAMLSignalStrategy(Strategy):
         if now_ms <= 0:
             return
         if YAMLSignalStrategy._shutdown_leave_foreign_position(self) is not None:
+            self.__dict__["_shutdown_retry_done"] = True
+            self._cancel_live_shutdown_close_retry_timer()
+            return
+        if self._shutdown_leave_unresolved_identity() is not None:
             self.__dict__["_shutdown_retry_done"] = True
             self._cancel_live_shutdown_close_retry_timer()
             return
@@ -5072,6 +5082,9 @@ class YAMLSignalStrategy(Strategy):
             result["safety_net"] = safety
             result["safety_net_count"] = int(safety.get("count", 0) or 0)
             result["safety_net_last"] = safety.get("last")
+            result["entries_halted"] = bool(
+                getattr(self, "_native_overfill_unrecovered", False)
+            )
         return result
 
     def set_signal_start_ms(self, ts_ms: int | None) -> None:
@@ -9301,6 +9314,14 @@ class YAMLSignalStrategy(Strategy):
             self._owner_call(
                 "on_order_filled_event", "on_order_filled_event", fill,
             )
+            try:
+                if self._protection_owner().is_provisional_stop_cid(cid):
+                    # T25: a provisional stop fill while order identity is
+                    # unresolved is booked once when the entry is known; never
+                    # book it as a stale fill, close or second exit now.
+                    return
+            except Exception:
+                pass
         if corrective_close_fill:
             self._owner_call(
                 "on_order_filled_corrective_close", "on_corrective_close_fill", fill,
@@ -11572,18 +11593,12 @@ class YAMLSignalStrategy(Strategy):
                     try:
                         _net = float(_portfolio.net_position(_instrument_id))
                     except Exception as _net_exc:
-                        # FIX (JD r2 LOW): a net_position READ FAILURE must NOT
-                        # resolve to "flat" (fail-OPEN) — that contradicts the
-                        # fail-closed intent of this halt and would let a new entry
-                        # pile onto a possibly still-open naked reverse (fabricated
-                        # PnL, fidelity break). An unreadable net is UNKNOWN, so
-                        # fail-CLOSED: halt new entries exactly as a confirmed
-                        # still-open reverse does. Deterministic (no wall-clock).
+                        # A net read failure is UNKNOWN, treated as still open.
                         _still_reverse = True
                         logger.critical(
                             "[native][bracket] net_position read FAILED during "
                             "compensating overfill-flatten reject (%s: %s) — net "
-                            "state UNKNOWN, failing CLOSED (new entries HALTED).",
+                            "state UNKNOWN, treated as still open.",
                             type(_net_exc).__name__, _net_exc,
                         )
                     else:
@@ -11601,16 +11616,28 @@ class YAMLSignalStrategy(Strategy):
                     _overfill_order is None
                     or "RTB-LEG:flatten_overfill" in _overfill_tags
                 )
-                if _still_reverse and _is_overfill_flatten:
+                _entries_halted = bool(_still_reverse and _is_overfill_flatten)
+                if _entries_halted:
                     self._native_overfill_unrecovered = True
+                if _entries_halted:
+                    _outcome_text = "STILL OPEN -> new entries HALTED (fail-closed)"
+                elif _still_reverse:
+                    _outcome_text = (
+                        "STILL OPEN -> entries NOT halted (not the overfill "
+                        "guard; stale-fill reconciliation is benign)"
+                    )
+                else:
+                    _outcome_text = "already flat -> entries NOT halted"
                 logger.critical(
                     "[native][bracket] compensating overfill-flatten %s (reason=%s) "
-                    "— naked reverse %s; overfill guard RE-ARMED so a subsequent "
-                    "overfill is caught. Manual intervention may be required.",
+                    "— naked reverse %s; entries_halted=%s; overfill guard %s. "
+                    "Manual intervention may be required.",
                     rejection_type,
                     reason,
-                    "STILL OPEN → new entries HALTED (fail-closed)"
-                    if _still_reverse else "already flat",
+                    _outcome_text,
+                    _entries_halted,
+                    "RE-ARMED so a subsequent overfill is caught"
+                    if _is_overfill_flatten else "not applicable",
                 )
                 return
 
@@ -12202,6 +12229,69 @@ class YAMLSignalStrategy(Strategy):
         if not isinstance(foreign, dict):
             return False
         return bool(foreign.get("cids"))
+
+    def _shutdown_leave_unresolved_identity(self) -> Optional[dict]:
+        """T25: leave an unresolved own-entry position and its provisional stop.
+
+        The bot must not close or book it while its order identity is still
+        unknown; the real reduce-only stop stays at the venue so a process
+        death remains protected, and the next start sees it as not flat/foreign.
+        """
+        if not _live_intrabar_active(self):
+            return None
+        rec = self.__dict__.get("_live_mass_status_reconciler")
+        unconfirmed = bool(
+            rec is not None
+            and getattr(rec, "_ownership_identity_unconfirmed", False)
+        )
+        owner = self.__dict__.get("_intrabar_protection_owner")
+        prov = None
+        if owner is not None:
+            getter = getattr(owner, "provisional_stop_status", None)
+            if callable(getter):
+                try:
+                    prov = getter()
+                except Exception:
+                    prov = None
+        if not unconfirmed and not (
+            isinstance(prov, dict) and not prov.get("cancelling")
+        ):
+            return None
+        net = YAMLSignalStrategy._live_venue_net(self)
+        side = None
+        qty = 0.0
+        if net is not None and abs(float(net)) > 1e-9:
+            side = "BUY" if float(net) > 0 else "SELL"
+            qty = abs(float(net))
+        if (side is None or qty <= 1e-12) and isinstance(prov, dict):
+            direction = prov.get("direction")
+            side = "BUY" if direction == "LONG" else (
+                "SELL" if direction == "SHORT" else None
+            )
+            qty = float(prov.get("quantity") or 0.0)
+        if side is None or qty <= 1e-12:
+            return None
+        payload = {
+            "side": side,
+            "qty": qty,
+            "source": "unresolved_order_identity",
+            "provisional_stop": prov,
+            "operator_action": (
+                "Verify the venue position and provisional stop by hand; the "
+                "bot does not adopt, close or count it while order identity is "
+                "unresolved; entries stay held next start."
+            ),
+        }
+        self.__dict__["_shutdown_foreign_position"] = payload
+        if not self.__dict__.get("_shutdown_unresolved_logged", False):
+            self.__dict__["_shutdown_unresolved_logged"] = True
+            logger.warning(
+                "[shutdown] leaving unresolved position untouched: %.6f %s; "
+                "provisional stop %s left at venue (no close, no booking); %s",
+                qty, side, (prov or {}).get("client_order_id"),
+                payload["operator_action"],
+            )
+        return payload
 
     def _shutdown_leave_foreign_position(self) -> Optional[dict]:
         """Log once and remember the hand position left untouched at shutdown."""
@@ -13232,6 +13322,8 @@ class YAMLSignalStrategy(Strategy):
             return False
         if _live_intrabar_active(self) and self._shutdown_leave_foreign_position() is not None:
             return False
+        if _live_intrabar_active(self) and self._shutdown_leave_unresolved_identity() is not None:
+            return False
         if not getattr(getattr(self, "_config", None), "live_mode", False):
             return False
         if getattr(self, "_current_position", None) is not None:
@@ -13262,6 +13354,8 @@ class YAMLSignalStrategy(Strategy):
         closed; False when the fills have not arrived yet.
         """
         if _live_intrabar_active(self) and self._shutdown_leave_foreign_position() is not None:
+            return True
+        if _live_intrabar_active(self) and self._shutdown_leave_unresolved_identity() is not None:
             return True
         if not self._shutdown_close_needs_booking():
             return True

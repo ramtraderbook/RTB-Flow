@@ -24,6 +24,8 @@ logger = get_logger("signals.yaml_signal_strategy")
 
 _MAX_STOP_RETRIES = 3
 _STOP_RETRY_SPACING_MS = 1000.0
+# T25: let an in-flight normal report arrive before the provisional stop is sent.
+_PROVISIONAL_SUBMIT_DELAY_MS = 250.0
 _CLOSE_RETRY_BASE_MS = 1000.0
 _CLOSE_RETRY_MAX_MS = 30000.0
 _CLOSE_UNCOVERED_MAX_MS = 2000.0
@@ -259,6 +261,9 @@ class IntrabarProtection:
         self.handled_terminal_ids: set[str] = set()
         self.processed_stop_accepts: set[str] = set()
         self.uncovered_attempted = False
+        # T25/S6,S24: one provisional reduce-only stop while the owner of a
+        # venue position is still being verified (attempted own entry).
+        self.provisional_stop: Optional[dict[str, Any]] = None
         self.deferred_target_totals: dict[str, float] = {}
         self.deferred_target_creation = False
         self.target_retry_at_ms: Optional[float] = None
@@ -987,6 +992,8 @@ class IntrabarProtection:
         A pending late-entry corrective row already owns its own slice with
         its own close/stop retries; never race it with a generic truth close.
         """
+        if self._identity_ambiguous():
+            return False
         if self.has_pending_corrective():
             return False
         net = self._venue_net()
@@ -1389,6 +1396,9 @@ class IntrabarProtection:
         self._episode_state_now()
         # Cancels and the flat-position sweep run even after the position closes.
         self._service_pending_cancels(now)
+        self._service_provisional_stop(now, price)
+        if self._identity_ambiguous():
+            return
         self._cancel_wrong_side_stops(now)
         # Late-entry corrective close (base position already flat or alongside
         # a newer position episode).
@@ -1815,6 +1825,338 @@ class IntrabarProtection:
                 last + _STOP_RETRY_SPACING_MS,
             )
 
+    # ── T25/S6,S24: provisional stop while ownership is unresolved ────────
+    def provisional_stop_status(self) -> Optional[dict[str, Any]]:
+        prov = self.provisional_stop
+        if not isinstance(prov, dict):
+            return None
+        cid = _cid(prov.get("cid"))
+        order = self._order(cid) if cid else None
+        return {
+            "client_order_id": cid,
+            "pending_client_order_id": _cid(prov.get("pending_cid")),
+            "last_client_order_id": _cid(prov.get("last_cid")),
+            "side": prov.get("side"),
+            "direction": prov.get("direction"),
+            "quantity": float(prov.get("quantity") or 0.0),
+            "trigger_price": prov.get("trigger"),
+            "accepted": bool(
+                prov.get("accepted")
+                or (order is not None and self._accepted(order))
+            ),
+            "fill_seen": bool(prov.get("fill_seen")),
+            "filled_qty": float(prov.get("fill_qty") or 0.0),
+            "crossed": bool(prov.get("crossed")),
+            "cancelling": bool(prov.get("cancelling")),
+            "entry_client_order_id": prov.get("entry_cid"),
+            "since_ms": prov.get("created_ms"),
+        }
+
+    def _identity_ambiguous(self) -> bool:
+        rec = getattr(self.s, "_live_mass_status_reconciler", None)
+        return bool(
+            rec is not None
+            and getattr(rec, "_ownership_identity_unconfirmed", False)
+        )
+
+    def is_provisional_stop_cid(self, cid: Any) -> bool:
+        prov = self.provisional_stop
+        text = _cid(cid)
+        if not isinstance(prov, dict) or not text:
+            return False
+        return text in {
+            _cid(prov.get("cid")),
+            _cid(prov.get("pending_cid")),
+            _cid(prov.get("last_cid")),
+        }
+
+    def _clear_provisional_stop(self) -> None:
+        prov = self.provisional_stop
+        if not isinstance(prov, dict):
+            return
+        ids = {
+            _cid(prov.get("cid")),
+            _cid(prov.get("pending_cid")),
+            _cid(prov.get("last_cid")),
+        }
+        for text in ids:
+            if not text:
+                continue
+            self.stop_ids.discard(text)
+            self.processed_stop_accepts.discard(text)
+            self.expected_stop_cancels.discard(text)
+            if _cid(getattr(self.s, "_bracket_sl_id", None)) == text:
+                self.s._bracket_sl_id = None
+        self.provisional_stop = None
+
+    def _notify_identity_resolved(
+        self, outcome: str = "confirmed", now_ms: Optional[float] = None,
+    ) -> None:
+        rec = getattr(self.s, "_live_mass_status_reconciler", None)
+        clear = getattr(rec, "_clear_identity_state", None)
+        if callable(clear):
+            try:
+                clear(outcome, float(now_ms or self._now_ms(None) or 0.0))
+            except Exception:
+                pass
+
+    def adopt_provisional_stop(
+        self, now_ms: Optional[float] = None, *, notify: bool = False,
+    ) -> Optional[str]:
+        """Promote the accepted provisional stop to the normal stop."""
+        prov = self.provisional_stop
+        if not isinstance(prov, dict):
+            return None
+        cid = _cid(prov.get("cid")) or _cid(prov.get("last_cid"))
+        pending = _cid(prov.get("pending_cid"))
+        if pending:
+            order_p = self._order(pending)
+            if order_p is not None and not _order_is_closed(order_p):
+                old = cid
+                if old:
+                    old_order = self._order(old)
+                    if old_order is not None and not _order_is_closed(old_order):
+                        self._cancel_order_cid(old, is_stop=True, order=old_order)
+                    self.stop_ids.discard(old)
+                cid = pending
+                order = order_p
+                self.stop_ids.add(cid)
+                self.s._bracket_sl_id = cid
+                if self._accepted(order):
+                    self.processed_stop_accepts.add(cid)
+        self.provisional_stop = None
+        if cid:
+            order = self._order(cid)
+            if order is not None and not _order_is_closed(order):
+                self.stop_ids.add(cid)
+                self.s._bracket_sl_id = cid
+                if self._accepted(order):
+                    self.processed_stop_accepts.add(cid)
+                self._reset_stop_retry()
+            else:
+                self.stop_ids.discard(cid)
+                if _cid(getattr(self.s, "_bracket_sl_id", None)) == cid:
+                    self.s._bracket_sl_id = None
+        if notify:
+            self._notify_identity_resolved("confirmed", now_ms)
+        return cid
+
+    def cancel_provisional_stop(
+        self, now_ms: Optional[float] = None, *, reason: str = "",
+    ) -> None:
+        prov = self.provisional_stop
+        if not isinstance(prov, dict) or prov.get("cancelling"):
+            return
+        prov["cancelling"] = True
+        prov["cancel_reason"] = str(reason)
+        cid = _cid(prov.get("cid")) or _cid(prov.get("pending_cid"))
+        if not cid:
+            self._clear_provisional_stop()
+            return
+        order = self._order(cid)
+        if order is None or _order_is_closed(order):
+            self._clear_provisional_stop()
+            return
+        self._cancel_order_cid(cid, is_stop=True, order=order, force=True)
+
+    def _submit_provisional_locked(
+        self, prov: dict[str, Any], now: float, quantity: float,
+        *, entry_cid: Optional[str] = None,
+    ) -> Optional[str]:
+        cid = self._submit_stop_order(
+            prov["side"], quantity, prov["trigger"], now_ms=now,
+            provisional=True,
+        )
+        if cid:
+            prov["cid"] = cid
+            prov["accepted"] = False
+            prov["retry_at_ms"] = None
+            if entry_cid:
+                prov["entry_cid"] = _cid(entry_cid)
+        else:
+            base = self.stop_retry_at_ms
+            next_at = (
+                float(base) if base is not None
+                else float(now) + _STOP_RETRY_SPACING_MS
+            )
+            prov["retry_at_ms"] = max(float(now) + 250.0, next_at)
+        return cid
+
+    def ensure_provisional_stop(
+        self, *, direction: str, quantity: float, trigger: float,
+        now_ms: Optional[float] = None, entry_cid: Optional[str] = None,
+    ) -> Optional[str]:
+        """Idempotently keep one reduce-only stop for the whole venue qty."""
+        if not self._live():
+            return None
+        direction = str(direction).upper()
+        if direction not in ("LONG", "SHORT"):
+            return None
+        now = self._now_ms(now_ms)
+        if now <= 0:
+            return None
+        qty = float(quantity)
+        trigger_f = float(trigger)
+        if not math.isfinite(qty) or qty <= 1e-12:
+            return None
+        if not math.isfinite(trigger_f) or trigger_f <= 0:
+            return None
+        prov = self.provisional_stop
+        if not isinstance(prov, dict):
+            prov = {
+                "side": "SELL" if direction == "LONG" else "BUY",
+                "direction": direction,
+                "quantity": qty,
+                "trigger": trigger_f,
+                "entry_cid": _cid(entry_cid),
+                "cid": None,
+                "pending_cid": None,
+                "last_cid": None,
+                "accepted": False,
+                "created_ms": float(now),
+                "retry_at_ms": float(now) + _PROVISIONAL_SUBMIT_DELAY_MS,
+                "fill_seen": False,
+                "fill_qty": 0.0,
+                "crossed": False,
+                "crossed_logged": False,
+                "cancelling": False,
+            }
+            self.provisional_stop = prov
+        elif prov.get("cancelling"):
+            return _cid(prov.get("cid"))
+        else:
+            prov["quantity"] = max(float(prov.get("quantity") or 0.0), qty)
+            prov["trigger"] = trigger_f
+            if entry_cid:
+                prov["entry_cid"] = _cid(entry_cid)
+        pending_cid = _cid(prov.get("pending_cid"))
+        if pending_cid:
+            p_order = self._order(pending_cid)
+            if p_order is not None and not _order_is_closed(p_order):
+                return pending_cid
+            prov["pending_cid"] = None
+        cid = _cid(prov.get("cid"))
+        order = self._order(cid) if cid else None
+        if cid and order is not None and not _order_is_closed(order):
+            if self._accepted(order):
+                prov["accepted"] = True
+            leaves = self._order_leaves(order)
+            if leaves + 1e-9 >= float(prov["quantity"]) - 1e-9:
+                return cid
+            retry_at = prov.get("retry_at_ms")
+            if retry_at is not None and now < float(retry_at) - 1e-9:
+                return cid
+            new_cid = self._submit_provisional_locked(
+                prov, now, float(prov["quantity"]),
+                entry_cid=prov.get("entry_cid"),
+            )
+            if new_cid:
+                prov["pending_cid"] = new_cid
+            return cid
+        if cid and (order is None or _order_is_closed(order)):
+            prov["last_cid"] = cid
+            prov["cid"] = None
+            self.stop_ids.discard(cid)
+            if _cid(getattr(self.s, "_bracket_sl_id", None)) == cid:
+                self.s._bracket_sl_id = None
+            prov["accepted"] = False
+            filled = _f(getattr(order, "filled_qty", 0.0)) if order is not None else 0.0
+            if filled > 1e-12:
+                prov["fill_seen"] = True
+                prov["fill_qty"] = max(float(prov.get("fill_qty") or 0.0), filled)
+            prov["retry_at_ms"] = float(now)
+        retry_at = prov.get("retry_at_ms")
+        if retry_at is not None and now < float(retry_at) - 1e-9:
+            return _cid(prov.get("cid"))
+        new_cid = self._submit_provisional_locked(
+            prov, now, float(prov["quantity"]), entry_cid=prov.get("entry_cid"),
+        )
+        return new_cid or _cid(prov.get("cid"))
+
+    def _service_provisional_stop(self, now: float, price: float = 0.0) -> None:
+        prov = self.provisional_stop
+        if not isinstance(prov, dict):
+            return
+        now = self._now_ms(now)
+        if prov.get("cancelling"):
+            cid = _cid(prov.get("cid")) or _cid(prov.get("pending_cid"))
+            if not cid:
+                self._clear_provisional_stop()
+                return
+            order = self._order(cid)
+            if order is None or _order_is_closed(order):
+                self._clear_provisional_stop()
+                return
+            self._cancel_order_cid(cid, is_stop=True, order=order, force=True)
+            return
+        pending = _cid(prov.get("pending_cid"))
+        if pending:
+            p_order = self._order(pending)
+            if p_order is not None and not _order_is_closed(p_order):
+                if self._accepted(p_order):
+                    prov["accepted"] = True
+                return
+            prov["pending_cid"] = None
+            if p_order is not None:
+                filled = _f(getattr(p_order, "filled_qty", 0.0))
+                if filled > 1e-12:
+                    prov["fill_seen"] = True
+                    prov["fill_qty"] = float(prov.get("fill_qty") or 0.0) + filled
+        cid = _cid(prov.get("cid"))
+        order = self._order(cid) if cid else None
+        if cid and order is not None and not _order_is_closed(order):
+            if self._accepted(order):
+                prov["accepted"] = True
+            return
+        if cid and (order is None or _order_is_closed(order)):
+            prov["last_cid"] = cid
+            prov["cid"] = None
+            self.stop_ids.discard(cid)
+            if _cid(getattr(self.s, "_bracket_sl_id", None)) == cid:
+                self.s._bracket_sl_id = None
+            prov["accepted"] = False
+            filled = _f(getattr(order, "filled_qty", 0.0)) if order is not None else 0.0
+            if filled > 1e-12:
+                prov["fill_seen"] = True
+                prov["fill_qty"] = max(float(prov.get("fill_qty") or 0.0), filled)
+                prov["retry_at_ms"] = None
+                return
+            if prov.get("retry_at_ms") is None:
+                prov["retry_at_ms"] = now + _STOP_RETRY_SPACING_MS
+        if prov.get("fill_seen"):
+            if (
+                float(prov.get("quantity") or 0.0)
+                - float(prov.get("fill_qty") or 0.0) <= 1e-9
+            ):
+                return
+        retry_at = prov.get("retry_at_ms")
+        if retry_at is not None and now < float(retry_at) - 1e-9:
+            return
+        trigger = _f(prov.get("trigger"))
+        direction = prov.get("direction")
+        if trigger > 0 and price and self._stop_passed(direction, trigger, float(price)):
+            prov["crossed"] = True
+            if not prov.get("crossed_logged"):
+                prov["crossed_logged"] = True
+                logger.critical(
+                    "[native] provisional stop %.6f %s at %s is already crossed "
+                    "by price %s while order identity is unresolved; retrying "
+                    "with bounded backoff, no close/book until identity is known",
+                    float(prov.get("quantity") or 0.0), prov.get("side"),
+                    trigger, price,
+                )
+            prov["retry_at_ms"] = now + _STOP_RETRY_SPACING_MS
+            return
+        qty = (
+            float(prov.get("quantity") or 0.0)
+            - float(prov.get("fill_qty") or 0.0)
+        )
+        if qty <= 1e-12:
+            return
+        self._submit_provisional_locked(
+            prov, now, qty, entry_cid=prov.get("entry_cid"),
+        )
+
     # ── stop submission / replacement ─────────────────────────────────────
     def _stop_failure(self, now: Optional[float], reason: str) -> bool:
         if not self._live():
@@ -1890,6 +2232,7 @@ class IntrabarProtection:
         now_ms: Optional[float] = None,
         replacement_trigger_target: Optional[float] = None,
         trailing_replacement: bool = False,
+        provisional: bool = False,
     ) -> Optional[str]:
         trade = getattr(self.s, "_native_open_trade", None)
         if trade is not None and trade is self.corrective_row:
@@ -1942,7 +2285,10 @@ class IntrabarProtection:
                 trigger_price=order_trigger,
                 trigger_type=TriggerType.LAST_PRICE,
                 reduce_only=True,
-                tags=["RTB-LEG:stop_loss"],
+                tags=(
+                    ["RTB-LEG:stop_loss", "RTB-LEG:provisional_stop"]
+                    if provisional else ["RTB-LEG:stop_loss"]
+                ),
             )
             self.s._record_fresh_order_role(order, "exit")
             cid = _cid(order.client_order_id)
@@ -2085,6 +2431,20 @@ class IntrabarProtection:
             trailing_replacement=bool(trailing),
         )
         if cid:
+            if trailing:
+                old_trigger = self._trigger_float(
+                    getattr(base_order, "trigger_price", None)
+                )
+                new_trigger = self._trigger_float(trigger)
+                side_name = _side(side)
+                better = False
+                if old_trigger is not None and new_trigger is not None:
+                    if side_name == "SELL":
+                        better = new_trigger > old_trigger + 1e-12
+                    elif side_name == "BUY":
+                        better = new_trigger < old_trigger - 1e-12
+                if better:
+                    self.s._intrabar_trailing_last_move_ms = _now
             if using_queued_trigger:
                 self.stop_queued_trigger = None
                 self.stop_queued_trailing = False
@@ -2557,6 +2917,12 @@ class IntrabarProtection:
         current_now = self._now_ms(None)
         fill_now = fill_ts / 1_000_000.0 if fill_ts > 0 else 0.0
         now = max(current_now, fill_now) if current_now > 0 else fill_now
+        adopted_cid = None
+        prov_entry = self.provisional_stop
+        if isinstance(prov_entry, dict) and not prov_entry.get("cancelling"):
+            adopted_cid = _cid(prov_entry.get("cid")) or _cid(prov_entry.get("last_cid"))
+            self.provisional_stop = None
+            self._notify_identity_resolved("confirmed", now)
         entry_cid = _cid(trade.get("entry_client_order_id"))
         if entry_cid and self.episode_entry_cid != entry_cid:
             # A new position episode starts with this entry order; keep any
@@ -2565,6 +2931,16 @@ class IntrabarProtection:
             self.episode_entry_cid = entry_cid
         elif entry_cid and not self.episode_entry_cid:
             self.episode_entry_cid = entry_cid
+        if adopted_cid:
+            adopt_order = self._order(adopted_cid)
+            if adopt_order is not None and not _order_is_closed(adopt_order):
+                self.stop_ids.add(adopted_cid)
+                self.s._bracket_sl_id = adopted_cid
+                if self._accepted(adopt_order):
+                    self.processed_stop_accepts.add(adopted_cid)
+                self._reset_stop_retry()
+            else:
+                adopted_cid = None
         if intended_qty is not None and _f(intended_qty) > 0:
             self.episode_intended_qty = _f(intended_qty)
         sl = getattr(pos, "current_sl", None)
@@ -2605,6 +2981,13 @@ class IntrabarProtection:
         has_stop_activity = bool(
             state["accepted_stops"] or state["pending_stops"] or state["executing_stops"]
         )
+        if adopted_cid and has_stop_activity:
+            self.pending_protection = None
+            self._ensure_stop_cover(now, resize_to_open=True, keep_intended=True)
+            state_after = self.classification()
+            if not sl or state_after["accepted_stops"] or state_after["executing_stops"]:
+                self._ensure_targets(now, grow=True)
+            return
         pending = self.pending_protection
         fill_record = {
             "price": fill_price,
@@ -2668,6 +3051,32 @@ class IntrabarProtection:
         if not text or not self._live():
             return False
         if text in self.processed_stop_accepts:
+            return True
+        prov = self.provisional_stop
+        if isinstance(prov, dict) and text in {
+            _cid(prov.get("cid")), _cid(prov.get("pending_cid")),
+        }:
+            if prov.get("cancelling"):
+                order_c = self._order(text)
+                if order_c is not None and not _order_is_closed(order_c):
+                    self._cancel_order_cid(
+                        text, is_stop=True, order=order_c, force=True,
+                    )
+                return True
+            self.processed_stop_accepts.add(text)
+            self._note_venue_ok()
+            if text == _cid(prov.get("pending_cid")):
+                old = _cid(prov.get("cid"))
+                prov["cid"] = text
+                prov["pending_cid"] = None
+                prov["accepted"] = True
+                old_order = self._order(old) if old else None
+                if old_order is not None and not _order_is_closed(old_order):
+                    self._cancel_order_cid(old, is_stop=True, order=old_order)
+                elif old:
+                    self.stop_ids.discard(old)
+            else:
+                prov["accepted"] = True
             return True
         if text not in self.stop_ids and text != _cid(getattr(self.s, "_bracket_sl_id", None)):
             rep = self.stop_replacement
@@ -2936,6 +3345,53 @@ class IntrabarProtection:
             )
         )
         order = self._order(text)
+        prov_term = self.provisional_stop
+        if isinstance(prov_term, dict) and text in {
+            _cid(prov_term.get("cid")), _cid(prov_term.get("pending_cid")),
+        }:
+            if prov_term.get("cancelling"):
+                self._remember_terminal(text)
+                self._clear_cancel_tracking(text, terminal=True)
+                self.stop_ids.discard(text)
+                self.processed_stop_accepts.discard(text)
+                if _cid(getattr(self.s, "_bracket_sl_id", None)) == text:
+                    self.s._bracket_sl_id = None
+                self._clear_provisional_stop()
+                return True
+            self._remember_terminal(text)
+            self._note_venue_error(now, reason)
+            self._clear_cancel_tracking(text, terminal=True)
+            self.stop_ids.discard(text)
+            self.processed_stop_accepts.discard(text)
+            if _cid(getattr(self.s, "_bracket_sl_id", None)) == text:
+                self.s._bracket_sl_id = None
+            if text == _cid(prov_term.get("pending_cid")):
+                prov_term["pending_cid"] = None
+                prov_term["retry_at_ms"] = float(now) + _STOP_RETRY_SPACING_MS
+            else:
+                prov_term["last_cid"] = text
+                prov_term["cid"] = None
+                prov_term["accepted"] = False
+                filled = _f(getattr(order, "filled_qty", 0.0)) if order is not None else 0.0
+                if filled > 1e-12:
+                    prov_term["fill_seen"] = True
+                    prov_term["fill_qty"] = max(
+                        float(prov_term.get("fill_qty") or 0.0), filled,
+                    )
+                    prov_term["retry_at_ms"] = None
+                else:
+                    if is_2021:
+                        prov_term["crossed"] = True
+                        if not prov_term.get("crossed_logged"):
+                            prov_term["crossed_logged"] = True
+                            logger.critical(
+                                "[native] provisional stop %s refused as already "
+                                "crossed (%s) while order identity is unresolved; "
+                                "retrying with bounded backoff, no close/book",
+                                text, reason,
+                            )
+                    prov_term["retry_at_ms"] = float(now) + _STOP_RETRY_SPACING_MS
+            return True
         # Our own cancel confirmation is never a lost stop.
         if text in self.corrective_stop_ids:
             self._remember_terminal(text)
@@ -3197,6 +3653,31 @@ class IntrabarProtection:
             return True
         if text in self.processed_stop_accepts:
             return True
+        prov_acc = self.provisional_stop
+        if isinstance(prov_acc, dict) and text in {
+            _cid(prov_acc.get("cid")), _cid(prov_acc.get("pending_cid")),
+        }:
+            if prov_acc.get("cancelling"):
+                if order_ev is not None and not _order_is_closed(order_ev):
+                    self._cancel_order_cid(
+                        text, is_stop=True, order=order_ev, force=True,
+                    )
+                return True
+            self.processed_stop_accepts.add(text)
+            self._note_venue_ok()
+            if text == _cid(prov_acc.get("pending_cid")):
+                old = _cid(prov_acc.get("cid"))
+                prov_acc["cid"] = text
+                prov_acc["pending_cid"] = None
+                prov_acc["accepted"] = True
+                old_order = self._order(old) if old else None
+                if old_order is not None and not _order_is_closed(old_order):
+                    self._cancel_order_cid(old, is_stop=True, order=old_order)
+                elif old:
+                    self.stop_ids.discard(old)
+            else:
+                prov_acc["accepted"] = True
+            return True
         if is_stop_tag and (pos_now is None or open_now <= 1e-12):
             if order_ev is not None and not _order_is_closed(order_ev):
                 self._cancel_order_cid(
@@ -3431,6 +3912,15 @@ class IntrabarProtection:
                     pending["young_overtake"] = True
                 return True
             no_such = True
+        prov_cancel = self.provisional_stop
+        if isinstance(prov_cancel, dict) and prov_cancel.get("cancelling") and text in {
+            _cid(prov_cancel.get("cid")), _cid(prov_cancel.get("pending_cid")),
+        }:
+            if no_such:
+                self._clear_cancel_tracking(text, terminal=True)
+                self._clear_provisional_stop()
+                return True
+            # keep retrying the cancel on its normal schedule
         if no_such:
             self.reconciled_missing_ids.add(text)
             self._clear_cancel_tracking(text, terminal=True)
@@ -3508,6 +3998,16 @@ class IntrabarProtection:
             return
         fill = _normalise_fill(fill)
         cid = _cid(fill.get("client_order_id"))
+        prov_fill = self.provisional_stop
+        if isinstance(prov_fill, dict) and cid and cid in {
+            _cid(prov_fill.get("cid")),
+            _cid(prov_fill.get("pending_cid")),
+            _cid(prov_fill.get("last_cid")),
+        }:
+            prov_fill["fill_seen"] = True
+            prov_fill["fill_qty"] = float(prov_fill.get("fill_qty") or 0.0) + _f(
+                fill.get("quantity"),
+            )
         if cid and cid in self.truth_close_ids:
             order = self._order(cid)
             if order is None or _order_is_closed(order):
@@ -3627,6 +4127,13 @@ class IntrabarProtection:
         if not text or not self._live():
             return False
         if text not in self.stop_ids:
+            return False
+        prov_late = self.provisional_stop
+        if (
+            isinstance(prov_late, dict)
+            and not prov_late.get("cancelling")
+            and text in {_cid(prov_late.get("cid")), _cid(prov_late.get("pending_cid"))}
+        ):
             return False
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
@@ -4290,6 +4797,16 @@ class IntrabarProtection:
                 or "RTB-LEG:stop_loss" in tags
                 or text in self.corrective_stop_ids
             )
+            prov_sweep = self.provisional_stop
+            if (
+                isinstance(prov_sweep, dict)
+                and not prov_sweep.get("cancelling")
+                and text in {
+                    _cid(prov_sweep.get("cid")),
+                    _cid(prov_sweep.get("pending_cid")),
+                }
+            ):
+                continue
             if not self._cancel_ready(now, text):
                 continue
             self._cancel_order_cid(text, is_stop=is_stop, order=order)
@@ -5304,6 +5821,10 @@ class IntrabarProtection:
             return
         now = self._now_ms(now_ms)
         if now <= 0:
+            return
+        if self._identity_ambiguous():
+            self._safety_net_start_ms = None
+            self._safety_net_logged = False
             return
         state = self._safety_net_state()
         if state is None:
