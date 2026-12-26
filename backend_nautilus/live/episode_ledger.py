@@ -107,37 +107,164 @@ def _execution_identities(trade: Mapping[str, Any]) -> set[tuple[str, str]]:
     return out
 
 
-def _drop_generated_duplicates(ordered: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop a generated fill id when a real venue trade is the same execution.
+def _proof_map(
+    ordered: list[dict[str, Any]],
+    order_filled_qty: Mapping[Any, Any] | None,
+) -> dict[str, float]:
+    """Known filled quantity per order identity, from caller or trade fields."""
+    proof: dict[str, float] = {}
+
+    def _put(key: Any, value: Any) -> None:
+        qty = _f(value)
+        if qty <= 0.0:
+            return
+        text = str(key or "")
+        if text:
+            proof[text] = max(proof.get(text, 0.0), qty)
+
+    if order_filled_qty:
+        for key, value in order_filled_qty.items():
+            if isinstance(key, tuple) and len(key) >= 2:
+                _put(key[1], value)
+            else:
+                _put(key, value)
+    for trade in ordered:
+        for field in (
+            "order_filled_qty", "filled_qty", "filled_quantity", "order_filled",
+        ):
+            value = trade.get(field)
+            if value is None:
+                continue
+            for token in _execution_identities(trade):
+                _put(token[1], value)
+    return proof
+
+
+def _select_generated(
+    generated: list[tuple[int, float]], needed: float,
+) -> set[int]:
+    """Choose invented records covering ``needed`` with the smallest quantity."""
+    if needed <= _EPS or not generated:
+        return set()
+    states: dict[float, tuple[int, ...]] = {0.0: ()}
+    cap = needed + max(qty for _, qty in generated) + _EPS
+    for index, qty in generated:
+        added: dict[float, tuple[int, ...]] = {}
+        for total, chosen in states.items():
+            nxt = round(total + qty, 9)
+            if nxt > cap:
+                continue
+            candidate = chosen + (index,)
+            old = added.get(nxt)
+            if old is None or len(candidate) < len(old):
+                added[nxt] = candidate
+        for total, chosen in added.items():
+            old = states.get(total)
+            if old is None or len(chosen) < len(old):
+                states[total] = chosen
+    candidates = [
+        (total, len(chosen), chosen)
+        for total, chosen in states.items()
+        if total + _EPS >= needed
+    ]
+    if not candidates:
+        return {index for index, _qty in generated}
+    _, _, best = min(candidates)
+    return set(best)
+
+
+def _drop_generated_duplicates(
+    ordered: list[dict[str, Any]],
+    order_filled_qty: Mapping[Any, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Collapse invented trade ids into real venue trades only one for one.
 
     A lost report can be booked first from a lookup with a generated trade id
-    (UUID) and later from the venue trade id (numeric).  Matching by order/cid,
-    side, quantity and price keeps the venue record only.
+    (UUID) and later from the venue trade id (numeric).  Within one order and
+    side, real numeric records are authoritative distinct fills.  Invented
+    records are dropped only to the extent real records (or the filled
+    quantity the order proves) cover the execution; extra invented records
+    remain, with their present fee/imputation handling, and later disappear
+    when the real venue trade ids arrive.
     """
-    real_keys: set[tuple[tuple[str, str], str, float, float]] = set()
-    for trade in ordered:
-        if not _is_venue_trade_id(trade):
-            continue
-        side = str(trade.get("side") or "")
-        qty = round(_f(trade.get("qty")), 9)
-        price = round(_f(trade.get("price")), 9)
+    proof = _proof_map(ordered, order_filled_qty)
+    parent = list(range(len(ordered)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    token_owner: dict[tuple[str, str], int] = {}
+    for index, trade in enumerate(ordered):
         for token in _execution_identities(trade):
-            real_keys.add((token, side, qty, price))
-    if not real_keys:
-        return ordered
-    out: list[dict[str, Any]] = []
-    for trade in ordered:
-        if not _is_venue_trade_id(trade):
-            side = str(trade.get("side") or "")
-            qty = round(_f(trade.get("qty")), 9)
-            price = round(_f(trade.get("price")), 9)
-            if any(
-                (token, side, qty, price) in real_keys
-                for token in _execution_identities(trade)
-            ):
-                continue
-        out.append(trade)
-    return out
+            if token in token_owner:
+                union(index, token_owner[token])
+            else:
+                token_owner[token] = index
+
+    groups: dict[tuple[int, str], list[int]] = {}
+    for index, trade in enumerate(ordered):
+        side = str(trade.get("side") or "")
+        groups.setdefault((find(index), side), []).append(index)
+
+    keep: set[int] = set()
+    for indices in groups.values():
+        real_indices = [
+            i for i in indices if _is_venue_trade_id(ordered[i])
+        ]
+        gen_indices = [
+            i for i in indices if not _is_venue_trade_id(ordered[i])
+        ]
+        keep.update(real_indices)
+        if not gen_indices:
+            continue
+        if not real_indices:
+            # All-known records are invented ids: keep the quantity while the
+            # real venue ids have not arrived (fees keep their present mark).
+            keep.update(gen_indices)
+            continue
+        proof_values = []
+        for index in indices:
+            for token in _execution_identities(ordered[index]):
+                value = proof.get(token[1])
+                if value:
+                    proof_values.append(value)
+        filled = max(proof_values) if proof_values else None
+        if filled is None:
+            # No authoritative filled quantity: only collapse when a real
+            # surplus proves an invented alias one for one in the same shape.
+            shapes: dict[tuple[float, float], tuple[list[int], list[int]]] = {}
+            for index in real_indices:
+                trade = ordered[index]
+                key = (round(_f(trade.get("qty")), 9), round(_f(trade.get("price")), 9))
+                shapes.setdefault(key, ([], []))[0].append(index)
+            for index in gen_indices:
+                trade = ordered[index]
+                key = (round(_f(trade.get("qty")), 9), round(_f(trade.get("price")), 9))
+                shapes.setdefault(key, ([], []))[1].append(index)
+            for real_list, gen_list in shapes.values():
+                if len(real_list) > len(gen_list):
+                    continue
+                keep.update(gen_list)
+            continue
+        real_qty = math.fsum(
+            _f(ordered[index].get("qty")) for index in real_indices
+        )
+        needed = float(filled) - real_qty
+        if needed <= _EPS:
+            continue
+        generated = [
+            (index, _f(ordered[index].get("qty"))) for index in gen_indices
+        ]
+        keep.update(_select_generated(generated, needed))
+    return [trade for index, trade in enumerate(ordered) if index in keep]
 
 
 def merge_venue_trades(
@@ -145,14 +272,16 @@ def merge_venue_trades(
     foreign_fills: Iterable[Mapping[str, Any]] = (),
     *,
     account_currency: str = "USDT",
+    order_filled_qty: Mapping[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """One list of venue trades, each booked once by trade id (own first).
 
     A duplicate trade seen from the REST read replaces a synthetic repair fill
     or a fill without a commission currency; the richer record wins. A record
     whose commission is in the account currency wins over another currency.
-    A generated trade id of the same order execution is dropped beside its real
-    numeric venue trade id.
+    Generated trade ids collapse into real numeric venue ids one for one per
+    order/side/quantity/price without going below the order's proven filled
+    quantity; an unproven invented slice is kept until real ids explain it.
     """
     account = str(account_currency or "USDT").upper()
     merged: dict[str, dict[str, Any]] = {}
@@ -200,7 +329,7 @@ def merge_venue_trades(
             ordered.append(trade)
     sorted_items = [_sort_key(item) for item in enumerate(ordered)]
     ordered = [trade for _, trade in sorted(zip(sorted_items, ordered), key=lambda x: x[0])]
-    return _drop_generated_duplicates(ordered)
+    return _drop_generated_duplicates(ordered, order_filled_qty)
 
 
 def _fee_rate_of(trades: Iterable[Mapping[str, Any]]) -> float:
@@ -385,6 +514,7 @@ def build_ledger(
     base_currency: str | None = None,
     venue_net: float | None = None,
     booked_results: Mapping[Any, float] | None = None,
+    order_filled_qty: Mapping[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the episodes from flat to flat of the known venue trades."""
     if trades is not None:
@@ -397,6 +527,7 @@ def build_ledger(
     else:
         trades = merge_venue_trades(
             own_fills, foreign_fills, account_currency=account_currency,
+            order_filled_qty=order_filled_qty,
         )
     for trade in trades:
         commission, reason = commission_in_account(

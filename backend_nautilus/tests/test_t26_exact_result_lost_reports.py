@@ -57,6 +57,7 @@ def test_generated_fill_id_duplicate_of_a_venue_trade_is_booked_once(direction):
     led = el.build_ledger(
         [entry, stop_real, stop_generated], [repair],
         venue_net=0.0, fee_rate=.00055,
+        order_filled_qty={"102": .1},
     )
     expected = (
         (-.1 * 50000.0 - 2.5) if buy == "BUY" else (.1 * 50000.0 - 2.5)

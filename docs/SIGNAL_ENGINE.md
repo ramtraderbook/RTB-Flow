@@ -1011,9 +1011,12 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
 - **One booking per venue fill, whatever its id.** A fill whose stream reports
   were lost can be booked first from an order lookup with a generated trade id
   (UUID) and later from the venue trade id (numeric) in the user-trades journal.
-  `merge_venue_trades` drops the generated record when the same order/cid, side,
-  quantity and price already has a real numeric venue trade, so the episode is
-  not split and no synthetic repair fill is kept to close a phantom episode.
+  `merge_venue_trades` replaces generated records by real numeric venue trades
+  only one for one, matched by count within the same order/cid, side, quantity
+  and price, and never drops below the filled quantity proven by the order (or
+  supplied as proof). Distinct equal slices survive; an unproven lookup slice
+  stays with its present fee/imputation marking until real ids arrive; when the
+  real slice ids cover the proven fill they replace the invented ones.
 - **Journal slices recover their own identity.** A journal slice read before its
   venue order id was mapped to the session (`own=False`) is attributed to the
   bot when its order id matches an already booked own fill. It is not treated as
@@ -1028,6 +1031,18 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   that other episode; it is not stolen by entry id. At close, row
   `entry_quantity`/`exit_fill_quantity` totals are aligned to the episode's
   venue quantities, and the `intervened` mark follows the final episode.
+- **Gate reads the reconciled close value.** In live intrabar sessions the
+  episode rows are reconciled before `_record_native_equity_snapshot` and
+  before `_maybe_trip_gate_on_daily_loss`, so a sticky daily-loss trip uses the
+  corrected close value, not the first Nautilus value. An incomplete episode
+  counts for the daily loss and equity with its worst known value. When a later
+  correction arrives (venue trades read after the close or an incomplete result
+  becomes complete), equity is recorded with the new value and the gate is
+  checked again; a trip is never cleared. In the merged real-operation branch
+  the close snapshot still emits the single corrected delta through
+  `_record_gate_realized_result`; later corrections forward only their equity
+  difference once with the exchange timestamp of the closed row, so the
+  persistent ledger neither loses the correction nor counts it twice.
 
 ## T27 — one provisional stop from doubt to proof (S6, S24)
 

@@ -10963,9 +10963,23 @@ class YAMLSignalStrategy(Strategy):
                 )
                 _snapshot_position = dict(position)
                 _snapshot_position["realized_pnl"] = _cum_pnl + _accrued_funding
-                self._record_native_equity_snapshot(_snapshot_position)
             else:
-                self._record_native_equity_snapshot(position)
+                _snapshot_position = position
+            # T26: in live intrabar sessions the row must be reconciled with
+            # the episode ledger before the equity snapshot and before the
+            # daily-loss gate reads the value; otherwise a sticky trip can fire
+            # on the wrong first value (or miss the corrected one).
+            _equity_target = None
+            if _live_intrabar_active(self):
+                _ledger_info = YAMLSignalStrategy._reconcile_native_ledger_on_close(
+                    self, position, apply_equity=False,
+                )
+                _equity_target = YAMLSignalStrategy._ledger_equity_target(
+                    self, _ledger_info,
+                )
+            self._record_native_equity_snapshot(
+                _snapshot_position, equity_target=_equity_target,
+            )
             # G6-a: evaluate the daily-loss kill-switch immediately after a
             # losing CLOSE latches `_native_current_equity`, instead of
             # waiting for the NEXT entry attempt (`allow_entry`'s own
@@ -12757,6 +12771,46 @@ class YAMLSignalStrategy(Strategy):
             return None
         return net if math.isfinite(net) else None
 
+    def _live_order_filled_quantities(self) -> dict[str, float]:
+        """Filled quantity per session order id from the cache (S20/S24)."""
+        proof: dict[str, float] = {}
+        cache = getattr(self, "cache", None)
+        iid = getattr(self, "_instrument_id", None)
+        if cache is None or iid is None:
+            return proof
+        try:
+            orders = list(cache.orders(instrument_id=iid) or [])
+        except Exception:
+            try:
+                orders = list(cache.orders() or [])
+            except Exception:
+                return proof
+        sid = str(getattr(self, "id", "") or "")
+        for order in orders:
+            if order is None:
+                continue
+            osid = str(getattr(order, "strategy_id", "") or "")
+            if osid == "EXTERNAL":
+                continue
+            if sid and osid and osid != sid:
+                continue
+            filled = self._native_float(getattr(order, "filled_qty", None))
+            if filled <= 0.0:
+                continue
+            keys: list[str] = []
+            cid = _order_cid_text(getattr(order, "client_order_id", None))
+            if cid:
+                keys.append(cid)
+            vids = [getattr(order, "venue_order_id", None)]
+            vids += list(getattr(order, "venue_order_ids", None) or ())
+            for vid in vids:
+                text = str(vid) if vid is not None else ""
+                if text and text != "None":
+                    keys.append(text)
+            for key in keys:
+                proof[key] = max(proof.get(key, 0.0), filled)
+        return proof
+
     def _live_episode_ledger(self) -> Optional[dict]:
         own = []
         foreign = [dict(f, own=False) for f in YAMLSignalStrategy._native_external_fills(self)]
@@ -12838,6 +12892,7 @@ class YAMLSignalStrategy(Strategy):
             ]
         merged = _episode_ledger.merge_venue_trades(
             own, foreign, account_currency=account,
+            order_filled_qty=YAMLSignalStrategy._live_order_filled_quantities(self),
         )
         venue = self._live_venue_net()
         if any(t.get("synthetic") for t in merged):
@@ -13649,6 +13704,94 @@ class YAMLSignalStrategy(Strategy):
         self.native_trade_history.append(row)
         return row
 
+    def _ledger_equity_target(self, info: dict | None) -> Optional[float]:
+        """Equity consistent with the reconciled rows (worst known if incomplete)."""
+        if not isinstance(info, dict):
+            return None
+        start = self.__dict__.get("_native_session_start_equity")
+        rows = [
+            r for r in getattr(self, "native_trade_history", []) or []
+            if isinstance(r, dict)
+        ]
+        if start is None or any(r.get("status") != "CLOSED" for r in rows):
+            return None
+        total = math.fsum(
+            self._native_float(r.get("realized_pnl")) for r in rows
+        )
+        worst = (
+            self._native_float(info.get("worst_adjustment"))
+            if info.get("incomplete") else 0.0
+        )
+        return max(0.0, float(start) + total + worst)
+
+    def _ledger_position_for_record(self, position: dict) -> dict:
+        """Position payload with a real exchange timestamp for the gate ledger."""
+        if not isinstance(position, dict):
+            return dict(position or {})
+        try:
+            ts = int(position.get("ts_event") or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        if ts > 0:
+            return position
+        latest = max(
+            (
+                int(self._native_float(r.get("exit_time") or 0))
+                for r in getattr(self, "native_trade_history", []) or []
+                if isinstance(r, dict) and r.get("status") == "CLOSED"
+            ),
+            default=0,
+        )
+        if latest > 0:
+            out = dict(position)
+            out["ts_event"] = latest
+            return out
+        return position
+
+    def _forward_gate_realized_delta(self, delta: float, position: dict) -> None:
+        """Send a later equity correction to the persistent gate ledger (if present)."""
+        recorder = getattr(self, "_record_gate_realized_result", None)
+        if not callable(recorder):
+            return
+        try:
+            value = float(delta)
+            if not math.isfinite(value) or abs(value) <= 1e-12:
+                return
+            recorder(value, self._ledger_position_for_record(position))
+        except Exception as exc:
+            logger.warning(
+                "[gate] could not forward a ledger correction delta: %s: %s",
+                type(exc).__name__, exc,
+            )
+
+    def _apply_incomplete_ledger_equity(
+        self, position: dict, info: dict, *, force: bool = False,
+    ) -> None:
+        """An incomplete result counts for the daily loss with its worst known value."""
+        target = YAMLSignalStrategy._ledger_equity_target(self, info)
+        if target is None:
+            return
+        old = self._native_current_equity
+        if abs(target - old) <= 1e-3:
+            return
+        _log_equity = logger.info if force else logger.critical
+        _log_equity(
+            "[native] equity %.6f does not follow the closed trades of the "
+            "session; corrected to %.6f", old, target,
+        )
+        self._native_current_equity = target
+        self._native_peak_equity = max(self._native_peak_equity, target)
+        self._native_mtm_peak_equity = max(self._native_mtm_peak_equity, target)
+        peak = self._native_peak_equity
+        self._native_ledger.record_equity({
+            "timestamp": (position or {}).get("ts_event"),
+            "equity": target,
+            "peak": peak,
+            "drawdown_pct": (target - peak) / peak * 100.0 if peak > 0.0 else 0.0,
+        })
+        YAMLSignalStrategy._forward_gate_realized_delta(self, target - old, position)
+        self._maybe_trip_gate_on_daily_loss()
+
     def _native_equity_follows_rows(self, position: dict, *, force: bool = False) -> None:
         """Flat: equity is the session start plus its closed rows (S24)."""
         if self.__dict__.get("_native_result_incomplete_reason") and not force:
@@ -13662,10 +13805,11 @@ class YAMLSignalStrategy(Strategy):
         ))
         if abs(target - self._native_current_equity) <= 1e-3:
             return
+        old = self._native_current_equity
         _log_equity = logger.info if force else logger.critical
         _log_equity(
             "[native] equity %.6f does not follow the closed trades of the "
-            "session; corrected to %.6f", self._native_current_equity, target,
+            "session; corrected to %.6f", old, target,
         )
         self._native_current_equity = target
         self._native_peak_equity = max(self._native_peak_equity, target)
@@ -13677,11 +13821,12 @@ class YAMLSignalStrategy(Strategy):
             "peak": peak,
             "drawdown_pct": (target - peak) / peak * 100.0 if peak > 0.0 else 0.0,
         })
+        YAMLSignalStrategy._forward_gate_realized_delta(self, target - old, position)
         self._maybe_trip_gate_on_daily_loss()
 
     def _reconcile_native_ledger_on_close(
-        self, position: dict, *, force: bool = False,
-    ) -> None:
+        self, position: dict, *, force: bool = False, apply_equity: bool = True,
+    ) -> Optional[dict]:
         """Apply the S24 episode ledger to rows, equity, saved state and daily loss."""
         if not _live_intrabar_active(self) and not force:
             return
@@ -13899,17 +14044,21 @@ class YAMLSignalStrategy(Strategy):
                     "trades (%d row(s)): %s",
                     len(changes), "; ".join(changes),
                 )
-            if incomplete:
-                start = self.__dict__.get("_native_session_start_equity")
-                if start is not None and worst_adjustment < 0.0:
-                    target = max(0.0, float(start) + math.fsum(
-                        self._native_float(r.get("realized_pnl")) for r in closed_rows
-                    ) + worst_adjustment)
-                    if target < self._native_current_equity:
-                        self._native_current_equity = target
-                        self._maybe_trip_gate_on_daily_loss()
-            else:
-                YAMLSignalStrategy._native_equity_follows_rows(self, position, force=force)
+            info = {
+                "incomplete": incomplete,
+                "worst_adjustment": worst_adjustment,
+                "closed_rows": closed_rows,
+                "changes": list(changes),
+            }
+            if apply_equity:
+                if incomplete:
+                    YAMLSignalStrategy._apply_incomplete_ledger_equity(
+                        self, position, info, force=force,
+                    )
+                else:
+                    YAMLSignalStrategy._native_equity_follows_rows(
+                        self, position, force=force,
+                    )
             owner = self.__dict__.get("_intrabar_protection_owner")
             if owner is not None:
                 crow = getattr(owner, "corrective_row", None)
@@ -13918,6 +14067,7 @@ class YAMLSignalStrategy(Strategy):
                     owner.corrective_close_ids.clear()
                     owner.corrective_retry_at_ms = None
                     owner.corrective_retry_count = 0
+            return info
         except Exception as exc:
             logger.critical(
                 "[native] ledger close check failed: %s: %s",
@@ -13925,7 +14075,9 @@ class YAMLSignalStrategy(Strategy):
                 exc_info=True,
             )
 
-    def _record_native_equity_snapshot(self, position: dict) -> None:
+    def _record_native_equity_snapshot(
+        self, position: dict, *, equity_target: float | None = None,
+    ) -> None:
         cumulative_pnl = self._native_float(position.get("realized_pnl"))
         delta = cumulative_pnl - self._native_last_realized_pnl
         trade = getattr(self, "_native_open_trade", None)
@@ -13934,6 +14086,11 @@ class YAMLSignalStrategy(Strategy):
             delta -= total - trade.get("imputed_fees_charged", 0.0)
             if "imputed_fees_total" in trade:
                 trade["imputed_fees_charged"] = total
+        if equity_target is not None:
+            try:
+                delta = float(equity_target) - self._native_current_equity
+            except (TypeError, ValueError):
+                pass
         self._native_last_realized_pnl = cumulative_pnl
         # RONDA 3: mark that this position's PnL/fees have now been reflected in
         # equity, so the EOD synthetic close won't re-book the entry fee.
