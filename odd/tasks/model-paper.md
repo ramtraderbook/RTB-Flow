@@ -42,9 +42,9 @@ Paper only: no API keys, no testnet, no real orders.
 
 ## Tasks
 
-- [ ] T1 Paper process: strategy, accounts, orders, limits, state, supervisor, start and stop scripts, status API (S1-S8, S10) - route: worker, independent verifier - commit: pending
-- [ ] T2 Monitoring in `/modelo` (S9, S10) - route: worker - commit: pending
-- [ ] T3 Dry run on live data for several decisions, then report to the owner (S11) - route: parent - commit: pending
+- [x] T1 Paper process: strategy, accounts, orders, limits, state, supervisor, start and stop scripts, status API (S1-S8, S10) - route: worker, independent verifier - commits: 11497fd7, ba5041eb, 8ca8fc9c and the closing one of this branch
+- [x] T2 Monitoring in `/modelo` (S9, S10) - route: worker - commits: 4246bb5d and the closing one
+- [x] T3 Dry run on live data for several decisions, then report to the owner (S11) - route: parent - evidence: live runs with synthetic and real decisions, 2026-12-26; owner told, not switched on
 
 ## Log
 

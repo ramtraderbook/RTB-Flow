@@ -15,7 +15,7 @@ import random
 import pytest
 
 from backend_nautilus.model_bot import session as session_module
-from backend_nautilus.model_bot.decisions import iso_ms
+from backend_nautilus.model_bot.decisions import iso_ms, parse_iso_ms
 from backend_nautilus.model_bot.freshness import SteadyClock
 from backend_nautilus.model_bot import state as state_module
 from backend_nautilus.tests.model_bot.conftest import make_config
@@ -89,6 +89,8 @@ class Life:
             funding_provider=lambda ts: 0.0)
         self.session.price_provider = lambda ms: None
         self.session.start(self.host())
+        self.bad_read = False
+        self.poll()  # as the strategy does before any trade of this run
         self.deliver()
 
     # ── truth ────────────────────────────────────────────────────────────
@@ -118,6 +120,7 @@ class Life:
         assert self.seen, ("posted before a trade of this run", self.seed)
         if self.increases(side, quantity):
             assert self.truly_fresh(), ("increase posted on stale data", self.seed)
+            assert not self.bad_read, ("increase posted on an invalid decision", self.seed)
         self.totals["limits"] += 1
         self.resting[client_order_id] = {
             "client_order_id": client_order_id, "side": side, "quantity": quantity,
@@ -189,6 +192,7 @@ class Life:
             assert worse, ("limit fill better than its trade", self.seed)
             assert ts > order["posted_ex"] - LATENCY_MS, ("filled by an earlier trade", self.seed)
             if self.increases(order["side"], quantity):
+                assert not self.bad_read, ("increase filled on an invalid decision", self.seed)
                 assert self.truly_fresh(), ("increase filled on stale data", self.seed)
                 assert not self.outage_since(order["posted_ex"]), \
                     ("increase filled after an outage", self.seed)
@@ -285,6 +289,9 @@ class Life:
         self.poll()
 
     def publish(self):
+        if self.score:  # every publication is a new decision, never the same stamp
+            last = parse_iso_ms(self.score["decision_ts"])
+            self.exchange = max(self.exchange, last + 720_000 + 1000)
         dms = self.exchange - 720_000
         row = {"decision_ts": iso_ms(dms // 1000 * 1000), "generated_at": iso_ms(self.exchange),
                "decision_status": "applied", "previous_exposure": 0.0,
@@ -293,23 +300,49 @@ class Life:
         self.history_rows = self.history_rows[-5:] + [row]
 
     def source(self):
-        history = [] if self.missing == "history" else list(self.history_rows)
+        history = list(self.history_rows)
+        if self.missing == "history":
+            history = []
         if self.missing == "score" or self.score is None:
             return {"status": "missing", "reason": "missing_score", "score": None,
                     "history": history}
-        return {"status": "ok", "score": self.score, "history": history}
+        score = dict(self.score)
+        if self.missing in ("held", "null"):
+            score["decision_status"] = "held_no_data" if self.missing == "held" else None
+        elif self.missing in ("disagree", "changed"):
+            score["target_exposure"] = round(-score["target_exposure"] or 0.5, 3)
+            if self.missing == "changed":
+                history = history[:-1] + [dict(score)]
+        elif self.missing == "bad_target":
+            score["target_exposure"] = "much"
+        elif self.missing == "broken":
+            return {"status": "error", "reason": "invalid_json", "score": None,
+                    "history": history}
+        return {"status": "ok", "score": score, "history": history}
 
     def poll(self):
         """What the strategy's timer does."""
         now = self.host()
+        taken = self.session.state["last_consumed_decision_ts"]
+        dms = parse_iso_ms(self.score["decision_ts"]) if self.score else None
+        # With another decision than the one taken, a lost history or a consistent new
+        # target is simply a decision not published yet, or a new one.
+        self.bad_read = self.missing is not None and not (
+            self.missing in ("history", "disagree", "changed") and dms != taken)
+        if self.score and dms == taken and self.missing in (None, "changed"):
+            # Judged against what the bot took: another target is bad, the same one is not.
+            shown = self.source()["score"]["target_exposure"]
+            self.bad_read = shown != self.session.state["target_exposure"]
         self.session.consume_source(self.source(), now)
         self.session.check_decision_age(now)
         self.session.maintain(now)
         self.session.log_equity(now)
 
     def lose_the_files(self):
-        self.missing = self.rng.choice(["score", "history", None])
-        self.totals["missing_files"] += self.missing is not None
+        self.missing = self.rng.choice(["score", "history", "held", "null", "disagree",
+                                        "changed", "bad_target", "broken", None, None])
+        self.totals["missing_files"] += self.missing in ("score", "history")
+        self.totals["invalid_returns"] += self.missing not in ("score", "history", None)
         self.poll()
 
     def long_log_failure(self):
@@ -476,7 +509,9 @@ class Life:
         self.exchange += 120_000
         self.close_asked = self.close_asked or self.exchange
         new_decision = self.seed % 3 != 0 or self.score is None
-        was_gone = self.session.state.get("decision_gone")
+        # Owed only if the lost file withdrew a change (not after an owner's flatten).
+        was_gone = bool(self.session.state["decision_invalid"]
+                        and self.session.state["interrupted_change"] is not None)
         if new_decision:
             self.publish()
         self.good_data()
@@ -486,8 +521,7 @@ class Life:
             self.good_data(0.5)  # a limit crossed at the very end of the window
         last = state.get("last_processed_decision_ts")
         if self.score is not None and last is not None and self.exchange - last < 4 * 3_600_000:
-            assert not state["decision_gone"] \
-                and state["data_safety"]["decision_status"] != "missing_score", \
+            assert not state["decision_invalid"] or state["missed_reason"], \
                 ("decision data never came back", self.seed)
         assert state["status"] != "closing", ("close never done", self.seed, state["closing"])
         assert state["status"] in ("running", "ended", "stopped") or (
@@ -527,7 +561,8 @@ def test_adversarial_market_never_breaks_an_invariant(tmp_path, monkeypatch):
     monkeypatch.setattr(state_module.os, "fsync", lambda fd: None)
     totals = dict.fromkeys(("limits", "limit_fills", "closes", "kills", "torn_lines", "outages",
                             "buffered", "out_of_order", "repeated", "locked_writes",
-                            "long_log_failures", "missing_files", "clock_steps",
+                            "long_log_failures", "missing_files", "invalid_returns",
+                            "clock_steps",
                             "wrong_clock_starts", "live_running"), 0)
     for seed in range(FIRST_SEED, FIRST_SEED + LIVES):
         life = Life(tmp_path / str(seed), seed, totals)

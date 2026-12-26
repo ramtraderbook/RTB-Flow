@@ -235,3 +235,31 @@ describe('closing and self-recovering states', () => {
     expect(accountState(acc({ status: 'paused', pause_reason: 'log_write_failed', stale: true }), 'A').action).toMatch(/start_model_paper/)
   })
 })
+
+describe('decision and market data codes', () => {
+  it.each([
+    'clock_difference', 'missing_score', 'missing_decision_ts', 'missing_generated_at', 'invalid_json', 'invalid_target',
+    'unreadable_score', 'score_too_large', 'status_held_no_data', 'status_paused', 'status_ended', 'status_stopped',
+    'status_closing', 'status_restoring', 'no_new_decision', 'older_decision', 'target_changed', 'new_decision_waiting',
+    'history_missing', 'history_inconsistent', 'published_while_off', 'waiting_first_decision', 'market_data_stale',
+    'decision_stale', 'decision_unavailable', 'restart',
+  ])('translates %s', (code) => {
+    expect(reasonText(code)).not.toMatch(/sin traducir/)
+    expect(reasonText(code)).not.toContain(code)
+  })
+  const notes = (safety) => dataSafetyNotes(acc({ data_safety: { decision_status: 'ok', market_data_status: 'fresh', ...safety } }))
+  it('says there is nothing to do', () => {
+    expect(notes({ market_data_status: 'stale', market_data_reason: 'clock_difference' })[0]).toMatch(/reloj.*Nada que hacer\.$/)
+    expect(notes({ decision_status: 'missing_score', decision_reason: 'missing_score' })[0]).toMatch(/Nada que hacer\.$/)
+  })
+  it('does not promise that for a code it does not know', () => {
+    const [note] = notes({ decision_status: 'raro', decision_reason: 'raro' })
+    expect(note).toMatch(/sin traducir \(raro\)/)
+    expect(note).not.toMatch(/Nada que hacer/)
+  })
+  it.each(['not_checked', 'waiting_first_decision', 'ok'])('explains the wait for the first decision (status %s)', (status) => {
+    expect(notes({ decision_status: status, decision_reason: 'waiting_first_decision' })).toEqual([
+      'Esperando la primera decisión; MAREA decide cada 4 horas y se publica unos 12 minutos después. Nada que hacer.',
+    ])
+  })
+})

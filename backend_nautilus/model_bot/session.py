@@ -46,6 +46,8 @@ QUOTE_MAX_AGE_MS = 10_000
 RETRY_AFTER_REJECT_MS = 5_000
 LOG_RETRY_DELAYS_S = (0.1, 0.2, 0.4, 0.8)
 LOG_PAUSE_AFTER_MS = 1500
+# A decision stays in force until the next one is published, at most 60 minutes late.
+DECISION_LIFE_MS = DECISION_PERIOD_MS + 3_600_000
 MAX_QUEUED_SAMPLES = 500
 
 
@@ -277,7 +279,7 @@ class PaperSession:
         # Its price is from when it was planned: not sent after an interruption.
         if (state["status"] != "running" or int(order.get("posted_ts_ms") or 0) + 60_000 < now_ms
                 or not self.gate.may_submit(now_ms, current, current + signed)
-                or (self._decision_withheld() and not is_reduction(current, current + signed))):
+                or not (self._may_increase(now_ms) or is_reduction(current, current + signed))):
             self._drop_held_order()
             self._persist("order_withheld")
             return
@@ -338,6 +340,8 @@ class PaperSession:
         state["simulated"] = True
         state["approved_for_trading"] = False
         state["decision_source"] = str(self.config.decision_source)
+        if state.get("first_start_ts") is None:
+            state["first_start_ts"] = now
         if state.get("funding", {}).get("last_settlement_ts") is None:
             state["funding"]["last_settlement_ts"] = int(now)
         previous_status = state.get("status") or "running"
@@ -527,8 +531,13 @@ class PaperSession:
         if not self.gate.fresh(now_ms):  # limits, peak and day wait for a current mark
             state["equity"] = equity_mark(state, price)
             return {}
-        today = max(utc_date(self.gate.exchange_time(now_ms)), state.get("day_date") or "")
-        if state.get("day_date") != today:
+        today = utc_date(self.gate.exchange_time(now_ms))
+        if not state.get("day_from_exchange"):
+            # The first date came from the computer clock: correct it, losses untouched.
+            state["first_start_ts"] = self._first_start()
+            state["day_date"], state["day_from_exchange"] = today, True
+        today = max(today, state["day_date"])
+        if state["day_date"] != today:
             eq_now = equity_mark(state, price)
             state["day_date"] = today
             state["day_start_equity"] = eq_now
@@ -826,28 +835,55 @@ class PaperSession:
 
     # ── decisions and shadow ─────────────────────────────────────────────
 
+    def _judge(self, loaded: dict[str, Any], now_ms: int) -> tuple[dict, str | None]:
+        """The validation of every read, consumed or not: (check, why not to act on it)."""
+        state = self.state
+        score = loaded.get("score")
+        stamp = parse_iso_ms(score.get("decision_ts")) if isinstance(score, dict) else None
+        judged_at = self.gate.exchange_time(now_ms)
+        untrusted = self.gate.untrusted(now_ms)
+        if untrusted:  # a wrong clock cannot say what is in the future
+            judged_at = max(judged_at, stamp or 0)
+        check = validate_decision(loaded, judged_at, max_age_ms=self.config.decision_max_age_ms)
+        dms = check.get("decision_ts_ms")
+        last = state.get("last_processed_decision_ts")
+        if dms is None or not check["usable"]:
+            return check, check["reason"]
+        if last is None or dms > last:
+            return check, None
+        if dms < last:
+            return check, "older_decision"
+        if dms != state.get("last_consumed_decision_ts"):
+            return check, state.get("missed_reason")  # seen before and not taken
+        if abs(check["target_exposure"] - float(state["target_exposure"])) > 1e-12:
+            return check, "target_changed"
+        if not untrusted and judged_at - dms > DECISION_LIFE_MS:
+            return check, "no_new_decision"
+        return check, None
+
     def consume_source(self, loaded: dict[str, Any], now_ms: int | None = None) -> str:
-        """Gate one read of the decision source before acting on it."""
+        """Act on one read of the decision source."""
         state = self.state
         assert state is not None
         now = self._now(now_ms)
         self.gate.see(now)
         self._rebase_after_a_step(now)
-        now_ex = self.gate.exchange_time(now)
-        check = validate_decision(loaded, now_ex, max_age_ms=self.config.decision_max_age_ms)
+        check, problem = self._judge(loaded, now)
         dms = check.get("decision_ts_ms")
         last = state.get("last_processed_decision_ts")
-        gone = dms is None or (dms == last and not any(
-            parse_iso_ms(r.get("decision_ts")) == dms for r in loaded.get("history") or []))
-        if gone:
-            self._decision_gone(check.get("reason") or "history_missing", now)
-            return "unavailable"
-        if (last is None or dms > int(last)) and self.gate.untrusted(now):
+        if dms is None or (last is not None and dms <= int(last)):
+            if problem:
+                self._decision_invalid(problem, now)
+            else:
+                self._decision_valid()
+            return "unavailable" if dms is None else "already_processed"
+        # A newer decision supersedes the one in force, also while it cannot be taken yet.
+        superseding = check["reason"] or "new_decision_waiting"
+        if self.gate.untrusted(now):
+            if not superseding.startswith("history_"):
+                self._decision_invalid(superseding, now)
             return "waiting"  # its times cannot be judged by a wrong clock
-        if last is not None and dms <= int(last):
-            if state.get("decision_gone") and dms == int(last):
-                self._decision_back()
-            return "already_processed"
+        now_ex = self.gate.exchange_time(now)
         if check["reason"] in ("history_missing", "history_inconsistent"):
             # The scorer writes score.json just before history.jsonl.
             if self._history_wait is None or self._history_wait[0] != dms:
@@ -861,11 +897,44 @@ class PaperSession:
             else:
                 check = {**check, "usable": False, "reason": "published_while_off"}
         if not self.gate.seen_fresh and now_ex - on_since < self.config.market_data_stale_ms:
+            if not superseding.startswith("history_"):
+                self._decision_invalid(superseding, now)
             return "waiting"
-        if last is not None:
-            for rec in decisions_between(loaded.get("history") or [], int(last) + 1, dms - 1):
+        history = loaded.get("history") or []
+        first_start = self._first_start()
+        for rec in decisions_between(history, 0 if last is None else int(last) + 1, dms - 1):
+            if (parse_iso_ms(rec.get("generated_at")) or 0) >= first_start:
                 self._record_missed(parse_iso_ms(rec.get("decision_ts")), "not_seen", rec, now)
+        if not check["usable"]:
+            published_ms = next(
+                (parse_iso_ms(r.get("generated_at")) for r in history
+                 if parse_iso_ms(r.get("decision_ts")) == dms), check.get("generated_at_ms"))
+            if published_ms is not None and published_ms < first_start:
+                return self._before_first_start(dms, published_ms, check, now)
         return self.process_decision(check, now)
+
+    def _first_start(self) -> int:
+        """Exchange time of the account's first ever start."""
+        first = int(self.state["first_start_ts"])
+        # Saved by the computer clock until the first current trade corrects it.
+        return first if self.state.get("day_from_exchange") else self.gate.to_exchange(first)
+
+    def _before_first_start(self, dms: int, published_ms: int, check: dict[str, Any],
+                            now_ms: int) -> str:
+        """Out before the test began and not taken: neither received nor missed."""
+        state = self.state
+        state["last_processed_decision_ts"] = int(dms)
+        state["data_safety"]["decision_ts"] = int(dms)
+        state["missed_reason"] = "waiting_first_decision"
+        state["retry_change"] = False
+        self._log("decisions", {
+            "event": "before_first_start", "decision_ts_ms": int(dms),
+            "published_ms": int(published_ms), "reason": check.get("reason"),
+            "target_exposure": check.get("target_exposure"),
+        })
+        self._decision_invalid("waiting_first_decision", now_ms)
+        self._persist("decision_before_first_start")
+        return "before_first_start"
 
     def _record_missed(self, decision_ts_ms: int, reason: str, record: dict[str, Any],
                        now_ms: int) -> None:
@@ -883,49 +952,61 @@ class PaperSession:
         })
         self._persist("decision_not_seen")
 
-    def _decision_withheld(self) -> bool:
-        """Missing or stale decision data: nothing opens or increases."""
-        return bool(self.state.get("decision_gone")
-                    or self.state["data_safety"]["decision_status"] == "stale")
+    def _may_increase(self, now_ms: int) -> bool:
+        """Only a decision that is valid now allows posting or reposting an increase."""
+        if self.state.get("decision_invalid"):
+            return False
+        last = self.state.get("last_consumed_decision_ts")
+        return (last is None or self.gate.untrusted(now_ms)  # then the market gate refuses
+                or self.gate.exchange_time(now_ms) - int(last) <= DECISION_LIFE_MS)
 
-    def _decision_gone(self, reason: str, now_ms: int) -> None:
+    def _decision_invalid(self, reason: str, now_ms: int) -> None:
+        """Show the reason, and withdraw whatever would open or increase."""
         state = self.state
-        state["data_safety"]["decision_status"] = reason
-        state["data_safety"]["decision_reason"] = reason
-        state["decision_gone"] = True
+        safety = state["data_safety"]
+        changed = not state.get("decision_invalid") or safety["decision_reason"] != reason
+        state["decision_invalid"] = True
+        safety["decision_reason"] = reason
+        if reason in ("no_new_decision", "stale_publication"):
+            safety["decision_status"] = "stale"
+        elif reason.startswith("status_") and reason != "status_not_applied":
+            safety["decision_status"] = "missed"  # the account was not running
+        else:
+            safety["decision_status"] = reason
         order = state.get("open_order")
-        if (order and order.get("order_type") == "LIMIT" and order.get("status") != "canceling"
-                and self._resting_increase(order)):
-            state["interrupted_change"] = order.get("target_exposure")
-            self._begin_cancel_open_order("decision_unavailable", now_ms, merge=False)
-        self._persist("decision_unavailable")
+        if order and order.get("order_type") == "LIMIT" and self._resting_increase(order):
+            self.gate.revoke(order["client_order_id"])  # also if a cancel is on its way
+            if order.get("status") != "canceling":
+                state["interrupted_change"] = order.get("target_exposure")
+                self._begin_cancel_open_order(
+                    "decision_stale" if reason == "no_new_decision" else "decision_unavailable",
+                    now_ms, merge=False)
+        if changed:
+            self._persist("decision_invalid")
 
-    def _decision_back(self) -> None:
-        """The same decision can be read again: plan its change at the current price."""
+    def _decision_valid(self) -> None:
+        """The decision in force is readable and valid again: post what is missing."""
         state = self.state
-        state["decision_gone"] = False
+        if not state.get("decision_invalid"):
+            return
+        state["decision_invalid"] = False
         state["data_safety"]["decision_status"] = "ok"
         state["data_safety"]["decision_reason"] = None
-        state["retry_change"], state["retry_after_ms"] = True, 0
-        state["last_target_handled_exposure"] = state["blocked_change"] = None
-        self._persist("decision_back")
+        if state["status"] == "running" and (
+                state.get("retry_change") or state.get("blocked_change") is not None
+                or state.get("interrupted_change") is not None):
+            state["retry_change"], state["retry_after_ms"] = True, 0
+            state["last_target_handled_exposure"] = state["blocked_change"] = None
+        self._persist("decision_valid")
 
     def check_decision_age(self, now_ms: int) -> None:
         state = self.state
         assert state is not None
         last = state.get("last_processed_decision_ts")
-        limit = DECISION_PERIOD_MS + self.config.decision_max_age_ms
         if last is None or self.gate.untrusted(now_ms):
             return
-        if self.gate.exchange_time(now_ms) - int(last) <= limit:
-            if state["data_safety"]["decision_reason"] == "no_new_decision":
-                self._decision_back()  # it only looked old on a wrong clock
-            return
-        state["data_safety"]["decision_status"] = "stale"
-        state["data_safety"]["decision_reason"] = "no_new_decision"
-        state["retry_change"] = False
-        self._cancel_increasing_order("decision_stale", int(now_ms))
-        self._persist("decision_stale")
+        if self.gate.exchange_time(now_ms) - int(last) > DECISION_LIFE_MS:
+            self._decision_invalid("no_new_decision", int(now_ms))
 
     def _cancel_increasing_order(self, reason: str, now_ms: int) -> None:
         state = self.state
@@ -1030,7 +1111,6 @@ class PaperSession:
             return "already_processed"
 
         state["counters"]["decisions_received"] += 1
-        state["decision_gone"] = False
         state["data_safety"]["decision_ts"] = dms
         usable = bool(check.get("usable"))
         if not usable:
@@ -1040,6 +1120,7 @@ class PaperSession:
             status_label = "stale" if reason == "stale_publication" else str(reason)
             state["data_safety"]["decision_status"] = status_label
             state["data_safety"]["decision_reason"] = reason
+            state["decision_invalid"], state["missed_reason"] = True, reason
             self._log(
                 "decisions",
                 {
@@ -1064,6 +1145,7 @@ class PaperSession:
             state["last_processed_decision_ts"] = dms
             state["data_safety"]["decision_status"] = "missed"
             state["data_safety"]["decision_reason"] = reason
+            state["decision_invalid"], state["missed_reason"] = True, reason
             self._log(
                 "decisions",
                 {
@@ -1090,6 +1172,7 @@ class PaperSession:
         state["target_exposure"] = target
         state["data_safety"]["decision_status"] = "ok"
         state["data_safety"]["decision_reason"] = None
+        state["decision_invalid"], state["missed_reason"] = False, None
         self._log(
             "decisions",
             {
@@ -1217,7 +1300,7 @@ class PaperSession:
             size_increment=self.config.size_increment,
             min_notional=self.config.min_notional_usdt,
         )
-        data_safe = self.gate.fresh(now_ms) and not self._decision_withheld()
+        data_safe = self.gate.fresh(now_ms) and self._may_increase(now_ms)
         if plan.skip_reason == "min_notional":
             state["counters"]["changes_skipped_minimum"] += 1
             state["unfilled_since_ms"] = state["blocked_change"] = None
@@ -1404,7 +1487,7 @@ class PaperSession:
             after = current + (remaining if side == "BUY" else -remaining)
             price = self.gate.reference_price()
             if (reposts <= 5 and price is not None and self.gate.may_submit(now, current, after)
-                    and (is_reduction(current, after) or not self._decision_withheld())):
+                    and (is_reduction(current, after) or self._may_increase(now))):
                 best_bid, best_ask = self.gate.quote(now)
                 limit, events = choose_limit_price(
                     side=side,

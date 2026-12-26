@@ -240,7 +240,10 @@ def new_state(config: BotConfig, account: AccountConfig, now_ms: int) -> dict[st
         "log_backlog": [],
         "log_seq": 0,
         "interrupted_change": None,
-        "decision_gone": False,
+        "decision_invalid": False,
+        "missed_reason": None,
+        "day_from_exchange": False,
+        "first_start_ts": None,  # where the account's test begins; never changed
         "unfilled_since_ms": None,
         "unfilled_target": None,
         "blocked_change": None,

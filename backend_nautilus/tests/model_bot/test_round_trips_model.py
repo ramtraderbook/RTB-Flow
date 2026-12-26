@@ -205,6 +205,7 @@ def test_missed_decisions_record_the_price_when_first_seen(tmp_path):
     from backend_nautilus.model_bot.decisions import read_decision_source
 
     session, port, cfg, acc = make_session(tmp_path)
+    session.start(NOW_MS)  # the first ever start; then stopped
     session.start(NOW_MS + 2 * HOUR)
     valid_check(tmp_path / "live", NOW_MS, decision_ts=_iso(NOW_MS), generated_at=_iso(NOW_MS + 720_000))
     loaded = read_decision_source(tmp_path / "live")

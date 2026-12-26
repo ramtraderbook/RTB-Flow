@@ -157,7 +157,9 @@ def round_trips(root: Path, state: dict) -> list[dict]:
 
 
 def published(root: Path, state: dict) -> list[dict]:
-    """Every decision the scorer published from the account's first consumed one.
+    """Every decision the account could act on since its first ever start.
+
+    Records without a first start begin at the first consumed decision.
 
     One row per decision: publication time, target, the account's own record of
     it (``consumed`` target or None) and the price at publication if known.
@@ -173,7 +175,8 @@ def published(root: Path, state: dict) -> list[dict]:
         price = _finite(row.get("publication_price"))
         if price:
             prices[int(ts)] = price
-    if not consumed:
+    first_start = _finite(state.get("first_start_ts"))
+    if not consumed and first_start is None:
         raise Unbuildable("no_consumed_decision")
     source = state.get("decision_source")
     history = load_history_records(Path(source) / "history.jsonl") if source else []
@@ -184,12 +187,18 @@ def published(root: Path, state: dict) -> list[dict]:
         ts = parse_iso_ms(row.get("decision_ts"))
         at = parse_iso_ms(row.get("generated_at"))
         target = _finite(row.get("target_exposure"))
-        if (ts is None or at is None or target is None or ts < min(consumed) or ts in out
+        if ts is None or at is None or target is None:
+            continue
+        before_the_test = consumed.get(ts) is None and (
+            at < first_start if first_start is not None else ts < min(consumed))
+        if (before_the_test or ts in out
                 or row.get("decision_status") not in (None, "applied")
                 or row.get("source") not in (None, "", "live")):
             continue
         out[ts] = {"decision_ts": ts, "published": at, "target": target,
                    "consumed": consumed.get(ts), "price": prices.get(ts)}
+    if not out and not consumed:
+        raise Unbuildable("no_consumed_decision")
     return [out[ts] for ts in sorted(out)]
 
 

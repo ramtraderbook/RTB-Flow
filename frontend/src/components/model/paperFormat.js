@@ -75,6 +75,15 @@ const REASONS = {
   history_unavailable: 'no se pudo leer el historial del modelo',
   log_write_failed: 'no se pudieron guardar los registros',
   rounds_to_zero: 'el tamaño redondea a cero',
+  clock_difference: 'la hora de los precios no coincide con el reloj del equipo',
+  status_closing: 'la cuenta estaba cerrando la posición',
+  status_held_no_data: 'la cuenta mantenía la posición porque faltaban datos',
+  older_decision: 'llegó una decisión más vieja que la que está en uso',
+  target_changed: 'el modelo cambió el objetivo de una decisión ya usada',
+  new_decision_waiting: 'hay una decisión nueva que todavía no se puede tomar',
+  waiting_first_decision: 'esperando la primera decisión; MAREA decide cada 4 horas y se publica unos 12 minutos después',
+  market_data_stale: 'los precios de mercado se cortaron',
+  restart: 'el bot se reinició',
   waiting_for_data: 'esperando que vuelvan los precios para cerrar',
   no_fill_for_72h: 'no cumple: 72 horas sin ninguna orden completada',
   difference_unavailable: 'todavía no se puede calcular la diferencia con el modelo',
@@ -157,12 +166,19 @@ export function accountState(account, id) {
 export function dataSafetyNotes(account) {
   const safety = account?.data_safety
   if (!safety) return []
+  const note = (what, code) => {
+    const known = !reasonText(code).startsWith('motivo ')
+    return `${what} (${reasonText(code)}): no abre ni aumenta posición; reducir sí puede.${known ? ' Nada que hacer.' : ''}`
+  }
   const notes = []
-  if (safety.decision_status && !['ok', 'not_checked'].includes(safety.decision_status)) {
-    notes.push(`Sin decisión utilizable del modelo (${reasonText(safety.decision_reason)}): no abre ni aumenta posición; reducir sí puede.`)
+  if (safety.decision_reason === 'waiting_first_decision') {
+    notes.push(`${sentence(safety.decision_reason)} Nada que hacer.`)
+  } else if (safety.decision_status && !['ok', 'not_checked'].includes(safety.decision_status)) {
+    notes.push(note('Sin decisión utilizable del modelo', safety.decision_reason))
   }
   if (safety.market_data_status && safety.market_data_status !== 'fresh') {
-    notes.push(`Sin precio de mercado reciente (${reasonText(safety.market_data_reason)}): no abre ni aumenta posición; reducir sí puede.`)
+    // Before the first trade there is no market reason yet.
+    notes.push(note('Sin precio de mercado reciente', safety.market_data_reason || 'no_recent_trade'))
   }
   return notes
 }

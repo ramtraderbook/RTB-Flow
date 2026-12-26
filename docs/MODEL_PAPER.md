@@ -98,11 +98,14 @@ One module (`model_bot/freshness.py`) decides this for every order and fill.
   cancelled as soon as this is noticed. If an outage ended before it was noticed
   (more than 60,000 ms between two trades), the order counts as cancelled before
   the returning trade, so that trade cannot fill it.
-- **Without decision data** (score file missing or unreadable, history gone, or
-  no new decision for over 5 hours) a resting increase is withdrawn too. When the
-  same decision can be read again it is posted at the current price. Between the
-  decision hour and its publication the previous decision stays in force and its
-  order keeps resting.
+- **Without a valid decision** nothing opens or increases. Every read of the
+  scorer's files is checked the same way, also for a decision already taken:
+  status `applied`, well formed, published in time, equal in `score.json` and
+  `history.jsonl`, the same target as when it was taken, and no older than the one
+  in force. A resting increase is withdrawn, the page shows the reason, and the
+  change is posted again when the decision reads as valid. Between the decision
+  hour and its publication the previous decision stays in force and its order
+  keeps resting; after 5 hours without a new one it is withdrawn.
 - **Loss limits, the end of the test and the day change** act only on a fresh
   price. The day is the exchange's UTC day and never goes backwards.
 - A resting **reduction** may stay; it fills only at a price the returning trade
@@ -153,6 +156,12 @@ One module (`model_bot/freshness.py`) decides this for every order and fill.
 
 ## Success after one month
 
+An account's test begins at its first ever start, saved once. A decision
+published before that and not taken is neither received nor missed (logged as
+`before_first_start`), and is left out of the counts and the model line. One
+published at most 60 minutes before is still taken late and counts. Decisions
+missed during later stops count.
+
 `paper-status` reports `s10` per account: `decisions_ok` (every published
 decision since the first used one was used, with the same target), `fills_ok`
 (at least 95% of resting orders filled, counting filled against filled plus
@@ -188,6 +197,9 @@ New reason codes for the page:
 
 | Where | Code | Meaning |
 |---|---|---|
+| `data_safety.decision_reason` | `status_not_applied`, `history_missing`, `history_inconsistent`, `target_changed`, `older_decision`, `recalculated_record`, `invalid_target`, `missing_score`, `invalid_json`, `no_new_decision` and similar | why the decision cannot be acted on |
+| `data_safety.decision_reason` | `waiting_first_decision` | waiting for the first decision: the one out before the first start was not taken |
+| `data_safety.decision_reason` | `new_decision_waiting` | a newer decision is published and waits for the first trade or a settled clock |
 | `data_safety.market_data_reason` | `clock_difference` | computer and exchange clocks differ by more than 5 s, or the feed is that late |
 | `orders.jsonl`, `canceled` / `cancel_request` `reason` | `market_data_stale` | resting order cancelled because data stopped being fresh |
 | `orders.jsonl`, event `withdrawn`, `reason` | `restart` | resting order dropped at restart, posted again after a fresh trade |
@@ -206,6 +218,10 @@ The hourly-flow service (port 8003) serves them read-only at
 
 Known and accepted:
 
+- The exact last trade replayed right after a restart can cause a repost at that
+  price.
+- A decision that was already near the 60 minute limit can be counted as missed
+  if the computer clock is wrong at start.
 - A trade that arrives up to 60,000 ms late but happened after the order was
   posted may fill it.
 - A kill during a replay of queued log lines longer than 64 KB can leave

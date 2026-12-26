@@ -97,6 +97,7 @@ def test_the_bot_fetches_the_publication_price_of_a_decision_it_saw_late(tmp_pat
     session, *_ = make_session(tmp_path)
     asked = []
     session.price_provider = lambda ms: asked.append(ms) or 47000.0
+    session.start(NOW_MS)  # the first ever start; then stopped
     session.start(NOW_MS + 2 * HOUR)
     valid_check(tmp_path / "live", NOW_MS, decision_ts=iso(NOW_MS), generated_at=iso(NOW_MS + 720_000))
     session.on_tick(48000.0, NOW_MS + 2 * HOUR, NOW_MS + 2 * HOUR)

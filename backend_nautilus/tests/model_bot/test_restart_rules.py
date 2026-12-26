@@ -116,6 +116,7 @@ def test_pause_and_flatten_never_cancel_a_pending_market_close(tmp_path):
 
 def test_decision_published_while_off_is_missed_and_the_next_one_is_taken(tmp_path):
     session, port, cfg, acc = make_session(tmp_path)
+    session.start(NOW)  # the first ever start; then stopped
     session.start(NOW + 90 * 60_000)
     session.on_tick(50000.0, NOW + 90 * 60_000, NOW + 90 * 60_000)
     out = _consume(session, tmp_path, NOW + 91 * 60_000, decision_ts="2026-12-26T12:00:00Z",
