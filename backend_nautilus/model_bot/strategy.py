@@ -88,6 +88,9 @@ class ModelPaperStrategy(Strategy):
         self.subscribe_trade_ticks(self._instrument_id)
         self.subscribe_quote_ticks(self._instrument_id)
         now = int(self._now_fn())
+        client = get_active_client()
+        if client is not None:
+            client.gate = self.session.gate  # one view of the market for fills too
         self.session.start(now)
         self.session.state["decision_source"] = str(self.decision_source)
         self._started = True

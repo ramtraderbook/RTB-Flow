@@ -41,12 +41,14 @@ def read_records(path: Path) -> list[dict]:
     except OSError:
         raise Unbuildable("records_unreadable") from None
     out = []
+    seen: set = set()
     for line in raw.split(b"\n"):
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        if isinstance(row, dict):
+        if isinstance(row, dict) and (row.get("id") is None or row["id"] not in seen):
+            seen.add(row.get("id"))
             out.append(row)
     return out
 

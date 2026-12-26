@@ -149,7 +149,7 @@ def equity_from_ledger(ledger: dict[str, Any], price: float | None = None) -> fl
     cash = float(ledger.get("cash_usdt", 0.0))
     qty = float(ledger.get("position_qty", 0.0))
     avg = float(ledger.get("avg_entry_price", 0.0))
-    mark = float(price if price is not None else ledger.get("last_price", avg))
+    mark = float(price if price is not None else avg)
     if abs(qty) <= SIZE_EPS:
         return cash
     return cash + qty * (mark - avg)

@@ -59,13 +59,13 @@ The account shows `closing` until the position is really zero; only then is it
 `paused`, `ended` or back to `running`. The resting order is cancelled first, and
 a fill that beats the cancel is included. Each later trade fills at most its own
 size, at its price worsened by 1.5 bps (the research's taker slippage), taker fee
-0.05%. If something is still open 10 seconds after the first trade of the close,
-the rest fills at the last trade price worsened by 5 bps, whatever its size.
-A flatten needs a trade after the request before those 10 seconds start; a loss
-limit is raised by a current trade and counts from the request. A close never uses
-a resting limit, and never fills without data: with no trade for 60 seconds, or
-none since a restart, it waits and reports `closing.waiting` =
-`waiting_for_data`. Decisions and restarts do not interrupt it, and resume is
+0.05%. Only trades whose exchange time is after the close request count, both for
+a flatten and for a loss limit (the trade that crossed the limit does not). If
+something is still open 10 seconds after the first such trade, the rest fills at
+the last trade price worsened by 5 bps, whatever its size, and only while the
+market is fresh. A close never uses a resting limit, and never fills without data:
+until the first such trade, with data not fresh, or none since a restart, it waits
+and reports `closing.waiting` = `waiting_for_data`. Decisions and restarts do not interrupt it, and resume is
 refused until it ends.
 
 Dry run (scratch folder, live public data, made-up decisions):
@@ -76,6 +76,28 @@ scripts\stop_model_paper.cmd --state-root <scratch folder>
 ```
 
 Pass the same `--state-root` to `status`. Dry runs refuse the production folder.
+
+## When market data counts as current
+
+One module (`model_bot/freshness.py`) decides this for every order and fill.
+
+- **Fresh** means the newest trade arrived less than 60 seconds ago **and** its
+  exchange time is less than 60 seconds old. A trade older than the last accepted
+  one is ignored. A quote is used only if at most 10 seconds old by exchange time.
+- **Clock difference**: the smallest (arrival time - exchange time) among the
+  trades of the last 60 seconds. Up to 5 seconds either way is accepted. More is
+  unsafe data, reason `clock_difference`, whether the computer clock is wrong or
+  the feed is that late.
+- **Without fresh data** nothing opens or increases. A resting increase is
+  cancelled as soon as this is noticed. If an outage ended before it was noticed
+  (more than 60 seconds between two trades), the order counts as cancelled before
+  the returning trade, so that trade cannot fill it.
+- A resting **reduction** may stay; it fills only at a price the returning trade
+  is already through (never better than that trade).
+- When data returns, the change is posted again at the current price.
+- After a **restart** nothing is posted until the first fresh trade. The only
+  exception is internal: the position already held is re-created in the
+  simulated engine at its recorded price; it is not an order and changes no money.
 
 ## Behaviour
 
@@ -91,9 +113,9 @@ Pass the same `--state-root` to `status`. Dry runs refuse the production folder.
 - **Fills** need a trade executed after the order was posted that goes at least
   0.5 bps through the price. A touch never fills. Only that trade's volume fills,
   at the limit price, so partial fills are normal. Maker fee 0.02%, taker 0.05%.
-- **Data safety**: with a missing or stale decision, or no trade for 60 seconds,
-  nothing opens or increases; reductions are allowed. Order events are judged
-  against the current time, not the time of the last trade. A blocked change is
+- **Data safety**: with a missing or stale decision, or market data that is not
+  fresh (above), nothing opens or increases; reductions are allowed. Order events
+  are judged against the current time, not the time of the last trade. A blocked change is
   logged and counted once, not on every trade.
 - **Retries**: an order blocked by missing trades or rejected is tried again when
   trades return (a rejection after 5 seconds). One cancelled for a missing or
@@ -103,7 +125,9 @@ Pass the same `--state-root` to `status`. Dry runs refuse the production folder.
   blocking the process. A resting order whose intent is not on disk yet is held
   back (closes are sent; their intent is in `state.json`). After 1.5 seconds the
   account pauses (`log_write_failed`) and keeps the unwritten lines in
-  `state.json`. It resumes by itself once they are written and the position equals
+  `state.json`. Every line has an `id` (account-sequence), fixed before it is first
+  written: after a crash a line is never written twice, readers ignore a repeated
+  id, and a half line left by a power cut is removed at start. It resumes by itself once they are written and the position equals
   the fill records, with no engine mismatch. A manual pause or a position mismatch
   replaces that reason and is never lifted this way.
 - **Funding** is charged at 00:00, 08:00 and 16:00 UTC from Binance's public rate,
@@ -145,6 +169,14 @@ orders have been posted for 72 hours without any fill.
 
 Account reasons: `pause_reason` `log_write_failed`; `closing.waiting`
 `waiting_for_data`.
+
+New reason codes for the page:
+
+| Where | Code | Meaning |
+|---|---|---|
+| `data_safety.market_data_reason` | `clock_difference` | computer and exchange clocks differ by more than 5 s, or the feed is that late |
+| `orders.jsonl`, `canceled` / `cancel_request` `reason` | `market_data_stale` | resting order cancelled because data stopped being fresh |
+| `orders.jsonl`, event `withdrawn`, `reason` | `restart` | resting order dropped at restart, posted again after a fresh trade |
 
 ## Files
 

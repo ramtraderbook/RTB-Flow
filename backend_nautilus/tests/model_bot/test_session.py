@@ -432,17 +432,16 @@ def test_restart_reconstructs_state_and_has_no_duplicate_order(tmp_path):
             },
             NOW + 5000,
         )
-    # Active limit intent reconstructed exactly once with same client order id
-    assert len(port2.limit_orders) == 1
-    assert port2.limit_orders[0]["client_order_id"] == saved_cid
-    assert port2.limit_orders[0]["quantity"] == pytest.approx(saved_remain)
-    # Restarting again without changes does not post another duplicate
+    # Nothing is posted until a fresh trade; then the unfilled part, exactly once.
+    assert port2.limit_orders == []
+    session2.on_tick(50000.0, NOW + 5500, NOW + 5500)
+    assert [o["quantity"] for o in port2.limit_orders] == [pytest.approx(saved_remain)]
+    assert port2.limit_orders[0]["client_order_id"] != saved_cid
+    # Restarting again posts nothing by itself, and one order after the next trade.
     port3 = FakePort()
     session3 = PaperSession(cfg, acc, store, port3)
     session3.start(NOW + 6000)
-    restore3 = [o for o in port3.market_orders if "model-paper:restore" in o["tags"]]
-    if restore3:
-        ro = restore3[0]
+    for ro in [o for o in port3.market_orders if "model-paper:restore" in o["tags"]]:
         session3.on_order_filled(
             {
                 "client_order_id": ro["client_order_id"],
@@ -454,9 +453,9 @@ def test_restart_reconstructs_state_and_has_no_duplicate_order(tmp_path):
             },
             NOW + 6000,
         )
-    assert len(port3.limit_orders) == 1
-    assert port3.limit_orders[0]["client_order_id"] == saved_cid
-    assert len(session3.state["_orders_cids"]) if "_orders_cids" in session3.state else True
+    assert port3.limit_orders == []
+    session3.on_tick(50000.0, NOW + 6500, NOW + 6500)
+    assert [o["quantity"] for o in port3.limit_orders] == [pytest.approx(saved_remain)]
 
 
 def test_crash_at_every_step_without_duplicate_orders(tmp_path):

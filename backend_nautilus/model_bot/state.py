@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from .config import AccountConfig, BotConfig, PaperPaths
+from .freshness import persisted_mark
 from .rules import SIZE_EPS, equity_from_ledger, utc_date
 
 STATE_VERSION = 1
@@ -110,17 +111,71 @@ class FileLock:
         self.handle = None
 
 
+_TAIL_BYTES = 65_536
+
+
+def _tail(path: Path) -> bytes:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - _TAIL_BYTES))
+            return fh.read()
+    except FileNotFoundError:
+        return b""
+
+
+def repair_tail(path: Path) -> None:
+    """A power cut can leave half a line: drop it, or end it if it is complete."""
+    tail = _tail(path)
+    last = tail[tail.rfind(b"\n") + 1:]
+    if not last:
+        return
+    with open(path, "r+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        try:
+            json.loads(last)
+            fh.write(b"\n")
+        except ValueError:
+            fh.truncate(fh.tell() - len(last))
+
+
+def _ends_in_half_a_line(fh) -> bool:
+    if fh.seek(0, os.SEEK_END) == 0:
+        return False
+    fh.seek(-1, os.SEEK_END)
+    return fh.read(1) != b"\n"
+
+
+def _tail_ids(path: Path) -> set[str]:
+    ids = set()
+    for line in _tail(path).split(b"\n"):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("id"):
+            ids.add(str(row["id"]))
+    return ids
+
+
 def append_jsonl(path: Path, record: dict[str, Any]) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, sort_keys=True, allow_nan=False)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    line = (json.dumps(record, sort_keys=True, allow_nan=False) + os.linesep).encode("utf-8")
+    fh = open(path, "a+b")
+    try:
+        if _ends_in_half_a_line(fh):
+            fh.close()
+            repair_tail(path)
+            fh = open(path, "a+b")
+        fh.write(line)
         fh.flush()
         try:
             os.fsync(fh.fileno())
         except OSError:
             pass
+    finally:
+        fh.close()
 
 
 def new_state(config: BotConfig, account: AccountConfig, now_ms: int) -> dict[str, Any]:
@@ -183,6 +238,8 @@ def new_state(config: BotConfig, account: AccountConfig, now_ms: int) -> dict[st
         "retry_after_ms": 0,
         "order_seq": 0,
         "log_backlog": [],
+        "log_seq": 0,
+        "interrupted_change": None,
         "unfilled_since_ms": None,
         "unfilled_target": None,
         "blocked_change": None,
@@ -295,8 +352,8 @@ class PaperStateStore:
         state["last_heartbeat_ts"] = int(state.get("last_heartbeat_ts") or 0)
         _atomic_write_json(self.paths.state_path, state)
 
-    def append(self, kind: str, record: dict[str, Any]) -> None:
-        mapping = {
+    def _log_paths(self) -> dict[str, Path]:
+        return {
             "events": self.paths.events_path,
             "decisions": self.paths.decisions_path,
             "orders": self.paths.orders_path,
@@ -304,6 +361,26 @@ class PaperStateStore:
             "equity": self.paths.equity_path,
             "limits": self.paths.limits_path,
         }
+
+    def repair_logs(self) -> None:
+        for path in self._log_paths().values():
+            repair_tail(path)
+
+    def written(self, kind: str, record_id: str | None) -> bool:
+        """Is this line already at the end of its file?"""
+        return bool(record_id) and record_id in _tail_ids(self._log_paths()[kind])
+
+    def last_log_seq(self) -> int:
+        found = 0
+        for path in self._log_paths().values():
+            for record_id in _tail_ids(path):
+                seq = record_id.rpartition("-")[2]
+                if seq.isdigit():
+                    found = max(found, int(seq))
+        return found
+
+    def append(self, kind: str, record: dict[str, Any]) -> None:
+        mapping = self._log_paths()
         if kind not in mapping:
             raise ValueError(f"unknown log kind: {kind!r}")
         payload = dict(record)
@@ -327,9 +404,7 @@ def compute_restore_starting_balance(
     qty = float(state.get("position_qty", 0.0) or 0.0)
     if abs(qty) <= SIZE_EPS:
         return float(state.get("cash_usdt", account.initial_capital)), None, 0.0
-    price = float(state.get("last_price") or 0.0)
-    if price <= 0.0:
-        price = float(state.get("avg_entry_price") or 0.0)
+    price = persisted_mark(state)
     if price <= 0.0:
         return float(state.get("cash_usdt", account.initial_capital)), None, 0.0
     cash = float(state.get("cash_usdt", 0.0))
@@ -346,19 +421,21 @@ def read_records(path: str | Path) -> list[dict[str, Any]]:
     except FileNotFoundError:
         return []
     out = []
+    seen: set = set()
     for line in raw.split(b"\n"):
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        if isinstance(row, dict):
+        if isinstance(row, dict) and (row.get("id") is None or row["id"] not in seen):
+            seen.add(row.get("id"))
             out.append(row)
     return out
 
 
 def equity_mark(state: dict[str, Any], price: float | None = None) -> float:
     if price is None:
-        price = state.get("last_price") or state.get("avg_entry_price") or 0.0
+        price = persisted_mark(state)
     return equity_from_ledger(
         {
             "cash_usdt": state.get("cash_usdt", 0.0),

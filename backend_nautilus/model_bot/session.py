@@ -18,6 +18,7 @@ from .decisions import (
     parse_iso_ms,
     validate_decision,
 )
+from .freshness import MarketGate
 from .rules import (
     SIZE_EPS,
     apply_fill_ledger,
@@ -134,7 +135,7 @@ class PaperSession:
         self._crash_hook: Callable[[str], None] | None = None
         self._pending_restore_fill: dict[str, Any] | None = None
         self.on_since_ms: int | None = None
-        self._got_tick = False
+        self.gate = MarketGate(config.market_data_stale_ms, now_fn=lambda: self.now_fn())
         self._history_wait: tuple[int, int] | None = None
         self.schedule: Callable[[float], None] | None = None  # set by the live runner
         self._log_failed_ms: int | None = None
@@ -161,6 +162,9 @@ class PaperSession:
         payload.setdefault("account_id", self.account.account_id)
         payload.setdefault("bot_id", self.config.bot_id)
         state = self.state
+        if state is not None:  # fixed before the first write attempt
+            state["log_seq"] = int(state.get("log_seq") or 0) + 1
+            payload["id"] = f"{self.account.account_id}-{state['log_seq']}"
         backlog = state.setdefault("log_backlog", []) if state is not None else []
         if all(queued != kind for queued, _ in backlog):  # keep each file in order
             try:
@@ -195,7 +199,9 @@ class PaperSession:
         for kind, payload in backlog:
             if kind not in failed:
                 try:
-                    self.store.append(kind, payload)
+                    # A crash after the append leaves the line queued: never twice.
+                    if not self.store.written(kind, payload.get("id")):
+                        self.store.append(kind, payload)
                     continue
                 except OSError:
                     failed.add(kind)
@@ -245,8 +251,9 @@ class PaperSession:
             return
         current = float(state.get("position_qty", 0.0))
         signed = float(order["quantity"]) * (1 if order["side"] == "BUY" else -1)
-        if state["status"] != "running" or not safety_allows_change(
-                current, current + signed, data_safe=self._market_data_safe(now_ms)):
+        # Its price is from when it was planned: not sent after an interruption.
+        if (state["status"] != "running" or int(order.get("posted_ts_ms") or 0) + 60_000 < now_ms
+                or not self.gate.may_submit(now_ms, current, current + signed)):
             self._drop_held_order()
             self._persist("order_withheld")
             return
@@ -255,13 +262,14 @@ class PaperSession:
 
     def _submit_resting(self, order: dict, now_ms: int) -> None:
         state = self.state
-        self.port.submit_limit(
-            client_order_id=order["client_order_id"],
-            side=order["side"],
-            quantity=float(order["quantity"]),
-            price=float(order["price"]),
-            tags=tuple(order["tags"]),
-        )
+        if not self.gate.submit_limit(self.port, now_ms, float(state.get("position_qty", 0.0)),
+                                      order, float(order["quantity"])):
+            state["open_order"] = None
+            state["retry_change"], state["retry_after_ms"] = True, 0
+            state["last_target_handled_exposure"] = None
+            self._log("orders", {"event": "withheld", "client_order_id": order["client_order_id"]})
+            self._persist("order_withheld")
+            return
         order["status"] = "submitted"
         state["counters"]["orders_posted"] += 1
         state["blocked_change"] = None
@@ -315,16 +323,16 @@ class PaperSession:
             state["status"] = "running"
             previous_status = "running"
 
+        self.gate.bind(state)
+        self.store.repair_logs()
+        state["log_seq"] = max(int(state.get("log_seq") or 0), self.store.last_log_seq())
         qty = float(state.get("position_qty", 0.0) or 0.0)
         if abs(qty) > SIZE_EPS:
-            price = float(state.get("last_price") or 0.0)
-            if price <= 0.0:
-                price = float(state.get("avg_entry_price") or 0.0)
+            price = self.gate.mark()
             if price > 0.0:
                 cash = float(state.get("cash_usdt", 0.0))
                 avg = float(state.get("avg_entry_price", price))
                 equity_now = cash + qty * (price - avg)
-                state["last_price"] = price
                 state["equity"] = equity_now
                 restore_cid = state.get("restore", {}).get("restore_cid")
                 if not restore_cid:
@@ -349,14 +357,7 @@ class PaperSession:
                     },
                 )
                 self._persist("restore_prepare")
-                self.port.prepare_restore(price, abs(qty))
-                self.port.submit_market(
-                    client_order_id=restore_cid,
-                    side="BUY" if qty > 0 else "SELL",
-                    quantity=abs(qty),
-                    tags=("model-paper:restore",),
-                    price=price,
-                )
+                self.gate.submit_restore(self.port, restore_cid, qty, price)
                 self._persist("restore_submit")
                 return state
 
@@ -393,82 +394,37 @@ class PaperSession:
             state["open_order"] = None
             self._persist("order_clear")
             return
-        was_pending = status == "pending_submit"
-        order["status"] = "pending_submit"
-        self._persist("order_restore_intent")
-        self.port.submit_limit(
-            client_order_id=order["client_order_id"],
-            side=order["side"],
-            quantity=float(order["remaining_qty"]),
-            price=float(order["price"]),
-            tags=tuple(order.get("tags") or ()),
-        )
-        order["status"] = "submitted"
-        if was_pending:
-            state["counters"]["orders_posted"] += 1
-        self._log(
-            "orders",
-            {
-                "event": "resubmitted",
-                "client_order_id": order["client_order_id"],
-                "side": order["side"],
-                "quantity": float(order["remaining_qty"]),
-                "price": float(order["price"]),
-                "status": "submitted",
-            },
-        )
-        self._persist("order_restored")
+        # Nothing is posted until a fresh trade: the change is planned again then.
+        state["open_order"] = None
+        state["retry_change"], state["retry_after_ms"] = True, 0
+        state["last_target_handled_exposure"] = None
+        state["interrupted_change"] = order.get("target_exposure")
+        self._log("orders", {"event": "withdrawn", "reason": "restart",
+                             "client_order_id": order["client_order_id"]})
+        self._persist("order_withdrawn")
 
     # ── market data and equity ───────────────────────────────────────────
 
     def on_quote(self, bid: float | None, ask: float | None, ts_ms: int,
                  now_ms: int | None = None) -> None:
-        state = self.state
-        if state is None:
+        if self.state is None:
             return
-        state["best_bid"] = float(bid) if bid is not None else None
-        state["best_ask"] = float(ask) if ask is not None else None
-        state["best_quote_ts"] = int(ts_ms)
-        state["best_quote_seen_ms"] = int(ts_ms if now_ms is None else now_ms)
-
-    def _fresh_quote(self, now_ms: int) -> tuple[float | None, float | None]:
-        state = self.state
-        seen = state.get("best_quote_seen_ms")
-        if seen is None or int(now_ms) - int(seen) > QUOTE_MAX_AGE_MS:
-            return None, None
-        return state.get("best_bid"), state.get("best_ask")
-
-    def _market_data_safe(self, now_ms: int) -> bool:
-        state = self.state
-        assert state is not None
-        last = state.get("last_trade_ts")
-        if last is None:
-            return False
-        return (int(now_ms) - int(last)) <= int(self.config.market_data_stale_ms)
+        self.gate.observe_quote(bid, ask, ts_ms, int(ts_ms if now_ms is None else now_ms))
 
     def _update_data_safety_market(self, now_ms: int) -> None:
-        state = self.state
-        assert state is not None
-        safe = self._market_data_safe(now_ms)
-        state["data_safety"]["market_data_status"] = "fresh" if safe else "stale"
-        state["data_safety"]["market_data_reason"] = None if safe else "no_recent_trade"
-        state["data_safety"]["last_market_ts"] = state.get("last_trade_ts")
+        self.state["data_safety"].update(self.gate.report(now_ms))
 
     def on_tick(self, price: float, ts_ms: int, now_ms: int | None = None,
                 size: float | None = None) -> None:
         state = self.state
         if state is None:
             return
-        last_ts = state.get("last_trade_ts")
-        if last_ts is not None and int(ts_ms) < int(last_ts):
-            return  # older than the last one seen
-        was_closing = state["status"] == "closing"
         now = self._now(now_ms)
-        px = float(price)
-        state["last_price"] = px
-        state["last_price_ts"] = int(ts_ms)
-        state["last_trade_ts"] = int(ts_ms)
-        self._got_tick = True
+        trade = self.gate.observe_trade(price, size, ts_ms, now)
+        if not trade.accepted:
+            return  # older than the last one seen
+        self._withdraw_broken_order(now, increases_only=True)  # before the trade counts
+        was_closing = state["status"] == "closing"
         self._update_data_safety_market(now)
         self._refresh_equity(now, allow_action=True, reason="tick")
         # fsync per trade would stall the event loop; actions persist themselves.
@@ -477,16 +433,41 @@ class PaperSession:
             self.flush_logs(now)
             self._persist("tick")
         if was_closing:
-            self.advance_close(now, price=px, size=size)
+            self.advance_close(now, price=float(price) if trade.fresh else None, size=size)
+        if trade.fresh:
+            self._withdraw_broken_order(now)
         pending = state.get("pending_decision")
         if pending and not state.get("open_order") and state["status"] == "running":
             self._post_target_for_decision(pending.get("decision_ts_ms"), now)
         elif (state.get("retry_change") and not state.get("open_order")
               and state["status"] == "running" and now >= int(state.get("retry_after_ms") or 0)
               and state["data_safety"]["decision_status"] == "ok"
-              and (state.get("blocked_change") is None or self._market_data_safe(now))):
+              and (state.get("blocked_change") is None or self.gate.fresh(now))):
             state["retry_change"] = False
             self._post_target_for_decision(state.get("last_decision_ts"), now)
+
+    def _resting_increase(self, order: dict) -> bool:
+        current = float(self.state.get("position_qty", 0.0))
+        remaining = float(order.get("remaining_qty", 0.0))
+        after = current + (remaining if order["side"] == "BUY" else -remaining)
+        return not is_reduction(current, after)
+
+    def _withdraw(self, reason: str, now_ms: int) -> None:
+        """Cancel the resting order now; post the change again with current data."""
+        state = self.state
+        order = state["open_order"]
+        state["retry_change"], state["retry_after_ms"] = True, 0
+        state["interrupted_change"] = order.get("target_exposure")
+        self._begin_cancel_open_order(reason, now_ms, merge=False)
+
+    def _withdraw_broken_order(self, now_ms: int, *, increases_only: bool = False) -> None:
+        order = self.state.get("open_order")
+        if (not order or order.get("order_type") != "LIMIT" or order.get("held")
+                or order.get("status") == "canceling"
+                or not self.gate.lived_through_a_break(order["client_order_id"])):
+            return
+        if not increases_only or self._resting_increase(order):
+            self._withdraw("market_data_stale", now_ms)
 
     def log_equity(self, now_ms: int) -> None:
         state = self.state
@@ -497,7 +478,7 @@ class PaperSession:
         state["last_equity_log_ts"] = int(now_ms)
         self._log("equity", {
             "ts_ms": int(now_ms), "equity": state["equity"],
-            "position_qty": state["position_qty"], "price": state["last_price"],
+            "position_qty": state["position_qty"], "price": self.gate.mark(),
             "status": state["status"], "shadow_equity": state["shadow"]["equity"],
         })
 
@@ -505,9 +486,7 @@ class PaperSession:
                         reason: str = "mark") -> dict[str, Any]:
         state = self.state
         assert state is not None
-        price = float(state.get("last_price") or 0.0)
-        if price <= 0.0:
-            price = float(state.get("avg_entry_price") or 0.0)
+        price = self.gate.mark()
         today = utc_date(now_ms)
         if state.get("day_date") != today:
             eq_now = equity_mark(state, price)
@@ -598,17 +577,16 @@ class PaperSession:
         state = self.state
         state["pending_decision"] = None
         state["retry_change"] = False
-        state["last_target_handled_exposure"] = None
+        state["last_target_handled_exposure"] = state["interrupted_change"] = None
         state["expected_position_qty"] = 0.0
         if state["status"] == "closing":
             state["closing"].update(then=then, reason=reason)
         else:
-            # A loss limit is raised by a current trade; a manual flatten must wait for one.
-            seen = reason != "manual_flatten" and self._market_data_safe(now_ms)
+            # Only trades from after this moment can close.
             state["closing"] = {
                 "then": then, "reason": reason, "requested_ms": int(now_ms),
-                "traded_ms": int(now_ms) if seen else None,
-                "waiting": None if seen else "waiting_for_data",
+                "requested_ex_ms": self.gate.exchange_time(now_ms),
+                "traded_ms": None, "waiting": "waiting_for_data",
             }
             state["status"] = "closing"
         state["unfilled_since_ms"] = state["unfilled_target"] = state["blocked_change"] = None
@@ -636,9 +614,12 @@ class PaperSession:
         if state is None or state["status"] != "closing":
             return
         closing = state["closing"]
+        requested_ex = int(closing.get("requested_ex_ms") or closing.get("requested_ms") or now_ms)
+        if price is not None and not self.gate.after(requested_ex):
+            price = None
         if price is not None and closing.get("traded_ms") is None:
             closing["traded_ms"] = int(now_ms)
-        fresh = closing.get("traded_ms") is not None and self._market_data_safe(now_ms)
+        fresh = closing.get("traded_ms") is not None and self.gate.fresh(now_ms)
         waiting = None if fresh else "waiting_for_data"
         if waiting != closing.get("waiting"):
             closing["waiting"] = waiting
@@ -659,10 +640,12 @@ class PaperSession:
             self._persist("close_complete")
             return
         side = "SELL" if qty > 0 else "BUY"
-        # The clock runs from the first trade of the close; a restart needs a new trade.
-        if (fresh and self._got_tick
-                and int(now_ms) - int(closing["traded_ms"]) >= CLOSE_FALLBACK_MS):
-            limit = worsen(state["last_price"], side, CLOSE_FALLBACK_BPS, self.config.price_increment)
+        if not (fresh and self.gate.after(requested_ex)):
+            return  # no current trade from after the request (also after a restart)
+        # The clock runs from the first trade of the close.
+        if int(now_ms) - int(closing["traded_ms"]) >= CLOSE_FALLBACK_MS:
+            limit = worsen(self.gate.price(now_ms), side, CLOSE_FALLBACK_BPS,
+                           self.config.price_increment)
             quantity = abs(qty)
         elif price is not None:
             limit = worsen(price, side, CLOSE_SLIP_BPS, self.config.price_increment)
@@ -689,8 +672,7 @@ class PaperSession:
         self._persist("close_intent")
         order["status"] = "submitted"
         state["counters"]["taker_closes"] += 1
-        self.port.submit_market(client_order_id=cid, side=side, quantity=quantity,
-                                tags=tuple(order["tags"]), price=limit)
+        self.gate.submit_close(self.port, now_ms, requested_ex, order)
         self._persist("close_submitted")
 
     def maintain(self, now_ms: int) -> None:
@@ -698,6 +680,11 @@ class PaperSession:
         state = self.state
         self._update_data_safety_market(now_ms)
         self.flush_logs(now_ms)
+        order = state.get("open_order")
+        if (order and order.get("order_type") == "LIMIT" and not order.get("held")
+                and order.get("status") != "canceling" and not self.gate.fresh(now_ms)
+                and self._resting_increase(order)):
+            self._withdraw("market_data_stale", now_ms)
         if state["status"] == "paused" and state.get("pause_reason") == "log_write_failed":
             self._begin_cancel_open_order("log_write_failed", now_ms, merge=False)
         self.advance_close(now_ms)
@@ -734,9 +721,9 @@ class PaperSession:
         state = self.state
         if published_ms is None:
             return None
-        if (self._got_tick and self._market_data_safe(now_ms)
-                and int(now_ms) - int(published_ms) <= 60_000):
-            return float(state["last_price"])
+        price = self.gate.price(now_ms)
+        if price is not None and int(now_ms) - int(published_ms) <= 60_000:
+            return price
         requests = state.setdefault("price_requests", [])
         if all(r[0] != int(decision_ts_ms) for r in requests):
             requests.append([int(decision_ts_ms), int(published_ms)])
@@ -815,17 +802,12 @@ class PaperSession:
                 check = {**check, "late": True}
             else:
                 check = {**check, "usable": False, "reason": "published_while_off"}
-        if not self._got_tick and now - on_since < self.config.market_data_stale_ms:
+        if not self.gate.seen_fresh and now - on_since < self.config.market_data_stale_ms:
             return "waiting"
         if last is not None:
             for rec in decisions_between(loaded.get("history") or [], int(last) + 1, dms - 1):
                 self._record_missed(parse_iso_ms(rec.get("decision_ts")), "not_seen", rec, now)
         return self.process_decision(check, now)
-
-    def _seen_price(self) -> float | None:
-        """Price now, or None when no trade has arrived since the start."""
-        assert self.state is not None
-        return float(self.state["last_price"]) if self._got_tick else None
 
     def _record_missed(self, decision_ts_ms: int, reason: str, record: dict[str, Any],
                        now_ms: int) -> None:
@@ -836,7 +818,7 @@ class PaperSession:
         state["last_processed_decision_ts"] = int(decision_ts_ms)
         self._log("decisions", {
             "event": "missed", "decision_ts_ms": int(decision_ts_ms), "reason": reason,
-            "target_exposure": record.get("target_exposure"), "price": self._seen_price(),
+            "target_exposure": record.get("target_exposure"), "price": self.gate.seen_price(),
             "decision_status": record.get("decision_status"),
             "publication_price": self._publication(
                 decision_ts_ms, parse_iso_ms(record.get("generated_at")), now_ms),
@@ -861,17 +843,14 @@ class PaperSession:
         order = state.get("open_order")
         if not order or order.get("order_type") != "LIMIT" or order.get("status") == "canceling":
             return
-        current = float(state.get("position_qty", 0.0))
-        remaining = float(order.get("remaining_qty", 0.0))
-        after = current + (remaining if order["side"] == "BUY" else -remaining)
-        if not is_reduction(current, after):
+        if self._resting_increase(order):
             state["pending_decision"] = None
             self._begin_cancel_open_order(reason, now_ms, merge=False)
 
     def _apply_shadow(self, target_exposure: float, decision_ts_ms: int, now_ms: int) -> None:
         state = self.state
         assert state is not None
-        price = float(state.get("last_price") or 0.0)
+        price = self.gate.mark()
         if price <= 0.0:
             return
         sh = state["shadow"]
@@ -978,7 +957,7 @@ class PaperSession:
                     "reason": reason,
                     "decision_status": check.get("decision_status"),
                     "target_exposure": check.get("target_exposure"),
-                    "price": self._seen_price(),
+                    "price": self.gate.seen_price(),
                     "publication_price": self._publication(dms, check.get("generated_at_ms"), now),
                 },
             )
@@ -1002,7 +981,7 @@ class PaperSession:
                     "reason": reason,
                     "target_exposure": check.get("target_exposure"),
                     "decision_status": check.get("decision_status"),
-                    "price": self._seen_price(),
+                    "price": self.gate.seen_price(),
                     "publication_price": self._publication(dms, check.get("generated_at_ms"), now),
                 },
             )
@@ -1030,7 +1009,7 @@ class PaperSession:
                 "decision_ts": check.get("decision_ts"),
                 "generated_at_ms": check.get("generated_at_ms"),
                 "late": bool(check.get("late")),
-                "price": float(state.get("last_price") or 0.0) or None,
+                "price": self.gate.mark() or None,
                 "publication_price": self._publication(dms, check.get("generated_at_ms"), now),
                 "decision_status": check.get("decision_status"),
             },
@@ -1052,6 +1031,10 @@ class PaperSession:
         )
 
         self._drop_held_order()
+        interrupted = state.get("interrupted_change")
+        if interrupted is not None:
+            self._count_unfilled({"target_exposure": interrupted})  # withdrawn, never filled
+        state["interrupted_change"] = None
         if state.get("open_order"):
             pending = {
                 "decision_ts_ms": dms,
@@ -1107,20 +1090,18 @@ class PaperSession:
             return
         # Committed by the same write as the order intent or the skip below.
         state["pending_decision"] = None
-        price = float(state.get("last_price") or 0.0)
-        if price <= 0.0:
-            state["retry_change"] = True
+        price = self.gate.reference_price()
+        if price is None:  # nothing is posted before a fresh trade of this run
+            state["retry_change"], state["retry_after_ms"] = True, 0
             state["last_target_handled_exposure"] = None
-            state["counters"]["changes_skipped_safety"] += 1
-            self._log(
-                "orders",
-                {
-                    "event": "skip",
-                    "reason": "no_price",
-                    "decision_ts_ms": decision_ts_ms,
-                    "target_exposure": state.get("target_exposure"),
-                },
-            )
+            target = float(state.get("target_exposure", 0.0) or 0.0)
+            if state.get("blocked_change") != target:
+                state["blocked_change"] = target
+                state["counters"]["changes_skipped_safety"] += 1
+                self._log("orders", {
+                    "event": "skip", "reason": "no_price", "decision_ts_ms": decision_ts_ms,
+                    "target_exposure": target,
+                })
             self._persist("order_skip_no_price")
             return
         # Refresh equity/limits from current mark without recursing into action.
@@ -1145,7 +1126,7 @@ class PaperSession:
             size_increment=self.config.size_increment,
             min_notional=self.config.min_notional_usdt,
         )
-        data_safe = self._market_data_safe(now_ms)
+        data_safe = self.gate.fresh(now_ms)
         if plan.skip_reason == "min_notional":
             state["counters"]["changes_skipped_minimum"] += 1
             state["unfilled_since_ms"] = state["blocked_change"] = None
@@ -1202,7 +1183,7 @@ class PaperSession:
             return
 
         side = plan.side or ("BUY" if plan.delta_qty > 0 else "SELL")
-        best_bid, best_ask = self._fresh_quote(now_ms)
+        best_bid, best_ask = self.gate.quote(now_ms)
         limit_price, price_events = choose_limit_price(
             side=side,
             last_price=price,
@@ -1222,8 +1203,7 @@ class PaperSession:
                     "side": side,
                     "decision_ts_ms": decision_ts_ms,
                     "initial_price": round_price(price, self.config.price_increment),
-                    "best_bid": state.get("best_bid"),
-                    "best_ask": state.get("best_ask"),
+                    **self.gate.quoted(),
                 },
             )
         state["order_seq"] += 1
@@ -1327,12 +1307,16 @@ class PaperSession:
         )
         if "POST_ONLY" in str(reason).upper() or "TAKER" in str(reason).upper():
             reposts = int(order.get("reposts", 0)) + 1
-            if reposts <= 5:
-                side = order["side"]
-                best_bid, best_ask = self._fresh_quote(now)
+            side = order["side"]
+            current = float(state.get("position_qty", 0.0))
+            remaining = float(order["remaining_qty"])
+            after = current + (remaining if side == "BUY" else -remaining)
+            price = self.gate.reference_price()
+            if reposts <= 5 and price is not None and self.gate.may_submit(now, current, after):
+                best_bid, best_ask = self.gate.quote(now)
                 limit, events = choose_limit_price(
                     side=side,
-                    last_price=float(state.get("last_price") or 0.0),
+                    last_price=price,
                     best_bid=best_bid,
                     best_ask=best_ask,
                     price_increment=self.config.price_increment,
@@ -1351,13 +1335,7 @@ class PaperSession:
                 state["last_order_cid"] = new_cid
                 state["counters"]["orders_reposted"] += 1
                 self._persist("order_reject_repost_intent")
-                self.port.submit_limit(
-                    client_order_id=new_cid,
-                    side=side,
-                    quantity=float(order["remaining_qty"]),
-                    price=float(limit),
-                    tags=tuple(order.get("tags") or ()),
-                )
+                self.gate.submit_limit(self.port, now, current, order, remaining)
                 order["status"] = "submitted"
                 state["counters"]["orders_posted"] += 1
                 self._log(
@@ -1378,7 +1356,8 @@ class PaperSession:
         state["open_order"] = None
         if order.get("order_type") == "LIMIT" and state["status"] == "running":
             state["retry_change"] = True
-            state["retry_after_ms"] = now + RETRY_AFTER_REJECT_MS
+            state["retry_after_ms"] = now + RETRY_AFTER_REJECT_MS if self.gate.fresh(now) else 0
+            state["interrupted_change"] = order.get("target_exposure")
             state["last_target_handled_exposure"] = None
         self._persist("order_rejected_terminal")
 
@@ -1468,7 +1447,7 @@ class PaperSession:
                 return
             order["status"] = "filled"
             state["counters"]["orders_filled"] += 1
-            state["unfilled_target"] = None
+            state["unfilled_target"] = state["interrupted_change"] = None
             wait = max(0.0, (ts_ms - int(order.get("posted_ts_ms") or ts_ms)) / 1000.0)
             state["counters"]["wait_count"] += 1
             state["counters"]["wait_seconds_total"] = (
@@ -1559,6 +1538,8 @@ class PaperSession:
         order = state.get("open_order")
         if not order or order.get("order_type") == "MARKET":
             return False
+        if reason in ("manual_pause", "stop"):  # the owner withdrew it, not the market
+            state["interrupted_change"] = None
         if reason == "manual_pause":
             state["unfilled_since_ms"] = None
         if order.get("held"):
@@ -1586,69 +1567,6 @@ class PaperSession:
         self.port.cancel(order["client_order_id"])
         self._persist("order_cancel_sent")
         return True
-
-    def _flatten_position(self, reason: str, now_ms: int) -> None:
-        state = self.state
-        assert state is not None
-        qty = float(state.get("position_qty", 0.0) or 0.0)
-        if abs(qty) <= SIZE_EPS:
-            return
-        existing = state.get("open_order")
-        if existing and existing.get("order_type") == "MARKET":
-            return
-        side = "SELL" if qty > 0 else "BUY"
-        quantity = abs(qty)
-        cid = f"MP-{self.account.account_id}-FLAT-{reason}-{int(now_ms)}"
-        order = {
-            "client_order_id": cid,
-            "order_type": "MARKET",
-            "decision_ts_ms": None,
-            "side": side,
-            "quantity": quantity,
-            "remaining_qty": quantity,
-            "filled_qty": 0.0,
-            "price": None,
-            "status": "pending_submit",
-            "reason": reason,
-            "posted_ts_ms": int(now_ms),
-            "tags": ["model-paper", f"flatten:{reason}"],
-        }
-        state["open_order"] = order
-        self._log(
-            "orders",
-            {
-                "event": "intent",
-                "client_order_id": cid,
-                "order_type": "MARKET",
-                "side": side,
-                "quantity": quantity,
-                "price": None,
-                "reason": reason,
-            },
-        )
-        self._persist("market_intent")
-        self.port.submit_market(
-            client_order_id=cid,
-            side=side,
-            quantity=quantity,
-            tags=tuple(order["tags"]),
-        )
-        order["status"] = "submitted"
-        state["counters"]["orders_posted"] += 1
-        self._log(
-            "orders",
-            {
-                "event": "submitted",
-                "client_order_id": cid,
-                "order_type": "MARKET",
-                "side": side,
-                "quantity": quantity,
-                "price": None,
-                "reason": reason,
-                "status": "submitted",
-            },
-        )
-        self._persist("market_submitted")
 
     def process_command(self, command: str, now_ms: int | None = None) -> bool:
         state = self.state
@@ -1748,8 +1666,7 @@ class PaperSession:
                 self._persist("funding_unavailable")
                 break
             rate = float(rate)
-            price = float(mark or self._price_at(ts) or state.get("last_price")
-                          or state.get("avg_entry_price") or 0.0)
+            price = float(mark or self._price_at(ts) or self.gate.mark())
             qty = self._position_at(ts)
             charge = 0.0
             if abs(qty) > SIZE_EPS and price > 0.0:
@@ -1819,10 +1736,8 @@ class PaperSession:
     # ── summary helpers ──────────────────────────────────────────────────
 
     def equity(self) -> float:
-        state = self.state
-        assert state is not None
-        price = float(state.get("last_price") or state.get("avg_entry_price") or 0.0)
-        return equity_mark(state, price)
+        assert self.state is not None
+        return equity_mark(self.state)
 
     def snapshot(self) -> dict[str, Any]:
         state = self.state

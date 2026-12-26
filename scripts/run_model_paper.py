@@ -306,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         synthetic_thread = threading.Thread(
             target=_synthetic_writer,
             args=(Path(cfg.decision_source), synthetic_stop, args.synthetic_stage_seconds,
-                  lambda: session._got_tick),
+                  lambda: session.gate.seen_fresh),
             name="model-paper-synthetic",
             daemon=True,
         )

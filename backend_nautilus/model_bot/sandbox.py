@@ -40,7 +40,7 @@ from nautilus_trader.model.identifiers import TraderId
 from nautilus_trader.model.objects import Money
 
 from .config import AccountConfig, BotConfig, PENETRATION_BPS
-from .rules import through_price_reached
+from .freshness import MarketGate
 
 _ACTIVE_CLIENT: "ModelPaperExecutionClient | None" = None
 
@@ -98,8 +98,8 @@ class ModelPaperExecutionClient(SandboxExecutionClient):
         super().__init__(*args, **kwargs)
         self._penetration_bps = float(penetration_bps)
         self._last_data_ts_ns = 1
-        self._last_trade_seen: tuple[int, float] | None = None
-        self._posted_at_ns: dict = {}
+        self._own_gate: tuple[int, float] | None = None  # (last trade ts, monotonic)
+        self.gate = MarketGate(now_fn=self._standalone_now)  # replaced by the session's
         self._take_prices: dict[str, float] = {}
 
     def set_take_price(self, client_order_id: str, price: float) -> None:
@@ -163,22 +163,24 @@ class ModelPaperExecutionClient(SandboxExecutionClient):
             break
         return ts
 
-    def _exchange_now_ns(self) -> int:
-        """Exchange time now: last trade's time plus the time since it arrived.
-
-        The local wall clock is not used, so its offset cannot add fills.
-        """
-        if self._last_trade_seen is None:
+    def _standalone_now(self) -> int:
+        """Without a session: exchange time of the last trade plus the time since."""
+        if self._own_gate is None:
             return 0
-        ts_ns, seen = self._last_trade_seen
-        return ts_ns + int((time.monotonic() - seen) * 1e9)
+        ts_ms, seen = self._own_gate
+        return ts_ms + int((time.monotonic() - seen) * 1000)
+
+    def _register(self, order) -> None:
+        cid = str(order.client_order_id)
+        if not self.gate.knows(cid):
+            self.gate.register(cid, self.gate.now_fn())
 
     def submit_order(self, command) -> None:
         order = getattr(command, "order", None)
         if order is not None and order.order_type == OrderType.LIMIT:
             ts = max(self._last_data_ts_ns, 1)
             self._prepare_passive_book(order, ts)
-            self._posted_at_ns[order.client_order_id] = self._exchange_now_ns()
+            self._register(order)
         elif order is not None:
             price = self._take_prices.pop(str(order.client_order_id), None)
             if price is not None:
@@ -191,6 +193,7 @@ class ModelPaperExecutionClient(SandboxExecutionClient):
         for order in getattr(getattr(command, "order_list", None), "orders", ()):
             if order.order_type == OrderType.LIMIT:
                 self._prepare_passive_book(order, max(self._last_data_ts_ns, 1))
+                self._register(order)
         super().submit_order_list(command)
 
     def on_data(self, data) -> None:
@@ -200,9 +203,13 @@ class ModelPaperExecutionClient(SandboxExecutionClient):
             return
         if isinstance(data, TradeTick):
             ts = int(data.ts_event)
-            if self._last_trade_seen is not None and ts < self._last_trade_seen[0]:
+            ts_ms = ts // 1_000_000
+            standalone = self.gate.now_fn == self._standalone_now
+            arrival = ts_ms if standalone else self.gate.now_fn()
+            if not self.gate.observe_trade(
+                    float(data.price), float(data.size), ts_ms, arrival).accepted:
                 return  # an older trade can neither fill nor move the book
-            self._last_trade_seen = (ts, time.monotonic())
+            self._own_gate = (ts_ms, time.monotonic())
             self._last_data_ts_ns = max(self._last_data_ts_ns, ts)
             # trade_execution=False updates L1 book/last without matching.
             self.exchange.process_trade_tick(data)
@@ -218,13 +225,10 @@ class ModelPaperExecutionClient(SandboxExecutionClient):
                 continue
             side = "BUY" if order.side == OrderSide.BUY else "SELL"
             limit = float(order.price)
-            trade_price = float(tick.price)
-            if not through_price_reached(
-                side, limit, trade_price, self._penetration_bps
-            ):
+            if not self.gate.may_fill(
+                    str(order.client_order_id), side, limit, float(tick.price),
+                    int(tick.ts_event) // 1_000_000, self.gate.now_fn(), self._penetration_bps):
                 continue
-            if int(tick.ts_event) <= self._posted_at_ns.get(order.client_order_id, 0):
-                continue  # not a later trade
             inst = self._instrument(order.instrument_id)
             if inst is None:
                 continue
