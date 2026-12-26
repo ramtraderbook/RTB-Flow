@@ -12773,7 +12773,18 @@ class YAMLSignalStrategy(Strategy):
                 own.append(item)
         journal = list((self.__dict__.get("_live_venue_trades") or {}).values())
         own_ids = {str(f.get("trade_id")) for f in own if f.get("trade_id")}
+        # A journal slice read before its venue order id was mapped to the
+        # session may still carry own=False.  Its order id matching an already
+        # booked own fill proves it is ours; attribute it before building the
+        # episodes so it is not kept as a foreign/intervened trade.
+        cid_by_vid = {
+            str(t["order_id"]): str(t["cid"])
+            for t in own if t.get("cid") and t.get("order_id")
+        }
         for fill in journal:
+            resolved_cid = cid_by_vid.get(str(fill.get("order_id") or ""))
+            if resolved_cid and not fill.get("own"):
+                fill = dict(fill, own=True, cid=resolved_cid)
             if fill.get("own"):
                 own.append(dict(fill))
                 if fill.get("trade_id"):
@@ -13504,7 +13515,9 @@ class YAMLSignalStrategy(Strategy):
             return False
 
     @staticmethod
-    def _episode_rows_for(ep: dict, rows: list[dict]) -> list[dict]:
+    def _episode_rows_for(
+        ep: dict, rows: list[dict], reserved_exit_keys: set[str] | None = None,
+    ) -> list[dict]:
         entry_side = str(ep.get("entry_side") or "")
         entry_keys: set[str] = set()
         exit_keys: set[str] = set()
@@ -13519,8 +13532,7 @@ class YAMLSignalStrategy(Strategy):
             int(t.get("ts") or 0) for t in ep.get("trades") or []
             if int(t.get("ts") or 0) > 0
         ]
-        strong: list[dict] = []
-        weak: list[dict] = []
+        matched: list[dict] = []
 
         def _time_matches(row: dict) -> bool:
             if not trade_ts:
@@ -13548,16 +13560,22 @@ class YAMLSignalStrategy(Strategy):
             row_entry.discard("")
             row_exit.discard(None)
             row_exit.discard("")
-            if entry_keys and row_entry & entry_keys:
-                strong.append(row)
-            elif exit_keys and row_exit & exit_keys:
-                weak.append(row)
-        if strong:
-            timed = [r for r in strong if _time_matches(r)]
-            return timed if timed else strong
-        if weak:
-            timed = [r for r in weak if _time_matches(r)]
-            return timed if timed else weak
+            exit_hit = bool(exit_keys and row_exit & exit_keys)
+            entry_hit = bool(entry_keys and row_entry & entry_keys)
+            # Rows split from the same entry order (partial exits) share the
+            # entry cid; a different non-empty exit cid proves the row belongs
+            # to another episode of that entry order.
+            if (
+                row_exit and not exit_hit
+                and reserved_exit_keys and row_exit & reserved_exit_keys
+                and row.get("source") != "late_entry_slice"
+            ):
+                continue
+            if entry_hit or exit_hit:
+                matched.append(row)
+        if matched:
+            timed = [r for r in matched if _time_matches(r)]
+            return timed if timed else matched
         return []
 
     @staticmethod
@@ -13695,9 +13713,30 @@ class YAMLSignalStrategy(Strategy):
             worst_adjustment = 0.0
             assigned: set[int] = set()
             complete_rows: list[dict] = []
-            for ep in episodes:
+            episode_exit_keys: list[set[str]] = []
+            for ep_item in episodes:
+                keys: set[str] = set()
+                entry_side_item = str(ep_item.get("entry_side") or "")
+                for trade in ep_item.get("trades") or []:
+                    if not trade.get("own"):
+                        continue
+                    if str(trade.get("side") or "") == entry_side_item:
+                        continue
+                    for key in (
+                        trade.get("cid"), trade.get("trade_id"), trade.get("order_id"),
+                    ):
+                        if key:
+                            keys.add(str(key))
+                episode_exit_keys.append(keys)
+            for ep_index, ep in enumerate(episodes):
                 free_rows = [r for r in rows if id(r) not in assigned]
-                ep_rows = YAMLSignalStrategy._episode_rows_for(ep, free_rows)
+                other_exits = set().union(*(
+                    keys for j, keys in enumerate(episode_exit_keys)
+                    if j != ep_index
+                )) if len(episode_exit_keys) > 1 else set()
+                ep_rows = YAMLSignalStrategy._episode_rows_for(
+                    ep, free_rows, reserved_exit_keys=other_exits,
+                )
                 result = self._native_float(ep.get("result"))
                 if ep_rows:
                     booked = math.fsum(
@@ -13747,7 +13786,36 @@ class YAMLSignalStrategy(Strategy):
                             )
                 if ep.get("incomplete") or not ep_rows:
                     continue
+                for row in ep_rows:
+                    row["intervened"] = bool(ep.get("intervened"))
                 complete_rows.extend(ep_rows)
+                ep_entry_qty = max(self._native_float(ep.get("entry_qty")), 0.0)
+                ep_exit_qty = max(self._native_float(ep.get("exit_qty")), 0.0)
+                for field, target in (
+                    ("entry_quantity", ep_entry_qty),
+                    ("exit_fill_quantity", ep_exit_qty),
+                ):
+                    current = math.fsum(
+                        self._native_float(r.get(field)) for r in ep_rows
+                    )
+                    # Over-counts are repaired here; deficits stay with the
+                    # existing missing-exit/remainder-row path so a late slice
+                    # that still has to arrive is not double-counted early.
+                    over = target > 0.0 and current > target + 1e-9
+                    under_intervened = bool(ep.get("intervened")) and (
+                        target > 0.0 and current + 1e-9 < target
+                    )
+                    if over or (under_intervened and current > 0.0):
+                        factor = target / current
+                        for row in ep_rows:
+                            row[field] = self._native_float(row.get(field)) * factor
+                        if over:
+                            changes.append(
+                                f"episode {ep.get('index')} {field} "
+                                f"{current:.6f} -> {target:.6f}"
+                            )
+                    elif under_intervened and current <= 0.0:
+                        ep_rows[-1][field] = target
                 entry_total = math.fsum(
                     self._native_float(r.get("entry_quantity")) for r in ep_rows
                 )

@@ -1005,3 +1005,26 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   (`_intrabar_trailing_last_move_ms`) and enforce at least 1 s between two
   moves in favour. A quantity change, a restored stop and the first stop of a
   position never wait for it.
+
+## T26 — exact result when reports are lost (S20, S24)
+
+- **One booking per venue fill, whatever its id.** A fill whose stream reports
+  were lost can be booked first from an order lookup with a generated trade id
+  (UUID) and later from the venue trade id (numeric) in the user-trades journal.
+  `merge_venue_trades` drops the generated record when the same order/cid, side,
+  quantity and price already has a real numeric venue trade, so the episode is
+  not split and no synthetic repair fill is kept to close a phantom episode.
+- **Journal slices recover their own identity.** A journal slice read before its
+  venue order id was mapped to the session (`own=False`) is attributed to the
+  bot when its order id matches an already booked own fill. It is not treated as
+  foreign/intervened and does not create a second episode row.
+- **A refused truth close does not hide the difference.** A close order tagged
+  `RTB-LEG:truth_close` (the session trying to repair an uncovered cache
+  quantity) never explains a venue-cache position difference in the periodic
+  mass status; otherwise repeated refused retries could keep the difference
+  "in flight" forever and the venue trades of a lost manual add are never read.
+- **Rows follow the episode.** When two episodes share one entry order id
+  (partial exits), a row with a different non-empty exit order id belongs to
+  that other episode; it is not stolen by entry id. At close, row
+  `entry_quantity`/`exit_fill_quantity` totals are aligned to the episode's
+  venue quantities, and the `intervened` mark follows the final episode.

@@ -90,6 +90,56 @@ def _sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, str, int]:
     return (trade["ts"], kind, f"{numeric:020d}" if kind == 0 else tid, index)
 
 
+def _is_venue_trade_id(trade: Mapping[str, Any]) -> bool:
+    """Binance venue trade ids are numeric; generated/synthetic ids are not."""
+    text = str(trade.get("trade_id") or "").strip()
+    return bool(text) and text.isdigit()
+
+
+def _execution_identities(trade: Mapping[str, Any]) -> set[tuple[str, str]]:
+    out: set[tuple[str, str]] = set()
+    order_id = str(trade.get("order_id") or "")
+    cid = str(trade.get("cid") or "")
+    if order_id:
+        out.add(("o", order_id))
+    if cid:
+        out.add(("c", cid))
+    return out
+
+
+def _drop_generated_duplicates(ordered: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop a generated fill id when a real venue trade is the same execution.
+
+    A lost report can be booked first from a lookup with a generated trade id
+    (UUID) and later from the venue trade id (numeric).  Matching by order/cid,
+    side, quantity and price keeps the venue record only.
+    """
+    real_keys: set[tuple[tuple[str, str], str, float, float]] = set()
+    for trade in ordered:
+        if not _is_venue_trade_id(trade):
+            continue
+        side = str(trade.get("side") or "")
+        qty = round(_f(trade.get("qty")), 9)
+        price = round(_f(trade.get("price")), 9)
+        for token in _execution_identities(trade):
+            real_keys.add((token, side, qty, price))
+    if not real_keys:
+        return ordered
+    out: list[dict[str, Any]] = []
+    for trade in ordered:
+        if not _is_venue_trade_id(trade):
+            side = str(trade.get("side") or "")
+            qty = round(_f(trade.get("qty")), 9)
+            price = round(_f(trade.get("price")), 9)
+            if any(
+                (token, side, qty, price) in real_keys
+                for token in _execution_identities(trade)
+            ):
+                continue
+        out.append(trade)
+    return out
+
+
 def merge_venue_trades(
     own_fills: Iterable[Mapping[str, Any]],
     foreign_fills: Iterable[Mapping[str, Any]] = (),
@@ -101,6 +151,8 @@ def merge_venue_trades(
     A duplicate trade seen from the REST read replaces a synthetic repair fill
     or a fill without a commission currency; the richer record wins. A record
     whose commission is in the account currency wins over another currency.
+    A generated trade id of the same order execution is dropped beside its real
+    numeric venue trade id.
     """
     account = str(account_currency or "USDT").upper()
     merged: dict[str, dict[str, Any]] = {}
@@ -148,7 +200,7 @@ def merge_venue_trades(
             ordered.append(trade)
     sorted_items = [_sort_key(item) for item in enumerate(ordered)]
     ordered = [trade for _, trade in sorted(zip(sorted_items, ordered), key=lambda x: x[0])]
-    return ordered
+    return _drop_generated_duplicates(ordered)
 
 
 def _fee_rate_of(trades: Iterable[Mapping[str, Any]]) -> float:

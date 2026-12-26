@@ -1014,6 +1014,14 @@ class PeriodicMassStatusReconciler:
                 # A stop order whose trigger the price has not reached (an
                 # accepted or just submitted replacement) cannot fill.
                 continue
+            tags = {
+                str(tag) for tag in (getattr(order, "tags", None) or ())
+            }
+            if "RTB-LEG:truth_close" in tags:
+                # A truth close is the session trying to repair an uncovered
+                # cache quantity; a refused retry must never explain away the
+                # very difference it is trying to close.
+                continue
             side = getattr(order, "side", None)
             side_name = str(
                 getattr(side, "name", side) or "",
