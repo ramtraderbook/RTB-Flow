@@ -77,8 +77,9 @@ Schema (one JSON object per line, one line per OrderFilled):
 Flush pattern mirrors `backend_nautilus/live/live_recorder.py`:
   - write-then-clear under _flush_lock (periodic + on_stop never race)
   - JSONL append is a single-writer append -- no read-modify-write needed
-  - on_stop() calls flush() synchronously to drain the buffer before
-    node.dispose()
+  - on_stop() hands the write to the flush thread and does not wait for a slow
+    disk (Nautilus stops actors before strategies); the shutdown owner calls
+    flush() once the close is booked and before node.dispose()
 """
 from __future__ import annotations
 
@@ -88,7 +89,7 @@ import os
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -96,6 +97,9 @@ from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.events import OrderFilled, OrderInitialized, OrderSubmitted
 
 logger = logging.getLogger(__name__)
+
+# How long on_stop() lets the flush thread finish before it returns.
+STOP_WAIT_S = 0.05
 
 
 class LiveFillRecorder(Actor):
@@ -150,6 +154,8 @@ class LiveFillRecorder(Actor):
         # Shared lock: periodic flush and on_stop flush must never race on
         # the same JSONL file.
         self._flush_lock = threading.Lock()
+        # Guards only the buffer; the loop thread takes it, so no I/O under it.
+        self._buffer_lock = threading.Lock()
 
         # client_order_id -> OrderSubmitted.ts_event (ms), for latency-to-fill.
         self._submit_ts: dict[str, int] = {}
@@ -180,6 +186,7 @@ class LiveFillRecorder(Actor):
         self._last_error_log_wall: float = 0.0
         # Rate-limit the "buffer at cap, dropping oldest rows" warning.
         self._last_buffer_drop_warn_wall: float = 0.0
+        self._last_requeue_drop_warn_wall: float = 0.0
 
         logger.info(
             "LiveFillRecorder session=%s capture_dir=%s",
@@ -219,10 +226,21 @@ class LiveFillRecorder(Actor):
         )
 
     def on_stop(self) -> None:
-        """Final flush of the in-memory buffer. Called by TradingNode on shutdown."""
-        self.flush()
+        """Hand the last write to the flush thread; never wait for a slow disk.
+
+        The strategy stops after this actor and still has to close. A healthy
+        disk has written when this returns; the flush thread finishes otherwise,
+        and the shutdown owner calls flush() after the close is booked.
+        """
         self._stopped = True
-        self._executor.shutdown(wait=True)
+        try:
+            done = self._executor.submit(self._flush_locked)
+            self._executor.shutdown(wait=False)
+            done.result(timeout=STOP_WAIT_S)
+        except FutureTimeout:
+            logger.warning("LiveFillRecorder: disk is slow, last write still pending")
+        except RuntimeError:
+            pass  # already stopped
         logger.info(
             "LiveFillRecorder stopped -- session=%s total_fills=%d",
             self._session_id,
@@ -375,17 +393,7 @@ class LiveFillRecorder(Actor):
             "tags": tags,
             "position_id": str(position_id) if position_id is not None else None,
         }
-        # Hold the same lock used by _flush_locked's snapshot+drain so an
-        # append can never interleave with a flush in progress. Without
-        # this, a flush that snapshots the buffer while it is AT maxlen can
-        # have concurrent appends evict FRONT rows already in the snapshot
-        # (harmless -- they get written anyway), but the flush's blind
-        # `popleft(written)` drain afterwards then removes that many
-        # NEWEST rows that were never written, silently losing the newest
-        # fills instead of the intended oldest ones. The critical section
-        # is a single deque append (O(1), uncontended in the common case)
-        # -- negligible latency added to the observe-only order-event path.
-        with self._flush_lock:
+        with self._buffer_lock:
             buffer_was_full = len(self._buffer) >= self._buffer.maxlen
             self._buffer.append(row)  # deque(maxlen=...) silently drops oldest if full
         if buffer_was_full:
@@ -417,30 +425,46 @@ class LiveFillRecorder(Actor):
             self._executor.submit(self._flush_locked)
 
     def _flush_locked(self) -> None:
-        """Write-then-clear under flush lock (append-only JSONL write)."""
+        """Take the buffered rows and append them; on failure put them back."""
         self._flush_pending.clear()
-        with self._flush_lock:
-            if not self._buffer:
+        with self._flush_lock:  # one writer at a time keeps the row order
+            with self._buffer_lock:
+                rows = list(self._buffer)
+                self._buffer.clear()
+            if not rows:
                 return
-            rows = list(self._buffer)
-            written = len(rows)
+            size = None
             try:
+                size = os.path.getsize(self._fills_path) if os.path.exists(self._fills_path) else 0
                 self._write_jsonl(rows)
             except Exception as exc:
+                self._truncate(size)  # a retry must not repeat the rows written
+                with self._buffer_lock:
+                    # Back at the front; at the cap the oldest rows drop.
+                    pending = rows + list(self._buffer)
+                    self._buffer.clear()
+                    self._buffer.extend(pending)
+                evicted = len(pending) - (self._buffer.maxlen or len(pending))
+                now = time.monotonic()
+                if evicted > 0 and now - self._last_requeue_drop_warn_wall >= 5.0:
+                    self._last_requeue_drop_warn_wall = now
+                    logger.warning(
+                        "LiveFillRecorder: buffer at cap while requeuing a failed "
+                        "write -- %d oldest fill rows dropped.", evicted,
+                    )
                 logger.error(
                     "LiveFillRecorder flush error (%d rows pending): %s",
-                    len(self._buffer),
+                    len(pending),
                     exc,
                 )
-                return
-            # Remove exactly the rows just written from the front. Appends
-            # in _buffer_fill also hold _flush_lock (see there), so no
-            # append can interleave with this snapshot+drain -- popleft(N)
-            # always removes exactly the N rows that were just written,
-            # never a newer row appended mid-flush.
-            for _ in range(written):
-                if self._buffer:
-                    self._buffer.popleft()
+
+    def _truncate(self, size: Optional[int]) -> None:
+        """Cut a partially written batch back to the last good position."""
+        try:
+            if size is not None and os.path.exists(self._fills_path):
+                os.truncate(self._fills_path, size)
+        except OSError as exc:
+            logger.error("LiveFillRecorder could not truncate %s: %s", self._fills_path, exc)
 
     def _write_jsonl(self, rows: list[dict]) -> None:
         os.makedirs(self._capture_dir, exist_ok=True)

@@ -19,6 +19,7 @@ import json
 import time
 from ctypes import wintypes
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -27,6 +28,7 @@ import pandas as pd
 import pyarrow as pa
 
 import ms_core as core
+import ms_history
 import ms_inputs as inputs
 from ms_inputs import HOUR, T0
 
@@ -124,7 +126,7 @@ def quality(q: dict, reasons: list, notes: list) -> dict:
     }
 
 
-def score(src, now_ms: int) -> dict:
+def score_context(src, now_ms: int):
     end = int((now_ms - T0) // HOUR)
     research = research_predictions(src)
     z, dom, q = inputs.assemble(src, end, now_ms)
@@ -148,7 +150,7 @@ def score(src, now_ms: int) -> dict:
     def number(value):
         return round(float(value), 4) if value is not None and np.isfinite(value) else "not_available"
 
-    return {
+    result = {
         "approved_for_trading": False,
         "warning": "research candidate, display only; not approved for paper or real money",
         "generated_at": iso(pd.Timestamp(now_ms, unit="ms")),
@@ -171,21 +173,41 @@ def score(src, now_ms: int) -> dict:
             models[month], built.X.to_numpy()[i], Q, i),
         "data_quality": quality(q, reasons, src.notes),
     }
+    ctx = SimpleNamespace(
+        t=t, z=z, dom=dom, q=q, built=built, Q=Q, state=state, models=models,
+        month_status={name: "ok" for name in models},
+        vol=ms_history.hourly_volatility(z["pc"]),
+        generated_at=iso(pd.Timestamp(now_ms, unit="ms")), end=end, research=research,
+    )
+    return result, ctx
+
+
+def score(src, now_ms: int) -> dict:
+    return score_context(src, now_ms)[0]
 
 
 def command_score(src, args) -> int:
     started = time.monotonic()
     now_ms = int(time.time() * 1000)
-    result = score(src, now_ms)
+    result, ctx = score_context(src, now_ms)
     core.write_json(src.state / "score.json", result)
     row = {k: result[k] for k in (
         "decision_ts", "execution_ts", "generated_at", "decision_score_percentile",
         "decision_status", "target_exposure", "previous_exposure", "rules", "model_month",
         "approved_for_trading")}
     added = core.append_history(src.state / "history.jsonl", row)
+    live_record = ms_history.history_record(ctx, ctx.end - 1, source="live")
+    ms_history.merge_history(src.state / ms_history.MODEL_HISTORY_FILENAME, [live_record])
+    history_map = ms_history.history_decisions(src.state / "history.jsonl")
+    ms_history.update_positions(src, ctx, history_map, ctx.end,
+                                window_hours=ms_history.DEFAULT_BACKFILL_HOURS)
     print(json.dumps(result, indent=2))
     print(f"history line added: {added}; {time.monotonic() - started:.1f}s; "
           f"peak RAM {peak_memory_mb()} MB")
+    backfill_hours = getattr(args, "backfill_hours", 0) or 0
+    if backfill_hours:
+        summary = ms_history.backfill(src, now_ms, backfill_hours)
+        print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -233,6 +255,20 @@ def command_status(src, args) -> int:
     return 0
 
 
+def command_backfill(src, args) -> int:
+    started = time.monotonic()
+    now_ms = int(time.time() * 1000)
+    try:
+        summary = ms_history.backfill(src, now_ms, args.hours)
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, indent=2))
+    print(f"backfill: {summary['filled']} hours filled; {time.monotonic() - started:.1f}s; "
+          f"peak RAM {peak_memory_mb()} MB")
+    return 0
+
+
 def command_parity(src, args) -> int:
     import ms_parity
 
@@ -251,7 +287,20 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     train = sub.add_parser("train", help="fit and save the models of one month (once a month)")
     train.add_argument("--month", help="YYYY-MM, default: current UTC month")
-    sub.add_parser("score", help="update inputs, score, write score.json and history.jsonl")
+    score_parser = sub.add_parser(
+        "score", help="update inputs, score, write score.json and history files")
+    score_parser.add_argument(
+        "--backfill-hours", nargs="?", const=ms_history.DEFAULT_BACKFILL_HOURS,
+        default=0, type=ms_history.parse_backfill_hours, metavar="HOURS",
+        help="also fill missing hourly history records of the last HOURS hours "
+             f"(1..{ms_history.MAX_BACKFILL_HOURS}, default {ms_history.DEFAULT_BACKFILL_HOURS})")
+    backfill = sub.add_parser(
+        "backfill", help="fill missing last-7-day hourly history records (recalculated)")
+    backfill.add_argument(
+        "--hours", type=ms_history.parse_backfill_hours,
+        default=ms_history.DEFAULT_BACKFILL_HOURS, metavar="HOURS",
+        help=f"hours back to inspect (1..{ms_history.MAX_BACKFILL_HOURS}, "
+             f"default {ms_history.DEFAULT_BACKFILL_HOURS})")
     parity = sub.add_parser("parity", help="live code path versus research, and live inputs")
     parity.add_argument("--from", dest="from_", required=True)
     parity.add_argument("--to", required=True)
@@ -261,8 +310,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     below_normal_priority()
     src = inputs.Sources(state=args.state_dir)
-    commands = {"train": command_train, "score": command_score, "parity": command_parity,
-                "status": command_status}
+    commands = {"train": command_train, "score": command_score, "backfill": command_backfill,
+                "parity": command_parity, "status": command_status}
     try:
         return commands[args.command](src, args)
     except core.ModelMismatch as exc:

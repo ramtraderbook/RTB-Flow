@@ -1,0 +1,39 @@
+{
+  "title": "Modelo multifactor · cabina, recorrido, operación y resultados",
+  "brief": "Interfaz gráfica para un trader discrecional: qué piensa el modelo multifactor de BTCUSDT ahora y por qué, cómo cambió en los últimos 7 días, qué espera a 8/24/72 h, si hay una posición abierta y cómo va, y qué tan bueno fue el backtest. Ejemplo con datos reales del backtesting de nov 2026 (ahora = 21/11/2026 03:00 UTC, dentro del corto del 16/11→21/11) y lectura en vivo del 25/12/2026 solo para las contribuciones del puntaje. Modo Informativo; Paper y Real sin habilitar. Se reutilizan los tokens de design/system.md y los componentes/patrones de HourlyFlowPanel (tira ModelScoreStrip), EquityCurveChart, MetricsGrid y TradesDetailTable.",
+  "sizes": [
+    1920,
+    1366,
+    520
+  ],
+  "artboards": [
+    {
+      "file": "01-cabina.html",
+      "title": "01 · Cabina en vivo",
+      "tradeoff": "Reúne el ahora, los 7 días y la operación abierta en una pantalla; el detalle del razonamiento y de las decisiones queda a un clic en Decisiones y, en 520 px, el gráfico se apila debajo del ahora.",
+      "width": 1920,
+      "height": 1200
+    },
+    {
+      "file": "02-recorrido.html",
+      "title": "02 · El recorrido del modelo (Decisiones)",
+      "tradeoff": "Explica de izquierda a derecha cómo se llega a la posición (qué vio → qué estima → nota → 12 votos → posición); es la pantalla más alta y en 1366/520 px se reorganiza en dos o una columna.",
+      "width": 1920,
+      "height": 1200
+    },
+    {
+      "file": "03-operacion.html",
+      "title": "03 · El corto, paso a paso",
+      "tradeoff": "Pone la operación, lo que la haría salir y el registro de decisiones cada 4 h por delante; el gráfico es más compacto que en la cabina y el resto del desempeño queda en una franja con enlace a Resultados.",
+      "width": 1920,
+      "height": 1200
+    },
+    {
+      "file": "04-resultados.html",
+      "title": "04 · Resultados",
+      "tradeoff": "Muestra equidad y caída con el estancamiento de 564 días, métricas de los tres periodos, meses y operaciones filtrables; la advertencia de concentración y expectativa va arriba, pero la tabla de operaciones tiene desplazamiento interno y la página scrollea en 1200 px.",
+      "width": 1920,
+      "height": 1200
+    }
+  ]
+}

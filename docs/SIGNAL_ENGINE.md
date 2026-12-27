@@ -112,14 +112,14 @@
 > en sesiones live intrabar de testnet/mainnet se mantiene `reconciliation=True`
 > con `position_check_interval_secs=None` y `open_check_interval_secs=None`.
 > `PeriodicMassStatusReconciler` (`backend_nautilus/live/mass_status.py`) corre
-> sobre tiempo de exchange cada 30 s plano y cada 10 s con posición u orden
+> sobre tiempo de exchange cada 30 s plano y cada 5 s en la sesión de producción con posición u orden (10 s por defecto en los tests de contrato)
 > viva; cada lectura consulta solo posición, órdenes algo abiertas y normales
 > abiertas (peso 11) y no escribe nada. Una lectura cuenta solo si las tres
 > consultas salieron bien y no hubo un cambio material de orden o posición
 > durante su vuelo; un pedido rechazado por el venue no cambia nada, así que no
 > descarta la lectura ni extiende el settle. Si se descarta se reintenta a 1 s.
 > Cota de liveness: con consultas de hasta T segundos, una lectura programada
-> termina y cuenta dentro de la cadencia expuesta más T (10 s + T; REST 1-3 s,
+> termina y cuenta dentro de la cadencia expuesta más T (5 s + T en producción; REST 1-3 s,
 > T <= 3 s ⇒ 13 s) aun con todos los reintentos de la estrategia rechazados.
 > Presupuesto: una lectura pesa 11; un reconnect pide detección inmediata y
 > permite como máximo una confirmación rápida; toda otra lectura espera ≥1 s
@@ -396,6 +396,14 @@ depth stale?
 ```
 
 ---
+
+### Órdenes de resultado desconocido (live, S24–S26)
+
+- Entrada: nunca se reenvía; su ausencia es final solo después de la ventana de `recvWindow`.
+- Relojes: la edad de una orden, la ventana de envío y las pausas de reintento se leen de un solo reloj, el monotónico del sistema (`age_ms`): un salto del reloj de pared o del exchange no las mueve. Las cadencias de lectura usan el reloj de exchange de la sesión, que ya no avanza con pasos inventados (dos lecturas en el mismo milisegundo suman 0). Un sustituto de una orden dudosa espera siempre el plazo completo (1,5 s) del anterior.
+- Stop/cierre `reduce-only`: sin prueba de vida deja de contar como cobertura (`IntrabarProtection.note_doubtful`; en `bar_close`, `_note_doubtful_order`).
+- Apagado: el stop de una entrada tardía cubre solo lo que las órdenes propias prueban haber llenado (`_own_position_qty`); una respuesta plana con dudas pendientes necesita una segunda lectura para quitar un stop (`_flat_answer_may_strip`); el apagado no termina limpio con órdenes propias sin probar (`_shutdown_own_orders_left`).
+- Cancelar un stop: un cierre en vuelo no es cobertura (puede no llegar nunca) y el cancel retenido por eso sale en cuanto la posición se sabe plana, sin esperar el turno de reintento; en la lectura REST solo cuenta un `STOP_MARKET` aceptado (`NEW`), del lado que cierra y `reduceOnly` o `closePosition`. Con una identidad sin resolver y exposición propia conocida, el apagado no se da por completo.
 
 ## ContextEvaluator y MarketModeClassifier
 
@@ -751,3 +759,425 @@ values once. Feed lag coalesces to the newest snapshot, reports skipped counts
 and holds decisions while lagging; status is visible in `depth_feed` in the
 session snapshot/API. This is paper-only behind `--allow-screening-depth-live`,
 SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
+
+
+## T17 — live silence timer, ledger close check and shutdown booking
+
+- **Silence timer (S6/S21, N2).** Live intrabar sessions install one Nautilus
+  clock timer (`rtb_live_intrabar_silence`, 250 ms) on the node's kernel clock;
+  it runs on the event loop thread as a `call_soon` callback (coalescing a
+  clock jump) and only when no quote/trade arrived for at least 250 ms. It
+  runs the protection service, safety net and due venue read (never profit
+  targets) and is cancelled on `on_stop`. Schedules are monotonic exchange
+  time: during silence `exchange = local_clock - measured_offset` and a later
+  data tick can never move schedules backwards. Stop/close orders never wait
+  for a fresh price: stops use the position's stop trigger; market closes use
+  the open quantity and the last trade price (or entry price) only as audit
+  price metadata.
+- **Ledger close check (S6/S20).** At every live-intrabar position close the
+  session rows are compared with the booked fills of their orders (cache
+  `OrderFilled` plus strategy order events, each once): missing exits are
+  booked from the unassigned booked exit fills, quantities and PnL are checked
+  and corrected to the booked cash flow including commissions, and any
+  difference is logged CRITICAL; equity is adjusted by the same delta so the
+  daily-loss gate sees the venue result.
+- **Rounding is not a difference (T33).** The ledger value is always booked,
+  however small the change. Only the log level depends on size: up to
+  `venue trades x (1e-8 + float ulp)` (Nautilus `Money` rounds every fill to
+  1e-8) it is an INFO `rounding absorbed` line; above that it stays CRITICAL.
+  The same rule covers the row PnL and the equity correction.
+- **Shutdown (S6/S20).** After `node.stop()` the strategy callbacks are
+  stopped, so the launcher waits a bounded time (`RTB_SHUTDOWN_CLOSE_WAIT_S`,
+  default 5 s) for the cached fills of the `on_stop` close, books them into the
+  ledger/equity, then saves state and the final snapshot. If the fills do not
+  arrive, the final snapshot carries `result_incomplete: true` and
+  `result_incomplete_reason` with `pnl_total`/`pnl_pct` null instead of a wrong
+  number.
+- **Paper delay baseline.** Without a measured clock offset the sliding
+  baseline window is 90 s (was 15 s), so a real delay longer than 15 s is held
+  while it lasts and entries resume when normal data returns; a healthy clock
+  step still adapts within the window.
+
+
+## T22 — one rule for orders that are not of the bot (S24, S20)
+
+- **Episodes from flat to flat.** `backend_nautilus/live/episode_ledger.py`
+  builds the account's episodes from the venue trades the session knows: own
+  fills and foreign fills (user stream, cache external orders, or the trades
+  read by the mass status), merged once by trade id with their real commission
+  and currency. An episode in which the bot traded is adopted. If a foreign
+  order took part in it (manual close, add, partial, reverse, operator
+  flatten), the episode is `intervened` and its result is the result of ALL
+  the venue trades of that episode, with their real commissions; the row says
+  `intervened`. A stretch with only foreign trades is a position opened by
+  hand while the bot is flat: not adopted, not protected, not counted; it
+  blocks entries while it exists, logs one warning, appears in the snapshot
+  (`episode_state.foreign_position`) and disappears without a restart.
+- **Intervened position (X2).** While an intervened episode is open the bot
+  enters nothing, protects the whole venue open quantity with a stop on its
+  real side (a manual reverse changes the side; the old brackets are
+  cancelled), closes by its own rules with an explicit reduce-only close on
+  the venue net, and settles the strategy flat one second after the venue is
+  flat with no live market close, cancelling its leftover orders (no stop
+  loop). An entry already in flight when a manual order arrives first is
+  allowed to fill and ends protected for the whole venue quantity.
+- **Incomplete result (X3).** A commission in another currency is converted
+  with a price the session knows; without one the worse of the imputed and
+  known value is taken, so equity is never better than the truth. A real
+  commission of zero on a venue trade id is not imputed; a synthetic fill
+  without a real trade id is imputed at the instrument rate (no constant).
+  Missing venue trades, an unbalanced episode or a commission that could not
+  be converted mark the result `incomplete`: the daily-loss gate counts the
+  worst known value, and the mark clears when the venue trades explain the
+  result (mass status reads user trades for an incomplete episode and the
+  ledger is reconciled on the same loop).
+- **Shutdown and next start.** The snapshot carries `pending_exit` and
+  `result_incomplete_reason` next to `episode_state`; the saved state carries
+  the reason and the unconfirmed-exit marker. `_read_crash_recovery_state`
+  reads them, and paper/testnet/mainnet reconciliation logs the prior
+  unconfirmed close / incomplete result and marks the new session result
+  incomplete (mainnet/testnet still refuse to arm on a persisted position).
+
+
+## T24 — hand position at shutdown and lost manual add (S24, S6)
+
+- **Hand position at shutdown.** When the bot is flat and a position opened by
+  hand exists (known by its own id, with or without its report), shutdown
+  leaves the venue position and every one of its orders exactly as they are: no
+  close, stop, cancel or modification is sent by `on_stop`, `close_all_positions`,
+  the shutdown-close retry timer, the stale-position watchdog or the safety net.
+  One WARNING line names the side and quantity (`[shutdown] leaving position
+  opened by hand untouched: ...`). The saved state has `position: null` for the
+  bot and `foreign_position: {side, qty, source, operator_action}`; the next
+  start reads it, logs it and stays flat for the bot (it never adopts it). The
+  explicit operator flatten (`POST /api/nautilus/live/flatten` or the
+  `flatten.request` file) keeps today's behaviour: it calls
+  `close_all_positions`, which closes the venue position, including a hand one.
+- **Intervened episode at shutdown.** A position of the bot with a manual add,
+  partial close or reverse is the bot's episode (row `intervened`). On shutdown
+  the bot closes the whole venue quantity on its real side with a reduce-only
+  market order; before submitting it ensures a stop on the real side covers the
+  whole venue open quantity (replacing a smaller or wrong-side stop), keeps the
+  stop alive while the close is refused or unanswered, and books the result from
+  all venue trades of the episode (including a manual reverse).
+- **Lost manual add found by one read + confirmation.** When a position closes
+  without a strategy exit, or with trailing enabled, and no venue read has seen
+  the lost add, the session schedules one venue read at the exposure cadence
+  (`request_close_confirmation_read`, production exposure interval 5 s); the
+  second counted read confirms it (1 s retry), so the hidden remainder is
+  detected and closed in about 6 s instead of waiting for the 30 s idle read.
+
+## T19 — time stop at the cadence of the strategy (S22)
+
+- `max_hold_seconds` for an `interval` strategy is evaluated at every evaluation
+  of its UTC `interval_seconds` grid by exchange trade time, whether or not
+  entry evaluation runs (open position, entry guard, cooldown, daily limit).
+  For `on_change` it uses a 500 ms grid of exchange trade time (the first trade
+  of each cell), independent of quote/depth publication counts, so Replay,
+  paper and testnet give the same result over the same trade stream.
+- The due close uses the same native path and reason as before (`max_hold_time`,
+  market reduce-only via `_submit_native_exit`/`IntrabarProtection`, targets and
+  stop cancelled as today). The clock starts at the entry fill, and the remaining
+  position after a partial TP1 is included.
+- In live, the T17 silence timer evaluates the same time stop with the exchange
+  clock when no market event arrives, once per due position (no double close).
+  `bar_close` strategies keep the 5m-bar evaluation unchanged (bit-identical
+  Replay/metadata).
+- `context_invalidation` and `tape_exhaustion` remain on the 5m bar;
+  trailing and YAML `exit_conditions` moved to the cadence in T21 (see below).
+  The live bracket SL backstop / liquidation halt / funding remain bar-anchored
+  (intrabar live skips the legacy backstop because the cadence hook and
+  protection owner own the venue stop).
+
+
+## T21 — trailing and YAML exit_conditions at the cadence of the strategy (S23)
+
+- `interval` and `on_change` evaluate, on the same grid as the time stop and
+  also in a silent live market through the T17 silence timer, in this order:
+  time stop, crossed trailing level, YAML `exit_conditions`, move of the stop,
+  with at most one action (close or stop move) per step. `bar_close` strategies
+  are unchanged (bit-identical).
+- Trailing watermark follows every processed trade in memory; the level is
+  computed at each step with `ExitManager`'s present functions for all YAML
+  types (`structure`, `percentage`, `breakeven`). The venue stop moves only in
+  favour, by at least one tick and at most once per second of exchange time by
+  the same rule in Replay and live. Replay modifies the native stop; live
+  submits the new STOP_MARKET first, cancels the old one only after the new one
+  is accepted (S12), keeps one replacement in flight and coalesces a TP1 resize
+  or late slice into it with the right quantity and newest level. A refused new
+  stop keeps the old stop alive and retries with the existing exchange-time
+  backoff. A level already crossed by the last price closes as `trailing_stop`
+  with the old stop alive until the close is accepted; a trailing stop filled at
+  the venue is booked `trailing_stop` in every lane. After a dead process the
+  venue keeps the last accepted trailing level.
+- YAML `exit_conditions` are evaluated at each step with the present freshness
+  and depth-hold rules (a held depth key is skipped). Their close reuses the
+  native path and leaves the stop at the venue until the close is accepted, with
+  no second close. `context_invalidation` and `tape_exhaustion` stay on the 5m
+  bar. In `bar_close` with native brackets in live the trailing level is still
+  enforced only at the bar close (present behaviour, not changed here).
+- Session metadata records the management cadence (`intrabar_management_grid_ms`,
+  `trailing_cadence_ms`, `exit_conditions_cadence_ms`).
+
+## T23 — lost reports during trailing and manual orders (S6, S21, S23, S24)
+
+- **Foreign position vs intervened episode (Y1).** `_foreign_hand_trades` only
+  classifies a hand position opened while flat when the open stretch walked
+  back from the venue open quantity to the last flat moment contains no trade
+  of a session order (the flat moment may be inside a crossing trade). A hand
+  add that joined a bot position whose own part the bot closed first is still
+  the intervened episode: protected, closed by its rules, row `intervened`.
+- **Late slice price (Y2).** A recovered entry slice whose exchange timestamp
+  is older than the last trade already seen is not the present price: it can
+  never say a trailed stop was crossed; only the latest market price can.
+- **Stop retry origin (Y4).** The first stop retry after a stop ended at the
+  venue counts from the venue event time, clamped to the current exchange
+  clock, not from the late report of its end.
+- **What an in-flight order may explain (Y3).** An order in flight explains a
+  venue-cache position difference only when its side is the direction of that
+  difference, its possible fill quantity alone covers it, and its report is
+  still inside the settle window a report normally takes. A stop order
+  (accepted or submitted, trigger not reached) explains nothing. A trailing
+  stop move (accepted/cancelled stop that changes no position) never discards
+  a comparison read; only fills and position events do. A real position
+  difference keeps its confirmation signature while trailing replacements make
+  a missing order flicker, and the same repair attempt can resolve missing
+  orders and then the position difference. Within those rules the longest time
+  a real difference stays unproved while the trailing moves every second is
+  the same as without trailing.
+- **Synthetic repair fills are not counted twice.** A position repair already
+  booked part of the unknown trades (`RTB-RECON-POS-*`); the net proof subtracts
+  that synthetic net (relative to the anchor) so a later lost manual close is
+  still proved instead of staying unproved.
+- **Real side and foreign position naming (S24).** A stop on the opposite side
+  of the venue position never counts as cover, is cancelled and replaced on
+  the real side; uncovered cache quantity beyond the belief is closed. When a
+  difference stays unproved while the bot is flat and has no session orders,
+  the CRITICAL and the snapshot (`mass_status_reconciliation.foreign_position`,
+  `operator_action` and `episode_state.foreign_position`) name it as a
+  FOREIGN/HAND position, not adopted, not protected, not counted, and tell the
+  operator to close/flatten it by hand at the venue (entries stay held).
+- **Essential close vs venue throttle.** A crossed-level or exit-condition
+  close is risk-reducing and is not delayed by a venue throttle raised by
+  earlier stop rejections; its own rejected-close backoff still spaces retries.
+
+## T25 — unanswered lookups, provisional stop and shared trailing clock (S6, S19, S23, S24)
+
+- **Z5 ownership (S19/S24).** An unknown venue trade is of the bot only when
+  an own order with an unresolved outcome can explain it: same side, entry
+  (non-reduce-only), and remaining quantity at least the trade quantity. A
+  locally terminal order counts as unresolved only when a complete venue
+  trades answer shows an execution deficit on its own order. With every own
+  order resolved the unknown trade is foreign, also when the identity lookup
+  fails; an authoritative -2013 with no foreign identity and no own candidate
+  is left to the existing net-position proof. Capacity is never reused for
+  two unrelated venue orders. Every `await` in the hand/identity path is
+  followed by a fresh activity-sequence and cache-net check before anything is
+  written (a report arriving during the lookup is not repaired twice).
+- **Z6 lookup authority.** Only a real status or an authoritative absence
+  (-2013/-2011 under the present rules) changes an order. `-1008`, `-1001`,
+  `-1003`, `-1021`, 5xx, timeouts and network errors publish no `OrderRejected`
+  and no terminal state: the execution client (`binance_exec_client.py`)
+  retries the normal and algo endpoints with per-order exponential backoff
+  (1, 2, 4, 8, 16, 30 s, inside the request budget) and raises a transient
+  lookup error; a transient error on either endpoint never proves absence.
+  `_single_order_report` reports `query_failed` (no synthetic terminal report);
+  `_order_cid_at_venue` reports `unknown` with the same backoff; Nautilus'
+  in-flight checks (`_resolve_inflight_order` and
+  `_resolve_order_not_found_at_venue`) are guarded by the last lookup
+  authority: an unanswered lookup resets the retry counter and leaves the
+  order open, while authoritative absence still resolves under the present
+  rules. The stock full `generate_order_status_reports` remains error-swallowing
+  (`[]`) and is not used by the periodic reconciler; the maker-only guard keeps
+  its own `-1008`/timeout hold and -2013 absence path. Each behaviour is
+  exercised by `test_t25_lookup_authority.py`.
+- **Provisional protection (point 3).** Both ambiguous paths share one life:
+  (1) a missing order lookup failed while an own entry could explain the venue
+  position, and (2) a compatible own order is still live and the unknown venue
+  trade cannot be identified. While undecided the session holds new entries,
+  books nothing and sends no close; it places one reduce-only stop for the
+  whole venue quantity at the entry stop level, tagged
+  `RTB-LEG:provisional_stop` (submitted 250 ms after the first read so a
+  normal in-flight report can still arrive first). The provisional stop
+  becomes the normal stop when the entry is confirmed, is cancelled when the
+  position proves foreign or the venue turns flat, and if it fills while
+  undecided it is booked once when the entry identity is known (no second
+  close). A refused/crossed stop retries with bounded exchange-time spacing
+  without closing/booking; a long REST outage logs a periodic CRITICAL naming
+  the provisional stop/quantity/trigger and the operator action, and status
+  exposes `order_identity_unconfirmed`, `order_identity_hold_reason` and
+  `provisional_stop`. At shutdown or process death the venue position and its
+  real provisional stop are left untouched: no close, no booking, state saved
+  as flat for the bot with `foreign_position.source =
+  unresolved_order_identity`; the next start never adopts it. The orphan sweep
+  and late-stop sweep skip only the active provisional stop, stale-fill
+  rejection logs say whether entries are really halted and
+  `entry_execution_result_metadata`/snapshot exposes `entries_halted`.
+- **Z7 trailing dispatch clock (S23).** The normal grid move and a successful
+  queued/replacement retry share one dispatch clock
+  (`_intrabar_trailing_last_move_ms`) and enforce at least 1 s between two
+  moves in favour. A quantity change, a restored stop and the first stop of a
+  position never wait for it.
+
+## T26 — exact result when reports are lost (S20, S24)
+
+- **One booking per venue fill, whatever its id.** A fill whose stream reports
+  were lost can be booked first from an order lookup with a generated trade id
+  (UUID) and later from the venue trade id (numeric) in the user-trades journal.
+  `merge_venue_trades` replaces generated records by real numeric venue trades
+  only one for one, matched by count within the same order/cid, side, quantity
+  and price, and never drops below the filled quantity proven by the order (or
+  supplied as proof). Distinct equal slices survive; an unproven lookup slice
+  stays with its present fee/imputation marking until real ids arrive; when the
+  real slice ids cover the proven fill they replace the invented ones.
+- **Journal slices recover their own identity.** A journal slice read before its
+  venue order id was mapped to the session (`own=False`) is attributed to the
+  bot when its order id matches an already booked own fill. It is not treated as
+  foreign/intervened and does not create a second episode row.
+- **A refused truth close does not hide the difference.** A close order tagged
+  `RTB-LEG:truth_close` (the session trying to repair an uncovered cache
+  quantity) never explains a venue-cache position difference in the periodic
+  mass status; otherwise repeated refused retries could keep the difference
+  "in flight" forever and the venue trades of a lost manual add are never read.
+- **Rows follow the episode.** When two episodes share one entry order id
+  (partial exits), a row with a different non-empty exit order id belongs to
+  that other episode; it is not stolen by entry id. At close, row
+  `entry_quantity`/`exit_fill_quantity` totals are aligned to the episode's
+  venue quantities, and the `intervened` mark follows the final episode.
+- **Gate reads the reconciled close value.** In live intrabar sessions the
+  episode rows are reconciled before `_record_native_equity_snapshot` and
+  before `_maybe_trip_gate_on_daily_loss`, so a sticky daily-loss trip uses the
+  corrected close value, not the first Nautilus value. An incomplete episode
+  counts for the daily loss and equity with its worst known value. When a later
+  correction arrives (venue trades read after the close or an incomplete result
+  becomes complete), equity is recorded with the new value and the gate is
+  checked again; a trip is never cleared. In the merged real-operation branch
+  the close snapshot still emits the single corrected delta through
+  `_record_gate_realized_result`; later corrections forward only their equity
+  difference once with the exchange timestamp of the closed row, so the
+  persistent ledger neither loses the correction nor counts it twice.
+  The late shutdown booking from the cache forwards its delta the same way.
+  Once the node runs, the ledger is written by its own thread (T37); a session
+  that does not end in order leaves it marked and the next armed start of that
+  UTC day needs `--declare-daily-result`.
+
+## T27 — one provisional stop from doubt to proof (S6, S24)
+
+The provisional stop life is one pure state machine in
+`backend_nautilus/live/provisional_stop.py`; `intrabar_protection.py` and
+`mass_status.py` are thin callers that execute the actions it returns and feed
+the venue answers back. States: `none`, `sending`, `resting`, `replacing`,
+`filled`, `closing`. Rules: the venue net is what is protected (net zero means
+no stop alive and none armed again, whatever the cache says); one order is the
+stop except for the replacement pair (old goes only when the new is accepted;
+proof in the middle cleans or adopts both); doubt has one end per cause (ours,
+hand/both, or venue flat with every own order resolved, also after the stop
+filled) and the entry hold ends with it; nothing is booked while in doubt and
+once known it is booked once.
+
+| Event | `none` | `sending` | `resting` | `replacing` | `filled` | `closing` |
+|-------|--------|-----------|-----------|-------------|----------|-----------|
+| venue grows | submit -> sending | keep order, update target -> sending | submit replacement -> replacing | update target, wait -> replacing | submit for new net -> sending | wait -> closing |
+| venue shrinks > 0 | none -> none | update target -> sending | keep cover -> resting | update target -> replacing | wait (flat stays filled) | wait -> closing |
+| venue turns | submit new side -> sending | submit replacement -> replacing | submit replacement -> replacing | cancel old-side pending -> replacing | wait -> filled | wait -> closing |
+| venue zero | none -> none | cancel all -> closing | cancel -> closing | cancel pair -> closing | no action -> filled | no action -> closing |
+| stop accepted | — | primary accepted -> resting | duplicate -> resting | new primary, cancel old -> resting | cancel orphan -> filled | cancel again -> closing |
+| stop refused | — | retry -> sending | ignore -> resting | old stays -> resting | ignore -> filled | wait -> closing |
+| stop filled part | — | update fill -> sending | net/order shrink -> resting | update pair -> replacing | ignore -> filled | update fill -> closing |
+| stop filled whole | — | net 0: filled, else retry -> sending/filled | net 0: filled, else retry | cancel other / promote survivor -> filled / resting / sending | ignore -> filled | clear -> filled |
+| stop cancelled | — | retry -> sending | retry if net > 0 -> sending | pending cancelled: old rests; old cancelled: survivor -> resting/sending | ignore -> filled | last gone: clear -> none |
+| price crossed | — | log, wait -> sending | wait fill -> resting | wait -> replacing | wait -> filled | wait -> closing |
+| ownership ours (same/other qty) | — | resolve, adopt -> none | resolve, adopt/resize -> none | resolve, adopt one, cancel other -> none | resolve, book once -> none | resolve, cancel all -> closing |
+| ownership hand | — | resolve, cancel all -> closing | resolve, cancel -> closing | resolve, cancel both -> closing | resolve, no booking -> none | cancel -> closing |
+| ownership both | — | resolve, adopt, book once -> none | resolve, adopt, book once -> none | resolve, adopt one, cancel other, book once -> none | resolve, book once -> none | cancel -> closing |
+| ownership flat | — | resolve, cancel all -> closing | resolve, cancel -> closing | resolve, cancel both -> closing | resolve, no booking -> none | wait -> closing |
+| own entry resolved without fills | — | net 0: flat else hand -> none/closing | same -> none/closing | cancel both -> closing | net 0: flat no booking -> none | wait -> closing |
+| lookups down | — | keep retrying stop -> sending | keep stop -> resting | keep pair -> replacing | no rearm while flat -> filled | wait -> closing |
+| lookups back | — | recheck -> sending | recheck -> resting | recheck -> replacing | recheck -> filled | recheck -> closing |
+| session stop / death | leave | leave | leave | leave | leave | leave |
+
+Disposable/replacement retries keep at least one cover, a late stop accepted
+after resolution is cancelled, and a hand/flat resolution discards the
+provisional stop's cache fill so it never becomes a counted episode row.
+
+## T29 — one rule for the episode ledger and its projected rows (S20, S24)
+
+Per own order and side, the booked quantity is the greater of what the real
+venue trades prove and what the order itself proves (its filled quantity,
+never more than its size); real trades replace invented ones up to their own
+quantity, and the rest stays as one invented residual with its price and an
+imputed fee; an episode is complete only if every quantity in it comes from
+real trades, or if no invented residual remains and the net and the filled
+quantity of every own order agree. An aggregate, a split, equal slices and a
+repeated report are then the same case. A residual's price is derived from the
+invented report after the real trades (the aggregate notional minus the real
+notional, or the invented pool's notional); its fee is imputed at the greater
+of the instrument rate and the real fee rate observed in the trades. When the
+price or the fee cannot be determined the incomplete reason names
+`residual_price_unknown` or `residual_fee_unknown`, so the daily loss never
+silently reads an optimistic value. The rows of a live intrabar session are a
+projection of the closed episodes, one row per episode and exit leg, rebuilt
+from the ledger on every reconciliation instead of patched by matching ids;
+the sum of the row PnLs therefore equals the ledger by construction, including
+the worst known value of an incomplete episode. Ledger and row corrections are
+compared exactly (no 1e-3/1e-4 dead zone) before equity and the daily-loss gate
+read them, and a gate that tripped stays tripped.
+
+Episode cash is summed in Decimal from quantity, price and commission, then
+converted once to float. The daily-loss threshold is one pure rule,
+`execution_gate.daily_loss_reached`, used by the entry check, the close check
+and the late correction: loss is resolved UP and the cap DOWN at 1e-8 USDT
+(the venue resolution), so a float artifact at the exact cap still trips while
+a loss 0.00005 below the cap does not. A conflicting venue order id shared by
+two client ids no longer consumes the second order's client proof: the shared
+id is left ambiguous, the second proof stays and the episode remains marked
+incomplete. An empty current journal on restart does not erase a persisted
+incomplete mark.
+
+Each projected row keeps the original `opening_quantity` on every leg and sets
+`is_partial` true only on the legs that are not terminal. Exits of one episode
+that belong to the same leg are one row: a stop with its replacements and
+trailing stops, or a close with its retries; `take_profit_1` and
+`take_profit_2` stay separate. The row carries the weighted `exit_price`, the
+sum of quantities and fees, the reason of the leg, the last executed ids in
+`exit_client_order_id`/`exit_order_id` and every id of the leg in
+`exit_client_order_ids`/`exit_order_ids`. Two legs of different reason that
+fill in turns are two rows ordered by their last execution (the terminal row
+is the one with the last fill). The tags that name a leg are those of the
+order in the cache (a trade read from the venue journal has none). A
+`close_all_positions` order has no tags: it is a close because it is a
+reduce-only market order of the bot, all closes of one episode are one leg, and
+its reason is the one the strategy recorded when it asked for the close. An
+order with another `RTB-LEG:` tag keeps that tag as its reason. A new row takes
+the strategy name of its episode; `episode_intervened` only names a row of an
+intervened episode. Row readers: `native_trades_for_metrics` and
+the snapshot export `opening_quantity` as `entry_quantity` and pass
+`is_partial` (`closed_quantity` only on partials); both carry `intervened`
+(the export only on the rows a live ledger marked, so Replay output has no such
+field); the session list and fleet
+page read the snapshot summary (capital/pnl/position), not raw row ids; saved
+state persists capital, position, pending exit and the incomplete reason;
+`derive_mainnet_evidence.py` reads `pnl_total` and `CLOSED` rows;
+`compare_paper_replay.py` reads direction, exit reason, `pnl_net`, fees and
+`is_partial`; the daily trade count and cooldown come from `_daily_count` and
+`_last_signal_time`, never from the projected rows.
+
+## Vigilancia del user stream (T31/S25) y apagado (S26)
+
+`backend_nautilus/live/user_stream.py` (`UserStreamWatcher`) vigila el cliente real de la librería en toda sesión con venue real (intrabar y `bar_close`, testnet y mainnet; mainnet sigue cerrado). NautilusTrader 1.231 deja de intentar tras una reapertura fallida.
+
+- Estados: `alive`, `reopening`, `down` (con la hora). Reapertura: primer intento inmediato, luego 0,5 s, 1 s, 2 s… hasta 30 s con jitter; un stream que se mantuvo arriba menos de 30 s no reinicia la espera. Usa el `_recovery_lock` del adapter, nunca hay dos streams. Cada reapertura pide una lectura de detección.
+- Sordo: una orden propia que REST conoce y el stream no informa en 2 s; cada orden lo prueba una sola vez.
+- Sin stream vivo: no hay entradas nuevas (`user_stream_down`); con posición u orden sin resultado el venue se lee cada 1,5 s (peso 11 por lectura, 440/min de 2.400). Cada reapertura cuesta un `listenKey` (peso 1).
+- Toda entrada sin respuesta en 1,5 s se consulta por REST (con el stream caído, toda orden propia). Una entrada llenada con todos sus reportes perdidos recibe su stop a 1,5 s más dos idas y vueltas REST.
+- `bar_close`: mismo cliente y mismas órdenes de la factory stock. El reconciliador solo lee con el stream caído o al reabrirse; las consultas de estado de una orden ya no publican `OrderRejected` tras fallas transitorias, y los timestamps firmados siguen el reloj del exchange medido (ambos carriles).
+- Apagado (intrabar): `on_stop` consulta cada orden propia sin resultado, cancela la que el venue informa viva, protege y luego cierra lo que llenó, con cota de 9 s. El cierre de un llenado tardío sale en cuanto el venue acepta su stop, o de inmediato si lo rechaza; si la respuesta del stop se pierde, a los 1,5 s. `protective stop kept` solo se dice si la lectura del venue lo muestra.
+- Apagado (`bar_close` con órdenes): solo si hay una entrada sin respuesta se consulta por REST, se cancela si vive y se cierra lo que llenó. Con native brackets primero va su stop; sin ellos ese carril no coloca ningún stop y el mensaje lo dice. Un apagado normal envía las mismas órdenes que antes.
+- Envío de una entrada respondido con `-1007` (resultado desconocido): no se publica `OrderRejected`; la orden queda `SUBMITTED` y se consulta por REST a los 1,5 s (llenada, viva o inexistente).
+- Streams de mercado (`MarketStreamResubscriber`, paper, testnet y mainnet): si tras reconectar falla el `SUBSCRIBE`, o no llegan datos en 5 s, se repite hasta que cada stream envía (espera creciente hasta 30 s). Mientras tanto no hay entradas (`market_stream_resubscribing`), con un CRITICAL y una línea al volver; el snapshot lleva `market_stream`. La medición de `data_delay` (S21) no ve un stream mudo: solo mide eventos que llegan.
+
+Queda sin tocar: la tarea periódica de instrumentos del cliente de datos muere ante un error que no sea `BinanceError`; desde entonces no se recargan las definiciones del instrumento (tick, lote, nocional mínimo) hasta reiniciar.
+
+## T37 — entre el fill y su stop no se espera a nadie (S6)
+
+En live, nada entre el fill de una entrada y el envío de su stop espera disco, pipe ni lock: `flush_now` solo despierta al hilo publicador (también durante el apagado; el último estado lo escribe el dueño del apagado, después del cierre), el `on_stop` de los grabadores no espera al disco, el `LiveFillRecorder` no retiene el lock del buffer durante la escritura y los handlers de `logging` escriben desde un hilo propio. Ver `docs/OPERATIONS_RUNBOOK.md` § «Loop detenido en sesiones live». Replay no cambia.

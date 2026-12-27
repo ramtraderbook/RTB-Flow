@@ -26,12 +26,32 @@ import os
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 from typing import Any, FrozenSet, Optional
 
 _log = logging.getLogger("live.execution_gate")
 
 _DEFAULT_ALLOWED_SYMBOLS: FrozenSet[str] = frozenset({"BTCUSDT-PERP.BINANCE"})
+# Venue account resolution (1e-8 USDT). A loss resolves UP and the cap DOWN
+# to this grid, always towards tripping (S20/S24).
+_DAILY_LOSS_RESOLUTION = Decimal("0.00000001")
+
+
+def daily_loss_reached(
+    session_start_equity: float,
+    current_equity: float,
+    max_daily_loss_usdt: float,
+) -> bool:
+    """Single daily-loss threshold rule used by every reader of the limit."""
+    start = Decimal(str(session_start_equity))
+    current = Decimal(str(current_equity))
+    limit = Decimal(str(max_daily_loss_usdt))
+    loss = (start - current).quantize(
+        _DAILY_LOSS_RESOLUTION, rounding=ROUND_CEILING,
+    )
+    cap = limit.quantize(_DAILY_LOSS_RESOLUTION, rounding=ROUND_FLOOR)
+    return loss >= cap
 
 
 def resolve_kill_switch_baseline(
@@ -170,7 +190,9 @@ class ExecutionGate:
 
         # 2b. S4 persistence fault latch: a ledger that could not persist a
         # realized result stops new entries for the session (exits stay open).
-        if self._ledger_persistence_failed:
+        if self._ledger_persistence_failed or getattr(
+            self.daily_loss_ledger, "write_failed", False,
+        ):
             self.last_block_reason = "daily_loss_ledger_write_failed"
             _log.warning(
                 "[gate] Entry blocked — reason=daily_loss_ledger_write_failed symbol=%s",
@@ -222,7 +244,9 @@ class ExecutionGate:
 
         # 4. Kill-switch: daily loss check
         session_loss = self.session_start_equity - current_equity
-        if session_loss >= self.max_daily_loss_usdt:
+        if daily_loss_reached(
+            self.session_start_equity, current_equity, self.max_daily_loss_usdt,
+        ):
             self.enabled = False
             self._tripped = True
             self._mark_kill_switch_trip(exchange_ts_ns)
@@ -235,7 +259,7 @@ class ExecutionGate:
             return False
         if self.daily_loss_ledger is not None:
             ledger_loss = self._ledger_daily_loss(open_loss_usdt, exchange_ts_ns)
-            if ledger_loss >= self.max_daily_loss_usdt:
+            if self._ledger_limit_reached(ledger_loss):
                 self.enabled = False
                 self._tripped = True
                 self._mark_kill_switch_trip(exchange_ts_ns)
@@ -291,6 +315,11 @@ class ExecutionGate:
 
         # 9. All checks passed — allow
         return True
+
+    def _ledger_limit_reached(self, ledger_loss: float) -> bool:
+        if not math.isfinite(ledger_loss):
+            return True  # an unreadable ledger is a breach
+        return daily_loss_reached(ledger_loss, 0.0, self.max_daily_loss_usdt)
 
     def _ledger_daily_loss(
         self, open_loss_usdt: float, exchange_ts_ns: Optional[int],
@@ -375,7 +404,9 @@ class ExecutionGate:
             return False
 
         session_loss = self.session_start_equity - current_equity
-        if session_loss >= self.max_daily_loss_usdt:
+        if daily_loss_reached(
+            self.session_start_equity, current_equity, self.max_daily_loss_usdt,
+        ):
             self.enabled = False
             self._tripped = True
             self._mark_kill_switch_trip(exchange_ts_ns)
@@ -388,7 +419,7 @@ class ExecutionGate:
             return True
         if self.daily_loss_ledger is not None:
             ledger_loss = self._ledger_daily_loss(open_loss_usdt, exchange_ts_ns)
-            if ledger_loss >= self.max_daily_loss_usdt:
+            if self._ledger_limit_reached(ledger_loss):
                 self.enabled = False
                 self._tripped = True
                 self._mark_kill_switch_trip(exchange_ts_ns)
@@ -501,7 +532,10 @@ class ExecutionGate:
             "daily_loss_used_usdt": used,
             "daily_loss_remaining_usdt": remaining,
             "daily_loss_declared_usdt": declared,
-            "daily_loss_ledger_write_failed": bool(self._ledger_persistence_failed),
+            "daily_loss_ledger_write_failed": bool(
+                self._ledger_persistence_failed
+                or getattr(self.daily_loss_ledger, "write_failed", False)
+            ),
             "kill_switch_tripped_day": self._tripped_utc_day,
         }
 

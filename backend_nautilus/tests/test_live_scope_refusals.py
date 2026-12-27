@@ -1,7 +1,10 @@
 """Refusal text of live_scope: says what is refused and what lifts it (T3)."""
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
+
+import pytest
 
 from backend_nautilus.live import live_scope
 
@@ -62,3 +65,54 @@ def test_bar_close_market_is_still_accepted_by_both_scope_checks():
     )
     assert live_scope.mainnet_unsupported_reason(loaded) is None
     assert live_scope.testnet_exec_unsupported_reason(loaded) is None
+
+
+# What mainnet refuses, as one table: the same before and after the merge.
+_MAINNET_REFUSALS = (
+    ("interval", "interval", None, [], "intrabar evaluation"),
+    ("on_change", "on_change", None, [], "intrabar evaluation"),
+    ("limit_fok", "bar_close", "limit_fok", [], "limit_fok"),
+    ("limit_ioc", "bar_close", "limit_ioc", [], "limit_ioc"),
+    ("native_brackets", "bar_close", None, ["--native-brackets"],
+     "--native-brackets is only allowed for paper or --testnet-exec"),
+    ("depth", None, None, ["--allow-screening-depth-live"], "DepthSnapshotActor"),
+)
+
+
+@pytest.mark.parametrize("flag", ["--real", "--mainnet-exec"])
+@pytest.mark.parametrize(
+    "row", _MAINNET_REFUSALS, ids=[r[0] for r in _MAINNET_REFUSALS],
+)
+def test_mainnet_refusal_table(tmp_path, monkeypatch, capsys, flag, row):
+    import scripts.run_live_nautilus as live
+    from backend_nautilus.tests.test_intrabar_evaluation import _write_yaml
+    from backend_nautilus.tests.test_live_l2_paper_depth import _write_intrabar_yaml
+
+    label, mode, entry_order, extra_args, expected = row
+    name = f"mainnet_table_{label}"
+    if mode is None:
+        _write_intrabar_yaml(tmp_path, name, ["dom_mid_price"])
+    else:
+        evaluation = {"mode": mode}
+        if mode == "interval":
+            evaluation["interval_seconds"] = 0.5
+        extra = None
+        if entry_order:
+            extra = {"execution": {"entry_order": entry_order, "max_slippage_bps": 10}}
+        _write_yaml(tmp_path, name, evaluation=evaluation, extra=extra)
+    monkeypatch.setattr(live, "_load_dotenv", lambda root: None)
+    for boundary in ("_check_live_feed_coverage", "_precheck_market_data_or_exit",
+                     "_build_actors_and_strategy"):
+        monkeypatch.setattr(
+            live, boundary, lambda *a, **k: pytest.fail("crossed the refusal"),
+        )
+    monkeypatch.setattr(sys, "argv", [
+        "run_live_nautilus.py", "--strategy", name, "--strategies-dir", str(tmp_path),
+        "--session-id", "table-001", flag, *extra_args,
+    ])
+    with pytest.raises(SystemExit) as exc:
+        live.main()
+    err = capsys.readouterr().err
+    print(f"| {label} | {flag} | exit {exc.value.code} | refused |")
+    assert exc.value.code == 2
+    assert expected in err

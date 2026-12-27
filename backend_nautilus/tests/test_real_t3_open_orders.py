@@ -192,11 +192,14 @@ def test_open_orders_read_is_scheduled_on_event_loop_not_publisher_thread(tmp_pa
     publisher = _make_publisher(tmp_path, strategy, node=node)
     try:
         # Publisher thread (the test caller) schedules the cache read on the loop.
+        release = threading.Event()
+        loop.call_soon_threadsafe(release.wait, 5.0)  # hold the loop meanwhile
         first = publisher._build_snapshot()
         second = publisher._build_snapshot()  # coalesced: still one pending refresh
         assert strategy.cache.calls == []
         assert wrong_thread == []
         first["open_orders"], second["open_orders"]  # both snapshots built cheaply
+        release.set()
         deadline = time.time() + 5.0
         while time.time() < deadline and not strategy.cache.calls:
             time.sleep(0.01)

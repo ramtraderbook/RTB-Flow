@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { EquityPoint } from './nautilusApi'
 import { formatNumber, formatTimestamp } from '../../utils/formatNumber'
 
@@ -6,9 +6,14 @@ interface EquityCurveChartProps {
   equity: EquityPoint[] | undefined | null
   /** Starting capital, for the dashed baseline. Falls back to the first point. */
   startingCapital?: number
+  unit?: string
+  onHover?: (point: Normalized | null, index: number | null) => void
+  ariaLabel?: string
+  dataTestId?: string
+  formatTime?: (timestamp: number) => string
 }
 
-interface Normalized {
+export interface Normalized {
   equity: number
   peak: number
   timestamp: number | null
@@ -37,17 +42,33 @@ function normalize(raw: EquityPoint[]): Normalized[] {
     const timestamp =
       typeof p === 'number' ? null : p?.timestamp != null ? Number(p.timestamp) : null
     peak = Math.max(peak, equity)
-    const ddPct = peak > 0 ? ((equity - peak) / peak) * 100 : 0
+    const rawDd = typeof p === 'object' && p && Number.isFinite(Number((p as any).drawdown_pct))
+      ? Number((p as any).drawdown_pct)
+      : null
+    const ddPct = rawDd !== null ? rawDd : (peak > 0 ? ((equity - peak) / peak) * 100 : 0)
     out.push({ equity, peak, timestamp, ddPct })
   }
   return out
 }
 
-export default function EquityCurveChart({ equity, startingCapital }: EquityCurveChartProps) {
+export default function EquityCurveChart({
+  equity,
+  startingCapital,
+  unit = 'USDT',
+  onHover,
+  ariaLabel,
+  dataTestId,
+  formatTime,
+}: EquityCurveChartProps) {
   const svgRef = useRef<SVGSVGElement | null>(null)
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
 
   const data = useMemo(() => normalize(equity || []), [equity])
+
+  useEffect(() => {
+    if (!onHover) return
+    onHover(hoverIdx != null ? data[hoverIdx] ?? null : null, hoverIdx)
+  }, [hoverIdx, data, onHover])
 
   const geom = useMemo(() => {
     if (data.length < 2) return null
@@ -109,6 +130,22 @@ export default function EquityCurveChart({ equity, startingCapital }: EquityCurv
     setHoverIdx(idx)
   }
 
+  const handleKeyDown = (evt: React.KeyboardEvent<SVGSVGElement>) => {
+    if (data.length === 0) return
+    const current = hoverIdx == null ? data.length - 1 : hoverIdx
+    let next = current
+    const step = evt.shiftKey ? 12 : 1
+    if (evt.key === 'ArrowLeft') next = current - step
+    else if (evt.key === 'ArrowRight') next = current + step
+    else if (evt.key === 'Home') next = 0
+    else if (evt.key === 'End') next = data.length - 1
+    else if (evt.key === 'PageUp') next = current - 24
+    else if (evt.key === 'PageDown') next = current + 24
+    else return
+    evt.preventDefault()
+    setHoverIdx(Math.max(0, Math.min(data.length - 1, next)))
+  }
+
   const hover = hoverIdx != null ? data[hoverIdx] : null
   // Tooltip flips to the left of the crosshair past the midpoint so it never
   // clips the right edge of the container.
@@ -123,6 +160,11 @@ export default function EquityCurveChart({ equity, startingCapital }: EquityCurv
         style={{ width: '100%', height: 'auto', display: 'block' }}
         onMouseMove={handleMove}
         onMouseLeave={() => setHoverIdx(null)}
+        tabIndex={0}
+        role="img"
+        aria-label={ariaLabel || 'Equidad acumulada y caída desde el máximo; usá las flechas para recorrer los puntos'}
+        data-testid={dataTestId}
+        onKeyDown={handleKeyDown}
       >
         {gridValues.map((v, i) => {
           const gy = y(v)
@@ -174,7 +216,9 @@ export default function EquityCurveChart({ equity, startingCapital }: EquityCurv
 
         {xTickIdx.map((idx, i) => {
           const d = data[idx]
-          const label = d.timestamp != null ? formatTimestamp(d.timestamp) : `#${idx + 1}`
+          const label = d.timestamp != null
+            ? (formatTime ? formatTime(d.timestamp) : formatTimestamp(d.timestamp))
+            : `#${idx + 1}`
           return (
             <text
               key={i}
@@ -231,10 +275,12 @@ export default function EquityCurveChart({ equity, startingCapital }: EquityCurv
           }}
         >
           {hover.timestamp != null && (
-            <div style={{ color: 'var(--color-text-muted)' }}>{formatTimestamp(hover.timestamp)}</div>
+            <div style={{ color: 'var(--color-text-muted)' }}>
+              {formatTime ? formatTime(hover.timestamp) : formatTimestamp(hover.timestamp)}
+            </div>
           )}
           <div style={{ color: 'var(--color-text)' }}>
-            {formatNumber(hover.equity, 2)} USDT
+            {formatNumber(hover.equity, 2)} {unit}
           </div>
           <div style={{ color: hover.ddPct < 0 ? 'var(--color-negative)' : 'var(--color-neutral)' }}>
             DD {formatNumber(hover.ddPct, 2)}%

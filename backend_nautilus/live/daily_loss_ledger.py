@@ -24,10 +24,16 @@ Design choices:
   - Updates happen only when a realized result is booked (a trade close /
     partial close), never on the 0.5 s decision loop: ``used_loss`` is an
     in-memory constant-time computation with no disk access.
+  - From ``begin_session`` on, one writer thread persists the latest state and
+    the caller never waits for the disk (T37).  ``begin_session`` first marks
+    the file, synchronously; only a clean ``close`` removes the mark.  A ledger
+    opened with the mark (the process died or did not end in order) may miss a
+    result, so the current UTC day is refused unless the operator declares it.
 """
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import tempfile
@@ -36,6 +42,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
+
+_log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 FUTURE_SKEW_S = 300.0
@@ -196,20 +204,83 @@ class DailyLossLedger:
         self._declared: dict[str, float] = {}
         self._tripped_days: set[str] = set()
         self._unresolved_result_day: Optional[str] = None
+        self._session_open = False
+        self.write_failed = False
+        self._writer: Optional[threading.Thread] = None
+        self._pending: Optional[dict] = None
+        self._wake = threading.Condition()
+        self._writer_stop = False
         self._lock = _ExclusiveFileLock(self.path.with_suffix(self.path.suffix + ".lock"))
         self._closed = False
         self._lock.acquire()
         try:
             self._load()
+            if self._session_open:
+                self._session_open = False
+                self.mark_unresolved_result()
         except Exception:
             self._lock.release()
             self._closed = True
             raise
 
     # ── context manager / lifecycle ──────────────────────────────────────────
-    def close(self) -> None:
-        if not self._closed:
-            self._closed = True
+    def begin_session(self) -> None:
+        """Mark the file as in use, then persist off the caller's thread."""
+        self._session_open = True
+        self._write(self._payload())
+        self._writer_stop = False
+        self._writer = threading.Thread(
+            target=self._write_loop, name="daily-loss-ledger", daemon=True,
+        )
+        self._writer.start()
+
+    def _write_loop(self) -> None:
+        while True:
+            with self._wake:
+                while self._pending is None and not self._writer_stop:
+                    self._wake.wait()
+                payload, self._pending = self._pending, None
+            if payload is None:
+                return
+            try:
+                self._write(payload)
+            except Exception:
+                self.write_failed = True
+                _log.critical(
+                    "[gate] could not persist the daily-loss ledger %s",
+                    self.path, exc_info=True,
+                )
+
+    def _stop_writer(self, timeout_s: float = 10.0) -> bool:
+        """Drain and stop the writer; False when the disk still holds it."""
+        writer = self._writer
+        if writer is None:
+            return True
+        with self._wake:
+            self._writer_stop = True
+            self._wake.notify()
+        writer.join(timeout_s)
+        if writer.is_alive():
+            return False
+        self._writer = None
+        return True
+
+    def close(self, *, clean: bool = True) -> None:
+        """Release the ledger; ``clean`` says every result was booked."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            drained = self._stop_writer()
+            if self._session_open and drained:
+                self._session_open = not clean
+                self._write(self._payload())
+        except Exception:
+            _log.critical(
+                "[gate] daily-loss ledger not closed in order: %s",
+                self.path, exc_info=True,
+            )
+        finally:
             self._lock.release()
 
     def __enter__(self) -> "DailyLossLedger":
@@ -338,10 +409,20 @@ class DailyLossLedger:
         self._declared = declared
         self._tripped_days = tripped
         self._unresolved_result_day = unresolved_raw
+        self._session_open = bool(data.get("session_open", False))
 
     def _persist(self) -> None:
+        payload = self._payload()
+        if self._writer is None:
+            self._write(payload)
+            return
+        with self._wake:
+            self._pending = payload
+            self._wake.notify()
+
+    def _payload(self) -> dict:
         all_days = sorted(set(self._days) | set(self._declared))
-        payload = {
+        return {
             "schema": SCHEMA_VERSION,
             "lane": self.lane,
             "account": self.account,
@@ -354,8 +435,11 @@ class DailyLossLedger:
             },
             "tripped_days": sorted(self._tripped_days),
             "unresolved_result_day": self._unresolved_result_day,
+            "session_open": self._session_open,
             "updated_at_ts": float(self._now_fn()),
         }
+
+    def _write(self, payload: dict) -> None:
         target = os.path.realpath(str(self.path))
         directory = os.path.dirname(target)
         os.makedirs(directory, exist_ok=True)
@@ -454,6 +538,8 @@ class DailyLossLedger:
         effective = min(0.0, value)
         day = self.utc_day_for_ts(exchange_ts_ns)
         self._declared[day] = self._declared.get(day, 0.0) + effective
+        if self._unresolved_result_day == day:
+            self._unresolved_result_day = None
         self._persist()
         return effective
 

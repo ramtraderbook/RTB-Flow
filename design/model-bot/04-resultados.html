@@ -1,0 +1,777 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Modelo multifactor · Resultados del backtest</title>
+<style>
+:root{
+  /* design/system.md tokens */
+  --color-bg:#0a0e17;
+  --color-panel:#111827;
+  --color-panel-alt:#0d1117;
+  --color-row-alt:#1a2332;
+  --color-border:#1e293b;
+  --color-text:#e2e8f0;
+  --color-text-secondary:#94a3b8;
+  --color-focus-ring:#3b82f6;
+  --color-warning:#f59e0b;
+  --color-tf-5m:#34d399;
+  --color-tf-15m:#22d3ee;
+  --color-tf-1h:#60a5fa;
+  --color-tf-4h:#a78bfa;
+  --color-tf-1d:#fb923c;
+  /* semantic data pair from docs/FRONTEND_STYLE_GUIDE.md §5/§12 (system.md has no positive/negative token) */
+  --color-positive:#22c55e;
+  --color-positive-text:#4ade80;
+  --color-negative:#ef4444;
+  --color-negative-text:#f87171;
+  /* tints derived from the tokens above (rgba of the same RGB) */
+  --color-positive-wash:rgba(34,197,94,.14);
+  --color-negative-wash:rgba(239,68,68,.14);
+  --color-warning-wash:rgba(245,158,11,.12);
+  --color-neutral-wash:rgba(148,163,184,.12);
+  --font-sans:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+  --font-mono:'JetBrains Mono',ui-monospace,'Cascadia Mono',Consolas,monospace;
+  --radius-panel:10px;
+}
+*{box-sizing:border-box}
+html{color-scheme:dark}
+body{margin:0;background:var(--color-bg);color:var(--color-text);font:15px/1.5 var(--font-sans);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+[hidden]{display:none!important}
+button,select{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled{cursor:not-allowed}
+:focus-visible{outline:3px solid var(--color-focus-ring);outline-offset:2px}
+a{color:var(--color-tf-1h)}
+a:hover{color:var(--color-text)}
+h1,h2,h3,p,ul,figure{margin:0}
+ul{padding-left:18px}
+h1{font-size:28px;line-height:1.2;font-weight:750;letter-spacing:-.01em}
+h2{font-size:18px;line-height:1.3;font-weight:700}
+h3{font-size:14px;line-height:1.35;font-weight:650}
+.sr-only{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.skip-link{position:absolute;left:-9999px;top:0;background:var(--color-panel);color:var(--color-text);padding:8px 12px;z-index:60;border:1px solid var(--color-focus-ring);border-radius:6px}
+.skip-link:focus{left:8px;top:8px}
+.shell{max-width:1880px;margin:0 auto;padding:0 24px 28px}
+.mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.num{font-family:var(--font-mono);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.secondary{color:var(--color-text-secondary)}
+.positive{color:var(--color-positive-text)}
+.negative{color:var(--color-negative-text)}
+.warning{color:var(--color-warning)}
+.estimate{color:var(--color-tf-15m)}
+.note{color:var(--color-text-secondary);font-size:12px;line-height:1.45}
+.tiny{font-size:11px;line-height:1.4;color:var(--color-text-secondary)}
+.eyebrow{font-size:12px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--color-text-secondary)}
+.stack{display:grid;gap:12px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.between{justify-content:space-between}
+.baseline{align-items:baseline}
+
+/* header */
+.topbar{display:flex;align-items:center;gap:18px;padding:10px 0 8px;border-bottom:1px solid var(--color-border);flex-wrap:wrap}
+.brand{font-weight:800;letter-spacing:.08em;font-size:15px;white-space:nowrap;color:var(--color-text)}
+.brand span{color:var(--color-text-secondary);font-weight:500;letter-spacing:0;margin-left:8px;font-size:13px}
+.tabs{display:flex;gap:2px;flex-wrap:wrap}
+.tabs a{color:var(--color-text-secondary);text-decoration:none;padding:8px 12px;border-bottom:2px solid transparent;font-size:14px;border-radius:4px 4px 0 0;white-space:nowrap}
+.tabs a:hover{color:var(--color-text);background:var(--color-panel)}
+.tabs a[aria-current=page]{color:var(--color-text);border-color:var(--color-focus-ring);font-weight:700}
+.modes{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.modes-label{font-size:12px;color:var(--color-text-secondary);margin-right:2px}
+.mode-btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--color-border);background:var(--color-panel);color:var(--color-text-secondary);padding:5px 10px;border-radius:999px;font-size:12px;min-height:32px;line-height:1.2}
+.mode-btn[aria-pressed=true]{background:var(--color-panel-alt);border-color:var(--color-focus-ring);color:var(--color-text);font-weight:700}
+.mode-btn:disabled{color:var(--color-text-secondary);border-style:dashed;background:var(--color-panel-alt)}
+.mode-tag{font-size:10px;border:1px solid var(--color-border);border-radius:999px;padding:1px 6px;color:var(--color-text-secondary);white-space:nowrap}
+
+/* meta bar (outside main) */
+.meta-bar{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--color-border)}
+.labels{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.label-chip{display:inline-flex;align-items:center;border:1px solid var(--color-border);border-radius:999px;padding:2px 10px;font-size:12px;color:var(--color-text-secondary);background:var(--color-panel-alt);white-space:nowrap}
+.label-chip.strong{color:var(--color-text);border-color:var(--color-text-secondary)}
+.now-stamp{margin-left:auto;color:var(--color-text-secondary);font-size:12px;white-space:nowrap}
+.state-box{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--color-text-secondary);flex-wrap:wrap}
+.state-box select{background:var(--color-panel);border:1px solid var(--color-border);border-radius:6px;padding:4px 8px;color:var(--color-text);font-size:12px;min-height:30px;max-width:230px}
+.state-note{font-size:11px;color:var(--color-text-secondary)}
+
+/* generic surfaces */
+.card{background:var(--color-panel);border:1px solid var(--color-border);border-radius:var(--radius-panel);padding:14px 16px;min-width:0}
+.card.alt{background:var(--color-panel-alt)}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;margin-bottom:10px}
+.card-head h2,.card-head h3{min-width:0}
+.chip{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--color-border);border-radius:999px;padding:2px 8px;font-size:11px;font-weight:650;color:var(--color-text-secondary);background:var(--color-panel-alt);white-space:nowrap}
+.chip.warn{border-color:var(--color-warning);color:var(--color-warning)}
+.chip.sim{border-color:var(--color-text-secondary);color:var(--color-text)}
+.chip.est{border-style:dashed;border-color:var(--color-tf-15m);color:var(--color-tf-15m)}
+.chip.pos{border-color:var(--color-positive);color:var(--color-positive-text)}
+.chip.neg{border-color:var(--color-negative-text);color:var(--color-negative-text)}
+.state-banner{margin:12px 0 0;padding:9px 12px;border:1px solid var(--color-warning);border-left:4px solid var(--color-warning);border-radius:8px;background:var(--color-panel);color:var(--color-text);font-size:13px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:8px 20px;flex-wrap:wrap;margin:16px 0 12px}
+.page-head p{margin-top:4px;color:var(--color-text-secondary);font-size:13px;max-width:920px}
+.page-head .stamp{font-size:12px;color:var(--color-text-secondary);text-align:right}
+.footer{margin-top:18px;padding-top:12px;border-top:1px solid var(--color-border);display:grid;gap:4px}
+
+/* gauge */
+.gauge{position:relative;height:24px;border-radius:6px;background:var(--color-panel-alt);border:1px solid var(--color-border);margin:26px 0 22px}
+.gauge-zone{position:absolute;top:0;bottom:0}
+.gauge-zone.short{left:0;width:20%;background:var(--color-negative-wash);border-radius:5px 0 0 5px;border-right:1px dashed var(--color-border)}
+.gauge-zone.long{left:80%;right:0;background:var(--color-positive-wash);border-radius:0 5px 5px 0;border-left:1px dashed var(--color-border)}
+.gauge-tick{position:absolute;top:-1px;bottom:-1px;width:1px;background:var(--color-border)}
+.gauge-exit{position:absolute;top:-4px;bottom:-4px;width:1px;background:var(--color-warning);opacity:.85}
+.gauge-needle{position:absolute;top:-8px;bottom:-8px;width:2px;background:var(--color-text);border-radius:1px}
+.gauge-needle::before{content:'';position:absolute;left:-4px;top:-5px;width:10px;height:10px;background:var(--color-text);border-radius:50%}
+.gauge-labels{position:absolute;left:0;right:0;top:30px;height:16px;font-size:11px;color:var(--color-text-secondary);font-family:var(--font-mono)}
+.gauge-labels span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.gauge-labels span:first-child{transform:none}
+.gauge-labels span:last-child{transform:translateX(-100%)}
+.gauge-wrap{position:relative}
+
+/* now panel (01) */
+.now-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr) minmax(0,1.05fr);gap:12px;margin-top:12px;align-items:stretch}
+.now-grid .card{display:flex;flex-direction:column}
+.score-line{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.score-big{font-family:var(--font-mono);font-size:40px;line-height:1;font-weight:700;letter-spacing:-.02em}
+.score-den{font-size:13px;color:var(--color-text-secondary)}
+.label-normal{font-size:12px;font-weight:700;color:var(--color-text);border:1px solid var(--color-text-secondary);border-radius:999px;padding:2px 9px}
+.posture{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:13px;margin-top:6px}
+.posture b{font-family:var(--font-mono);font-size:16px}
+.kv{display:flex;justify-content:space-between;gap:10px;align-items:baseline;font-size:12px;color:var(--color-text-secondary);padding:3px 0;border-bottom:1px solid var(--color-border)}
+.kv:last-child{border-bottom:0}
+.kv b{color:var(--color-text);font-family:var(--font-mono);font-weight:650;text-align:right;white-space:nowrap}
+.kv .val-wrap{text-align:right}
+.why{margin-top:10px;padding:8px 10px;border:1px solid var(--color-border);border-left:3px solid var(--color-warning);border-radius:6px;background:var(--color-panel-alt);font-size:12px;color:var(--color-text);line-height:1.45}
+
+/* estimates */
+.est-list{display:grid;gap:8px;margin-top:8px}
+.est-row{display:grid;grid-template-columns:44px minmax(0,1fr) 76px;align-items:center;gap:8px;font-size:12px}
+.est-row .h{font-family:var(--font-mono);color:var(--color-text-secondary)}
+.est-row .v{text-align:right;font-family:var(--font-mono);font-weight:650;color:var(--color-tf-15m);white-space:nowrap}
+.est-track{position:relative;height:18px;background:var(--color-panel-alt);border:1px solid var(--color-border);border-radius:4px;min-width:60px}
+.est-zero{position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--color-text-secondary);opacity:.8}
+.est-edge{position:absolute;top:2px;bottom:2px;width:1px;background:var(--color-border)}
+.est-mark{position:absolute;top:50%;width:10px;height:10px;border:2px solid var(--color-tf-15m);background:var(--color-panel);transform:translate(-50%,-50%)}
+.est-mark.circle{border-radius:50%}
+.est-mark.diamond{border-radius:2px;transform:translate(-50%,-50%) rotate(45deg)}
+.est-mark.square{border-radius:1px}
+.est-axis{display:flex;justify-content:space-between;font-size:11px;color:var(--color-text-secondary);font-family:var(--font-mono);margin-top:2px}
+.est-note{margin-top:8px;font-size:12px;color:var(--color-text-secondary);line-height:1.45}
+
+/* contributions */
+.contrib-list{display:grid;gap:7px;margin-top:6px}
+.contrib-row{display:grid;grid-template-columns:112px minmax(0,1fr) 56px;align-items:center;gap:8px;font-size:12px}
+.contrib-row .name{color:var(--color-text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.contrib-track{position:relative;height:12px;background:var(--color-panel-alt);border:1px solid var(--color-border);border-radius:3px;min-width:50px}
+.contrib-track::after{content:'';position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:var(--color-text-secondary)}
+.contrib-bar{position:absolute;top:1px;bottom:1px;border-radius:2px}
+.contrib-bar.pos{left:50%;background:var(--color-positive)}
+.contrib-bar.neg{right:50%;background:var(--color-negative)}
+.contrib-row .cv{text-align:right;font-family:var(--font-mono);font-weight:650;white-space:nowrap}
+.contrib-row.top .name{color:var(--color-text);font-weight:650}
+
+/* charts */
+.chart-box{position:relative;width:100%;min-width:0;outline-offset:4px;border-radius:6px}
+.chart-box:focus-visible{outline:3px solid var(--color-focus-ring);outline-offset:4px}
+.chart-box svg{display:block;width:100%;height:auto;overflow:visible}
+.chart-legend{display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;font-size:11px;color:var(--color-text-secondary)}
+.lg{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.lg i{display:inline-block;width:14px;height:0;border-top:2px solid currentColor}
+.lg i.dash{border-top-style:dashed}
+.lg i.bar{width:10px;height:10px;border:0;border-radius:1px;background:currentColor}
+.lg i.dot{width:8px;height:8px;border:0;border-radius:50%;background:currentColor}
+.readout{display:flex;align-items:baseline;gap:4px 14px;flex-wrap:wrap;border:1px solid var(--color-border);background:var(--color-panel-alt);border-radius:8px;padding:7px 10px;font-size:12px;color:var(--color-text-secondary);min-height:34px;margin-bottom:8px}
+.readout .time{color:var(--color-text);font-family:var(--font-mono);font-weight:650}
+.readout b{color:var(--color-text);font-weight:650}
+.readout .unit{color:var(--color-text-secondary)}
+.axis-text{fill:var(--color-text-secondary);font-family:var(--font-mono);font-size:11px}
+.axis-title{fill:var(--color-text-secondary);font-family:var(--font-sans);font-size:11px;font-weight:600}
+.grid-line{stroke:var(--color-border);stroke-width:1}
+.zone-pos{fill:var(--color-positive-wash)}
+.zone-neg{fill:var(--color-negative-wash)}
+.threshold{stroke:var(--color-warning);stroke-width:1;stroke-dasharray:3 3;opacity:.9}
+.now-line{stroke:var(--color-text-secondary);stroke-width:1;stroke-dasharray:4 4}
+.series-price{fill:none;stroke:var(--color-text);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.series-score{fill:none;stroke:var(--color-tf-4h);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.series-equity{fill:none;stroke:var(--color-positive);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.series-dd{fill:none;stroke:var(--color-negative-text);stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}
+.dd-fill{fill:var(--color-negative-wash)}
+.stag-band{fill:var(--color-warning-wash)}
+.spark-svg{display:block;width:100%;height:42px}
+.cross-v{stroke:var(--color-text-secondary);stroke-width:1;stroke-dasharray:3 3}
+.cross-dot{fill:var(--color-warning);stroke:var(--color-panel);stroke-width:1.5}
+.marker-label{font-family:var(--font-mono);font-size:10.5px;fill:var(--color-text);paint-order:stroke;stroke:var(--color-panel);stroke-width:3;stroke-linejoin:round}
+
+/* groups (02) */
+.groups{display:grid;grid-template-columns:repeat(auto-fit,minmax(208px,1fr));gap:8px}
+.group{border:1px solid var(--color-border);background:var(--color-panel-alt);border-radius:8px;padding:8px 9px;min-width:0}
+.group-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}
+.group-head h3{font-size:12px;letter-spacing:.01em}
+.status{display:inline-flex;align-items:center;border:1px solid var(--color-border);border-radius:999px;padding:1px 7px;font-size:10px;font-weight:700;color:var(--color-text-secondary);white-space:nowrap}
+.status.unusual{border-color:var(--color-warning);color:var(--color-warning)}
+.series-line{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 6px;align-items:baseline;font-size:11px;color:var(--color-text-secondary)}
+.series-line b{font-family:var(--font-mono);color:var(--color-text);font-weight:650;white-space:nowrap}
+.spark-wrap{grid-column:1/-1;min-width:0}
+.group-foot{margin-top:3px;font-size:11px;line-height:1.4;color:var(--color-text-secondary)}
+
+/* steps (02) */
+.flow{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,.85fr) minmax(0,.72fr) minmax(0,1.35fr) minmax(0,.92fr);column-gap:20px;row-gap:12px;margin-top:12px;align-items:stretch}
+.step{background:var(--color-panel);border:1px solid var(--color-border);border-radius:var(--radius-panel);padding:13px 14px;min-width:0;position:relative;display:flex;flex-direction:column}
+.step-head{display:flex;align-items:baseline;gap:8px;margin-bottom:8px}
+.step-num{font-family:var(--font-mono);font-size:11px;font-weight:700;color:var(--color-text-secondary);border:1px solid var(--color-border);border-radius:999px;width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.step-head h2{font-size:15px}
+.step-sub{font-size:11px;color:var(--color-text-secondary);margin:-4px 0 8px;line-height:1.4}
+@media(min-width:1661px){.step:not(:last-child)::after{content:'→';position:absolute;right:-17px;top:24px;color:var(--color-text-secondary);font-size:13px;line-height:1;pointer-events:none}}
+@media(max-width:1660px){
+  .flow{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px}
+  .step-1,.step-4,.step-5{grid-column:1/-1}
+}
+@media(max-width:760px){
+  .flow{grid-template-columns:minmax(0,1fr)}
+  .step-1,.step-4,.step-5{grid-column:auto}
+}
+
+/* votes matrix (02) */
+.table-scroll{overflow-x:auto;max-width:100%}
+table{border-collapse:collapse;width:100%}
+.votes{font-size:12px;min-width:300px}
+.votes th,.votes td{border-bottom:1px solid var(--color-border);padding:5px 6px;text-align:center}
+.votes th{color:var(--color-text-secondary);font-weight:600;font-size:11px;line-height:1.3;vertical-align:bottom}
+.votes th small{display:block;font-weight:400;font-size:10px;color:var(--color-text-secondary);white-space:nowrap}
+.votes td.rowh{text-align:left;color:var(--color-text-secondary);font-family:var(--font-mono);font-size:11px;white-space:nowrap}
+.vote-short{display:inline-flex;align-items:center;gap:3px;color:var(--color-negative-text);font-weight:700;font-size:11px;white-space:nowrap}
+.votes td{background:var(--color-panel-alt)}
+.vote-summary{margin-top:8px;font-size:12px;line-height:1.45;color:var(--color-text)}
+.vote-summary b{font-family:var(--font-mono)}
+.alert-inline{margin-top:8px;padding:7px 9px;border:1px solid var(--color-warning);border-left:3px solid var(--color-warning);border-radius:6px;background:var(--color-panel-alt);font-size:12px;line-height:1.45;color:var(--color-text)}
+.arrow-link{font-size:12px;text-decoration:none;border-bottom:1px solid var(--color-tf-1h);padding-bottom:1px;white-space:nowrap}
+
+/* position cards */
+.pos-big{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-family:var(--font-mono);font-size:26px;font-weight:700;line-height:1.15}
+.pos-big small{font-family:var(--font-sans);font-size:12px;font-weight:500;color:var(--color-text-secondary)}
+.pnl-big{font-family:var(--font-mono);font-size:26px;font-weight:700;line-height:1.15;color:var(--color-positive-text)}
+.pos-grid{display:grid;gap:0;margin-top:6px}
+.divider{height:1px;background:var(--color-border);margin:10px 0}
+.outcome-list{display:grid;gap:5px;margin-top:6px}
+.outcome-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;font-size:12px;color:var(--color-text-secondary);align-items:baseline}
+.outcome-row b{font-family:var(--font-mono);color:var(--color-text);white-space:nowrap}
+
+/* 03 */
+.op-top{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:12px;margin-top:12px;align-items:start}
+.op-main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:12px;margin-top:12px;align-items:start}
+.exit-track{position:relative;height:30px;border-radius:6px;background:var(--color-panel-alt);border:1px solid var(--color-border);margin:10px 0 4px;overflow:hidden}
+.exit-seg{position:absolute;top:0;bottom:0;border-right:1px dashed var(--color-border)}
+.exit-seg.s1{left:0;width:40%;background:var(--color-neutral-wash)}
+.exit-seg.s2{left:40%;width:10%;background:var(--color-warning-wash)}
+.exit-seg.s3{left:50%;width:10%;background:var(--color-warning-wash)}
+.exit-seg.s4{left:60%;width:20%;background:var(--color-negative-wash)}
+.exit-seg.s5{left:80%;width:20%;background:var(--color-positive-wash)}
+.exit-needle{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--color-text)}
+.exit-needle::before{content:'';position:absolute;left:-4px;top:-4px;width:10px;height:10px;border-radius:50%;background:var(--color-text)}
+.exit-axis{display:flex;justify-content:space-between;font-size:10.5px;color:var(--color-text-secondary);font-family:var(--font-mono)}
+.exit-legend{display:grid;gap:3px;margin-top:8px;font-size:12px;color:var(--color-text-secondary)}
+.exit-legend .er{display:grid;grid-template-columns:72px minmax(0,1fr) auto;gap:8px;align-items:baseline}
+.exit-legend b{color:var(--color-text);font-family:var(--font-mono);white-space:normal;overflow-wrap:anywhere}
+.decisions-wrap{overflow:auto;max-height:318px;border:1px solid var(--color-border);border-radius:8px}
+table.dec{font-size:12px;min-width:640px;width:100%}
+table.dec th:last-child,table.dec td:last-child{white-space:normal;min-width:200px}
+table.dec td .gp,table.dec th .gp{display:block}
+table.dec th,table.dec td{padding:6px 8px;border-bottom:1px solid var(--color-border);text-align:left;white-space:nowrap}
+table.dec th{position:sticky;top:0;background:var(--color-panel-alt);color:var(--color-text-secondary);font-size:11px;font-weight:600;z-index:1}
+table.dec td.num{text-align:right}
+table.dec tbody tr:nth-child(even){background:var(--color-row-alt)}
+table.dec tr.hl-open td:first-child{box-shadow:inset 3px 0 0 var(--color-negative-text)}
+table.dec tr.hl-add td:first-child{box-shadow:inset 3px 0 0 var(--color-warning)}
+table.dec tr.hl-near td:first-child{box-shadow:inset 3px 0 0 var(--color-tf-4h)}
+.tag{display:inline-block;font-size:10px;font-weight:700;border:1px solid var(--color-border);border-radius:999px;padding:1px 6px;color:var(--color-text-secondary);margin-left:4px;vertical-align:1px}
+.tag.open{border-color:var(--color-negative-text);color:var(--color-negative-text)}
+.tag.add{border-color:var(--color-warning);color:var(--color-warning)}
+.tag.near{border-color:var(--color-tf-4h);color:var(--color-tf-4h)}
+.rest-strip{display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap;margin-top:12px;padding:10px 14px;background:var(--color-panel);border:1px solid var(--color-border);border-radius:var(--radius-panel);font-size:12px;color:var(--color-text-secondary)}
+.rest-strip b{color:var(--color-text);font-family:var(--font-mono)}
+.rest-strip a{margin-left:auto}
+
+/* 04 */
+.warn-card{border:1px solid var(--color-warning);border-left:4px solid var(--color-warning);background:var(--color-panel);border-radius:var(--radius-panel);padding:11px 14px;margin-bottom:12px;display:grid;gap:4px}
+.warn-card h2{font-size:14px;color:var(--color-text)}
+.warn-card p{font-size:13px;line-height:1.45;color:var(--color-text)}
+.warn-card .warn-num{font-family:var(--font-mono);color:var(--color-warning);font-weight:700}
+.results-top{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:12px;align-items:stretch}
+.results-row{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-top:12px}
+.metrics-table{width:100%;border-collapse:collapse;font-size:12px}
+.metrics-table th,.metrics-table td{padding:5px 8px;border-bottom:1px solid var(--color-border);vertical-align:top}
+.metrics-table thead th{color:var(--color-text-secondary);font-weight:600;font-size:11px;line-height:1.3;text-align:right}
+.metrics-table thead th:first-child{text-align:left}
+.metrics-table td:first-child{color:var(--color-text-secondary);text-align:left;font-size:12px}
+.metrics-table td{text-align:right;font-family:var(--font-mono);color:var(--color-text);white-space:nowrap}
+.metrics-table td .sub{display:block;font-family:var(--font-sans);font-size:10px;color:var(--color-text-secondary);white-space:nowrap}
+.metrics-table td .g,.metrics-table td .l,.metrics-table td .sep{display:inline}
+.metrics-table tbody tr:nth-child(even){background:var(--color-row-alt)}
+.metrics-table td.best{color:var(--color-text)}
+.heat-wrap{overflow-x:auto}
+.heat{border-collapse:separate;border-spacing:2px;width:100%;min-width:640px;font-family:var(--font-mono);font-size:11px}
+.heat th{font-weight:600;color:var(--color-text-secondary);font-size:11px;padding:2px 4px;text-align:center;font-family:var(--font-sans)}
+.heat th.yr{text-align:left;font-family:var(--font-mono);color:var(--color-text);padding-right:8px}
+.heat td{text-align:center;padding:5px 3px;border-radius:3px;font-family:var(--font-mono);white-space:nowrap;min-width:48px;color:var(--color-text)}
+.heat td.zero{background:var(--color-panel-alt);border:1px solid var(--color-border)}
+.filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.fbtn{border:1px solid var(--color-border);background:var(--color-panel-alt);color:var(--color-text-secondary);padding:4px 10px;border-radius:999px;font-size:12px;min-height:30px}
+.fbtn[aria-pressed=true]{border-color:var(--color-focus-ring);color:var(--color-text);font-weight:700}
+.trades-wrap{overflow:auto;max-height:290px;border:1px solid var(--color-border);border-radius:8px;margin-top:8px}
+table.trades{font-size:12px;min-width:780px;width:100%;border-collapse:collapse}
+table.trades th,table.trades td{padding:6px 8px;border-bottom:1px solid var(--color-border);text-align:left;white-space:nowrap}
+table.trades th{position:sticky;top:0;background:var(--color-panel-alt);color:var(--color-text-secondary);font-size:11px;font-weight:600;z-index:1}
+table.trades td.num,table.trades th.num{text-align:right}
+table.trades tbody tr:nth-child(even){background:var(--color-row-alt)}
+table.trades tr.example td:first-child{box-shadow:inset 3px 0 0 var(--color-warning)}
+.side-long{color:var(--color-positive-text);font-weight:650}
+.side-short{color:var(--color-negative-text);font-weight:650}
+.caption{font-size:12px;color:var(--color-text-secondary);line-height:1.45}
+
+@media (max-width:1280px){
+  .live-grid{grid-template-columns:minmax(0,1fr) 340px}
+}
+@media (max-width:1180px){
+  .now-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .now-grid .now-score{grid-column:1/-1}
+}
+@media (max-width:1380px){
+  .op-main{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:1080px){
+  .live-grid{grid-template-columns:minmax(0,1fr)}
+  .op-top,.op-main{grid-template-columns:minmax(0,1fr)}
+  .results-top{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:900px){
+  .topbar{gap:8px 14px}
+  .modes{margin-left:0}
+  .now-stamp{margin-left:0;white-space:normal}
+  .now-grid{grid-template-columns:minmax(0,1fr)}
+  .now-grid .now-score{grid-column:auto}
+}
+@media (max-width:640px){
+  .shell{padding:0 12px 22px}
+  h1{font-size:23px}
+  .card{padding:12px}
+  .step{padding:12px}
+  .label-chip{white-space:normal}
+  .state-box{width:100%}
+  .state-box select{flex:1 1 180px;max-width:none}
+  .modes{width:100%}
+  .contrib-row{grid-template-columns:112px minmax(0,1fr) 52px}
+  .est-row{grid-template-columns:40px minmax(0,1fr) 70px}
+  .outcome-row{grid-template-columns:minmax(0,1fr) auto}
+  .exit-legend .er{grid-template-columns:60px minmax(0,1fr)}
+  .exit-legend .er > span:last-child{grid-column:2;font-size:11px}
+  .exit-legend b{font-size:11px}
+  table.dec{min-width:0;font-size:11.5px}
+  table.dec th,table.dec td{padding:5px 6px}
+  table.dec th:nth-child(3),table.dec td:nth-child(3){display:none}
+  table.dec th:last-child,table.dec td:last-child{min-width:0}
+  .page-head{margin-top:12px}
+  .score-big{font-size:36px}
+  .pos-big{font-size:22px}
+  .pnl-big{font-size:22px}
+  .modes-label{display:none}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+}
+@media (max-width:620px){
+  .hide-narrow{display:none!important}
+}
+/* live-grid (01) declared after media to keep order clear */
+.live-grid{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:12px;margin-top:12px;align-items:start}
+@media (max-width:1280px){.live-grid{grid-template-columns:minmax(0,1fr) 340px}}
+@media (max-width:1080px){.live-grid{grid-template-columns:minmax(0,1fr)}}
+
+.metrics-table thead th .sub{display:block;font-weight:400;color:var(--color-text-secondary);font-size:10px}
+.metrics-table td .sub{display:block;font-family:var(--font-sans);font-size:10px;color:var(--color-text-secondary);white-space:nowrap}
+#eqChart .axis-title{font-size:11px}
+.warn-card p{margin:0}
+@media(max-width:640px){
+  .warn-card{padding:10px 12px}
+  .warn-card p{font-size:12.5px}
+  .metrics-table{font-size:11px}
+  .metrics-table th,.metrics-table td{padding:4px 4px}
+  .metrics-table td:first-child{white-space:normal;min-width:82px}
+  .metrics-table thead th{font-size:10px}
+  .metrics-table td .sub{white-space:normal}
+  .metrics-table td .g,.metrics-table td .l{display:block}
+  .metrics-table td .sep{display:none}
+  table.trades{min-width:0;font-size:11.5px}
+  table.trades th,table.trades td{padding:5px 5px}
+  table.trades th:nth-child(1),table.trades td:nth-child(1),
+  table.trades th:nth-child(6),table.trades td:nth-child(6),
+  table.trades th:nth-child(7),table.trades td:nth-child(7),
+  table.trades th:nth-child(8),table.trades td:nth-child(8){display:none}
+}
+</style>
+</head>
+<body data-state="normal">
+<a class="skip-link" href="#contenido">Saltar al contenido</a>
+<div class="shell">
+<header class="topbar">
+  <div class="brand">RTB · FLOW <span>Modelo multifactor · BTCUSDT perp</span></div>
+  <nav class="tabs" aria-label="Secciones del modelo">
+    <a href="01-cabina.html">En vivo</a><a href="02-recorrido.html">Decisiones</a><a href="04-resultados.html" aria-current="page">Resultados</a>
+  </nav>
+  <div class="modes" role="group" aria-label="Modo de operación">
+    <span class="modes-label" aria-hidden="true">Modo</span>
+    <button type="button" class="mode-btn" aria-pressed="true">Informativo</button>
+    <button type="button" class="mode-btn" disabled aria-describedby="modeNote">Paper <span class="mode-tag">sin habilitar</span></button>
+    <button type="button" class="mode-btn" disabled aria-describedby="modeNote">Real <span class="mode-tag">sin habilitar</span></button>
+  </div>
+</header>
+<div class="meta-bar">
+  <div class="labels">
+    <span class="label-chip strong">Ejemplo con datos reales del backtesting, nov 2026</span>
+    <span class="label-chip">No opera: informativo</span>
+    <span class="label-chip">Simulado</span>
+  </div>
+  <span class="now-stamp" id="nowStamp">Resultados del backtest completo · últimos datos 15/12/2026<span data-when="stale" hidden> · <b class="warning">desactualizado</b></span></span>
+  <div class="state-box">
+    <label for="stateSelect">Estado de la pantalla</label>
+    <select id="stateSelect">
+      <option value="normal" selected data-note="Normal: resultados del backtest completo (2024–26 con DOM, datos hasta 15/12/2026).">Normal (ejemplo)</option>
+      <option value="no-score" data-note="Sin puntaje: la última hora no tiene trades. No hay lectura nueva del modelo.">Sin puntaje</option>
+      <option value="stale" data-note="Datos atrasados: lectura desactualizada (más de 2 h 30 min).">Datos atrasados</option>
+      <option value="no-position" data-note="Sin operación: el modelo está fuera del mercado (0 % del capital).">Sin operación</option>
+    </select>
+    <span class="state-note" id="stateNote"></span>
+  </div>
+</div>
+<main id="contenido">
+
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Resultados · backtest de investigación</p>
+    <h1>Cómo le fue al modelo</h1>
+    <p>Equidad, caída, meses, métricas por periodo y operaciones. Esta pestaña evalúa el backtest completo (hasta el 15/12/2026), no el estado en vivo del 21/11. Todas las cifras son simuladas.</p>
+  </div>
+  <div class="stamp">Periodo principal: 2024–26 con DOM · 1.079 días · 221 operaciones<br>2018–19 spot y 2021–23: sin DOM · curva simple, sin capitalizar, 1x</div>
+</div>
+<div class="state-banner" role="status" data-when="no-score"><b>Sin puntaje:</b> la última hora no tiene trades. El estado en vivo no tiene lectura; los resultados históricos de abajo no cambian.</div>
+<div class="state-banner" role="status" data-when="stale"><b>Datos atrasados:</b> lectura desactualizada (más de 2 h 30 min). Los resultados de abajo son del backtest completo y no cambian.</div>
+<div class="state-banner" role="status" data-when="no-position"><b>Sin operación:</b> el modelo está fuera del mercado (0 % del capital). Los resultados históricos no cambian.</div>
+
+<section class="warn-card" aria-labelledby="warnTitle">
+  <h2 id="warnTitle">Leer antes de mirar los números</h2>
+  <p><b>Pocas operaciones hacen la mayor parte de la ganancia.</b> En las últimas 25 operaciones (24/06 → 15/12/2026), las 4 mejores suman <span class="warn-num">+32,91 %</span> de capital y explican el <span class="warn-num">91,9 %</span> de todas las ganancias positivas. Sin esas 4, las últimas 25 cierran en <span class="warn-num">−6,67 %</span> de capital.</p>
+  <p><b>La expectativa razonable es 6–12 % anual, no el 19 %.</b> El <span class="warn-num">19,32 % anual</span> de 2024–26 es lo que dio esta muestra en el backtest; no es una promesa ni el resultado a esperar.</p>
+</section>
+
+<div class="results-top">
+  <section class="card" aria-labelledby="eqTitle">
+    <div class="card-head">
+      <h2 id="eqTitle">Equidad y caída</h2>
+      <div class="chart-legend" aria-hidden="true">
+        <span class="lg"><i style="color:var(--color-positive)"></i>Equidad acumulada (%)</span>
+        <span class="lg"><i style="color:var(--color-negative-text)"></i>Caída desde el máximo (%)</span>
+        <span class="lg"><i class="bar" style="color:var(--color-warning)"></i>Estancamiento</span>
+      </div>
+    </div>
+    <div class="readout" id="eqReadout"></div>
+    <div class="chart-box" id="eqChart" role="group" aria-label="Gráfico semanal de equidad acumulada y caída desde el máximo, de enero de 2024 a diciembre de 2026. Usá las flechas izquierda y derecha para recorrer las semanas."></div>
+    <p class="sr-only" id="eqAnnounce" aria-live="polite"></p>
+    <p class="note" style="margin-top:8px">Curva simple, sin capitalizar, 1x, 6,5 bps + funding. Periodo 2024–26 con DOM; cierres semanales: 01/01/2024 → 14/12/2026. <b class="warning">Estancamiento de 564 días por debajo del máximo previo, terminado el 17/11/2026</b> (métricas diarias; la curva semanal marca el máximo previo de 42,65 % el 05/05/2025 y lo supera el 23/11/2026). Peor caía diaria de las métricas: 26,29 %; en cierres semanales el peor punto es 20,86 % (13/04/2026).</p>
+  </section>
+
+  <section class="card" aria-labelledby="metTitle">
+    <div class="card-head"><h2 id="metTitle">Métricas por periodo</h2><span class="chip">3 muestras</span></div>
+    <div class="table-scroll">
+  <table class="metrics-table">
+    <caption class="sr-only">Métricas por periodo</caption>
+    <thead><tr><th scope="col">Métrica</th><th scope="col">2018–19<span class="sub">spot · sin DOM</span></th><th scope="col">2021–23<span class="sub">sin DOM</span></th><th scope="col">2024–26<span class="sub">con DOM</span></th></tr></thead>
+    <tbody><tr><td title="Cantidad de operaciones cerradas en el periodo.">Operaciones</td><td title="Cantidad de operaciones cerradas en el periodo.">192</td><td title="Cantidad de operaciones cerradas en el periodo.">171</td><td title="Cantidad de operaciones cerradas en el periodo.">221</td></tr><tr><td title="Ganancia bruta dividida por la pérdida bruta.">Profit factor</td><td title="Ganancia bruta dividida por la pérdida bruta.">1,62</td><td title="Ganancia bruta dividida por la pérdida bruta.">2,00</td><td title="Ganancia bruta dividida por la pérdida bruta.">1,65</td></tr><tr><td title="Porcentaje de operaciones ganadoras.">Aciertos</td><td title="Porcentaje de operaciones ganadoras.">55,73 %</td><td title="Porcentaje de operaciones ganadoras.">48,54 %</td><td title="Porcentaje de operaciones ganadoras.">47,06 %</td></tr><tr><td title="Resultado medio por operación ganadora y perdedora, en % del capital.">Ganancia / pérdida media</td><td title="Resultado medio por operación ganadora y perdedora, en % del capital."><span class="g">+0,96 %</span><span class="sep"> / </span><span class="l">−0,75 %</span></td><td title="Resultado medio por operación ganadora y perdedora, en % del capital."><span class="g">+1,58 %</span><span class="sep"> / </span><span class="l">−0,74 %</span></td><td title="Resultado medio por operación ganadora y perdedora, en % del capital."><span class="g">+1,40 %</span><span class="sep"> / </span><span class="l">−0,75 %</span></td></tr><tr><td title="Retorno ajustado por volatilidad.">Sharpe</td><td title="Retorno ajustado por volatilidad.">1,27</td><td title="Retorno ajustado por volatilidad.">1,47</td><td title="Retorno ajustado por volatilidad.">1,32</td></tr><tr><td title="Máxima caída de pico a valle (drawdown), según datos diarios.">Peor caída</td><td title="Máxima caída de pico a valle (drawdown), según datos diarios.">11,32 %</td><td title="Máxima caída de pico a valle (drawdown), según datos diarios.">15,28 %</td><td title="Máxima caída de pico a valle (drawdown), según datos diarios.">26,29 %</td></tr><tr><td title="Retorno anual dividido por la peor caía (veces).">Ganancia anual / caída</td><td title="Retorno anual dividido por la peor caía (veces).">1,83</td><td title="Retorno anual dividido por la peor caía (veces).">1,43</td><td title="Retorno anual dividido por la peor caía (veces).">0,73</td></tr><tr><td title="Mayor racha de días por debajo del máximo previo; fecha en que terminó.">Estancamiento</td><td title="Mayor racha de días por debajo del máximo previo; fecha en que terminó.">120 días<span class="sub">hasta 02/10/2019</span></td><td title="Mayor racha de días por debajo del máximo previo; fecha en que terminó.">216 días<span class="sub">hasta 20/01/2023</span></td><td title="Mayor racha de días por debajo del máximo previo; fecha en que terminó.">564 días<span class="sub">hasta 17/11/2026</span></td></tr><tr><td title="Mayor cantidad de operaciones perdedoras consecutivas.">Racha de pérdidas</td><td title="Mayor cantidad de operaciones perdedoras consecutivas.">5 <span class="sub" style="display:inline">seguidas</span></td><td title="Mayor cantidad de operaciones perdedoras consecutivas.">6 <span class="sub" style="display:inline">seguidas</span></td><td title="Mayor cantidad de operaciones perdedoras consecutivas.">9 <span class="sub" style="display:inline">seguidas</span></td></tr></tbody>
+  </table>
+</div>
+    <p class="note" style="margin-top:8px"><b>2018–19 y 2021–23 no tuvieron DOM:</b> el modelo se evaluó sin profundidad (2018–19 es spot). El periodo <b>2024–26 sí tiene DOM</b>. El estancamiento es la mayor racha de días por debajo del máximo previo y su fecha de fin.</p>
+  </section>
+</div>
+
+<div class="results-row">
+  <section class="card" aria-labelledby="heatTitle">
+    <div class="card-head"><h2 id="heatTitle">Ganancia mensual por año</h2><span class="chip">Periodo con DOM · % del capital</span></div>
+    <div class="heat-wrap" tabindex="0" role="region" aria-label="Tabla de ganancia mensual por año; en pantallas angostas se desplaza horizontalmente">
+  <table class="heat">
+    <caption class="sr-only">Ganancia mensual en % del capital por año (2024–2026, periodo con DOM)</caption>
+    <thead><tr><th scope="col" class="yr">Año</th><th scope="col">ene</th><th scope="col">feb</th><th scope="col">mar</th><th scope="col">abr</th><th scope="col">may</th><th scope="col">jun</th><th scope="col">jul</th><th scope="col">ago</th><th scope="col">sep</th><th scope="col">oct</th><th scope="col">nov</th><th scope="col">dic</th></tr></thead>
+    <tbody><tr><th scope="row" class="yr">2024</th><td data-month="2024-01" data-v="-0.21" style="background:rgba(239,68,68,0.06)">−0,21 %</td><td data-month="2024-02" data-v="2.72" style="background:rgba(34,197,94,0.12)">+2,72 %</td><td data-month="2024-03" data-v="-4.42" style="background:rgba(239,68,68,0.15)">−4,42 %</td><td data-month="2024-04" data-v="-2.35" style="background:rgba(239,68,68,0.11)">−2,35 %</td><td data-month="2024-05" data-v="-0.72" style="background:rgba(239,68,68,0.07)">−0,72 %</td><td data-month="2024-06" data-v="3.63" style="background:rgba(34,197,94,0.13)">+3,63 %</td><td data-month="2024-07" data-v="6.83" style="background:rgba(34,197,94,0.20)">+6,83 %</td><td data-month="2024-08" data-v="3.43" style="background:rgba(34,197,94,0.13)">+3,43 %</td><td data-month="2024-09" data-v="-1.13" style="background:rgba(239,68,68,0.08)">−1,13 %</td><td data-month="2024-10" data-v="5.08" style="background:rgba(34,197,94,0.16)">+5,08 %</td><td data-month="2024-11" data-v="13.28" style="background:rgba(34,197,94,0.33)">+13,28 %</td><td data-month="2024-12" data-v="2.33" style="background:rgba(34,197,94,0.11)">+2,33 %</td></tr><tr><th scope="row" class="yr">2025</th><td data-month="2025-01" data-v="1.24" style="background:rgba(34,197,94,0.09)">+1,24 %</td><td data-month="2025-02" data-v="10.47" style="background:rgba(34,197,94,0.27)">+10,47 %</td><td data-month="2025-03" data-v="-1.41" style="background:rgba(239,68,68,0.09)">−1,41 %</td><td data-month="2025-04" data-v="3.46" style="background:rgba(34,197,94,0.13)">+3,46 %</td><td data-month="2025-05" data-v="-1.26" style="background:rgba(239,68,68,0.09)">−1,26 %</td><td data-month="2025-06" data-v="-0.43" style="background:rgba(239,68,68,0.07)">−0,43 %</td><td data-month="2025-07" data-v="-6.59" style="background:rgba(239,68,68,0.19)">−6,59 %</td><td data-month="2025-08" data-v="2.5" style="background:rgba(34,197,94,0.11)">+2,50 %</td><td data-month="2025-09" data-v="-3.0" style="background:rgba(239,68,68,0.12)">−3,00 %</td><td data-month="2025-10" data-v="-1.32" style="background:rgba(239,68,68,0.09)">−1,32 %</td><td data-month="2025-11" data-v="-2.76" style="background:rgba(239,68,68,0.12)">−2,76 %</td><td data-month="2025-12" data-v="0.3" style="background:rgba(34,197,94,0.07)">+0,30 %</td></tr><tr><th scope="row" class="yr">2026</th><td data-month="2026-01" data-v="-0.46" style="background:rgba(239,68,68,0.07)">−0,46 %</td><td data-month="2026-02" data-v="-5.14" style="background:rgba(239,68,68,0.17)">−5,14 %</td><td data-month="2026-03" data-v="0.31" style="background:rgba(34,197,94,0.07)">+0,31 %</td><td data-month="2026-04" data-v="0.82" style="background:rgba(34,197,94,0.08)">+0,82 %</td><td data-month="2026-05" data-v="0.19" style="background:rgba(34,197,94,0.06)">+0,19 %</td><td data-month="2026-06" data-v="5.06" style="background:rgba(34,197,94,0.16)">+5,06 %</td><td data-month="2026-07" data-v="-3.44" style="background:rgba(239,68,68,0.13)">−3,44 %</td><td data-month="2026-08" data-v="7.09" style="background:rgba(34,197,94,0.21)">+7,09 %</td><td data-month="2026-09" data-v="-0.25" style="background:rgba(239,68,68,0.07)">−0,25 %</td><td data-month="2026-10" data-v="2.47" style="background:rgba(34,197,94,0.11)">+2,47 %</td><td data-month="2026-11" data-v="14.65" style="background:rgba(34,197,94,0.36)">+14,65 %</td><td data-month="2026-12" data-v="6.13" style="background:rgba(34,197,94,0.19)">+6,13 %</td></tr></tbody>
+  </table>
+</div>
+    <p class="note" style="margin-top:7px">Desglose mensual exportado: 2024–2026, el periodo con DOM. <b>2018–19 y 2021–23 no tuvieron DOM</b> y no tienen desglose mensual en esta exportación. Verde = mes positivo, rojo = mes negativo; el número con signo siempre está visible. En pantallas angostas la tabla se desplaza horizontalmente.</p>
+  </section>
+</div>
+
+<div class="results-row">
+  <section class="card" aria-labelledby="trTitle">
+    <div class="card-head"><h2 id="trTitle">Últimas 25 operaciones</h2><span class="chip">de 221 · periodo 2024–26 con DOM · 2026</span></div>
+    <div class="filters" role="group" aria-label="Filtrar operaciones por lado">
+  <button type="button" class="fbtn" data-filter="Todos" aria-pressed="true">Todas <span class="mono">(25)</span></button>
+  <button type="button" class="fbtn" data-filter="Largo" aria-pressed="false">Largos <span class="mono">(12)</span></button>
+  <button type="button" class="fbtn" data-filter="Corto" aria-pressed="false">Cortos <span class="mono">(13)</span></button>
+  <span class="note" id="tradeCount" role="status">Mostrando 25 de 25 operaciones</span>
+</div>
+<div class="trades-wrap" role="region" aria-label="Tabla de las últimas 25 operaciones; se desplaza vertical y horizontalmente">
+  <table class="trades">
+    <caption class="sr-only">Últimas 25 operaciones del periodo 2024–26 con DOM</caption>
+    <thead><tr><th scope="col">#</th><th scope="col">Apertura (UTC)</th><th scope="col">Cierre (UTC)</th><th scope="col">Lado</th><th scope="col" class="num">Horas</th><th scope="col" class="num">Entrada</th><th scope="col" class="num">Salida</th><th scope="col" class="num">Exposición máx.</th><th scope="col" class="num">Resultado</th></tr></thead>
+    <tbody id="tradesBody"><tr class="" data-side="Corto" data-open="2026-06-24 20:00:00" data-pnl="0.12"><td>1</td><td class="mono">24/06 20:00</td><td class="mono">26/06 00:00</td><td class="side-short">Corto</td><td class="num">28</td><td class="num">60.211,9</td><td class="num">59.794,2</td><td class="num">20,9 %</td><td class="num positive">+0,12 %</td></tr><tr class="" data-side="Largo" data-open="2026-06-26 00:00:00" data-pnl="0.02"><td>2</td><td class="mono">26/06 00:00</td><td class="mono">26/06 08:00</td><td class="side-long">Largo</td><td class="num">8</td><td class="num">59.794,2</td><td class="num">60.344,5</td><td class="num">9,6 %</td><td class="num positive">+0,02 %</td></tr><tr class="" data-side="Corto" data-open="2026-06-27 00:00:00" data-pnl="-0.08"><td>3</td><td class="mono">27/06 00:00</td><td class="mono">27/06 16:00</td><td class="side-short">Corto</td><td class="num">16</td><td class="num">60.077,4</td><td class="num">60.797,7</td><td class="num">9,4 %</td><td class="num negative">−0,08 %</td></tr><tr class="" data-side="Largo" data-open="2026-06-28 00:00:00" data-pnl="-0.43"><td>4</td><td class="mono">28/06 00:00</td><td class="mono">30/06 16:00</td><td class="side-long">Largo</td><td class="num">64</td><td class="num">60.011,3</td><td class="num">58.428,8</td><td class="num">18,8 %</td><td class="num negative">−0,43 %</td></tr><tr class="" data-side="Corto" data-open="2026-06-30 16:00:00" data-pnl="-2.41"><td>5</td><td class="mono">30/06 16:00</td><td class="mono">04/07 16:00</td><td class="side-short">Corto</td><td class="num">96</td><td class="num">58.428,8</td><td class="num">62.924,9</td><td class="num">37,1 %</td><td class="num negative">−2,41 %</td></tr><tr class="" data-side="Largo" data-open="2026-07-06 00:00:00" data-pnl="-0.39"><td>6</td><td class="mono">06/07 00:00</td><td class="mono">07/07 00:00</td><td class="side-long">Largo</td><td class="num">24</td><td class="num">63.678,8</td><td class="num">64.038,7</td><td class="num">21,6 %</td><td class="num negative">−0,39 %</td></tr><tr class="" data-side="Largo" data-open="2026-07-10 12:00:00" data-pnl="-0.54"><td>7</td><td class="mono">10/07 12:00</td><td class="mono">13/07 12:00</td><td class="side-long">Largo</td><td class="num">72</td><td class="num">64.354,9</td><td class="num">62.864,3</td><td class="num">22,1 %</td><td class="num negative">−0,54 %</td></tr><tr class="" data-side="Corto" data-open="2026-07-13 12:00:00" data-pnl="-1.33"><td>8</td><td class="mono">13/07 12:00</td><td class="mono">16/07 04:00</td><td class="side-short">Corto</td><td class="num">64</td><td class="num">62.864,3</td><td class="num">64.593,9</td><td class="num">44,8 %</td><td class="num negative">−1,33 %</td></tr><tr class="" data-side="Corto" data-open="2026-07-16 12:00:00" data-pnl="-1.15"><td>9</td><td class="mono">16/07 12:00</td><td class="mono">19/07 00:00</td><td class="side-short">Corto</td><td class="num">60</td><td class="num">64.138,4</td><td class="num">64.800,0</td><td class="num">44,9 %</td><td class="num negative">−1,15 %</td></tr><tr class="" data-side="Largo" data-open="2026-07-19 12:00:00" data-pnl="0.79"><td>10</td><td class="mono">19/07 12:00</td><td class="mono">22/07 08:00</td><td class="side-long">Largo</td><td class="num">68</td><td class="num">64.401,0</td><td class="num">65.956,1</td><td class="num">46,7 %</td><td class="num positive">+0,79 %</td></tr><tr class="" data-side="Corto" data-open="2026-07-22 12:00:00" data-pnl="1.14"><td>11</td><td class="mono">22/07 12:00</td><td class="mono">29/07 04:00</td><td class="side-short">Corto</td><td class="num">160</td><td class="num">65.911,9</td><td class="num">63.629,0</td><td class="num">47,0 %</td><td class="num positive">+1,14 %</td></tr><tr class="" data-side="Corto" data-open="2026-07-30 00:00:00" data-pnl="-0.17"><td>12</td><td class="mono">30/07 00:00</td><td class="mono">30/07 20:00</td><td class="side-short">Corto</td><td class="num">20</td><td class="num">63.984,0</td><td class="num">64.877,6</td><td class="num">14,8 %</td><td class="num negative">−0,17 %</td></tr><tr class="" data-side="Corto" data-open="2026-07-31 08:00:00" data-pnl="-1.5"><td>13</td><td class="mono">31/07 08:00</td><td class="mono">09/08 16:00</td><td class="side-short">Corto</td><td class="num">224</td><td class="num">63.918,1</td><td class="num">65.210,7</td><td class="num">60,0 %</td><td class="num negative">−1,50 %</td></tr><tr class="" data-side="Largo" data-open="2026-08-10 08:00:00" data-pnl="-0.21"><td>14</td><td class="mono">10/08 08:00</td><td class="mono">10/08 16:00</td><td class="side-long">Largo</td><td class="num">8</td><td class="num">65.274,0</td><td class="num">64.315,9</td><td class="num">17,9 %</td><td class="num negative">−0,21 %</td></tr><tr class="" data-side="Corto" data-open="2026-08-10 16:00:00" data-pnl="-0.66"><td>15</td><td class="mono">10/08 16:00</td><td class="mono">17/08 16:00</td><td class="side-short">Corto</td><td class="num">168</td><td class="num">64.315,9</td><td class="num">64.124,6</td><td class="num">71,2 %</td><td class="num negative">−0,66 %</td></tr><tr class="" data-side="Largo" data-open="2026-08-17 20:00:00" data-pnl="10.09"><td>16</td><td class="mono">17/08 20:00</td><td class="mono">12/09 20:00</td><td class="side-long">Largo</td><td class="num">624</td><td class="num">64.269,3</td><td class="num">77.130,8</td><td class="num">71,7 %</td><td class="num positive">+10,09 %</td></tr><tr class="" data-side="Largo" data-open="2026-09-21 04:00:00" data-pnl="0.09"><td>17</td><td class="mono">21/09 04:00</td><td class="mono">03/10 00:00</td><td class="side-long">Largo</td><td class="num">284</td><td class="num">81.346,1</td><td class="num">84.432,9</td><td class="num">56,1 %</td><td class="num positive">+0,09 %</td></tr><tr class="" data-side="Largo" data-open="2026-10-06 16:00:00" data-pnl="-0.21"><td>18</td><td class="mono">06/10 16:00</td><td class="mono">07/10 04:00</td><td class="side-long">Largo</td><td class="num">12</td><td class="num">85.731,5</td><td class="num">84.174,9</td><td class="num">15,0 %</td><td class="num negative">−0,21 %</td></tr><tr class="" data-side="Largo" data-open="2026-10-12 00:00:00" data-pnl="-0.5"><td>19</td><td class="mono">12/10 00:00</td><td class="mono">12/10 20:00</td><td class="side-long">Largo</td><td class="num">20</td><td class="num">83.710,0</td><td class="num">82.910,1</td><td class="num">46,0 %</td><td class="num negative">−0,50 %</td></tr><tr class="" data-side="Corto" data-open="2026-10-16 12:00:00" data-pnl="0.04"><td>20</td><td class="mono">16/10 12:00</td><td class="mono">18/10 12:00</td><td class="side-short">Corto</td><td class="num">48</td><td class="num">82.399,1</td><td class="num">82.054,8</td><td class="num">29,2 %</td><td class="num positive">+0,04 %</td></tr><tr class="" data-side="Corto" data-open="2026-10-18 20:00:00" data-pnl="8.7"><td>21</td><td class="mono">18/10 20:00</td><td class="mono">14/11 04:00</td><td class="side-short">Corto</td><td class="num">632</td><td class="num">80.854,4</td><td class="num">66.771,2</td><td class="num">63,1 %</td><td class="num positive">+8,70 %</td></tr><tr class="example" data-side="Corto" data-open="2026-11-16 00:00:00" data-pnl="7.13"><td>22</td><td class="mono">16/11 00:00</td><td class="mono">21/11 04:00</td><td class="side-short">Corto</td><td class="num">124</td><td class="num">65.365,7</td><td class="num">56.163,7</td><td class="num">48,8 %</td><td class="num positive">+7,13 %</td></tr><tr class="" data-side="Largo" data-open="2026-11-21 04:00:00" data-pnl="0.72"><td>23</td><td class="mono">21/11 04:00</td><td class="mono">21/11 20:00</td><td class="side-long">Largo</td><td class="num">16</td><td class="num">56.163,7</td><td class="num">60.292,1</td><td class="num">10,6 %</td><td class="num positive">+0,72 %</td></tr><tr class="" data-side="Corto" data-open="2026-11-22 04:00:00" data-pnl="6.99"><td>24</td><td class="mono">22/11 04:00</td><td class="mono">09/12 20:00</td><td class="side-short">Corto</td><td class="num">424</td><td class="num">59.539,5</td><td class="num">49.991,3</td><td class="num">38,4 %</td><td class="num positive">+6,99 %</td></tr><tr class="" data-side="Largo" data-open="2026-12-10 16:00:00" data-pnl="-0.01"><td>25</td><td class="mono">10/12 16:00</td><td class="mono">15/12 00:00</td><td class="side-long">Largo</td><td class="num">104</td><td class="num">47.274,8</td><td class="num">45.767,4</td><td class="num">6,2 %</td><td class="num negative">−0,01 %</td></tr></tbody>
+  </table>
+</div>
+    <p class="note" style="margin-top:7px">Resultado por operación en % del capital, curva simple sin capitalizar. La fila resaltada es la operación del ejemplo (16/11/2026, corto, +7,13 %). La exposición máxima es el pico de capital comprometido durante la operación. En pantallas angostas se muestran apertura, cierre, lado, horas y resultado; entrada, salida y exposición quedan en pantallas anchas.</p>
+  </section>
+</div>
+<p class="note" style="margin-top:10px">Las tres muestras no son iguales: 2018–19 usó datos spot sin DOM, 2021–23 perp sin DOM y 2024–26 perp con DOM. Los resultados del backtest no garantizan resultados futuros; el modelo hoy solo informa y no opera.</p>
+
+</main>
+<footer class="footer">
+  <p class="tiny" id="modeNote">Modo Informativo: el modelo solo informa, no envía órdenes. Paper y Real están sin habilitar. Los controles de este prototipo no ejecutan operaciones.</p>
+  <p class="tiny">Fuente: results/multi_signal/report/ui_data.json · backtest de investigación con datos reales (nov 2026) · contribuciones del puntaje: lectura en vivo del 25/12/2026 14:00 UTC (live_score) · números con formato europeo, horas UTC.</p>
+</footer>
+</div>
+<script>
+
+function cssVar(name){return getComputedStyle(document.documentElement).getPropertyValue(name).trim();}
+function isNum(v){return typeof v==='number' && isFinite(v);}
+function fmt(v,d,signed){
+  d = (d===undefined)?2:d; signed=!!signed;
+  if(!isNum(v)) return '\u2014';
+  var neg = v<0 || Object.is(v,-0);
+  var s = Math.abs(v).toFixed(d);
+  var parts = s.split('.');
+  var ip = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g,'.');
+  var out = parts.length>1 && d>0 ? ip+','+parts[1] : ip;
+  if(neg && Math.abs(v).toFixed(d)!==(0).toFixed(d)) out = '\u2212'+out;
+  else if(neg) out='';
+  if(signed && v>0) out = '+'+out;
+  return out;
+}
+function fmtPct(v,d,signed){ return fmt(v,d===undefined?2:d,signed===undefined?true:signed)+' %'; }
+function fmtPrice(v){ return fmt(v,1,false); }
+function pad2(n){return (n<10?'0':'')+n;}
+function dUTC(ms){var d=new Date(ms);return {dd:pad2(d.getUTCDate()),mm:pad2(d.getUTCMonth()+1),hh:pad2(d.getUTCHours()),year:d.getUTCFullYear()};}
+function tsFull(ms){var p=dUTC(ms);return p.dd+'/'+p.mm+' '+p.hh+':00 UTC';}
+function tsDay(ms){var p=dUTC(ms);return p.dd+'/'+p.mm;}
+function tsDateTime(ms){var p=dUTC(ms);return p.dd+'/'+p.mm+' '+p.hh+':00';}
+function initState(onChange){
+  var sel = document.getElementById('stateSelect');
+  if(!sel) return;
+  function apply(){
+    var s = sel.value;
+    document.body.dataset.state = s;
+    document.querySelectorAll('[data-when]').forEach(function(el){
+      el.hidden = el.dataset.when.split(/\s+/).indexOf(s) < 0;
+    });
+    document.querySelectorAll('[data-hide]').forEach(function(el){
+      if(el.dataset.hide.split(/\s+/).indexOf(s) >= 0) el.hidden = true;
+    });
+    var note = document.getElementById('stateNote');
+    if(note && sel.options[sel.selectedIndex]) note.textContent = sel.options[sel.selectedIndex].getAttribute('data-note') || '';
+    if(onChange) onChange(s);
+  }
+  sel.addEventListener('change', apply);
+  apply();
+}
+function watchWidth(el, cb){
+  var last = -1;
+  function run(){
+    var w = Math.round(el.clientWidth || 0);
+    if(w<40 || w===last) return;
+    last = w; cb(w);
+  }
+  run();
+  if(window.ResizeObserver){ new ResizeObserver(function(){run();}).observe(el); }
+  else window.addEventListener('resize', run);
+}
+function niceTicks(min,max,count){
+  if(!(max>min)) return [min];
+  var span = max-min, raw = span/Math.max(1,count-1);
+  var mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  var norm = raw/mag, step;
+  if(norm<=1) step=1; else if(norm<=2) step=2; else if(norm<=2.5) step=2.5; else if(norm<=5) step=5; else step=10;
+  step = step*mag;
+  var start = Math.ceil(min/step)*step, out=[];
+  for(var v=start; v<=max+step*1e-9; v+=step) out.push(+v.toFixed(6));
+  return out;
+}
+function setupChartInteraction(host, getModel, onSelect){
+  if(host.dataset.bound) return;
+  host.dataset.bound = '1';
+  host.setAttribute('tabindex','0');
+  host.addEventListener('pointermove', function(ev){
+    var m = getModel(); if(!m) return;
+    var r = host.getBoundingClientRect();
+    var x = ev.clientX - r.left;
+    var i = Math.round((x - m.x0)/m.xw*(m.n-1));
+    i = Math.max(0, Math.min(m.n-1, i));
+    onSelect(i);
+  });
+  host.addEventListener('keydown', function(ev){
+    var m = getModel(); if(!m) return;
+    var i = m.sel;
+    if(ev.key==='ArrowLeft'){ i = Math.max(0, i - (ev.shiftKey?12:1)); }
+    else if(ev.key==='ArrowRight'){ i = Math.min(m.n-1, i + (ev.shiftKey?12:1)); }
+    else if(ev.key==='Home'){ i = 0; }
+    else if(ev.key==='End'){ i = m.n-1; }
+    else if(ev.key==='PageUp'){ i = Math.max(0, i - 24); }
+    else if(ev.key==='PageDown'){ i = Math.min(m.n-1, i + 24); }
+    else return;
+    ev.preventDefault();
+    onSelect(i);
+  });
+  host.addEventListener('pointerleave', function(){
+    var m = getModel(); if(!m) return;
+    if(document.activeElement!==host) onSelect(m.n-1);
+  });
+  host.addEventListener('blur', function(){
+    var m = getModel(); if(!m) return;
+    onSelect(m.n-1);
+  });
+}
+
+
+const EQ = [[1704067200000,0.15,0.0],[1704672000000,-1.09,1.31],[1705276800000,0.14,0.62],[1705881600000,2.09,0.0],[1706486400000,0.21,1.88],[1707091200000,-0.77,2.86],[1707696000000,3.44,0.0],[1708300800000,4.72,0.35],[1708905600000,5.18,0.34],[1709510400000,-2.5,8.03],[1710115200000,-2.15,7.67],[1710720000000,-2.09,7.61],[1711324800000,-1.71,7.23],[1711929600000,-2.31,7.83],[1712534400000,-1.48,7.0],[1713139200000,-0.58,6.11],[1713744000000,-2.15,7.68],[1714348800000,-2.19,7.71],[1714953600000,-4.47,10.0],[1715558400000,-5.45,10.97],[1716163200000,-4.29,9.82],[1716768000000,-5.44,10.96],[1717372800000,-5.35,10.87],[1717977600000,-5.63,11.15],[1718582400000,-3.24,8.77],[1719187200000,1.11,4.41],[1719792000000,-1.51,7.04],[1720396800000,5.54,0.0],[1721001600000,7.89,0.0],[1721606400000,9.69,0.4],[1722211200000,5.8,4.28],[1722816000000,8.07,2.02],[1723420800000,8.05,2.04],[1724025600000,8.26,1.83],[1724630400000,9.22,0.86],[1725235200000,9.28,0.8],[1725840000000,10.7,0.0],[1726444800000,10.83,0.41],[1727049600000,8.26,2.98],[1727654400000,7.79,3.45],[1728259200000,9.95,1.29],[1728864000000,11.63,0.0],[1729468800000,11.73,0.55],[1730073600000,12.74,0.0],[1730678400000,13.07,1.33],[1731283200000,19.31,0.0],[1731888000000,20.38,0.41],[1732492800000,25.61,0.0],[1733097600000,26.53,0.0],[1733702400000,25.44,1.08],[1734307200000,26.42,0.11],[1734912000000,28.18,0.08],[1735516800000,28.49,0.1],[1736121600000,26.42,2.17],[1736726400000,29.63,0.25],[1737331200000,29.51,0.38],[1737936000000,30.01,0.82],[1738540800000,34.56,0.0],[1739145600000,34.12,0.44],[1739750400000,34.41,0.17],[1740355200000,36.41,0.0],[1740960000000,37.78,2.41],[1741564800000,39.3,0.89],[1742169600000,38.83,1.36],[1742774400000,38.91,1.28],[1743379200000,38.78,1.41],[1743984000000,39.74,0.46],[1744588800000,38.42,1.77],[1745193600000,39.31,0.88],[1745798400000,42.53,0.0],[1746403200000,42.65,0.35],[1747008000000,41.89,1.11],[1747612800000,41.32,1.68],[1748217600000,41.44,1.56],[1748822400000,40.99,2.02],[1749427200000,41.2,1.8],[1750032000000,40.09,2.91],[1750636800000,41.67,1.33],[1751241600000,40.55,2.45],[1751846400000,38.61,4.39],[1752451200000,39.3,3.7],[1753056000000,37.45,5.55],[1753660800000,34.3,8.7],[1754265600000,34.0,9.0],[1754870400000,32.36,10.64],[1755475200000,32.77,10.23],[1756080000000,35.86,7.14],[1756684800000,36.23,6.77],[1757289600000,35.34,7.66],[1757894400000,33.17,9.83],[1758499200000,33.94,9.06],[1759104000000,33.66,9.34],[1759708800000,38.76,4.24],[1760313600000,29.63,13.37],[1760918400000,32.29,10.71],[1761523200000,32.14,10.86],[1762128000000,31.47,11.53],[1762732800000,31.27,11.73],[1763337600000,29.09,13.91],[1763942400000,29.72,13.28],[1764547200000,28.26,14.74],[1765152000000,30.26,12.74],[1765756800000,31.51,11.49],[1766361600000,31.18,11.82],[1766966400000,30.51,12.49],[1767571200000,31.31,11.69],[1768176000000,30.42,12.58],[1768780800000,31.72,11.28],[1769385600000,31.74,11.26],[1769990400000,28.98,14.02],[1770595200000,24.89,18.11],[1771200000000,25.08,17.92],[1771804800000,24.51,18.49],[1772409600000,24.05,18.95],[1773014400000,23.32,19.69],[1773619200000,23.26,19.74],[1774224000000,23.19,19.81],[1774828800000,24.84,18.16],[1775433600000,22.44,20.56],[1776038400000,22.14,20.86],[1776643200000,24.34,18.66],[1777248000000,24.85,18.15],[1777852800000,25.59,17.41],[1778457600000,25.2,17.8],[1779062400000,25.08,17.92],[1779667200000,24.45,18.55],[1780272000000,26.15,16.85],[1780876800000,28.86,14.14],[1781481600000,28.74,14.26],[1782086400000,30.87,12.13],[1782691200000,30.89,12.11],[1783296000000,27.71,15.29],[1783900800000,27.46,15.54],[1784505600000,24.82,18.18],[1785110400000,26.64,16.36],[1785715200000,26.42,16.58],[1786320000000,24.87,18.13],[1786924800000,24.11,18.89],[1787529600000,34.43,8.57],[1788134400000,34.1,8.9],[1788739200000,35.4,7.6],[1789344000000,34.16,8.84],[1789948800000,35.68,7.32],[1790553600000,33.8,9.2],[1791158400000,34.25,8.75],[1791763200000,33.54,9.46],[1792368000000,33.29,9.71],[1792972800000,34.13,8.88],[1793577600000,36.13,6.87],[1794182400000,37.11,5.89],[1794787200000,42.63,0.37],[1795392000000,49.84,0.3],[1795996800000,50.98,0.05],[1796601600000,58.36,3.09],[1797206400000,57.11,4.34]];            // [tsMs, cumulativePct, drawdownPct]
+const N = EQ.length;
+const STAG_START_MS = 1746403200000, STAG_END_MS = 1794873600000;
+const PEAK_IDX = 70, RECOVER_IDX = 151;
+var eqModel = null, eqSelected = N-1;
+var eqReadout = document.getElementById('eqReadout');
+var eqAnnounce = document.getElementById('eqAnnounce');
+function renderEqReadout(i){
+  var r = EQ[i];
+  eqReadout.innerHTML = '<span class="time">Semana '+tsDay(r[0])+'/'+new Date(r[0]).getUTCFullYear()+'</span>'+
+    '<span>Equidad acumulada <b>'+fmt(r[1],2,true)+' %</b></span>'+
+    '<span>Ca\u00edda desde el m\u00e1ximo <b>'+fmt(r[2],2,false)+' %</b></span>'+
+    (r[0] >= STAG_START_MS && r[0] <= STAG_END_MS ? '<span class="warning">En estancamiento</span>' : '');
+  eqAnnounce.textContent = 'Semana '+tsDay(r[0])+' de '+new Date(r[0]).getUTCFullYear()+': equidad '+fmt(r[1],2,true)+' por ciento, ca\u00edda '+fmt(r[2],2,false)+' por ciento';
+}
+function renderEq(){
+  var host = document.getElementById('eqChart');
+  var width = Math.max(host.clientWidth, 300);
+  var narrow = width < 680;
+  var left = narrow ? 44 : 56, right = narrow ? 10 : 14;
+  var x0 = left, xw = Math.max(60, width - left - right);
+  var xAt = function(i){ return x0 + (i/(N-1))*xw; };
+  var t0 = EQ[0][0], t1 = EQ[N-1][0];
+  var xTime = function(ms){ return x0 + Math.max(0, Math.min(1, (ms - t0)/(t1 - t0)))*xw; };
+  var topEq = 30, hEq = narrow ? 118 : 138;
+  var topDd = topEq + hEq + 30, hDd = narrow ? 58 : 66;
+  var axisY = topDd + hDd + 22;
+  var H = axisY + 18;
+  var i;
+  var eqMinV = Infinity, eqMaxV = -Infinity, ddMax = 0;
+  for(i=0;i<N;i++){ eqMinV = Math.min(eqMinV, EQ[i][1]); eqMaxV = Math.max(eqMaxV, EQ[i][1]); ddMax = Math.max(ddMax, EQ[i][2]); }
+  var eMin = Math.min(0, eqMinV) - 3, eMax = eqMaxV + 4;
+  var yEq = function(v){ return topEq + (eMax - v)/(eMax - eMin)*hEq; };
+  var dMin = -Math.ceil(ddMax*1.15/5)*5, dMax = 0;
+  var yDd = function(v){ return topDd + (dMax - v)/(dMax - dMin)*hDd; };
+  var dEq = '', dDd = '';
+  for(i=0;i<N;i++){
+    dEq += (i?'L':'M') + xAt(i).toFixed(1) + ',' + yEq(EQ[i][1]).toFixed(1) + ' ';
+    dDd += (i?'L':'M') + xAt(i).toFixed(1) + ',' + yDd(-EQ[i][2]).toFixed(1) + ' ';
+  }
+  var parts = [];
+  // equity track
+  parts.push('<text class="axis-title" x="'+x0+'" y="'+(topEq-12)+'">Equidad acumulada \u00b7 % (curva simple)</text>');
+  niceTicks(eMin, eMax, 5).forEach(function(v){
+    var y = yEq(v);
+    if(y < topEq-1 || y > topEq+hEq+1) return;
+    parts.push('<line class="grid-line" x1="'+x0+'" x2="'+(x0+xw)+'" y1="'+y.toFixed(1)+'" y2="'+y.toFixed(1)+'"/>');
+    parts.push('<text class="axis-text" x="'+(x0-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end">'+fmt(v,0)+'</text>');
+  });
+  // drawdown track background + ticks
+  parts.push('<text class="axis-title" x="'+x0+'" y="'+(topDd-12)+'">Ca\u00edda desde el m\u00e1ximo \u00b7 %</text>');
+  niceTicks(dMin, dMax, 4).forEach(function(v){
+    var y = yDd(v);
+    if(y < topDd-1 || y > topDd+hDd+1) return;
+    parts.push('<line class="grid-line" x1="'+x0+'" x2="'+(x0+xw)+'" y1="'+y.toFixed(1)+'" y2="'+y.toFixed(1)+'"/>');
+    parts.push('<text class="axis-text" x="'+(x0-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end">'+fmt(v,0)+'</text>');
+  });
+  // stagnation band (from previous peak to metric end date)
+  var xs = xTime(STAG_START_MS), xe = xTime(STAG_END_MS);
+  parts.push('<rect class="stag-band" x="'+xs.toFixed(1)+'" y="'+topEq+'" width="'+Math.max(0,xe-xs).toFixed(1)+'" height="'+(topDd+hDd-topEq)+'"/>');
+  parts.push('<line x1="'+xs.toFixed(1)+'" x2="'+xs.toFixed(1)+'" y1="'+topEq+'" y2="'+(topDd+hDd)+'" stroke="var(--color-warning)" stroke-width="1" stroke-dasharray="3 3" opacity=".7"/>');
+  parts.push('<line x1="'+xe.toFixed(1)+'" x2="'+xe.toFixed(1)+'" y1="'+topEq+'" y2="'+(topDd+hDd)+'" stroke="var(--color-warning)" stroke-width="1" stroke-dasharray="3 3" opacity=".7"/>');
+  if(!narrow){
+    parts.push('<text class="marker-label" x="'+(xs+6).toFixed(1)+'" y="'+(topEq+14)+'" fill="var(--color-warning)">Estancamiento: '+fmt(564,0)+' d\u00edas \u00b7 hasta '+tsDay(STAG_END_MS)+'/'+new Date(STAG_END_MS).getUTCFullYear()+'</text>');
+  }
+  // previous-peak reference line and markers
+  var peakVal = EQ[PEAK_IDX][1];
+  parts.push('<line x1="'+xAt(PEAK_IDX).toFixed(1)+'" x2="'+xAt(RECOVER_IDX).toFixed(1)+'" y1="'+yEq(peakVal).toFixed(1)+'" y2="'+yEq(peakVal).toFixed(1)+'" stroke="var(--color-text-secondary)" stroke-width="1" stroke-dasharray="4 3" opacity=".75"/>');
+  parts.push('<circle cx="'+xAt(PEAK_IDX).toFixed(1)+'" cy="'+yEq(peakVal).toFixed(1)+'" r="3.2" fill="var(--color-text-secondary)"/>');
+  parts.push('<circle cx="'+xAt(RECOVER_IDX).toFixed(1)+'" cy="'+yEq(EQ[RECOVER_IDX][1]).toFixed(1)+'" r="3.2" fill="var(--color-positive)"/>');
+  if(!narrow){
+    parts.push('<text class="marker-label" x="'+(xAt(PEAK_IDX)+6).toFixed(1)+'" y="'+(yEq(peakVal)-8).toFixed(1)+'">m\u00e1x. previo '+fmt(peakVal,2)+' % (05/05/2025)</text>');
+  }
+  // equity path
+  parts.push('<path id="eqPath" class="series-equity" data-series="equity" data-vmin="'+eMin+'" data-vmax="'+eMax+'" data-top="'+topEq+'" data-height="'+hEq+'" data-x0="'+x0+'" data-xw="'+xw+'" data-n="'+N+'" d="'+dEq.trim()+'"/>');
+  // drawdown area + path
+  var ddArea = 'M' + xAt(0).toFixed(1) + ',' + yDd(0).toFixed(1) + ' ' + dDd.replace(/^M/, 'L') + ' L' + xAt(N-1).toFixed(1) + ',' + yDd(0).toFixed(1) + ' Z';
+  parts.push('<path class="dd-fill" d="'+ddArea+'"/>');
+  parts.push('<path id="ddPath" class="series-dd" data-series="drawdown" data-vmin="'+dMin+'" data-vmax="0" data-top="'+topDd+'" data-height="'+hDd+'" data-x0="'+x0+'" data-xw="'+xw+'" data-n="'+N+'" d="'+dDd.trim()+'"/>');
+  // x axis ticks: Jan and Jul of each year
+  parts.push('<line class="grid-line" x1="'+x0+'" x2="'+(x0+xw)+'" y1="'+axisY+'" y2="'+axisY+'"/>');
+  var MON = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
+  var cand = [];
+  for(var y = 2024; y <= 2026; y++){
+    [0, 6].forEach(function(m){ var ms = Date.UTC(y, m, 1); if(ms >= t0 && ms <= t1) cand.push({ms:ms, label:MON[m]+' '+String(y).slice(2)}); });
+  }
+  cand.push({ms:t1, label:tsDay(t1)+'/'+String(new Date(t1).getUTCFullYear()).slice(2)});
+  cand.sort(function(a,b){ return a.ms-b.ms; });
+  var minGap = narrow ? 74 : 60;
+  var chosen = [];
+  cand.forEach(function(c, idx){
+    if(idx === cand.length-1) return;
+    var x = xTime(c.ms);
+    var prev = chosen.length ? xTime(chosen[chosen.length-1].ms) : -999;
+    var nextX = xTime(cand[idx+1].ms);
+    if(x - prev >= minGap && nextX - x >= 44) chosen.push(c);
+  });
+  chosen.push(cand[cand.length-1]);
+  chosen.forEach(function(c){
+    var x = xTime(c.ms);
+    parts.push('<line class="grid-line" x1="'+x.toFixed(1)+'" x2="'+x.toFixed(1)+'" y1="'+axisY+'" y2="'+(axisY+4)+'"/>');
+    parts.push('<text class="axis-text" x="'+x.toFixed(1)+'" y="'+(axisY+16)+'" text-anchor="'+(c.ms===t1?'end':'middle')+'">'+c.label+'</text>');
+  });
+  // crosshair
+  var sel = eqSelected, xc = xAt(sel);
+  parts.push('<line class="cross-v" x1="'+xc.toFixed(1)+'" x2="'+xc.toFixed(1)+'" y1="'+topEq+'" y2="'+(topDd+hDd)+'"/>');
+  parts.push('<circle class="cross-dot" cx="'+xc.toFixed(1)+'" cy="'+yEq(EQ[sel][1]).toFixed(1)+'" r="4"/>');
+  parts.push('<circle class="cross-dot" cx="'+xc.toFixed(1)+'" cy="'+yDd(-EQ[sel][2]).toFixed(1)+'" r="4"/>');
+  host.innerHTML = '<svg viewBox="0 0 '+width+' '+H+'" width="100%" height="'+H+'" role="img" aria-hidden="true">'+parts.join('')+'</svg>';
+  eqModel = {x0:x0, xw:xw, n:N, sel:eqSelected};
+  renderEqReadout(eqSelected);
+}
+(function initEq(){
+  var host = document.getElementById('eqChart');
+  renderEq();
+  watchWidth(host, function(){ renderEq(); });
+  setupChartInteraction(host, function(){ return eqModel; }, function(i){ eqSelected = i; renderEq(); });
+  initState(function(){ renderEq(); });
+})();
+(function initTrades(){
+  var btns = Array.prototype.slice.call(document.querySelectorAll('.fbtn'));
+  var rows = Array.prototype.slice.call(document.querySelectorAll('#tradesBody tr'));
+  var count = document.getElementById('tradeCount');
+  function apply(side){
+    var shown = 0;
+    rows.forEach(function(r){
+      var ok = side === 'Todos' || r.dataset.side === side;
+      r.hidden = !ok;
+      if(ok) shown++;
+    });
+    count.textContent = 'Mostrando ' + shown + ' de ' + rows.length + ' operaciones';
+  }
+  btns.forEach(function(b){
+    b.addEventListener('click', function(){
+      btns.forEach(function(x){ x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+      apply(b.dataset.filter);
+    });
+  });
+  apply('Todos');
+})();
+
+</script>
+</body>
+</html>

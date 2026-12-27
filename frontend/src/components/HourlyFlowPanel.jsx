@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import { tfColor } from '../utils/colors'
 import { formatNumber, formatPercent2, formatSigned } from '../utils/format'
+import { HOURLY_FLOW_URLS, fetchJson } from './model/modelApi'
+import { isNum } from './model/modelFormat'
+import ModelScoreStrip from './model/ModelScoreStrip'
 
-const HOURLY_FLOW_BASE = (import.meta.env.VITE_HOURLY_FLOW_URL || 'http://127.0.0.1:8003').replace(/\/+$/, '')
-const HOURS_URL = `${HOURLY_FLOW_BASE}/api/hourly-flow?hours=72`
-const HEALTH_URL = `${HOURLY_FLOW_BASE}/api/hourly-flow/health`
-const MODEL_SCORE_URL = `${HOURLY_FLOW_BASE}/api/hourly-flow/model-score`
+const HOURS_URL = HOURLY_FLOW_URLS.hours
+const HEALTH_URL = HOURLY_FLOW_URLS.health
+const MODEL_SCORE_URL = HOURLY_FLOW_URLS.score
 const POLL_MS = 10_000
 
 const GREEN = '#22c55e'
@@ -16,33 +18,12 @@ const TEXT_DIM = 'var(--color-text-secondary)'
 const AMBER = '#f59e0b'
 const BID_COLOR = '#3b82f6'
 const ASK_COLOR = '#f43f5e'
-const SCORE_LABEL_COLORS = {
-  'compra fuerte': '#22c55e',
-  'venta fuerte': '#ef4444',
-  neutral: '#94a3b8',
-}
-const CONTRIBUTION_NAMES = {
-  order_flow: 'flujo',
-  order_book: 'DOM',
-  positioning: 'posicionamiento',
-  price_volatility: 'precio',
-  levels: 'niveles',
-}
-const SCORE_REASON_LABELS = {
-  last_hour_lacks_trades: 'la última hora no tiene trades',
-  last_hour_lacks_klines: 'la última hora no tiene precios',
-  more_than_10pct_of_168h_lack_trades_or_depth: 'más del 10 % de las últimas 168 h sin trades o DOM',
-}
 
 const DEPTH_STATUS_META = {
   partial: { label: 'parcial', reason: 'DOM partial: muestras inválidas o bandas incompletas' },
   reseeding: { label: 're-siembra', reason: 'DOM reseeding: el libro no alcanza todas las bandas' },
   stale: { label: 'desactualizado', reason: 'DOM stale: lectura vieja o libro congelado' },
   missing: { label: 'sin datos', reason: 'DOM missing: sin datos de profundidad para esta hora' },
-}
-
-function isNum(value) {
-  return typeof value === 'number' && Number.isFinite(value)
 }
 
 function compactBtc(value) {
@@ -97,60 +78,6 @@ function computeReading(row) {
   if (agree) return `${largeText} · DOM apoya`
   if (oppose) return `${largeText} · DOM en contra`
   return `${largeText} · DOM neutro`
-}
-
-function scoreLabelColor(label) {
-  const key = typeof label === 'string' ? label.trim().toLowerCase() : ''
-  return SCORE_LABEL_COLORS[key] || SCORE_LABEL_COLORS.neutral
-}
-
-function fmtUtcHhMm(iso) {
-  if (typeof iso !== 'string' || !iso.trim()) return null
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return null
-  const hh = String(d.getUTCHours()).padStart(2, '0')
-  const mm = String(d.getUTCMinutes()).padStart(2, '0')
-  return `${hh}:${mm}`
-}
-
-function formatExposure(exposure) {
-  if (!isNum(exposure)) return null
-  const pct = exposure * 100
-  if (Math.abs(pct) < 0.5) return 'Sin posición'
-  const side = pct > 0 ? 'Largo' : 'Corto'
-  return `${side} ${formatNumber(Math.round(Math.abs(pct)), 0)} %`
-}
-
-function topContributions(contributions) {
-  if (!contributions || typeof contributions !== 'object') return '—'
-  const items = Object.entries(contributions)
-    .filter(([, value]) => isNum(value) && value !== 0)
-    .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
-    .slice(0, 2)
-  if (items.length === 0) return '—'
-  return items
-    .map(([key, value]) => {
-      const name = CONTRIBUTION_NAMES[key] || key
-      const arrow = value > 0 ? '▲' : '▼'
-      return `${arrow} ${name}`
-    })
-    .join(' · ')
-}
-
-function scoreReason(score, status) {
-  if (status === 'not_available') {
-    const raw = score && score.data_quality ? score.data_quality.not_available_reasons : null
-    const reasons = Array.isArray(raw)
-      ? raw
-          .filter((r) => typeof r === 'string' && r)
-          .map((r) => SCORE_REASON_LABELS[r] || r)
-      : []
-    return reasons.length > 0 ? reasons.join(' · ') : 'datos insuficientes'
-  }
-  if (status === 'stale') return 'lectura desactualizada (más de 2 h 30 min)'
-  if (status === 'missing') return 'sin archivo de puntaje'
-  if (status === 'error') return 'no se pudo leer el puntaje'
-  return 'datos insuficientes'
 }
 
 function netCellProps(value) {
@@ -257,24 +184,6 @@ function DepthCell({ row }) {
   )
 }
 
-async function fetchJson(url) {
-  const response = await fetch(url)
-  let body = null
-  try {
-    body = await response.json()
-  } catch {
-    body = null
-  }
-  if (!response.ok) {
-    const raw = body && typeof body === 'object' ? (body.detail ?? body.error ?? body.message) : null
-    const detail = typeof raw === 'string' ? raw : raw ? JSON.stringify(raw) : `HTTP ${response.status}`
-    const err = new Error(detail)
-    err.status = response.status
-    throw err
-  }
-  return body
-}
-
 function extractRows(payload) {
   const list = Array.isArray(payload) ? payload : payload && Array.isArray(payload.hours) ? payload.hours : null
   if (!list) return null
@@ -282,152 +191,6 @@ function extractRows(payload) {
     .filter((row) => row && typeof row === 'object')
     .slice()
     .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0))
-}
-
-function ModelScoreStrip({ score }) {
-  const status = score && typeof score === 'object' ? score.status : 'error'
-  const info = (
-    <span
-      data-testid="model-score-info"
-      style={{ marginLeft: 'auto', color: MUTED, fontSize: 9, whiteSpace: 'nowrap', flexShrink: 0 }}
-    >
-      Informativo · no opera
-    </span>
-  )
-
-  if (!score || status !== 'ok') {
-    return (
-      <div
-        data-testid="model-score-strip"
-        className="px-3 py-2 border-b border-border flex-shrink-0"
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          gap: '4px 10px',
-          minWidth: 0,
-          maxWidth: '100%',
-          boxSizing: 'border-box',
-          color: MUTED,
-          fontSize: 10,
-          lineHeight: 1.35,
-        }}
-      >
-        <span style={{ color: MUTED }}>Modelo</span>
-        <span data-testid="model-score-unavailable" style={{ color: MUTED, fontWeight: 600 }}>
-          Sin puntaje
-        </span>
-        <span data-testid="model-score-reason" style={{ color: MUTED, minWidth: 0, overflowWrap: 'anywhere' }}>
-          {scoreReason(score, status)}
-        </span>
-        {info}
-      </div>
-    )
-  }
-
-  const scorePct = isNum(score.score_percentile)
-    ? Math.max(0, Math.min(100, score.score_percentile))
-    : null
-  const color = scoreLabelColor(score.label)
-  const exposureText = formatExposure(score.target_exposure)
-  const nextDecision = fmtUtcHhMm(score.next_decision_ts)
-  const pushes = topContributions(score.contributions_ridge)
-  const labelText = typeof score.label === 'string' && score.label ? score.label : 'sin etiqueta'
-
-  return (
-    <div
-      data-testid="model-score-strip"
-      className="px-3 py-2 border-b border-border flex-shrink-0"
-      style={{
-        display: 'flex',
-        flexWrap: 'wrap',
-        alignItems: 'center',
-        gap: '6px 12px',
-        minWidth: 0,
-        maxWidth: '100%',
-        boxSizing: 'border-box',
-        color: TEXT_DIM,
-        fontSize: 10,
-        lineHeight: 1.35,
-      }}
-    >
-      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flex: '1 1 220px', minWidth: 0, maxWidth: '100%' }}>
-        <span style={{ color: TEXT_DIM, whiteSpace: 'nowrap' }}>Modelo</span>
-        <span
-          data-testid="model-score-gauge"
-          title={`Puntaje ${scorePct === null ? '—' : formatNumber(scorePct, 2)} de 100`}
-          style={{
-            position: 'relative',
-            flex: '1 1 120px',
-            minWidth: 100,
-            maxWidth: 260,
-            height: 6,
-            backgroundColor: 'var(--color-border)',
-            borderRadius: 3,
-          }}
-        >
-          <span
-            data-testid="model-score-fill"
-            style={{
-              position: 'absolute',
-              left: 0,
-              top: 0,
-              bottom: 0,
-              width: `${scorePct ?? 0}%`,
-              backgroundColor: color,
-              borderRadius: 3,
-              display: 'block',
-            }}
-          />
-          {[10, 50, 90].map((mark) => (
-            <span
-              key={mark}
-              data-testid={`model-score-mark-${mark}`}
-              title={`${mark}`}
-              style={{
-                position: 'absolute',
-                left: `${mark}%`,
-                top: -2,
-                bottom: -2,
-                width: 1,
-                backgroundColor: TEXT_DIM,
-                opacity: 0.75,
-                display: 'block',
-              }}
-            />
-          ))}
-        </span>
-        <span
-          data-testid="model-score-value"
-          className="font-mono"
-          style={{ color, fontWeight: 700, fontSize: 11, minWidth: 34, textAlign: 'right', whiteSpace: 'nowrap' }}
-        >
-          {scorePct === null ? '—' : formatNumber(scorePct, 1)}
-        </span>
-        <span data-testid="model-score-label" style={{ color, fontSize: 10, fontWeight: 600, whiteSpace: 'nowrap' }}>
-          {labelText}
-        </span>
-      </span>
-
-      <span data-testid="model-score-position" style={{ color: TEXT_DIM, whiteSpace: 'nowrap' }}>
-        <span style={{ color: MUTED }}>Postura: </span>
-        {exposureText || '—'}
-      </span>
-
-      {nextDecision && (
-        <span data-testid="model-score-next-decision" style={{ color: MUTED, whiteSpace: 'nowrap' }}>
-          próxima decisión {nextDecision} UTC
-        </span>
-      )}
-
-      <span data-testid="model-score-pushes" style={{ color: TEXT_DIM, whiteSpace: 'nowrap' }}>
-        <span style={{ color: MUTED }}>Qué empuja: </span>
-        {pushes}
-      </span>
-
-      {info}
-    </div>
-  )
 }
 
 export default function HourlyFlowPanel() {

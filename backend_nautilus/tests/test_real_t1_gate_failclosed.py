@@ -380,7 +380,7 @@ def test_kill_switch_trip_days_recorded_and_restart_next_day_allowed(
 
     # Same-day trip still refuses to arm.
     snapshot_file.write_text(json.dumps({
-        "status": "running",
+        "status": "offline",
         "capital": 500.0,
         "position": None,
         "gate_status": {

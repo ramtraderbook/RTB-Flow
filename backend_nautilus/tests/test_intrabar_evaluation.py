@@ -1430,7 +1430,9 @@ def test_interval_rejection_messages_preserve_07fa798c_text(tmp_path, monkeypatc
         "ERROR: intrabar evaluation (evaluation.mode=interval/on_change) is not "
         "supported on MAINNET (--real/--mainnet-exec): 'interval_msg_probe' "
         "(evaluation.mode=interval, interval_seconds=5). interval/on_change run "
-        "in paper and testnet only; use evaluation.mode=bar_close or omit evaluation."
+        "in paper and testnet only; use evaluation.mode=bar_close or omit evaluation. "
+        "This refusal stays until a later task installs their protection in the "
+        "mainnet lane (the supervised testnet session has passed with these modes)."
     )
 
     # Cribado single and batch exact messages.
