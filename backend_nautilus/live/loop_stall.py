@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import atexit
 import gc
+import itertools
 import logging
-import queue
 import sys
 import threading
 import time
 import traceback
+from collections import deque
 from typing import Any
 
 logger = logging.getLogger("live.loop_stall")
@@ -19,6 +20,9 @@ logger = logging.getLogger("live.loop_stall")
 STALL_THRESHOLD_S = 0.5
 STALL_INTERVAL_S = 0.1
 _KEPT_EPISODES = 8
+LOG_QUEUE_LIMIT = 20_000
+# Argument types that cannot change between the log call and the write.
+_FIXED_ARGS = (str, int, float, bool, bytes, type(None))
 
 
 def _windows_readers():
@@ -53,6 +57,15 @@ def _windows_readers():
             return None
         return (times[2] + times[3]) / 1e7
 
+    def close_handles():
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        while handles:
+            handle = handles.popitem()[1]
+            if handle:
+                kernel32.CloseHandle(handle)
+
+    thread_cpu.close = close_handles
+
     def page_faults():
         counters = Counters()
         counters.cb = ctypes.sizeof(counters)
@@ -84,6 +97,7 @@ class LoopStallRecorder:
         self._current: dict | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._handle: Any = None  # the scheduled beat
         self._thread_cpu, self._page_faults = _windows_readers()
         self._gc_started = 0.0
         self._gc_last: dict | None = None
@@ -104,14 +118,15 @@ class LoopStallRecorder:
             }
 
     def _on_beat(self) -> None:
+        if self._stop_event.is_set():
+            return
         now = time.monotonic()
         previous = self._beat
         self._beat = (now, threading.get_ident(), threading.get_native_id())
         if previous is not None and now - previous[0] > self._threshold_s + self._interval_s:
             self._gap_count += 1
             self._gaps = (*self._gaps, (previous[0], now))[-_KEPT_EPISODES:]
-        if not self._stop_event.is_set():
-            self._loop.call_later(self._interval_s, self._on_beat)
+        self._handle = self._loop.call_later(self._interval_s, self._on_beat)
 
     def _sample(self, native_id: int) -> dict:
         return {
@@ -217,7 +232,7 @@ class LoopStallRecorder:
             return
         self._stop_event.clear()
         gc.callbacks.append(self._on_gc)
-        self._loop.call_soon_threadsafe(self._on_beat)
+        self._handle = self._loop.call_soon_threadsafe(self._on_beat)
         self._thread = threading.Thread(
             target=self._run, name="LoopStallRecorder", daemon=True,
         )
@@ -225,10 +240,15 @@ class LoopStallRecorder:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._handle is not None:
+            self._handle.cancel()
         if self._on_gc in gc.callbacks:
             gc.callbacks.remove(self._on_gc)
         if self._thread is not None:
             self._thread.join(timeout=1.0)
+        close = getattr(self._thread_cpu, "close", None)
+        if close is not None and (self._thread is None or not self._thread.is_alive()):
+            close()
 
     def stats(self) -> dict[str, Any]:
         current, beat = self._current, self._beat
@@ -247,54 +267,152 @@ class LoopStallRecorder:
         }
 
 
-class QueuedLogging:
-    """Write every existing log handler from one thread, in the order logged.
+class _LogQueue:
+    """Bounded FIFO of log records; over the limit the least severe drop first.
 
-    The caller only formats the message and queues it: it never takes a handler
-    lock nor waits for the stream.
+    `put(None)` asks the writer to end: `get` returns None only once the queue
+    is empty, and from then on `put` refuses, so no accepted record is lost.
+    """
+
+    LEVELS = ("DEBUG", "INFO", "WARNING", "CRITICAL")
+
+    def __init__(self, limit: int) -> None:
+        self._ready = threading.Condition()
+        self._lanes = tuple(deque() for _ in self.LEVELS)
+        self._sequence = itertools.count()
+        self._limit = limit
+        self._size = 0
+        self._closing = False
+        self._done = False
+        self._dropped = [0] * len(self.LEVELS)
+
+    def put(self, item) -> bool:
+        with self._ready:
+            if item is None:
+                self._closing = True
+            elif self._done:
+                return False
+            else:
+                level = item[1].levelno
+                rank = sum(level >= bound for bound in (
+                    logging.INFO, logging.WARNING, logging.CRITICAL))
+                self._lanes[rank].append((next(self._sequence), item))
+                self._size += 1
+                if self._size > self._limit:
+                    rank, lane = next((i, x) for i, x in enumerate(self._lanes) if x)
+                    lane.popleft()
+                    self._size -= 1
+                    self._dropped[rank] += 1
+            self._ready.notify()
+            return True
+
+    def get(self):
+        with self._ready:
+            while not self._size and not self._closing:
+                self._ready.wait()
+            if not self._size:
+                self._done = True
+                return None
+            lane = min((x for x in self._lanes if x), key=lambda x: x[0][0])
+            self._size -= 1
+            return lane.popleft()[1]
+
+    def empty(self) -> bool:
+        return not self._size
+
+    def take_dropped(self) -> list[int]:
+        with self._ready:
+            dropped, self._dropped = self._dropped, [0] * len(self.LEVELS)
+        return dropped
+
+
+class QueuedLogging:
+    """Write every log handler from one thread, in the order logged.
+
+    The caller only queues the record: it never takes a handler lock nor waits
+    for the stream. Handlers added later with `addHandler` are covered too.
     """
 
     def __init__(self) -> None:
-        self._queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._handlers: list[logging.Handler] = []
+        self._queue = _LogQueue(LOG_QUEUE_LIMIT)
+        # handler -> (its own handle, the instance attribute it had before)
+        self._handlers: dict[logging.Handler, tuple] = {}
+        self._wrap_lock = threading.Lock()
         self._closed = False
-        loggers = [logging.getLogger()] + [
-            item for item in list(logging.Logger.manager.loggerDict.values())
-            if isinstance(item, logging.Logger)
-        ]
+        self._restored = False
         self._thread = threading.Thread(target=self._write, name="LogWriter", daemon=True)
         self._thread.start()
-        for item in loggers:
-            for handler in item.handlers:
-                if handler not in self._handlers:
-                    self._handlers.append(handler)
-                    handler.handle = self._queued_handle(handler)
+        add_handler = self._previous_add_handler = logging.Logger.addHandler
+
+        def add_queued_handler(target, handler):
+            self._wrap(handler)
+            add_handler(target, handler)
+
+        self._add_handler = logging.Logger.addHandler = add_queued_handler
+        for item in [logging.getLogger()] + list(logging.Logger.manager.loggerDict.values()):
+            for handler in getattr(item, "handlers", ()):
+                self._wrap(handler)
         atexit.register(self.close)
 
-    def _queued_handle(self, handler: logging.Handler):
+    def _wrap(self, handler: logging.Handler) -> None:
+        with self._wrap_lock:
+            if self._restored or handler in self._handlers:
+                return
+            original = handler.handle
+            self._handlers[handler] = (original, handler.__dict__.get("handle"))
+            handler.handle = self._queued_handle(handler, original)
+
+    def _queued_handle(self, handler: logging.Handler, original):
         def handle(record: logging.LogRecord):
-            if not handler.filter(record):
-                return False
-            try:
-                record.msg, record.args = record.getMessage(), None
-            except Exception:
-                handler.handleError(record)
-                return False
-            self._queue.put((handler, record))
+            args = record.args
+            fixed = type(record.msg) is str and (not args or (
+                type(args) is tuple and all(type(a) in _FIXED_ARGS for a in args)))
+            if not fixed:
+                try:
+                    record.msg, record.args = record.getMessage(), None
+                except Exception:
+                    handler.handleError(record)
+                    return False
+            if self._queue.put((handler, record)) is False:
+                return original(record)  # the writer has finished
             return True
 
         return handle
 
     def _write(self) -> None:
+        records = self._queue
         while True:
-            item = self._queue.get()
+            item = records.get()
             if item is None:
-                return
+                break
             handler, record = item
             try:
-                handler.emit(record)
+                self._handlers[handler][0](record)
             except Exception:
                 handler.handleError(record)
+            if records.empty():
+                self._report_dropped(records)
+        self._restore()
+
+    def _report_dropped(self, records: _LogQueue) -> None:
+        dropped = records.take_dropped()
+        if any(dropped):
+            logger.warning(
+                "Log queue was full (a log sink blocked): %d records dropped (%s).",
+                sum(dropped),
+                ", ".join(f"{name}={n}" for name, n in zip(_LogQueue.LEVELS, dropped) if n),
+            )
+
+    def _restore(self) -> None:
+        with self._wrap_lock:
+            self._restored = True
+            if logging.Logger.addHandler is self._add_handler:
+                logging.Logger.addHandler = self._previous_add_handler
+            for handler, (_, previous) in self._handlers.items():
+                if previous is None:
+                    handler.__dict__.pop("handle", None)
+                else:
+                    handler.handle = previous
 
     def close(self, timeout_s: float = 30.0) -> None:
         """Write everything queued and give the handlers back."""
@@ -303,13 +421,22 @@ class QueuedLogging:
         self._closed = True
         self._queue.put(None)
         self._thread.join(timeout=timeout_s)
-        for handler in self._handlers:
-            handler.__dict__.pop("handle", None)
-        # Records queued between the sentinel and the restore.
-        while not self._thread.is_alive() and not self._queue.empty():
-            item = self._queue.get()
-            if item is not None:
-                item[0].emit(item[1])
+        if self._thread.is_alive():
+            # A sink is still blocked: logging.shutdown() at exit must not wait for it.
+            with self._wrap_lock:
+                for handler in self._handlers:
+                    self._release_from_shutdown(handler)
+
+    def _release_from_shutdown(self, handler: logging.Handler) -> None:
+        def while_free(call):
+            def guarded():
+                if not self._thread.is_alive() or threading.current_thread() is self._thread:
+                    call()
+            return guarded
+
+        handler.flush = while_free(handler.flush)
+        handler.close = while_free(handler.close)
+        handler.lock = threading.RLock()  # the writer keeps holding the old one
 
 
 def install_queued_logging() -> QueuedLogging:
