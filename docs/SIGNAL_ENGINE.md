@@ -1148,7 +1148,9 @@ order with another `RTB-LEG:` tag keeps that tag as its reason. A new row takes
 the strategy name of its episode; `episode_intervened` only names a row of an
 intervened episode. Row readers: `native_trades_for_metrics` and
 the snapshot export `opening_quantity` as `entry_quantity` and pass
-`is_partial` (`closed_quantity` only on partials); the session list and fleet
+`is_partial` (`closed_quantity` only on partials); both carry `intervened`
+(the export only on the rows a live ledger marked, so Replay output has no such
+field); the session list and fleet
 page read the snapshot summary (capital/pnl/position), not raw row ids; saved
 state persists capital, position, pending exit and the incomplete reason;
 `derive_mainnet_evidence.py` reads `pnl_total` and `CLOSED` rows;
