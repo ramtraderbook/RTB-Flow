@@ -14249,7 +14249,7 @@ class YAMLSignalStrategy(Strategy):
         if _live_intrabar_active(self) and self._shutdown_leave_foreign_position() is not None:
             return True
         if _live_intrabar_active(self) and self._shutdown_leave_unresolved_identity() is not None:
-            return True
+            return not self._shutdown_close_needs_booking()
         if not self._shutdown_close_needs_booking():
             return True
         if self.__dict__.get("_shutdown_unanswered_entry", False):

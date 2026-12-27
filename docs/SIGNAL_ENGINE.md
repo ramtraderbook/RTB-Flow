@@ -403,6 +403,7 @@ depth stale?
 - Relojes: la edad de una orden, la ventana de envío y las pausas de reintento se leen de un solo reloj, el monotónico del sistema (`age_ms`): un salto del reloj de pared o del exchange no las mueve. Las cadencias de lectura usan el reloj de exchange de la sesión, que ya no avanza con pasos inventados (dos lecturas en el mismo milisegundo suman 0). Un sustituto de una orden dudosa espera siempre el plazo completo (1,5 s) del anterior.
 - Stop/cierre `reduce-only`: sin prueba de vida deja de contar como cobertura (`IntrabarProtection.note_doubtful`; en `bar_close`, `_note_doubtful_order`).
 - Apagado: el stop de una entrada tardía cubre solo lo que las órdenes propias prueban haber llenado (`_own_position_qty`); una respuesta plana con dudas pendientes necesita una segunda lectura para quitar un stop (`_flat_answer_may_strip`); el apagado no termina limpio con órdenes propias sin probar (`_shutdown_own_orders_left`).
+- Cancelar un stop: un cierre en vuelo no es cobertura (puede no llegar nunca) y el cancel retenido por eso sale en cuanto la posición se sabe plana, sin esperar el turno de reintento; en la lectura REST solo cuenta un `STOP_MARKET` aceptado (`NEW`), del lado que cierra y `reduceOnly` o `closePosition`. Con una identidad sin resolver y exposición propia conocida, el apagado no se da por completo.
 
 ## ContextEvaluator y MarketModeClassifier
 
