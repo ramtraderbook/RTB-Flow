@@ -2246,6 +2246,7 @@ class YAMLSignalStrategy(Strategy):
                         if trade.get("realized_pnl") is not None else None
                     ),
                     **({"commission_imputed": True} if trade.get("commission_imputed") else {}),
+                    **({"intervened": True} if trade.get("intervened") else {}),
                     "entry_fee": self._native_float(trade.get("entry_fee")),
                     "exit_fee": self._native_float(trade.get("exit_fee")),
                     "accrued_funding": self._native_float(trade.get("accrued_funding")),
