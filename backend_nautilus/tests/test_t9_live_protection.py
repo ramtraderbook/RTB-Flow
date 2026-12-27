@@ -274,17 +274,37 @@ def _throttled_position(tmp_path, direction):
     return s, v
 
 
+def _assert_stop_covers(v, stop):
+    assert v.active_stops() == [stop], v.lifecycle[-6:]
+    assert float(stop.quantity) == pytest.approx(abs(v.net), abs=1e-9)
+    assert str(stop.client_order_id) not in v.cancel_calls, v.lifecycle[-6:]
+
+
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
 def test_rejected_close_restores_the_stop_despite_the_venue_throttle(tmp_path, direction):
     s, v = _throttled_position(tmp_path, direction)
+    (stop,) = v.active_stops()
+    _assert_stop_covers(v, stop)
     s._submit_native_exit(
         bd.ExitSignal("max_hold_time", 50_000.0), 50_000.0, h._BASE_MS + 3000,
     )
+    _assert_stop_covers(v, stop)
+    v.reject_order(v.close_orders[-1], 3010, '{"code":-1008,"msg":"overloaded"}')
+    _assert_stop_covers(v, stop)
+    for t in range(3100, 9000, 100):
+        s.on_trade_tick(h._trade_tick(t, 50_000.0))
+        s.on_quote_tick(h._quote(t + 5, 50_000.0))
+        _assert_stop_covers(v, stop)
+        if len(v.close_orders) > 1:
+            break
+    assert len(v.close_orders) == 2, v.lifecycle[-6:]
+    v.accept_all(t + 10)
     close = v.close_orders[-1]
-    v.reject_order(close, 3010, '{"code":-1008,"msg":"overloaded"}')
-    restored = [o for o in v.active_stops() if not o._accepted]
-    assert len(restored) == 1, v.lifecycle[-6:]
-    assert float(restored[0].quantity) == pytest.approx(abs(v.net), abs=1e-9)
+    v.fill_order(close, float(close.quantity), 50_000.0, t + 20)
+    assert abs(v.net) < 1e-9
+    assert str(stop.client_order_id) in v.cancel_calls, v.lifecycle[-6:]
+    v.ack_cancel(stop, t + 30)
+    assert not v.active_stops()
 
 
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
@@ -292,9 +312,12 @@ def test_first_cancel_does_not_wait_for_the_venue_throttle(tmp_path, direction):
     s, v = _throttled_position(tmp_path, direction)
     owner = s._protection_owner()
     owner._note_venue_error(float(h._BASE_MS + 3000), '{"code":-1008}')
+    (stop,) = v.active_stops()
+    targets = sorted(str(o.client_order_id) for o in v.active_tps())
     before = len(v.cancel_calls)
     s._cancel_bracket_orders()
-    assert len(v.cancel_calls) - before == 3, v.lifecycle[-6:]
+    assert sorted(v.cancel_calls[before:]) == targets, v.lifecycle[-6:]
+    _assert_stop_covers(v, stop)
 
 
 # ── S18: late entry slice after its position was closed ──────────────────

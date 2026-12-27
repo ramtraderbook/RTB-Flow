@@ -272,6 +272,8 @@ def test_close_rejected_stop_retried_every_second_and_at_once_on_safe_quote(
     s._submit_native_exit(
         ExitSignal("max_hold_time", 50_000.0), 50_000.0, h._BASE_MS + 1600,
     )
+    # The venue drops the stop: the retries below must bring one back.
+    v.reject_order(v.active_stops()[0], 1610, "expired")
     # Price beyond the stop and every close rejected for 3 s.
     for t in range(1620, 4600, 20):
         s.on_trade_tick(h._trade_tick(t, beyond))
@@ -294,6 +296,42 @@ def test_close_rejected_stop_retried_every_second_and_at_once_on_safe_quote(
     assert len(v.tagged("RTB-LEG:stop_loss")) > before
     stops = sum(float(o.leaves_qty) for o in v.active_stops() if o._accepted)
     assert stops + 1e-9 >= abs(v.net), v.lifecycle[-8:]
+
+
+@DIRS
+def test_close_rejected_keeps_the_only_stop_until_the_retried_close_fills(
+    tmp_path, direction,
+):
+    s, v, entry = _open_episode(tmp_path, "t8_kept", direction)
+    _fund_open(v, entry)
+    (stop,) = v.active_stops()
+
+    def covered():
+        assert v.tagged("RTB-LEG:stop_loss") == [stop]
+        assert v.active_stops() == [stop], v.lifecycle[-8:]
+        assert float(stop.leaves_qty) == pytest.approx(abs(v.net), abs=1e-9)
+        assert str(stop.client_order_id) not in v.cancel_calls, v.lifecycle[-8:]
+
+    covered()
+    s._submit_native_exit(
+        ExitSignal("max_hold_time", 50_000.0), 50_000.0, h._BASE_MS + 1600,
+    )
+    covered()
+    v.reject_order(v.close_orders[-1], 1610, "overloaded")
+    covered()
+    for t in range(1620, 9000, 20):
+        s.on_trade_tick(h._trade_tick(t, 50_000.0))
+        s.on_quote_tick(h._quote(t + 5, 50_000.0))
+        v.accept_all(t)
+        covered()
+        if len(v.close_orders) > 1:
+            break
+    assert len(v.close_orders) == 2, v.lifecycle[-8:]
+    close = v.close_orders[-1]
+    v.fill_order(close, float(close.quantity), 50_000.0, t + 10)
+    assert abs(v.net) < 1e-9
+    assert str(stop.client_order_id) in v.cancel_calls, v.lifecycle[-8:]
+    assert not v.active_stops()
 
 
 @DIRS

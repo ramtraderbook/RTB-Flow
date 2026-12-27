@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
+import time
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -67,6 +69,21 @@ CLOCK_OFFSET_AGREE_MS = 200.0
 LOOKUP_BACKOFF_BASE_MS = 1_000
 LOOKUP_BACKOFF_MAX_MS = 30_000
 _ABSENT_ORDER_CODES = (-2013, -2011)
+# "Send status unknown; execution status unknown": the order may be live or filled.
+_UNKNOWN_SUBMIT = re.compile(r"-100[67]\b")
+ABSENCE_READ_MARGIN_MS = 1000.0
+
+
+def age_ms(clock: Any) -> float:
+    """The one clock that ages of orders, submit windows and pauses are read from.
+
+    Live it is the OS monotonic clock: it always advances, and no wall or
+    exchange clock jump moves it.  A session driven by another node clock
+    (a test clock) is aged by that clock.
+    """
+    if isinstance(clock, LiveClock):
+        return time.monotonic_ns() / 1_000_000.0
+    return float(clock.timestamp_ms())
 
 
 class RTBLookupTransientError(RuntimeError):
@@ -103,6 +120,7 @@ def _is_authoritative_absence(exc: BaseException) -> bool:
 # stock instance call the real adapter implementations.
 _BASE_HANDLE_ALGO_UPDATE = BinanceFuturesExecutionClient._handle_algo_update
 _BASE_GENERATE_ORDER_FILLED = BinanceFuturesExecutionClient.generate_order_filled
+_BASE_GENERATE_ORDER_REJECTED = BinanceFuturesExecutionClient.generate_order_rejected
 
 
 class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
@@ -125,6 +143,74 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
             # key -> {"last": "ok"|"absent"|"unknown", "failures": int,
             # "next_ms": float, "last_error": str}
             self._rtb_lookup_state: dict[str, dict[str, Any]] = {}
+        if not hasattr(self, "_rtb_submit_deadlines"):
+            self._rtb_submit_deadlines = {}
+            track = getattr(self, "_rtb_track_submit", None)
+            methods = getattr(self, "_submit_order_method", None)
+            if callable(track) and methods:
+                for kind, submit in tuple(methods.items()):
+                    self._submit_order_method[kind] = track(submit)
+        if not getattr(self, "_rtb_ts_wrapped", False):
+            self._rtb_ts_wrapped = True
+            for attr in ("_http_account", "_futures_http_account"):
+                account = getattr(self, attr, None)
+                if account is not None:
+                    self._rtb_wrap_account_timestamp(account)
+
+    def _rtb_track_submit(self, submit: Any) -> Any:
+        async def send(order, *args, **kwargs):
+            # This wraps each real submit attempt, including adapter retries.
+            # The same correction is used by the account's signed timestamp.
+            cid = str(order.client_order_id)
+            measured = self._rtb_clock_offset_ms
+            margin_ms = ABSENCE_READ_MARGIN_MS
+            if measured is None:
+                # Unknown clock offset: wait as if it were the largest accepted.
+                margin_ms += CLOCK_OFFSET_MAX_ABS_MS
+            self._rtb_lookup_state.pop("c:" + cid, None)
+            self._rtb_submit_deadlines[cid] = (
+                age_ms(self._clock) + float(self._recv_window) + margin_ms
+            )
+            return await submit(order, *args, **kwargs)
+
+        return send
+
+    def _rtb_wrap_account_timestamp(self, account: Any) -> None:
+        """Signed REST timestamps follow the measured exchange-clock offset.
+
+        BinanceHttpClient measures the server clock once at connect and signs
+        with the local clock for ever; a local clock jump beyond recvWindow
+        (-1021) makes every signed lookup/cancel fail permanently.  Once the
+        periodic measurement knows the offset, account requests use it.
+        """
+        if getattr(account, "_rtb_ts_wrapped", False):
+            return
+        original = getattr(account, "_timestamp", None)
+        if not callable(original):
+            return
+        client = self
+
+        def _timestamp() -> str:
+            try:
+                local = int(client._clock.timestamp_ms())
+            except Exception:
+                return original()
+            offset = getattr(client, "_rtb_clock_offset_ms", None)
+            if offset is None:
+                return original()
+            try:
+                value = int(round(float(local) - float(offset)))
+            except (TypeError, ValueError):
+                return original()
+            if not math.isfinite(float(value)):
+                return original()
+            return str(value)
+
+        try:
+            setattr(account, "_timestamp", _timestamp)
+            setattr(account, "_rtb_ts_wrapped", True)
+        except Exception:
+            pass
 
     # ── X3c: hold synthetic ALGO FINISHED up to 1 s ──────────────────────
     def rtb_held_finished_ids(self) -> set[str]:
@@ -401,7 +487,8 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
         if cid_obj is None and vid_obj is None:
             return None
         key = self._lookup_key(command)
-        now_ms = self._rtb_clock_ms()
+        # Sampled BEFORE either endpoint, not when a slow answer gets back.
+        now_ms = age_ms(self._clock)
         state = self._rtb_lookup_state.get(key) if key else None
         if (
             isinstance(state, dict)
@@ -486,12 +573,41 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
                 f"order status lookup failed for {key}: {transient_error}"
             ) from transient_error
         if authoritative and algo_absent:
+            deadline = self._rtb_submit_deadlines.get(str(cid_obj))
+            if deadline is not None and now_ms < deadline:
+                self._rtb_note_lookup(key, now_ms, "unknown", "submit window open")
+                state = self._rtb_lookup_state[key]
+                state["next_ms"] = min(state["next_ms"], deadline)
+                raise RTBLookupTransientError(f"submit window open for {key}")
             self._rtb_note_lookup(key, now_ms, "absent")
             return None
         # Should not be reached; treat as unknown rather than absence.
         self._rtb_note_lookup(key, now_ms, "unknown", "no authoritative answer")
         raise RTBLookupTransientError(
             f"order status lookup incomplete for {key}"
+        )
+
+    def generate_order_rejected(
+        self, strategy_id: Any, instrument_id: Any, client_order_id: Any,
+        reason: str, ts_event: int, due_post_only: bool = False,
+    ) -> None:
+        """An entry whose submit has no known outcome is asked, not rejected."""
+        note = getattr(self, "rtb_note_unknown_submit", None)
+        if note is not None and _UNKNOWN_SUBMIT.search(str(reason)):
+            order = self._cache.order(client_order_id)
+            # A post-only (maker) entry has its own guard and timed proof.
+            if order is not None and (
+                order.is_reduce_only or not getattr(order, "is_post_only", False)
+            ):
+                self._log.warning(
+                    f"Submit of {client_order_id} has an unknown outcome "
+                    f"({reason}); asking the venue instead of rejecting it",
+                )
+                note(client_order_id)
+                return
+        _BASE_GENERATE_ORDER_REJECTED(
+            self, strategy_id, instrument_id, client_order_id, reason,
+            ts_event, due_post_only,
         )
 
     def generate_order_filled(self, *args: Any, **kwargs: Any) -> None:
@@ -579,6 +695,41 @@ class RTBBinanceExecClientFactory(LiveExecClientFactory):
             api_key=api_key,
             api_secret=api_secret,
         )
+
+
+def install_stock_futures_authoritative_lookup(client: Any) -> bool:
+    """Give a stock-factory futures client the T25 authoritative lookup only.
+
+    The stock ``generate_order_status_report`` emits OrderRejected after three
+    transient failures (-1008/-1003/5xx/timeouts) and deletes its counter,
+    which can mark a filled/live order rejected and leave the position unseen.
+    This binds only the lookup methods of the RTB subclass onto the instance;
+    entry/exit order submission and fills of the stock client are untouched.
+    """
+    if not isinstance(client, BinanceFuturesExecutionClient) or isinstance(
+        client, RTBBinanceFuturesExecutionClient,
+    ):
+        return False
+    if getattr(client, "_rtb_authoritative_lookup", False):
+        return True
+    names = (
+        "_rtb_state_init", "_rtb_wrap_account_timestamp", "_rtb_clock_ms",
+        "_rtb_track_submit", "rtb_lookup_authority", "_rtb_note_lookup",
+        "_rtb_parse_normal_report", "generate_order_status_report",
+        "rtb_refresh_clock_offset", "rtb_clock_offset_ms",
+        "_rtb_measure_offset", "_rtb_plausible_offset",
+        "generate_order_rejected",
+    )
+    try:
+        for name in names:
+            method = getattr(RTBBinanceFuturesExecutionClient, name)
+            setattr(client, name, method.__get__(client, type(client)))
+        client._lookup_key = RTBBinanceFuturesExecutionClient._lookup_key
+        client._rtb_state_init()
+        client._rtb_authoritative_lookup = True
+    except Exception:
+        return False
+    return True
 
 
 def patch_stock_binance_futures_client() -> None:

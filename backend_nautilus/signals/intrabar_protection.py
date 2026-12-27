@@ -259,6 +259,9 @@ class IntrabarProtection:
         self.venue_throttle_at_ms: Optional[float] = None
         self.venue_throttle_step = 0
         self.reconciled_missing_ids: set[str] = set()
+        # S25: reduce-only orders that once had no proof of life.  Kept across
+        # episodes: the venue can still execute or show one of them later.
+        self.doubted_ids: set[str] = set()
         self.handled_terminal_ids: set[str] = set()
         self.processed_stop_accepts: set[str] = set()
         self.uncovered_attempted = False
@@ -266,6 +269,9 @@ class IntrabarProtection:
         # venue position is still being verified (attempted own entry).
         self.provisional_stop: Optional[dict[str, Any]] = None
         self._prov_state: Optional[dict[str, Any]] = None
+        # T28/S24: a counted venue read proved the venue flat; no stop may be
+        # placed (or re-armed) until a new fill or a non-flat read arrives.
+        self._venue_flat_confirmed = False
         self.deferred_target_totals: dict[str, float] = {}
         self.deferred_target_creation = False
         self.target_retry_at_ms: Optional[float] = None
@@ -578,6 +584,7 @@ class IntrabarProtection:
         self.pending_cancels[text] = {
             "next_ms": max(float(next_ms), float(now) + 1.0),
             "is_stop": bool(is_stop),
+            "held_for_cover": bool(existing and existing.get("held_for_cover")),
         }
 
     def _clear_cancel_tracking(self, cid: str, *, terminal: bool = False) -> None:
@@ -593,6 +600,26 @@ class IntrabarProtection:
             rec["done"] = True
         elif rec is not None:
             rec["awaiting"] = False
+
+    def _cover_stays_without(self, cid: str) -> bool:
+        """The rule for every stop cancel: the open position stays covered.
+
+        Counted: executing stops and the other accepted stops whose own cancel
+        has not left. A close on its way is not cover: it may never land.
+        """
+        if self._venue_flat_confirmed or self._foreign_position_untouched():
+            return True
+        state = self.classification()
+        accepted = state["accepted_stops"]
+        if state["open_qty"] <= 1e-12 or not any(
+            item["client_order_id"] == cid for item in accepted
+        ):
+            return True
+        cover = state["executing_qty"] + sum(
+            item["leaves_qty"] for item in accepted
+            if item["client_order_id"] != cid and not item["pending_cancel"]
+        )
+        return cover + 1e-9 >= state["open_qty"]
 
     def _cancel_order_cid(
         self, cid: Any, *, is_stop: bool, order: Any = None,
@@ -620,6 +647,11 @@ class IntrabarProtection:
             return False
         status_name = getattr(getattr(order, "status", None), "name", "").upper()
         now = self._now_ms(None)
+        if is_stop and not self._cover_stays_without(text):
+            self._schedule_pending_cancel(now, text, is_stop=True)
+            if text in self.pending_cancels:  # released once flat
+                self.pending_cancels[text]["held_for_cover"] = True
+            return False
         if (
             not force
             and status_name == "SUBMITTED"
@@ -628,8 +660,8 @@ class IntrabarProtection:
             # Only an order still young enough may have its cancel overtake
             # the submission; an old one whose acceptance report was lost is
             # cancelled by client order id so it cannot stay as an orphan.
-            born = self._event_ms(getattr(order, "ts_init", None))
-            if born <= 0 or now - born < _YOUNG_ORDER_MS:
+            age = self._order_age_ms(order, now)
+            if age is None or age < _YOUNG_ORDER_MS:
                 self._schedule_pending_cancel(now, text, is_stop=is_stop)
                 return False
         if not force and not self._cancel_ready(now, text):
@@ -854,6 +886,117 @@ class IntrabarProtection:
             )
         return max(leaves, 0.0)
 
+    def _order_age_ms(self, order: Any, now: float) -> Optional[float]:
+        """Age on the node clock that stamped `ts_init`, never across clocks."""
+        born = self._event_ms(getattr(order, "ts_init", None))
+        if born <= 0:
+            return None
+        try:
+            now = self.s.clock.timestamp_ns() / 1_000_000.0
+        except Exception:
+            pass
+        return now - born
+
+    def _unproven(self, cid: Any, order: Any) -> bool:
+        """A doubted order the venue has still not shown (no venue order id)."""
+        if _cid(cid) not in self.doubted_ids or order is None:
+            return False
+        if getattr(order, "venue_order_id", None) is not None:
+            return False
+        status = getattr(getattr(order, "status", None), "name", "")
+        return status in ("INITIALIZED", "SUBMITTED", "PENDING_CANCEL")
+
+    def note_doubtful(self, cid: Any, now_ms: Optional[float] = None) -> None:
+        """S25: a reduce-only order without proof of life is not cover.
+
+        It stays tracked (and asked by the reconciler).  A stop is replaced by
+        a new one and a close is sent again: a second reduce-only order can
+        never open the opposite side, time without a stop can lose money.
+        """
+        text = _cid(cid)
+        if not text or not self._live() or text in self.doubted_ids:
+            return
+        order = self._order(text)
+        if (
+            order is None or _order_is_closed(order)
+            or not getattr(order, "is_reduce_only", False)
+            or getattr(order, "venue_order_id", None) is not None
+            # A provisional stop has its own owner and replacement rules.
+            or "RTB-LEG:provisional_stop" in (getattr(order, "tags", None) or ())
+        ):
+            return
+        now = self._now_ms(now_ms)
+        otype = _order_type(getattr(order, "order_type", None))
+        if otype == "STOP_MARKET":
+            self.doubted_ids.add(text)
+            self.stop_ids.add(text)
+            rep = self.stop_replacement
+            if isinstance(rep, dict) and text == _cid(rep.get("client_order_id")):
+                self.stop_replacement = None
+                if rep.get("trailing") and _f(rep.get("target_trigger")) > 0:
+                    self.stop_queued_trigger = _f(rep.get("target_trigger"))
+                    self.stop_queued_trailing = True
+            pending = self.pending_protection
+            if isinstance(pending, dict) and pending.get("stage") == "stop_submitted":
+                pending["stage"] = "waiting"
+            self.stop_retry_at_ms = None
+            logger.warning(
+                "[native] stop %s has no proof of life; sending another "
+                "reduce-only stop while it is asked", text,
+            )
+            self._ensure_stop_cover(now, resize_to_open=True, ignore_passed=True)
+            return
+        if otype == "LIMIT" and self._is_protection_target_cid(text):
+            # Not cover: it stays where it is until its absence is final.
+            self.doubted_ids.add(text)
+            return
+        if otype != "MARKET":
+            return
+        pending = getattr(self.s, "_pending_native_exit", None)
+        is_pending = (
+            isinstance(pending, dict)
+            and _cid(pending.get("exit_client_order_id")) == text
+        )
+        self.doubted_ids.add(text)
+        logger.warning(
+            "[native] close %s has no proof of life; sending another "
+            "reduce-only close while it is asked", text,
+        )
+        if self.classification()["close_in_flight"]:
+            return
+        if not (is_pending or text in self.active_close_ids):
+            # A shutdown or corrective close: its own service sends the next
+            # one; until then the position must have its stop.
+            self.restore_stop_after_close_rejection(now)
+            return
+        if isinstance(pending, dict):
+            pending["_dispatch_rejected"] = True
+        self._close_terminal_schedule(
+            now, "unanswered", "result unknown", restore_stop=True,
+        )
+
+    def _cancel_extra_stops(self) -> None:
+        """Both a doubted stop and its substitute are alive: cancel the extra."""
+        if not self.doubted_ids:
+            return
+        state = self.classification()
+        open_qty = state["open_qty"]
+        items = [i for i in state["accepted_stops"] if not i["pending_cancel"]]
+        if open_qty <= 1e-12 or len(items) < 2 or not any(
+            i["client_order_id"] in self.doubted_ids for i in items
+        ):
+            return
+        covered = state["executing_qty"]
+        kept = None
+        for item in sorted(items, key=lambda i: i["client_order_id"] in self.doubted_ids):
+            if covered + 1e-9 >= open_qty:
+                self._cancel_stop(item["order"])
+                continue
+            covered += item["leaves_qty"]
+            kept = item["client_order_id"]
+        if kept is not None:
+            self.s._bracket_sl_id = kept
+
     def _live_cover_qty(self) -> float:
         """Quantity covered by live strategy stops/closes in the cache."""
         orders = self._all_cache_orders()
@@ -869,6 +1012,8 @@ class IntrabarProtection:
             if _order_is_closed(order):
                 continue
             if not bool(getattr(order, "is_reduce_only", False)):
+                continue
+            if self._unproven(getattr(order, "client_order_id", None), order):
                 continue
             if protect_side and _side(getattr(order, "side", None)) not in (None, protect_side):
                 continue
@@ -896,6 +1041,8 @@ class IntrabarProtection:
             if not bool(getattr(order, "is_reduce_only", False)):
                 continue
             if _order_type(getattr(order, "order_type", None)) != "MARKET":
+                continue
+            if self._unproven(getattr(order, "client_order_id", None), order):
                 continue
             if self._order_leaves(order) > 1e-12:
                 return True
@@ -1278,6 +1425,8 @@ class IntrabarProtection:
                 # position does not protect it; never count it as cover.
                 wrong_side_stops.append(entry)
                 continue
+            if self._unproven(oid, order):
+                continue
             live_stop_ids.add(oid)
             if self._executing(order):
                 executing_stops.append(entry)
@@ -1309,6 +1458,8 @@ class IntrabarProtection:
                 continue
             if _order_is_closed(order):
                 self.active_close_ids.discard(cid)
+                continue
+            if self._unproven(cid, order):
                 continue
             leaves = _f(getattr(order, "leaves_qty", 0.0))
             if leaves <= eps:
@@ -2213,6 +2364,8 @@ class IntrabarProtection:
         trade = getattr(self.s, "_native_open_trade", None)
         if trade is not None and trade is self.corrective_row:
             return None
+        if self._venue_flat_confirmed:
+            return None
         from nautilus_trader.model.enums import OrderSide
 
         side_name = _side(side)
@@ -2612,6 +2765,8 @@ class IntrabarProtection:
         if trade is self.corrective_row:
             # Corrective stop/close owns a late-slice row (S18/S20).
             return
+        if self._venue_flat_confirmed:
+            return
         state = self.classification()
         open_qty = state["open_qty"]
         if open_qty <= 1e-12:
@@ -2876,6 +3031,7 @@ class IntrabarProtection:
     ) -> None:
         if not self._live():
             return
+        self._venue_flat_confirmed = False
         pos = getattr(self.s, "_current_position", None)
         trade = getattr(self.s, "_native_open_trade", None)
         if pos is None or trade is None:
@@ -3071,6 +3227,7 @@ class IntrabarProtection:
             self.s._bracket_sl_id = _cid(getattr(order, "client_order_id", None)) or text
             self.processed_stop_accepts.add(text)
             self._on_replacement_accepted(text, order, rep, now)
+            self._cancel_extra_stops()
             return True
         # Initial / restored stop acceptance.
         pending = self.pending_protection
@@ -3113,6 +3270,7 @@ class IntrabarProtection:
                 pass
         # First accepted stop arms the one target set for this position.
         self.processed_stop_accepts.add(text)
+        self._cancel_extra_stops()
         self._ensure_targets(now, initial=True)
         return True
 
@@ -3234,7 +3392,7 @@ class IntrabarProtection:
                 if order is None or getattr(order, "is_closed", False):
                     self.stop_ids.discard(oid)
                     continue
-                if self._executing(order):
+                if self._executing(order) or self._unproven(oid, order):
                     continue
                 if not getattr(order, "is_pending_cancel", False):
                     self._cancel_stop(order)
@@ -3398,6 +3556,23 @@ class IntrabarProtection:
             if _cid(getattr(self.s, "_bracket_sl_id", None)) == text:
                 self.s._bracket_sl_id = None
             return True
+        if text in self.doubted_ids and text in self.stop_ids:
+            self.stop_ids.discard(text)
+            state = self.classification()
+            cover = (
+                state["close_in_flight_qty"] + state["executing_qty"]
+                + sum(
+                    i["leaves_qty"]
+                    for i in state["accepted_stops"] + state["pending_stops"]
+                    if not i["pending_cancel"]
+                )
+            )
+            if state["open_qty"] <= 1e-12 or cover + 1e-9 >= state["open_qty"]:
+                self._remember_terminal(text)
+                self._clear_cancel_tracking(text, terminal=True)
+                self.processed_stop_accepts.discard(text)
+                return True
+            self.stop_ids.add(text)
         rep = self.stop_replacement
         rep_match = isinstance(rep, dict) and text == _cid(rep.get("client_order_id"))
         primary = _cid(getattr(self.s, "_bracket_sl_id", None))
@@ -3779,6 +3954,9 @@ class IntrabarProtection:
                 for attr in ("_bracket_tp1_id", "_bracket_tp2_id"):
                     if _cid(getattr(self.s, attr, None)) == text:
                         setattr(self.s, attr, None)
+                if text in self.doubted_ids:
+                    # Its absence is now final: put the missing leg back.
+                    self._ensure_targets(now, grow=True)
             return True
         is_close = (
             text in self.corrective_close_ids
@@ -3849,11 +4027,14 @@ class IntrabarProtection:
             # Keep it pending and retry as soon as the order is accepted; do not
             # count the overtaken attempt against the cancel backoff, or an
             # accepted order would stay (orphan) for the spacing window.
-            born = self._event_ms(getattr(order, "ts_init", None))
+            age = self._order_age_ms(order, now)
             sent = self.cancel_attempts.get(text) or {}
-            if (
+            reconciler = getattr(self.s, "_live_mass_status_reconciler", None)
+            if reconciler is not None:
+                reconciler.request_read()
+            if reconciler is not None or (
                 not sent.get("accepted")
-                and born > 0 and 0.0 <= now - born < _YOUNG_ORDER_MS
+                and age is not None and 0.0 <= age < _YOUNG_ORDER_MS
             ):
                 self._clear_cancel_tracking(text, terminal=False)
                 rec = self.cancel_attempts.get(text)
@@ -4056,11 +4237,46 @@ class IntrabarProtection:
         cid = _cid(getattr(order, "client_order_id", None))
         return self._cancel_order_cid(cid, is_stop=False, order=order)
 
+    def note_venue_net(self, net: Any, now_ms: Optional[float] = None) -> None:
+        """A counted venue read proved the venue net; flat cancels its stops."""
+        if not self._live():
+            return
+        try:
+            value = float(net)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(value):
+            return
+        if abs(value) > 1e-9:
+            self._venue_flat_confirmed = False
+            return
+        self._venue_flat_confirmed = True
+        now = self._now_ms(now_ms)
+        prov = self._prov_state
+        if (
+            isinstance(prov, dict)
+            and not prov.get("fill_seen")
+            and not prov.get("cancelling")
+            and (prov.get("doubt") or prov.get("phase") != provisional.NONE)
+        ):
+            # The provisional table owns its cancel and must know the venue is
+            # flat so a cancel report cannot re-arm the stop.
+            self.cancel_provisional_stop(now, reason="flat")
+        self.cancel_brackets()
+
     def cancel_brackets(self, exclude_cid: Any = None) -> None:
         if not self._live():
             return
         exclude = _cid(exclude_cid) if exclude_cid is not None else None
         position_open = getattr(self.s, "_current_position", None) is not None
+        if self._venue_flat_confirmed:
+            # A cancel held for cover is due now, not at its retry slot: a
+            # silent market would leave the stop of a flat position resting.
+            for cid, rec in list(self.pending_cancels.items()):
+                if cid != exclude and rec.get("held_for_cover"):
+                    self.pending_cancels.pop(cid, None)
+                    self._cancel_order_cid(cid, is_stop=True, force=True)
+        prov_cancel = self._prov_state
         ids = set(self.stop_ids)
         primary = _cid(getattr(self.s, "_bracket_sl_id", None))
         if primary:
@@ -4068,6 +4284,12 @@ class IntrabarProtection:
         for oid in sorted(ids):
             if oid == exclude:
                 continue
+            if (
+                isinstance(prov_cancel, dict)
+                and prov_cancel.get("cancelling")
+                and provisional.is_cid(prov_cancel, oid)
+            ):
+                continue  # the provisional table already owns this cancel
             order = self._order(oid)
             if order is None:
                 continue
@@ -5372,6 +5594,18 @@ class IntrabarProtection:
         self.note_order_event()
         if not self._live():
             return
+        # Nautilus itself closed the position: the venue is flat, so no stop
+        # may be re-armed and a provisional stop stops re-arming as well.
+        self._venue_flat_confirmed = True
+        now_flat = self._now_ms(None)
+        prov_flat = self._prov_state
+        if (
+            isinstance(prov_flat, dict)
+            and not prov_flat.get("fill_seen")
+            and not prov_flat.get("cancelling")
+            and (prov_flat.get("doubt") or prov_flat.get("phase") != provisional.NONE)
+        ):
+            self.cancel_provisional_stop(now_flat, reason="flat")
         self._capture_episode_stop()
         # Cancel any still-working protection/target/close order that is not
         # already canceling; once flat nothing may stay active.
@@ -5504,6 +5738,7 @@ class IntrabarProtection:
             and active_trade is not self.corrective_row
         ):
             return False  # normal slice of the current position episode
+        self._venue_flat_confirmed = False
         self._capture_episode_stop()
         now = self._event_ms(fill.get("ts_event"), self._now_ms(None))
         commission = _f(fill.get("commission"))

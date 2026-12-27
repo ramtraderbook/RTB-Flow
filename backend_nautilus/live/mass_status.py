@@ -120,9 +120,11 @@ import copy
 import json
 import logging
 import math
+
 from collections import Counter
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from nautilus_trader.core.uuid import UUID4
@@ -133,11 +135,18 @@ from nautilus_trader.execution.messages import (
     GeneratePositionStatusReports,
 )
 from nautilus_trader.execution.reports import ExecutionMassStatus, OrderStatusReport
-from nautilus_trader.model.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from nautilus_trader.model.enums import (
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TimeInForce,
+    TriggerType,
+)
 from nautilus_trader.model.identifiers import ClientOrderId, PositionId, VenueOrderId
 from nautilus_trader.model.objects import Quantity
 
 from backend_nautilus.live import provisional_stop as provisional
+from backend_nautilus.live.binance_exec_client import age_ms
 
 logger = logging.getLogger("backend_nautilus.live.mass_status")
 
@@ -147,6 +156,22 @@ MASS_STATUS_EXPOSURE_INTERVAL_S = 10.0
 # T20/S6: the production live intrabar session reads the venue every 5 s with
 # an exposed position (the budget still holds: reconnect gate caps at 120/min).
 MASS_STATUS_LIVE_EXPOSURE_INTERVAL_S = 5.0
+# T31/S25/S26: an entry sent and not answered by the venue (stream alive or
+# not) is asked by REST after this stated time, not at the next periodic read.
+ENTRY_ANSWER_TIMEOUT_S = 1.5
+ENTRY_ANSWER_TIMEOUT_MS = ENTRY_ANSWER_TIMEOUT_S * 1000.0
+# A lookup still unanswered at this age proves nothing either.
+REDUCE_ONLY_PROOF_BOUND_MS = 2_500.0
+# Between the two flat reads that may remove a stop while an entry is in doubt.
+FLAT_CONFIRM_GAP_MS = 1_000.0
+ENTRY_LOOKUP_RETRY_MAX_S = 5.0
+# While the user stream is known down: with an exposed position or an own
+# order without an answer, the venue is read at this cadence.  A comparison
+# read is COMPARISON_READ_WEIGHT = 11 (positionRisk 5 + openAlgo <=5 +
+# openOrders 1), so 1.5 s is at most 40 reads/min = 440 weight/min, leaving
+# room for repairs inside Binance's 2,400/min budget.
+USER_STREAM_DOWN_READ_INTERVAL_S = 1.5
+USER_STREAM_DOWN_READ_INTERVAL_MS = USER_STREAM_DOWN_READ_INTERVAL_S * 1000.0
 
 # A discarded/incomplete/activity read is retried after this spacing.
 DIFFERENCE_RETRY_INTERVAL_S = 1.0
@@ -160,6 +185,9 @@ IN_FLIGHT_SETTLE_MS = 5_000.0
 # weight bound (see build_execution_mass_status docstring).
 MASS_STATUS_WEIGHT_BOUND_PER_PASS = 11.0
 COMPARISON_READ_WEIGHT = 11.0
+USER_STREAM_DOWN_READ_WEIGHT_PER_MIN = (
+    COMPARISON_READ_WEIGHT * (60.0 / USER_STREAM_DOWN_READ_INTERVAL_S)
+)
 BINANCE_FUTURES_REQUEST_WEIGHT_PER_MINUTE = 2400.0
 MASS_STATUS_MAX_QUERIES_PER_PASS = 12
 # Binance USD-M userTrades: weight 5 per page, default/max page 500/1000,
@@ -528,21 +556,140 @@ class PeriodicMassStatusReconciler:
         self._identity_last_log_ms: Optional[float] = None
         self._lookup_backoff: dict[str, dict[str, Any]] = {}
         self._proof_stale = False
+        self._flat_answer_seq: Optional[int] = None
         self._own_trade_identity_cid: Optional[str] = None
         self._restore_lookup_guard = lambda: None
         self._last_clock_refresh_ms: Optional[float] = None
+        # T31/S25: own entries whose venue answer has not arrived yet.
+        self._unanswered_entries: dict[str, dict[str, Any]] = {}
+        self._unanswered_inflight: set[str] = set()
+        self._unanswered_tasks: set = set()
+        self._unanswered_failures: dict[str, dict[str, Any]] = {}
+        self._order_apply_locks: dict[str, asyncio.Lock] = {}
+        self._final_absence_cids: set[str] = set()
+        self._late_absence_venue_to_cid: dict[str, str] = {}
+        # Entries an earlier session ended without an answer for.
+        self._prior_unresolved: dict[str, dict[str, Any]] = {}
+        self._prior_inflight = False
+        self._prior_next_ms = 0.0
+        self._doubt_flat: Optional[tuple[int, float]] = None
+        self._doubt_reported: set[str] = set()
+        self._doubt_reported_ms: dict[Any, float] = {}
         self._install_activity_hooks()
         try:
             client.rtb_request_read = self.request_read
+            client.rtb_note_unknown_submit = self.note_unknown_submit
+            client.rtb_answer_unknown_submit = self.answer_unknown_submit
         except Exception:
             pass
 
     def request_read(self) -> None:
         """Ask for an immediate detection read after a user-stream reconnect."""
-        cutoff = self._exchange_now_ms()
-        self._requested_detection_cutoff_ms = max(cutoff, self._last_now_ms or 0.0)
+        self._requested_detection_cutoff_ms = self._age_now_ms()
         self._read_requested = True
         self._next_due_ms = self._last_now_ms
+
+    def note_unknown_submit(self, client_order_id: Any) -> None:
+        """An entry submit without outcome: ask for it at the stated time."""
+        cid = _cid_text(client_order_id)
+        if cid and cid not in self._unanswered_entries:
+            self._unanswered_entries[cid] = {
+                "submitted_ms": self._age_now_ms(), "attempts": 0,
+            }
+
+    def note_prior_unresolved(self, records: Any) -> None:
+        """Ask for the entries an earlier session left unresolved."""
+        for record in records or []:
+            cid = str(record.get("client_order_id") or "")
+            if cid:
+                self._prior_unresolved[cid] = {
+                    "client_order_id": cid,
+                    "final_after_ms": float(record.get("final_after_ms") or 0.0),
+                    "reduce_only": bool(record.get("reduce_only")),
+                }
+
+    def prior_unresolved_records(self) -> list[dict[str, Any]]:
+        return [dict(record) for record in self._prior_unresolved.values()]
+
+    async def _ask_prior_unresolved(self, now_ms: float) -> None:
+        try:
+            for cid, record in list(self._prior_unresolved.items()):
+                if record.get("filled"):
+                    continue
+                # One record that fails never hides the ones after it.
+                try:
+                    await self._ask_prior_record(cid, record, now_ms)
+                except Exception as exc:
+                    logger.warning(
+                        "[live] earlier unresolved order %s not answered: %s: %s",
+                        cid, type(exc).__name__, exc,
+                    )
+        finally:
+            self._prior_next_ms = self._age_now_ms() + ENTRY_ANSWER_TIMEOUT_MS
+            self._prior_inflight = False
+
+    async def _ask_prior_record(
+        self, cid: str, record: dict[str, Any], now_ms: float,
+    ) -> None:
+        async with self._lock:
+            sent_ms = self._signed_now_ms()  # before the read leaves
+            report, status = await self._single_order_report(cid, None, now_ms)
+        if report is None:
+            if status == "not_found" and sent_ms > record["final_after_ms"]:
+                self._prior_unresolved.pop(cid, None)
+                logger.info(
+                    "[live] order %s of the earlier session is not at the venue",
+                    cid,
+                )
+        elif report.is_open:
+            await self._cancel_prior_order(cid, report)
+        elif (
+            _quantity_float(report.filled_qty) > 0
+            and not record["reduce_only"]
+        ):
+            # Never adopted: the operator closes it and restarts.
+            record["filled"] = True
+            logger.critical(
+                "[live] entry %s of the earlier session FILLED %s; no new "
+                "entry in this session. Check the position and its stop: "
+                "scripts/flatten_venue.py", cid, report.filled_qty,
+            )
+        else:
+            self._prior_unresolved.pop(cid, None)
+
+    async def _cancel_prior_order(self, cid: str, report: Any) -> None:
+        account = _futures_account(self._client)
+        symbol = self._instrument_id.symbol.value
+        if report.order_type != OrderType.STOP_MARKET:
+            await account.cancel_order(symbol=symbol, orig_client_order_id=cid)
+            return
+        rows = await account.query_futures_position_risk(symbol=symbol)
+        if abs(self._net_from_position_rows(rows)) > 1e-9:
+            # Same rule as every stop cancel: it may be all that protects.
+            logger.warning(
+                "[live] stop %s of the earlier session kept: a position is open "
+                "at the venue; check it by hand", cid,
+            )
+            return
+        await account.cancel_algo_order(client_algo_id=cid)
+
+    def answer_unknown_submit(self, client_order_id: Any) -> None:
+        """Ask now, also when the strategy is not polling."""
+        self.note_unknown_submit(client_order_id)
+        self._service_unanswered_entries(self._signed_now_ms())
+
+    def _age_now_ms(self) -> float:
+        """Ages of orders and retry pauses; see binance_exec_client.age_ms."""
+        clock = getattr(self._client, "_clock", None)
+        return self._exchange_now_ms() if clock is None else age_ms(clock)
+
+    def _signed_now_ms(self) -> float:
+        """Exchange time on the clock the client stamps its deadlines with."""
+        clock = getattr(self._client, "_clock", None)
+        if clock is None:
+            return self._exchange_now_ms()
+        offset = getattr(self._client, "_rtb_clock_offset_ms", None)
+        return float(clock.timestamp_ms()) - float(offset or 0.0)
 
     def request_close_confirmation_read(self) -> None:
         """Schedule one venue read at the exposure cadence after a close.
@@ -577,9 +724,9 @@ class PeriodicMassStatusReconciler:
         cid_text = _cid_text(cid)
         if cid_text is None:
             return
+        self._order_activity_ms[cid_text] = self._age_now_ms()
         when = ts_ms if ts_ms is not None else self._exchange_now_ms()
         if when > 0:
-            self._order_activity_ms[cid_text] = float(when)
             if self._session_first_activity_ms is None:
                 self._session_first_activity_ms = float(when)
 
@@ -618,10 +765,19 @@ class PeriodicMassStatusReconciler:
             self._last_now_ms = max(self._last_now_ms, ts_ms)
         name = type(event).__name__
         cid = getattr(event, "client_order_id", None)
+        cid_text = _cid_text(cid)
+        if name == "OrderSubmitted" and cid_text:
+            self._note_entry_submitted(cid_text)
+            return
+        if cid_text and name in (
+            "OrderAccepted", "OrderUpdated", "OrderFilled", "OrderRejected",
+            "OrderDenied", "OrderCanceled", "OrderExpired",
+        ):
+            self._unanswered_entries.pop(cid_text, None)
+            self._unanswered_failures.pop(cid_text, None)
         if name in self._REFUSAL_EVENTS:
             # A refused request does not change an order or the position: it
             # neither invalidates a read nor extends the in-flight settle.
-            cid_text = _cid_text(cid)
             if cid_text:
                 self._order_activity_ms.pop(cid_text, None)
             return
@@ -633,6 +789,315 @@ class PeriodicMassStatusReconciler:
         self._note_activity(
             cid, ts_ms, material=self._event_changes_position(event),
         )
+
+    def _order_apply_lock(self, cid: str) -> asyncio.Lock:
+        lock = self._order_apply_locks.get(cid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._order_apply_locks[cid] = lock
+        return lock
+
+    def _note_entry_submitted(self, cid: str) -> None:
+        """Track an own entry sent and waiting for its venue answer."""
+        info: dict[str, Any] = {}
+        cache = getattr(self._strategy, "cache", None)
+        order = None
+        if cache is not None:
+            try:
+                order = cache.order(ClientOrderId(cid))
+            except Exception:
+                order = None
+        tags = {str(t) for t in (getattr(order, "tags", None) or ())}
+        pending = getattr(self._strategy, "_pending_native_entry", None)
+        pending_cid = None
+        if isinstance(pending, dict):
+            pending_cid = str(pending.get("client_order_id") or "")
+        if (
+            "RTB-LEG:entry" not in tags and pending_cid != cid
+            and not getattr(order, "is_reduce_only", False)
+        ):
+            return
+        info["submitted_ms"] = self._age_now_ms()
+        info["attempts"] = 0
+        self._unanswered_entries[cid] = info
+        self._unanswered_failures.pop(cid, None)
+
+    def _service_unanswered_entries(self, now_ms: float) -> None:
+        """Ask REST for every entry whose answer is overdue (1 to 2 s)."""
+        if not self._unanswered_entries:
+            return
+        age_now = self._age_now_ms()
+        for cid, info in list(self._unanswered_entries.items()):
+            if age_now - info["submitted_ms"] >= (
+                REDUCE_ONLY_PROOF_BOUND_MS - 1e-9
+            ):
+                self._note_doubtful(cid)
+            if cid in self._unanswered_inflight:
+                continue
+            backoff = self._unanswered_failures.get(cid)
+            if backoff is not None and age_now < float(backoff.get("next_ms", 0.0)):
+                continue
+            if age_now - info["submitted_ms"] < ENTRY_ANSWER_TIMEOUT_MS - 1e-9:
+                continue
+            self._unanswered_inflight.add(cid)
+            try:
+                task = self._loop.create_task(
+                    self._answer_unanswered_entry(cid, info, now_ms),
+                )
+            except Exception:
+                self._unanswered_inflight.discard(cid)
+                continue
+            self._unanswered_tasks.add(task)
+            task.add_done_callback(self._unanswered_tasks.discard)
+
+    def _note_doubtful(self, cid: str) -> None:
+        """Report one order without proof of life, never faster than its bound.
+
+        Whatever the caller: the order must be as old as the answer timeout, and
+        a further order of the same type waits a full timeout after the last one.
+        """
+        info = self._unanswered_entries.get(cid)
+        cache = getattr(self._strategy, "cache", None)
+        order = cache.order(ClientOrderId(cid)) if cache is not None else None
+        note = getattr(self._strategy, "_note_doubtful_order", None)
+        if info is None or order is None or cid in self._doubt_reported:
+            return
+        now = self._age_now_ms()
+        kind = order.order_type
+        last = self._doubt_reported_ms.get(kind)
+        if now - info["submitted_ms"] < ENTRY_ANSWER_TIMEOUT_MS - 1e-9 or (
+            last is not None and now - last < ENTRY_ANSWER_TIMEOUT_MS - 1e-9
+        ):
+            return
+        if order.is_reduce_only:
+            self._doubt_reported.add(cid)
+            self._doubt_reported_ms[kind] = now
+        if callable(note):
+            try:
+                note(cid)
+            except Exception as exc:
+                logger.warning(
+                    "[live] doubtful order %s not replaced: %s: %s",
+                    cid, type(exc).__name__, exc,
+                )
+
+    def _note_watcher_rest_status(self, cid: str, report: Any) -> None:
+        watcher = getattr(self._strategy, "_live_user_stream_watcher", None)
+        if watcher is None or report is None:
+            return
+        note = getattr(watcher, "note_rest_order_status", None)
+        if callable(note):
+            try:
+                note(cid, getattr(report, "order_status", None))
+            except Exception:
+                pass
+
+    async def _answer_unanswered_entry(
+        self, cid: str, info: dict[str, Any], now_ms: float,
+    ) -> None:
+        try:
+            async with self._lock:
+                async with self._order_apply_lock(cid):
+                    report, status = await self._single_order_report(
+                        cid, None, now_ms,
+                    )
+                    cache = getattr(self._strategy, "cache", None)
+                    order = None
+                    if cache is not None:
+                        try:
+                            order = cache.order(ClientOrderId(cid))
+                        except Exception:
+                            order = None
+                    if report is not None:
+                        self._note_watcher_rest_status(cid, report)
+                    if report is None:
+                        if status == "not_found":
+                            if order is not None:
+                                synthetic = self._synthetic_missing_report(
+                                    order, cid, now_ms,
+                                )
+                                if synthetic is not None:
+                                    await self._apply_order_report(
+                                        cid, order, synthetic, now_ms,
+                                    )
+                            self._unanswered_entries.pop(cid, None)
+                            self._unanswered_failures.pop(cid, None)
+                            return
+                        # Not proved alive: a reduce-only order is replaced.
+                        self._note_doubtful(cid)
+                        failures = self._unanswered_failures.get(cid, {})
+                        attempts = int(failures.get("attempts", 0) or 0) + 1
+                        delay_s = min(
+                            ENTRY_LOOKUP_RETRY_MAX_S,
+                            ENTRY_ANSWER_TIMEOUT_S * (2 ** min(attempts - 1, 4)),
+                        )
+                        state = getattr(self._client, "_rtb_lookup_state", {}).get("c:" + cid, {})
+                        deadline = getattr(self._client, "_rtb_submit_deadlines", {}).get(cid)
+                        if deadline is not None and state.get("last_error") == "submit window open":
+                            # Recheck at the actual cutoff if it is sooner than the
+                            # ordinary transient-failure backoff.
+                            delay_s = min(
+                                delay_s,
+                                max(0.1, (deadline - self._age_now_ms()) / 1000.0),
+                            )
+                        self._unanswered_failures[cid] = {
+                            "attempts": attempts,
+                            "next_ms": self._age_now_ms() + delay_s * 1000.0,
+                        }
+                        logger.warning(
+                            "[live] unanswered entry %s lookup failed (%s); "
+                            "retrying in %.1f s",
+                            cid, status, delay_s,
+                        )
+                        return
+                    ok = await self._apply_order_report(
+                        cid, order, report, now_ms,
+                    )
+                    if ok:
+                        self._unanswered_entries.pop(cid, None)
+                        self._unanswered_failures.pop(cid, None)
+                    else:
+                        failures = self._unanswered_failures.get(cid, {})
+                        attempts = int(failures.get("attempts", 0) or 0) + 1
+                        delay_s = min(
+                            ENTRY_LOOKUP_RETRY_MAX_S,
+                            ENTRY_ANSWER_TIMEOUT_S * (2 ** min(attempts - 1, 4)),
+                        )
+                        self._unanswered_failures[cid] = {
+                            "attempts": attempts,
+                            "next_ms": self._age_now_ms() + delay_s * 1000.0,
+                        }
+        except Exception as exc:
+            logger.warning(
+                "[live] unanswered entry %s lookup error: %s: %s",
+                cid, type(exc).__name__, exc,
+            )
+        finally:
+            self._unanswered_inflight.discard(cid)
+
+    async def _apply_order_report(
+        self, cid: str, cache_order: Any, report: Any, now_ms: float,
+    ) -> bool:
+        """Apply one authoritative REST report (open or terminal) to the engine."""
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return False
+        if cache_order is None:
+            try:
+                cache_order = cache.order(ClientOrderId(cid))
+            except Exception:
+                cache_order = None
+        if cache_order is None:
+            return False
+        if (cid in self._final_absence_cids
+                and str(report.venue_order_id).startswith("RTB-MISSING-")):
+            # Keep the actual venue-order id unbound until Binance supplies it.
+            from nautilus_trader.live.reconciliation import create_order_canceled_event
+            if not cache_order.is_closed:
+                cfg = getattr(self._strategy, "_pending_native_entry", None)
+                if isinstance(cfg, dict) and _cid_text(cfg.get("client_order_id")) == cid:
+                    position = (getattr(self._strategy, "_current_position", None)
+                                or getattr(self._strategy, "_shutdown_late_position", None))
+                    owner = self._provisional_owner()
+                    if position is not None and owner is not None:
+                        owner._remember_episode_stop(
+                            cid, position.current_sl, position.entry_price, position.direction,
+                        )
+                self._engine._handle_event_with_tracking(create_order_canceled_event(
+                    cache_order, int(now_ms * 1_000_000),
+                ))
+            return bool(cache_order.is_closed)
+        try:
+            current_filled = cache_order.filled_qty
+            report_filled = report.filled_qty
+        except Exception:
+            return False
+        if _quantity_float(current_filled) > _quantity_float(report_filled) + 1e-9:
+            return True
+        fills: list[Any] = []
+        if (
+            _quantity_float(report_filled) > _quantity_float(current_filled) + 1e-9
+        ):
+            fills, trade_status = await self._single_order_trades(
+                report, cache_order, now_ms,
+            )
+            if fills is None:
+                logger.debug(
+                    "[live] order report %s trades unavailable: %s", cid, trade_status,
+                )
+                return False
+        # A reduce-only order cannot fill more than the open position: a fill
+        # the cache has no position for was already booked by a position repair.
+        if fills and getattr(cache_order, "is_reduce_only", False):
+            net = self._cache_net()
+            sign = 1.0 if cache_order.side == OrderSide.SELL else -1.0
+            delta = _quantity_float(report_filled) - _quantity_float(current_filled)
+            if net is None or sign * net + 1e-9 < delta:
+                return False
+        venue_order_id = report.venue_order_id
+        if venue_order_id is not None:
+            try:
+                cache.add_venue_order_id(
+                    cache_order.client_order_id, venue_order_id, overwrite=True,
+                )
+            except Exception:
+                pass
+        intermediate = self._with_filled(report, current_filled)
+        try:
+            order_status = getattr(cache_order, "status", None)
+            if getattr(report, "is_open", False):
+                if order_status in (
+                    OrderStatus.INITIALIZED, OrderStatus.SUBMITTED,
+                    OrderStatus.ACCEPTED,
+                ):
+                    intermediate.order_status = OrderStatus.PARTIALLY_FILLED if (
+                        _quantity_float(current_filled) > 1e-12
+                    ) else OrderStatus.ACCEPTED
+            elif order_status in (
+                OrderStatus.INITIALIZED, OrderStatus.SUBMITTED, OrderStatus.ACCEPTED,
+            ):
+                intermediate.order_status = OrderStatus.ACCEPTED
+            else:
+                intermediate.order_status = OrderStatus.PARTIALLY_FILLED
+            self._engine.reconcile_execution_report(intermediate)
+        except Exception as exc:
+            logger.debug(
+                "[live] order report intermediate reconcile failed for %s: %s",
+                cid, exc,
+            )
+            return False
+        for fill in fills:
+            try:
+                fill.client_order_id = cache_order.client_order_id
+                comm = getattr(fill, "commission", None)
+                cur = getattr(getattr(comm, "currency", None), "code", None)
+                if comm is not None:
+                    self._record_repair_commission(
+                        cache_order.client_order_id,
+                        getattr(fill, "last_qty", None),
+                        getattr(fill, "last_px", None),
+                        comm, cur,
+                    )
+                self._engine.reconcile_execution_report(fill)
+            except Exception as exc:
+                logger.debug(
+                    "[live] order report fill reconcile failed for %s: %s", cid, exc,
+                )
+                return False
+        if not getattr(report, "is_open", False):
+            try:
+                cache_order = cache.order(ClientOrderId(cid))
+                if cache_order is None:
+                    return False
+                terminal = self._with_filled(report, cache_order.filled_qty)
+                self._engine.reconcile_execution_report(terminal)
+            except Exception as exc:
+                logger.debug(
+                    "[live] order report terminal reconcile failed for %s: %s",
+                    cid, exc,
+                )
+                return False
+        return True
 
     def _install_activity_hooks(self) -> None:
         if self._engine is not None:
@@ -690,19 +1155,75 @@ class PeriodicMassStatusReconciler:
     def interval_ms(self, exposed: bool) -> float:
         return self._exposure_interval_ms if exposed else self._interval_ms
 
+    def _has_unresolved_own_order(self) -> bool:
+        if self._unanswered_entries:
+            return True
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return False
+        for method in ("orders_open", "orders_inflight"):
+            getter = getattr(cache, method, None)
+            if not callable(getter):
+                continue
+            try:
+                orders = getter(instrument_id=self._instrument_id) or []
+            except Exception:
+                try:
+                    orders = getter() or []
+                except Exception:
+                    continue
+            for order in orders:
+                if order is None:
+                    continue
+                if str(getattr(order, "strategy_id", "")) == "EXTERNAL":
+                    continue
+                return True
+        return False
+
     def poll(self, now_ms: float, *, exposed: bool = False) -> None:
         """Schedule a read when the exchange clock reaches the next cadence."""
         try:
             now = float(now_ms)
         except (TypeError, ValueError):
             return
-        if not math.isfinite(now) or now <= 0.0 or self._in_flight:
+        if not math.isfinite(now) or now <= 0.0:
             return
         self._last_now_ms = max(self._last_now_ms, now)
         if self._session_first_activity_ms is None:
             self._session_first_activity_ms = now
+        self._service_unanswered_entries(now)
+        if (
+            self._prior_unresolved and not self._prior_inflight
+            and self._age_now_ms() >= self._prior_next_ms
+        ):
+            self._prior_inflight = True
+            task = self._loop.create_task(self._ask_prior_unresolved(now))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        if self._in_flight:
+            return
+        watcher = getattr(self._strategy, "_live_user_stream_watcher", None)
+        stream_down = False
+        if watcher is not None:
+            try:
+                stream_down = not watcher.is_alive()
+            except Exception:
+                stream_down = False
+        down_fast = stream_down and (
+            exposed or self._has_unresolved_own_order()
+        )
         fast_due = self._fast_confirmation_due
         requested = self._read_requested
+        # bar_close lanes keep their behaviour while the stream is alive: they
+        # read only when it is down or after it was reopened.
+        intrabar = getattr(
+            type(self._strategy), "_live_intrabar_protection_active", None,
+        )
+        if (
+            intrabar is not None and not intrabar(self._strategy)
+            and not (stream_down or requested or fast_due or self._final_absence_cids)
+        ):
+            return
         if fast_due:
             pass  # one immediate confirmation for the accepted reconnect
         elif requested:
@@ -721,10 +1242,18 @@ class PeriodicMassStatusReconciler:
             if exposed:
                 # A read scheduled while flat never delays an exposed session.
                 due = min(due, self._last_attempt_ms + self._exposure_interval_ms)
+            if down_fast:
+                due = min(
+                    due,
+                    self._last_attempt_ms + USER_STREAM_DOWN_READ_INTERVAL_MS,
+                )
             if now < due - 1e-9:
                 return
         elif now - self._last_attempt_ms < self.interval_ms(exposed) - 1e-9:
-            return
+            if not down_fast:
+                return
+            if now - self._last_attempt_ms < USER_STREAM_DOWN_READ_INTERVAL_MS - 1e-9:
+                return
         if self._lock.locked():
             # The adapter's own reconnect reconciliation is running.
             self._last_attempt_ms = now
@@ -955,12 +1484,97 @@ class PeriodicMassStatusReconciler:
             and isinstance(open_algo, list)
         ):
             return {"discarded": True, "reason": "incomplete"}
+        self._note_rest_open_orders(open_orders, open_algo, positions)
         return {
             "discarded": False,
             "positions": positions,
             "open_orders": open_orders,
             "open_algo": open_algo,
         }
+
+    def _cancel_shown_after_absence(
+        self, open_orders: Any, open_algo: Any, positions: Any = None,
+    ) -> None:
+        """An order declared absent that a read shows open is cancelled."""
+        for rows, key, method, param in (
+            (open_orders, "clientOrderId", "cancel_order", "orig_client_order_id"),
+            (open_algo, "clientAlgoId", "cancel_algo_order", "client_algo_id"),
+        ):
+            for row in list(rows or []):
+                cid = str(getattr(row, key, "") or "")
+                if cid not in self._final_absence_cids:
+                    continue
+                if method == "cancel_algo_order" and not self._other_stops_cover(
+                    cid, open_algo, positions,
+                ):
+                    continue  # it is what protects the position: keep it
+                kwargs = {param: cid}
+                if method == "cancel_order":
+                    kwargs["symbol"] = self._instrument_id.symbol.value
+                logger.warning(
+                    "[live] order %s declared absent is open at the venue; "
+                    "cancelling it", cid,
+                )
+                task = self._loop.create_task(
+                    getattr(_futures_account(self._client), method)(**kwargs),
+                )
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+
+    def _other_stops_cover(self, cid: str, open_algo: Any, positions: Any) -> bool:
+        """Same rule as every stop cancel, on what this read shows."""
+        net = self._net_from_position_rows(positions)
+        owner = self._provisional_owner()
+        hand = getattr(owner, "_foreign_position_untouched", None)
+        if abs(net) <= 1e-9 or (callable(hand) and hand()):
+            return True  # flat, or a hand position: not ours to protect
+        side = "SELL" if net > 0 else "BUY"
+        cover = 0.0
+        for row in open_algo or []:
+            other = str(getattr(row, "clientAlgoId", "") or "")
+            if other == cid or other in self._final_absence_cids:
+                continue
+            kind, status, row_side = (
+                str(getattr(value, "value", value)).upper() for value in (
+                    getattr(row, name, "")
+                    for name in ("orderType", "algoStatus", "side")
+                )
+            )
+            if (kind, status, row_side) != ("STOP_MARKET", "NEW", side):
+                continue
+            if getattr(row, "closePosition", False):
+                return True
+            if getattr(row, "reduceOnly", False):
+                cover += float(getattr(row, "quantity", 0.0) or 0.0)
+        return cover + 1e-9 >= abs(net)
+
+    def _note_rest_open_orders(
+        self, open_orders: Any, open_algo: Any, positions: Any = None,
+    ) -> None:
+        self._cancel_shown_after_absence(open_orders, open_algo, positions)
+        watcher = getattr(self._strategy, "_live_user_stream_watcher", None)
+        if watcher is None:
+            return
+        session = set(self._session_orders() or {})
+        if not session:
+            return
+        note = getattr(watcher, "note_rest_order_status", None)
+        if not callable(note):
+            return
+        for report in list(open_orders or []):
+            cid = str(getattr(report, "clientOrderId", "") or "")
+            if cid and cid in session:
+                try:
+                    note(cid, "open_order")
+                except Exception:
+                    pass
+        for report in list(open_algo or []):
+            cid = str(getattr(report, "clientAlgoId", "") or "")
+            if cid and cid in session:
+                try:
+                    note(cid, "open_algo")
+                except Exception:
+                    pass
 
     @staticmethod
     def _net_from_position_rows(rows: Any) -> float:
@@ -995,6 +1609,7 @@ class PeriodicMassStatusReconciler:
         self, in_flight: set[str], session_orders: dict[str, Any],
         raw_diff: float, now_ms: float,
     ) -> bool:
+        # ``now_ms`` is on the age clock, like the recorded order activity.
         """Only an in-flight order whose possible fills match the difference.
 
         An order explains a venue-cache position difference only when its
@@ -1063,7 +1678,7 @@ class PeriodicMassStatusReconciler:
                 in_flight.add(cid)
                 continue
             last = self._order_activity_ms.get(cid)
-            if last is not None and now_ms - last < self._in_flight_ms:
+            if last is not None and self._age_now_ms() - last < self._in_flight_ms:
                 if not (cutoff is not None and last < cutoff):
                     in_flight.add(cid)
                     continue
@@ -1094,7 +1709,7 @@ class PeriodicMassStatusReconciler:
             raw_pos_diff = raw_diff
             if abs(raw_diff) > 1e-9:
                 if self._in_flight_explains_position(
-                    unsettled, session_orders, raw_diff, now_ms,
+                    unsettled, session_orders, raw_diff, self._age_now_ms(),
                 ):
                     pos_diff = 0.0  # explained by an order in flight
                 else:
@@ -1302,11 +1917,17 @@ class PeriodicMassStatusReconciler:
     ) -> Optional[OrderStatusReport]:
         try:
             status = getattr(cache_order, "status", None)
-            terminal = (
-                OrderStatus.REJECTED
-                if status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED)
-                else OrderStatus.CANCELED
-            )
+            # A proven absence is not a venue rejection. CANCELED allows a
+            # later proven fill to enter the Nautilus FSM; REJECTED cannot.
+            if cid in getattr(self._client, "_rtb_submit_deadlines", {}):
+                self._final_absence_cids.add(cid)
+                terminal = OrderStatus.CANCELED
+            else:
+                terminal = (
+                    OrderStatus.REJECTED
+                    if status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED)
+                    else OrderStatus.CANCELED
+                )
             quantity = cache_order.quantity
             filled = cache_order.filled_qty
             ts_ns = int(now_ms * 1_000_000)
@@ -1336,7 +1957,7 @@ class PeriodicMassStatusReconciler:
                 trigger_price=trigger_price if has_trigger else None,
                 trigger_type=(
                     getattr(cache_order, "trigger_type", None)
-                    if has_trigger else None
+                    if has_trigger else TriggerType.NO_TRIGGER
                 ),
                 reduce_only=bool(getattr(cache_order, "is_reduce_only", False)),
             )
@@ -1353,9 +1974,19 @@ class PeriodicMassStatusReconciler:
     async def _resolve_missing_order(
         self, cid: str, order: Any, now_ms: float,
     ) -> bool:
+        async with self._order_apply_lock(cid):
+            return await self._resolve_missing_order_unlocked(cid, order, now_ms)
+
+    async def _resolve_missing_order_unlocked(
+        self, cid: str, order: Any, now_ms: float,
+    ) -> bool:
         report, status = await self._single_order_report(cid, order, now_ms)
+        if report is not None:
+            self._note_watcher_rest_status(cid, report)
         if report is None and status == "not_found":
             report = self._synthetic_missing_report(order, cid, now_ms)
+            if report is not None and cid in self._final_absence_cids:
+                return await self._apply_order_report(cid, order, report, now_ms)
         if report is None:
             logger.debug(
                 "[live] periodic mass status could not resolve %s: %s", cid, status,
@@ -1624,7 +2255,7 @@ class PeriodicMassStatusReconciler:
         if cache_net is None or abs(cache_net) > 1e-9:
             return None
         vid_to_cid = maps.get("vid_to_cid") or {}
-        session_cids = {str(v) for v in vid_to_cid.values() if v}
+        session_cids = {str(v) for v in vid_to_cid.values() if v} | self._final_absence_cids
         want_buy = pos_diff > 0
         left = abs(float(pos_diff))
         selected: list[tuple[Any, float]] = []
@@ -1703,6 +2334,8 @@ class PeriodicMassStatusReconciler:
                             )
                     except Exception:
                         pass
+                    if cid in self._final_absence_cids:
+                        self._late_absence_venue_to_cid[oid] = cid
                     self._own_trade_identity_cid = cid
                     return None
                 foreign_by_oid[oid] = cid
@@ -2136,6 +2769,7 @@ class PeriodicMassStatusReconciler:
                     synthetic_repair_net += qty
                 elif side_name == "SELL":
                     synthetic_repair_net -= qty
+        vid_to_cid.update(self._late_absence_venue_to_cid)
         return {
             "filled_by_cid": filled_by_cid,
             "vid_to_cid": vid_to_cid,
@@ -2537,7 +3171,7 @@ class PeriodicMassStatusReconciler:
         if last is None:
             return True
         try:
-            age = float(now_ms) - float(last)
+            age = self._age_now_ms() - float(last)
         except (TypeError, ValueError):
             return True
         return age >= 2_000.0
@@ -2580,6 +3214,140 @@ class PeriodicMassStatusReconciler:
         owner = self._provisional_owner()
         state = getattr(owner, "_prov_state", None)
         return state if isinstance(state, dict) else None
+
+    def _flat_answer_may_strip(self, snapshot: dict[str, Any]) -> bool:
+        """With a stop resting and an own entry in doubt, one flat read is not
+        enough: a second one, sent FLAT_CONFIRM_GAP_MS after it with no local
+        activity between, is.  Two stale answers can be a few ms apart."""
+        doubt = self._ownership_identity_unconfirmed or any(
+            not getattr(order, "is_reduce_only", False)
+            for cid, order in self._session_orders().items()
+            if cid in self._unanswered_entries
+        )
+        if not doubt or not self._snapshot_has_protective_order(snapshot):
+            return True
+        now = self._age_now_ms()
+        first = self._doubt_flat
+        if first is None or first[0] != self._activity_seq:
+            self._doubt_flat = (self._activity_seq, now)
+            return False
+        return now - first[1] >= FLAT_CONFIRM_GAP_MS - 1e-9
+
+    def _note_owner_venue_net(self, now_ms: float, venue_net: float) -> None:
+        owner = self._provisional_owner()
+        note = getattr(owner, "note_venue_net", None)
+        if not callable(note):
+            return
+        try:
+            note(float(venue_net), now_ms)
+        except Exception as exc:
+            logger.debug("[live] note_venue_net failed: %s", exc)
+
+    @staticmethod
+    def _snapshot_has_protective_order(snapshot: dict[str, Any]) -> bool:
+        if snapshot.get("open_algo"):
+            return True
+        for report in snapshot.get("open_orders") or []:
+            if bool(getattr(report, "reduceOnly", False)):
+                return True
+        return False
+
+    def _cache_has_booked_fills(self) -> bool:
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return False
+        try:
+            orders = cache.orders(instrument_id=self._instrument_id) or []
+        except Exception:
+            return False
+        for order in orders:
+            if order is None:
+                continue
+            if _quantity_float(getattr(order, "filled_qty", 0.0)) > 1e-12:
+                return True
+        return False
+
+    def _booked_net_since(self, anchor: dict[str, Any]) -> Optional[float]:
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return None
+        try:
+            orders = cache.orders(instrument_id=self._instrument_id) or []
+        except Exception:
+            return None
+        anchor_filled = anchor.get("filled") or {}
+        total = 0.0
+        for order in orders:
+            if order is None:
+                continue
+            cid = _cid_text(getattr(order, "client_order_id", None))
+            if not cid:
+                continue
+            side = getattr(order, "side", None)
+            side_name = str(getattr(side, "name", side) or "").upper()
+            sign = 1.0 if side_name == "BUY" else (-1.0 if side_name == "SELL" else 0.0)
+            if sign == 0.0:
+                continue
+            current = _quantity_float(getattr(order, "filled_qty", 0.0))
+            base = _quantity_float(anchor_filled.get(cid, 0.0))
+            if current > base + 1e-12:
+                total += sign * (current - base)
+        return round(total, 9)
+
+    async def _position_answer_evidence(
+        self, now_ms: float, context: dict[str, Any], venue_answer: float,
+    ) -> tuple[Optional[bool], Optional[float]]:
+        """Whether the venue trades corroborate one position answer.
+
+        Returns (True, venue_answer) when an anchor proves the answer,
+        (False, expected_net) when the trades contradict it and derive the
+        expected venue net, or (None, None) when the trades cannot be checked.
+        """
+        cache_net = context.get("cache_net")
+        if cache_net is None:
+            return None, None
+        cash = float(cache_net)
+        anchor = self._anchor
+        if isinstance(anchor, dict):
+            booked_delta = self._booked_net_since(anchor)
+            if booked_delta is not None:
+                try:
+                    anchor_net = float(anchor.get("net", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    anchor_net = cash
+                if abs((anchor_net + booked_delta) - cash) > 1e-9:
+                    return None, None
+        seq = self._activity_seq
+        prev_suppress = self._suppress_trade_recording
+        self._suppress_trade_recording = True
+        try:
+            trades = await self._fetch_proof_trades(now_ms)
+        finally:
+            self._suppress_trade_recording = prev_suppress
+        if not trades or self._activity_seq != seq:
+            return None, None
+        latest = self._cache_net()
+        if latest is None or abs(latest - cash) > 1e-9:
+            return None, None
+        maps = self._order_maps()
+        if maps is None:
+            return None, None
+        remaining = round(float(venue_answer) - cash, 9)
+        if self._prove_unknown_trades(
+            remaining, trades, maps["filled_by_cid"], maps["vid_to_cid"],
+            maps.get("synthetic_repair_net", 0.0),
+        ):
+            return True, float(venue_answer)
+        anchors = self._proof_anchors()
+        expected = None
+        for proof_anchor in anchors:
+            unbooked = self._unbooked_from_trades(
+                proof_anchor, trades, maps["filled_by_cid"],
+                maps["vid_to_cid"], maps.get("synthetic_repair_net", 0.0),
+            )
+            expected = round(cash + unbooked, 9)
+            break
+        return False, expected
 
     def _prov_sync_venue(
         self, now_ms: float, venue_net: float, *,
@@ -2714,6 +3482,7 @@ class PeriodicMassStatusReconciler:
 
     async def _handle_ambiguity_no_difference(
         self, now_ms: float, snapshot: dict[str, Any], context: dict[str, Any],
+        *, flat_answer_ok: bool = True,
     ) -> str:
         """Resolve or keep an ambiguous episode when venue and cache agree."""
         if self._identity_confirmed_by_own_fill():
@@ -2723,6 +3492,9 @@ class PeriodicMassStatusReconciler:
         venue_net = float(context.get("venue_net") or 0.0)
         cache_net = float(context.get("cache_net") or 0.0)
         if abs(venue_net) <= 1e-9:
+            if not flat_answer_ok:
+                self._note_identity_wait(now_ms)
+                return "waiting"
             self._prov_sync_venue(now_ms, 0.0)
             if self._ambiguous_entry_resolved_without_fills() or (
                 self._all_own_orders_resolved()
@@ -2861,6 +3633,32 @@ class PeriodicMassStatusReconciler:
                         entry_cid=candidate_cid,
                     )
                     return False
+        if abs(remaining) > 1e-9 and ok:
+            # A prior final absence can be overturned only by an exact own
+            # order report and its actual trades, never by position size alone.
+            for cid in sorted(self._final_absence_cids, reverse=True)[:MAX_MISSING_ORDERS_PER_REPAIR]:
+                order = self._strategy.cache.order(ClientOrderId(cid))
+                if order is None or order.is_reduce_only or _quantity_float(order.filled_qty) > 0:
+                    continue
+                if (order.side == OrderSide.BUY) != (remaining > 0):
+                    continue
+                seq_before = self._activity_seq
+                report, _ = await self._single_order_report(cid, order, now_ms)
+                if self._activity_seq != seq_before:
+                    return False
+                if (report is None or _quantity_float(report.filled_qty) <= 0
+                        or report.venue_order_id is None):
+                    continue
+                if (await self._apply_order_report(cid, order, report, now_ms)
+                        and _quantity_float(order.filled_qty) >= _quantity_float(report.filled_qty)):
+                    self._late_absence_venue_to_cid[str(report.venue_order_id)] = cid
+                    self._final_absence_cids.discard(cid)
+                    cache_net = self._cache_net()
+                    if cache_net is None:
+                        return False
+                    remaining = round(difference["venue_net"] - cache_net, 9)
+                    if abs(remaining) <= 1e-9:
+                        break
         if abs(remaining) > 1e-9 and ok:
             seq_before = self._activity_seq
             fetch_suppressed = bool(
@@ -3107,6 +3905,14 @@ class PeriodicMassStatusReconciler:
             return "mass_status_order_identity_unproved"
         if self._unproved_in_a_row > 0:
             return "mass_status_unproved"
+        if any(not r["reduce_only"] for r in self._prior_unresolved.values()):
+            return "entry_outcome_unresolved"
+        orders = self._session_orders()
+        if any(
+            cid in orders and not getattr(orders[cid], "is_reduce_only", False)
+            for cid in self._unanswered_failures
+        ):
+            return "entry_outcome_unresolved"
         return None
 
     # ── one pass ──────────────────────────────────────────────────────────
@@ -3117,6 +3923,7 @@ class PeriodicMassStatusReconciler:
         retry_soon = False
         retry_fast = False
         retry_floor_ms: Optional[float] = None
+        retry_override_ms: Optional[float] = None
         read_started = False
         try:
             if self._lock.locked():
@@ -3146,6 +3953,104 @@ class PeriodicMassStatusReconciler:
                 self._counted_reads += 1
                 self._last_read_ts_ms = now_ms
                 context = self._compare_snapshot(snapshot, now_ms)
+                flat_answer_ok = True
+                positions = snapshot.get("positions") or []
+                if any(
+                    getattr(row, "positionAmt", None) is not None
+                    for row in positions
+                ):
+                    venue_net = float(context.get("venue_net") or 0.0)
+                    cache_net = context.get("cache_net")
+                    differs = (
+                        cache_net is not None
+                        and abs(venue_net - float(cache_net)) > 1e-9
+                    )
+                    live_own_entry = any(
+                        not bool(getattr(report, "reduceOnly", False))
+                        for report in snapshot.get("open_orders") or []
+                    )
+                    flat_confirmed = (
+                        self._flat_answer_seq is not None
+                        and self._flat_answer_seq == self._activity_seq
+                    )
+                    trust_flat_direct = (
+                        abs(venue_net) <= 1e-9
+                        and cache_net is not None
+                        and abs(float(cache_net)) <= 1e-9
+                        and not live_own_entry
+                        and (
+                            flat_confirmed
+                            or not self._cache_has_booked_fills()
+                        )
+                    )
+                    flat_missing = (
+                        abs(venue_net) <= 1e-9
+                        and bool(context.get("missing"))
+                    )
+                    needs_evidence = (
+                        not trust_flat_direct
+                        and not flat_missing
+                        and (
+                            abs(venue_net) <= 1e-9
+                            or differs
+                            or self._ownership_identity_unconfirmed
+                        )
+                    )
+                    corroborated: Optional[bool] = (
+                        True if trust_flat_direct else None
+                    )
+                    if needs_evidence:
+                        corroborated, expected_net = await self._position_answer_evidence(
+                            now_ms, context, venue_net,
+                        )
+                        if corroborated is False:
+                            if expected_net is not None:
+                                venue_net = float(expected_net)
+                                snapshot["positions"] = [
+                                    SimpleNamespace(
+                                        positionAmt="%.3f" % venue_net,
+                                    ),
+                                ]
+                                context = self._compare_snapshot(snapshot, now_ms)
+                                cache_net = context.get("cache_net")
+                                corroborated = True
+                            else:
+                                self._discarded_reads += 1
+                                self._discarded_reasons["stale_position"] += 1
+                                self._last_discarded_reason = "stale_position"
+                                result = "stale"
+                                retry_soon = True
+                                last_fast = getattr(self, "_stale_fast_retry_ms", None)
+                                fast = last_fast is None or now_ms - last_fast > 1000.0
+                                if fast:
+                                    self._stale_fast_retry_ms = now_ms
+                                retry_override_ms = now_ms + (50.0 if fast else 1000.0)
+                                logger.debug(
+                                    "[live] periodic mass status read discarded (stale_position)"
+                                )
+                                return
+                    if abs(venue_net) > 1e-9:
+                        self._doubt_flat = None
+                        flat_answer_ok = True
+                        self._note_owner_venue_net(now_ms, venue_net)
+                    elif not self._flat_answer_may_strip(snapshot):
+                        result = "stale"
+                        retry_soon = True
+                        retry_override_ms = now_ms + FLAT_CONFIRM_GAP_MS
+                        return
+                    else:
+                        flat_answer_ok = corroborated is True
+                        if flat_answer_ok:
+                            self._flat_answer_seq = self._activity_seq
+                            owner = self._provisional_owner()
+                            already_flat = bool(
+                                getattr(owner, "_venue_flat_confirmed", False)
+                            )
+                            if (
+                                not already_flat
+                                or self._snapshot_has_protective_order(snapshot)
+                            ):
+                                self._note_owner_venue_net(now_ms, 0.0)
                 if context["anchor_eligible"]:
                     self._capture_anchor(now_ms, snapshot)
                 if not context["difference"]:
@@ -3214,6 +4119,7 @@ class PeriodicMassStatusReconciler:
                     if self._ownership_identity_unconfirmed:
                         outcome = await self._handle_ambiguity_no_difference(
                             now_ms, snapshot, context,
+                            flat_answer_ok=flat_answer_ok,
                         )
                         if outcome == "waiting":
                             self._pending_difference = None
@@ -3303,6 +4209,10 @@ class PeriodicMassStatusReconciler:
                             self._unproved_in_a_row = 0
                             self._repaired_count += 1
                             self._last_repaired_ts_ms = now_ms
+                            if abs(float(context.get("venue_net") or 0.0)) <= 1e-9:
+                                repaired_net = self._cache_net()
+                                if repaired_net is not None and abs(repaired_net) <= 1e-9:
+                                    self._flat_answer_seq = self._activity_seq
                             result = "repaired"
                             logger.warning(
                                 "[live] periodic mass status repaired execution state: "
@@ -3353,6 +4263,8 @@ class PeriodicMassStatusReconciler:
                 )
                 if retry_floor_ms is not None:
                     next_due = max(next_due, retry_floor_ms)
+                if retry_override_ms is not None:
+                    next_due = retry_override_ms
                 self._next_due_ms = next_due
 
     # ── repair detection signature ────────────────────────────────────────
@@ -3445,6 +4357,10 @@ class PeriodicMassStatusReconciler:
             ),
             "repair_interval_s": REPAIR_RETRY_INTERVAL_S,
             "max_missing_orders_per_repair": MAX_MISSING_ORDERS_PER_REPAIR,
+            "entry_answer_timeout_s": ENTRY_ANSWER_TIMEOUT_S,
+            "unanswered_entries": sorted(self._unanswered_entries),
+            "stream_down_read_interval_s": USER_STREAM_DOWN_READ_INTERVAL_S,
+            "stream_down_read_weight_per_min": USER_STREAM_DOWN_READ_WEIGHT_PER_MIN,
         }
 
     def close(self) -> None:
@@ -3484,10 +4400,20 @@ def _install_lookup_authority_guard(engine: Any, client: Any):
             except Exception:
                 pass
 
+    def _defer_tracked_absence(order: Any) -> bool:
+        cid = getattr(order, "client_order_id", None)
+        note = getattr(client, "rtb_answer_unknown_submit", None)
+        if _cid_text(cid) in getattr(client, "_rtb_submit_deadlines", {}) and callable(note):
+            # Keep Nautilus' stock maintenance from generating an irreversible
+            # REJECTED immediately after the authoritative absence proof.
+            note(cid)
+            return True
+        return False
+
     original_inflight = getattr(engine, "_resolve_inflight_order", None)
     if callable(original_inflight):
         def guarded_inflight(order: Any):
-            if _authority(order) == "absent":
+            if _authority(order) == "absent" and not _defer_tracked_absence(order):
                 return original_inflight(order)
             _reset_retries(engine, order)
             return None
@@ -3499,7 +4425,7 @@ def _install_lookup_authority_guard(engine: Any, client: Any):
     original_missing = getattr(engine, "_resolve_order_not_found_at_venue", None)
     if callable(original_missing):
         async def guarded_missing(order: Any):
-            if _authority(order) == "absent":
+            if _authority(order) == "absent" and not _defer_tracked_absence(order):
                 return await original_missing(order)
             _reset_retries(engine, order)
             return None

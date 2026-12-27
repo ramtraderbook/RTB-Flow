@@ -397,6 +397,14 @@ depth stale?
 
 ---
 
+### Órdenes de resultado desconocido (live, S24–S26)
+
+- Entrada: nunca se reenvía; su ausencia es final solo después de la ventana de `recvWindow`.
+- Relojes: la edad de una orden, la ventana de envío y las pausas de reintento se leen de un solo reloj, el monotónico del sistema (`age_ms`): un salto del reloj de pared o del exchange no las mueve. Las cadencias de lectura usan el reloj de exchange de la sesión, que ya no avanza con pasos inventados (dos lecturas en el mismo milisegundo suman 0). Un sustituto de una orden dudosa espera siempre el plazo completo (1,5 s) del anterior.
+- Stop/cierre `reduce-only`: sin prueba de vida deja de contar como cobertura (`IntrabarProtection.note_doubtful`; en `bar_close`, `_note_doubtful_order`).
+- Apagado: el stop de una entrada tardía cubre solo lo que las órdenes propias prueban haber llenado (`_own_position_qty`); una respuesta plana con dudas pendientes necesita una segunda lectura para quitar un stop (`_flat_answer_may_strip`); el apagado no termina limpio con órdenes propias sin probar (`_shutdown_own_orders_left`).
+- Cancelar un stop: un cierre en vuelo no es cobertura (puede no llegar nunca) y el cancel retenido por eso sale en cuanto la posición se sabe plana, sin esperar el turno de reintento; en la lectura REST solo cuenta un `STOP_MARKET` aceptado (`NEW`), del lado que cierra y `reduceOnly` o `closePosition`. Con una identidad sin resolver y exposición propia conocida, el apagado no se da por completo.
+
 ## ContextEvaluator y MarketModeClassifier
 
 **Archivos:** `backend/signals/context_evaluator.py`, `backend/signals/market_mode.py`
@@ -773,6 +781,11 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   and corrected to the booked cash flow including commissions, and any
   difference is logged CRITICAL; equity is adjusted by the same delta so the
   daily-loss gate sees the venue result.
+- **Rounding is not a difference (T33).** The ledger value is always booked,
+  however small the change. Only the log level depends on size: up to
+  `venue trades x (1e-8 + float ulp)` (Nautilus `Money` rounds every fill to
+  1e-8) it is an INFO `rounding absorbed` line; above that it stays CRITICAL.
+  The same rule covers the row PnL and the equity correction.
 - **Shutdown (S6/S20).** After `node.stop()` the strategy callbacks are
   stopped, so the launcher waits a bounded time (`RTB_SHUTDOWN_CLOSE_WAIT_S`,
   default 5 s) for the cached fills of the `on_stop` close, books them into the
@@ -1142,3 +1155,19 @@ state persists capital, position, pending exit and the incomplete reason;
 `compare_paper_replay.py` reads direction, exit reason, `pnl_net`, fees and
 `is_partial`; the daily trade count and cooldown come from `_daily_count` and
 `_last_signal_time`, never from the projected rows.
+
+## Vigilancia del user stream (T31/S25) y apagado (S26)
+
+`backend_nautilus/live/user_stream.py` (`UserStreamWatcher`) vigila el cliente real de la librería en toda sesión con venue real (intrabar y `bar_close`, testnet y mainnet; mainnet sigue cerrado). NautilusTrader 1.231 deja de intentar tras una reapertura fallida.
+
+- Estados: `alive`, `reopening`, `down` (con la hora). Reapertura: primer intento inmediato, luego 0,5 s, 1 s, 2 s… hasta 30 s con jitter; un stream que se mantuvo arriba menos de 30 s no reinicia la espera. Usa el `_recovery_lock` del adapter, nunca hay dos streams. Cada reapertura pide una lectura de detección.
+- Sordo: una orden propia que REST conoce y el stream no informa en 2 s; cada orden lo prueba una sola vez.
+- Sin stream vivo: no hay entradas nuevas (`user_stream_down`); con posición u orden sin resultado el venue se lee cada 1,5 s (peso 11 por lectura, 440/min de 2.400). Cada reapertura cuesta un `listenKey` (peso 1).
+- Toda entrada sin respuesta en 1,5 s se consulta por REST (con el stream caído, toda orden propia). Una entrada llenada con todos sus reportes perdidos recibe su stop a 1,5 s más dos idas y vueltas REST.
+- `bar_close`: mismo cliente y mismas órdenes de la factory stock. El reconciliador solo lee con el stream caído o al reabrirse; las consultas de estado de una orden ya no publican `OrderRejected` tras fallas transitorias, y los timestamps firmados siguen el reloj del exchange medido (ambos carriles).
+- Apagado (intrabar): `on_stop` consulta cada orden propia sin resultado, cancela la que el venue informa viva, protege y luego cierra lo que llenó, con cota de 9 s. El cierre de un llenado tardío sale en cuanto el venue acepta su stop, o de inmediato si lo rechaza; si la respuesta del stop se pierde, a los 1,5 s. `protective stop kept` solo se dice si la lectura del venue lo muestra.
+- Apagado (`bar_close` con órdenes): solo si hay una entrada sin respuesta se consulta por REST, se cancela si vive y se cierra lo que llenó. Con native brackets primero va su stop; sin ellos ese carril no coloca ningún stop y el mensaje lo dice. Un apagado normal envía las mismas órdenes que antes.
+- Envío de una entrada respondido con `-1007` (resultado desconocido): no se publica `OrderRejected`; la orden queda `SUBMITTED` y se consulta por REST a los 1,5 s (llenada, viva o inexistente).
+- Streams de mercado (`MarketStreamResubscriber`, paper, testnet y mainnet): si tras reconectar falla el `SUBSCRIBE`, o no llegan datos en 5 s, se repite hasta que cada stream envía (espera creciente hasta 30 s). Mientras tanto no hay entradas (`market_stream_resubscribing`), con un CRITICAL y una línea al volver; el snapshot lleva `market_stream`. La medición de `data_delay` (S21) no ve un stream mudo: solo mide eventos que llegan.
+
+Queda sin tocar: la tarea periódica de instrumentos del cliente de datos muere ante un error que no sea `BinanceError`; desde entonces no se recargan las definiciones del instrumento (tick, lote, nocional mínimo) hasta reiniciar.
