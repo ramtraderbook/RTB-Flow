@@ -42,6 +42,8 @@ class AccountConfig:
     drawdown_warn_pct: float
     drawdown_pause_pct: float
     drawdown_end_pct: float
+    # A target worth less than the exchange minimum is taken up to it.
+    minimum_order_floor: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +54,7 @@ class AccountConfig:
             "drawdown_warn_pct": self.drawdown_warn_pct,
             "drawdown_pause_pct": self.drawdown_pause_pct,
             "drawdown_end_pct": self.drawdown_end_pct,
+            "minimum_order_floor": self.minimum_order_floor,
         }
 
 
@@ -69,12 +72,13 @@ DEFAULT_ACCOUNTS: dict[str, AccountConfig] = {
     "B": AccountConfig(
         account_id="B",
         display_name="B",
-        initial_capital=250.0,
-        leverage=3,
-        day_loss_pause_pct=24.0,
-        drawdown_warn_pct=30.0,
-        drawdown_pause_pct=45.0,
-        drawdown_end_pct=60.0,
+        initial_capital=500.0,
+        leverage=2,
+        day_loss_pause_pct=16.0,
+        drawdown_warn_pct=20.0,
+        drawdown_pause_pct=30.0,
+        drawdown_end_pct=40.0,
+        minimum_order_floor=True,
     ),
 }
 
@@ -207,6 +211,7 @@ def _accounts_from_dicts(raw: dict[str, Any]) -> dict[str, AccountConfig]:
             drawdown_warn_pct=float(data.get("drawdown_warn_pct", base.drawdown_warn_pct)),
             drawdown_pause_pct=float(data.get("drawdown_pause_pct", base.drawdown_pause_pct)),
             drawdown_end_pct=float(data.get("drawdown_end_pct", base.drawdown_end_pct)),
+            minimum_order_floor=bool(data.get("minimum_order_floor", base.minimum_order_floor)),
         )
     return out
 

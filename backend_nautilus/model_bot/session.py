@@ -1018,6 +1018,37 @@ class PaperSession:
             state["pending_decision"] = None
             self._begin_cancel_open_order(reason, now_ms, merge=False)
 
+    def _floor_notional(self) -> float:
+        return self.config.min_notional_usdt if self.account.minimum_order_floor else 0.0
+
+    def _size(self, target: float, equity: float, price: float, floor: float | None = None) -> float:
+        return target_signed_quantity(
+            target, self.account.leverage, equity, price, self.config.size_increment,
+            self._floor_notional() if floor is None else floor)
+
+    def _note_floor(self, decision_ts_ms: int | None, target: float, equity: float,
+                    desired: float, price: float, now_ms: int) -> bool:
+        """Did the minimum set this size? Recorded and counted once per model target."""
+        if not self.account.minimum_order_floor:
+            return False
+        state = self.state
+        model = self._size(target, equity, price, floor=0.0)
+        mark = state["minimum_floor"]
+        if abs(desired - model) <= SIZE_EPS:
+            mark["target"] = None
+            return False
+        if mark["target"] != target:
+            mark["target"] = target
+            mark["last"] = {"ts_ms": int(now_ms), "decision_ts_ms": decision_ts_ms,
+                            "target_exposure": target, "quantity": abs(desired), "price": price}
+            state["counters"]["minimum_floor_used"] += 1
+            self._log("orders", {
+                "event": "minimum_floor", "decision_ts_ms": decision_ts_ms,
+                "target_exposure": target, "model_qty": model, "desired_qty": desired,
+                "price": price,
+            })
+        return True
+
     def _apply_shadow(self, target_exposure: float, decision_ts_ms: int, now_ms: int) -> None:
         state = self.state
         assert state is not None
@@ -1034,13 +1065,8 @@ class PaperSession:
             sh["last_decision_ts_ms"] = int(decision_ts_ms)
             return
         sh["target_exposure"] = float(target_exposure)
-        desired = target_signed_quantity(
-            target_exposure,
-            self.account.leverage,
-            sh_equity,
-            price,
-            self.config.size_increment,
-        )
+        desired = self._size(target_exposure, sh_equity, price)
+        floored = desired != self._size(target_exposure, sh_equity, price, floor=0.0)
         plan = plan_delta(
             float(sh.get("position_qty", 0.0)),
             desired,
@@ -1091,6 +1117,7 @@ class PaperSession:
                 "commission": fee,
                 "ts_ms": int(now_ms),
                 "taker": True,
+                **({"minimum_floor": True} if floored else {}),
             },
         )
 
@@ -1284,13 +1311,8 @@ class PaperSession:
             return
         equity = float(state.get("equity", 0.0))
         target = float(state.get("target_exposure", 0.0) or 0.0)
-        desired = target_signed_quantity(
-            target,
-            self.account.leverage,
-            equity,
-            price,
-            self.config.size_increment,
-        )
+        desired = self._size(target, equity, price)
+        floored = self._note_floor(decision_ts_ms, target, equity, desired, price, now_ms)
         current = float(state.get("position_qty", 0.0) or 0.0)
         state["expected_position_qty"] = desired
         plan = plan_delta(
@@ -1419,6 +1441,7 @@ class PaperSession:
                 "delta_qty": plan.delta_qty,
                 "equity": equity,
                 "target_exposure": target,
+                **({"minimum_floor": True} if floored else {}),
             },
         )
         self._persist("order_intent")

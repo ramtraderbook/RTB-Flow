@@ -1,10 +1,7 @@
 import { formatNumber, formatSigned } from '../../utils/format'
 import { formatUtcDateTime, isNum, parseUtcMs } from './modelFormat'
 
-export const PAPER_ACCOUNTS = [
-  { id: 'A', label: '10.000 USDT sin apalancar' },
-  { id: 'B', label: '250 USDT por 3' },
-]
+export const PAPER_ACCOUNTS = [{ id: 'A' }, { id: 'B' }]
 export const START_COMMAND = 'scripts\\start_model_paper.cmd'
 const SUPERVISOR = '.venv-nautilus\\Scripts\\python.exe scripts\\model_paper_supervisor.py'
 const EPS = 1e-9
@@ -87,7 +84,14 @@ const REASONS = {
   waiting_for_data: 'esperando que vuelvan los precios para cerrar',
   no_fill_for_72h: 'no cumple: 72 horas sin ninguna orden completada',
   difference_unavailable: 'todavía no se puede calcular la diferencia con el modelo',
-  difference_judged_on_account_A: 'la diferencia con el modelo se juzga solo en la cuenta de 10.000',
+  difference_judged_on_account_A: 'la diferencia con el modelo se juzga solo en la cuenta A',
+  config_mismatch: 'el capital o el apalancamiento guardados no coinciden con la configuración; no opera',
+}
+
+export function accountLabel(id, account) {
+  const { initial_capital: capital, leverage } = account || {}
+  if (!isNum(capital) || !isNum(leverage)) return `Cuenta ${id}`
+  return `${formatNumber(capital, 0)} USDT ${leverage === 1 ? 'sin apalancar' : `por ${formatNumber(leverage, 0)}`}`
 }
 
 const plural = (n, one, many) => `${n} ${Number(n) === 1 ? one : many}`
@@ -134,6 +138,10 @@ export function accountState(account, id) {
     const silent = a.stale ? ` El proceso no da señal de vida: antes hay que encenderlo (${START_COMMAND}).` : ''
     if (a.pause_reason === 'log_write_failed') {
       return make('pausada', 'warn', reason, `Nada que hacer: se reanuda sola cuando vuelve a poder guardarlos.${silent}`)
+    }
+    if (a.pause_reason === 'config_mismatch') {
+      return make('pausada', 'warn', reason,
+        `Para empezar la cuenta de nuevo (lo anterior se archiva): ${SUPERVISOR} reset-account --account ${id} --confirm`)
     }
     const review = a.pause_reason === 'position_mismatch'
       ? `Revisar la posición antes de reanudar. ${resume}`
@@ -261,7 +269,7 @@ export function s10Checks(account, id) {
       label: 'Diferencia con el modelo (máximo 0,5 % del capital)',
       state: id === 'A' ? okState(s10.difference_ok) : 'info',
       detail: id === 'A' ? computed
-        : `En la cuenta de 250 se juzgan solo decisiones y órdenes completadas.${computed && ` ${computed}`}`,
+        : `En esta cuenta se juzgan solo decisiones y órdenes completadas.${computed && ` ${computed}`}`,
     },
   ]
 }

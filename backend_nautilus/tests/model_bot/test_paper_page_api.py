@@ -29,19 +29,19 @@ def _account(svc, app):
 
 def test_status_has_the_day_result_peak_and_limits(tmp_path):
     svc, app, _ = _make_service(tmp_path)
-    store = _state(svc, equity=240.0, day_start_equity=250.0, peak_equity=260.0, last_price=50000.0)
+    store = _state(svc, equity=480.0, day_start_equity=500.0, peak_equity=520.0, last_price=50000.0)
     state = store.load()
     state["limits"].update(day_loss_pct=4.0, drawdown_pct=7.7, last_evaluated_ts=NOW_MS)
     store.save(state)
     out = _account(svc, app)
-    assert (out["initial_capital"], out["leverage"]) == (250.0, 3)
-    assert (out["day_start_equity"], out["peak_equity"]) == (250.0, 260.0)
-    assert out["day_result_usdt"] == pytest.approx(-10.0)
+    assert (out["initial_capital"], out["leverage"]) == (500.0, 2)
+    assert (out["day_start_equity"], out["peak_equity"]) == (500.0, 520.0)
+    assert out["day_result_usdt"] == pytest.approx(-20.0)
     assert out["day_result_pct"] == pytest.approx(-4.0)
     limits = out["limits"]
     assert limits["day_loss_pct"] == 4.0  # existing meaning: today's loss
     assert (limits["pause_day_loss_pct"], limits["warn_drawdown_pct"],
-            limits["pause_drawdown_pct"], limits["end_drawdown_pct"]) == (24, 30, 45, 60)
+            limits["pause_drawdown_pct"], limits["end_drawdown_pct"]) == (16, 20, 30, 40)
 
 
 def test_unknown_values_are_null_not_zero(tmp_path):
