@@ -14,9 +14,9 @@ from backend_nautilus.tests.model_bot.conftest import make_session, valid_check
 H4 = 4 * HOUR
 
 
-def _fresh(tmp_path, account="A"):
+def _fresh(tmp_path, account="A", **overrides):
     venue = Venue()
-    session, venue, cfg, acc = make_session(tmp_path, account=account, port=venue)
+    session, venue, cfg, acc = make_session(tmp_path, account=account, port=venue, **overrides)
     session.funding_provider = lambda ts: 0.0
     session.start(NOW)
     return session, venue, cfg, acc
@@ -80,7 +80,8 @@ def test_target_size_is_rounded_to_the_nearest_step():
 @pytest.mark.parametrize("target,reason,size", [(0.02, "rounds_to_zero", 0.0),
                                                 (0.05, "min_notional", 0.001)])
 def test_skipped_targets_are_counted_with_their_reason(tmp_path, target, reason, size):
-    session, venue, *_ = _fresh(tmp_path, account="B")  # 250 USDT at 3x
+    session, venue, *_ = _fresh(tmp_path, account="B", accounts={"B": {
+        "initial_capital": 250.0, "leverage": 3, "minimum_order_floor": False}})
     decide(session, tmp_path, NOW, target if reason == "rounds_to_zero" else 0.05, price=40000.0)
     counters = session.state["counters"]
     assert counters["changes_skipped_rounding" if reason == "rounds_to_zero"

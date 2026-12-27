@@ -147,8 +147,8 @@
         "reason": null,
         "display_name": "MAREA",
         "last_heartbeat_ts": 1798289996000,
-        "equity": 252.1,
-        "cash_usdt": 252.1,
+        "equity": 504.2,
+        "cash_usdt": 504.2,
         "position_qty": 0,
         "avg_entry_price": null,
         "last_price": 95910.5,
@@ -174,10 +174,10 @@
         "limits": {
           "day_loss_pct": 0,
           "drawdown_pct": 3.2,
-          "pause_day_loss_pct": 24,
-          "warn_drawdown_pct": 30,
-          "pause_drawdown_pct": 45,
-          "end_drawdown_pct": 60
+          "pause_day_loss_pct": 16,
+          "warn_drawdown_pct": 20,
+          "pause_drawdown_pct": 30,
+          "end_drawdown_pct": 40
         },
         "counters": {
           "decisions_received": 42,
@@ -205,7 +205,8 @@
           "shadow_fills": 9,
           "decisions_late": 1,
           "taker_closes": 0,
-          "changes_skipped_rounding": 3
+          "changes_skipped_rounding": 3,
+          "minimum_floor_used": 3
         },
         "shadow": {
           "equity": 252.6,
@@ -213,17 +214,17 @@
         },
         "pause_reason": null,
         "end_reason": null,
-        "initial_capital": 250,
-        "leverage": 3,
-        "day_start_equity": 251.1,
-        "day_result_usdt": 1,
+        "initial_capital": 500,
+        "leverage": 2,
+        "day_start_equity": 502.2,
+        "day_result_usdt": 2,
         "day_result_pct": 0.4,
-        "peak_equity": 260.43,
+        "peak_equity": 520.86,
         "limits_config": {
-          "day_loss_pause_pct": 24,
-          "drawdown_warn_pct": 30,
-          "drawdown_pause_pct": 45,
-          "drawdown_end_pct": 60
+          "day_loss_pause_pct": 16,
+          "drawdown_warn_pct": 20,
+          "drawdown_pause_pct": 30,
+          "drawdown_end_pct": 40
         },
         "s10_difference_pct": -0.2,
         "s10_computed_at_ms": 1798290000000,
@@ -238,7 +239,16 @@
           ],
           "decisions_source_late": 0
         },
-        "closing": null
+        "closing": null,
+        "minimum_order_floor": true,
+        "config_mismatch": null,
+        "minimum_floor": {
+          "ts_ms": 1798272720000,
+          "decision_ts_ms": 1798272000000,
+          "target_exposure": 0.04,
+          "quantity": 0.002,
+          "price": 49350
+        }
       }
     },
     "generated_at_ms": 1798290000000
@@ -934,9 +944,9 @@
           "account_id": "B",
           "client_order_id": "MP-B-1796184720000-r0",
           "side": "BUY",
-          "quantity": 0.001,
+          "quantity": 0.002,
           "price": 94000,
-          "commission": 0.0188,
+          "commission": 0.0376,
           "ts_ms": 1796184720000,
           "liquidity_side": "MAKER",
           "simulated": true
@@ -946,9 +956,9 @@
           "account_id": "B",
           "client_order_id": "MP-B-1796242320000-r0",
           "side": "SELL",
-          "quantity": 0.001,
+          "quantity": 0.002,
           "price": 94720,
-          "commission": 0.018944,
+          "commission": 0.037888,
           "ts_ms": 1796242320000,
           "liquidity_side": "MAKER",
           "simulated": true
@@ -958,9 +968,9 @@
           "account_id": "B",
           "client_order_id": "MP-B-1796357520000-r0",
           "side": "BUY",
-          "quantity": 0.001,
+          "quantity": 0.002,
           "price": 94150,
-          "commission": 0.018830000000000003,
+          "commission": 0.03766,
           "ts_ms": 1796357520000,
           "liquidity_side": "MAKER",
           "simulated": true
@@ -970,9 +980,9 @@
           "account_id": "B",
           "client_order_id": "MP-B-1796415120000-r0",
           "side": "SELL",
-          "quantity": 0.001,
+          "quantity": 0.002,
           "price": 93790,
-          "commission": 0.018758000000000004,
+          "commission": 0.037516,
           "ts_ms": 1796415120000,
           "liquidity_side": "MAKER",
           "simulated": true
@@ -982,9 +992,9 @@
           "account_id": "B",
           "client_order_id": "MP-B-1796530320000-r0",
           "side": "BUY",
-          "quantity": 0.001,
+          "quantity": 0.002,
           "price": 94300,
-          "commission": 0.018860000000000002,
+          "commission": 0.03772,
           "ts_ms": 1796530320000,
           "liquidity_side": "MAKER",
           "simulated": true
@@ -994,9 +1004,9 @@
           "account_id": "B",
           "client_order_id": "MP-B-1796587920000-r0",
           "side": "SELL",
-          "quantity": 0.001,
+          "quantity": 0.002,
           "price": 95260,
-          "commission": 0.019052000000000003,
+          "commission": 0.038104,
           "ts_ms": 1796587920000,
           "liquidity_side": "MAKER",
           "simulated": true
@@ -1006,9 +1016,9 @@
           "account_id": "B",
           "client_order_id": "MP-B-1796703120000-r0",
           "side": "BUY",
-          "quantity": 0.001,
+          "quantity": 0.002,
           "price": 94450,
-          "commission": 0.01889,
+          "commission": 0.03778,
           "ts_ms": 1796703120000,
           "liquidity_side": "MAKER",
           "simulated": true
@@ -1018,9 +1028,9 @@
           "account_id": "B",
           "client_order_id": "MP-B-1796760720000-r0",
           "side": "SELL",
-          "quantity": 0.001,
+          "quantity": 0.002,
           "price": 94210,
-          "commission": 0.018842,
+          "commission": 0.037684,
           "ts_ms": 1796760720000,
           "liquidity_side": "MAKER",
           "simulated": true
@@ -1030,9 +1040,9 @@
           "account_id": "B",
           "client_order_id": "MP-B-open-r0",
           "side": "BUY",
-          "quantity": 0.001,
+          "quantity": 0.002,
           "price": 95620,
-          "commission": 0.019124000000000002,
+          "commission": 0.038248,
           "ts_ms": 1798272000000,
           "simulated": true
         }
@@ -1065,8 +1075,8 @@
         "reason": null,
         "display_name": "MAREA",
         "last_heartbeat_ts": 1798289996000,
-        "equity": 252.1,
-        "cash_usdt": 252.1,
+        "equity": 504.2,
+        "cash_usdt": 504.2,
         "position_qty": 0,
         "avg_entry_price": null,
         "last_price": 95910.5,
@@ -1092,10 +1102,10 @@
         "limits": {
           "day_loss_pct": 0,
           "drawdown_pct": 3.2,
-          "pause_day_loss_pct": 24,
-          "warn_drawdown_pct": 30,
-          "pause_drawdown_pct": 45,
-          "end_drawdown_pct": 60
+          "pause_day_loss_pct": 16,
+          "warn_drawdown_pct": 20,
+          "pause_drawdown_pct": 30,
+          "end_drawdown_pct": 40
         },
         "counters": {
           "decisions_received": 42,
@@ -1123,7 +1133,8 @@
           "shadow_fills": 9,
           "decisions_late": 1,
           "taker_closes": 0,
-          "changes_skipped_rounding": 3
+          "changes_skipped_rounding": 3,
+          "minimum_floor_used": 3
         },
         "shadow": {
           "equity": 252.6,
@@ -1131,17 +1142,17 @@
         },
         "pause_reason": null,
         "end_reason": null,
-        "initial_capital": 250,
-        "leverage": 3,
-        "day_start_equity": 251.1,
-        "day_result_usdt": 1,
+        "initial_capital": 500,
+        "leverage": 2,
+        "day_start_equity": 502.2,
+        "day_result_usdt": 2,
         "day_result_pct": 0.4,
-        "peak_equity": 260.43,
+        "peak_equity": 520.86,
         "limits_config": {
-          "day_loss_pause_pct": 24,
-          "drawdown_warn_pct": 30,
-          "drawdown_pause_pct": 45,
-          "drawdown_end_pct": 60
+          "day_loss_pause_pct": 16,
+          "drawdown_warn_pct": 20,
+          "drawdown_pause_pct": 30,
+          "drawdown_end_pct": 40
         },
         "s10_difference_pct": -0.2,
         "s10_computed_at_ms": 1798290000000,
@@ -1156,7 +1167,16 @@
           ],
           "decisions_source_late": 0
         },
-        "closing": null
+        "closing": null,
+        "minimum_order_floor": true,
+        "config_mismatch": null,
+        "minimum_floor": {
+          "ts_ms": 1798272720000,
+          "decision_ts_ms": 1798272000000,
+          "target_exposure": 0.04,
+          "quantity": 0.002,
+          "price": 49350
+        }
       },
       "round_trips": [
         {
@@ -1167,13 +1187,13 @@
           "closed_at": 1796242320000,
           "entry_avg": 94000,
           "exit_avg": 95350,
-          "max_size_btc": 0.001,
+          "max_size_btc": 0.002,
           "max_exposure_pct": 60,
           "additions": 1,
-          "gross_usdt": 1.397,
-          "fees_usdt": 0.0376,
-          "funding_usdt": 0.0094,
-          "net_usdt": 1.35,
+          "gross_usdt": 2.794,
+          "fees_usdt": 0.0752,
+          "funding_usdt": 0.0188,
+          "net_usdt": 2.7,
           "net_pct_initial": 0.54
         },
         {
@@ -1184,13 +1204,13 @@
           "closed_at": 1796415120000,
           "entry_avg": 94150,
           "exit_avg": 94830,
-          "max_size_btc": 0.001,
+          "max_size_btc": 0.002,
           "max_exposure_pct": 60,
           "additions": 0,
-          "gross_usdt": -0.6329,
-          "fees_usdt": 0.0377,
-          "funding_usdt": 0.0094,
-          "net_usdt": -0.68,
+          "gross_usdt": -1.2658,
+          "fees_usdt": 0.0754,
+          "funding_usdt": 0.0188,
+          "net_usdt": -1.36,
           "net_pct_initial": -0.272
         },
         {
@@ -1201,13 +1221,13 @@
           "closed_at": 1796587920000,
           "entry_avg": 94300,
           "exit_avg": 96100,
-          "max_size_btc": 0.001,
+          "max_size_btc": 0.002,
           "max_exposure_pct": 60,
           "additions": 0,
-          "gross_usdt": 1.8471,
-          "fees_usdt": 0.0377,
-          "funding_usdt": 0.0094,
-          "net_usdt": 1.8,
+          "gross_usdt": 3.6942,
+          "fees_usdt": 0.0754,
+          "funding_usdt": 0.0188,
+          "net_usdt": 3.6,
           "net_pct_initial": 0.72
         },
         {
@@ -1218,13 +1238,13 @@
           "closed_at": 1796760720000,
           "entry_avg": 94450,
           "exit_avg": 94000,
-          "max_size_btc": 0.001,
+          "max_size_btc": 0.002,
           "max_exposure_pct": 60,
           "additions": 0,
-          "gross_usdt": -0.4028,
-          "fees_usdt": 0.0378,
-          "funding_usdt": 0.0094,
-          "net_usdt": -0.45,
+          "gross_usdt": -0.8056,
+          "fees_usdt": 0.0756,
+          "funding_usdt": 0.0188,
+          "net_usdt": -0.9,
           "net_pct_initial": -0.18
         }
       ],
@@ -1655,203 +1675,203 @@
       "points": [
         {
           "ts": 1796169600000,
-          "equity": 250
+          "equity": 500
         },
         {
           "ts": 1796212800000,
-          "equity": 250.36
+          "equity": 500.72
         },
         {
           "ts": 1796256000000,
-          "equity": 250.68
+          "equity": 501.36
         },
         {
           "ts": 1796299200000,
-          "equity": 250.92
+          "equity": 501.84
         },
         {
           "ts": 1796342400000,
-          "equity": 251.06
+          "equity": 502.12
         },
         {
           "ts": 1796385600000,
-          "equity": 251.11
+          "equity": 502.22
         },
         {
           "ts": 1796428800000,
-          "equity": 251.05
+          "equity": 502.1
         },
         {
           "ts": 1796472000000,
-          "equity": 250.92
+          "equity": 501.84
         },
         {
           "ts": 1796515200000,
-          "equity": 250.73
+          "equity": 501.46
         },
         {
           "ts": 1796558400000,
-          "equity": 250.5
+          "equity": 501.0
         },
         {
           "ts": 1796601600000,
-          "equity": 250.28
+          "equity": 500.56
         },
         {
           "ts": 1796644800000,
-          "equity": 250.08
+          "equity": 500.16
         },
         {
           "ts": 1796688000000,
-          "equity": 249.94
+          "equity": 499.88
         },
         {
           "ts": 1796731200000,
-          "equity": 249.87
+          "equity": 499.74
         },
         {
           "ts": 1796774400000,
-          "equity": 249.88
+          "equity": 499.76
         },
         {
           "ts": 1796817600000,
-          "equity": 249.98
+          "equity": 499.96
         },
         {
           "ts": 1796860800000,
-          "equity": 250.14
+          "equity": 500.28
         },
         {
           "ts": 1796904000000,
-          "equity": 250.35
+          "equity": 500.7
         },
         {
           "ts": 1796947200000,
-          "equity": 250.59
+          "equity": 501.18
         },
         {
           "ts": 1796990400000,
-          "equity": 250.84
+          "equity": 501.68
         },
         {
           "ts": 1797033600000,
-          "equity": 251.08
+          "equity": 502.16
         },
         {
           "ts": 1797076800000,
-          "equity": 251.27
+          "equity": 502.54
         },
         {
           "ts": 1797120000000,
-          "equity": 251.42
+          "equity": 502.84
         },
         {
           "ts": 1797163200000,
-          "equity": 251.51
+          "equity": 503.02
         },
         {
           "ts": 1797206400000,
-          "equity": 251.53
+          "equity": 503.06
         },
         {
           "ts": 1797249600000,
-          "equity": 251.5
+          "equity": 503.0
         },
         {
           "ts": 1797292800000,
-          "equity": 251.44
+          "equity": 502.88
         },
         {
           "ts": 1797336000000,
-          "equity": 251.34
+          "equity": 502.68
         },
         {
           "ts": 1797379200000,
-          "equity": 251.24
+          "equity": 502.48
         },
         {
           "ts": 1797422400000,
-          "equity": 251.14
+          "equity": 502.28
         },
         {
           "ts": 1797465600000,
-          "equity": 251.07
+          "equity": 502.14
         },
         {
           "ts": 1797508800000,
-          "equity": 251.04
+          "equity": 502.08
         },
         {
           "ts": 1797552000000,
-          "equity": 251.04
+          "equity": 502.08
         },
         {
           "ts": 1797595200000,
-          "equity": 251.08
+          "equity": 502.16
         },
         {
           "ts": 1797638400000,
-          "equity": 251.16
+          "equity": 502.32
         },
         {
           "ts": 1797681600000,
-          "equity": 251.27
+          "equity": 502.54
         },
         {
           "ts": 1797724800000,
-          "equity": 251.4
+          "equity": 502.8
         },
         {
           "ts": 1797768000000,
-          "equity": 251.53
+          "equity": 503.06
         },
         {
           "ts": 1797811200000,
-          "equity": 251.65
+          "equity": 503.3
         },
         {
           "ts": 1797854400000,
-          "equity": 251.75
+          "equity": 503.5
         },
         {
           "ts": 1797897600000,
-          "equity": 251.84
+          "equity": 503.68
         },
         {
           "ts": 1797940800000,
-          "equity": 251.9
+          "equity": 503.8
         },
         {
           "ts": 1797984000000,
-          "equity": 251.94
+          "equity": 503.88
         },
         {
           "ts": 1798027200000,
-          "equity": 251.96
+          "equity": 503.92
         },
         {
           "ts": 1798070400000,
-          "equity": 251.97
+          "equity": 503.94
         },
         {
           "ts": 1798113600000,
-          "equity": 251.98
+          "equity": 503.96
         },
         {
           "ts": 1798156800000,
-          "equity": 251.99
+          "equity": 503.98
         },
         {
           "ts": 1798200000000,
-          "equity": 252.01
+          "equity": 504.02
         },
         {
           "ts": 1798243200000,
-          "equity": 252.05
+          "equity": 504.1
         },
         {
           "ts": 1798286400000,
-          "equity": 252.1
+          "equity": 504.2
         }
       ],
       "downsampled": false,

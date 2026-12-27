@@ -14,8 +14,8 @@ def test_default_config_bot_id_accounts_limits_and_paths(tmp_path):
     a, b = cfg.accounts["A"], cfg.accounts["B"]
     assert (a.initial_capital, a.leverage) == (10000.0, 1)
     assert (a.day_loss_pause_pct, a.drawdown_warn_pct, a.drawdown_pause_pct, a.drawdown_end_pct) == (8, 10, 15, 20)
-    assert (b.initial_capital, b.leverage) == (250.0, 3)
-    assert (b.day_loss_pause_pct, b.drawdown_warn_pct, b.drawdown_pause_pct, b.drawdown_end_pct) == (24, 30, 45, 60)
+    assert (b.initial_capital, b.leverage) == (500.0, 2)
+    assert (b.day_loss_pause_pct, b.drawdown_warn_pct, b.drawdown_pause_pct, b.drawdown_end_pct) == (16, 20, 30, 40)
     pa = cfg.account_paths("A")
     pb = cfg.account_paths("B")
     assert pa.root == tmp_path / "paper" / "btc_multi_signal_v1" / "A"
@@ -102,14 +102,14 @@ def test_merge_unfilled_change_uses_actual_position_not_old_target():
         ("A", 8500.01, 8500.01, 10000.0, "warn"),
         ("A", 8000.0, 8000.0, 10000.0, "end"),                # 20% below peak
         ("A", 8000.01, 8000.01, 10000.0, "pause"),
-        ("B", 250.0 * 0.76, 250.0, 250.0, "pause"),            # 24% day loss
-        ("B", 250.0 * 0.76001, 250.0, 250.0, "none"),
-        ("B", 175.0, 175.0, 250.0, "warn"),                    # 30% peak
-        ("B", 175.01, 175.01, 250.0, "none"),
-        ("B", 137.5, 137.5, 250.0, "pause"),                   # 45% peak
-        ("B", 137.51, 137.51, 250.0, "warn"),
-        ("B", 100.0, 100.0, 250.0, "end"),                     # 60% peak
-        ("B", 100.01, 100.01, 250.0, "pause"),
+        ("B", 420.0, 500.0, 500.0, "pause"),            # 16% day loss
+        ("B", 420.01, 500.0, 500.0, "none"),
+        ("B", 400.0, 400.0, 500.0, "warn"),             # 20% peak
+        ("B", 400.01, 400.01, 500.0, "none"),
+        ("B", 350.0, 350.0, 500.0, "pause"),            # 30% peak
+        ("B", 350.01, 350.01, 500.0, "warn"),
+        ("B", 300.0, 300.0, 500.0, "end"),              # 40% peak
+        ("B", 300.01, 300.01, 500.0, "pause"),
     ],
 )
 def test_limits_boundaries_both_accounts(account, equity, day_start, peak, action):

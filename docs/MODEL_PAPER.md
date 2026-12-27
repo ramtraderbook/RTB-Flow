@@ -7,14 +7,31 @@ and endpoints): `btc_multi_signal_v1`. It does not start with Windows.
 
 | | Account A | Account B |
 |---|---|---|
-| Capital / leverage | 10,000 USDT / 1x | 250 USDT / 3x |
-| Day loss that pauses | 8% | 24% |
-| Below peak: warns / pauses / ends | 10 / 15 / 20% | 30 / 45 / 60% |
+| Capital / leverage | 10,000 USDT / 1x | 500 USDT / 2x |
+| Day loss that pauses | 8% | 16% |
+| Below peak: warns / pauses / ends | 10 / 15 / 20% | 20 / 30 / 40% |
+| Minimum-order floor | no | yes |
 
 Target size is exposure x leverage x equity / price, rounded to the nearest
 0.001 BTC (halves up, as in the research). Orders that open or increase need 50
 USDT; reductions have no minimum. A target that rounds to zero or is below the
 minimum is recorded as skipped, with the target, rounded size and reason.
+
+**Minimum-order floor (account B, `minimum_order_floor`).** When the target is
+not zero and its rounded size is worth less than 50 USDT, the size becomes the
+smallest multiple of 0.001 BTC worth at least 50 USDT at the sizing price, on the
+model's side: **account B then takes more than the model asks when it asks
+little** (at 49,350 that is 0.002 BTC, about 99 USDT). It applies to the target,
+so also when reducing and after a flip; a zero target closes. It is never taken
+beyond equity x leverage. An increase that is itself below 50 USDT is still
+skipped. While the model's target does not change nothing is re-sized, also when
+the price crosses 50,000. The shadow account and the model line use the same
+floor. Each use is logged (`minimum_floor` in `orders.jsonl`) and counted once
+per target (`minimum_floor_used`).
+
+A saved state whose capital or leverage differs from the configuration is never
+reinterpreted: that account trades nothing, shows `config_mismatch` and waits for
+`reset-account`.
 
 ## Commands
 
@@ -50,6 +67,14 @@ scripts\stop_model_paper.cmd
   recovers); any other limit still pauses.
 - The **end limit always applies**, also after a resume and to a paused account
   (including a position mismatch): the position is closed and the test is over.
+- **reset-account --account B --confirm** starts one account's test again. It
+  pauses and closes the account, stops only its worker, renames its folder to
+  `<B>_archive_<UTC time>` beside it (nothing is deleted) and waits for the
+  running supervisor to start it clean with the current code and configuration.
+  The other account is not touched. If it cannot close the position or stop the
+  worker, it moves nothing and says so. Without a supervisor, run start after it.
+  A supervisor started before this command existed is enough: it starts workers
+  from the files on disk.
 - **flatten** closes the position. A running account reopens it at the next
   decision; pause first to stay flat. Repeating it during a close does nothing.
 

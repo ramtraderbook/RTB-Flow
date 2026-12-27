@@ -65,7 +65,7 @@ describe('limit distances', () => {
     ])
     const b = limitRows({ ...B, drawdown_pct: 33, day_loss_pct: 0 })
     expect(b.map((r) => [r.limit, r.left, r.reached])).toEqual([
-      [30, 0, true], [45, 12, false], [60, 27, false], [24, 24, false],
+      [20, 0, true], [30, 0, true], [40, 7, false], [16, 16, false],
     ])
   })
   it('keeps unknown as unknown', () => {
@@ -204,6 +204,13 @@ describe('skipped change', () => {
     expect(lastSkip([skip('min_notional'), skip('data_safety')], b)).toBeNull()
     expect(lastSkip([skip('min_notional', 0.5)], b)).toBeNull()
     expect(lastSkip(undefined, b)).toBeNull()
+  })
+})
+
+describe('account B texts', () => {
+  it('has no fixed capital in the judgement texts', () => {
+    const text = s10Checks(B, 'B').map((c) => c.detail).join(' ') + reasonText('difference_judged_on_account_A')
+    expect(text).not.toMatch(/250|10\.000/)
   })
 })
 

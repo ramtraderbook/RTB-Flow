@@ -8,6 +8,10 @@ Paper only: no API keys, no testnet, no real orders.
 
 - S1 Accounts. «1. 10.000usd» «2. 250usd x3 de apalcanmeinto». Account A: 10,000 USDT, leverage 1.
   Account B: 250 USDT, leverage 3. Both receive the same decisions. No third account.
+- S13 Account B from 2026-12-27: 500 USDT at 2x (replaces 250 at 3x, which never traded). Limits: day 16%,
+  warn 20%, pause 30%, end 40%. Its test starts again; account A is not touched. Minimum rule, account B
+  only: when the model's target is not zero but rounds below Binance's minimum (50 USDT, step 0.001 BTC),
+  the size is the smallest order Binance accepts, on the model's side. A zero target still closes.
 - S2 Decisions. Only the live scorer's decisions are used (every 4 hours, target exposure from
   -1 to 1). Target size = exposure x leverage x current equity / price. The frozen model, its
   scorer and its files are read-only.
@@ -46,6 +50,8 @@ Paper only: no API keys, no testnet, no real orders.
 - [x] T2 Monitoring in `/modelo` (S9, S10) - route: worker - commits: 4246bb5d and the closing one
 - [x] T3 Dry run on live data for several decisions, then report to the owner (S11) - route: parent - evidence: live runs with synthetic and real decisions, 2026-12-26; owner told, not switched on
 
+- [x] T4 Account B: 500 USDT at 2x with the minimum rule (S13) - route: worker, parent check - commit: the closing one of feat/marea-account-b
+
 ## Log
 
 - L1 (2026-12-26, owner, verbatim): «sacalo, solo 1 y 2 nos quedamos... 1. 10.000usd 2. 250usd x3 de
@@ -59,5 +65,8 @@ Paper only: no API keys, no testnet, no real orders.
   S8 unmet (closes fill only the last trade's size and get stuck; a close can leave a remainder or fill at
   the old price; resume stays flat; unfilled remainders and skipped changes lost; `stop` can kill an
   unrelated process). T1 reopened. Late decisions up to 60 minutes accepted (S8 reworded by the parent).
+- L6 (2026-12-27, owner, verbatim): «lo minimo que pide deberia ser la cantidad minima que permite
+  binance pues»; «500x2!!». Study: results/multi_signal/report/floor.py (the minimum rule changed 250 at 3x
+  from +57.2 to +57.4%/yr on 2024-2026, drawdown 61.0 to 60.5%).
 - L3 Known before building (results/multi_signal/report/acct2.py): 250 USDT at 3x on 2024-2026 had a
   61% drawdown; about 5% of the changes are below Binance's minimum; largest exposure 2.2x of capital.

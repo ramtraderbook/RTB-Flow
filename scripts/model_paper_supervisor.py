@@ -41,6 +41,10 @@ STARTUP_GRACE_S = 60.0
 FRESH_HEARTBEAT_S = 30.0
 KILL_WAIT_S = 5.0
 START_TIMEOUT_S = 60.0
+RESET_CLOSE_TIMEOUT_S = 120.0
+RESET_STOP_TIMEOUT_S = 30.0
+# Longer than the longest restart backoff.
+RESET_RESTART_TIMEOUT_S = BACKOFF_SEQUENCE[-1] + START_TIMEOUT_S
 LOG_MAX_BYTES = 1_000_000
 LOG_BACKUPS = 5
 
@@ -744,13 +748,14 @@ def cmd_status(args) -> int:
     for account in ACCOUNT_IDS:
         state = _read_account_state(state_root, bot_id, account) or {}
         sup_acc = ((sup or {}).get("accounts") or {}).get(account, {})
+        mismatch = state.get("config_mismatch")
         accounts[account] = {
             "supervisor": sup_acc,
-            "state_status": state.get("status"),
+            "state_status": "paused" if mismatch else state.get("status"),
             "equity": state.get("equity"),
             "position_qty": state.get("position_qty"),
             "last_heartbeat_ts": state.get("last_heartbeat_ts"),
-            "pause_reason": state.get("pause_reason"),
+            "pause_reason": f"config_mismatch: {mismatch}" if mismatch else state.get("pause_reason"),
             "end_reason": state.get("end_reason"),
             "simulated": True,
         }
@@ -782,6 +787,96 @@ def cmd_status(args) -> int:
                     f"restarts={info.get('restarts')} last_exit={info.get('last_exit_reason')}"
                 )
     return 0
+
+
+def _is_flat(state: dict) -> bool:
+    return (abs(float(state.get("position_qty") or 0.0)) <= 1e-9
+            and state.get("open_order") is None and state.get("status") != "closing")
+
+
+def cmd_reset_account(args) -> int:
+    """Start one account's test again; its old folder is kept under a dated name."""
+    state_root = Path(args.state_root) if args.state_root else DEFAULT_STATE_ROOT
+    bot_id = args.bot_id
+    account = str(args.account).upper()
+
+    def fail(text: str, code: int = 1) -> int:
+        print(f"{DISPLAY_NAME}: reset-account {account}: {text}", file=sys.stderr)
+        return code
+
+    if account not in ACCOUNT_IDS:
+        return fail("unknown account", 2)
+    if not args.confirm:
+        return fail("this starts the account's test again; add --confirm", 2)
+    root = _account_dir(state_root, bot_id, account)
+    lock = root / "worker.lock"
+
+    def held() -> bool:
+        return lock.exists() and _is_locked(lock)
+
+    def read() -> dict:
+        return _read_account_state(state_root, bot_id, account) or {}
+
+    if not (root / "state.json").is_file():
+        return fail(f"no saved state in {root}; nothing to reset")
+    state = read()
+    if not state:
+        return fail("its state cannot be read; nothing moved")
+    if held() and not state.get("config_mismatch"):
+        # Paused first, so that nothing reopens, also after a restart of the worker.
+        control = root / "control"
+        _write_control(state_root, bot_id, [account], "pause")
+        _write_control(state_root, bot_id, [account], "flatten")
+        deadline = time.time() + RESET_CLOSE_TIMEOUT_S
+        while True:
+            state = read()
+            if (not (control / "pause.request").exists() and not (control / "flatten.request").exists()
+                    and state.get("status") in ("paused", "ended") and _is_flat(state)):
+                break
+            if time.time() > deadline:
+                return fail(f"not closed after {RESET_CLOSE_TIMEOUT_S:.0f} s (status "
+                            f"{state.get('status')}, position {state.get('position_qty')}); nothing "
+                            "moved. The account may be left paused: run again or resume it.")
+            time.sleep(0.2)
+    elif not _is_flat(state):
+        return fail("it has an open position or order and no worker able to close it; nothing moved")
+
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    archive = root.with_name(f"{account}_archive_{stamp}")
+    deadline = time.time() + RESET_STOP_TIMEOUT_S
+    while True:
+        if held():
+            _write_control(state_root, bot_id, [account], "stop")
+            while held() and time.time() < deadline:
+                time.sleep(0.2)
+        if not held():
+            if not _is_flat(read()):
+                return fail("a position appeared while stopping; nothing moved")
+            try:
+                os.rename(root, archive)  # fails while any process holds a file in it
+                break
+            except OSError:
+                pass
+        if time.time() > deadline:
+            return fail(f"its worker did not let go of {root}; nothing moved")
+        time.sleep(0.2)
+    moved_ms = int(time.time() * 1000)
+    print(f"{DISPLAY_NAME}: account {account} archived to {archive}")
+    if not _is_locked(_lock_path(state_root, bot_id)):
+        print("The supervisor is not running; run start to begin the new test.")
+        return 0
+    print("Waiting for the supervisor to start it again...", flush=True)
+    deadline = time.time() + RESET_RESTART_TIMEOUT_S
+    while time.time() < deadline:
+        state = read()
+        if state.get("config_mismatch"):
+            return fail(f"restarted but stopped: {state['config_mismatch']}")
+        if (state.get("last_heartbeat_ts") or 0) >= moved_ms:
+            print(f"{DISPLAY_NAME}: account {account} started clean with "
+                  f"{state.get('initial_capital'):g} USDT at {state.get('leverage')}x")
+            return 0
+        time.sleep(0.5)
+    return fail("archived, but the new worker sent no heartbeat; see status")
 
 
 def cmd_control(args, command: str) -> int:
@@ -838,6 +933,13 @@ def build_parser() -> argparse.ArgumentParser:
         add_common(sp)
         sp.add_argument("--account", default="all")
 
+    sp_reset = sub.add_parser(
+        "reset-account",
+        help="Close one account, archive its folder (never deleted) and start it again")
+    add_common(sp_reset)
+    sp_reset.add_argument("--account", required=True)
+    sp_reset.add_argument("--confirm", action="store_true")
+
     sp_run = sub.add_parser("_supervise", help=argparse.SUPPRESS)
     sp_run.add_argument("--bot-id", default=BOT_ID, choices=[BOT_ID])
     sp_run.add_argument("--state-root", required=True)
@@ -866,6 +968,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_control(args, "resume")
     if args.command == "flatten":
         return cmd_control(args, "flatten")
+    if args.command == "reset-account":
+        return cmd_reset_account(args)
     if args.command == "_supervise":
         return _run_supervisor(args)
     return 2

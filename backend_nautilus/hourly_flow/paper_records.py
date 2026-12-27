@@ -210,6 +210,7 @@ def model_line(root: Path, state: dict,
     it takes the first one known afterwards and says so.
     """
     initial, leverage = float(state["initial_capital"]), float(state["leverage"])
+    floor = MIN_NOTIONAL_USDT if state.get("minimum_order_floor") else 0.0
     rows = published(root, state)
     known = sorted([(r["published"], r["price"]) for r in rows if r["price"]] + list(mark_times))
     decisions, flags = [], []
@@ -248,7 +249,7 @@ def model_line(root: Path, state: dict,
             equity = max(0.0, equity_from_ledger(ledger, price))
             plan = plan_delta(
                 ledger["position_qty"],
-                target_signed_quantity(wanted, leverage, equity, price, SIZE_INCREMENT),
+                target_signed_quantity(wanted, leverage, equity, price, SIZE_INCREMENT, floor),
                 price, size_increment=SIZE_INCREMENT, min_notional=MIN_NOTIONAL_USDT)
             if plan.skip_reason is None:
                 ledger = apply_fill_ledger(ledger, plan.side, plan.quantity, price,

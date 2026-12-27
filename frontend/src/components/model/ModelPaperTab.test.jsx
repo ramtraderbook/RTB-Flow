@@ -28,7 +28,7 @@ describe('paper tab', () => {
     const heads = screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)
     expect(heads).toEqual(['Estado', 'Dinero', '¿Opera como debe?', 'Posición y órdenes', 'Curva de equity', 'Operaciones'])
     expect(screen.getAllByText('10.000 USDT sin apalancar').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('250 USDT por 3').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('500 USDT por 2').length).toBeGreaterThan(0)
     expect(screen.getAllByText('Simulado').length).toBeGreaterThanOrEqual(12)
     expect(screen.queryByRole('button', { name: /encender|apagar|pausar|reanudar|cerrar|comprar|vender/i })).toBeNull()
   })
@@ -45,7 +45,7 @@ describe('paper tab', () => {
     expect(money).toHaveTextContent('+0,40 %')
     expect(money).toHaveTextContent('Caída desde el máximo1,50 %')
     expect(money).toHaveTextContent('faltan 8,50 puntos')
-    expect(screen.getByTestId('paper-money-B')).toHaveTextContent('faltan 26,80 puntos')
+    expect(screen.getByTestId('paper-money-B')).toHaveTextContent('faltan 16,80 puntos')
   })
 
   it('maps position, resting order, target and next decision', () => {
@@ -126,10 +126,44 @@ describe('paper tab', () => {
     expect(failed).toHaveTextContent('72 horas sin ninguna')
   })
 
-  it('always explains the minimum on account B', () => {
+  it('explains the minimum only on the account that buys it', () => {
     show(running)
-    expect(screen.getByTestId('paper-state-B')).toHaveTextContent('Con 250 USDT, Binance no permite abrir posiciones chicas (mínimo 50 USDT por orden). Esta cuenta puede estar días sin operar mientras la otra opera; no es una falla.')
-    expect(screen.getByTestId('paper-state-A')).not.toHaveTextContent('posiciones chicas')
+    const note = 'Cuando el modelo pide poco, esta cuenta compra el mínimo que permite Binance.'
+    expect(screen.getByTestId('paper-state-B')).toHaveTextContent(note)
+    expect(screen.getByTestId('paper-state-A')).not.toHaveTextContent(note)
+    expect(document.body.textContent).not.toMatch(/250 USDT|cuenta de 250/)
+  })
+
+  it('takes labels, leverage and limits from the service', () => {
+    const b = { ...running.status.accounts.B, initial_capital: 800, leverage: 4, limits: { ...running.status.accounts.B.limits, end_drawdown_pct: 33 } }
+    show(running, { status: entry({ ...running.status, accounts: { ...running.status.accounts, B: b } }) })
+    expect(screen.getAllByText('800 USDT por 4').length).toBeGreaterThan(0)
+    expect(screen.getByTestId('paper-money-B')).toHaveTextContent('Fin 33 %')
+  })
+
+  it('names an account without state by its letter', () => {
+    const b = never.status.accounts.B
+    show(running, { status: entry({ ...running.status, accounts: { ...running.status.accounts, B: b } }) })
+    expect(screen.getAllByText('Cuenta B').length).toBeGreaterThan(0)
+  })
+
+  it('shows when the minimum was used and how many times', () => {
+    show(running)
+    expect(screen.getByTestId('paper-position-B')).toHaveTextContent('Usó el mínimo de Binance3 veces · la última 26/12 08:12 UTC (0,002 BTC)')
+    expect(screen.getByTestId('paper-position-A')).not.toHaveTextContent('Usó el mínimo')
+    cleanup()
+    const b = { ...running.status.accounts.B, minimum_floor: null, counters: { ...running.status.accounts.B.counters, minimum_floor_used: 0 } }
+    show(running, { status: entry({ ...running.status, accounts: { ...running.status.accounts, B: b } }) })
+    expect(screen.getByTestId('paper-position-B')).toHaveTextContent('Usó el mínimo de Binancetodavía no')
+  })
+
+  it('says why an account with another configuration is stopped and what to do', () => {
+    const b = { ...running.status.accounts.B, status: 'paused', pause_reason: 'config_mismatch' }
+    show(running, { status: entry({ ...running.status, accounts: { ...running.status.accounts, B: b } }) })
+    const state = screen.getByTestId('paper-state-B')
+    expect(state).toHaveTextContent('El capital o el apalancamiento guardados no coinciden con la configuración; no opera.')
+    expect(state).toHaveTextContent('model_paper_supervisor.py reset-account --account B --confirm')
+    expect(state).not.toHaveTextContent('resume')
   })
 
   it('says why the last change was skipped', () => {

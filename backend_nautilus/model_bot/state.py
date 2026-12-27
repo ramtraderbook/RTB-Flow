@@ -178,6 +178,20 @@ def append_jsonl(path: Path, record: dict[str, Any]) -> None:
         fh.close()
 
 
+class ConfigMismatch(ValueError):
+    """Saved money settings differ from the configured ones."""
+
+
+def config_mismatch(state: dict[str, Any], account: AccountConfig) -> str | None:
+    """Why this saved state cannot be continued with this configuration."""
+    capital = float(state.get("initial_capital", account.initial_capital))
+    leverage = float(state.get("leverage", account.leverage))
+    if abs(capital - account.initial_capital) <= 1e-9 and leverage == account.leverage:
+        return None
+    return (f"saved state is {capital:g} USDT at {leverage:g}x, "
+            f"configured {account.initial_capital:g} USDT at {account.leverage}x")
+
+
 def new_state(config: BotConfig, account: AccountConfig, now_ms: int) -> dict[str, Any]:
     day = utc_date(int(now_ms))
     capital = float(account.initial_capital)
@@ -193,7 +207,7 @@ def new_state(config: BotConfig, account: AccountConfig, now_ms: int) -> dict[st
         "funding_usdt": 0.0,
         "last_decision_ts_ms": None,
     }
-    return {
+    state = {
         "schema_version": STATE_VERSION,
         "bot_id": config.bot_id,
         "display_name": config.display_name,
@@ -291,14 +305,22 @@ def new_state(config: BotConfig, account: AccountConfig, now_ms: int) -> dict[st
         "shadow": shadow,
         "last_equity_log_ts": None,
     }
+    if account.minimum_order_floor:  # other accounts keep their state unchanged
+        state["minimum_order_floor"] = True
+        state["minimum_floor"] = {"target": None, "last": None}
+        state["counters"]["minimum_floor_used"] = 0
+    return state
 
 
 def normalize_state(state: dict[str, Any], config: BotConfig, account: AccountConfig) -> dict[str, Any]:
+    mismatch = config_mismatch(state, account)
+    if mismatch:  # never reinterpreted
+        raise ConfigMismatch(mismatch)
     base = new_state(config, account, int(state.get("created_ts") or state.get("last_heartbeat_ts") or 0))
     merged = deepcopy(base)
     for key, value in state.items():
         if key == "counters" and isinstance(value, dict):
-            merged["counters"].update({k: value.get(k, 0) for k in COUNTER_KEYS})
+            merged["counters"].update({k: value.get(k, 0) for k in base["counters"]})
         elif key == "shadow" and isinstance(value, dict):
             merged["shadow"].update(value)
         elif key in ("limits", "data_safety", "funding", "restore", "engine") and isinstance(value, dict):
@@ -314,6 +336,7 @@ def normalize_state(state: dict[str, Any], config: BotConfig, account: AccountCo
     merged["initial_capital"] = float(account.initial_capital)
     merged["leverage"] = int(account.leverage)
     merged["limits_config"] = base["limits_config"]
+    merged.pop("config_mismatch", None)
     for key, default in base["counters"].items():
         merged["counters"].setdefault(key, default)
     # Keep equity coherent with ledger if price exists.
