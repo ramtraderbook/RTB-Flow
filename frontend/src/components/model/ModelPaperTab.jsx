@@ -4,7 +4,7 @@ import TradesDetailTable from '../nautilus/TradesDetailTable'
 import PaperEquityChart from './PaperEquityChart'
 import { computeLiveMetrics, formatUtcDateTime, isNum, parseUtcMs } from './modelFormat'
 import {
-  accountState, btc, buildComparison, dash, dataSafetyNotes, lastSkip, limitRows, limitTone, modelFlagNotes,
+  accountLabel, accountState, btc, buildComparison, dash, dataSafetyNotes, lastSkip, limitRows, limitTone, modelFlagNotes,
   neverStarted, PAPER_ACCOUNTS, pct, price, reasonText, s10Checks, sentence, signedPct, signedUsdt, START_COMMAND,
   usdt, when,
 } from './paperFormat'
@@ -12,8 +12,7 @@ import {
 const TONES = { pass: 'mp-positive', fail: 'mp-negative', ok: 'mp-positive', bad: 'mp-negative' }
 const VERDICTS = { pass: 'Cumple', fail: 'No cumple', unknown: 'Todavía no se puede medir', info: 'Referencia' }
 const PUBLICATION_DELAY_MS = 12 * 60_000
-const SMALL_ACCOUNT_NOTE = 'Con 250 USDT, Binance no permite abrir posiciones chicas (mínimo 50 USDT por orden). '
-  + 'Esta cuenta puede estar días sin operar mientras la otra opera; no es una falla.'
+const FLOOR_NOTE = 'Cuando el modelo pide poco, esta cuenta compra el mínimo que permite Binance.'
 const SKIP_TEXT = {
   min_notional: 'la orden no llega a 50 USDT',
   rounds_to_zero: 'el tamaño redondea a cero (menos de 0,001 BTC)',
@@ -73,7 +72,7 @@ function StateCard({ id, data }) {
       <p className="mp-note">{s.action}</p>
       {dataSafetyNotes(data).map((note) => <p key={note} className="mp-alert-inline">{note}</p>)}
       <Kv label="Última señal de vida">{when(data.last_heartbeat_ts)}</Kv>
-      {id === 'B' && <p className="mp-note">{SMALL_ACCOUNT_NOTE}</p>}
+      {data.minimum_order_floor && <p className="mp-note">{FLOOR_NOTE}</p>}
     </>
   )
 }
@@ -119,6 +118,15 @@ function decisionText(data, nextDecisionTs) {
   return `${formatUtcDateTime(ms)} (se publica cerca de ${formatUtcDateTime(ms + PUBLICATION_DELAY_MS).slice(6)})`
 }
 
+function floorUse(data) {
+  const count = data.counters?.minimum_floor_used
+  if (!isNum(count)) return '—'
+  if (count === 0) return 'todavía no'
+  const last = data.minimum_floor
+  const times = `${formatNumber(count, 0)} ${count === 1 ? 'vez' : 'veces'}`
+  return last ? `${times} · la última ${when(last.ts_ms)} (${btc(last.quantity)})` : times
+}
+
 function PositionCard({ data, orderLog, nextDecisionTs }) {
   if (!data) return <p className="mp-note">— sin lectura de la posición.</p>
   const qty = data.position_qty
@@ -158,6 +166,7 @@ function PositionCard({ data, orderLog, nextDecisionTs }) {
           {' '}Saltadas por este motivo: {dash(skipped.count, (n) => formatNumber(n, 0))}.
         </p>
       )}
+      {data.minimum_order_floor && <Kv label="Usó el mínimo de Binance">{floorUse(data)}</Kv>}
       <Kv label="Próxima decisión">{decisionText(data, nextDecisionTs)}</Kv>
     </>
   )
@@ -321,6 +330,7 @@ export default function ModelPaperTab({ paper, nextDecisionTs }) {
   const empty = !status.stale && neverStarted(status.data)
   const accounts = PAPER_ACCOUNTS.map((a) => ({
     ...a,
+    label: accountLabel(a.id, status.data?.accounts?.[a.id]),
     data: status.data?.accounts?.[a.id] || null,
     statusStale: status.stale && Boolean(status.data),
   }))

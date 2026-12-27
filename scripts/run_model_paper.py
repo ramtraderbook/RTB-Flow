@@ -38,10 +38,12 @@ from backend_nautilus.model_bot.sandbox import (  # noqa: E402
 )
 from backend_nautilus.model_bot.session import PaperSession  # noqa: E402
 from backend_nautilus.model_bot.state import (  # noqa: E402
+    ConfigMismatch,
     FileLock,
     PaperStateStore,
     compute_restore_starting_balance,
     new_state,
+    _atomic_write_json,
 )
 from backend_nautilus.model_bot.strategy import ModelPaperStrategy  # noqa: E402
 
@@ -150,6 +152,20 @@ def _setup_logging(args: argparse.Namespace) -> logging.Logger:
     return logging.getLogger("model_paper")
 
 
+def _hold_mismatched(store: PaperStateStore, reason: str, log: logging.Logger) -> int:
+    """Trade nothing and change nothing but the reason and heartbeat, until stopped."""
+    log.error("%s account stopped: %s; run reset-account", DISPLAY_NAME, reason)
+    stop_file = store.paths.control_dir / "stop.request"
+    while not stop_file.is_file():
+        state = json.loads(store.paths.state_path.read_text(encoding="utf-8"))
+        state["config_mismatch"] = reason
+        state["last_heartbeat_ts"] = int(time.time() * 1000)
+        _atomic_write_json(store.paths.state_path, state)
+        time.sleep(1.0)
+    stop_file.unlink(missing_ok=True)
+    return 0
+
+
 async def _run_node(build_node, strategy, store: PaperStateStore, log: logging.Logger) -> int:
     # The node binds to the running loop, so it is built inside it.
     node = build_node(asyncio.get_running_loop())
@@ -233,7 +249,14 @@ def main(argv: list[str] | None = None) -> int:
         return 4
     now_ms = int(time.time() * 1000)
     if store.exists():
-        state_before = store.load(cfg, account, now_ms)
+        try:
+            state_before = store.load(cfg, account, now_ms)
+        except ConfigMismatch as exc:
+            _write_identity(paths.root)
+            try:
+                return _hold_mismatched(store, str(exc), log)
+            finally:
+                lock.release()
     else:
         state_before = new_state(cfg, account, now_ms)
         store.save(state_before)

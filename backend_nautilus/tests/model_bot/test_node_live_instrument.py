@@ -45,7 +45,9 @@ def test_live_shaped_instrument_merges_reposts_and_fills_a_50_usdt_order(tmp_pat
     from backend_nautilus.model_bot.strategy import ModelPaperStrategy
     from backend_nautilus.tests.model_bot.conftest import write_decision_source
 
-    cfg = default_bot_config(state_root=str(tmp_path / "paper"))
+    # Small sizes, without the floor: the node is what is tested here.
+    cfg = default_bot_config(state_root=str(tmp_path / "paper"), accounts={"B": {
+        "initial_capital": 250.0, "leverage": 3, "minimum_order_floor": False}})
     account = cfg.accounts["B"]
     store = PaperStateStore(PaperPaths.from_config(cfg, "B"))
     clock = {"ms": _ms("2026-12-26T12:00:00Z")}

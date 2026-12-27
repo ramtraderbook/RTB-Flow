@@ -96,6 +96,9 @@ def _account_payload(
         "shadow": None,
         "pause_reason": None,
         "end_reason": None,
+        "minimum_order_floor": False,
+        "minimum_floor": None,
+        "config_mismatch": None,
     }
     path = Path(paper_root) / bot_id / account / "state.json"
     try:
@@ -132,6 +135,10 @@ def _account_payload(
     status = raw_status if isinstance(raw_status, str) and raw_status else "unknown"
     if stale and status not in ("ended", "paused", "stopped"):
         status = "stale"
+    mismatch = data.get("config_mismatch")
+    if mismatch and status not in ("ended", "stale"):
+        status = "paused"
+    floor = data.get("minimum_floor") if isinstance(data.get("minimum_floor"), dict) else {}
     open_order = data.get("open_order")
     equity = _number(data.get("equity"))
     initial = _number(data.get("initial_capital"))
@@ -193,8 +200,11 @@ def _account_payload(
             "counters": counters,
             "shadow": shadow,
             "closing": data.get("closing") if isinstance(data.get("closing"), dict) else None,
-            "pause_reason": data.get("pause_reason"),
+            "pause_reason": "config_mismatch" if mismatch else data.get("pause_reason"),
             "end_reason": data.get("end_reason"),
+            "minimum_order_floor": bool(data.get("minimum_order_floor")),
+            "minimum_floor": floor.get("last"),
+            "config_mismatch": mismatch,
             "simulated": True,
             "approved_for_trading": False,
         }

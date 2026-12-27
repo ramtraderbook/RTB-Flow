@@ -61,7 +61,10 @@ def target_signed_quantity(
     equity: float,
     price: float,
     size_increment: float = SIZE_INCREMENT,
+    floor_notional: float = 0.0,
 ) -> float:
+    """Signed target size. ``floor_notional`` > 0 takes a non-zero target that is
+    worth less than it up to the smallest step that is, within equity x leverage."""
     if price <= 0.0 or not math.isfinite(price):
         raise ValueError("price must be positive")
     if equity < 0.0 or not math.isfinite(equity):
@@ -70,6 +73,11 @@ def target_signed_quantity(
     # Nearest step, halves up, as in the study.
     steps = math.floor(abs(raw) / float(size_increment) + 0.5 + 1e-9)
     magnitude = round(steps * float(size_increment), 9)
+    if (floor_notional > 0.0 and abs(float(target_exposure)) > EPS
+            and magnitude * price < floor_notional - 1e-9):
+        least = round(math.ceil(floor_notional / price / size_increment - 1e-9) * size_increment, 9)
+        if least * price <= float(equity) * float(leverage) + 1e-9:
+            magnitude = least
     if magnitude <= 0.0:
         return 0.0
     return magnitude if raw > 0.0 else -magnitude

@@ -49,7 +49,7 @@ def test_build_sandbox_config_only_sandbox_and_no_keys():
     assert sc.trade_execution is False
     assert sc.default_leverage == Decimal("1")
     sb = build_sandbox_client_config(cfg.accounts["B"], starting_balance=250.0)
-    assert sb.default_leverage == Decimal("3")
+    assert sb.default_leverage == Decimal("2")
 
 
 def test_runner_rejects_api_key_cli_flags(monkeypatch):
