@@ -1176,4 +1176,4 @@ Queda sin tocar: la tarea periódica de instrumentos del cliente de datos muere 
 
 ## T37 — entre el fill y su stop no se espera a nadie (S6)
 
-En live, nada entre el fill de una entrada y el envío de su stop espera disco, pipe ni lock: `flush_now` solo despierta al hilo publicador, el `LiveFillRecorder` no retiene el lock del buffer durante la escritura y los handlers de `logging` escriben desde un hilo propio. Ver `docs/OPERATIONS_RUNBOOK.md` § «Loop detenido en sesiones live». Replay no cambia.
+En live, nada entre el fill de una entrada y el envío de su stop espera disco, pipe ni lock: `flush_now` solo despierta al hilo publicador (también durante el apagado; el último estado lo escribe el dueño del apagado, después del cierre), el `on_stop` de los grabadores no espera al disco, el `LiveFillRecorder` no retiene el lock del buffer durante la escritura y los handlers de `logging` escriben desde un hilo propio. Ver `docs/OPERATIONS_RUNBOOK.md` § «Loop detenido en sesiones live». Replay no cambia.
