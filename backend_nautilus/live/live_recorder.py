@@ -14,7 +14,8 @@ Wrong column names produce silent replay failures. This schema is authoritative.
 Flush pattern mirrors backend/recorder/depth_hf_recorder.py:
   - write-then-clear under _flush_lock (periodic + on_stop never race)
   - parquet write offloaded to single-worker ThreadPoolExecutor (off engine thread)
-  - on_stop() calls flush() synchronously to drain the buffer before node.dispose()
+  - on_stop() hands the shard write to the flush thread and does not wait for a
+    slow disk (T37); the shutdown owner calls flush() after the close is booked
 
 G8 hardening — append-only shards (bounded per-flush cost):
   Periodic / buffer-full flushes (the hot path over a 24h+ live session) write a
@@ -97,7 +98,7 @@ import os
 import threading
 import time
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -108,6 +109,9 @@ from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import InstrumentId
 
 logger = logging.getLogger(__name__)
+
+# How long on_stop() lets the flush thread finish before it returns.
+STOP_WAIT_S = 0.05
 
 # Canonical BTCUSDT perpetual instrument ID
 _INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
@@ -164,7 +168,7 @@ class LiveTradeRecorder(Actor):
     Lifecycle:
       on_start()      — subscribe TradeTick; create capture directory; log session path
       on_trade_tick() — buffer tick non-blocking; trigger periodic / buffer-full flush
-      on_stop()       — final synchronous flush; executor shutdown
+      on_stop()       — last shard write on the flush thread, without waiting
 
     Usage (run_live_nautilus.py):
         recorder = LiveTradeRecorder(capture_root="data/live_capture")
@@ -174,7 +178,7 @@ class LiveTradeRecorder(Actor):
 
     Periodic/buffer-full auto-flushes during the session write append-only
     shards only (bounded cost, see module docstring "G8 hardening"); only
-    flush()/on_stop() merge shards into the DataLoader-readable file.
+    flush() merges shards into the DataLoader-readable file.
     """
 
     # Max seen-trade_id entries before oldest half is evicted
@@ -219,6 +223,7 @@ class LiveTradeRecorder(Actor):
         # Single-worker executor offloads parquet writes off the engine bus thread
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ltr-flush")
         self._total_ticks: int = 0
+        self._stopped = False
         # FIX 1: guard against unbounded executor queue — only one flush in flight at a time
         self._flush_pending = threading.Event()
 
@@ -304,9 +309,20 @@ class LiveTradeRecorder(Actor):
         self._buffer_tick(tick)
 
     def on_stop(self) -> None:
-        """Final flush of the in-memory buffer. Called by TradingNode on shutdown."""
-        self.flush()
-        self._executor.shutdown(wait=True)
+        """Hand the last shard write to the flush thread; never wait for a slow disk.
+
+        The strategy stops after this actor and still has to close: the merge
+        into the canonical file is the shutdown owner's flush().
+        """
+        self._stopped = True
+        try:
+            done = self._executor.submit(self._flush_locked)
+            self._executor.shutdown(wait=False)
+            done.result(timeout=STOP_WAIT_S)
+        except FutureTimeout:
+            logger.warning("LiveTradeRecorder: disk is slow, last write still pending")
+        except RuntimeError:
+            pass  # already stopped
         logger.info(
             "LiveTradeRecorder stopped — session=%s total_ticks=%d",
             self._session_id,
@@ -319,9 +335,8 @@ class LiveTradeRecorder(Actor):
         """Synchronous FINALIZING flush of the in-memory buffer to parquet.
 
         Safe to call from any thread. Blocks until the current flush completes.
-        Called by on_stop() and also by run_live_nautilus.py in the shutdown
-        finally block (before node.dispose()) to drain any remaining buffer
-        even on SIGINT paths.
+        Called by run_live_nautilus.py in the shutdown finally block (after the
+        close is booked, before node.dispose()).
 
         Unlike the periodic/buffer-full auto-flush (shard-only, O(new rows)),
         this finalizing flush also MERGES all pending append-only shards for
@@ -374,13 +389,13 @@ class LiveTradeRecorder(Actor):
         if (now - self._last_flush_wall) >= self._periodic_flush_s:
             self._last_flush_wall = now
             # FIX 1: only submit if no flush is already pending/in-flight
-            if not self._flush_pending.is_set():
+            if not self._stopped and not self._flush_pending.is_set():
                 self._flush_pending.set()
                 self._executor.submit(self._flush_locked)
         elif len(self._buffer) >= self._buffer_size:
             # Buffer-full flush: offload to executor to stay off the engine bus thread
             # FIX 1: only submit if no flush is already pending/in-flight
-            if not self._flush_pending.is_set():
+            if not self._stopped and not self._flush_pending.is_set():
                 self._flush_pending.set()
                 self._executor.submit(self._flush_locked)
 

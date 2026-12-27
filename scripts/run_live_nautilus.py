@@ -2391,6 +2391,10 @@ def _read_crash_recovery_state_mainnet(
     `_reconcile_real_state` refuses to arm when this is `True` rather than
     silently re-seeding a fresh daily-loss budget on restart.
 
+    `"unordered_end": True` marks a flat position read from a session that
+    did not end in order ("running"/"starting"): the reconcile functions treat
+    it as ambiguous, never as flat.
+
     For `"refused"`, surfaces the original `persisted_position` (the refused
     diagnostic stores it under `persisted_position` — see F1 item 3 in
     `_handle_mainnet_reconciliation`) under both `"position"` and
@@ -2464,6 +2468,15 @@ def _read_crash_recovery_state_mainnet(
         ) if isinstance(gate_status, dict) else False
 
         position = snap.get("position", None)
+        # No ordered end: the last snapshot may predate a fill (T37), so its
+        # flat position is unknown; both reconcile paths refuse to arm on it.
+        unordered_end = status in ("running", "starting") and position is None
+        if unordered_end:
+            log.warning(
+                "Crash-recovery: snapshot %s is from a session that did not end "
+                "in order (status=%r); its flat position is unknown, not flat.",
+                snapshot_file, status,
+            )
         if not (status == "offline" and position is None):
             # `None` is deliberately excluded: the publisher ALWAYS writes a
             # `status` field, so a status-less dict snapshot is never a
@@ -2490,6 +2503,7 @@ def _read_crash_recovery_state_mainnet(
                 "strategy": snap.get("strategy", ""),
                 "recovery_status": "loaded",
                 "kill_switch_tripped": kill_switch_tripped,
+                **({"unordered_end": True} if unordered_end else {}),
                 **({"foreign_position": _foreign} if isinstance(_foreign, dict) and _foreign else {}),
             }
         # status == "offline" and position is None: fall through to the
@@ -3189,7 +3203,10 @@ def _reconcile_real_state(
     """
     log = logging.getLogger(__name__)
 
-    recovery_status = persisted_state.get("recovery_status")
+    recovery_status = (
+        "ambiguous" if persisted_state.get("unordered_end")
+        else persisted_state.get("recovery_status")
+    )
     if recovery_status in ("refused", "ambiguous"):
         log.warning(
             "real reconciliation: REFUSING TO ARM — recovery_status=%s "
@@ -3428,7 +3445,10 @@ def _reconcile_testnet_state(
     """
     log = logging.getLogger(__name__)
 
-    recovery_status = persisted_state.get("recovery_status")
+    recovery_status = (
+        "ambiguous" if persisted_state.get("unordered_end")
+        else persisted_state.get("recovery_status")
+    )
     if recovery_status in ("refused", "ambiguous"):
         log.warning(
             "testnet-exec reconciliation: REFUSING TO ARM — recovery_status=%s "
@@ -3787,6 +3807,7 @@ class _PublisherThread(threading.Thread):
     _MAX_SIGNAL_LOG = 200       # last N signals with full evaluation
     _MAX_OHLC_BARS = 200        # last 200 5m bars (~16h of data)
     _INTERVAL_S = 0.5
+    _FINAL_WRITE_WAIT_S = 30.0
 
     # Keys published to the indicators section of the snapshot.
     _INDICATOR_KEYS = [
@@ -3852,6 +3873,10 @@ class _PublisherThread(threading.Thread):
         self._SNAPSHOT_FILE_TMP = snapshot_file_tmp
         self._signing_key = signing_key
         self._stop_event = threading.Event()
+        self._flush_requested = threading.Event()
+        # One snapshot writer at a time, so the final one stays last (T37).
+        self._write_lock = threading.Lock()
+        self.loop_stall = None
         self._log = logging.getLogger("live.publisher")
         self._equity_history: list[list] = []   # [[ts_ms, capital], ...]
         self._ohlc_5m_buffer: list[dict] = []   # ring buffer of 5m OHLC bars
@@ -4641,6 +4666,7 @@ class _PublisherThread(threading.Thread):
             **({"market_data": self._market_data_getter()} if self._market_data_getter else {}),
             **({"depth_feed": depth_feed_status} if depth_feed_status is not None else {}),
             "loop_lag": loop_lag_stats,
+            **({"loop_stall": self.loop_stall.stats()} if self.loop_stall is not None else {}),
             **(
                 {"loop_lag_startup": loop_lag_startup}
                 if loop_lag_startup is not None else {}
@@ -4779,7 +4805,11 @@ class _PublisherThread(threading.Thread):
 
     def run(self) -> None:
         os.makedirs(os.path.dirname(self._SNAPSHOT_FILE), exist_ok=True)
-        while not self._stop_event.wait(self._INTERVAL_S):
+        while True:
+            self._flush_requested.wait(self._INTERVAL_S)
+            self._flush_requested.clear()
+            if self._stop_event.is_set():
+                break
             try:
                 snapshot = self._build_snapshot()
                 # G16 fix (fix/live-order-lifecycle-r1): re-check the stop
@@ -4797,18 +4827,23 @@ class _PublisherThread(threading.Thread):
                 # write, which would otherwise silently become the last
                 # (and therefore effectively lost) persisted state. See
                 # backend_nautilus/tests/test_live_shutdown_persistence.py.
-                if self._stop_event.is_set():
-                    self._log.debug(
-                        "Publisher: stop signaled during snapshot build — "
-                        "skipping this write (final offline snapshot wins)."
-                    )
-                    break
-                _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key)
+                with self._write_lock:
+                    if self._stop_event.is_set():
+                        self._log.debug(
+                            "Publisher: stop signaled during snapshot build — "
+                            "skipping this write (final offline snapshot wins)."
+                        )
+                        break
+                    _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key)
             except Exception as exc:
                 self._log.debug("Publisher error: %s", exc)
 
     def flush_now(self) -> None:
-        """Synchronous, event-driven snapshot flush (G9 defensive fix).
+        """Event-driven snapshot flush (G9 defensive fix).
+
+        On a started publisher this only asks its thread, also after stop():
+        the strategy never waits for the disk (T37), and the shutdown owner
+        writes the last state. A never-started publisher writes here.
 
         Wired to `strategy._config.live_snapshot_flush_callback` in `main()`
         (all 3 live lanes) and called by `YAMLSignalStrategy.on_position_opened`/
@@ -4829,6 +4864,9 @@ class _PublisherThread(threading.Thread):
         Best-effort: never raises — a snapshot write failure must never
         affect order/position handling on the calling (strategy event) thread.
         """
+        if self.ident is not None:
+            self._flush_requested.set()
+            return
         try:
             snapshot = self._build_snapshot()
             _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key)
@@ -4845,6 +4883,7 @@ class _PublisherThread(threading.Thread):
         discard trade_history at the exact moment persistence matters most.
         """
         self._stop_event.set()
+        self._flush_requested.set()
 
     def write_final_snapshot(self) -> None:
         """Persist the authoritative FULL final snapshot (status='offline').
@@ -4859,7 +4898,20 @@ class _PublisherThread(threading.Thread):
             snapshot = self._build_snapshot()  # re-reads native ledger incl. final trade
             snapshot["status"] = "offline"
             snapshot["heartbeat_ts"] = int(time.time() * 1000)
-            _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key, final=True)
+            # A periodic write still on the disk must end first; writing over it
+            # would let it land last. Without the lock the state stays "running".
+            lock = getattr(self, "_write_lock", None)
+            if lock is not None and not lock.acquire(timeout=self._FINAL_WRITE_WAIT_S):
+                self._log.warning(
+                    "Could not persist final offline snapshot: a periodic write "
+                    "is still blocked after %.0f s", self._FINAL_WRITE_WAIT_S,
+                )
+                return
+            try:
+                _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key, final=True)
+            finally:
+                if lock is not None:
+                    lock.release()
             self._log.info(
                 "Final offline snapshot persisted: %d trades",
                 len(snapshot.get("trade_history", [])),
@@ -7693,6 +7745,12 @@ def main() -> None:
     )
     log.info("Press Ctrl+C to stop.")
 
+    from backend_nautilus.live.loop_stall import LoopStallRecorder, install_queued_logging
+
+    queued_logging = install_queued_logging()
+    publisher.loop_stall = LoopStallRecorder(node.get_event_loop())
+    publisher.loop_stall.start()
+
     try:
         # node.run() blocks until shutdown
         node.run()
@@ -7701,6 +7759,7 @@ def main() -> None:
     except Exception as exc:
         log.error("TradingNode runtime error: %s", exc, exc_info=True)
     finally:
+        publisher.loop_stall.stop()  # a stopped loop is not a stall
         # Reject queued/new callbacks before producer or recorder teardown.
         if l2_dispatcher is not None:
             l2_dispatcher.close()
@@ -7765,16 +7824,6 @@ def main() -> None:
                         "wait — closing LiveL2Recorder anyway (best-effort; "
                         "some very last in-flight rows may still race)."
                     )
-        if l2_recorder is not None:
-            try:
-                l2_recorder.close()
-            except Exception as _l2_rec_exc:
-                log.warning("LiveL2Recorder close error on shutdown: %s", _l2_rec_exc)
-        publisher.stop()
-        publisher.join(timeout=2.0)
-        if loop_lag_monitor is not None:
-            loop_lag_monitor.stop()
-
         # ADR-005 (SDD-3): on graceful shutdown, on_stop() closes any open native
         # position via close_all_positions() before the node disposes, which updates
         # _native_current_equity via on_position_closed(). State is therefore persisted
@@ -7806,6 +7855,17 @@ def main() -> None:
                 publisher._shutdown_incomplete_reason = shutdown_incomplete_reason
             except Exception:
                 pass
+
+        # Only now, with the close booked, may a slow disk make us wait (T37).
+        if l2_recorder is not None:
+            try:
+                l2_recorder.close()
+            except Exception as _l2_rec_exc:
+                log.warning("LiveL2Recorder close error on shutdown: %s", _l2_rec_exc)
+        publisher.stop()
+        publisher.join(timeout=2.0)
+        if loop_lag_monitor is not None:
+            loop_lag_monitor.stop()
 
         # Save paper state AFTER node.stop() (on_stop has fired, updating equity)
         # but BEFORE node.dispose() — on Windows, node.dispose() can hang (asyncio
@@ -7996,6 +8056,7 @@ def main() -> None:
             _trade_count,
             len(strategy_inst.signals),
         )
+        queued_logging.close()
     if _warm_restore_failed.is_set():
         sys.exit(3)
 

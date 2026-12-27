@@ -1173,3 +1173,7 @@ state persists capital, position, pending exit and the incomplete reason;
 - Streams de mercado (`MarketStreamResubscriber`, paper, testnet y mainnet): si tras reconectar falla el `SUBSCRIBE`, o no llegan datos en 5 s, se repite hasta que cada stream envía (espera creciente hasta 30 s). Mientras tanto no hay entradas (`market_stream_resubscribing`), con un CRITICAL y una línea al volver; el snapshot lleva `market_stream`. La medición de `data_delay` (S21) no ve un stream mudo: solo mide eventos que llegan.
 
 Queda sin tocar: la tarea periódica de instrumentos del cliente de datos muere ante un error que no sea `BinanceError`; desde entonces no se recargan las definiciones del instrumento (tick, lote, nocional mínimo) hasta reiniciar.
+
+## T37 — entre el fill y su stop no se espera a nadie (S6)
+
+En live, nada entre el fill de una entrada y el envío de su stop espera disco, pipe ni lock: `flush_now` solo despierta al hilo publicador (también durante el apagado; el último estado lo escribe el dueño del apagado, después del cierre), el `on_stop` de los grabadores no espera al disco, el `LiveFillRecorder` no retiene el lock del buffer durante la escritura y los handlers de `logging` escriben desde un hilo propio. Ver `docs/OPERATIONS_RUNBOOK.md` § «Loop detenido en sesiones live». Replay no cambia.
