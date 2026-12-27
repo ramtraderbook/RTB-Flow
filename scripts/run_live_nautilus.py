@@ -3852,6 +3852,8 @@ class _PublisherThread(threading.Thread):
         self._SNAPSHOT_FILE_TMP = snapshot_file_tmp
         self._signing_key = signing_key
         self._stop_event = threading.Event()
+        self._flush_requested = threading.Event()
+        self.loop_stall = None
         self._log = logging.getLogger("live.publisher")
         self._equity_history: list[list] = []   # [[ts_ms, capital], ...]
         self._ohlc_5m_buffer: list[dict] = []   # ring buffer of 5m OHLC bars
@@ -4641,6 +4643,7 @@ class _PublisherThread(threading.Thread):
             **({"market_data": self._market_data_getter()} if self._market_data_getter else {}),
             **({"depth_feed": depth_feed_status} if depth_feed_status is not None else {}),
             "loop_lag": loop_lag_stats,
+            **({"loop_stall": self.loop_stall.stats()} if self.loop_stall is not None else {}),
             **(
                 {"loop_lag_startup": loop_lag_startup}
                 if loop_lag_startup is not None else {}
@@ -4779,7 +4782,11 @@ class _PublisherThread(threading.Thread):
 
     def run(self) -> None:
         os.makedirs(os.path.dirname(self._SNAPSHOT_FILE), exist_ok=True)
-        while not self._stop_event.wait(self._INTERVAL_S):
+        while True:
+            self._flush_requested.wait(self._INTERVAL_S)
+            self._flush_requested.clear()
+            if self._stop_event.is_set():
+                break
             try:
                 snapshot = self._build_snapshot()
                 # G16 fix (fix/live-order-lifecycle-r1): re-check the stop
@@ -4808,7 +4815,10 @@ class _PublisherThread(threading.Thread):
                 self._log.debug("Publisher error: %s", exc)
 
     def flush_now(self) -> None:
-        """Synchronous, event-driven snapshot flush (G9 defensive fix).
+        """Event-driven snapshot flush (G9 defensive fix).
+
+        While the publisher thread runs this only wakes it, so the strategy
+        never waits for the disk (T37); without the thread it writes here.
 
         Wired to `strategy._config.live_snapshot_flush_callback` in `main()`
         (all 3 live lanes) and called by `YAMLSignalStrategy.on_position_opened`/
@@ -4829,6 +4839,9 @@ class _PublisherThread(threading.Thread):
         Best-effort: never raises — a snapshot write failure must never
         affect order/position handling on the calling (strategy event) thread.
         """
+        if self.is_alive() and not self._stop_event.is_set():
+            self._flush_requested.set()
+            return
         try:
             snapshot = self._build_snapshot()
             _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key)
@@ -4845,6 +4858,7 @@ class _PublisherThread(threading.Thread):
         discard trade_history at the exact moment persistence matters most.
         """
         self._stop_event.set()
+        self._flush_requested.set()
 
     def write_final_snapshot(self) -> None:
         """Persist the authoritative FULL final snapshot (status='offline').
@@ -7693,6 +7707,12 @@ def main() -> None:
     )
     log.info("Press Ctrl+C to stop.")
 
+    from backend_nautilus.live.loop_stall import LoopStallRecorder, install_queued_logging
+
+    queued_logging = install_queued_logging()
+    publisher.loop_stall = LoopStallRecorder(node.get_event_loop())
+    publisher.loop_stall.start()
+
     try:
         # node.run() blocks until shutdown
         node.run()
@@ -7701,6 +7721,7 @@ def main() -> None:
     except Exception as exc:
         log.error("TradingNode runtime error: %s", exc, exc_info=True)
     finally:
+        publisher.loop_stall.stop()  # a stopped loop is not a stall
         # Reject queued/new callbacks before producer or recorder teardown.
         if l2_dispatcher is not None:
             l2_dispatcher.close()
@@ -7996,6 +8017,7 @@ def main() -> None:
             _trade_count,
             len(strategy_inst.signals),
         )
+        queued_logging.close()
     if _warm_restore_failed.is_set():
         sys.exit(3)
 

@@ -150,6 +150,8 @@ class LiveFillRecorder(Actor):
         # Shared lock: periodic flush and on_stop flush must never race on
         # the same JSONL file.
         self._flush_lock = threading.Lock()
+        # Guards only the buffer; the loop thread takes it, so no I/O under it.
+        self._buffer_lock = threading.Lock()
 
         # client_order_id -> OrderSubmitted.ts_event (ms), for latency-to-fill.
         self._submit_ts: dict[str, int] = {}
@@ -375,17 +377,7 @@ class LiveFillRecorder(Actor):
             "tags": tags,
             "position_id": str(position_id) if position_id is not None else None,
         }
-        # Hold the same lock used by _flush_locked's snapshot+drain so an
-        # append can never interleave with a flush in progress. Without
-        # this, a flush that snapshots the buffer while it is AT maxlen can
-        # have concurrent appends evict FRONT rows already in the snapshot
-        # (harmless -- they get written anyway), but the flush's blind
-        # `popleft(written)` drain afterwards then removes that many
-        # NEWEST rows that were never written, silently losing the newest
-        # fills instead of the intended oldest ones. The critical section
-        # is a single deque append (O(1), uncontended in the common case)
-        # -- negligible latency added to the observe-only order-event path.
-        with self._flush_lock:
+        with self._buffer_lock:
             buffer_was_full = len(self._buffer) >= self._buffer.maxlen
             self._buffer.append(row)  # deque(maxlen=...) silently drops oldest if full
         if buffer_was_full:
@@ -417,30 +409,27 @@ class LiveFillRecorder(Actor):
             self._executor.submit(self._flush_locked)
 
     def _flush_locked(self) -> None:
-        """Write-then-clear under flush lock (append-only JSONL write)."""
+        """Take the buffered rows and append them; on failure put them back."""
         self._flush_pending.clear()
-        with self._flush_lock:
-            if not self._buffer:
+        with self._flush_lock:  # one writer at a time keeps the row order
+            with self._buffer_lock:
+                rows = list(self._buffer)
+                self._buffer.clear()
+            if not rows:
                 return
-            rows = list(self._buffer)
-            written = len(rows)
             try:
                 self._write_jsonl(rows)
             except Exception as exc:
+                with self._buffer_lock:
+                    # Back at the front; at the cap the oldest rows drop.
+                    pending = rows + list(self._buffer)
+                    self._buffer.clear()
+                    self._buffer.extend(pending)
                 logger.error(
                     "LiveFillRecorder flush error (%d rows pending): %s",
-                    len(self._buffer),
+                    len(pending),
                     exc,
                 )
-                return
-            # Remove exactly the rows just written from the front. Appends
-            # in _buffer_fill also hold _flush_lock (see there), so no
-            # append can interleave with this snapshot+drain -- popleft(N)
-            # always removes exactly the N rows that were just written,
-            # never a newer row appended mid-flush.
-            for _ in range(written):
-                if self._buffer:
-                    self._buffer.popleft()
 
     def _write_jsonl(self, rows: list[dict]) -> None:
         os.makedirs(self._capture_dir, exist_ok=True)

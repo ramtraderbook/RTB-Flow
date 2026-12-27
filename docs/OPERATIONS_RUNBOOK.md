@@ -113,6 +113,17 @@ Cuando aparece el warning `Data delay ...` (limitado por frecuencia, máximo uno
 3. Si el retraso vuelve cerca de `baseline_ms`, `entry_hold` pasa a `false` y las entradas se reevalúan solas; un stream que se detiene también deja de retener tras `hold_ttl_s`. Si persiste con CPU libre, revisar la cola de datos, la conectividad del feed y los logs de la sesión antes de reiniciar; no hace falta tocar stops ni posiciones.
 4. En `bar_close` y en Replay/Cribado esta medición y el pump no se activan: el snapshot de `bar_close` no añade `data_delay`/`data_pump` y el comportamiento es el histórico.
 
+## Loop detenido en sesiones live (T37/S6)
+
+Si el loop de una sesión paper/testnet se detiene más de 500 ms, al reanudarse queda UN `WARNING` de `live.loop_stall` y una entrada en `loop_stall` del snapshot (`count`, `max_s`, últimos 8 episodios; `in_progress` mientras dura). Cómo leerlo:
+
+- `loop_thread_cpu_s` cercano a `duration_s`: el loop estaba trabajando; mirar `stack`.
+- CPU del hilo casi 0 y `stack` en una llamada de disco, pipe o lock: estaba esperando.
+- `watcher_max_gap_s` grande o `stack` ausente: tampoco corrió el hilo vigía (GIL retenido o proceso sin CPU o paginando); ver `page_faults` y `process_cpu_s`.
+- `gc_full_collection_s` o `gc_running_generation`: colección completa de basura.
+
+Durante la sesión los logs de Python se escriben desde el hilo `LogWriter` (mismo orden; se vacían antes de salir): un stdout bloqueado no frena las órdenes. El snapshot de un fill lo escribe el hilo publicador, no el loop.
+
 ## Reconciliación periódica (S19, S20, S21)
 
 Las sesiones con órdenes contra un venue real (`--testnet-exec` con cualquier modo de evaluación y `--real`/`--mainnet-exec`) fallan cerradas con exit 2 tras `node.build()` si no hay un cliente de ejecución registrado para `BINANCE` (por ejemplo, una factory que no hereda de `LiveExecClientFactory` y el builder rechaza). En sesiones intrabar, el mismo chequeo exige además el *data pump* y el `PeriodicMassStatusReconciler` instalados; ya no alcanza con un warning. El string de error nombra la protección o el cliente faltante.
