@@ -584,6 +584,7 @@ class IntrabarProtection:
         self.pending_cancels[text] = {
             "next_ms": max(float(next_ms), float(now) + 1.0),
             "is_stop": bool(is_stop),
+            "held_for_cover": bool(existing and existing.get("held_for_cover")),
         }
 
     def _clear_cancel_tracking(self, cid: str, *, terminal: bool = False) -> None:
@@ -603,8 +604,8 @@ class IntrabarProtection:
     def _cover_stays_without(self, cid: str) -> bool:
         """The rule for every stop cancel: the open position stays covered.
 
-        Counted: executing stops, a close on its way and the other accepted
-        stops whose own cancel has not left.
+        Counted: executing stops and the other accepted stops whose own cancel
+        has not left. A close on its way is not cover: it may never land.
         """
         if self._venue_flat_confirmed or self._foreign_position_untouched():
             return True
@@ -614,7 +615,7 @@ class IntrabarProtection:
             item["client_order_id"] == cid for item in accepted
         ):
             return True
-        cover = state["executing_qty"] + state["close_in_flight_qty"] + sum(
+        cover = state["executing_qty"] + sum(
             item["leaves_qty"] for item in accepted
             if item["client_order_id"] != cid and not item["pending_cancel"]
         )
@@ -648,6 +649,8 @@ class IntrabarProtection:
         now = self._now_ms(None)
         if is_stop and not self._cover_stays_without(text):
             self._schedule_pending_cancel(now, text, is_stop=True)
+            if text in self.pending_cancels:  # released once flat
+                self.pending_cancels[text]["held_for_cover"] = True
             return False
         if (
             not force
@@ -4266,6 +4269,13 @@ class IntrabarProtection:
             return
         exclude = _cid(exclude_cid) if exclude_cid is not None else None
         position_open = getattr(self.s, "_current_position", None) is not None
+        if self._venue_flat_confirmed:
+            # A cancel held for cover is due now, not at its retry slot: a
+            # silent market would leave the stop of a flat position resting.
+            for cid, rec in list(self.pending_cancels.items()):
+                if cid != exclude and rec.get("held_for_cover"):
+                    self.pending_cancels.pop(cid, None)
+                    self._cancel_order_cid(cid, is_stop=True, force=True)
         prov_cancel = self._prov_state
         ids = set(self.stop_ids)
         primary = _cid(getattr(self.s, "_bracket_sl_id", None))

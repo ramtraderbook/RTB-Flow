@@ -1534,8 +1534,17 @@ class PeriodicMassStatusReconciler:
             other = str(getattr(row, "clientAlgoId", "") or "")
             if other == cid or other in self._final_absence_cids:
                 continue
-            row_side = getattr(row, "side", "")
-            if str(getattr(row_side, "value", row_side)).upper() == side:
+            kind, status, row_side = (
+                str(getattr(value, "value", value)).upper() for value in (
+                    getattr(row, name, "")
+                    for name in ("orderType", "algoStatus", "side")
+                )
+            )
+            if (kind, status, row_side) != ("STOP_MARKET", "NEW", side):
+                continue
+            if getattr(row, "closePosition", False):
+                return True
+            if getattr(row, "reduceOnly", False):
                 cover += float(getattr(row, "quantity", 0.0) or 0.0)
         return cover + 1e-9 >= abs(net)
 
