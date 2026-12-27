@@ -1177,3 +1177,11 @@ Queda sin tocar: la tarea periódica de instrumentos del cliente de datos muere 
 ## T37 — entre el fill y su stop no se espera a nadie (S6)
 
 En live, nada entre el fill de una entrada y el envío de su stop espera disco, pipe ni lock: `flush_now` solo despierta al hilo publicador (también durante el apagado; el último estado lo escribe el dueño del apagado, después del cierre), el `on_stop` de los grabadores no espera al disco, el `LiveFillRecorder` no retiene el lock del buffer durante la escritura y los handlers de `logging` escriben desde un hilo propio. Ver `docs/OPERATIONS_RUNBOOK.md` § «Loop detenido en sesiones live». Replay no cambia.
+
+## Close-position net (S30)
+
+Testnet and mainnet code (which stays closed), only with native brackets (intrabar, or bar_close with `--native-brackets`). Paper and Replay have none.
+
+After the first fill of an own entry, `backend_nautilus/live/position_net.py` sends one `STOP_MARKET` with `closePosition=true` (client id `RTBNET-...`), 20 bps beyond the initial stop, on last price like the working stop. It is not a Nautilus order, never moves, is never resized and nothing waits for it. It is cancelled when the position is flat, also at the ordered end of the session. A refusal or unknown answer is retried once, then only logged. Snapshot field `position_net`: `none`, `working`, `refused`. If it fires, the fill is part of the episode with exit reason `position_net`.
+
+Known noise: Nautilus 1.231 cannot read a `closePosition` order without quantity and logs "Skipping algo order during reconciliation" when it reconciles with the net resting.

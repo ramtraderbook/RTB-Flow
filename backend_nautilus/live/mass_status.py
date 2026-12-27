@@ -145,6 +145,7 @@ from nautilus_trader.model.enums import (
 from nautilus_trader.model.identifiers import ClientOrderId, PositionId, VenueOrderId
 from nautilus_trader.model.objects import Quantity
 
+from backend_nautilus.live.position_net import is_net_cid
 from backend_nautilus.live import provisional_stop as provisional
 from backend_nautilus.live.binance_exec_client import age_ms
 
@@ -1485,6 +1486,9 @@ class PeriodicMassStatusReconciler:
         ):
             return {"discarded": True, "reason": "incomplete"}
         self._note_rest_open_orders(open_orders, open_algo, positions)
+        net = getattr(self._strategy, "_live_position_net", None)
+        if net is not None:
+            net.on_venue_read(open_algo, abs(self._net_from_position_rows(positions)) <= 1e-9)
         return {
             "discarded": False,
             "positions": positions,
@@ -1532,8 +1536,8 @@ class PeriodicMassStatusReconciler:
         cover = 0.0
         for row in open_algo or []:
             other = str(getattr(row, "clientAlgoId", "") or "")
-            if other == cid or other in self._final_absence_cids:
-                continue
+            if other == cid or other in self._final_absence_cids or is_net_cid(other):
+                continue  # the net is never counted as the cover of a stop
             kind, status, row_side = (
                 str(getattr(value, "value", value)).upper() for value in (
                     getattr(row, name, "")
@@ -2322,6 +2326,8 @@ class PeriodicMassStatusReconciler:
             side = "BUY" if buyer else "SELL"
             group_qty = sum(float(take) for _trade, take in items)
             if cid:
+                if is_net_cid(cid):
+                    return None  # our net fired: not a hand position
                 if cid in session_cids:
                     # A real venue answer links this trade to an own session
                     # order: identity is confirmed (not foreign).

@@ -192,3 +192,13 @@ En ventana planificada, detener primero Lab y luego Data con sus comandos `stop`
 - `scripts/start_data_split.cmd`, `scripts/start_lab.cmd`, `scripts/start_lab_ui.cmd`, `scripts/start_monitor.cmd`.
 - `scripts/supervisor.py`, `scripts/lab_supervisor.py`, `scripts/data_freshness_monitor.py`, `scripts/trading_supervisor.py`.
 - `docs/DEPTH_AND_SUPERVISOR.md`, `docs/STRATEGY_PROMOTION_WORKFLOW.md` y `CLAUDE.md` (cache y fidelity).
+
+## Close-position net: testnet probe
+
+`scripts/probe_close_position_stop.py` places small real orders on Binance Futures **testnet** (it refuses any other URL) and prints what the venue does with a `closePosition` stop. Run it only with no bot session on that account and with BTCUSDT flat and without orders; it refuses otherwise and always ends that way. Raw answers, without keys, go to `logs/probe_close_position_<time>.json`.
+
+```bash
+.venv-nautilus/Scripts/python.exe -B scripts/probe_close_position_stop.py
+```
+
+A resting `RTBNET-` order is the net of a session (see `docs/SIGNAL_ENGINE.md`); an armed start refuses while it rests, as with any order.
