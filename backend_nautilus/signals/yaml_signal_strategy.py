@@ -7022,6 +7022,8 @@ class YAMLSignalStrategy(Strategy):
         }
         if YAMLSignalStrategy._s37_active(self):
             self._pending_native_entry["native_entry_flow"] = True
+        # Live intrabar episodes never reach _submit_protective_orders' reset.
+        self._bracket_sl_trailing_raised = False
 
         if (
             _live_intrabar_active(self)

@@ -7316,6 +7316,10 @@ def main() -> None:
             # for TradingNodeBuilder to inject the portfolio into the exec client.
             node.add_exec_client_factory("BINANCE", SandboxLiveExecClientFactory)
             node.build()
+            from backend_nautilus.live.paper_fees import pin_paper_fees
+            pin_paper_fees(
+                node, live_config.paper_maker_fee_rate, live_config.paper_fee_rate, log,
+            )
             _install_market_resubscribe(node, strategy_inst, log)
             if _intrabar_run_requires_brackets:
                 _install_intrabar_data_pump(node, log)
