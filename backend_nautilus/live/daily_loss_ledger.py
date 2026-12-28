@@ -202,6 +202,7 @@ class DailyLossLedger:
         self._max_future_skew_s = float(max_future_skew_s)
         self._days: dict[str, float] = {}
         self._declared: dict[str, float] = {}
+        self._declared_incidents: set[str] = set()
         self._tripped_days: set[str] = set()
         self._unresolved_result_day: Optional[str] = None
         self._session_open = False
@@ -294,6 +295,7 @@ class DailyLossLedger:
         if not self.path.exists():
             self._days = {}
             self._declared = {}
+            self._declared_incidents = set()
             self._tripped_days = set()
             self._unresolved_result_day = None
             return
@@ -405,8 +407,16 @@ class DailyLossLedger:
                 raise DailyLossLedgerFuture(
                     f"daily-loss ledger unresolved_result_day is in the future: {self.path}"
                 )
+        incidents_raw = data.get("declared_incidents", [])
+        if not isinstance(incidents_raw, list) or any(
+            not isinstance(item, str) or not item for item in incidents_raw
+        ):
+            raise DailyLossLedgerUnreadable(
+                "daily-loss ledger declared_incidents is not a list of strings"
+            )
         self._days = parsed
         self._declared = declared
+        self._declared_incidents = set(incidents_raw)
         self._tripped_days = tripped
         self._unresolved_result_day = unresolved_raw
         self._session_open = bool(data.get("session_open", False))
@@ -434,6 +444,7 @@ class DailyLossLedger:
                 for day in all_days
             },
             "tripped_days": sorted(self._tripped_days),
+            "declared_incidents": sorted(self._declared_incidents),
             "unresolved_result_day": self._unresolved_result_day,
             "session_open": self._session_open,
             "updated_at_ts": float(self._now_fn()),
@@ -523,12 +534,16 @@ class DailyLossLedger:
 
     # ── operator declarations / kill-switch day state ───────────────────────
     def declare_result(
-        self, pnl_usdt: float, exchange_ts_ns: Optional[int] = None,
+        self, pnl_usdt: float, exchange_ts_ns: Optional[int] = None, *,
+        vanished_position: bool = False, incident_key: Optional[str] = None,
     ) -> float:
         """Record an operator-declared realized result for the UTC day.
 
-        The declaration is clamped to <= 0: it can only lower or keep the
-        remaining budget, never increase it. Returns the effective value.
+        Booked at most once per incident: only while an unresolved-result mark
+        exists for the day or for a vanished-position reconciliation, and the
+        mark is cleared in the same atomic write. The declaration is clamped
+        to <= 0: it can only lower or keep the remaining budget, never increase
+        it. Returns the effective value (0.0 when nothing was booked).
         """
         if isinstance(pnl_usdt, bool):
             raise ValueError("declared pnl must be numeric")
@@ -537,8 +552,21 @@ class DailyLossLedger:
             raise ValueError("declared pnl must be finite")
         effective = min(0.0, value)
         day = self.utc_day_for_ts(exchange_ts_ns)
+        has_mark = self._unresolved_result_day == day
+        if not has_mark and not vanished_position:
+            return 0.0
+        key = incident_key
+        if key is None and vanished_position:
+            key = f"vanished:{day}:{effective:.8f}"
+        if key is not None:
+            if key in self._declared_incidents:
+                if has_mark:
+                    self._unresolved_result_day = None
+                    self._persist()
+                return 0.0
+            self._declared_incidents.add(key)
         self._declared[day] = self._declared.get(day, 0.0) + effective
-        if self._unresolved_result_day == day:
+        if has_mark:
             self._unresolved_result_day = None
         self._persist()
         return effective

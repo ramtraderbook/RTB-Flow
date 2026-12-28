@@ -101,6 +101,7 @@ def _make_publisher(tmp_path, strategy, *, node=None):
         snapshot_file_tmp=str(tmp_path / "snapshot.json.tmp"),
         node=node,
         instrument_id="BTCUSDT-PERP.BINANCE",
+        execution_venue="binance_testnet",
     )
 
 
@@ -257,6 +258,7 @@ def test_whole_chain_dead_process_with_only_open_orders_marks_session_and_fleet(
         snapshot_file_tmp=str(snapshot_path) + ".tmp",
         node=None,
         instrument_id="BTCUSDT-PERP.BINANCE",
+        execution_venue="binance_testnet",
     )
     snapshot = publisher._build_snapshot()
     assert snapshot["position"] is None

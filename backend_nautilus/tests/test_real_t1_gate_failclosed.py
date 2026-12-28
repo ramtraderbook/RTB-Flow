@@ -537,8 +537,10 @@ def test_declared_positive_result_cannot_increase_budget(tmp_path):
         today = _utc_day()
         ledger.record_realized(-5.0, _ns_for_day(today))
         before = ledger.remaining(today, 25.0)
+        ledger.mark_unresolved_result(today)
         ledger.declare_result(+50.0, _ns_for_day(today))
         assert ledger.remaining(today, 25.0) == pytest.approx(before)
+        ledger.mark_unresolved_result(today)
         ledger.declare_result(-10.0, _ns_for_day(today))
         assert ledger.remaining(today, 25.0) == pytest.approx(before - 10.0)
     finally:
@@ -563,6 +565,7 @@ def test_declare_daily_result_cli_option_and_validation(tmp_path, monkeypatch):
     ledger = _open_ledger(tmp_path)
     try:
         log = logging.getLogger("test")
+        ledger.mark_unresolved_result(_utc_day())
         runner._apply_declared_daily_result(ledger, -12.5, log)
         assert ledger.declared_for_day(_utc_day()) == pytest.approx(-12.5)
         with pytest.raises(SystemExit):

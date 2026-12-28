@@ -334,14 +334,17 @@ def _flatten_symbol(snapshot: dict) -> str:
     return raw or "BTCUSDT"
 
 
-def _flatten_command(snapshot: dict, *, fresh: bool) -> str:
+def _flatten_command(snapshot: dict, *, fresh: bool) -> str | None:
+    venue = snapshot.get("execution_venue")
+    if venue not in ("binance_testnet", "binance_mainnet"):
+        return None
     venv = (
         ".venv-nautilus/Scripts/python.exe" if os.name == "nt"
         else ".venv-nautilus/bin/python"
     )
     symbol = _flatten_symbol(snapshot)
     parts = [venv, "scripts/flatten_venue.py"]
-    if snapshot.get("mode") == "mainnet":
+    if venue == "binance_mainnet":
         parts += ["--mainnet", "--flatten", "--confirm", f"FLATTEN-MAINNET-{symbol}"]
     else:
         parts += ["--flatten", "--confirm", f"FLATTEN-{symbol}"]

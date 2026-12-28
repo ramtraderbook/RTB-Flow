@@ -30,6 +30,8 @@ def _snapshot(**overrides) -> dict:
         "status": "offline",
         "mode": "testnet",
         "session_id": "s1",
+        "strategy": "probe_strategy",
+        "strategy_yaml_sha256": "a" * 64,
         "pnl_total": 10.0,
         "heartbeat_ts": int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp() * 1000),
         "gate_status": {"enabled": True, "dry_run": False},
@@ -84,6 +86,8 @@ def test_derive_writes_venue_proof_fields(tmp_path):
     entry = evidence["sessions"][0]
     assert entry["execution_venue"] == "binance_testnet"
     assert entry["venue_order_ids"] == ["v-entry-1", "v-exit-1"]
+    assert entry["strategy"] == "probe_strategy"
+    assert entry["strategy_yaml_sha256"] == "a" * 64
 
 
 def _evidence(tmp_path: Path, **fields) -> Path:
@@ -126,7 +130,9 @@ def test_gate_accepts_derived_evidence_with_venue_proof(tmp_path):
     _write_snapshot(root, "real", _snapshot(session_id="real"))
     out = tmp_path / "out.json"
     assert deriver.main(["--sessions-dir", str(root), "--out", str(out)]) == 0
-    assert validate_mainnet_evidence(str(out), 1) is True
+    assert validate_mainnet_evidence(
+        str(out), 1, strategy="probe_strategy", strategy_yaml_sha256="a" * 64,
+    ) is True
 
 
 def test_snapshot_publisher_states_execution_venue():

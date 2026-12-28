@@ -1579,11 +1579,23 @@ def _reject_intrabar_evaluation_live(
     spawn.
     """
     if mainnet:
-        from backend_nautilus.live.live_scope import mainnet_unsupported_reason
+        from backend_nautilus.live.live_scope import (
+            intrabar_native_brackets_reason,
+            mainnet_unsupported_reason,
+        )
 
         reason = mainnet_unsupported_reason(
             loaded_strategy,
             native_protection_enabled=mainnet_native_protection_enabled,
+        )
+        if reason:
+            print(f"ERROR: {reason}", file=sys.stderr)
+            sys.exit(2)
+        reason = intrabar_native_brackets_reason(
+            loaded_strategy,
+            native_brackets=native_brackets,
+            lane_label="MAINNET (--real/--mainnet-exec)",
+            lift="allowed on mainnet only with MAINNET_NATIVE_PROTECTION_ENABLED=true",
         )
         if reason:
             print(f"ERROR: {reason}", file=sys.stderr)
@@ -2047,6 +2059,12 @@ def _apply_declared_daily_result(ledger: Any, raw: Any, log: Any) -> float:
         raise AssertionError("unreachable")  # pragma: no cover
     try:
         effective = ledger.declare_result(value)
+        if effective == 0.0 and value < 0.0:
+            log.warning(
+                "--declare-daily-result=%s was not booked: there is no "
+                "unresolved-result mark or vanished position for this incident.",
+                value,
+            )
     except Exception as exc:
         message = (
             f"ERROR: could not record --declare-daily-result in the daily-loss "
@@ -2203,6 +2221,16 @@ def _resolve_shutdown_close_wait_s() -> float:
         return value
     except (TypeError, ValueError):
         return SHUTDOWN_CLOSE_WAIT_S
+
+
+def _shutdown_result_incomplete_reason(
+    strategy: Any, shutdown_incomplete_reason: Optional[str],
+) -> Optional[str]:
+    """Any incomplete result of the session (booking or earlier ledger check)."""
+    if shutdown_incomplete_reason:
+        return shutdown_incomplete_reason
+    reason = getattr(strategy, "_native_result_incomplete_reason", None)
+    return str(reason) if reason else None
 
 
 def _wait_for_shutdown_close_booking(
@@ -3439,11 +3467,14 @@ def _resolve_vanished_position_result(
                 f"{lane} invalid declared daily result: {declared_result_usdt!r} "
                 "(must be a finite number of USDT)"
             ) from exc
-        effective = min(0.0, value)
         if ledger is not None:
+            incident_key = "vanished:" + today + ":" + json.dumps(
+                persisted_position, sort_keys=True, default=str,
+            )
             try:
-                if ledger.declared_for_day(today) != effective:
-                    ledger.declare_result(value)
+                ledger.declare_result(
+                    value, vanished_position=True, incident_key=incident_key,
+                )
             except Exception as exc:
                 raise exc_cls(
                     f"{lane} could not record the declared daily result in the "
@@ -7001,10 +7032,6 @@ def _build_real_venue_session(
             declared_result_usdt=getattr(args, "declare_daily_result", None),
         )
         exec_gate.daily_loss_ledger = ledger
-        if getattr(args, "declare_daily_result", None) is not None:
-            _apply_declared_daily_result(
-                ledger, args.declare_daily_result, log,
-            )
     return node, exec_gate, ledger, execution_venue
 
 
@@ -7045,8 +7072,8 @@ def main() -> None:
         and not _mainnet_native_protection_enabled()
     ):
         print(
-            "ERROR: --native-brackets is only allowed for paper or --testnet-exec "
-            "(or on mainnet with MAINNET_NATIVE_PROTECTION_ENABLED=true).\n"
+            "ERROR: --native-brackets is only allowed for paper or --testnet-exec. "
+            "On mainnet it requires MAINNET_NATIVE_PROTECTION_ENABLED=true.\n"
             "The mainnet lane (--real/--mainnet-exec) keeps bar-close exits unless "
             "MAINNET_NATIVE_PROTECTION_ENABLED is clearly true. Remove --native-brackets "
             "or set the setting explicitly.",
@@ -7818,6 +7845,8 @@ def main() -> None:
             binance_env,
             live_config.mainnet_evidence_path,
             live_config.mainnet_min_testnet_sessions,
+            args.strategy,
+            loaded_strategy.sha256,
         )
 
         # Gate 4 — operator confirm token. Mismatch/missing → exit 2. Never logs
@@ -8061,6 +8090,21 @@ def main() -> None:
     else:
         reconciliation_result = _reconcile_paper_state(
             strategy_inst, paper_state, portfolio_position=None
+        )
+
+    # JD-A-009: a declaration is booked only after reconciliation accepted the
+    # launch, and only for an unresolved mark (vanished positions already booked
+    # their own declaration inside reconciliation). A refused launch books none.
+    if (
+        _daily_loss_ledger is not None
+        and getattr(args, "declare_daily_result", None) is not None
+        and not (
+            isinstance(reconciliation_result, dict)
+            and reconciliation_result.get("declared_result_usdt") is not None
+        )
+    ):
+        _apply_declared_daily_result(
+            _daily_loss_ledger, args.declare_daily_result, log,
         )
 
     # ── LiveTradeRecorder: side-car actor (SDD-3 PR2) ──────────────────────────
@@ -8480,7 +8524,9 @@ def main() -> None:
 
         # Only now, with the close booked, may a slow disk make us wait (T37).
         if _daily_loss_ledger is not None:
-            _daily_loss_ledger.close(clean=not shutdown_incomplete_reason)
+            _daily_loss_ledger.close(clean=not _shutdown_result_incomplete_reason(
+                strategy_inst, shutdown_incomplete_reason,
+            ))
         if l2_recorder is not None:
             try:
                 l2_recorder.close()

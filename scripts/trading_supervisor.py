@@ -199,14 +199,17 @@ def _flatten_symbol(snapshot: dict) -> str:
     return raw or "BTCUSDT"
 
 
-def _flatten_command(snapshot: dict, *, fresh: bool = False) -> str:
+def _flatten_command(snapshot: dict, *, fresh: bool = False) -> str | None:
+    venue = snapshot.get("execution_venue")
+    if venue not in ("binance_testnet", "binance_mainnet"):
+        return None
     venv = (
         ".venv-nautilus/Scripts/python.exe" if os.name == "nt"
         else ".venv-nautilus/bin/python"
     )
     symbol = _flatten_symbol(snapshot)
     parts = [venv, "scripts/flatten_venue.py"]
-    if snapshot.get("mode") == "mainnet":
+    if venue == "binance_mainnet":
         parts += ["--mainnet", "--flatten", "--confirm", f"FLATTEN-MAINNET-{symbol}"]
     else:
         parts += ["--flatten", "--confirm", f"FLATTEN-{symbol}"]
@@ -470,6 +473,15 @@ class NodeSupervisor:
                     f"[{self.spec.name}] extra_args must not repeat --strategy "
                     f"(got {arg!r}); the supervisor supplies the declared strategy "
                     f"{self.spec.strategy!r}."
+                )
+            if (
+                len(name) >= 3
+                and "--declare-daily-result".startswith(name)
+            ):
+                raise ValueError(
+                    f"[{self.spec.name}] extra_args must not include "
+                    f"--declare-daily-result (got {arg!r}); the operator supplies "
+                    "a daily-result declaration explicitly when arming."
                 )
 
     def _strategies_dir_for_validation(self) -> str:

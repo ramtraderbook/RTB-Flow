@@ -74,6 +74,7 @@ def _snapshot(**overrides):
         "status": "running",
         "mode": "testnet",
         "symbol": "BTCUSDT-PERP",
+        "execution_venue": "binance_testnet",
         "heartbeat_ts": 1_000_000,  # ms; fresh relative to now=1000.0s
         "position": None,
     }
@@ -210,6 +211,7 @@ def test_absent_safety_fields_stay_missing_and_zeros_are_false(tmp_path):
 def test_mainnet_dead_node_command_uses_mainnet_flag_and_confirmation(tmp_path):
     node, proc, _ = _node(tmp_path, _snapshot(
         position=POSITION, mode="mainnet", symbol="BTCUSDT-PERP",
+        execution_venue="binance_mainnet",
     ))
     node.start(100.0)
     proc.poll.return_value = 1
@@ -232,3 +234,50 @@ def test_supervisor_never_flattens_or_writes_flatten_request(tmp_path):
     source = inspect.getsource(ts)
     assert "flatten.request" not in source
     assert "venue_flatten" not in source
+
+
+def test_flatten_command_only_for_venue_execution_lane(tmp_path):
+    base = _snapshot(
+        position=POSITION, symbol="BTCUSDT-PERP",
+        heartbeat_ts=None,
+    )
+    for venue, mode in ((None, "testnet"), ("simulated", "testnet"), ("simulated", "paper")):
+        snap = dict(base, mode=mode)
+        snap.pop("execution_venue", None)
+        if venue is not None:
+            snap["execution_venue"] = venue
+        node, proc, _ = _node(tmp_path / f"{venue}-{mode}", snap)
+        node.start(100.0)
+        proc.poll.return_value = 1
+        node.tick(101.0)
+        entry = node.to_fleet_dict()
+        assert entry["possible_open_position"] is True
+        assert entry["flatten_command"] is None
+    # The lane comes from execution_venue, not mode.
+    node, proc, _ = _node(tmp_path / "venue-lane", dict(
+        base, mode="paper", execution_venue="binance_mainnet",
+    ))
+    node.start(100.0)
+    proc.poll.return_value = 1
+    node.tick(101.0)
+    assert node.to_fleet_dict()["flatten_command"] == _expected_command(
+        "mainnet", "BTCUSDT", fresh=False,
+    )
+
+
+def test_supervisor_refuses_declare_daily_result_in_extra_args(tmp_path):
+    spec = NodeSpec(
+        name="node_declare", strategy="momentum_long", session_id="sid_declare",
+        venv_python="/fake/python",
+        extra_args=["--declare-daily-result", "-5"],
+    )
+    node = NodeSupervisor(spec, str(tmp_path), spawn_fn=lambda cmd: _proc())
+    with pytest.raises(ValueError, match="declare-daily-result"):
+        node._build_cmd()
+    spec_eq = NodeSpec(
+        name="node_declare_eq", strategy="momentum_long", session_id="sid_declare_eq",
+        venv_python="/fake/python",
+        extra_args=["--declare-daily-result=-5"],
+    )
+    with pytest.raises(ValueError, match="declare-daily-result"):
+        NodeSupervisor(spec_eq, str(tmp_path), spawn_fn=lambda cmd: _proc())._build_cmd()

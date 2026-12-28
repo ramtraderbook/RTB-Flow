@@ -691,6 +691,8 @@ def _parse_ended_at(raw: object) -> Optional[datetime]:
 def validate_mainnet_evidence(
     evidence_path: "str | Path",
     min_sessions: int,
+    strategy: Optional[str] = None,
+    strategy_yaml_sha256: Optional[str] = None,
     *,
     max_age_days: Optional[float] = None,
     now: Optional[datetime] = None,
@@ -830,6 +832,18 @@ def validate_mainnet_evidence(
             # S2: a plain --testnet/paper-fill session (or an old snapshot
             # without the field) cannot prove real testnet venue execution.
             continue
+        entry_strategy = s.get("strategy")
+        entry_sha = s.get("strategy_yaml_sha256")
+        if (
+            not isinstance(entry_strategy, str) or not entry_strategy.strip()
+            or not isinstance(entry_sha, str) or not entry_sha.strip()
+        ):
+            # JD-A-012: an entry without its strategy identity never counts.
+            continue
+        if strategy is not None and entry_strategy != strategy:
+            continue
+        if strategy_yaml_sha256 is not None and entry_sha != strategy_yaml_sha256:
+            continue
         venue_ids = s.get("venue_order_ids")
         if not isinstance(venue_ids, list) or not any(
             isinstance(v, str) and v.strip() for v in venue_ids
@@ -918,6 +932,8 @@ def assert_mainnet_safe(
     environment: object,
     evidence_path: "str | Path",
     min_sessions: int,
+    strategy: Optional[str] = None,
+    strategy_yaml_sha256: Optional[str] = None,
 ) -> None:
     """Assert the 3 environment/config gates before building a mainnet TradingNode.
 
@@ -985,7 +1001,9 @@ def assert_mainnet_safe(
         return
 
     # Gate 3 — sustained-testnet evidence.
-    if not validate_mainnet_evidence(evidence_path, min_sessions):
+    if not validate_mainnet_evidence(
+        evidence_path, min_sessions, strategy, strategy_yaml_sha256,
+    ):
         _log.error(
             "[gate] MAINNET BLOCK: evidence gate failed (missing/invalid/insufficient "
             "sustained-testnet evidence). Refusing to build TradingNode."

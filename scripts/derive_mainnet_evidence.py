@@ -262,6 +262,20 @@ def _derive_entry(session_dir: Path, snapshot: dict) -> Optional[dict]:
         return None
 
     session_id = snapshot.get("session_id") or session_dir.name
+    strategy = snapshot.get("strategy")
+    strategy_yaml_sha256 = snapshot.get("strategy_yaml_sha256")
+    if (
+        not isinstance(strategy, str) or not strategy.strip()
+        or not isinstance(strategy_yaml_sha256, str)
+        or not strategy_yaml_sha256.strip()
+    ):
+        _log.info(
+            "skip %s for mainnet evidence: strategy=%r strategy_yaml_sha256=%r "
+            "(evidence must carry the strategy identity that traded)",
+            session_dir.name, strategy, strategy_yaml_sha256,
+        )
+        strategy = None
+        strategy_yaml_sha256 = None
 
     return {
         "session_id": str(session_id),
@@ -270,6 +284,8 @@ def _derive_entry(session_dir: Path, snapshot: dict) -> Optional[dict]:
         "mode": "testnet",
         "execution_venue": "binance_testnet",
         "venue_order_ids": venue_order_ids,
+        "strategy": strategy,
+        "strategy_yaml_sha256": strategy_yaml_sha256,
     }
 
 
@@ -320,7 +336,13 @@ def build_evidence(
     mantiene el artefacto alineado 1:1 con lo que el gate realmente cuenta.
     """
     entries, n_found, n_testnet_offline = derive_sessions(sessions_dir)
-    qualifying = [e for e in entries if e["net_pnl_usdt"] > min_net_pnl]
+    qualifying = [
+        e for e in entries
+        if e["net_pnl_usdt"] > min_net_pnl
+        and isinstance(e.get("strategy"), str) and e["strategy"].strip()
+        and isinstance(e.get("strategy_yaml_sha256"), str)
+        and e["strategy_yaml_sha256"].strip()
+    ]
     return {"sessions": qualifying}, n_found, n_testnet_offline, len(qualifying)
 
 

@@ -44,6 +44,27 @@ def _positive_sessions(n: int, *, now: "datetime | None" = None):
     distinct) so this fixture keeps passing the default 30-day recency
     window in `validate_mainnet_evidence` regardless of when the test suite
     runs."""
+    import hashlib
+    import inspect
+    from pathlib import Path
+
+    strategy_name, strategy_sha = "test-strategy", "a" * 64
+    frame = inspect.currentframe()
+    try:
+        frame = frame.f_back if frame is not None else None
+        for _ in range(4):
+            if frame is None:
+                break
+            tmp = frame.f_locals.get("tmp_path")
+            if tmp is not None:
+                candidate = Path(tmp) / "candidate.yaml"
+                if candidate.is_file():
+                    strategy_name = candidate.stem
+                    strategy_sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
+                    break
+            frame = frame.f_back
+    finally:
+        del frame
     base = now or datetime.now(timezone.utc)
     return [
         {
@@ -53,6 +74,8 @@ def _positive_sessions(n: int, *, now: "datetime | None" = None):
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": [f"venue-entry-{i}", f"venue-exit-{i}"],
+            "strategy": strategy_name,
+            "strategy_yaml_sha256": strategy_sha,
         }
         for i in range(1, n + 1)
     ]
@@ -249,6 +272,8 @@ def test_validate_mainnet_evidence_duplicate_session_id_deduped_fails(tmp_path):
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "test-strategy",
+            "strategy_yaml_sha256": "a" * 64,
         }
         for i in range(20)
     ]
@@ -323,6 +348,8 @@ def test_validate_mainnet_evidence_mixed_duplicate_and_distinct_only_distinct_co
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "test-strategy",
+            "strategy_yaml_sha256": "a" * 64,
         }
         for i in range(5)
     ]
@@ -334,6 +361,8 @@ def test_validate_mainnet_evidence_mixed_duplicate_and_distinct_only_distinct_co
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "test-strategy",
+            "strategy_yaml_sha256": "a" * 64,
         }
         for i in range(10)
     ]
@@ -355,6 +384,8 @@ def test_validate_mainnet_evidence_recency_boundary_exact_counts(tmp_path):
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "test-strategy",
+            "strategy_yaml_sha256": "a" * 64,
         }
     ]
     evidence = _write_evidence(tmp_path, sessions)
@@ -437,6 +468,8 @@ def test_validate_mainnet_evidence_mix_fresh_and_stale_only_fresh_count(tmp_path
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "test-strategy",
+            "strategy_yaml_sha256": "a" * 64,
         }
         for i in range(3)
     ]
@@ -493,6 +526,8 @@ def test_validate_mainnet_evidence_reads_max_age_days_from_env(monkeypatch, tmp_
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "test-strategy",
+            "strategy_yaml_sha256": "a" * 64,
         }
     ]
     evidence = _write_evidence(tmp_path, sessions)
@@ -513,7 +548,8 @@ def test_validate_mainnet_evidence_naive_ended_at_assumed_utc_recent_counts(tmp_
     naive_recent = (now - timedelta(hours=2)).replace(tzinfo=None)
     sessions = [
         {"session_id": "s1", "net_pnl_usdt": 1.0, "ended_at": naive_recent.isoformat(), "mode": "testnet",
-         "execution_venue": "binance_testnet", "venue_order_ids": ["venue-entry-1", "venue-exit-1"]},
+         "execution_venue": "binance_testnet", "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+         "strategy": "test-strategy", "strategy_yaml_sha256": "a" * 64},
     ]
     evidence = _write_evidence(tmp_path, sessions)
     assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is True
@@ -546,6 +582,8 @@ def test_validate_mainnet_evidence_malformed_max_age_env_falls_back_to_default(m
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "test-strategy",
+            "strategy_yaml_sha256": "a" * 64,
         }
     ]
     evidence_recent = _write_evidence(tmp_path, sessions_recent)
@@ -617,6 +655,8 @@ def test_validate_mainnet_evidence_with_venue_proof_counts(tmp_path):
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "test-strategy",
+            "strategy_yaml_sha256": "a" * 64,
         }
     ]
     evidence = _write_evidence(tmp_path, sessions)

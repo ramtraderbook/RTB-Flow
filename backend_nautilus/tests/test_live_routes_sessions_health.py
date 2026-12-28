@@ -54,6 +54,7 @@ def _stale_snapshot(**overrides):
         "capital": 1000.0,
         "pnl_pct": 0.0,
         "position": None,
+        "execution_venue": "binance_testnet",
         "heartbeat_ts": 1748000000000,  # far in the past
     }
     base.update(overrides)
@@ -206,6 +207,7 @@ def test_fresh_running_session_with_position_is_not_dead_and_command_has_live_fl
 def test_mainnet_dead_session_command_uses_mainnet_flag_and_confirmation(client, tmp_path):
     snapshot = _stale_snapshot(
         position=POSITION, mode="mainnet", symbol="BTCUSDT-PERP",
+        execution_venue="binance_mainnet",
     )
     entry = _list(client, tmp_path, sessions={"mainnet_dead": snapshot})[0]
     assert entry["status"] == "dead_with_position"

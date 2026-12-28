@@ -389,13 +389,16 @@ def _session_flatten_symbol(snapshot):
 
 
 def _session_flatten_command(snapshot):
+    venue = snapshot.get('execution_venue')
+    if venue not in ('binance_testnet', 'binance_mainnet'):
+        return None
     venv = (
         '.venv-nautilus/Scripts/python.exe' if os.name == 'nt'
         else '.venv-nautilus/bin/python'
     )
     symbol = _session_flatten_symbol(snapshot)
     parts = [venv, 'scripts/flatten_venue.py']
-    if snapshot.get('mode') == 'mainnet':
+    if venue == 'binance_mainnet':
         parts += ['--mainnet', '--flatten', '--confirm', f'FLATTEN-MAINNET-{symbol}']
     else:
         parts += ['--flatten', '--confirm', f'FLATTEN-{symbol}']
@@ -512,9 +515,14 @@ class SessionAlerts:
     @staticmethod
     def _alert_message(sid, code, detail):
         if code == 'dead_with_position':
+            if detail:
+                return (
+                    f'ALERTA SESIÓN {sid}: muerte con posible posición abierta — '
+                    f'aplanar con: {detail}'
+                )
             return (
-                f'ALERTA SESIÓN {sid}: muerte con posible posición abierta — '
-                f'aplanar con: {detail}'
+                f'ALERTA SESIÓN {sid}: muerte con posible posición abierta '
+                '(sin comando de flatten: ejecución simulada)'
             )
         if code == 'protection_fault':
             return f'ALERTA SESIÓN {sid}: falla de protección (count={detail})'

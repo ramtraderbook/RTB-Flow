@@ -378,7 +378,10 @@ def test_mainnet_refuses_reduce_only_false_for_non_maker_strategy(tmp_path, monk
         _positive_sessions, _write_evidence,
     )
 
-    evidence = _write_evidence(tmp_path, _positive_sessions(1))
+    sessions = _positive_sessions(1)
+    sessions[0]["strategy"] = "s"
+    sessions[0]["strategy_yaml_sha256"] = "a" * 64
+    evidence = _write_evidence(tmp_path, sessions)
     for key, value in {
         "BINANCE_API_KEY": "fake-key",
         "BINANCE_API_SECRET": "fake-secret",
@@ -401,7 +404,7 @@ def test_mainnet_refuses_reduce_only_false_for_non_maker_strategy(tmp_path, monk
     # Empty maker_strategies proves the refusal is not maker-only.
     monkeypatch.setattr(
         loader, "load_loaded_strategy",
-        lambda *_a, **_k: SimpleNamespace(strategies={}, sha256="sha"),
+        lambda *_a, **_k: SimpleNamespace(strategies={}, sha256="a" * 64),
     )
     monkeypatch.setattr(runner, "_intrabar_run_requires_native_brackets", lambda *_a, **_k: False)
     monkeypatch.setattr(runner, "_reject_replay_only_depth_live", lambda *_a, **_k: None)

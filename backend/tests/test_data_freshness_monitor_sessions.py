@@ -36,6 +36,7 @@ def _snapshot(**overrides):
         "strategy": "momentum_long",
         "heartbeat_ts": _hb_ms(age_s=0.0),
         "position": None,
+        "execution_venue": "binance_testnet",
     }
     base.update(overrides)
     return base
@@ -94,7 +95,8 @@ def test_death_with_position_alerts_once_and_recovers(tmp_path):
 def test_death_alert_uses_mainnet_command_for_mainnet_snapshot(tmp_path):
     root = tmp_path / "sessions"
     _write_session(root, "m1", _snapshot(
-        mode="mainnet", heartbeat_ts=_hb_ms(age_s=120.0), position=POSITION,
+        mode="mainnet", execution_venue="binance_mainnet",
+        heartbeat_ts=_hb_ms(age_s=120.0), position=POSITION,
     ))
     alerts = monitor.SessionAlerts(stale_seconds=45.0)
     msgs = _observe(alerts, root)
@@ -433,3 +435,37 @@ def test_cli_entry_hold_seconds_flag_parsed(monkeypatch, tmp_path, _monitor_env)
         msg == "ALERTA SESIÓN hold: retención de entradas por demora de datos (>2s)"
         for msg in sent
     )
+
+
+def test_flatten_command_only_for_venue_execution_lane(tmp_path):
+    root = tmp_path / "sessions"
+    for sid, venue, mode in (
+        ("paper_no_venue", None, "paper"),
+        ("sim_testnet", "simulated", "testnet"),
+        ("sim_paper", "simulated", "paper"),
+    ):
+        snap = _snapshot(
+            mode=mode, heartbeat_ts=_hb_ms(age_s=120.0), position=POSITION,
+        )
+        snap.pop("execution_venue", None)
+        if venue is not None:
+            snap["execution_venue"] = venue
+        _write_session(root, sid, snap)
+    alerts = monitor.SessionAlerts(stale_seconds=45.0)
+    msgs = _observe(alerts, root)
+    assert len(msgs) == 3
+    for msg in msgs:
+        assert "muerte con posible posición abierta" in msg
+        assert "scripts/flatten_venue.py" not in msg
+        assert "aplanar con:" not in msg
+
+
+def test_flatten_lane_comes_from_execution_venue_not_mode(tmp_path):
+    root = tmp_path / "sessions"
+    _write_session(root, "t", _snapshot(
+        mode="paper", execution_venue="binance_testnet",
+        heartbeat_ts=_hb_ms(age_s=120.0), position=POSITION,
+    ))
+    msgs = _observe(monitor.SessionAlerts(stale_seconds=45.0), root)
+    assert len(msgs) == 1
+    assert msgs[0].endswith(_expected_command("testnet", "BTCUSDT"))
