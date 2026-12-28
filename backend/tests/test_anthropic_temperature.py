@@ -9,7 +9,7 @@ def _provider():
     return AnthropicProvider(api_key="test-key")
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"])
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"])
 def test_claude_55_request_omits_temperature(model):
     req = LLMRequest(messages=[LLMMessage(role=LLMRole.USER, content="hola")], temperature=0.7)
     kwargs = _provider()._build_api_kwargs(req, model)
@@ -18,15 +18,17 @@ def test_claude_55_request_omits_temperature(model):
 
 
 def test_models_that_support_temperature_keep_it():
+    # All current direct Anthropic catalog models omit temperature; an id whose
+    # catalog entry does not force omission still keeps the caller's value.
     req = LLMRequest(messages=[LLMMessage(role=LLMRole.USER, content="hola")], temperature=0.3)
-    kwargs = _provider()._build_api_kwargs(req, "claude-sonnet-4-6")
+    kwargs = _provider()._build_api_kwargs(req, "model-with-temperature-support")
     assert kwargs["temperature"] == 0.3
 
 
 def test_catalog_marks_claude_55_without_temperature():
     from backend.llm.catalog import load_catalog
     models = load_catalog()["anthropic"].models
-    for model in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"):
+    for model in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"):
         assert models[model].supports_temperature is False
 
 
@@ -97,7 +99,7 @@ def test_response_without_text_block_is_invalid(monkeypatch, blocks, stop_reason
 
 
 def test_plain_text_response_unchanged():
-    assert _generate_with([SimpleNamespace(type="text", text="ok")], "claude-sonnet-4-6").content == "ok"
+    assert _generate_with([SimpleNamespace(type="text", text="ok")], "claude-sonnet-5-6").content == "ok"
 
 
 # --- W3: the SDK must not retry on its own, or our retry observer never sees the timeout ---
@@ -153,7 +155,7 @@ def _json_request(system="Sos un critico."):
     return LLMRequest(messages=messages, response_format=ResponseFormat.JSON)
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-sonnet-4-6"])
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"])
 def test_json_mode_uses_an_instruction_not_betas(model):
     kwargs = _provider()._build_api_kwargs(_json_request(), model)
     assert "betas" not in kwargs

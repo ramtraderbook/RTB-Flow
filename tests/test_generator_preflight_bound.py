@@ -29,7 +29,7 @@ def test_bound_accounts_for_planner_repair_critic_and_retries():
     d = {'provider': 'openai', 'model': 'gpt-6.1-terra', 'max_tokens': 1000,
          'max_budget_usd': 1, 'planner_mode': 'separate', 'critic_mode': 'llm'}
     cost = preflight(d, {'hypothesis_planner_v1': True, 'hypothesis_critic_v1': True})
-    call = lambda tokens: 3 * ((1050000 - tokens) * 1 + tokens * 5) / 1e6 * 10
+    call = lambda tokens: 3 * ((1050000 - tokens) * 2 + tokens * 7.5) / 1e6 * 10
     assert cost['breakdown']['designer'] == pytest.approx(call(1000))
     assert cost['breakdown']['repair'] == pytest.approx(call(1000))
     assert cost['breakdown']['planner'] == pytest.approx(2 * call(4096))
@@ -57,7 +57,7 @@ def test_fallback_uses_its_larger_window_and_price_plus_switch_attempt():
     d = {'provider': 'opencode_zen', 'model': 'deepseek-v4.1-flash', 'max_tokens': 1000,
          'max_budget_usd': 1000, 'provider_fallback': 'openai'}
     cost = preflight(d, fallback=True)
-    fallback_call = 3 * (1049000 * 2 + 1000 * 10) / 1e6
+    fallback_call = 3 * (1049000 * 4 + 1000 * 15) / 1e6
     assert cost['breakdown']['designer'] == pytest.approx(10 * fallback_call)
     assert cost['breakdown']['repair'] == pytest.approx(10 * fallback_call)
     assert cost['breakdown']['fallback_switch'] == pytest.approx(fallback_call)

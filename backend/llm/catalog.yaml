@@ -3,7 +3,7 @@
 # UNICA fuente de verdad para modelos y pricing de LLM providers.
 # Editar este archivo cuando un provider agregue/quite modelos o cambie precios.
 #
-# Actualizado: 2026-07-17
+# Actualizado: 2026-12-28
 #
 # Campos:
 #   id               - ID del modelo tal como lo acepta la API
@@ -40,6 +40,22 @@ providers:
         supports_temperature: false
         capabilities: ["chat", "json_mode", "vision", "tool_use"]
         notes: "Claude Sonnet 5.5. Added 2026-11-12 from Anthropic's model overview; NOT yet called live from this app (temperature/prefill behavior unverified)."
+      - id: "claude-sonnet-5-6"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        supports_temperature: false
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        notes: "Claude Sonnet 5.6. Added 2026-12-28 from Anthropic's model overview (id confirmed there); temperature omitted (model declares temperature false on Zen)."
+      - id: "claude-opus-5-6"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 4.00
+        output_price_per_1m: 20.00
+        supports_temperature: false
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        notes: "Claude Opus 5.6. Added 2026-12-28 from Anthropic's model overview (id confirmed there); temperature omitted (model declares temperature false on Zen)."
       - id: "claude-opus-5-5"
         family: "claude"
         context_window: 1000000
@@ -80,11 +96,106 @@ providers:
     endpoints:
       gpt: "/responses"
       claude: "/messages"
-      gemini: "/models/{model_id}"
+      gemini: "/models/{model_id}:generateContent"
       oss: "/chat/completions"
     models:
       # --- GPT family (endpoint: /responses, formato OpenAI Responses API) ---
-      # GPT 6 family (2026-11-12)
+      - id: "gpt-6.3-astra"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 8.00
+        output_price_per_1m: 40.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        pricing_max: {input_price_per_1m: 16, output_price_per_1m: 60}
+        notes: "Added 2026-12-28 from Zen model list. Precio <=272K (>272K: 16/60). NOT called live (owner: astra too expensive to test)."
+      - id: "gpt-6.2-astra"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 8.00
+        output_price_per_1m: 40.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        pricing_max: {input_price_per_1m: 16, output_price_per_1m: 60}
+        notes: "Added 2026-12-28 from Zen model list. Precio <=272K (>272K: 16/60). NOT called live (owner: astra too expensive to test)."
+      - id: "gpt-6.2-sol"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 15}
+        notes: "Added 2026-12-28 from Zen model list. Precio <=272K (>272K: 4/15)."
+      - id: "gpt-5.6-luna"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 0.20
+        output_price_per_1m: 1.20
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        pricing_max: {input_price_per_1m: 0.4, output_price_per_1m: 1.8}
+        notes: "Added 2026-12-28 from Zen model list. Precio <=272K (>272K: 0.4/1.8). Rechaza temperature (HTTP 400 verificado 2026-12-28)."
+      - id: "grok-4.7"
+        family: "gpt"
+        context_window: 500000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 6.00
+        capabilities: ["chat", "json_mode"]
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 12}
+        notes: "Added 2026-12-28 from Zen model list (published on /responses). Precio <=200K (>200K: 4/12)."
+      - id: "grok-4.6"
+        family: "gpt"
+        context_window: 500000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 6.00
+        capabilities: ["chat", "json_mode"]
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 12}
+        notes: "Added 2026-12-28 from Zen model list (published on /responses). Precio <=200K (>200K: 4/12)."
+      - id: "grok-4.5"
+        family: "gpt"
+        context_window: 500000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 6.00
+        capabilities: ["chat", "json_mode"]
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 12}
+        notes: "Added 2026-12-28 from Zen model list (published on /responses). Precio <=200K (>200K: 4/12)."
+      - id: "muse-ember-1.1"
+        family: "gpt"
+        context_window: 1048576
+        input_price_per_1m: 0.07
+        output_price_per_1m: 0.35
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list (published on /responses)."
+      - id: "muse-ember-1.0"
+        family: "gpt"
+        context_window: 1048576
+        input_price_per_1m: 0.10
+        output_price_per_1m: 0.50
+        capabilities: ["chat", "json_mode"]
+        pricing_max: {input_price_per_1m: 0.3, output_price_per_1m: 1.5}
+        notes: "Added 2026-12-28 from Zen model list (published on /responses). Precio <=200K (>200K: 0.3/1.5)."
+      - id: "muse-wonder-1.0"
+        family: "gpt"
+        context_window: 1048576
+        input_price_per_1m: 4.00
+        output_price_per_1m: 20.00
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list (published on /responses)."
+      - id: "muse-spark-1.3"
+        family: "gpt"
+        context_window: 1048576
+        input_price_per_1m: 1.25
+        output_price_per_1m: 4.25
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list (published on /responses)."
+      - id: "muse-spark-1.2"
+        family: "gpt"
+        context_window: 1048576
+        input_price_per_1m: 1.25
+        output_price_per_1m: 4.25
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list (published on /responses)."
       - id: "gpt-6.1-sol"
         family: "gpt"
         context_window: 1050000
@@ -123,46 +234,54 @@ providers:
         notes: "GPT 6 Luna (economico) via Zen. Precio <=272K (>272K: 0.20/0.75). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-5.6-sol"
         family: "gpt"
-        context_window: 400000
-        input_price_per_1m: 2.00
-        output_price_per_1m: 12.00
+        context_window: 1050000
+        input_price_per_1m: 4.00   # updated 2026-12-28 (was 2.00)
+        output_price_per_1m: 20.00  # updated 2026-12-28 (was 12.00)
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
-        notes: "GPT 5.6 (sol) via Zen. Enabled 2026-07-17. Rechaza temperature (400). Pricing estimado."
+        pricing_max: {input_price_per_1m: 8, output_price_per_1m: 30}
+        notes: "GPT 5.6 Sol via Zen. Precio <=272K (>272K: 8/30). Rechaza temperature (400, medido 2026-07-17; el listado dice true y se conserva false). Actualizado 2026-12-28."
       - id: "gpt-5.6-terra"
         family: "gpt"
-        context_window: 400000
+        context_window: 1050000
         input_price_per_1m: 2.00
         output_price_per_1m: 12.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
-        notes: "GPT 5.6 (terra) via Zen. Enabled 2026-07-17. Rechaza temperature (400). Pricing estimado."
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 18}
+        notes: "GPT 5.6 Terra via Zen. Precio <=272K (>272K: 4/18). Rechaza temperature (400, medido 2026-07-17; el listado dice true y se conserva false). Actualizado 2026-12-28."
       - id: "gpt-5.5"
         family: "gpt"
-        context_window: 400000
-        input_price_per_1m: 2.50
-        output_price_per_1m: 15.00
+        context_window: 1050000
+        input_price_per_1m: 5.00   # updated 2026-12-28 (was 2.50)
+        output_price_per_1m: 30.00  # updated 2026-12-28 (was 15.00)
         capabilities: ["chat", "json_mode"]
+        pricing_max: {input_price_per_1m: 10, output_price_per_1m: 45}
+        notes: "Precio <=272K (>272K: 10/45). Actualizado 2026-12-28."
       - id: "gpt-5.5-pro"
         family: "gpt"
-        context_window: 400000
+        context_window: 1050000
         input_price_per_1m: 30.00
         output_price_per_1m: 180.00
         capabilities: ["chat", "json_mode"]
-        notes: "Premium reasoning model."
+        supports_temperature: false
+        notes: "Premium reasoning model. Actualizado 2026-12-28."
       - id: "gpt-5.4"
         family: "gpt"
-        context_window: 400000
+        context_window: 1050000
         input_price_per_1m: 2.50
         output_price_per_1m: 15.00
         capabilities: ["chat", "json_mode"]
+        pricing_max: {input_price_per_1m: 5, output_price_per_1m: 22.5}
+        notes: "Precio <=272K (>272K: 5/22.5). Actualizado 2026-12-28."
       - id: "gpt-5.4-pro"
         family: "gpt"
-        context_window: 400000
+        context_window: 1050000
         input_price_per_1m: 30.00
         output_price_per_1m: 180.00
         capabilities: ["chat", "json_mode"]
-        notes: "Premium reasoning model, very expensive."
+        supports_temperature: false
+        notes: "Premium reasoning model, very expensive. Actualizado 2026-12-28."
       - id: "gpt-5.4-mini"
         family: "gpt"
         context_window: 400000
@@ -184,10 +303,11 @@ providers:
         capabilities: ["chat", "json_mode", "code"]
       - id: "gpt-5.3-codex-spark"
         family: "gpt"
-        context_window: 400000
+        context_window: 128000
         input_price_per_1m: 1.75
         output_price_per_1m: 14.00
         capabilities: ["chat", "code"]
+        supports_temperature: false
       - id: "gpt-5.2"
         family: "gpt"
         context_window: 400000
@@ -201,6 +321,7 @@ providers:
         input_price_per_1m: 1.75
         output_price_per_1m: 14.00
         capabilities: ["chat", "code"]
+        supports_temperature: false
       - id: "gpt-5.1"
         family: "gpt"
         context_window: 400000
@@ -214,6 +335,7 @@ providers:
         input_price_per_1m: 1.07
         output_price_per_1m: 8.50
         capabilities: ["chat", "code"]
+        supports_temperature: false
       - id: "gpt-5.1-codex-max"
         deprecated: true  # Zen deprecated table: retired 2026-07-23 (read 2026-11-12).
         family: "gpt"
@@ -221,6 +343,7 @@ providers:
         input_price_per_1m: 1.25
         output_price_per_1m: 10.00
         capabilities: ["chat", "code"]
+        supports_temperature: false
       - id: "gpt-5.1-codex-mini"
         deprecated: true  # Zen deprecated table: retired 2026-07-23 (read 2026-11-12).
         family: "gpt"
@@ -228,28 +351,48 @@ providers:
         input_price_per_1m: 0.25
         output_price_per_1m: 2.00
         capabilities: ["chat", "code"]
+        supports_temperature: false
       - id: "gpt-5"
         family: "gpt"
         context_window: 400000
         input_price_per_1m: 1.07
         output_price_per_1m: 8.50
         capabilities: ["chat", "json_mode"]
+        supports_temperature: false
       - id: "gpt-5-codex"
         family: "gpt"
         context_window: 400000
         input_price_per_1m: 1.07
         output_price_per_1m: 8.50
         capabilities: ["chat", "code"]
+        supports_temperature: false
       - id: "gpt-5-nano"
+        deprecated: true  # Not listed by Zen /models on 2026-12-28; price kept for retroactive cost.
         family: "gpt"
         context_window: 400000
         input_price_per_1m: 0.00
         output_price_per_1m: 0.00
         capabilities: ["chat"]
-        notes: "Free tier - may have rate limits."
+        notes: "Free tier - may have rate limits. Deprecated 2026-12-28: absent from Zen /models."
 
       # --- Claude family (endpoint: /messages, formato Anthropic) ---
-      # Claude 5.5 / Fable 5.2 (2026-11-12)
+      # Claude 5.6 (2026-12-21) + Claude 5.5 / Fable 5.2 (2026-11-12)
+      - id: "claude-sonnet-5-6"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        supports_temperature: false
+        notes: "Claude Sonnet 5.6 via Zen. Added 2026-12-28 from the Zen model list; temperature false per Zen."
+      - id: "claude-opus-5-6"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 4.00
+        output_price_per_1m: 20.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        supports_temperature: false
+        notes: "Claude Opus 5.6 via Zen. Added 2026-12-28 from the Zen model list; temperature false per Zen."
       - id: "claude-sonnet-5-5"
         family: "claude"
         context_window: 1000000
@@ -283,22 +426,85 @@ providers:
         supports_temperature: false
         pricing_max: {input_price_per_1m: 0.50, output_price_per_1m: 2.50}
         notes: "Claude Haiku 5.5 via Zen. Precio <=100K tokens (>100K: 0.50/2.50). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
-      # --- Gemini family (endpoint: /models/{id}, formato Google) ---
-      - id: "gemini-3.5-flash"
+      # --- Gemini family (endpoint: /models/{id}:generateContent, formato Google) ---
+      - id: "gemini-3.6-flash"
         family: "gemini"
-        context_window: 1000000
-        input_price_per_1m: 0.50
-        output_price_per_1m: 3.00
+        context_window: 1048576
+        input_price_per_1m: 0.75
+        output_price_per_1m: 3.75
         capabilities: ["chat", "json_mode", "vision"]
-        notes: "Gemini 3.5 Flash via Zen. Enabled 2026-07-17. Pricing estimado."
+        notes: "Added 2026-12-28 from Zen model list; live checked 2026-12-28 via gemini :generateContent endpoint."
+      - id: "gemini-3.7-flash"
+        family: "gemini"
+        context_window: 1048576
+        input_price_per_1m: 0.75
+        output_price_per_1m: 3.75
+        capabilities: ["chat", "json_mode", "vision"]
+        notes: "Added 2026-12-28 from Zen model list; live checked 2026-12-28 via gemini :generateContent endpoint."
+      - id: "gemini-3.8-flash"
+        family: "gemini"
+        context_window: 1048576
+        input_price_per_1m: 0.75
+        output_price_per_1m: 3.75
+        capabilities: ["chat", "json_mode", "vision"]
+        notes: "Added 2026-12-28 from Zen model list; live checked 2026-12-28 via gemini :generateContent endpoint."
+      - id: "gemini-4-argon"
+        family: "gemini"
+        context_window: 1048576
+        input_price_per_1m: 4.00
+        output_price_per_1m: 20.00
+        capabilities: ["chat", "json_mode", "vision"]
+        supports_temperature: false
+        notes: "Added 2026-12-28 from Zen model list; live checked 2026-12-28 via gemini :generateContent endpoint."
+      - id: "gemini-4-carbon"
+        family: "gemini"
+        context_window: 1048576
+        input_price_per_1m: 4.00
+        output_price_per_1m: 20.00
+        capabilities: ["chat", "json_mode", "vision"]
+        supports_temperature: false
+        notes: "Added 2026-12-28 from Zen model list; live checked 2026-12-28 via gemini :generateContent endpoint."
+      - id: "gemini-4-hydrogen"
+        family: "gemini"
+        context_window: 1048576
+        input_price_per_1m: 1.50
+        output_price_per_1m: 7.50
+        capabilities: ["chat", "json_mode", "vision"]
+        supports_temperature: false
+        notes: "Added 2026-12-28 from Zen model list; live checked 2026-12-28 via gemini :generateContent endpoint."
+      - id: "gemini-4-neon"
+        family: "gemini"
+        context_window: 1048576
+        input_price_per_1m: 3.00
+        output_price_per_1m: 15.00
+        capabilities: ["chat", "json_mode", "vision"]
+        supports_temperature: false
+        notes: "Added 2026-12-28 from Zen model list; live checked 2026-12-28 via gemini :generateContent endpoint."
+      - id: "gemini-helium"
+        family: "gemini"
+        context_window: 1048576
+        input_price_per_1m: 1.50
+        output_price_per_1m: 7.50
+        capabilities: ["chat", "json_mode", "vision"]
+        supports_temperature: false
+        notes: "Added 2026-12-28 from Zen model list; live checked 2026-12-28 via gemini :generateContent endpoint."
+      - id: "gemini-3.5-flash"
+        deprecated: true  # 2026-12-28: Zen devolvió 403 "Model access is disabled" en este workspace (además la ruta requería :generateContent). Precio conservado; se puede reactivar si el workspace lo habilita.
+        family: "gemini"
+        context_window: 1048576
+        input_price_per_1m: 1.50   # updated 2026-12-28 (was 0.50)
+        output_price_per_1m: 9.00  # updated 2026-12-28 (was 3.00)
+        capabilities: ["chat", "json_mode", "vision"]
+        notes: "Gemini 3.5 Flash via Zen. Deprecated 2026-12-28: HTTP 403 Model access is disabled en este workspace; reactivable si se habilita. Endpoint gemini corregido a :generateContent (2026-12-28)."
       - id: "gemini-3.1-pro"
+        deprecated: true  # Zen deprecated table: retired 2026-11-17 (not listed in Zen /models 2026-12-28); price kept.
         family: "gemini"
         context_window: 1000000
         input_price_per_1m: 2.00
         output_price_per_1m: 12.00
         capabilities: ["chat", "json_mode", "vision"]
         pricing_max: {input_price_per_1m: 4, output_price_per_1m: 18}
-        notes: "Extended context >200K priced at $4/$18. Implement as single model at base pricing."
+        notes: "Extended context >200K priced at $4/$18. Implement as single model at base pricing. Deprecated 2026-12-28."
       - id: "gemini-3-flash"
         family: "gemini"
         context_window: 1000000
@@ -318,10 +524,10 @@ providers:
       - id: "deepseek-v4.1-flash"
         family: "oss"
         context_window: 1000000
-        input_price_per_1m: 0.30
-        output_price_per_1m: 1.20
+        input_price_per_1m: 0.12   # updated 2026-12-28 (was 0.30)
+        output_price_per_1m: 0.48  # updated 2026-12-28 (was 1.20)
         capabilities: ["chat", "json_mode"]
-        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
+        notes: "Default de opencode_zen. Precio y contexto publicados por OpenCode Zen (/zen/v1/models); actualizado 2026-12-28."
       - id: "deepseek-v4.1-flash-free"
         family: "oss"
         context_window: 200000
@@ -330,19 +536,20 @@ providers:
         capabilities: ["chat", "json_mode"]
         notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
       - id: "glm-5.2"
+        deprecated: true  # Zen deprecated table: retired 2026-11-19 (not listed in Zen /models 2026-12-28); price kept.
         family: "oss"
         context_window: 1000000
         input_price_per_1m: 1.40
         output_price_per_1m: 4.40
         capabilities: ["chat", "json_mode"]
-        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
+        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models). Deprecated 2026-12-28."
       - id: "glm-5.3"
         family: "oss"
         context_window: 1000000
-        input_price_per_1m: 1.40
-        output_price_per_1m: 4.40
+        input_price_per_1m: 0.56   # updated 2026-12-28 (was 1.40)
+        output_price_per_1m: 1.76  # updated 2026-12-28 (was 4.40)
         capabilities: ["chat", "json_mode"]
-        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
+        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models); actualizado 2026-12-28."
       - id: "glm-5.3-flash"
         family: "oss"
         context_window: 1000000
@@ -352,43 +559,47 @@ providers:
         notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
       - id: "qwen3.6-plus"
         family: "oss"
-        context_window: 131072
+        context_window: 262144
         input_price_per_1m: 0.50
         output_price_per_1m: 3.00
         capabilities: ["chat", "json_mode"]
         notes: "Cheap and capable. The opencode_zen default is deepseek-v4.1-flash."
       - id: "qwen3.5-plus"
         family: "oss"
-        context_window: 131072
+        context_window: 262144
         input_price_per_1m: 0.20
         output_price_per_1m: 1.20
         capabilities: ["chat", "json_mode"]
       - id: "minimax-m2.5"
         family: "oss"
-        context_window: 256000
+        context_window: 204800
         input_price_per_1m: 0.30
         output_price_per_1m: 1.20
         capabilities: ["chat", "json_mode"]
       - id: "minimax-m2.5-free"
+        deprecated: true  # Not listed by Zen /models on 2026-12-28; price kept.
         family: "oss"
         context_window: 256000
         input_price_per_1m: 0.00
         output_price_per_1m: 0.00
         capabilities: ["chat"]
-        notes: "Limited-time free. Collects data for model improvement."
+        notes: "Limited-time free. Collects data for model improvement. Deprecated 2026-12-28."
       - id: "glm-5.1"
+        deprecated: true  # Zen deprecated table: retired 2026-11-19 (not listed in Zen /models 2026-12-28); price kept.
         family: "oss"
         context_window: 128000
         input_price_per_1m: 1.40
         output_price_per_1m: 4.40
         capabilities: ["chat", "json_mode"]
       - id: "glm-5"
+        deprecated: true  # Zen deprecated table: retired 2026-05-14 (not listed in Zen /models 2026-12-28); price kept.
         family: "oss"
         context_window: 128000
         input_price_per_1m: 1.00
         output_price_per_1m: 3.20
         capabilities: ["chat", "json_mode"]
       - id: "kimi-k2.5"
+        deprecated: true  # Zen deprecated table: retired 2026-08-05; live check 2026-12-28 HTTP 400 "Model is unavailable"; price kept.
         family: "oss"
         context_window: 200000
         input_price_per_1m: 0.60
@@ -396,12 +607,13 @@ providers:
         capabilities: ["chat", "json_mode"]
       - id: "big-pickle"
         family: "oss"
-        context_window: 128000
+        context_window: 200000
         input_price_per_1m: 0.00
         output_price_per_1m: 0.00
         capabilities: ["chat"]
         notes: "Stealth model. Limited-time free."
       - id: "mimo-v2-pro-free"
+        deprecated: true  # Not listed by Zen /models on 2026-12-28; price kept.
         family: "oss"
         context_window: 128000
         input_price_per_1m: 0.00
@@ -409,6 +621,7 @@ providers:
         capabilities: ["chat"]
         notes: "Limited-time free. Collects data."
       - id: "mimo-v2-omni-free"
+        deprecated: true  # Not listed by Zen /models on 2026-12-28; price kept.
         family: "oss"
         context_window: 128000
         input_price_per_1m: 0.00
@@ -416,22 +629,132 @@ providers:
         capabilities: ["chat"]
         notes: "Limited-time free. Collects data."
       - id: "nemotron-3-super-free"
+        deprecated: true  # Not listed by Zen /models on 2026-12-28; price kept.
         family: "oss"
         context_window: 128000
         input_price_per_1m: 0.00
         output_price_per_1m: 0.00
         capabilities: ["chat"]
         notes: "NVIDIA endpoint. Limited-time free."
-
+      - id: "deepseek-v4.1-flash-fast"
+        family: "oss"
+        context_window: 1000000
+        input_price_per_1m: 0.60
+        output_price_per_1m: 2.40
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "deepseek-v4.1-flash-ultra-fast"
+        family: "oss"
+        context_window: 1000000
+        input_price_per_1m: 1.20
+        output_price_per_1m: 4.80
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "glm-5.3-fast"
+        family: "oss"
+        context_window: 1000000
+        input_price_per_1m: 2.80
+        output_price_per_1m: 8.80
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "qwen3.8-flash"
+        family: "oss"
+        context_window: 1000000
+        input_price_per_1m: 0.15
+        output_price_per_1m: 0.47
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "qwen3.8-max"
+        family: "oss"
+        context_window: 262144
+        input_price_per_1m: 2.00
+        output_price_per_1m: 6.00
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "qwen3.8-omni-flash"
+        family: "oss"
+        context_window: 1000000
+        input_price_per_1m: 0.113
+        output_price_per_1m: 0.382
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "kimi-k3"
+        family: "oss"
+        context_window: 1048576
+        input_price_per_1m: 3.00
+        output_price_per_1m: 15.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "kimi-k3.1-pro"
+        family: "oss"
+        context_window: 1048576
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Added 2026-12-28 from Zen model list. NOT called live (owner: pro too expensive to test)."
+      - id: "kimi-k3.1-pro-fast"
+        family: "oss"
+        context_window: 1048576
+        input_price_per_1m: 4.00
+        output_price_per_1m: 20.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Added 2026-12-28 from Zen model list. NOT called live (owner: pro too expensive to test)."
+      - id: "minimax-m3.1-flash"
+        family: "oss"
+        context_window: 1000000
+        input_price_per_1m: 0.15
+        output_price_per_1m: 0.60
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "minimax-m3"
+        family: "oss"
+        context_window: 512000
+        input_price_per_1m: 0.30
+        output_price_per_1m: 1.20
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "mistral-large-4"
+        family: "oss"
+        context_window: 524288
+        input_price_per_1m: 0.68
+        output_price_per_1m: 2.09
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "amazon-ergo-1.0"
+        family: "oss"
+        context_window: 1048576
+        input_price_per_1m: 1.10
+        output_price_per_1m: 3.30
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "hy4"
+        family: "oss"
+        context_window: 1048576
+        input_price_per_1m: 0.834
+        output_price_per_1m: 2.501
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
+      - id: "nemotron-3.5-super-vl"
+        family: "oss"
+        context_window: 262144
+        input_price_per_1m: 0.15
+        output_price_per_1m: 0.50
+        capabilities: ["chat", "json_mode"]
+        notes: "Added 2026-12-28 from Zen model list."
   # ============================================================
   # OpenAI -- API directa (Responses API, POST /responses)
   # ============================================================
-  # IDs y precios leidos de developers.openai.com/api/docs/pricing el 2026-11-16.
+  # IDs y precios leidos de developers.openai.com/api/docs/pricing el 2026-11-16;
+  # sincronizados el 2026-12-28 (gpt-6.3-astra, gpt-6.2-astra y tiers >272K).
   # Precios STANDARD de contexto corto (<=272K tokens de entrada); por encima
-  # de 272K y en los modos Fast/Batch la tarifa es otra.
+  # de 272K y en los modos Fast/Batch la tarifa es otra (pricing_max).
   # supports_temperature replica lo declarado para los mismos IDs bajo
-  # opencode_zen (gpt-6.1-terra replica gpt-6.1-sol). NO llamado en vivo aun
-  # desde esta app.
+  # opencode_zen (gpt-6.1-terra replica gpt-6.1-sol). Los dos astra nuevos no
+  # se llamaron en vivo (owner: demasiado caros para probar).
   openai:
     display_name: "OpenAI"
     base_url: "https://api.openai.com/v1"
@@ -440,6 +763,24 @@ providers:
     default_model: "gpt-6.1-sol"
     notes: "Direct OpenAI API. Responses API only."
     models:
+      - id: "gpt-6.3-astra"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 8.00
+        output_price_per_1m: 40.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        pricing_max: {input_price_per_1m: 16, output_price_per_1m: 60}
+        notes: "Added 2026-12-28 from published OpenAI standard pricing. Precio <=272K (>272K: 16/60). NOT called live (owner: astra too expensive to test). Max output 128K."
+      - id: "gpt-6.2-astra"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 8.00
+        output_price_per_1m: 40.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        pricing_max: {input_price_per_1m: 16, output_price_per_1m: 60}
+        notes: "Added 2026-12-28 from published OpenAI standard pricing. Precio <=272K (>272K: 16/60). NOT called live (owner: astra too expensive to test). Max output 128K."
       - id: "gpt-6.1-sol"
         family: "gpt"
         context_window: 1050000
@@ -447,7 +788,8 @@ providers:
         output_price_per_1m: 10.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
-        notes: "Default del provider openai. Max output 128K."
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 15}
+        notes: "Default del provider openai. Max output 128K. Precio <=272K (>272K: 4/15)."
       - id: "gpt-6.2-sol"
         family: "gpt"
         context_window: 1050000
@@ -455,7 +797,8 @@ providers:
         output_price_per_1m: 10.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
-        notes: "Launched 2026-11-17 (developers.openai.com/api/docs/models/gpt-6.2-sol). Max output 128K. The API rejects reasoning effort none (this app does not send it). Temperature support not documented; omitted like gpt-6.1-sol."
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 15}
+        notes: "Launched 2026-11-17 (developers.openai.com/api/docs/models/gpt-6.2-sol). Max output 128K. The API rejects reasoning effort none (this app does not send it). Temperature support not documented; omitted like gpt-6.1-sol. Precio <=272K (>272K: 4/15)."
       - id: "gpt-6-astra"
         family: "gpt"
         context_window: 1050000
@@ -463,7 +806,8 @@ providers:
         output_price_per_1m: 50.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
-        notes: "Flagship. Max output 128K."
+        pricing_max: {input_price_per_1m: 20, output_price_per_1m: 75}
+        notes: "Flagship. Max output 128K. Precio <=272K (>272K: 20/75)."
       - id: "gpt-6.1-terra"
         family: "gpt"
         context_window: 1050000
@@ -471,7 +815,8 @@ providers:
         output_price_per_1m: 5.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
-        notes: "Max output 128K."
+        pricing_max: {input_price_per_1m: 2, output_price_per_1m: 7.5}
+        notes: "Max output 128K. Precio <=272K (>272K: 2/7.5)."
       - id: "gpt-6-sol"
         family: "gpt"
         context_window: 1050000
@@ -479,7 +824,8 @@ providers:
         output_price_per_1m: 10.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
-        notes: "Max output 128K."
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 15}
+        notes: "Max output 128K. Precio <=272K (>272K: 4/15)."
       - id: "gpt-6-luna"
         family: "gpt"
         context_window: 1050000
@@ -487,4 +833,5 @@ providers:
         output_price_per_1m: 0.50
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
-        notes: "Modelo mas barato. Max output 128K."
+        pricing_max: {input_price_per_1m: 0.20, output_price_per_1m: 0.75}
+        notes: "Modelo mas barato. Max output 128K. Precio <=272K (>272K: 0.20/0.75)."
