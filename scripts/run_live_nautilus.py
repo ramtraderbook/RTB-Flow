@@ -7756,9 +7756,12 @@ def main() -> None:
     )
     log.info("Press Ctrl+C to stop.")
 
-    from backend_nautilus.live.loop_stall import LoopStallRecorder, install_queued_logging
+    from backend_nautilus.live.loop_stall import (
+        LoopStallRecorder, install_queued_logging, raise_live_priority,
+    )
 
     queued_logging = install_queued_logging()
+    raise_live_priority()
     publisher.loop_stall = LoopStallRecorder(node.get_event_loop())
     publisher.loop_stall.start()
 

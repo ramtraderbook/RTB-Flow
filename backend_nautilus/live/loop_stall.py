@@ -25,9 +25,112 @@ LOG_QUEUE_LIMIT = 20_000
 # Argument types that cannot change between the log call and the write.
 _FIXED_ARGS = (str, int, float, bool, bytes, type(None))
 
+_PRIORITY_ENV = "RTB_LIVE_ABOVE_NORMAL"
+_PRIORITY_NAMES = {
+    0x40: "IDLE_PRIORITY_CLASS",
+    0x4000: "BELOW_NORMAL_PRIORITY_CLASS",
+    0x20: "NORMAL_PRIORITY_CLASS",
+    0x8000: "ABOVE_NORMAL_PRIORITY_CLASS",
+    0x80: "HIGH_PRIORITY_CLASS",
+    0x100: "REALTIME_PRIORITY_CLASS",
+}
+_ABOVE_NORMAL = 0x8000
+_LEFT_BELOW_NORMAL = (0x40, 0x4000)
+_LEFT_ABOVE_NORMAL = (0x80, 0x100)
+
+
+def _priority_label(value: int) -> str:
+    name = _PRIORITY_NAMES.get(value)
+    return f"{name} (0x{value:x})" if name else f"UNKNOWN (0x{value:x})"
+
+
+def _load_priority_api():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = wintypes.HANDLE
+    kernel32.GetCurrentProcess.restype = handle
+    kernel32.GetPriorityClass.argtypes = [handle]
+    kernel32.GetPriorityClass.restype = wintypes.DWORD
+    kernel32.SetPriorityClass.argtypes = [handle, wintypes.DWORD]
+    kernel32.SetPriorityClass.restype = wintypes.BOOL
+
+    def get_priority():
+        return int(kernel32.GetPriorityClass(kernel32.GetCurrentProcess()))
+
+    def set_priority(value):
+        return bool(kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), value))
+
+    return get_priority, set_priority
+
+
+def raise_live_priority() -> None:
+    """Best-effort ABOVE_NORMAL for a live session process on Windows only."""
+    if sys.platform != "win32":
+        return
+    try:
+        get_priority, set_priority = _load_priority_api()
+        before = get_priority()
+    except Exception as exc:
+        logger.warning(
+            "Process priority class: before/after unavailable (%s); left unchanged.",
+            exc,
+        )
+        return
+    before_text = _priority_label(before)
+    disabled = os.environ.get(_PRIORITY_ENV, "").strip().lower() in (
+        "0", "false", "no", "off")
+    if disabled:
+        logger.info(
+            "Process priority class: before %s, after %s; disabled by %s=%s.",
+            before_text, before_text, _PRIORITY_ENV, os.environ.get(_PRIORITY_ENV),
+        )
+        return
+    if before in _LEFT_BELOW_NORMAL:
+        logger.info(
+            "Process priority class: before %s, after %s; left unchanged "
+            "(started below normal).", before_text, before_text,
+        )
+        return
+    if before in _LEFT_ABOVE_NORMAL:
+        logger.info(
+            "Process priority class: before %s, after %s; left unchanged "
+            "(already above normal).", before_text, before_text,
+        )
+        return
+    if before == _ABOVE_NORMAL:
+        logger.info(
+            "Process priority class: before %s, after %s; already above normal.",
+            before_text, before_text,
+        )
+        return
+    try:
+        ok = set_priority(_ABOVE_NORMAL)
+        after = get_priority()
+    except Exception as exc:
+        try:
+            after = get_priority()
+        except Exception:
+            after = before
+        logger.warning(
+            "Process priority class: before %s, after %s; raise failed (%s).",
+            before_text, _priority_label(after), exc,
+        )
+        return
+    after_text = _priority_label(after)
+    if ok:
+        logger.info(
+            "Process priority class: before %s, after %s.", before_text, after_text)
+    else:
+        logger.warning(
+            "Process priority class: before %s, after %s; raise failed.",
+            before_text, after_text)
+
 
 def _windows_readers():
     """Return (thread_cpu(native_id), page_faults()) or two None readers."""
+
     if sys.platform != "win32":
         return (lambda _tid: None), (lambda: None)
     import ctypes

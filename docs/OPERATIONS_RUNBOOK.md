@@ -130,6 +130,8 @@ Con un destino de log bloqueado la cola guarda hasta 20.000 registros; al llenar
 
 En el apagado (Ctrl+C o stop-file) los grabadores de ticks y fills no esperan al disco antes de que la estrategia proteja y cierre; la escritura final, el snapshot `offline` y el merge a parquet ocurren después de contabilizar el cierre.
 
+Al arrancar una sesión live (paper, testnet y mainnet), en Windows el propio proceso sube de `NORMAL` a `ABOVE_NORMAL` (nunca `HIGH` ni `REALTIME`) y deja una línea `Process priority class` con la clase antes y después; si el proceso fue lanzado en `IDLE` o `BELOW_NORMAL` se deja como está y la línea lo dice, y los hijos no se tocan. `RTB_LIVE_ABOVE_NORMAL=0` (o `false`/`off`) apaga la subida de prioridad.
+
 ## Sesión sin cierre ordenado (T37/S6)
 
 Un snapshot `running` puede ser anterior al último fill: el proceso que muere unos ms después de un fill puede dejarlo diciendo "sin posición". Testnet-exec y mainnet tratan ese caso como **desconocido** y se niegan a armar (se informa como `ambiguous`). Antes de reiniciar, mirar la posición y las órdenes en el venue; después limpiar el diagnóstico (`POST /api/nautilus/live/clear-diagnostic`) o usar un `--session-id` nuevo. Paper no cambia (el venue simulado arranca plano). `snapshot.json` de una sesión caída nunca es evidencia de que esté plana.
