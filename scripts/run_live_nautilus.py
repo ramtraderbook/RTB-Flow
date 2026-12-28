@@ -6523,6 +6523,11 @@ def main() -> None:
             logging.getLogger(noisy).setLevel(logging.WARNING)
 
     log = logging.getLogger("live.main")
+    # T43: exact integer exchange milliseconds in the live Binance schemas
+    # (paper/testnet/mainnet).  Idempotent; warns once and never fails if a
+    # future library version renames/removes millis_to_nanos.
+    from backend_nautilus.live.exact_time import install_exact_binance_millis_to_nanos
+    install_exact_binance_millis_to_nanos(log)
 
     if _intrabar_run_requires_brackets and not getattr(args, "native_brackets", False):
         log.warning(
@@ -6914,6 +6919,9 @@ def main() -> None:
                 if _raw_l2_view_levels is not None else DEFAULT_BOOK_VIEW_LEVELS
             ),
         )
+        _live_depth_session.enable_trade_gate()
+        from backend_nautilus.live.live_depth import build_depth_trade_gate_actor
+        actors_all.append(build_depth_trade_gate_actor(_live_depth_session))
         log.info(
             "Live paper depth actors enabled (SCREENING-only): %s — raw=%s bucketed=%s",
             ", ".join(_live_depth_instances),
@@ -7775,6 +7783,11 @@ def main() -> None:
     finally:
         publisher.loop_stall.stop()  # a stopped loop is not a stall
         # Reject queued/new callbacks before producer or recorder teardown.
+        if _live_depth_session is not None:
+            try:
+                _live_depth_session.stop_trade_gate()
+            except Exception:
+                pass
         if l2_dispatcher is not None:
             l2_dispatcher.close()
         # ── Graceful shutdown ──────────────────────────────────────────────────

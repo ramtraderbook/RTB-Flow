@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from collections import deque
 from typing import Any, Mapping
 
 from backend_nautilus.data.depth_data import (
@@ -149,6 +150,14 @@ DEPTH_STALE_MS = 15_000
 MARK_PRICE_MAX_AGE_MS = 10_000
 # One WARNING when a required feed has not delivered after this delay.
 REQUIRED_FEED_WARN_DELAY_MS = 15_000
+# T43: a live depth snapshot T must not be delivered before the trade stream
+# has passed T (all trades with ts_event <= T delivered), otherwise a late
+# trade is dropped by RawBookTracker and its volume is classified PULLING
+# instead of EXECUTION.  Quiet markets have no trade: a quote whose exchange
+# timestamp is this much past T proves time has passed, and a hard hold limit
+# bounds the added delay.
+LIVE_DEPTH_TRADE_LAG_MS = 200
+LIVE_DEPTH_MAX_HOLD_S = 0.250
 
 # A5: windowed bucketed actors must start their history from the complete
 # book when coverage completes, then wait until that history window is full.
@@ -393,6 +402,12 @@ class LiveDepthSession:
         self._last_flag: str | None = None
         self._dispatcher_stats: dict[str, Any] = {}
         self._dispatcher: Any = None
+        self._trade_gate_enabled = False
+        self._trade_gate_pending: deque = deque()
+        self._latest_trade_ts_ms: int | None = None
+        self._latest_quote_ts_ms: int | None = None
+        self._trade_gate_timer: Any = None
+        self._trade_gate_release_scheduled = False
         self._held_keys: list[str] = []
         self._logged_lagging = False
         self._next_skip_log = 10
@@ -907,7 +922,171 @@ class LiveDepthSession:
 
     # ── snapshot processing (owner loop only) ────────────────────────────────
 
+    def enable_trade_gate(self) -> None:
+        """Enable T43 ordering: hold depth snapshots until trades pass T."""
+        self._trade_gate_enabled = True
+
+    def note_trade_ts(self, ts_ms: Any) -> None:
+        """Record the latest TradeTick exchange timestamp (owner loop)."""
+        try:
+            ts = int(ts_ms)
+        except (TypeError, ValueError):
+            return
+        if self._latest_trade_ts_ms is None or ts > self._latest_trade_ts_ms:
+            self._latest_trade_ts_ms = ts
+        self._request_trade_gate_release()
+
+    def note_quote_ts(self, ts_ms: Any) -> None:
+        """Record the latest QuoteTick exchange timestamp (owner loop)."""
+        try:
+            ts = int(ts_ms)
+        except (TypeError, ValueError):
+            return
+        if self._latest_quote_ts_ms is None or ts > self._latest_quote_ts_ms:
+            self._latest_quote_ts_ms = ts
+        self._request_trade_gate_release()
+
+    def _owner_loop(self) -> Any:
+        dispatcher = self._dispatcher
+        return getattr(dispatcher, "_loop", None) if dispatcher is not None else None
+
+    def _request_trade_gate_release(self) -> None:
+        if not self._trade_gate_enabled or not self._trade_gate_pending:
+            return
+        loop = self._owner_loop()
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            if not self._trade_gate_release_scheduled:
+                self._trade_gate_release_scheduled = True
+                try:
+                    loop.call_soon(self._run_scheduled_trade_gate_release)
+                except RuntimeError:
+                    self._trade_gate_release_scheduled = False
+                    self._release_trade_gate_due()
+        else:
+            self._release_trade_gate_due()
+
+    def _run_scheduled_trade_gate_release(self) -> None:
+        self._trade_gate_release_scheduled = False
+        self._release_trade_gate_due()
+
+    def _trade_gate_can_release(self, item: Any, now: float | None) -> bool:
+        ts_ms = item[6]
+        deadline = item[7]
+        if now is not None and deadline is not None and now >= deadline:
+            return True
+        if (self._latest_trade_ts_ms is not None
+                and self._latest_trade_ts_ms > ts_ms):
+            return True
+        if (self._latest_quote_ts_ms is not None
+                and self._latest_quote_ts_ms >= ts_ms + LIVE_DEPTH_TRADE_LAG_MS):
+            return True
+        return False
+
+    def _release_trade_gate_due(self, *, force: bool = False) -> None:
+        if not self._trade_gate_enabled or not self._trade_gate_pending:
+            return
+        loop = self._owner_loop()
+        try:
+            now = loop.time() if loop is not None and not loop.is_closed() else None
+        except Exception:
+            now = None
+        while self._trade_gate_pending:
+            item = self._trade_gate_pending[0]
+            if not (force or self._trade_gate_can_release(item, now)):
+                break
+            self._trade_gate_pending.popleft()
+            (raw_snapshot, mark_price, mark_price_ts_ms, lagging,
+             superseded, stats, _ts_ms, _deadline) = item
+            if self._trade_gate_pending:
+                superseded = lambda: True
+            self._process_snapshot_now(
+                raw_snapshot, mark_price,
+                mark_price_ts_ms=mark_price_ts_ms,
+                lagging=lagging, superseded=superseded, stats=stats,
+            )
+        if self._trade_gate_pending:
+            self._schedule_trade_gate_timer()
+
+    def _schedule_trade_gate_timer(self) -> None:
+        if self._trade_gate_timer is not None or not self._trade_gate_pending:
+            return
+        loop = self._owner_loop()
+        if loop is None or loop.is_closed():
+            return
+        deadlines = [it[7] for it in self._trade_gate_pending if it[7] is not None]
+        if not deadlines:
+            return
+        try:
+            delay = max(0.0, min(deadlines) - loop.time())
+            self._trade_gate_timer = loop.call_later(
+                delay, self._on_trade_gate_timer,
+            )
+        except Exception:
+            self._trade_gate_timer = None
+
+    def _on_trade_gate_timer(self) -> None:
+        self._trade_gate_timer = None
+        self._release_trade_gate_due()
+        if self._trade_gate_pending:
+            self._schedule_trade_gate_timer()
+
+    def flush_trade_gate(self) -> None:
+        """Deliver any held depth snapshots now (shutdown/end of feed)."""
+        if self._trade_gate_enabled:
+            self._release_trade_gate_due(force=True)
+
+    def stop_trade_gate(self) -> int:
+        """Drop held snapshots and cancel the timer at session stop.
+
+        A held depth sample never calls actors after they have stopped; the
+        drop is silent because the session is ending.  Idempotent.
+        """
+        dropped = len(self._trade_gate_pending)
+        self._trade_gate_pending.clear()
+        timer = self._trade_gate_timer
+        self._trade_gate_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        self._trade_gate_enabled = False
+        return dropped
+
     def process_snapshot(
+        self,
+        raw_snapshot: Any,
+        mark_price: float = 0.0,
+        *,
+        mark_price_ts_ms: int | None = None,
+        lagging: bool = False,
+        superseded: Any = None,
+        stats: Mapping[str, Any] | None = None,
+    ) -> None:
+        if not isinstance(raw_snapshot, RawL2Snapshot):
+            return
+        if not self._trade_gate_enabled:
+            self._process_snapshot_now(
+                raw_snapshot, mark_price,
+                mark_price_ts_ms=mark_price_ts_ms,
+                lagging=lagging, superseded=superseded, stats=stats,
+            )
+            return
+        ts_ms = int(raw_snapshot.ts_event // 1_000_000)
+        loop = self._owner_loop()
+        deadline = None
+        if loop is not None and not loop.is_closed():
+            try:
+                deadline = float(loop.time()) + LIVE_DEPTH_MAX_HOLD_S
+            except Exception:
+                deadline = None
+        self._trade_gate_pending.append((
+            raw_snapshot, mark_price, mark_price_ts_ms, lagging,
+            superseded, stats, ts_ms, deadline,
+        ))
+        self._release_trade_gate_due()
+
+    def _process_snapshot_now(
         self,
         raw_snapshot: Any,
         mark_price: float = 0.0,
@@ -1237,3 +1416,31 @@ def attach_live_depth_session(
     except Exception:
         pass
     return session
+
+def build_depth_trade_gate_actor(session: LiveDepthSession) -> Any:
+    """Nautilus observer that feeds the T43 trade/quote watermarks to session."""
+    from nautilus_trader.common.actor import Actor
+
+    class _DepthTradeGateActor(Actor):
+        def __init__(self) -> None:
+            super().__init__()
+            self._session = session
+
+        def on_start(self) -> None:
+            self.subscribe_trade_ticks(self._session.instrument_id)
+            self.subscribe_quote_ticks(self._session.instrument_id)
+
+        def on_trade_tick(self, tick: Any) -> None:
+            if getattr(tick, "instrument_id", None) == self._session.instrument_id:
+                self._session.note_trade_ts(int(tick.ts_event) // 1_000_000)
+
+        def on_quote_tick(self, tick: Any) -> None:
+            if getattr(tick, "instrument_id", None) == self._session.instrument_id:
+                self._session.note_quote_ts(int(tick.ts_event) // 1_000_000)
+
+        def on_stop(self) -> None:
+            # At session stop held depth samples are dropped without actor
+            # calls, so a stopped raw actor is never invoked by a late timer.
+            self._session.stop_trade_gate()
+
+    return _DepthTradeGateActor()
