@@ -10874,6 +10874,12 @@ class YAMLSignalStrategy(Strategy):
         limit_entry = getattr(self, "_limit_entry", None)
         if limit_entry is not None and str(limit_entry.order.client_order_id) == str(cid):
             self._confirm_limit_entry_fill(limit_entry, fill)
+            # T45: the maker LIMIT fill creates _current_position here, after
+            # the early on_fill above.  Call it again now that the position of
+            # this entry exists; PositionNet dedupes by entry cid (one net per
+            # episode) and only spawns the net task, never delaying protection.
+            if _position_net is not None and getattr(self, "_current_position", None) is not None:
+                _position_net.on_fill(cid)
         elif limit_entry is not None:
             if self._native_open_trade is not None:
                 self._cancel_limit_entry()

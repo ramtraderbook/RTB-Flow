@@ -471,3 +471,119 @@ def test_4130_wait_is_bounded_in_requests(tmp_path, direction):
         D.tick(s, v, t, v.px)
     assert 1 <= len(calls) <= 12, len(calls)
     assert net.state == "refused" and net.cid != net1["c"]
+
+
+# ── T45: maker LIMIT entry net parity (single slice, query path, market) ──
+
+
+def _bar_close_net_session(tmp_path, direction, monkeypatch, *, eo="market",
+                           entry=None, brackets=True, maker=True):
+    from backend_nautilus.signals.execution_config import ExecutionConfig
+    from backend_nautilus.tests import test_intrabar_partial_entries as H
+
+    original_venue, D.Venue = D.Venue, NetVenue
+    build = H._build
+    monkeypatch.setattr(
+        H, "_build", lambda *a, **k: build(*a, **{**k, "mode": "bar_close"}),
+    )
+    try:
+        s, v = D.make(tmp_path, direction, eo=eo, entry=entry)
+    finally:
+        D.Venue = original_venue
+    v.sign = 1 if direction == "LONG" else -1
+    s._native_bracket_exits = brackets
+    if maker:
+        for spec in s._strategies.values():
+            spec.execution = ExecutionConfig(
+                entry_order="limit", entry_offset_bps=1.0,
+                entry_timeout_seconds=10,
+            )
+    PN.install_position_net(s, v.client, v.loop)
+    D.tick(s, v, 1_000, 50_000.0)
+    s._bridge._adapter.set("ohlcv_close", 50_000.0)
+    s._evaluate(float(D.B + v.t))
+    v.pump()
+    return s, v
+
+
+def _assert_one_net(s, v):
+    nets = v.nets(live=False)
+    assert len(nets) == 1, (len(nets), v.reqt)
+    [net] = nets
+    initial = s._current_position.initial_sl
+    assert net["sp"] == pytest.approx(initial * (1 - v.sign * .002), abs=.1)
+    assert v.net_sends == 1
+    return net
+
+
+@DIRS
+def test_maker_limit_entry_single_fill_places_the_net_once(tmp_path, direction, monkeypatch):
+    s, v = _bar_close_net_session(
+        tmp_path, direction, monkeypatch, entry=[(5, 0.1)],
+    )
+    R8._run(s, v, v.t + 2_000, 50_000.0)
+    assert v.pos == pytest.approx(v.sign * 0.1)
+    _assert_one_net(s, v)
+    assert s._live_position_net.state == "working"
+    assert len(_working_stops(v)) == 1
+
+
+@DIRS
+def test_maker_limit_entry_filled_in_slices_places_one_net(tmp_path, direction, monkeypatch):
+    s, v = _bar_close_net_session(
+        tmp_path, direction, monkeypatch,
+        entry=[(5, 0.049), (50, 0.049), (120, 0.002)],
+    )
+    R8._run(s, v, v.t + 2_500, 50_000.0)
+    assert v.pos == pytest.approx(v.sign * 0.1)
+    _assert_one_net(s, v)
+    assert len(_working_stops(v)) == 1
+
+
+@DIRS
+def test_maker_limit_entry_fill_found_by_query_places_the_net(tmp_path, direction, monkeypatch):
+    s, v = _bar_close_net_session(
+        tmp_path, direction, monkeypatch, entry=[(5, 0.1)],
+    )
+    v.drop = lambda m: m.get("e") == "ORDER_TRADE_UPDATE"
+    R8._run(s, v, v.t + 3_000, 50_000.0)
+    assert v.pos == pytest.approx(v.sign * 0.1)
+    assert s._native_open_trade is not None
+    _assert_one_net(s, v)
+    assert len(_working_stops(v)) == 1
+
+
+@DIRS
+def test_bar_close_market_entry_native_brackets_places_the_net(tmp_path, direction, monkeypatch):
+    s, v = _bar_close_net_session(
+        tmp_path, direction, monkeypatch, eo="market", entry=[(5, 0.1)],
+        maker=False,
+    )
+    R8._run(s, v, v.t + 2_000, 50_000.0)
+    assert v.pos == pytest.approx(v.sign * 0.1)
+    _assert_one_net(s, v)
+    assert len(_working_stops(v)) == 1
+
+
+def test_maker_single_slice_net_is_cancelled_when_position_ends(tmp_path, monkeypatch):
+    s, v = _bar_close_net_session(
+        tmp_path, "LONG", monkeypatch, entry=[(5, 0.1)],
+    )
+    R8._run(s, v, v.t + 2_000, 50_000.0)
+    _assert_one_net(s, v)
+    s._submit_native_exit(D.ExitSignal("max_hold_time", v.px), v.px, D.B + v.t)
+    R8._run(s, v, v.t + 15_000, v.px)
+    assert v.pos == 0 and not v.nets()
+    assert s._live_position_net.state == "none"
+
+
+@DIRS
+def test_maker_without_native_brackets_places_no_net(tmp_path, direction, monkeypatch):
+    s, v = _bar_close_net_session(
+        tmp_path, direction, monkeypatch, entry=[(5, 0.1)], brackets=False,
+    )
+    R8._run(s, v, v.t + 2_000, 50_000.0)
+    assert v.pos == pytest.approx(v.sign * 0.1)
+    assert v.nets(live=False) == []
+    assert v.net_sends == 0
+    assert s._live_position_net.state == "none"
