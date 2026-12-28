@@ -7022,6 +7022,8 @@ class YAMLSignalStrategy(Strategy):
         }
         if YAMLSignalStrategy._s37_active(self):
             self._pending_native_entry["native_entry_flow"] = True
+        # Live intrabar episodes never reach _submit_protective_orders' reset.
+        self._bracket_sl_trailing_raised = False
 
         if (
             _live_intrabar_active(self)
@@ -8457,7 +8459,9 @@ class YAMLSignalStrategy(Strategy):
                 self._current_position = None
                 self._pending_native_entry = None
                 self._open_native_position_id = None
+                self._warn_long_protective_refusal(sig.strategy_name)
                 return True
+            self._protective_refusal = None
             return False
         if getattr(self, "_native_bracket_exits", False):
             if _refusal_should_emit(
@@ -8478,6 +8482,31 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_entry = None
         self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
         return True
+
+    def _warn_long_protective_refusal(self, name: str) -> None:
+        """One warning when the same leftover order blocks a flat account over 60 s."""
+        try:
+            if self.portfolio.net_position(self._instrument_id) != 0:
+                self._protective_refusal = None
+                return
+            ids = sorted(
+                str(o.client_order_id)
+                for o in self.cache.orders_open(instrument_id=self._instrument_id)
+                if o.is_reduce_only
+            )
+            now_ns = self.clock.timestamp_ns()
+        except Exception:
+            return
+        seen = getattr(self, "_protective_refusal", None)
+        if seen is None or seen[0] != ids:
+            self._protective_refusal = [ids, now_ns, False]
+        elif not seen[2] and now_ns - seen[1] > 60 * NANOSECONDS_PER_SECOND:
+            seen[2] = True
+            logger.warning(
+                "[native][%s] Entries refused for over 60 s with the account flat: "
+                "reduce-only order(s) still open: %s (snapshot reason "
+                "entry_deferred_protective).", name, ", ".join(ids) or "unknown",
+            )
 
     def enable_live_native_bracket_exits(self) -> None:
         """Paper/testnet opt-in: use the backtest's native bracket exits live.
