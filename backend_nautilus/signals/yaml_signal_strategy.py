@@ -8459,7 +8459,7 @@ class YAMLSignalStrategy(Strategy):
                 self._current_position = None
                 self._pending_native_entry = None
                 self._open_native_position_id = None
-                self._warn_long_protective_refusal(sig.strategy_name)
+                YAMLSignalStrategy._warn_long_protective_refusal(self, sig.strategy_name)
                 return True
             self._protective_refusal = None
             return False
