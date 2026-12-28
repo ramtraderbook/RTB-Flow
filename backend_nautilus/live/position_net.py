@@ -39,6 +39,7 @@ class PositionNet:
         self.cid: str | None = None
         self.order_ids: set[str] = set()  # venue order ids of nets that fired
         self._entry: str | None = None
+        self._retired: set[str] = set()  # old nets: never adopted, cancelled first
         self._tasks: set = set()
         self._lock: Any = None
 
@@ -86,19 +87,25 @@ class PositionNet:
         trigger = float(position.initial_sl) * (1 - margin if side == "SELL" else 1 + margin)
         price = str(strategy.cache.instrument(self.instrument_id).make_price(trigger))
         self._entry = cid
-        previous, self.cid = self.cid, NET_PREFIX + uuid.uuid4().hex[:24]
+        if self.cid:
+            # The previous episode's net (its flat may have been missed): it is
+            # retired, cancelled before the new one, never adopted.
+            self._retired.add(self.cid)
+        self.cid = NET_PREFIX + uuid.uuid4().hex[:24]
         self.state = "none"
-        self._spawn(self._place(self.cid, side, price, previous))
+        self._spawn(self._place(self.cid, side, price))
 
-    async def _place(self, cid: str, side: str, price: str, previous: str | None) -> None:
+    async def _place(self, cid: str, side: str, price: str) -> None:
         from nautilus_trader.adapters.binance.common.enums import (
             BinanceOrderSide, BinanceOrderType,
         )
 
-        if previous:
-            await self._cancel(previous)
+        for old in list(self._retired):  # an old net is gone before the new POST
+            await self._cancel(old)
         error: BaseException | None = None
-        for _ in range(2):
+        retry = True
+        wait_until = None
+        while True:
             if self.cid != cid:
                 return  # flat or a later episode before it was sent
             try:
@@ -113,14 +120,31 @@ class PositionNet:
                 )
             except Exception as exc:
                 error = exc
-                # -4130: one exists, ours from an unknown answer or an earlier one.
-                if _code(exc) != -4130:
+                code = _code(exc)
+                if code == -4509:  # flat: the position closed before it arrived
+                    if self.cid == cid:
+                        self.cid = self._entry = None
+                        self.state = "none"
+                    return
+                if code == -4130:
+                    # One exists: ours from an unknown answer, unless retired.
+                    adopted, retiring = await self._resting(side)
+                    if adopted is not None:
+                        if self.cid == cid:
+                            self.cid = cid = adopted
+                    else:
+                        now = asyncio.get_running_loop().time()
+                        if wait_until is None:
+                            wait_until = now + 2.0
+                        if not retiring or now >= wait_until:
+                            break  # nothing to adopt or only a retiring net rests
+                        await asyncio.sleep(0.2)
+                        continue
+                elif retry:
+                    retry = False
                     continue
-                adopted = await self._resting(side)
-                if adopted is None:
-                    continue
-                if self.cid == cid:
-                    self.cid = cid = adopted
+                else:
+                    break
             if self.cid != cid:
                 await self._cancel(cid)  # flat while it was on its way
                 return
@@ -134,18 +158,29 @@ class PositionNet:
                 "working stop is not affected", side, price, error,
             )
 
-    async def _resting(self, side: str) -> str | None:
+    async def _resting(self, side: str) -> tuple[str | None, bool]:
+        """(a net to adopt, whether an old retiring net still rests)."""
         try:
             rows = await self.account.query_open_algo_orders(
                 symbol=self.instrument_id.symbol.value,
             )
         except Exception:
-            return None
+            return None, False
+        adopted, retiring = None, False
+        listed: set[str] = set()
         for row in rows:
             cid = str(row.clientAlgoId or "")
-            if is_net_cid(cid) and str(getattr(row.side, "value", row.side)) == side:
-                return cid
-        return None
+            if not is_net_cid(cid):
+                continue
+            listed.add(cid)
+            if str(getattr(row.side, "value", row.side)) != side:
+                continue
+            if cid in self._retired:
+                retiring = True
+            elif adopted is None:
+                adopted = cid
+        self._retired &= listed  # the venue said the rest are gone
+        return adopted, retiring
 
     async def _cancel(self, cid: str) -> None:
         try:
@@ -153,6 +188,9 @@ class PositionNet:
         except Exception as exc:
             if _code(exc) not in (-2011, -2013):  # already gone
                 logger.warning("[live] position net %s not cancelled: %s", cid, exc)
+                return
+        self._retired.discard(cid)  # the venue said it is gone
+
 
     def on_flat(self) -> None:
         """The position is flat: cancel the net and end the episode."""
@@ -161,6 +199,7 @@ class PositionNet:
         cid, self.cid, self._entry = self.cid, None, None
         self.state = "none"
         if cid:
+            self._retired.add(cid)
             self._spawn(self._settle(cid))
 
     def on_stop(self) -> None:
@@ -194,9 +233,8 @@ class PositionNet:
         return row
 
     async def _settle(self, cid: str) -> None:
-        row = await self._learn(cid)
-        if row is None or not row.actualOrderId:
-            await self._cancel(cid)
+        await self._cancel(cid)  # first: it must not fire on a hand position
+        await self._learn(cid)  # then book its fill if it had already fired
 
     async def _check(self, cid: str) -> None:
         """A read did not list it (it may predate it): ask, never cancel."""
@@ -218,6 +256,7 @@ class PositionNet:
         ):
             for cid in ids:
                 if is_net_cid(cid) and cid != self.cid:
+                    self._retired.add(cid)
                     self._spawn(self._cancel(cid))
             self.on_flat()
         elif self.state == "working" and self.cid not in ids:

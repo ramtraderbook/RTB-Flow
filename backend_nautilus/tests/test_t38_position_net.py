@@ -22,6 +22,7 @@ class NetVenue(D.Venue):
     net_fail = None  # code of a refusal, or "unknown" (applied, answer lost)
     net_sends = 0
     auto_cancel = True
+    auto_cancel_delay = 0  # ms; the probe measured 596 at Binance
 
     def nets(self, live=True):
         return [o for o in self.o.values() if o.get("cp") and (o["live"] or not live)]
@@ -38,6 +39,8 @@ class NetVenue(D.Venue):
         def f():
             if isinstance(self.net_fail, int):
                 raise D.err(self.net_fail)
+            if abs(self.pos) <= 1e-9:  # probe: refused while flat (-4509)
+                raise D.err(-4509, "Time in Force (TIF) GTE can only be used with open positions.")
             if any(x["S"] == o["S"] and not x.get("oid") for x in self.nets()):
                 raise D.err(-4130)
             if self.beyond(o):
@@ -59,18 +62,39 @@ class NetVenue(D.Venue):
     def fill(self, o, q):
         super().fill(o, q)
         if self.auto_cancel and abs(self.pos) <= 1e-9:
-            for net in self.nets():
-                if not net.get("oid"):
-                    net["live"] = False
-                    self.algo(net, "EXPIRED")
+            if self.auto_cancel_delay:
+                self.at(self.auto_cancel_delay, self._expire_nets)
+            else:
+                self._expire_nets()
+
+    def _expire_nets(self):
+        if abs(self.pos) > 1e-9:
+            return
+        for net in self.nets():
+            if not net.get("oid") and net["live"]:
+                net["live"] = False
+                self.algo(net, "EXPIRED")
 
     def _algo_report(self, o):
         report = super()._algo_report(o)
         if not o.get("cp"):
             return report
-        row = msgspec.to_builtins(report)
-        row.update(quantity=None, reduceOnly=False, closePosition=True)
-        return msgspec.convert(row, BinanceFuturesAlgoOrder)
+        # Wire format of the probe: quantity "0.0000"/"0.0", actualOrderId "",
+        # side plain text, reduceOnly true.
+        status = "NEW" if o["live"] else ("FINISHED" if o.get("oid") else "EXPIRED")
+        qty = "%.4f" % o["q0"] if o.get("oid") or not o["live"] else "0.0000"
+        return msgspec.convert(dict(
+            algoId=o["aid"], clientAlgoId=o["c"], algoType="CONDITIONAL",
+            orderType="STOP_MARKET", symbol="BTCUSDT", side=o["S"],
+            positionSide="BOTH", timeInForce="GTE_GTC", quantity=qty,
+            algoStatus=status, triggerPrice="%.1f" % o["sp"], price="0.00",
+            workingType="CONTRACT_TRIGGER", priceMatch="NONE",
+            closePosition=True, priceProtect=False, reduceOnly=True,
+            selfTradePreventionMode="EXPIRE_MAKER",
+            createTime=D.B + 1000, updateTime=D.B + self.t,
+            triggerTime=0, goodTillDate=0,
+            actualOrderId=str(o["oid"]) if o.get("oid") else "",
+        ), BinanceFuturesAlgoOrder)
 
 
 def _open(tmp_path, direction, t=16_500, **attrs):
@@ -263,3 +287,187 @@ def test_a_stale_close_event_keeps_the_net_of_the_open_position(tmp_path):
     s._live_position_net.on_flat()
     R8._run(s, v, v.t + 2_000, v.px)
     assert len(v.nets()) == 1 and s._live_position_net.state == "working"
+
+
+def _slow_query(v, delay_ms):
+    """query_algo_order answers after ``delay_ms`` of simulated time."""
+    original = v.query_algo_order
+
+    async def slow(**k):
+        fut = v.loop.create_future()
+
+        async def go():
+            try:
+                fut.set_result(await original(**k))
+            except Exception as exc:
+                fut.set_exception(exc)
+
+        v.at(delay_ms, lambda: v.loop.create_task(go()))
+        return await fut
+
+    v.query_algo_order = slow
+
+
+def _close_then_enter(s, v):
+    """Bot closes, venue flat; the session can enter again at once."""
+    s._submit_native_exit(D.ExitSignal("max_hold_time", v.px), v.px, D.B + v.t)
+    t = v.t + 100
+    while v.pos != 0 and t < v.t + 5_000:
+        t += 10
+        D.tick(s, v, t, v.px)
+    assert v.pos == 0 and s._current_position is None, v.pos
+    for x in s._strategies.values():
+        x.cooldown_seconds = 0.0
+    s._last_signal_time.clear()
+    s._bridge._adapter.set("ohlcv_close", 50_000.0 + (t % 9) + 1)
+    t += 30
+    D.tick(s, v, t, 50_000.0)
+    t += 30
+    D.tick(s, v, t, 50_000.0)
+    return t
+
+
+@DIRS
+def test_real_4509_flat_is_none_not_refused(tmp_path, direction, caplog):
+    caplog.set_level(logging.WARNING, logger=PN.__name__)
+    s, v = _open(tmp_path, direction, net_fail=-4509)
+    R8._run(s, v, v.t + 2_000, 50_000.0)
+    assert s._live_position_net.state == "none"
+    assert v.net_sends == 1  # no retry
+    assert "position net refused" not in caplog.text
+
+
+@DIRS
+def test_manual_position_after_close_is_not_touched_by_leftover_net(tmp_path, direction):
+    from backend_nautilus.tests.test_t22_live import _hand
+
+    s, v = _open(tmp_path, direction, cool=0.0)
+    v.auto_cancel_delay = 596
+    net = v.nets(live=False)[0]
+    _slow_query(v, 300)
+    s._submit_native_exit(D.ExitSignal("max_hold_time", v.px), v.px, D.B + v.t)
+    t = v.t + 100
+    while v.pos != 0 and t < v.t + 5_000:
+        t += 10
+        D.tick(s, v, t, v.px)
+    assert v.pos == 0 and s._current_position is None and v.nets()
+    t += 10
+    _hand(v, "BUY" if v.sign > 0 else "SELL", .05, "web_after", price=v.px)
+    t += 30
+    D.tick(s, v, t, v.px)
+    t += 10
+    v.px = net["sp"] - v.sign * 1.0
+    v.price(v.px)
+    D.tick(s, v, t, v.px)
+    R8._run(s, v, t + 2_000, v.px)
+    assert abs(v.pos) == pytest.approx(.05)
+    assert v.o["web_after"]["z"] == pytest.approx(.05)
+    assert not [o for o in v.nets() if o.get("oid")]
+
+
+@DIRS
+def test_restart_with_slow_settle_does_not_lose_the_new_net(tmp_path, direction):
+    s, v = _open(tmp_path, direction, cool=0.0)
+    v.auto_cancel_delay = 596
+    net1 = v.nets(live=False)[0]["c"]
+    _slow_query(v, 500)
+    t = _close_then_enter(s, v)
+    assert v.pos != 0
+    R8._run(s, v, t + 3_000, 50_000.0)
+    live = v.nets()
+    assert len(live) == 1
+    assert live[0]["c"] != net1 and s._live_position_net.cid == live[0]["c"]
+    assert s._live_position_net.state == "working"
+
+
+@DIRS
+def test_net_gone_at_venue_while_open_is_not_still_working(tmp_path, direction):
+    s, v = _open(tmp_path, direction)
+    net = v.nets()[0]
+    net["live"] = False  # vanished without our cancel
+    R8._run(s, v, v.t + 5_000, 50_000.0)
+    assert s._live_position_net.state != "working"
+
+
+@DIRS
+def test_missed_flat_retires_the_old_net_before_the_new_one(tmp_path, direction):
+    """Flat missed (no on_flat, no venue read): the old net is retired and
+    replaced by one with the trigger of the second episode."""
+    s, v = _open(tmp_path, direction, cool=0.0)
+    v.auto_cancel_delay = 600
+    net = s._live_position_net
+    net1 = v.nets(live=False)[0]
+    trigger1 = net1["sp"]
+    net.on_flat = lambda: None  # the flat of episode 1 is missed
+    s._submit_native_exit(D.ExitSignal("max_hold_time", v.px), v.px, D.B + v.t)
+    t = v.t + 100
+    while v.pos != 0 and t < v.t + 5_000:
+        t += 10
+        D.tick(s, v, t, v.px)
+    assert v.pos == 0 and s._current_position is None and v.nets()
+    for x in s._strategies.values():
+        x.cooldown_seconds = 0.0
+    s._last_signal_time.clear()
+    v.px = 50_200.0
+    s._bridge._adapter.set("ohlcv_close", 50_201.0)
+    t += 30
+    D.tick(s, v, t, v.px)
+    t += 30
+    D.tick(s, v, t, v.px)
+    del net.on_flat
+    assert v.pos != 0
+    assert s._current_position.initial_sl != 50_200.0 - (50_000.0 - 50_000.0)
+    expected = float(s._current_position.initial_sl) * (1 - v.sign * .002)
+    R8._run(s, v, t + 5_000, v.px)
+    nets = v.nets()
+    assert len(nets) == 1 and nets[0]["c"] != net1["c"]
+    assert nets[0]["sp"] == pytest.approx(expected, abs=.1)
+    assert net.state == "working" and net.cid == nets[0]["c"]
+
+
+@DIRS
+def test_retired_ids_do_not_grow_over_episodes(tmp_path, direction):
+    s, v = _open(tmp_path, direction, cool=0.0)
+    net = s._live_position_net
+    old_cids = {v.nets(live=False)[0]["c"]}
+    for _ in range(4):
+        t = _close_then_enter(s, v)
+        R8._run(s, v, t + 2_000, 50_000.0)
+        old_cids.add(v.nets(live=False)[-1]["c"])
+    gone = old_cids - {o["c"] for o in v.nets()}
+    assert len(net._retired) <= 1, net._retired
+    assert not (net._retired & gone), (net._retired, gone)
+
+
+@DIRS
+def test_4130_wait_is_bounded_in_requests(tmp_path, direction):
+    s, v = _open(tmp_path, direction, cool=0.0)
+    v.auto_cancel_delay = 600
+    net = s._live_position_net
+    net1 = v.nets(live=False)[0]
+    rec = s.__dict__.get("_live_mass_status_reconciler")
+
+    async def _no_read(now_ms):  # only the net's queries are counted
+        return {"discarded": True, "reason": "test"}
+
+    if rec is not None:
+        rec._read_venue = _no_read
+    v.fail["cancel_stop"] = (
+        lambda c: D.err(-1008, "overloaded") if str(c).startswith(PN.NET_PREFIX) else None
+    )  # the old net keeps resting
+    calls = []
+    original = v.query_open_algo_orders
+
+    async def counted(**k):
+        calls.append(1)
+        return await original(**k)
+
+    v.query_open_algo_orders = counted
+    t = _close_then_enter(s, v)
+    assert v.pos != 0
+    for _ in range(26):  # the 2 s wait runs while the venue queue advances
+        v.loop.run_until_complete(asyncio.sleep(0.1))
+        t += 20
+        D.tick(s, v, t, v.px)
+    assert 1 <= len(calls) <= 12, len(calls)
+    assert net.state == "refused" and net.cid != net1["c"]
