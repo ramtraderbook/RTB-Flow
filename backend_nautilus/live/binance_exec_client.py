@@ -315,7 +315,7 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
 
     @staticmethod
     def _finished_needs_hold(order_data: Any, order: Any) -> bool:
-        if order is None or not getattr(order, "is_open", False):
+        if order is None or getattr(order, "is_closed", False):
             return False
         aq = getattr(order_data, "aq", None)
         if not aq or str(aq) == "0":
@@ -371,7 +371,7 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
                     _, data, event_ns, order_cid = entry
                     try:
                         current = self._cache.order(order_cid)
-                        if current is not None and current.is_open:
+                        if current is not None and not current.is_closed:
                             data.handle_algo_update(self, event_ns)
                     except Exception as exc:  # pragma: no cover - defensive live guard
                         self._log.exception(

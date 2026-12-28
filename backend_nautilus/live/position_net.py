@@ -125,11 +125,16 @@ class PositionNet:
         status = getattr(order_data, "X", None)
         value = str(getattr(status, "value", status) or "")
         self.last_algo_update = (caid, value)
+        actual = str(getattr(order_data, "ai", "") or "")
         if value == "FINISHED":
-            actual = str(getattr(order_data, "ai", "") or "")
             if actual:
                 self.order_ids.add(actual)
                 self.strategy.__dict__["_episode_state_dirty"] = True
+        if (value in ("CANCELED", "EXPIRED") or (value == "FINISHED" and not actual)) and self.cid == caid:
+            req = getattr(self.client, "rtb_request_read", None)
+            if callable(req):
+                try: req()
+                except Exception: pass
         return True
 
     async def _place(self, cid: str, side: str, price: str) -> None:

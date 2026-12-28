@@ -800,8 +800,8 @@ class PeriodicMassStatusReconciler:
             state["pending"] = False
             self._ask_trade_lite_order(cid, order)
 
-    def query_entry_now(self, client_order_id: Any) -> None:
-        """Ask one entry by client id at once (S31, weight 1), then retry."""
+    def query_entry_now(self, client_order_id: Any, callback: Any = None) -> None:
+        """Ask one own order by client id at once (S31, weight 1), then retry."""
         cid = _cid_text(client_order_id)
         if not cid:
             return
@@ -810,6 +810,8 @@ class PeriodicMassStatusReconciler:
         if info is None:
             info = {"submitted_ms": now, "attempts": 0}
             self._unanswered_entries[cid] = info
+        if callable(callback):
+            info["callback"] = callback
         info["submitted_ms"] = min(
             float(info.get("submitted_ms", now)), now - ENTRY_ANSWER_TIMEOUT_MS,
         )
@@ -1097,6 +1099,7 @@ class PeriodicMassStatusReconciler:
                             order = None
                     if report is not None:
                         self._note_watcher_rest_status(cid, report)
+                    callback = info.pop("callback", None) if isinstance(info, dict) else None
                     if report is None:
                         if status == "not_found":
                             if order is not None:
@@ -1109,6 +1112,9 @@ class PeriodicMassStatusReconciler:
                                     )
                             self._unanswered_entries.pop(cid, None)
                             self._unanswered_failures.pop(cid, None)
+                            if callable(callback):
+                                try: callback(order, "absent", None)
+                                except Exception: pass
                             return
                         # Not proved alive: a reduce-only order is replaced.
                         self._note_doubtful(cid)
@@ -1154,6 +1160,9 @@ class PeriodicMassStatusReconciler:
                         else:
                             self._unanswered_entries.pop(cid, None)
                             self._unanswered_failures.pop(cid, None)
+                        if callable(callback):
+                            try: callback(order, "open" if getattr(report, "is_open", False) else "terminal", report)
+                            except Exception: pass
                     else:
                         failures = self._unanswered_failures.get(cid, {})
                         attempts = int(failures.get("attempts", 0) or 0) + 1
@@ -1483,6 +1492,7 @@ class PeriodicMassStatusReconciler:
             and not (
                 stream_down or requested or fast_due
                 or self._final_absence_cids or waiting_trades
+                or self._pending_difference is not None
             )
         ):
             return
