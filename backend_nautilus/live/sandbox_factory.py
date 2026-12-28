@@ -23,8 +23,8 @@ from nautilus_trader.adapters.sandbox.execution import SandboxExecutionClient
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.live.factories import LiveExecClientFactory
 from nautilus_trader.model.data import TradeTick
-from nautilus_trader.model.enums import OrderStatus, TimeInForce
-from nautilus_trader.model.events import OrderAccepted
+from nautilus_trader.model.enums import OrderStatus, OrderType, TimeInForce
+from nautilus_trader.model.events import OrderAccepted, OrderFilled
 
 
 class SandboxLiveExecutionClient(SandboxExecutionClient):
@@ -41,6 +41,30 @@ class SandboxLiveExecutionClient(SandboxExecutionClient):
     Bar-close paper keeps ``trade_execution=True`` and forwards both streams as
     before.
     """
+
+    def connect(self):
+        super().connect()
+        self._msgbus.subscribe("events.order.*", handler=self._end_market_remainder)
+
+    def _end_market_remainder(self, event) -> None:
+        """End what a MARKET order could not fill, as the venue does.
+
+        With fill events still queued, the matching engine sees the order as not
+        open, skips its next-level fill and never touches it again: it would stay
+        PARTIALLY_FILLED in the cache for ever.
+        """
+        if not isinstance(event, OrderFilled):
+            return
+        order = self._cache.order(event.client_order_id)
+        if (
+            order is None or order.instrument_id.venue != self.venue
+            or order.order_type != OrderType.MARKET or order.is_closed
+        ):
+            return
+        self.generate_order_canceled(
+            order.strategy_id, order.instrument_id, order.client_order_id,
+            order.venue_order_id, event.ts_event,
+        )
 
     def on_data(self, data):
         if isinstance(data, TradeTick) and not self.exchange.trade_execution:

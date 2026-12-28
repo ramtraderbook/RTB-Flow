@@ -529,6 +529,7 @@ class PeriodicMassStatusReconciler:
         # settled for the detection pass and its confirmation reads.
         self._read_requested = False
         self._requested_detection_cutoff_ms: Optional[float] = None
+        self._leftover_since_ms: Optional[float] = None
         # At most one immediate confirmation read per accepted reconnect.
         self._fast_confirmation_available = False
         self._fast_confirmation_due = False
@@ -1181,6 +1182,26 @@ class PeriodicMassStatusReconciler:
                 return True
         return False
 
+    def _ask_for_leftover_protection(self, now: float) -> None:
+        """bar_close: flat with a reduce-only order still open asks the venue.
+
+        A lost end-of-order report (expired MARKET remainder) would otherwise
+        refuse entries until the user stream happens to drop.
+        """
+        intrabar = getattr(type(self._strategy), "_live_intrabar_protection_active", None)
+        has_open = getattr(self._strategy, "has_open_protective_orders", None)
+        if (
+            intrabar is None or intrabar(self._strategy) or not callable(has_open)
+            or getattr(self._strategy, "_current_position", None) is not None
+            or not has_open()
+        ):
+            self._leftover_since_ms = None
+        elif self._leftover_since_ms is None:
+            self._leftover_since_ms = now
+        elif now - self._leftover_since_ms >= self._exposure_interval_ms:
+            self._leftover_since_ms = now
+            self.request_read()
+
     def poll(self, now_ms: float, *, exposed: bool = False) -> None:
         """Schedule a read when the exchange clock reaches the next cadence."""
         try:
@@ -1214,6 +1235,7 @@ class PeriodicMassStatusReconciler:
             exposed or self._has_unresolved_own_order()
         )
         fast_due = self._fast_confirmation_due
+        self._ask_for_leftover_protection(now)
         requested = self._read_requested
         # bar_close lanes keep their behaviour while the stream is alive: they
         # read only when it is down or after it was reopened.

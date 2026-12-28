@@ -909,7 +909,13 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   backoff. A level already crossed by the last price closes as `trailing_stop`
   with the old stop alive until the close is accepted; a trailing stop filled at
   the venue is booked `trailing_stop` in every lane. After a dead process the
-  venue keeps the last accepted trailing level.
+  venue keeps the last accepted trailing level. The trailed label belongs to one
+  episode: each new entry starts as `stop_loss`.
+- A MARKET remainder that the venue will not fill must end. The paper Sandbox
+  never reports it, so paper sends the cancel itself after the fill. On a real
+  venue only the venue read decides: in `bar_close`, a flat account with a
+  reduce-only order open for 5 s asks for one. A refusal of over 60 s with the
+  account flat logs one warning (reason `entry_deferred_protective`).
 - YAML `exit_conditions` are evaluated at each step with the present freshness
   and depth-hold rules (a held depth key is skipped). Their close reuses the
   native path and leaves the stop at the venue until the close is accepted, with
