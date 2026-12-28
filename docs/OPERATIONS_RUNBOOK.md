@@ -120,6 +120,8 @@ Si el loop de una sesión paper/testnet se detiene más de 500 ms, al reanudarse
 - `loop_thread_cpu_s` cercano a `duration_s`: el loop estaba trabajando; mirar `stack`.
 - CPU del hilo casi 0 y `stack` en una llamada de disco, pipe o lock: estaba esperando.
 - `watcher_max_gap_s` grande o `stack` ausente: tampoco corrió el hilo vigía (GIL retenido o proceso sin CPU o paginando); ver `page_faults` y `process_cpu_s`.
+- `machine_cpu_pct` (diferencia de `GetSystemTimes` durante el episodio, `None` fuera de Windows): cerca de 100 % con `process_cpu_s` y `loop_thread_cpu_s` bajos indica que el proceso estaba listo pero la máquina estuvo ocupada (inanición); si es bajo, la máquina no fue la causa.
+- `thread_states` y `wait_reasons` (poll de 100 ms con `NtQuerySystemInformation` sólo mientras dura el stall; `unknown` si la API falta o falla, nunca una excepción): `Ready` significa que el procesador no se le dio al hilo; `Waiting` con `PageIn`, o `hard_page_faults` alto junto al total `page_faults`, significa memoria traída de disco; `Waiting` con otro motivo dentro de una llamada C significa esa llamada. `later_stacks` guarda hasta dos stacks más cuando la línea cambió; `thread_state_query_ms` es el máximo medido de la consulta.
 - `gc_full_collection_s` o `gc_running_generation`: colección completa de basura.
 
 Durante la sesión los logs de Python se escriben desde el hilo `LogWriter` (mismo orden; se vacían antes de salir): un stdout bloqueado no frena las órdenes. El snapshot de un fill lo escribe el hilo publicador, no el loop.
@@ -192,3 +194,13 @@ En ventana planificada, detener primero Lab y luego Data con sus comandos `stop`
 - `scripts/start_data_split.cmd`, `scripts/start_lab.cmd`, `scripts/start_lab_ui.cmd`, `scripts/start_monitor.cmd`.
 - `scripts/supervisor.py`, `scripts/lab_supervisor.py`, `scripts/data_freshness_monitor.py`, `scripts/trading_supervisor.py`.
 - `docs/DEPTH_AND_SUPERVISOR.md`, `docs/STRATEGY_PROMOTION_WORKFLOW.md` y `CLAUDE.md` (cache y fidelity).
+
+## Close-position net: testnet probe
+
+`scripts/probe_close_position_stop.py` places small real orders on Binance Futures **testnet** (it refuses any other URL) and prints what the venue does with a `closePosition` stop. Run it only with no bot session on that account and with BTCUSDT flat and without orders; it refuses otherwise and always ends that way. Raw answers, without keys, go to `logs/probe_close_position_<time>.json`.
+
+```bash
+.venv-nautilus/Scripts/python.exe -B scripts/probe_close_position_stop.py
+```
+
+A resting `RTBNET-` order is the net of a session (see `docs/SIGNAL_ENGINE.md`); an armed start refuses while it rests, as with any order.

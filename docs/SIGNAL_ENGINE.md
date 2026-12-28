@@ -755,10 +755,22 @@ is not repeated each minute. Intrabar HOLD evaluations do not write an INFO
 the depth keys in live paper (both raw and bucketed products share the book), do
 not trigger themselves, block entries until a valid book publishes, and keep
 exits/protection active; recovered values compare against pre-gap remembered
-values once. Feed lag coalesces to the newest snapshot, reports skipped counts
-and holds decisions while lagging; status is visible in `depth_feed` in the
-session snapshot/API. This is paper-only behind `--allow-screening-depth-live`,
-SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
+values once. Feed lag delivers every snapshot to the depth actors in order and
+only skips strategy evaluation for superseded snapshots (holding decisions
+while lagging); status is visible in `depth_feed` in the session snapshot/API.
+This is paper-only behind `--allow-screening-depth-live`, SCREENING-only and
+non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
+
+`compare_paper_replay` leaves out of the match (and reports under
+`excluded_before_paper_ready`) Replay entries before paper was able to
+evaluate: before the live bucketed warm-up completed (when present) and before
+paper's first evaluation. A paper live warm-up has no Replay equivalent, so
+those early Replay entries are not divergence. Unmatched entries are followed
+through the whole chain of position/cooldown shifts on either side to their
+first cause: the report gives `first_cause_count`/`consequence_count` (and
+lists) for trades and decisions instead of treating every shifted entry as a
+new cause. The first cause still names the underlying signal difference or
+killed entry.
 
 
 ## T17 — live silence timer, ledger close check and shutdown booking
@@ -909,7 +921,13 @@ SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
   backoff. A level already crossed by the last price closes as `trailing_stop`
   with the old stop alive until the close is accepted; a trailing stop filled at
   the venue is booked `trailing_stop` in every lane. After a dead process the
-  venue keeps the last accepted trailing level.
+  venue keeps the last accepted trailing level. The trailed label belongs to one
+  episode: each new entry starts as `stop_loss`.
+- A MARKET remainder that the venue will not fill must end. The paper Sandbox
+  never reports it, so paper sends the cancel itself after the fill. On a real
+  venue only the venue read decides: in `bar_close`, a flat account with a
+  reduce-only order open for 5 s asks for one. A refusal of over 60 s with the
+  account flat logs one warning (reason `entry_deferred_protective`).
 - YAML `exit_conditions` are evaluated at each step with the present freshness
   and depth-hold rules (a held depth key is skipped). Their close reuses the
   native path and leaves the stop at the venue until the close is accepted, with
@@ -1181,3 +1199,11 @@ Queda sin tocar: la tarea periódica de instrumentos del cliente de datos muere 
 ## T37 — entre el fill y su stop no se espera a nadie (S6)
 
 En live, nada entre el fill de una entrada y el envío de su stop espera disco, pipe ni lock: `flush_now` solo despierta al hilo publicador (también durante el apagado; el último estado lo escribe el dueño del apagado, después del cierre), el `on_stop` de los grabadores no espera al disco, el `LiveFillRecorder` no retiene el lock del buffer durante la escritura y los handlers de `logging` escriben desde un hilo propio. Ver `docs/OPERATIONS_RUNBOOK.md` § «Loop detenido en sesiones live». Replay no cambia.
+
+## Close-position net (S30)
+
+Testnet and mainnet code (which stays closed), only with native brackets (intrabar, or bar_close with `--native-brackets`). Paper and Replay have none.
+
+After the first fill of an own entry, `backend_nautilus/live/position_net.py` sends one `STOP_MARKET` with `closePosition=true` (client id `RTBNET-...`), 20 bps beyond the initial stop, on last price like the working stop. It is not a Nautilus order, never moves, is never resized and nothing waits for it. It is cancelled when the position is flat, also at the ordered end of the session. A refusal or unknown answer is retried once, then only logged. Snapshot field `position_net`: `none`, `working`, `refused`. If it fires, the fill is part of the episode with exit reason `position_net`.
+
+Known noise: Nautilus 1.231 cannot read a `closePosition` order without quantity and logs "Skipping algo order during reconciliation" when it reconciles with the net resting.

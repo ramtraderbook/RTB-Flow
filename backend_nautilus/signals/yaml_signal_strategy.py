@@ -70,6 +70,7 @@ from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.backtest.simulator import TradeSimulator
 from backend_nautilus.live import data_pump as _data_pump
 from backend_nautilus.live import episode_ledger as _episode_ledger
+from backend_nautilus.live import position_net as _position_net_module
 from backend_nautilus.live.execution_gate import ExecutionGate
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.registry.bridge import RegistryBridge
@@ -1840,6 +1841,9 @@ class YAMLSignalStrategy(Strategy):
         ):
             self._arm_live_shutdown_close_retry_timer()
             self._maybe_start_shutdown_loop_task()
+        _position_net = self.__dict__.get("_live_position_net")
+        if _position_net is not None:
+            _position_net.on_stop()
         # Stop the user-stream watcher for teardown: REST shutdown lookups do
         # not need it and it must not reopen while the node disconnects.
         watcher = getattr(self, "_live_user_stream_watcher", None)
@@ -7053,6 +7057,8 @@ class YAMLSignalStrategy(Strategy):
         }
         if YAMLSignalStrategy._s37_active(self):
             self._pending_native_entry["native_entry_flow"] = True
+        # Live intrabar episodes never reach _submit_protective_orders' reset.
+        self._bracket_sl_trailing_raised = False
 
         if (
             _live_intrabar_active(self)
@@ -8528,7 +8534,9 @@ class YAMLSignalStrategy(Strategy):
                 self._current_position = None
                 self._pending_native_entry = None
                 self._open_native_position_id = None
+                YAMLSignalStrategy._warn_long_protective_refusal(self, sig.strategy_name)
                 return True
+            self._protective_refusal = None
             return False
         if getattr(self, "_native_bracket_exits", False):
             if _refusal_should_emit(
@@ -8549,6 +8557,31 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_entry = None
         self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
         return True
+
+    def _warn_long_protective_refusal(self, name: str) -> None:
+        """One warning when the same leftover order blocks a flat account over 60 s."""
+        try:
+            if self.portfolio.net_position(self._instrument_id) != 0:
+                self._protective_refusal = None
+                return
+            ids = sorted(
+                str(o.client_order_id)
+                for o in self.cache.orders_open(instrument_id=self._instrument_id)
+                if o.is_reduce_only
+            )
+            now_ns = self.clock.timestamp_ns()
+        except Exception:
+            return
+        seen = getattr(self, "_protective_refusal", None)
+        if seen is None or seen[0] != ids:
+            self._protective_refusal = [ids, now_ns, False]
+        elif not seen[2] and now_ns - seen[1] > 60 * NANOSECONDS_PER_SECOND:
+            seen[2] = True
+            logger.warning(
+                "[native][%s] Entries refused for over 60 s with the account flat: "
+                "reduce-only order(s) still open: %s (snapshot reason "
+                "entry_deferred_protective).", name, ", ".join(ids) or "unknown",
+            )
 
     def enable_live_native_bracket_exits(self) -> None:
         """Paper/testnet opt-in: use the backtest's native bracket exits live.
@@ -10167,6 +10200,9 @@ class YAMLSignalStrategy(Strategy):
             # aligned the cached position with the venue; this synthetic fill
             # is not a strategy trade and must not trigger a trade-back.
             return
+        _position_net = self.__dict__.get("_live_position_net")
+        if _position_net is not None:
+            _position_net.on_fill(cid)
         if cid and str(cid) not in self._native_submitted_client_ids:
             self.native_orphan_fills.append(fill)
         self._native_ledger.record_order_event(fill)
@@ -11767,6 +11803,9 @@ class YAMLSignalStrategy(Strategy):
                     except Exception:
                         pass
         self._native_ledger.record_position_event(position)
+        _position_net = self.__dict__.get("_live_position_net")
+        if _position_net is not None:
+            _position_net.on_flat()
 
         # Liquidation-halt guard (D-008, position-id-scoped): this event is the
         # echo of the reduce-only flatten `_fire_liquidation_halt` submitted —
@@ -13784,6 +13823,7 @@ class YAMLSignalStrategy(Strategy):
                 trade["close_reason"] = self.__dict__.get(
                     "_close_order_reasons", {},
                 ).get(str(trade.get("cid")))
+        _position_net_module.mark_net_trades(self, merged)
         rate = self._instrument_fee_rate()
         prices = self.__dict__.get("_live_commission_prices") or {}
         return _episode_ledger.build_ledger(
@@ -14803,7 +14843,7 @@ class YAMLSignalStrategy(Strategy):
                         "market_mode": "",
                     }
                 reason = row.get("exit_reason")
-                if not reason or reason == "reconcile_stale_fill":
+                if not reason or reason == "reconcile_stale_fill" or leg_reason == "position_net":
                     reason = (
                         leg_reason
                         or default_exit_reason

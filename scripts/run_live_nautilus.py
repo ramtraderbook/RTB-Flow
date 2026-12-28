@@ -1476,6 +1476,10 @@ def _install_user_stream_watch(strategy: Any, node: Any, captured_clients: list,
         loop = node.get_event_loop() if hasattr(node, "get_event_loop") else None
     except Exception:
         loop = None
+    # S30: both real-venue lanes come through here.
+    from backend_nautilus.live.position_net import install_position_net
+
+    install_position_net(strategy, client, loop)
 
     async def _recovery_read():
         reader = getattr(client, "rtb_request_read", None)
@@ -5297,6 +5301,9 @@ class _PublisherThread(threading.Thread):
                     self._strategy, "_live_market_resubscribers", (),
                 )) else {}
             ),
+            "position_net": getattr(
+                getattr(self._strategy, "_live_position_net", None), "state", "none",
+            ),
         }
         # Phase 6: sanitize non-finite values before JSON serialization.
         # _atomic_write_json uses allow_nan=False as final defense; this
@@ -7922,6 +7929,10 @@ def main() -> None:
             # for TradingNodeBuilder to inject the portfolio into the exec client.
             node.add_exec_client_factory("BINANCE", SandboxLiveExecClientFactory)
             node.build()
+            from backend_nautilus.live.paper_fees import pin_paper_fees
+            pin_paper_fees(
+                node, live_config.paper_maker_fee_rate, live_config.paper_fee_rate, log,
+            )
             _install_market_resubscribe(node, strategy_inst, log)
             if _intrabar_run_requires_brackets:
                 _install_intrabar_data_pump(node, log)

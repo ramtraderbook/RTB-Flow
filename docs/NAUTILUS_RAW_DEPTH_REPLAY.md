@@ -437,20 +437,22 @@ book is valid; earlier start-up seeding lag is reported separately as
 parquet in bounded Arrow chunks so no flush holds the loop more than about
 50 ms.
 
-Processing uses a bounded newest-book coalescing dispatcher: at most one
-pending payload is retained; newer snapshots replace it and increment
-`skipped_total` (reported in status), carrying forward any skipped `gap`,
-`no_data` or `reseed` flag onto the delivered newest snapshot so coalescing
-never hides a suspect book. After the stated lag limit
-(`max_skips_before_hold`, default 3) or when a snapshot is superseded by a newer
-pending book, depth decisions are held (`depth_lag`) while actors still update to
-the newest book; the decision is never made on a late book, and the hold clears
-after a caught-up snapshot. Callback failure latches delivery off until session
-restart and invalidates depth keys to `None`. Measured on an offline synthetic
-full book (2,000 levels per side), median time per raw snapshot is about
-1.7–22 ms per actor (max ~30 ms for `SpoofingActor`) across all eight raw actors
-on the development machine — well under 100 ms; the load test records the
-measured medians.
+The live paper dispatcher delivers **every** 100 ms snapshot to the depth actors
+in FIFO order (T40), matching Replay: a backlog is queued, not coalesced, and
+`gap`/`no_data`/`reseed` stay on the snapshot that carried them so CLEAR and
+warm-up rules are unchanged. Only strategy **evaluation** is skipped for a
+superseded snapshot (`depth_lag` holds decisions; `skipped_total` counts those
+skipped evaluations), so a decision is never made on an old book. Snapshots
+arrive at most 10 per second; a long backlog yields to the owner loop between
+snapshots (zero-delay timer), keeping time-stop/stops/closes responsive. With
+60 s of snapshots buffered at once the loop kept serving its heartbeat and all
+600 snapshots reached every raw actor; with all twelve depth actors and a
+500-level-per-side view the measured cost was median ~13 ms, p99 ~22 ms, max
+~25 ms per snapshot (longest continuous work on the loop), heartbeat gap
+p99/max ~39 ms on the development machine. Callback failure latches delivery
+off until session restart and invalidates depth keys to `None`. The legacy
+`create_layering_dispatcher` keeps its bounded coalescing contract for the
+Layering-only lane.
 
 ### Recording for later comparison (S9)
 
