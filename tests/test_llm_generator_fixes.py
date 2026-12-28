@@ -48,6 +48,7 @@ class TestAnthropicPrefill:
     """Verifica que el assistant prefill se omite para modelos que lo rechazan."""
 
     @pytest.mark.parametrize("model", [
+        "claude-sonnet-5-6", "claude-opus-5-6",
         "claude-sonnet-5-5", "claude-opus-5-5",
         "claude-fable-5-2", "claude-haiku-5-5",
     ])
@@ -113,10 +114,10 @@ class TestAnthropicPrefill:
         request = LLMRequest(
             system_prompt="Test",
             messages=[LLMMessage(role=LLMRole.USER, content="hello")],
-            model="claude-sonnet-4-6",
+            model="claude-sonnet-5-6",
             response_format=ResponseFormat.TEXT,
         )
-        kwargs = provider._build_api_kwargs(request, "claude-sonnet-4-6")
+        kwargs = provider._build_api_kwargs(request, "claude-sonnet-5-6")
         roles = [m["role"] for m in kwargs["messages"]]
         assert "assistant" not in roles
 

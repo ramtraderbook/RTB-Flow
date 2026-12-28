@@ -8,12 +8,21 @@ from backend.llm.catalog import get_model_info
 @pytest.mark.parametrize(
     ("model", "input_price", "output_price"),
     [
+        ("gpt-6.3-astra", 16, 60),
+        ("gpt-6.2-astra", 16, 60),
+        ("gpt-6.2-sol", 4, 15),
         ("gpt-6.1-sol", 4, 15),
         ("gpt-6-astra", 20, 75),
         ("gpt-6-sol", 4, 15),
         ("gpt-6-luna", 0.20, 0.75),
+        ("gpt-5.6-sol", 8, 30),
+        ("gpt-5.6-terra", 4, 18),
+        ("gpt-5.6-luna", 0.40, 1.80),
+        ("gpt-5.5", 10, 45),
+        ("gpt-5.4", 5, 22.5),
         ("claude-haiku-5-5", 0.50, 2.50),
-        ("gemini-3.1-pro", 4, 18),
+        ("grok-4.5", 4, 12),
+        ("muse-ember-1.0", 0.30, 1.50),
     ],
 )
 def test_documented_zen_tier_prices(model, input_price, output_price):
