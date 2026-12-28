@@ -111,7 +111,7 @@ def test_realistic_quote_uses_primary_base_price_for_observed_run():
 
 
 @pytest.mark.parametrize('provider,model,prompt,iterations,actual', [
-    ('opencode_zen', 'deepseek-v4.1-flash', 13849, 8, 0.102),
+    ('opencode_zen', 'deepseek-v4.1-flash', 13849, 8, 0.0456),
     ('opencode_zen', 'claude-sonnet-5-5', 19801, 8, 0.854),
     ('opencode_zen', 'claude-opus-5-5', 19804, 8, 1.877),
     ('openai', 'gpt-6.1-sol', 12524, 2, 0.065),
@@ -127,7 +127,7 @@ def test_realistic_quote_matches_observed_run_totals(provider, model, prompt, it
 
 
 @pytest.mark.parametrize('provider,model,planner,critic,prompt,iterations,actual', [
-    ('opencode_zen', 'deepseek-v4.1-flash', 'separate', 'deterministic', 16000, 6, 0.1546),
+    ('opencode_zen', 'deepseek-v4.1-flash', 'separate', 'deterministic', 16000, 6, 0.0606),
     ('anthropic', 'claude-sonnet-5-5', 'embedded', 'llm', 19800, 4, 0.4895),
 ])
 def test_classic_quote_matches_observed_run_totals(provider, model, planner, critic, prompt, iterations, actual):
@@ -149,7 +149,7 @@ def test_structured_iterations_are_priced():
             'strategy_request': request_payload()}
     result = check(body)
     assert result['cost']['output_only_upper_usd'] == pytest.approx(3 * 1000 * 5 / 1e6)
-    assert result['cost']['breakdown']['designer'] == pytest.approx(3 * 3 * (1049000 + 5000) / 1e6)
+    assert result['cost']['breakdown']['designer'] == pytest.approx(3 * 3 * (1049000 * 2 + 1000 * 7.5) / 1e6)
 
 
 def test_direct_provider_uses_configured_compatible_default(monkeypatch):

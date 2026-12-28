@@ -17,12 +17,12 @@ from backend.ai_analysis.claude_client import get_analysis_models
 from backend.ai_analysis.routes import router as analysis_router
 from backend.config import settings
 from backend.llm.base import LLMMessage, LLMRequest, LLMRole
-from backend.llm.catalog import get_model_info, reload_catalog
+from backend.llm.catalog import get_endpoint_for_model, get_model_info, reload_catalog
 from backend.llm.factory import list_available_models
 from backend.llm.opencode_zen_provider import OpenCodeZenProvider
 
 # Modelos que RECHAZAN temperature (deben quedar sin el campo en el body).
-NO_TEMP_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5", "gpt-5.6-sol", "gpt-5.6-terra"]
+NO_TEMP_MODELS = ["claude-sonnet-5-6", "claude-opus-5-6", "claude-sonnet-5-5", "claude-opus-5-5", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "kimi-k3", "amazon-ergo-1.0"]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -55,7 +55,7 @@ def test_catalog_marks_reasoning_models_no_temperature():
 
 def test_catalog_defaults_supports_temperature_true():
     # Un modelo OSS normal debe aceptar temperature (default del flag).
-    assert get_model_info("opencode_zen", "glm-5.2").supports_temperature is True
+    assert get_model_info("opencode_zen", "deepseek-v4.1-flash").supports_temperature is True
 
 
 @pytest.mark.parametrize("supports_temp", [True, False])
@@ -90,9 +90,16 @@ def test_default_builders_send_temperature(provider):
     assert "temperature" in provider._build_gemini_body(_req("m"), "m")["generationConfig"]
 
 
+def test_gemini_endpoint_includes_generate_content_action():
+    assert get_endpoint_for_model("opencode_zen", "gemini-3.5-flash") == (
+        "https://opencode.ai/zen/v1/models/gemini-3.5-flash:generateContent"
+    )
+
+
 @pytest.mark.parametrize(("configured", "default"), [
     ("gpt-6.1-sol", "gpt-6.1-sol"),
-    ("claude-sonnet-4-6", "claude-sonnet-5-5"),
+    ("claude-opus-5-6", "claude-opus-5-6"),
+    ("not-in-catalog", "claude-sonnet-5-5"),
     ("", "claude-sonnet-5-5"),
 ])
 def test_analysis_endpoint_lists_the_active_generator_zen_models(monkeypatch, configured, default):
@@ -125,8 +132,12 @@ def test_ai_selector_ids_resolve_in_catalog_with_matching_family():
 
 
 def test_disabled_zen_models_excluded_from_selector():
-    ids = {m["id"] for m in get_analysis_models()}
+    models = {m["id"]: m for m in get_analysis_models()}
+    ids = set(models)
     # gemini-3-flash sigue disabled en Zen → NO debe estar en el selector.
     assert "gemini-3-flash" not in ids
-    # gemini-3.5-flash está enabled → SÍ debe estar.
-    assert "gemini-3.5-flash" in ids
+    # gemini-3.5-flash está disabled en este workspace → tampoco en el selector.
+    assert "gemini-3.5-flash" not in ids
+    # gemini-3.8-flash respondió y hereda la recomendación de temperatura 0.6.
+    assert "gemini-3.8-flash" in ids
+    assert models["gemini-3.8-flash"]["temp_recommended"] == 0.6
