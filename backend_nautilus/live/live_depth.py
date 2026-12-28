@@ -979,7 +979,15 @@ class LiveDepthSession:
             mark_needed = self._any_strategy_reads_bucketed()
             mark_blocked = bool(mark_needed and mark_reason)
             was_mark_blocked = self._mark_block_reason is not None
-            recovery = self._invalid or self._block_reason is not None or was_mark_blocked
+            # Superseded snapshots only hold strategy evaluation; they are not
+            # a gap/resync recovery, so they must not force an extra bucketed
+            # sample inside the same exchange second (T40 fidelity).
+            _prior_block = self._block_reason
+            recovery = (
+                (self._invalid and _prior_block != "depth_lag")
+                or (_prior_block is not None and _prior_block != "depth_lag")
+                or was_mark_blocked
+            )
             emit_bucketed = (
                 (recovery or self._last_second != second)
                 and not mark_blocked
@@ -1098,14 +1106,15 @@ class LiveDepthSession:
             )
         elif skipped >= self._next_skip_log:
             logger.warning(
-                "Live depth skipped %d older snapshot(s) to newest "
+                "Live depth held %d superseded strategy evaluation(s) "
                 "(lagging=%s, processed=%s)",
                 skipped, lagging, stats.get("processed"),
             )
             self._next_skip_log = skipped + 10
         if self._logged_lagging and not lagging:
             logger.info(
-                "Live depth caught up after %d skipped snapshot(s)", skipped,
+                "Live depth caught up after %d superseded strategy evaluation(s)",
+                skipped,
             )
         self._logged_lagging = lagging
 

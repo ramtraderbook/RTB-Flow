@@ -755,10 +755,22 @@ is not repeated each minute. Intrabar HOLD evaluations do not write an INFO
 the depth keys in live paper (both raw and bucketed products share the book), do
 not trigger themselves, block entries until a valid book publishes, and keep
 exits/protection active; recovered values compare against pre-gap remembered
-values once. Feed lag coalesces to the newest snapshot, reports skipped counts
-and holds decisions while lagging; status is visible in `depth_feed` in the
-session snapshot/API. This is paper-only behind `--allow-screening-depth-live`,
-SCREENING-only and non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
+values once. Feed lag delivers every snapshot to the depth actors in order and
+only skips strategy evaluation for superseded snapshots (holding decisions
+while lagging); status is visible in `depth_feed` in the session snapshot/API.
+This is paper-only behind `--allow-screening-depth-live`, SCREENING-only and
+non-promotable; see `docs/NAUTILUS_RAW_DEPTH_REPLAY.md`.
+
+`compare_paper_replay` leaves out of the match (and reports under
+`excluded_before_paper_ready`) Replay entries before paper was able to
+evaluate: before the live bucketed warm-up completed (when present) and before
+paper's first evaluation. A paper live warm-up has no Replay equivalent, so
+those early Replay entries are not divergence. Unmatched entries are followed
+through the whole chain of position/cooldown shifts on either side to their
+first cause: the report gives `first_cause_count`/`consequence_count` (and
+lists) for trades and decisions instead of treating every shifted entry as a
+new cause. The first cause still names the underlying signal difference or
+killed entry.
 
 
 ## T17 — live silence timer, ledger close check and shutdown booking
