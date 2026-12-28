@@ -6,13 +6,13 @@ Guía operativa para mantener la capa `backend/llm/` al día cuando los provider
 
 ## Arquitectura actual
 
-RTB-Flow v1.0 soporta **2 providers LLM** en el generador de estrategias:
+RTB-Flow v1.0 soporta **3 providers LLM** en el generador de estrategias:
 
 | Provider | Auth | API Key env | Modelos | Formato |
 |----------|------|-------------|---------|---------|
-| **Anthropic** (directo) | `x-api-key` | `ANTHROPIC_API_KEY` | 4 modelos Claude | Anthropic oficial |
-| **OpenAI** (directo) | `Bearer` | `OPENAI_API_KEY` | 5 modelos GPT-6 | Responses API (`/responses`) |
-| **OpenCode Zen** (gateway) | **por familia**: `x-api-key` (claude `/messages`), `Bearer` (gpt/oss/gemini) | `OPENCODE_ZEN_API_KEY` | ~37 modelos en 4 familias (GPT, Claude, Gemini, OSS) | 4 endpoints según familia |
+| **Anthropic** (directo) | `x-api-key` | `ANTHROPIC_API_KEY` | 6 modelos Claude | Anthropic oficial |
+| **OpenAI** (directo) | `Bearer` | `OPENAI_API_KEY` | 8 modelos GPT-6 | Responses API (`/responses`) |
+| **OpenCode Zen** (gateway) | **por familia**: `x-api-key` (claude `/messages`), `Bearer` (gpt/oss/gemini) | `OPENCODE_ZEN_API_KEY` | ~67 modelos activos en 4 familias (GPT, Claude, Gemini, OSS; incluye Grok/Muse bajo `/responses`) | 4 endpoints según familia |
 
 ### Única fuente de verdad
 

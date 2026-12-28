@@ -892,11 +892,11 @@ class LLMProvider(ABC):
 
 | Provider | `provider_name` | Modelos disponibles |
 |----------|-----------------|---------------------|
-| `AnthropicProvider` | `"anthropic"` | claude-sonnet-5-5 (default del provider), claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
-| `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen; agregados el 2026-11-12: gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna, claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
-| `OpenAIProvider` | `"openai"` | API directa de OpenAI (Responses API), agregado el 2026-11-16: gpt-6.1-sol (default del provider), gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-6-luna |
+| `AnthropicProvider` | `"anthropic"` | claude-sonnet-5-5 (default del provider), claude-opus-5-5, claude-sonnet-5-6, claude-opus-5-6, claude-fable-5-2, claude-haiku-5-5 |
+| `OpenCodeZenProvider` | `"opencode_zen"` | Modelos vigentes del servicio OpenCode Zen (ver `backend/llm/catalog.yaml`); incluye GPT, Claude (hasta 5.6), Gemini 3.6–3.8 y 4.x/Helium (endpoint `:generateContent`), OSS (DeepSeek, GLM, Qwen, Kimi, MiniMax, etc.), Grok y Muse. Sync 2026-12-28: precios/ventanas al día, gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol, grok-4.5/4.6/4.7, muse-ember/wonder/spark, claude-opus-5-6, claude-sonnet-5-6 y ocho Gemini nuevos; retirados marcados `deprecated: true` conservando precio |
+| `OpenAIProvider` | `"openai"` | API directa de OpenAI (Responses API), agregado el 2026-11-16 y sincronizado el 2026-12-28: gpt-6.1-sol (default del provider), gpt-6.2-sol, gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-6-luna, gpt-6.3-astra, gpt-6.2-astra (todos con `pricing_max` >272K) |
 
-**Default de nuevos runs del LLM Generator:** OpenCode Zen / `deepseek-v4.1-flash` (web, API y CLI `auto-run` sin `--resume`). Decisión del owner del 2026-11-22: «tambien quisera retomar Antrophic (ya tenemos creditos API) (configura OPUS 5.5, Sonet 5.5, Haiku 5.5)». Sustituye la decisión del 2026-11-18 de no usar Anthropic en el Generador: el selector muestra `anthropic` y sus modelos activos, incluidos `claude-opus-5-5`, `claude-sonnet-5-5` y `claude-haiku-5-5`, además de los Claude disponibles vía Zen.
+**Default de nuevos runs del LLM Generator:** OpenCode Zen / `deepseek-v4.1-flash` (web, API y CLI `auto-run` sin `--resume`). Decisión del owner del 2026-11-22: «tambien quisera retomar Antrophic (ya tenemos creditos API) (configura OPUS 5.5, Sonet 5.5, Haiku 5.5)». Sustituye la decisión del 2026-11-18 de no usar Anthropic en el Generador: el selector muestra `anthropic` y sus modelos activos, incluidos `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-opus-5-6`, `claude-sonnet-5-6` y `claude-haiku-5-5`, además de los Claude disponibles vía Zen.
 Un proveedor elegido explícitamente conserva su propio modelo por defecto
 si no se indica uno. Las configuraciones de runs anteriores no se reescriben; recargá la
 web o aplicá los defaults para un nuevo run. Los
@@ -959,6 +959,16 @@ providers:
         context_window: 1000000
         input_price_per_1m: 2.00    # USD por 1M tokens de entrada
         output_price_per_1m: 10.00   # USD por 1M tokens de salida
+      - id: "claude-sonnet-5-6"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+      - id: "claude-opus-5-6"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 4.00
+        output_price_per_1m: 20.00
       - id: "claude-haiku-5-5"
         family: "claude"
         context_window: 1000000
@@ -1481,7 +1491,7 @@ El valor de `memory_mode` se transmite end-to-end:
 
 El límite por run aplica un corte previo sobre el costo contabilizado localmente: antes de cada intento del designer, planner, reparación y crítico, incluidos los reintentos, se reserva el costo estimado de la solicitud (entrada más `max_tokens`, con la tarifa máxima conocida del catálogo). Si la reserva cruzaría `max_budget_usd`, no se envía la llamada y el run termina con `budget_reservation_exhausted`. Un intento fallido sin uso reportado se contabiliza por su reserva. Los tokens de entrada son estimaciones, no una garantía de factura: diferencias de tokenización, uso o precios reales, tarifas superiores desconocidas y cargos externos al run quedan fuera; un cargo reportado mayor que la reserva puede superar el límite.
 
-Con `claude-haiku-4-5`, el costo por iteración ronda `$0.005–$0.015` con catálogo filtrado.
+Con `claude-haiku-4-5`, el costo por iteración ronda `$0.005–$0.015` con catálogo filtrado (medición histórica de un modelo ya retirado y su precio de entonces).
 Un run de 25 iteraciones cuesta aproximadamente `$0.12–$0.38`.
 
 Históricamente, con `claude-sonnet-4-5` (retirado del catálogo), el costo subía ~10x: `$0.05–$0.15` por iteración. Reservar para

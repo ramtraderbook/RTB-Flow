@@ -9,7 +9,7 @@ def test_attempt_bound_uses_context_and_highest_available_model_price():
     primary = get_model_info('opencode_zen', 'deepseek-v4.1-flash')
     fallback = get_model_info('openai', 'gpt-6.1-sol')
     assert maximum_attempt_cost([primary, fallback], 1000) == pytest.approx(
-        (1049000 * 2 + 1000 * 10) / 1_000_000)
+        (1049000 * 4 + 1000 * 15) / 1_000_000)
     zen_tier = get_model_info('opencode_zen', 'gpt-6.1-sol')
     assert maximum_attempt_cost([zen_tier], 1000) == pytest.approx(
         (1049000 * 4 + 1000 * 15) / 1_000_000)
