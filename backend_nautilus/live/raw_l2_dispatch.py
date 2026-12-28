@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from threading import RLock
 from typing import Any, Callable
 
@@ -145,6 +146,7 @@ class LiveDepthDispatcher:
         on_state: Callable[[str, str], None] | None = None,
         on_failure: Callable[[str], None] | None = None,
         max_skips_before_hold: int = 3,
+        deliver_all: bool = False,
     ) -> None:
         if loop is None or loop.is_closed():
             raise ValueError("an open owning loop is required")
@@ -155,8 +157,10 @@ class LiveDepthDispatcher:
         self._on_state = on_state
         self._on_failure = on_failure
         self._max_skips_before_hold = max_skips_before_hold
+        self._deliver_all = bool(deliver_all)
         self._lock = RLock()
         self._pending: tuple[Any, float, int | None] | None = None
+        self._queue: deque[tuple[Any, float, int | None]] = deque()
         self._scheduled = False
         self._closed = False
         self._failure: str | None = None
@@ -174,34 +178,44 @@ class LiveDepthDispatcher:
         with self._lock:
             if self._closed:
                 return False
-            if self._pending is not None:
-                self._skipped_total += 1
-                self._consecutive_skips += 1
-                if self._consecutive_skips >= self._max_skips_before_hold:
-                    self._lagging = True
-                # A3-005: newest-book coalescing must not hide a skipped gap,
-                # missing seed or reference reseed.  Carry those flags forward
-                # onto the delivered newest snapshot; one suspect sample keeps
-                # decisions held until a clean snapshot arrives.
-                previous = self._pending[0]
-                for flag in ("gap", "no_data", "reseed"):
-                    if getattr(previous, flag, False) and not getattr(snapshot, flag, False):
-                        try:
-                            setattr(snapshot, flag, True)
-                        except Exception:
-                            pass
+            if self._deliver_all:
+                # Fidelity (T40): every snapshot reaches the actors in order.
+                # A backlog is kept in FIFO order; only the strategy evaluation
+                # of a superseded snapshot may be skipped (see _drain).
+                self._queue.append((snapshot, mark_price, mark_price_ts_ms))
+                if not self._scheduled:
+                    self._scheduled = True
+                    schedule = True
+            else:
+                if self._pending is not None:
+                    self._skipped_total += 1
+                    self._consecutive_skips += 1
+                    if self._consecutive_skips >= self._max_skips_before_hold:
+                        self._lagging = True
+                    # A3-005: newest-book coalescing must not hide a skipped gap,
+                    # missing seed or reference reseed.  Carry those flags forward
+                    # onto the delivered newest snapshot; one suspect sample keeps
+                    # decisions held until a clean snapshot arrives.
+                    previous = self._pending[0]
+                    for flag in ("gap", "no_data", "reseed"):
+                        if getattr(previous, flag, False) and not getattr(snapshot, flag, False):
+                            try:
+                                setattr(snapshot, flag, True)
+                            except Exception:
+                                pass
+                    self._pending = (snapshot, mark_price, mark_price_ts_ms)
+                    return True
                 self._pending = (snapshot, mark_price, mark_price_ts_ms)
-                return True
-            self._pending = (snapshot, mark_price, mark_price_ts_ms)
-            if not self._scheduled:
-                self._scheduled = True
-                schedule = True
+                if not self._scheduled:
+                    self._scheduled = True
+                    schedule = True
         if schedule:
             try:
                 self._loop.call_soon_threadsafe(self._drain)
             except RuntimeError:
                 with self._lock:
                     self._pending = None
+                    self._queue.clear()
                     self._scheduled = False
                     self._closed = True
                     self._failure = "raw L2 owning loop unavailable"
@@ -233,15 +247,21 @@ class LiveDepthDispatcher:
 
     def has_pending(self) -> bool:
         with self._lock:
+            if self._deliver_all:
+                return bool(self._queue)
             return self._pending is not None
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
+            pending = (
+                len(self._queue) if self._deliver_all
+                else (1 if self._pending is not None else 0)
+            )
             return {
                 "processed": self._processed,
                 "skipped_total": self._skipped_total,
                 "consecutive_skips": self._consecutive_skips,
-                "pending": 1 if self._pending is not None else 0,
+                "pending": pending,
                 "lagging": self._lagging,
                 "max_skips_before_hold": self._max_skips_before_hold,
                 "closed": self._closed,
@@ -249,6 +269,9 @@ class LiveDepthDispatcher:
             }
 
     def _drain(self) -> None:
+        if self._deliver_all:
+            self._drain_all()
+            return
         with self._lock:
             if self._closed:
                 self._scheduled = False
@@ -299,11 +322,73 @@ class LiveDepthDispatcher:
             except RuntimeError:
                 self._latch_failure("raw L2 owning loop unavailable")
 
+    def _drain_all(self) -> None:
+        with self._lock:
+            if self._closed:
+                self._scheduled = False
+                self._queue.clear()
+                self._notify_failure()
+                return
+            if not self._queue:
+                self._scheduled = False
+                return
+            snapshot, mark_price, mark_price_ts_ms = self._queue.popleft()
+            has_pending = bool(self._queue)
+            if has_pending:
+                self._consecutive_skips += 1
+                if self._consecutive_skips >= self._max_skips_before_hold:
+                    self._lagging = True
+            ctx = _DepthDispatchContext(
+                self,
+                skipped_total=self._skipped_total,
+                processed=self._processed,
+                consecutive_skips=self._consecutive_skips,
+                lagging=self._lagging,
+                mark_price_ts_ms=mark_price_ts_ms,
+            )
+        try:
+            self._callback(snapshot, mark_price, ctx)
+        except Exception as exc:
+            self._latch_failure(f"raw L2 callback failed: {type(exc).__name__}")
+            return
+        notify_lag_clear = False
+        with self._lock:
+            self._processed += 1
+            if not self._queue:
+                self._consecutive_skips = 0
+                if self._lagging:
+                    self._lagging = False
+                    notify_lag_clear = True
+                self._scheduled = False
+            else:
+                # This snapshot was superseded for strategy evaluation only;
+                # its depth actors already received it.  Count the skipped
+                # evaluation and keep FIFO order.
+                self._skipped_total += 1
+        if notify_lag_clear and self._on_state is not None:
+            try:
+                self._on_state("lag_cleared", "")
+            except Exception:
+                self._latch_failure("raw L2 state callback failed: lag_cleared")
+                return
+        with self._lock:
+            still_pending = bool(self._queue) and not self._closed
+        if still_pending:
+            # Yield between every queued snapshot so timers (time stop,
+            # stops, closes) and market events are served during a backlog.
+            # A zero-delay timer still gives the loop a full turn without
+            # adding 5 ms of idle time per queued 100 ms snapshot.
+            try:
+                self._loop.call_later(0.0, self._drain)
+            except RuntimeError:
+                self._latch_failure("raw L2 owning loop unavailable")
+
     def _latch_failure(self, reason: str) -> None:
         with self._lock:
             self._closed = True
             self._scheduled = False
             self._pending = None
+            self._queue.clear()
             self._failure = reason
         self._notify_failure()
 
@@ -326,6 +411,7 @@ class LiveDepthDispatcher:
         with self._lock:
             self._closed = True
             self._pending = None
+            self._queue.clear()
             self._failure = None
 
 
@@ -350,7 +436,7 @@ def create_live_depth_dispatcher(
 
     dispatcher = LiveDepthDispatcher(
         node.get_event_loop(), deliver, on_state=on_state, on_failure=on_failure,
-        max_skips_before_hold=max_skips_before_hold,
+        max_skips_before_hold=max_skips_before_hold, deliver_all=True,
     )
     try:
         session.attach_dispatcher(dispatcher)

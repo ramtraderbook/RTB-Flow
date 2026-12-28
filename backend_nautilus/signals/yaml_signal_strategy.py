@@ -70,6 +70,7 @@ from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.backtest.simulator import TradeSimulator
 from backend_nautilus.live import data_pump as _data_pump
 from backend_nautilus.live import episode_ledger as _episode_ledger
+from backend_nautilus.live import position_net as _position_net_module
 from backend_nautilus.live.execution_gate import ExecutionGate
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.registry.bridge import RegistryBridge
@@ -1834,6 +1835,9 @@ class YAMLSignalStrategy(Strategy):
         ):
             self._arm_live_shutdown_close_retry_timer()
             self._maybe_start_shutdown_loop_task()
+        _position_net = self.__dict__.get("_live_position_net")
+        if _position_net is not None:
+            _position_net.on_stop()
         # Stop the user-stream watcher for teardown: REST shutdown lookups do
         # not need it and it must not reopen while the node disconnects.
         watcher = getattr(self, "_live_user_stream_watcher", None)
@@ -10125,6 +10129,9 @@ class YAMLSignalStrategy(Strategy):
             # aligned the cached position with the venue; this synthetic fill
             # is not a strategy trade and must not trigger a trade-back.
             return
+        _position_net = self.__dict__.get("_live_position_net")
+        if _position_net is not None:
+            _position_net.on_fill(cid)
         if cid and str(cid) not in self._native_submitted_client_ids:
             self.native_orphan_fills.append(fill)
         self._native_ledger.record_order_event(fill)
@@ -11725,6 +11732,9 @@ class YAMLSignalStrategy(Strategy):
                     except Exception:
                         pass
         self._native_ledger.record_position_event(position)
+        _position_net = self.__dict__.get("_live_position_net")
+        if _position_net is not None:
+            _position_net.on_flat()
 
         # Liquidation-halt guard (D-008, position-id-scoped): this event is the
         # echo of the reduce-only flatten `_fire_liquidation_halt` submitted —
@@ -13742,6 +13752,7 @@ class YAMLSignalStrategy(Strategy):
                 trade["close_reason"] = self.__dict__.get(
                     "_close_order_reasons", {},
                 ).get(str(trade.get("cid")))
+        _position_net_module.mark_net_trades(self, merged)
         rate = self._instrument_fee_rate()
         prices = self.__dict__.get("_live_commission_prices") or {}
         return _episode_ledger.build_ledger(
@@ -14761,7 +14772,7 @@ class YAMLSignalStrategy(Strategy):
                         "market_mode": "",
                     }
                 reason = row.get("exit_reason")
-                if not reason or reason == "reconcile_stale_fill":
+                if not reason or reason == "reconcile_stale_fill" or leg_reason == "position_net":
                     reason = (
                         leg_reason
                         or default_exit_reason

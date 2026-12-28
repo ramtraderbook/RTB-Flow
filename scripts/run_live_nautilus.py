@@ -1452,6 +1452,10 @@ def _install_user_stream_watch(strategy: Any, node: Any, captured_clients: list,
         loop = node.get_event_loop() if hasattr(node, "get_event_loop") else None
     except Exception:
         loop = None
+    # S30: both real-venue lanes come through here.
+    from backend_nautilus.live.position_net import install_position_net
+
+    install_position_net(strategy, client, loop)
 
     async def _recovery_read():
         reader = getattr(client, "rtb_request_read", None)
@@ -4759,6 +4763,9 @@ class _PublisherThread(threading.Thread):
                 if (market_streams := getattr(
                     self._strategy, "_live_market_resubscribers", (),
                 )) else {}
+            ),
+            "position_net": getattr(
+                getattr(self._strategy, "_live_position_net", None), "state", "none",
             ),
         }
         # Phase 6: sanitize non-finite values before JSON serialization.

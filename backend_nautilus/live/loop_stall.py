@@ -8,6 +8,7 @@ import atexit
 import gc
 import itertools
 import logging
+import os
 import sys
 import threading
 import time
@@ -75,6 +76,196 @@ def _windows_readers():
     return thread_cpu, page_faults
 
 
+def _system_times_reader():
+    """Return a reader of cumulative (idle, total) system time ticks, or None."""
+    if sys.platform != "win32":
+        return lambda: None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class FileTime(ctypes.Structure):
+        _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+    kernel32.GetSystemTimes.argtypes = [ctypes.POINTER(FileTime)] * 3
+    kernel32.GetSystemTimes.restype = wintypes.BOOL
+
+    def system_times():
+        idle, kernel, user = FileTime(), FileTime(), FileTime()
+        ok = kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+        if not ok:
+            return None
+
+        def ticks(value):
+            return (value.high << 32) | value.low
+
+        return ticks(idle), ticks(kernel) + ticks(user)
+
+    return system_times
+
+
+_THREAD_STATES = {
+    0: "Initialized", 1: "Ready", 2: "Running", 3: "Standby",
+    4: "Terminated", 5: "Waiting", 6: "Transition", 7: "DeferredReady",
+    8: "GateWaitObsolete", 9: "WaitingForProcessInSwap",
+}
+_WAIT_REASONS = {
+    0: "Executive", 1: "FreePage", 2: "PageIn", 3: "PoolAllocation",
+    4: "DelayExecution", 5: "Suspended", 6: "UserRequest", 7: "WrExecutive",
+    8: "WrFreePage", 9: "WrPageIn", 10: "WrPoolAllocation",
+    11: "WrDelayExecution", 12: "WrSuspended", 13: "WrUserRequest",
+    14: "WrEventPair", 15: "WrQueue", 16: "WrLpcReceive", 17: "WrLpcReply",
+    18: "WrVirtualMemory", 19: "WrPageOut", 20: "WrRendezvous",
+    21: "WrKeyedEvent", 22: "WrTerminated", 23: "WrProcessInSwap",
+    24: "WrCpuRateControl", 25: "WrCalloutStack", 26: "WrKernel",
+    27: "WrResource", 28: "WrPushLock", 29: "WrMutex", 30: "WrQuantumEnd",
+    31: "WrDispatchInt", 32: "WrPreempted", 33: "WrYieldExecution",
+    34: "WrFastMutex", 35: "WrGuardedMutex", 36: "WrRundown",
+    37: "WrAlertByThreadId", 38: "WrDeferredPreempt", 39: "WrPhysicalFault",
+    40: "WrIoRing", 41: "WrMdlCache", 42: "WrRcu",
+}
+
+
+def _load_ntdll():
+    """Return a query(native_id) using NtQuerySystemInformation, or raise."""
+    import ctypes
+    from ctypes import wintypes
+
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise OSError("unsupported architecture")
+
+    class LargeInteger(ctypes.Structure):
+        _fields_ = [("QuadPart", ctypes.c_int64)]
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    class ClientId(ctypes.Structure):
+        _fields_ = [("UniqueProcess", ctypes.c_void_p),
+                    ("UniqueThread", ctypes.c_void_p)]
+
+    class ThreadInformation(ctypes.Structure):
+        _fields_ = [
+            ("KernelTime", LargeInteger), ("UserTime", LargeInteger),
+            ("CreateTime", LargeInteger), ("WaitTime", wintypes.ULONG),
+            ("StartAddress", ctypes.c_void_p), ("ClientId", ClientId),
+            ("Priority", wintypes.LONG), ("BasePriority", wintypes.LONG),
+            ("ContextSwitches", wintypes.ULONG),
+            ("ThreadState", wintypes.ULONG), ("WaitReason", wintypes.ULONG),
+        ]
+
+    class ProcessInformation(ctypes.Structure):
+        _fields_ = [
+            ("NextEntryOffset", wintypes.ULONG),
+            ("NumberOfThreads", wintypes.ULONG),
+            ("WorkingSetPrivateSize", LargeInteger),
+            ("HardFaultCount", wintypes.ULONG),
+            ("NumberOfThreadsHighWatermark", wintypes.ULONG),
+            ("CycleTime", ctypes.c_ulonglong),
+            ("CreateTime", LargeInteger), ("UserTime", LargeInteger),
+            ("KernelTime", LargeInteger), ("ImageName", UnicodeString),
+            ("BasePriority", wintypes.LONG),
+            ("UniqueProcessId", ctypes.c_void_p),
+            ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+            ("HandleCount", wintypes.ULONG), ("SessionId", wintypes.ULONG),
+            ("UniqueProcessKey", ctypes.c_void_p),
+            ("PeakVirtualSize", ctypes.c_size_t),
+            ("VirtualSize", ctypes.c_size_t),
+            ("PageFaultCount", wintypes.ULONG),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivatePageCount", ctypes.c_size_t),
+            ("ReadOperationCount", LargeInteger),
+            ("WriteOperationCount", LargeInteger),
+            ("OtherOperationCount", LargeInteger),
+            ("ReadTransferCount", LargeInteger),
+            ("WriteTransferCount", LargeInteger),
+            ("OtherTransferCount", LargeInteger),
+        ]
+
+    ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+    query_system = ntdll.NtQuerySystemInformation
+    query_system.argtypes = [
+        wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    query_system.restype = wintypes.LONG
+    process_size = ctypes.sizeof(ProcessInformation)
+    thread_size = ctypes.sizeof(ThreadInformation)
+    pid = os.getpid()
+
+    def query(native_id):
+        size = 1 << 20
+        for _ in range(5):
+            buffer = ctypes.create_string_buffer(size)
+            returned = wintypes.ULONG(0)
+            status = query_system(
+                5, buffer, size, ctypes.byref(returned)) & 0xFFFFFFFF
+            if status == 0:
+                break
+            if status == 0xC0000004 and returned.value > size:
+                size = min(max(returned.value + 65536, size * 2), 64 << 20)
+                continue
+            return None
+        else:
+            return None
+        base = ctypes.addressof(buffer)
+        offset = 0
+        while offset + process_size <= size:
+            process = ProcessInformation.from_address(base + offset)
+            if (process.UniqueProcessId or 0) == pid:
+                hard_faults = int(process.HardFaultCount)
+                threads_at = base + offset + process_size
+                for index in range(int(process.NumberOfThreads)):
+                    thread = ThreadInformation.from_address(
+                        threads_at + index * thread_size)
+                    if (thread.ClientId.UniqueThread or 0) == native_id:
+                        state = int(thread.ThreadState)
+                        reason = int(thread.WaitReason)
+                        return {
+                            "state": _THREAD_STATES.get(state, f"Unknown({state})"),
+                            "wait_reason": _WAIT_REASONS.get(
+                                reason, f"Unknown({reason})"),
+                            "hard_faults": hard_faults,
+                        }
+                return None
+            next_offset = int(process.NextEntryOffset)
+            if next_offset <= 0:
+                break
+            offset += next_offset
+        return None
+
+    return query
+
+
+def _thread_state_reader():
+    if sys.platform != "win32":
+        return lambda _native_id: None
+    try:
+        query = _load_ntdll()
+    except Exception:
+        return lambda _native_id: None
+
+    def reader(native_id):
+        try:
+            return query(native_id)
+        except Exception:
+            return None
+
+    return reader
+
+
 class LoopStallRecorder:
     """Daemon thread that records every time the loop stands still too long.
 
@@ -99,6 +290,8 @@ class LoopStallRecorder:
         self._thread: threading.Thread | None = None
         self._handle: Any = None  # the scheduled beat
         self._thread_cpu, self._page_faults = _windows_readers()
+        self._system_times = _system_times_reader()
+        self._thread_state = _thread_state_reader()
         self._gc_started = 0.0
         self._gc_last: dict | None = None
         self._gc_running: int | None = None
@@ -129,10 +322,13 @@ class LoopStallRecorder:
         self._handle = self._loop.call_later(self._interval_s, self._on_beat)
 
     def _sample(self, native_id: int) -> dict:
+        system = self._system_times()
         return {
             "process_cpu": time.process_time(),
             "thread_cpu": self._thread_cpu(native_id),
             "page_faults": self._page_faults(),
+            "machine_idle": None if system is None else system[0],
+            "machine_total": None if system is None else system[1],
         }
 
     def _capture(self, beat, base: dict, watcher_gap_s: float) -> dict:
@@ -143,7 +339,45 @@ class LoopStallRecorder:
             "watcher_gap_s": watcher_gap_s,
             "gc_running_generation": self._gc_running,
             "gc_count": list(gc.get_count()),
+            "thread_states": {}, "wait_reasons": {},
+            "later_stacks": [], "last_stack": stack,
+            "hard_fault_base": None, "hard_fault_last": None,
+            "thread_state_query_ms": 0.0,
         }
+
+    def _poll_state(self, current: dict, beat) -> None:
+        started = time.perf_counter()
+        try:
+            info = self._thread_state(beat[2])
+        except Exception:
+            info = None
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        current["thread_state_query_ms"] = max(
+            current.get("thread_state_query_ms", 0.0), elapsed_ms)
+        if info is None:
+            state = "unknown"
+            wait_reason = None
+        else:
+            state = info.get("state") or "unknown"
+            wait_reason = info.get("wait_reason") if state == "Waiting" else None
+            hard = info.get("hard_faults")
+            if hard is not None:
+                if current.get("hard_fault_base") is None:
+                    current["hard_fault_base"] = hard
+                current["hard_fault_last"] = hard
+        states = current.setdefault("thread_states", {})
+        states[state] = states.get(state, 0) + 1
+        if state == "Waiting" or state == "unknown":
+            reason = wait_reason or "unknown"
+            reasons = current.setdefault("wait_reasons", {})
+            reasons[reason] = reasons.get(reason, 0) + 1
+        frame = sys._current_frames().get(beat[1])
+        stack = "".join(traceback.format_stack(frame)) if frame is not None else None
+        if stack is not None and stack != current.get("last_stack"):
+            current["last_stack"] = stack
+            later = current.setdefault("later_stacks", [])
+            if len(later) < 2:
+                later.append(stack)
 
     def _finish(self, start: float, end: float, native_id: int, base: dict) -> None:
         current = self._current
@@ -151,6 +385,9 @@ class LoopStallRecorder:
             current = {
                 "stack": None, "base": base, "watcher_gap_s": None,
                 "gc_running_generation": None, "gc_count": list(gc.get_count()),
+                "thread_states": {}, "wait_reasons": {},
+                "later_stacks": [], "hard_fault_base": None,
+                "hard_fault_last": None, "thread_state_query_ms": 0.0,
             }
         self._current = None
         now = self._sample(native_id)
@@ -160,6 +397,25 @@ class LoopStallRecorder:
             if now[key] is None or first[key] is None:
                 return None
             return round(now[key] - first[key], 3)
+
+        machine_cpu_pct = None
+        idle0, total0 = first.get("machine_idle"), first.get("machine_total")
+        idle1, total1 = now.get("machine_idle"), now.get("machine_total")
+        if None not in (idle0, total0, idle1, total1):
+            total_delta = total1 - total0
+            if total_delta > 0:
+                busy = (total_delta - (idle1 - idle0)) / total_delta
+                machine_cpu_pct = round(100.0 * max(0.0, min(1.0, busy)), 1)
+
+        hard_base = current.get("hard_fault_base")
+        hard_last = current.get("hard_fault_last")
+        hard_page_faults = (
+            None if hard_base is None or hard_last is None
+            else max(0, int(hard_last - hard_base)))
+        thread_states = dict(current.get("thread_states") or {})
+        wait_reasons = dict(current.get("wait_reasons") or {})
+        later_stacks = list(current.get("later_stacks") or [])
+        thread_query_ms = round(current.get("thread_state_query_ms", 0.0), 3)
 
         gc_last = self._gc_last
         if gc_last is not None and gc_last["ended_monotonic"] < start:
@@ -173,6 +429,12 @@ class LoopStallRecorder:
             "process_cpu_s": delta("process_cpu"),
             "loop_thread_cpu_s": delta("thread_cpu"),
             "page_faults": delta("page_faults"),
+            "hard_page_faults": hard_page_faults,
+            "thread_states": thread_states,
+            "wait_reasons": wait_reasons,
+            "thread_state_query_ms": thread_query_ms,
+            "later_stacks": later_stacks,
+            "machine_cpu_pct": machine_cpu_pct,
             "watcher_max_gap_s": current["watcher_gap_s"],
             "gc_running_generation": current["gc_running_generation"],
             "gc_count": current["gc_count"],
@@ -182,16 +444,25 @@ class LoopStallRecorder:
         self._count += 1
         self._max_s = max(self._max_s, episode["duration_s"])
         self._episodes = (*self._episodes, episode)[-_KEPT_EPISODES:]
+        machine_text = (
+            "unknown" if machine_cpu_pct is None else f"{machine_cpu_pct:.1f}%")
+        stack_text = episode["stack"] or (
+            "not captured: the recorder thread did not run either "
+            "(GIL held or the whole process not scheduled)")
+        if later_stacks:
+            stack_text += "\nLater stacks while still stalled:\n" + "\n---\n".join(
+                later_stacks)
         logger.warning(
             "Event loop stood still %.3f s (process CPU %s s, loop thread CPU %s s, "
-            "page faults %s, watcher max gap %s s, full GC %s s, GC running gen %s, "
-            "GC counts %s). Loop thread stack:\n%s",
+            "page faults %s, hard page faults %s, machine CPU %s, thread states %s, "
+            "wait reasons %s, state query max %s ms, watcher max gap %s s, full GC %s s, "
+            "GC running gen %s, GC counts %s). Loop thread stack:\n%s",
             episode["duration_s"], episode["process_cpu_s"],
             episode["loop_thread_cpu_s"], episode["page_faults"],
-            episode["watcher_max_gap_s"], episode["gc_full_collection_s"],
-            episode["gc_running_generation"], episode["gc_count"],
-            episode["stack"] or "not captured: the recorder thread did not run "
-            "either (GIL held or the whole process not scheduled)",
+            episode["hard_page_faults"], machine_text, thread_states, wait_reasons,
+            thread_query_ms, episode["watcher_max_gap_s"],
+            episode["gc_full_collection_s"], episode["gc_running_generation"],
+            episode["gc_count"], stack_text,
         )
 
     def _run(self) -> None:
@@ -221,6 +492,7 @@ class LoopStallRecorder:
                         )
                     else:
                         self._current["watcher_gap_s"] = round(max_poll_gap, 3)
+                    self._poll_state(self._current, beat)
                 elif age <= 2 * self._interval_s:
                     base = self._sample(beat[2])
                     max_poll_gap = 0.0
