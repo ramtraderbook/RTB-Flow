@@ -3949,7 +3949,7 @@ class TestnetReconciliationRefusedError(RuntimeError):
     fix/live-order-lifecycle-r1) whenever startup state on the --testnet-exec
     lane cannot be safely resolved automatically.
 
-    RATIONALE (G1): --testnet-exec routes through `BinanceLiveExecClientFactory`
+    RATIONALE (G1): --testnet-exec routes through `RTBBinanceExecClientFactory`
     against a REAL venue (Binance testnet) — unlike the paper lane's Sandbox
     `SimulatedExchange`, which always boots flat by construction (ADR-C), a
     testnet position may still be genuinely OPEN on restart. Silently
@@ -7059,15 +7059,12 @@ def _build_real_venue_session(
     native brackets and gate/ledger wiring. Only the values passed in differ:
     credentials, URLs/environment, trader id, limits, evidence/receipts/confirm
     gates (checked by the caller before this function), dry run and ledger lane.
-    Both real-venue lanes use RTBBinanceExecClientFactory, _captured_exec_clients,
-    for intrabar sessions (the stock factory for bar_close).
+    Every real-venue lane (bar_close and intrabar, testnet and mainnet) uses
+    RTBBinanceExecClientFactory through _captured_exec_clients.
     """
     from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
     from nautilus_trader.adapters.binance.common.enums import (
         BinanceAccountType as _BinanceAccountType,
-    )
-    from nautilus_trader.adapters.binance.factories import (
-        BinanceLiveExecClientFactory,
     )
     from nautilus_trader.live.config import LiveRiskEngineConfig, TradingNodeConfig
     from nautilus_trader.model.identifiers import TraderId
@@ -7127,18 +7124,12 @@ def _build_real_venue_session(
     else:
         log.info("Building TradingNode for MAINNET execution (env=LIVE, real capital)...")
     _captured_exec_clients: list = []
-    if intrabar:
-        from backend_nautilus.live.binance_exec_client import (
-            RTBBinanceExecClientFactory,
-        )
-        _exec_factory = _capturing_exec_client_factory(
-            RTBBinanceExecClientFactory, _captured_exec_clients,
-        )
-    else:
-        _stock_factory = BinanceLiveExecClientFactory
-        _exec_factory = _capturing_exec_client_factory(
-            _stock_factory, _captured_exec_clients,
-        )
+    from backend_nautilus.live.binance_exec_client import (
+        RTBBinanceExecClientFactory,
+    )
+    _exec_factory = _capturing_exec_client_factory(
+        RTBBinanceExecClientFactory, _captured_exec_clients,
+    )
     try:
         node = node_factory(node_config)
         node.add_data_client_factory("BINANCE", data_client_factory)
@@ -8252,7 +8243,7 @@ def main() -> None:
     # adopted (refuse-to-arm policy). Testnet-exec (G1/G2 defensive fix,
     # fix/live-order-lifecycle-r1) now mirrors the SAME fail-closed posture via
     # its own `_reconcile_testnet_state` sibling — it is also a real venue
-    # (BinanceLiveExecClientFactory against Binance testnet), so a persisted
+    # (RTBBinanceExecClientFactory against Binance testnet), so a persisted
     # open position must never be silently flat-restarted (that policy stays
     # correct ONLY for the paper Sandbox, which always boots flat by
     # construction, ADR-C). Paper is the ONLY lane still calling

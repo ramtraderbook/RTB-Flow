@@ -338,6 +338,18 @@ class RTBBinanceFuturesExecutionClient(BinanceFuturesExecutionClient):
             _BASE_HANDLE_ALGO_UPDATE(self, raw)
             return
         order_data = algo_update.o
+        caid = str(getattr(order_data, "caid", "") or "")
+        if caid.startswith("RTBNET-"):
+            net = getattr(self, "rtb_position_net", None)
+            handler = getattr(net, "on_algo_update", None) if net is not None else None
+            if callable(handler):
+                try:
+                    handler(order_data, millis_to_nanos(algo_update.T))
+                except Exception as exc:  # pragma: no cover - defensive live guard
+                    self._log.warning(
+                        f"PositionNet ALGO_UPDATE handler failed for {caid}: {exc}",
+                    )
+            return
         if order_data.X == BinanceOrderStatus.FINISHED and order_data.caid:
             cid = ClientOrderId(order_data.caid)
             order = self._cache.order(cid)

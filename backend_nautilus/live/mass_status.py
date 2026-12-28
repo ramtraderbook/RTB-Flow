@@ -1216,10 +1216,45 @@ class PeriodicMassStatusReconciler:
         if (
             _quantity_float(report_filled) > _quantity_float(current_filled) + 1e-9
         ):
-            fills, trade_status = await self._single_order_trades(
+            fills, raw_trades, trade_status = await self._collect_order_trades(
                 report, cache_order, now_ms,
             )
-            if fills is None:
+            if trade_status == "fills_excess" and fills:
+                # The order snapshot is older than the venue trades (another
+                # slice filled meanwhile).  Ask the order report again at once
+                # (no pace), reusing the fetched trades, at most 3 times in a
+                # row; then fall back to the present pace.
+                total_trades = math.fsum(
+                    _quantity_float(fill.last_qty) for fill in fills
+                )
+                for _attempt in range(3):
+                    retry_now = self._exchange_now_ms() or now_ms
+                    fresh, _fresh_status = await self._single_order_report(
+                        cid, cache_order, retry_now,
+                    )
+                    if fresh is None:
+                        break
+                    self._note_watcher_rest_status(cid, fresh)
+                    report = fresh
+                    report_filled = fresh.filled_qty
+                    if abs(_quantity_float(report_filled) - total_trades) <= 1e-9:
+                        trade_status = "ok"
+                        break
+                    if _quantity_float(report_filled) < total_trades - 1e-9:
+                        continue
+                    trade_status = "fills_incomplete"
+                    break
+                if trade_status == "ok":
+                    self._record_venue_trades(list(raw_trades.values()))
+                else:
+                    logger.debug(
+                        "[live] order report %s trades unavailable: %s",
+                        cid, trade_status,
+                    )
+                    return False
+            elif trade_status == "ok":
+                self._record_venue_trades(list(raw_trades.values()))
+            else:
                 logger.debug(
                     "[live] order report %s trades unavailable: %s", cid, trade_status,
                 )
@@ -2072,12 +2107,23 @@ class PeriodicMassStatusReconciler:
     async def _single_order_trades(
         self, report: OrderStatusReport, order: Any, now_ms: float,
     ) -> tuple[Optional[list], str]:
+        fills, raw_trades, status = await self._collect_order_trades(
+            report, order, now_ms,
+        )
+        if status != "ok":
+            return None, status
+        self._record_venue_trades(list(raw_trades.values()))
+        return fills, "ok"
+
+    async def _collect_order_trades(
+        self, report: OrderStatusReport, order: Any, now_ms: float,
+    ) -> tuple[Optional[list], dict[str, Any], str]:
         needed = _quantity_float(report.filled_qty)
         if needed <= 1e-12:
-            return [], "ok"
+            return [], {}, "ok"
         account = _futures_account(self._client)
         if account is None:
-            return None, "no_account"
+            return None, {}, "no_account"
         symbol = self._instrument_id.symbol.value
         order_id: Optional[int] = None
         if report.venue_order_id is not None:
@@ -2097,9 +2143,9 @@ class PeriodicMassStatusReconciler:
                 except TypeError:
                     trades = await account.query_user_trades(symbol=symbol)
         except Exception:
-            return None, "query_failed"
+            return None, {}, "query_failed"
         if trades is None:
-            return None, "incomplete"
+            return None, {}, "incomplete"
         by_id: dict[str, Any] = {}
         for trade in trades:
             trade_order_id = getattr(trade, "orderId", None)
@@ -2128,15 +2174,14 @@ class PeriodicMassStatusReconciler:
                     use_position_ids=use_position_ids,
                 )
             except Exception:
-                return None, "trade_parse_failed"
+                return None, {}, "trade_parse_failed"
             fills.append(fill)
             total += _quantity_float(fill.last_qty)
         if total + 1e-9 < needed:
-            return None, "fills_incomplete"
+            return fills, by_id, "fills_incomplete"
         if total > needed + 1e-9:
-            return None, "fills_excess"
-        self._record_venue_trades(list(by_id.values()))
-        return fills, "ok"
+            return fills, by_id, "fills_excess"
+        return fills, by_id, "ok"
 
     def _synthetic_missing_report(
         self, cache_order: Any, cid: str, now_ms: float,
