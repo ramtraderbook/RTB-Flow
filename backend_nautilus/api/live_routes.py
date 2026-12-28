@@ -248,6 +248,198 @@ def _read_snapshot(path: Optional[Path] = None) -> dict:
         return _OFFLINE_RESPONSE
 
 
+def _read_snapshot_dict(path: Path) -> Optional[dict]:
+    """Read a snapshot file, returning None when absent/unreadable.
+
+    Unlike ``_read_snapshot`` this preserves the difference between a real
+    snapshot and an unreadable one, so missing data is reported as missing
+    instead of as a clean/flat state.
+    """
+    try:
+        if not path.exists():
+            return None
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.debug("Could not read snapshot at %s: %s", path, exc)
+        return None
+
+
+def _int_or_none(value) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _float_or_none(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _bool_or_none(value) -> Optional[bool]:
+    return value if isinstance(value, bool) else None
+
+
+def _snapshot_has_open_exposure(snapshot: dict) -> bool:
+    """True when the last snapshot shows a position or live orders."""
+    position = snapshot.get("position")
+    if isinstance(position, dict):
+        if position:
+            return True
+    elif position not in (None, False, 0):
+        return True
+    for key in ("open_orders", "live_orders", "open_algo_orders"):
+        value = snapshot.get(key)
+        if isinstance(value, list) and value:
+            return True
+    return False
+
+
+def _flatten_failure_or_none(snapshot: dict) -> Optional[bool]:
+    keys = (
+        "flatten_last_result",
+        "flatten_last_error",
+        "flatten_execution_failure_count",
+        "flatten_retry_count",
+    )
+    if not any(key in snapshot for key in keys):
+        return None
+    last_result = snapshot.get("flatten_last_result")
+    if isinstance(last_result, str) and last_result.strip().lower() in (
+        "error", "unconfirmed", "schedule_failed", "failed",
+    ):
+        return True
+    if snapshot.get("flatten_last_error"):
+        return True
+    for key in ("flatten_execution_failure_count", "flatten_retry_count"):
+        count = _int_or_none(snapshot.get(key))
+        if count is not None and count > 0:
+            return True
+    return False
+
+
+def _flatten_symbol(snapshot: dict) -> str:
+    raw = str(snapshot.get("symbol") or "BTCUSDT").strip().upper()
+    for suffix in ("-PERP", "_PERP", ".BINANCE", "-BINANCE"):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)]
+    if "-" in raw:
+        raw = raw.split("-", 1)[0]
+    if "." in raw:
+        raw = raw.split(".", 1)[0]
+    return raw or "BTCUSDT"
+
+
+def _flatten_command(snapshot: dict, *, fresh: bool) -> str | None:
+    venue = snapshot.get("execution_venue")
+    if venue not in ("binance_testnet", "binance_mainnet"):
+        return None
+    venv = (
+        ".venv-nautilus/Scripts/python.exe" if os.name == "nt"
+        else ".venv-nautilus/bin/python"
+    )
+    symbol = _flatten_symbol(snapshot)
+    parts = [venv, "scripts/flatten_venue.py"]
+    if venue == "binance_mainnet":
+        parts += ["--mainnet", "--flatten", "--confirm", f"FLATTEN-MAINNET-{symbol}"]
+    else:
+        parts += ["--flatten", "--confirm", f"FLATTEN-{symbol}"]
+    if fresh and str(snapshot.get("status") or "").lower() != "offline":
+        parts.append("--confirm-live-process")
+    return " ".join(parts)
+
+
+def _session_safety_fields(snapshot: Optional[dict], *, fresh: bool) -> dict:
+    """Extract the operator safety fields from one snapshot.
+
+    Missing data stays ``None`` (never coerced to 0/False/"fine").
+    """
+    if not isinstance(snapshot, dict):
+        return {
+            "possible_open_position": None,
+            "died_with_position": False,
+            "unconfirmed_flat": False,
+            "flatten_command": None,
+            "protection_fault_count": None,
+            "safety_net_count": None,
+            "data_delay_entry_hold": None,
+            "unproved_in_a_row": None,
+            "kill_switch_tripped": None,
+            "flatten_failure": None,
+            "daily_loss_used_usdt": None,
+            "daily_loss_limit_usdt": None,
+        }
+    possible = _snapshot_has_open_exposure(snapshot)
+    snapshot_status = snapshot.get("status")
+    died = bool(
+        possible
+        and not fresh
+        and snapshot_status not in ("offline", "reconciliation_refused")
+    )
+    incomplete_reason = snapshot.get("result_incomplete_reason")
+    incomplete = isinstance(incomplete_reason, str) and bool(incomplete_reason.strip())
+    unconfirmed_flat = bool(
+        snapshot_status == "offline" and (possible or incomplete)
+    )
+    protection_fault_count = _int_or_none(snapshot.get("protection_fault_count"))
+    if protection_fault_count is None and isinstance(snapshot.get("protection_faults"), dict):
+        protection_fault_count = _int_or_none(snapshot["protection_faults"].get("count"))
+    safety_net_count = _int_or_none(snapshot.get("safety_net_count"))
+    if safety_net_count is None and isinstance(snapshot.get("safety_net"), dict):
+        safety_net_count = _int_or_none(snapshot["safety_net"].get("count"))
+    data_delay = snapshot.get("data_delay")
+    data_delay_entry_hold = (
+        _bool_or_none(data_delay.get("entry_hold"))
+        if isinstance(data_delay, dict) else None
+    )
+    mass_status = snapshot.get("mass_status_reconciliation")
+    unproved_in_a_row = (
+        _int_or_none(mass_status.get("unproved_in_a_row"))
+        if isinstance(mass_status, dict) else None
+    )
+    gate = snapshot.get("gate_status")
+    kill_switch_tripped = (
+        _bool_or_none(gate.get("kill_switch_tripped"))
+        if isinstance(gate, dict) else None
+    )
+    daily_loss_limit_usdt = (
+        _float_or_none(gate.get("max_daily_loss_usdt"))
+        if isinstance(gate, dict) else None
+    )
+    daily_loss_used_usdt = None
+    if isinstance(gate, dict):
+        for key in ("daily_loss_used_usdt", "daily_loss_used"):
+            if key in gate:
+                daily_loss_used_usdt = _float_or_none(gate.get(key))
+                break
+    if daily_loss_used_usdt is None:
+        for key in ("daily_loss_used_usdt", "daily_loss_used"):
+            if key in snapshot:
+                daily_loss_used_usdt = _float_or_none(snapshot.get(key))
+                break
+    return {
+        "possible_open_position": possible,
+        "died_with_position": died,
+        "unconfirmed_flat": unconfirmed_flat,
+        "flatten_command": (
+            _flatten_command(snapshot, fresh=fresh)
+            if possible else None
+        ),
+        "protection_fault_count": protection_fault_count,
+        "safety_net_count": safety_net_count,
+        "data_delay_entry_hold": data_delay_entry_hold,
+        "unproved_in_a_row": unproved_in_a_row,
+        "kill_switch_tripped": kill_switch_tripped,
+        "flatten_failure": _flatten_failure_or_none(snapshot),
+        "daily_loss_used_usdt": daily_loss_used_usdt,
+        "daily_loss_limit_usdt": daily_loss_limit_usdt,
+    }
+
+
 def _snapshot_mtime() -> float:
     """Return legacy singleton snapshot mtime (backward-compat for WS endpoint)."""
     return _get_mtime(_SNAPSHOT_FILE)
@@ -328,13 +520,15 @@ def _discover_sessions() -> list:
             session_id = session_dir.name
             snap_path = session_dir / "snapshot.json"
             gaveup_path = session_dir / "gaveup.json"
-            snapshot = _read_snapshot(snap_path)
+            raw_snapshot = _read_snapshot_dict(snap_path) if snap_path.exists() else None
+            snapshot = raw_snapshot if raw_snapshot is not None else _OFFLINE_RESPONSE
             gaveup = _read_snapshot(gaveup_path) if gaveup_path.exists() else {}
             fresh = _snapshot_is_fresh(snapshot, snap_path)
             # A fresh running snapshot from a new spawn wins over an old halt marker.
             halted = gaveup_path.exists() and not fresh
+            safety = _session_safety_fields(raw_snapshot, fresh=fresh)
 
-            if snapshot.get("status") == "reconciliation_refused":
+            if raw_snapshot is not None and snapshot.get("status") == "reconciliation_refused":
                 # NEW-4 (cockpit follow-up): a mainnet arm-refusal diagnostic is
                 # never "fresh" (it is not in _ALIVE_STATUSES by design — the
                 # node never calls node.run()), so without this branch it fell
@@ -350,6 +544,12 @@ def _discover_sessions() -> list:
                 # surfaced to the operator instead of being masked as "running".
                 declared = snapshot.get("status")
                 status = declared if declared in _ALIVE_STATUSES else "running"
+            elif safety["unconfirmed_flat"]:
+                status = "unconfirmed_flat"
+            elif safety["died_with_position"]:
+                # Process died / heartbeat stopped with a position or live
+                # orders in its last snapshot — distinct from a clean stop.
+                status = "dead_with_position"
             else:
                 status = "offline"
 
@@ -362,6 +562,7 @@ def _discover_sessions() -> list:
                 "capital": snapshot.get("capital"),
                 "pnl_pct": snapshot.get("pnl_pct"),
                 "position": snapshot.get("position"),
+                **safety,
             }
             for _meta_key in _SESSION_METADATA_KEYS:
                 if _meta_key in snapshot:
@@ -370,18 +571,24 @@ def _discover_sessions() -> list:
 
     # 2. Legacy singleton (logs/live_state_snapshot.json) → id="_legacy"
     if _SNAPSHOT_FILE.exists():
-        snapshot = _read_snapshot()
+        raw_snapshot = _read_snapshot_dict(_SNAPSHOT_FILE)
+        snapshot = raw_snapshot if raw_snapshot is not None else _OFFLINE_RESPONSE
         fresh = _snapshot_is_fresh(snapshot)
+        safety = _session_safety_fields(raw_snapshot, fresh=fresh)
         # NEW-4 (cockpit follow-up): surface a mainnet arm-refusal diagnostic
         # as its own status instead of letting it fall through to "offline"
         # (see the matching branch in the per-session loop above for why).
-        if snapshot.get("status") == "reconciliation_refused":
+        if raw_snapshot is not None and snapshot.get("status") == "reconciliation_refused":
             status = "refused"
         elif fresh:
             # Preserve the publisher's declared status so "exit_wedged" is
             # surfaced to the operator instead of being masked as "running".
             declared = snapshot.get("status")
             status = declared if declared in _ALIVE_STATUSES else "running"
+        elif safety["unconfirmed_flat"]:
+            status = "unconfirmed_flat"
+        elif safety["died_with_position"]:
+            status = "dead_with_position"
         else:
             status = "offline"
         entry = {
@@ -393,6 +600,7 @@ def _discover_sessions() -> list:
             "capital": snapshot.get("capital"),
             "pnl_pct": snapshot.get("pnl_pct"),
             "position": snapshot.get("position"),
+            **safety,
         }
         for _meta_key in _SESSION_METADATA_KEYS:
             if _meta_key in snapshot:

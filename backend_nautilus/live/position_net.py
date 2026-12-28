@@ -52,6 +52,15 @@ class PositionNet:
     def instrument_id(self) -> Any:
         return self.strategy._instrument_id  # set by the strategy's on_start
 
+    def _write_allowed(self) -> bool:
+        """Same dry-run / kill-switch gate as the strategy's protection writes."""
+        gate = getattr(getattr(self.strategy, "_config", None), "execution_gate", None)
+        if gate is None:
+            return True
+        if getattr(gate, "dry_run", True):
+            return False
+        return bool(getattr(gate, "enabled", False) or getattr(gate, "_tripped", False))
+
     def _spawn(self, coro: Any) -> None:
         try:
             task = self.loop.create_task(coro)
@@ -72,6 +81,12 @@ class PositionNet:
     def _on_fill(self, cid: str) -> None:
         strategy = self.strategy
         if not cid or cid == self._entry or not getattr(strategy, "_native_bracket_exits", False):
+            return
+        if not self._write_allowed():
+            logger.warning(
+                "[live] position net not placed: protection writes blocked by "
+                "the execution gate (dry run or gate disabled)",
+            )
             return
         from nautilus_trader.model.identifiers import ClientOrderId
 
@@ -99,8 +114,19 @@ class PositionNet:
         from nautilus_trader.adapters.binance.common.enums import (
             BinanceOrderSide, BinanceOrderType,
         )
+        if not self._write_allowed():
+            logger.warning(
+                "[live] position net %s not sent: protection writes blocked by "
+                "the execution gate (dry run or gate disabled)", cid,
+            )
+            if self.cid == cid:
+                self.cid = self._entry = None
+                self.state = "none"
+            return
 
         for old in list(self._retired):  # an old net is gone before the new POST
+            if not self._write_allowed():
+                return
             await self._cancel(old)
         error: BaseException | None = None
         retry = True
@@ -108,6 +134,11 @@ class PositionNet:
         while True:
             if self.cid != cid:
                 return  # flat or a later episode before it was sent
+            if not self._write_allowed():
+                if self.cid == cid:
+                    self.cid = self._entry = None
+                    self.state = "none"
+                return
             try:
                 await self.account.new_algo_order(
                     symbol=self.instrument_id.symbol.value,
@@ -183,6 +214,12 @@ class PositionNet:
         return adopted, retiring
 
     async def _cancel(self, cid: str) -> None:
+        if not self._write_allowed():
+            logger.warning(
+                "[live] position net %s not cancelled: protection writes blocked "
+                "by the execution gate (dry run or gate disabled)", cid,
+            )
+            return
         try:
             await self.account.cancel_algo_order(client_algo_id=cid)
         except Exception as exc:
@@ -204,7 +241,7 @@ class PositionNet:
 
     def on_stop(self) -> None:
         """Ordered end of the session: cancel once its close has left it flat."""
-        if self.cid:
+        if self.cid and self._write_allowed():
             self._spawn(self._cancel_when_flat())
 
     async def _cancel_when_flat(self) -> None:

@@ -14,6 +14,7 @@
  * Intl.NumberFormat.
  */
 import { useMemo } from 'react'
+import SessionSafetySummary from './SessionSafetySummary'
 
 // ── Shared styles (matches NautilusLivePanel CARD / LABEL / VALUE) ────────────
 
@@ -35,6 +36,10 @@ const LABEL = {
 
 const STATUS_CFG = {
   running: { color: '#22c55e', glow: '0 0 5px #22c55e', label: 'RUNNING' },
+  // S6: process died / heartbeat stopped with a position or live orders in its
+  // last snapshot — distinct from a clean stop (offline).
+  dead_with_position: { color: '#ef4444', glow: '0 0 6px #ef4444', label: 'POSICIÓN ABIERTA' },
+  unconfirmed_flat: { color: '#ef4444', glow: '0 0 6px #ef4444', label: 'SIN CONFIRMAR PLANO' },
   // NEW-4: a session whose reconciliation refused to arm must stand out
   // distinctly (danger red) from a merely halted/offline session — an
   // operator scanning the picker needs to spot it immediately.
@@ -108,8 +113,8 @@ function SessionRow({ session, selected, onSelect }) {
       onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onSelect(session.session_id) }}
       style={{
         display: 'flex',
-        alignItems: 'center',
-        gap: 12,
+        flexDirection: 'column',
+        gap: 4,
         padding: '8px 10px',
         borderRadius: 4,
         cursor: 'pointer',
@@ -120,51 +125,55 @@ function SessionRow({ session, selected, onSelect }) {
         userSelect: 'none',
       }}
     >
-      <StatusDot status={session.status} />
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <StatusDot status={session.status} />
 
-      {/* Strategy name */}
-      <span
-        style={{
-          fontFamily: 'monospace',
-          fontSize: 12,
-          color: isSelected ? 'var(--color-fg)' : 'var(--color-fg-dim)',
-          fontWeight: isSelected ? 700 : 400,
-          flex: '1 1 auto',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-        }}
-      >
-        {session.strategy}
-      </span>
+        {/* Strategy name */}
+        <span
+          style={{
+            fontFamily: 'monospace',
+            fontSize: 12,
+            color: isSelected ? 'var(--color-fg)' : 'var(--color-fg-dim)',
+            fontWeight: isSelected ? 700 : 400,
+            flex: '1 1 auto',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {session.strategy}
+        </span>
 
-      {/* Status badge */}
-      <StatusBadge status={session.status} />
+        {/* Status badge */}
+        <StatusBadge status={session.status} />
 
-      {/* Capital */}
-      <span
-        className="text-fg-dim"
-        style={{
-          fontFamily: 'monospace',
-          fontSize: 11,
-          minWidth: 80,
-          textAlign: 'right',
-        }}
-      >
-        {fmtCapital(session.capital)}
-      </span>
+        {/* Capital */}
+        <span
+          className="text-fg-dim"
+          style={{
+            fontFamily: 'monospace',
+            fontSize: 11,
+            minWidth: 80,
+            textAlign: 'right',
+          }}
+        >
+          {fmtCapital(session.capital)}
+        </span>
 
-      {/* PnL % */}
-      <span
-        style={{
-          fontFamily: 'monospace',
-          fontSize: 11,
-          minWidth: 56,
-          textAlign: 'right',
-        }}
-      >
-        {fmtPnl(session.pnl_pct)}
-      </span>
+        {/* PnL % */}
+        <span
+          style={{
+            fontFamily: 'monospace',
+            fontSize: 11,
+            minWidth: 56,
+            textAlign: 'right',
+          }}
+        >
+          {fmtPnl(session.pnl_pct)}
+        </span>
+      </div>
+
+      <SessionSafetySummary fields={session} />
     </div>
   )
 }
@@ -183,10 +192,10 @@ export default function SessionSelector({ sessions, selectedId, onSelect, isLoad
   // is an alarm state — grouped right below running/near the top so an
   // operator scanning the picker sees it immediately), then halted, then offline.
   const sorted = useMemo(() => {
-    const order = { running: 0, refused: 1, halted: 2, offline: 3 }
+    const order = { running: 0, dead_with_position: 1, unconfirmed_flat: 2, refused: 3, halted: 4, offline: 5 }
     return [...sessions].sort((a, b) => {
-      const oa = order[a.status] ?? 4
-      const ob = order[b.status] ?? 4
+      const oa = order[a.status] ?? 5
+      const ob = order[b.status] ?? 5
       if (oa !== ob) return oa - ob
       return (a.strategy ?? '').localeCompare(b.strategy ?? '')
     })

@@ -137,6 +137,10 @@ class LiveConfig:
     heartbeat_every: int = 60          # seconds; 0 = disabled
     log_level: str = "INFO"
     verbose: bool = False
+    # Mainnet native protection lock (T4/S9): false by default, fail-closed
+    # (only a clear "true" enables). Allows interval/on_change, FOK/IOC and
+    # native brackets on the mainnet lane; opens none of the five gates.
+    mainnet_native_protection_enabled: bool = False
     # Paper/testnet opt-in (live-native-brackets S3): manage SL/TP as native
     # reduce-only exchange orders like the backtest default (ADR-0009). Default
     # OFF keeps the bar-close exit heuristic; the mainnet lane refuses it. Last

@@ -306,8 +306,8 @@ OPENCODE_ZEN_API_KEY=...
 # default) are enforced at the runner call site in scripts/run_live_nautilus.py,
 # not inside assert_mainnet_safe(). Defaults below guarantee zero orders.
 # NEVER commit real values for BINANCE_API_KEY/SECRET or MAINNET_CONFIRM_TOKEN.
-# See docs/STRATEGY_PROMOTION_WORKFLOW.md Step 5 and docs/NAUTILUS_STATUS.md
-# §4.3 for the full arming runbook.
+# See docs/REAL_OPERATION_GUIDE.md (operator guide, Spanish),
+# docs/STRATEGY_PROMOTION_WORKFLOW.md Step 5 and docs/NAUTILUS_STATUS.md §4.3.
 MAINNET_EXEC_ENABLED=false
 MAINNET_EXEC_DRY_RUN=true
 MAINNET_MAX_POSITION_USDT=100
@@ -322,10 +322,12 @@ MAINNET_CONFIRM_TOKEN=
 # BINANCE_FUTURES_TESTNET_*).
 
 # ── Mainnet evidence recency (gate 3 hardening) ──
-# Sessions in logs/mainnet_evidence.json only COUNT toward MAINNET_MIN_TESTNET_SESSIONS
-# if their ended_at is within this many days (else ignored — an old evidence file
-# can't satisfy the gate forever). Generate the file from real sessions with
-# scripts/derive_mainnet_evidence.py (never hand-curate).
+# Only finished real testnet sessions whose snapshot proves mode=testnet,
+# gate_status enabled/dry_run=false, execution_venue=binance_testnet and
+# venue_order_ids on a CLOSED trade count; plain --testnet simulated fills and
+# old snapshots never count. Sessions in logs/mainnet_evidence.json only COUNT
+# toward MAINNET_MIN_TESTNET_SESSIONS if their ended_at is within this many
+# days. Generate the file with scripts/derive_mainnet_evidence.py (never hand-curate).
 MAINNET_EVIDENCE_MAX_AGE_DAYS=30
 
 # ── Live API auth (opt-in, default OFF) ──
@@ -379,12 +381,12 @@ RTB_LIVE_API_TOKEN=
 > deja por debajo del de régimen. El nodo de indicadores arranca por separado con estado
 > cálido; reiniciar Data sigue interrumpiendo la captura. Ver `docs/DEPTH_AND_SUPERVISOR.md`.
 
-> **Nota honesta (Paso 8 hardening):** el kill-switch de daily-loss usa como baseline
-> el `--capital` que le pasás (ledger interno), NO el equity REAL del venue. El
+> **Nota honesta (Paso 8 / S4):** el kill-switch de daily-loss usa el ledger persistente
+> por lane/cuenta del día UTC (resultados realizados con comisiones + pérdida abierta),
+> NO el saldo/equity REAL del venue; reinicios o `session_id` nuevos no resetean el
+> presupuesto y las operaciones manuales en la misma cuenta no se cuentan. El
 > `account_status` del cockpit SÍ muestra el balance real del venue (`source: "venue"`)
-> post-connect, pero anclar el kill-switch al equity real requiere re-seed post-`node.run()`
-> + leer `current_equity` real — es follow-up validable sólo contra sesiones testnet reales
-> (misma categoría que la reconciliación real mid-trade).
+> como telemetría. Ver `docs/REAL_OPERATION_GUIDE.md`.
 
 ## Constantes Clave (`backend/config.py`)
 
@@ -840,6 +842,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/NAUTILUS_BACKTESTER_USAGE.md`](docs/NAUTILUS_BACKTESTER_USAGE.md) | **Operar el backtester Nautilus**: CLI, API/UI, cache modes (Cribado), benchmark de screening, verificación de paridad. Fuente operativa #1 |
 | [`docs/NAUTILUS_STATUS.md`](docs/NAUTILUS_STATUS.md) | **Estado real de la migración**: matriz de componentes, roadmap por fases, fidelity gates, criterios de "migration complete". Fuente de verdad única (fusiona los 3 viejos status docs) |
 | [`docs/STRATEGY_PROMOTION_WORKFLOW.md`](docs/STRATEGY_PROMOTION_WORKFLOW.md) | Ladder de promoción: backtest → Cribado → paper → testnet → real. Gates y blockers de cada paso |
+| [`docs/REAL_OPERATION_GUIDE.md`](docs/REAL_OPERATION_GUIDE.md) | **Guía del operador para operar en real (español)**: antes de armar, dry run y arming, alertas, parar/desarmar, rechazos y límites |
 | [`docs/MODULO_3_3_TECHNICAL_INDICATORS.md`](docs/MODULO_3_3_TECHNICAL_INDICATORS.md) | Módulo 3.3 — 150 indicadores técnicos nativos de Nautilus (`TechnicalIndicatorsActor`, 30 keys × 5 TFs) |
 | [`docs/DEPRECATION_BACKEND_OLD.md`](docs/DEPRECATION_BACKEND_OLD.md) | Qué del motor Legacy (`backend/`) sigue vivo y qué está en retiro |
 

@@ -30,7 +30,9 @@ function fmtSessionStart(sessionId) {
 export default function PaperSessionPicker({ selectedSessionId, onSelectId, onTradesChange }) {
   const { sessions, isLoading } = useNautilusSessions()
   const selectable = useMemo(
-    () => sessions.filter((s) => s.status === 'running' || s.status === 'offline'),
+    () => sessions.filter(
+      (s) => s.status === 'running' || s.status === 'offline' || s.status === 'unconfirmed_flat',
+    ),
     [sessions],
   )
   // keepOffline: true — a STOPPED session's persisted trade_history must still

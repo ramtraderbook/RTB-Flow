@@ -126,6 +126,192 @@ def _atomic_write_json(path: str, payload: dict, *, indent: int | None = 2) -> N
         time.sleep(0.05)
         os.replace(tmp, target)
 
+# ── Snapshot safety summary (S6) ─────────────────────────────────────────────
+#
+# Read-only view of the node's last published snapshot. Missing data stays
+# None (never coerced to 0/False/"fine") and the supervisor NEVER flattens
+# anything by itself — it only surfaces the exact operator command.
+
+def _int_or_none(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _float_or_none(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result == result and result not in (float("inf"), float("-inf")) else None
+
+
+def _bool_or_none(value: Any) -> Optional[bool]:
+    return value if isinstance(value, bool) else None
+
+
+def _snapshot_has_open_exposure(snapshot: dict) -> bool:
+    position = snapshot.get("position")
+    if isinstance(position, dict):
+        if position:
+            return True
+    elif position not in (None, False, 0):
+        return True
+    for key in ("open_orders", "live_orders", "open_algo_orders"):
+        value = snapshot.get(key)
+        if isinstance(value, list) and value:
+            return True
+    return False
+
+
+def _flatten_failure_or_none(snapshot: dict) -> Optional[bool]:
+    keys = (
+        "flatten_last_result",
+        "flatten_last_error",
+        "flatten_execution_failure_count",
+        "flatten_retry_count",
+    )
+    if not any(key in snapshot for key in keys):
+        return None
+    last_result = snapshot.get("flatten_last_result")
+    if isinstance(last_result, str) and last_result.strip().lower() in (
+        "error", "unconfirmed", "schedule_failed", "failed",
+    ):
+        return True
+    if snapshot.get("flatten_last_error"):
+        return True
+    for key in ("flatten_execution_failure_count", "flatten_retry_count"):
+        count = _int_or_none(snapshot.get(key))
+        if count is not None and count > 0:
+            return True
+    return False
+
+
+def _flatten_symbol(snapshot: dict) -> str:
+    raw = str(snapshot.get("symbol") or "BTCUSDT").strip().upper()
+    for suffix in ("-PERP", "_PERP", ".BINANCE", "-BINANCE"):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)]
+    if "-" in raw:
+        raw = raw.split("-", 1)[0]
+    if "." in raw:
+        raw = raw.split(".", 1)[0]
+    return raw or "BTCUSDT"
+
+
+def _flatten_command(snapshot: dict, *, fresh: bool = False) -> str | None:
+    venue = snapshot.get("execution_venue")
+    if venue not in ("binance_testnet", "binance_mainnet"):
+        return None
+    venv = (
+        ".venv-nautilus/Scripts/python.exe" if os.name == "nt"
+        else ".venv-nautilus/bin/python"
+    )
+    symbol = _flatten_symbol(snapshot)
+    parts = [venv, "scripts/flatten_venue.py"]
+    if venue == "binance_mainnet":
+        parts += ["--mainnet", "--flatten", "--confirm", f"FLATTEN-MAINNET-{symbol}"]
+    else:
+        parts += ["--flatten", "--confirm", f"FLATTEN-{symbol}"]
+    if fresh and str(snapshot.get("status") or "").lower() != "offline":
+        parts.append("--confirm-live-process")
+    return " ".join(parts)
+
+
+def _fleet_safety_fields(
+    snapshot: Optional[dict],
+    *,
+    state: "NodeState",
+    heartbeat_ts: Optional[float],
+) -> dict:
+    if not isinstance(snapshot, dict):
+        return {
+            "possible_open_position": None,
+            "died_with_position": False,
+            "unconfirmed_flat": False,
+            "flatten_command": None,
+            "protection_fault_count": None,
+            "safety_net_count": None,
+            "data_delay_entry_hold": None,
+            "unproved_in_a_row": None,
+            "kill_switch_tripped": None,
+            "flatten_failure": None,
+            "daily_loss_used_usdt": None,
+            "daily_loss_limit_usdt": None,
+        }
+    possible = _snapshot_has_open_exposure(snapshot)
+    snapshot_status = snapshot.get("status")
+    fresh = (
+        state in (NodeState.RUNNING, NodeState.STARTING)
+        and heartbeat_ts is not None
+        and (time.time() - heartbeat_ts) < HEARTBEAT_STALE_S
+    )
+    died = False
+    if possible and snapshot_status != "offline":
+        if state in (NodeState.RESTARTING, NodeState.HALTED, NodeState.STOPPED):
+            died = True
+        elif state in (NodeState.RUNNING, NodeState.STARTING) and not fresh:
+            died = True
+    incomplete_reason = snapshot.get("result_incomplete_reason")
+    incomplete = isinstance(incomplete_reason, str) and bool(incomplete_reason.strip())
+    unconfirmed_flat = bool(
+        snapshot_status == "offline" and (possible or incomplete)
+    )
+    protection_fault_count = _int_or_none(snapshot.get("protection_fault_count"))
+    if protection_fault_count is None and isinstance(snapshot.get("protection_faults"), dict):
+        protection_fault_count = _int_or_none(snapshot["protection_faults"].get("count"))
+    safety_net_count = _int_or_none(snapshot.get("safety_net_count"))
+    if safety_net_count is None and isinstance(snapshot.get("safety_net"), dict):
+        safety_net_count = _int_or_none(snapshot["safety_net"].get("count"))
+    data_delay = snapshot.get("data_delay")
+    data_delay_entry_hold = (
+        _bool_or_none(data_delay.get("entry_hold"))
+        if isinstance(data_delay, dict) else None
+    )
+    mass_status = snapshot.get("mass_status_reconciliation")
+    unproved_in_a_row = (
+        _int_or_none(mass_status.get("unproved_in_a_row"))
+        if isinstance(mass_status, dict) else None
+    )
+    gate = snapshot.get("gate_status")
+    kill_switch_tripped = (
+        _bool_or_none(gate.get("kill_switch_tripped"))
+        if isinstance(gate, dict) else None
+    )
+    daily_loss_limit_usdt = (
+        _float_or_none(gate.get("max_daily_loss_usdt"))
+        if isinstance(gate, dict) else None
+    )
+    daily_loss_used_usdt = None
+    if isinstance(gate, dict):
+        for key in ("daily_loss_used_usdt", "daily_loss_used"):
+            if key in gate:
+                daily_loss_used_usdt = _float_or_none(gate.get(key))
+                break
+    if daily_loss_used_usdt is None:
+        for key in ("daily_loss_used_usdt", "daily_loss_used"):
+            if key in snapshot:
+                daily_loss_used_usdt = _float_or_none(snapshot.get(key))
+                break
+    return {
+        "possible_open_position": possible,
+        "died_with_position": died,
+        "unconfirmed_flat": unconfirmed_flat,
+        "flatten_command": (
+            _flatten_command(snapshot, fresh=fresh)
+            if possible else None
+        ),
+        "protection_fault_count": protection_fault_count,
+        "safety_net_count": safety_net_count,
+        "data_delay_entry_hold": data_delay_entry_hold,
+        "unproved_in_a_row": unproved_in_a_row,
+        "kill_switch_tripped": kill_switch_tripped,
+        "flatten_failure": _flatten_failure_or_none(snapshot),
+        "daily_loss_used_usdt": daily_loss_used_usdt,
+        "daily_loss_limit_usdt": daily_loss_limit_usdt,
+    }
+
+
 # ── Project root ──────────────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
@@ -298,6 +484,15 @@ class NodeSupervisor:
                     f"(got {arg!r}); the supervisor supplies the declared strategy "
                     f"{self.spec.strategy!r}."
                 )
+            if (
+                len(name) >= 3
+                and "--declare-daily-result".startswith(name)
+            ):
+                raise ValueError(
+                    f"[{self.spec.name}] extra_args must not include "
+                    f"--declare-daily-result (got {arg!r}); the operator supplies "
+                    "a daily-result declaration explicitly when arming."
+                )
 
     def _strategies_dir_for_validation(self) -> str:
         args = self.spec.extra_args
@@ -321,7 +516,14 @@ class NodeSupervisor:
             self._strategies_dir_for_validation(),
             strategy_name=self.spec.strategy, strict=True,
         )
-        reason = mainnet_unsupported_reason(strategies)
+        raw_native = os.getenv("MAINNET_NATIVE_PROTECTION_ENABLED")
+        native_protection_enabled = (
+            isinstance(raw_native, str) and raw_native.strip().lower() == "true"
+        )
+        reason = mainnet_unsupported_reason(
+            strategies,
+            native_protection_enabled=native_protection_enabled,
+        )
         if reason:
             raise ValueError(
                 f"[{self.spec.name}] mainnet launch refused before spawn: {reason}"
@@ -464,6 +666,18 @@ class NodeSupervisor:
         except Exception:
             return None
 
+    def _heartbeat_ts_from_snapshot(self, snap: Optional[dict]) -> Optional[float]:
+        """Return ``heartbeat_ts`` in SECONDS from a snapshot dict, or ``None``."""
+        if not isinstance(snap, dict):
+            return None
+        ts = snap.get("heartbeat_ts")
+        if ts is None:
+            return None
+        try:
+            return float(ts) / 1000.0
+        except (TypeError, ValueError):
+            return None
+
     def _get_heartbeat_ts(self) -> Optional[float]:
         """Return ``heartbeat_ts`` from the per-session snapshot in SECONDS, or ``None``.
 
@@ -476,15 +690,7 @@ class NodeSupervisor:
         (``now - heartbeat_ts``) both produce wildly wrong results.
         """
         snap = self._read_snapshot_fn(self._snapshot_file)
-        if snap is None:
-            return None
-        ts = snap.get("heartbeat_ts")
-        if ts is None:
-            return None
-        try:
-            return float(ts) / 1000.0
-        except (TypeError, ValueError):
-            return None
+        return self._heartbeat_ts_from_snapshot(snap)
 
     def _snapshot_status(self) -> Optional[str]:
         """Return the publisher-declared status from the snapshot, or ``None``."""
@@ -538,6 +744,11 @@ class NodeSupervisor:
         has been written yet (e.g. STARTING before first heartbeat, or
         STOPPED/HALTED with no session ever recorded).
         """
+        snapshot = self._read_snapshot_fn(self._snapshot_file)
+        heartbeat_ts = self._heartbeat_ts_from_snapshot(snapshot)
+        safety = _fleet_safety_fields(
+            snapshot, state=self._state, heartbeat_ts=heartbeat_ts,
+        )
         return {
             "name": self.spec.name,
             "strategy": self.spec.strategy,
@@ -549,7 +760,8 @@ class NodeSupervisor:
             "last_exit_code": (
                 self._crash_exit_codes[-1] if self._crash_exit_codes else None
             ),
-            "heartbeat_ts": self._get_heartbeat_ts(),
+            "heartbeat_ts": heartbeat_ts,
+            **safety,
         }
 
     def _discard_stale_start_request(self) -> None:

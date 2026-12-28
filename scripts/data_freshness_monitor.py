@@ -15,10 +15,13 @@ import urllib.request
 
 
 MAX_JSON_BYTES = 262145
+MAX_SESSION_SNAPSHOT_BYTES = 16_777_216
 MAX_STATE_BYTES = 65536
 MAX_BACKEND_LOG_TAIL_BYTES = 8192
 MAX_LOG_FILE_BYTES = 1_048_576
 DEFAULT_SUPERVISOR_STALE_SECONDS = 180.0
+SESSION_HEARTBEAT_STALE_SECONDS = 45.0
+DEFAULT_ENTRY_HOLD_ALERT_SECONDS = 60.0
 
 _REDACT_PATTERNS = (
     (re.compile(r"(input_value\s*=\s*)(?:'[^']*'|\"[^\"]*\"|\S+)", re.IGNORECASE), r"\1[REDACTED]"),
@@ -332,6 +335,278 @@ class DailyHeartbeat:
         return None
 
 
+# ── Trading-session safety alerts (S6) ───────────────────────────────────────
+#
+# Watches the snapshots under logs/sessions/*/snapshot.json. One message per
+# episode and one on recovery; old sessions that ended cleanly (status
+# "offline") never alert.
+
+_SESSION_CONDITIONS = (
+    "dead_with_position",
+    "unconfirmed_flat",
+    "protection_fault",
+    "unproved_difference",
+    "kill_switch",
+    "entry_hold",
+)
+
+_SESSION_CONDITION_LABELS = {
+    "dead_with_position": "muerte con posible posición abierta",
+    "unconfirmed_flat": "terminó sin confirmar plano",
+    "protection_fault": "falla de protección",
+    "unproved_difference": "diferencia sin probar con el venue",
+    "kill_switch": "kill switch activado",
+    "entry_hold": "retención de entradas por demora de datos",
+}
+
+
+def _session_int_or_none(value):
+    return value if _is_int(value) else None
+
+
+def _session_snapshot_has_open_exposure(snapshot):
+    position = snapshot.get('position')
+    if isinstance(position, dict):
+        if position:
+            return True
+    elif position not in (None, False, 0):
+        return True
+    for key in ('open_orders', 'live_orders', 'open_algo_orders'):
+        value = snapshot.get(key)
+        if isinstance(value, list) and value:
+            return True
+    return False
+
+
+def _session_has_incomplete_result(snapshot):
+    reason = snapshot.get('result_incomplete_reason')
+    return isinstance(reason, str) and bool(reason.strip())
+
+
+def _session_flatten_symbol(snapshot):
+    raw = str(snapshot.get('symbol') or 'BTCUSDT').strip().upper()
+    for suffix in ('-PERP', '_PERP', '.BINANCE', '-BINANCE'):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)]
+    if '-' in raw:
+        raw = raw.split('-', 1)[0]
+    if '.' in raw:
+        raw = raw.split('.', 1)[0]
+    return raw or 'BTCUSDT'
+
+
+def _session_flatten_command(snapshot):
+    venue = snapshot.get('execution_venue')
+    if venue not in ('binance_testnet', 'binance_mainnet'):
+        return None
+    venv = (
+        '.venv-nautilus/Scripts/python.exe' if os.name == 'nt'
+        else '.venv-nautilus/bin/python'
+    )
+    symbol = _session_flatten_symbol(snapshot)
+    parts = [venv, 'scripts/flatten_venue.py']
+    if venue == 'binance_mainnet':
+        parts += ['--mainnet', '--flatten', '--confirm', f'FLATTEN-MAINNET-{symbol}']
+    else:
+        parts += ['--flatten', '--confirm', f'FLATTEN-{symbol}']
+    return ' '.join(parts)
+
+
+def _session_snapshot_is_fresh(snapshot, path, now_s, stale_seconds):
+    hb = snapshot.get('heartbeat_ts')
+    if hb is not None:
+        try:
+            hb_s = float(hb) / 1000.0
+        except (TypeError, ValueError):
+            hb_s = None
+        if hb_s is not None and math.isfinite(hb_s):
+            return (now_s - hb_s) < stale_seconds
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return False
+    return (now_s - mtime) < stale_seconds
+
+
+def read_session_snapshots(sessions_dir):
+    """Return list of (session_id, path, snapshot) for readable snapshots."""
+    if not sessions_dir:
+        return []
+    root = Path(sessions_dir)
+    if not root.is_dir():
+        return []
+    out = []
+    for path in sorted(root.glob('*/snapshot.json')):
+        try:
+            with open(path, 'rb') as handle:
+                raw = handle.read(MAX_SESSION_SNAPSHOT_BYTES + 1)
+            if len(raw) > MAX_SESSION_SNAPSHOT_BYTES:
+                continue
+            data = json.loads(raw.decode('utf-8'))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            out.append((path.parent.name, path, data))
+    return out
+
+
+class SessionAlerts:
+    """Per-session, per-condition episode tracker (one alert + one recovery)."""
+
+    def __init__(
+        self,
+        *,
+        entry_hold_seconds=DEFAULT_ENTRY_HOLD_ALERT_SECONDS,
+        stale_seconds=SESSION_HEARTBEAT_STALE_SECONDS,
+    ):
+        self.entry_hold_seconds = float(entry_hold_seconds)
+        self.stale_seconds = float(stale_seconds)
+        self._active = {}
+        self._entry_hold_since = {}
+
+    def _conditions(self, sid, path, snapshot, now_s):
+        inactive = {code: (False, None) for code in _SESSION_CONDITIONS}
+        status = snapshot.get('status')
+        if status == 'reconciliation_refused':
+            self._entry_hold_since.pop(sid, None)
+            return inactive
+        if status == 'offline':
+            self._entry_hold_since.pop(sid, None)
+            possible = _session_snapshot_has_open_exposure(snapshot)
+            incomplete = _session_has_incomplete_result(snapshot)
+            unconfirmed = possible or incomplete
+            return {
+                **inactive,
+                'unconfirmed_flat': (
+                    unconfirmed,
+                    _session_flatten_command(snapshot) if possible else None,
+                ),
+            }
+
+        fresh = _session_snapshot_is_fresh(snapshot, path, now_s, self.stale_seconds)
+        dead = not fresh
+        possible = _session_snapshot_has_open_exposure(snapshot)
+        dead_with_position = dead and possible
+
+        protection_fault_count = _session_int_or_none(snapshot.get('protection_fault_count'))
+        if protection_fault_count is None and isinstance(snapshot.get('protection_faults'), dict):
+            protection_fault_count = _session_int_or_none(
+                snapshot['protection_faults'].get('count')
+            )
+        protection_fault = protection_fault_count is not None and protection_fault_count > 0
+
+        mass_status = snapshot.get('mass_status_reconciliation')
+        unproved = (
+            _session_int_or_none(mass_status.get('unproved_in_a_row'))
+            if isinstance(mass_status, dict) else None
+        )
+        unproved_difference = unproved is not None and unproved > 0
+
+        gate = snapshot.get('gate_status')
+        kill_switch = (
+            isinstance(gate, dict) and gate.get('kill_switch_tripped') is True
+        )
+
+        delay = snapshot.get('data_delay')
+        hold_now = isinstance(delay, dict) and delay.get('entry_hold') is True
+        if hold_now:
+            since = self._entry_hold_since.setdefault(sid, now_s)
+            entry_hold = (now_s - since) >= self.entry_hold_seconds
+        else:
+            self._entry_hold_since.pop(sid, None)
+            entry_hold = False
+
+        return {
+            'dead_with_position': (
+                dead_with_position,
+                _session_flatten_command(snapshot) if dead_with_position else None,
+            ),
+            'unconfirmed_flat': (False, None),
+            'protection_fault': (protection_fault, protection_fault_count),
+            'unproved_difference': (unproved_difference, unproved),
+            'kill_switch': (kill_switch, None),
+            'entry_hold': (
+                entry_hold,
+                f'{self.entry_hold_seconds:g}' if entry_hold else None,
+            ),
+        }
+
+    @staticmethod
+    def _alert_message(sid, code, detail):
+        if code == 'dead_with_position':
+            if detail:
+                return (
+                    f'ALERTA SESIÓN {sid}: muerte con posible posición abierta — '
+                    f'aplanar con: {detail}'
+                )
+            return (
+                f'ALERTA SESIÓN {sid}: muerte con posible posición abierta '
+                '(sin comando de flatten: ejecución simulada)'
+            )
+        if code == 'unconfirmed_flat':
+            if detail:
+                return (
+                    f'ALERTA SESIÓN {sid}: terminó sin confirmar plano — '
+                    f'aplanar con: {detail}'
+                )
+            return (
+                f'ALERTA SESIÓN {sid}: terminó sin confirmar plano — '
+                'verificar el venue en modo solo lectura'
+            )
+        if code == 'protection_fault':
+            return f'ALERTA SESIÓN {sid}: falla de protección (count={detail})'
+        if code == 'unproved_difference':
+            return (
+                f'ALERTA SESIÓN {sid}: diferencia sin probar con el venue '
+                f'(unproved_in_a_row={detail})'
+            )
+        if code == 'kill_switch':
+            return f'ALERTA SESIÓN {sid}: kill switch activado'
+        return (
+            f'ALERTA SESIÓN {sid}: retención de entradas por demora de datos '
+            f'(>{detail}s)'
+        )
+
+    def observe(self, sessions_dir, now_s):
+        messages = []
+        snapshots = read_session_snapshots(sessions_dir)
+        current_ids = set()
+        for sid, path, snapshot in snapshots:
+            current_ids.add(sid)
+            conditions = self._conditions(sid, path, snapshot, now_s)
+            for code in _SESSION_CONDITIONS:
+                active, detail = conditions[code]
+                key = (sid, code)
+                was_active = self._active.get(key, False)
+                if active and not was_active:
+                    self._active[key] = True
+                    messages.append(self._alert_message(sid, code, detail))
+                elif not active and was_active:
+                    self._active.pop(key, None)
+                    messages.append(
+                        f'RECUPERACIÓN SESIÓN {sid}: {_SESSION_CONDITION_LABELS[code]}'
+                    )
+        unreadable_ids = set()
+        if sessions_dir:
+            root = Path(sessions_dir)
+            if root.is_dir():
+                for path in root.glob('*/snapshot.json'):
+                    sid = path.parent.name
+                    if sid not in current_ids and path.exists():
+                        unreadable_ids.add(sid)
+        for key in list(self._active):
+            sid, code = key
+            if sid not in current_ids and sid not in unreadable_ids:
+                self._active.pop(key, None)
+                messages.append(
+                    f'RECUPERACIÓN SESIÓN {sid}: {_SESSION_CONDITION_LABELS[code]}'
+                )
+        for sid in list(self._entry_hold_since):
+            if sid not in current_ids and sid not in unreadable_ids:
+                self._entry_hold_since.pop(sid, None)
+        return messages
+
+
 def append_event_log(log_file, status, message):
     if not log_file:
         return
@@ -475,6 +750,12 @@ def main():
     parser.add_argument('--logs-dir', default='', help='Optional read-only logs directory for supervisor state and backend error context')
     parser.add_argument('--supervisor-stale-seconds', type=positive, default=DEFAULT_SUPERVISOR_STALE_SECONDS,
                         help='Max supervisor heartbeat age in seconds when --logs-dir is set (default 180)')
+    parser.add_argument('--sessions-dir', default='',
+                        help='Read-only directory with trading session snapshots (default: <logs-dir>/sessions when --logs-dir is set; empty disables session alerts)')
+    parser.add_argument('--session-stale-seconds', type=positive, default=SESSION_HEARTBEAT_STALE_SECONDS,
+                        help='Max session heartbeat age in seconds before the session counts as stopped (default 45)')
+    parser.add_argument('--entry-hold-seconds', type=positive, default=DEFAULT_ENTRY_HOLD_ALERT_SECONDS,
+                        help='Seconds of continuous entry hold before alerting (default 60)')
     parser.add_argument('--repeat-intervals', type=parse_repeat_intervals, default=(),
                         help='Comma-separated escalation repeat intervals in seconds while an incident persists (e.g. 900,3600,7200)')
     parser.add_argument('--heartbeat-hours', type=parse_heartbeat_hours, default=(),
@@ -538,6 +819,16 @@ def main():
     l2_progress = RecorderProgress('current_session_diffs', 'recorder_stalled', 'recorder_unknown')
     hf_progress = RecorderProgress('current_session_snapshots', 'hf_recorder_stalled', 'hf_recorder_unknown')
     heartbeat = DailyHeartbeat(args.heartbeat_hours)
+    sessions_dir = args.sessions_dir or (
+        os.path.join(args.logs_dir, 'sessions') if args.logs_dir else ''
+    )
+    session_alerts = (
+        SessionAlerts(
+            entry_hold_seconds=args.entry_hold_seconds,
+            stale_seconds=args.session_stale_seconds,
+        )
+        if sessions_dir else None
+    )
     try:
         while True:
             hot = read_json(base + '/api/health/hot-path', args.timeout)
@@ -567,6 +858,14 @@ def main():
             if result == 'ok' and args.expect_indicator_node:
                 result = classify_node(read_json('http://127.0.0.1:8002/health', args.timeout), stale_seconds=args.indicator_node_stale_seconds)
             state.observe(result)
+            if session_alerts is not None:
+                for session_message in session_alerts.observe(sessions_dir, time.time()):
+                    state.enqueue(session_message)
+                for _ in range(len(state.queue)):
+                    pending_before = len(state.queue)
+                    state.flush_one()
+                    if len(state.queue) == pending_before:
+                        break
             due_now = heartbeat.due()
             if due_now is not None:
                 had_pending = bool(state.queue)

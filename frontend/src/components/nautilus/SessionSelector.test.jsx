@@ -218,6 +218,119 @@ describe('SessionSelector', () => {
     expect(rows[2]).toHaveTextContent('absorption_fade')
     expect(rows[3]).toHaveTextContent('squeeze_breakout')
   })
+
+  it('shows a distinct POSICIÓN ABIERTA badge and the flatten command for a dead session with a position', () => {
+    const deadSession = {
+      ...OFFLINE_SESSION,
+      session_id: 'dead_pos_001',
+      strategy: 'dead_pos_strategy',
+      status: 'dead_with_position',
+      possible_open_position: true,
+      died_with_position: true,
+      flatten_command: '.venv-nautilus/Scripts/python.exe scripts/flatten_venue.py --mainnet --flatten --confirm FLATTEN-MAINNET-BTCUSDT',
+      protection_fault_count: 2,
+      safety_net_count: 1,
+      data_delay_entry_hold: true,
+      unproved_in_a_row: 3,
+      kill_switch_tripped: true,
+      flatten_failure: true,
+      daily_loss_used_usdt: 25,
+      daily_loss_limit_usdt: 100,
+    }
+    render(
+      <SessionSelector
+        sessions={[deadSession]}
+        selectedId={null}
+        onSelect={() => {}}
+        isLoading={false}
+      />
+    )
+    const badge = screen.getByText('POSICIÓN ABIERTA')
+    expect(badge).toBeInTheDocument()
+    expect(badge.style.color).toBe('rgb(239, 68, 68)')
+    expect(screen.getByTestId('dead-with-position').textContent).toBe(
+      'SESIÓN MUERTA CON POSICIÓN ABIERTA POSIBLE',
+    )
+    expect(screen.getByTestId('flatten-command').textContent).toContain(
+      '--mainnet --flatten --confirm FLATTEN-MAINNET-BTCUSDT',
+    )
+    expect(screen.getByTestId('safety-protection-faults').textContent).toBe('FALLAS PROT.: 2')
+    expect(screen.getByTestId('safety-safety-net').textContent).toBe('RED SEG.: 1')
+    expect(screen.getByTestId('safety-entry-hold').textContent).toBe('RETENCIÓN DATOS: SÍ')
+    expect(screen.getByTestId('safety-unproved').textContent).toBe('DIF. NO PROBADA: 3')
+    expect(screen.getByTestId('safety-kill-switch').textContent).toBe('KILL SWITCH: SÍ')
+    expect(screen.getByTestId('safety-flatten-failure').textContent).toBe('FALLA FLATTEN: SÍ')
+    expect(screen.getByTestId('safety-daily-loss').textContent).toBe(
+      'PÉRDIDA DIARIA: $25,00 / $100,00',
+    )
+  })
+
+  it('shows a distinct unconfirmed-flat alert and flatten command', () => {
+    const unconfirmed = {
+      ...OFFLINE_SESSION,
+      session_id: 'off_unconfirmed_001',
+      strategy: 'off_unconfirmed_strategy',
+      status: 'unconfirmed_flat',
+      possible_open_position: false,
+      unconfirmed_flat: true,
+      flatten_command: '.venv-nautilus/Scripts/python.exe scripts/flatten_venue.py --flatten --confirm FLATTEN-BTCUSDT',
+    }
+    render(
+      <SessionSelector
+        sessions={[unconfirmed]}
+        selectedId={null}
+        onSelect={() => {}}
+        isLoading={false}
+      />
+    )
+    expect(screen.getByText('SIN CONFIRMAR PLANO')).toBeInTheDocument()
+    expect(screen.getByTestId('unconfirmed-flat').textContent).toBe(
+      'TERMINÓ SIN CONFIRMAR PLANO',
+    )
+    expect(screen.getByTestId('flatten-command').textContent).toContain(
+      'scripts/flatten_venue.py --flatten --confirm FLATTEN-BTCUSDT',
+    )
+  })
+
+  it('sorts dead-with-position sessions right after running', () => {
+    const deadSession = {
+      ...OFFLINE_SESSION,
+      session_id: 'dead_pos_001',
+      strategy: 'dead_pos_strategy',
+      status: 'dead_with_position',
+    }
+    render(
+      <SessionSelector
+        sessions={[OFFLINE_SESSION, deadSession, RUNNING_SESSION, HALTED_SESSION]}
+        selectedId={null}
+        onSelect={() => {}}
+        isLoading={false}
+      />
+    )
+    const rows = screen.getAllByRole('button')
+    expect(rows[0]).toHaveTextContent('momentum_long')
+    expect(rows[1]).toHaveTextContent('dead_pos_strategy')
+    expect(rows[2]).toHaveTextContent('absorption_fade')
+    expect(rows[3]).toHaveTextContent('squeeze_breakout')
+  })
+
+  it('shows missing safety data as SIN DATO, never as fine', () => {
+    render(
+      <SessionSelector
+        sessions={[RUNNING_SESSION]}
+        selectedId={null}
+        onSelect={() => {}}
+        isLoading={false}
+      />
+    )
+    expect(screen.getByTestId('safety-possible-open-position').textContent).toBe(
+      'POSICIÓN ABIERTA POSIBLE: SIN DATO',
+    )
+    expect(screen.getByTestId('safety-kill-switch').textContent).toBe('KILL SWITCH: SIN DATO')
+    expect(screen.getByTestId('safety-daily-loss').textContent).toBe('PÉRDIDA DIARIA: SIN DATO')
+    expect(screen.queryByTestId('flatten-command')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('dead-with-position')).not.toBeInTheDocument()
+  })
 })
 
 // ── NautilusLivePage multi-session tests ──────────────────────────────────────

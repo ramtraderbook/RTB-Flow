@@ -40,8 +40,16 @@ def requires_intrabar_native_brackets(loaded_or_strategies: Any) -> bool:
     return any(uses_intrabar_evaluation(s) for s in _strategies(loaded_or_strategies))
 
 
-def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
-    """Return a clear mainnet refusal for intrabar modes / FOK-IOC entries."""
+def mainnet_unsupported_reason(
+    loaded_or_strategies: Any, *, native_protection_enabled: bool = False,
+) -> str | None:
+    """Return a clear mainnet refusal for intrabar modes / FOK-IOC entries.
+
+    The mainnet lane installs their protection behind the closed-by-default
+    MAINNET_NATIVE_PROTECTION_ENABLED=true setting; false keeps every refusal.
+    """
+    if native_protection_enabled:
+        return None
     strategies = _strategies(loaded_or_strategies)
     intrabar = []
     for strategy in strategies:
@@ -70,7 +78,10 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             "supported on MAINNET (--real/--mainnet-exec): "
             + ", ".join(intrabar)
             + ". interval/on_change run in paper and testnet only; use "
-            "evaluation.mode=bar_close or omit evaluation."
+            "evaluation.mode=bar_close or omit evaluation. This refusal stays "
+            "unless MAINNET_NATIVE_PROTECTION_ENABLED=true (the supervised "
+            "testnet session has passed with these modes; the setting is one "
+            "more lock and opens none of the five gates)."
         )
     if tif:
         problems.append(
@@ -78,28 +89,26 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             "are not supported on MAINNET (--real/--mainnet-exec): "
             + ", ".join(tif)
             + ". limit_fok/limit_ioc run in paper and testnet only; use "
-            "execution.entry_order=market."
+            "execution.entry_order=market. This refusal stays unless "
+            "MAINNET_NATIVE_PROTECTION_ENABLED=true (the supervised testnet "
+            "session has passed with these modes; the setting is one more lock "
+            "and opens none of the five gates)."
         )
     if not problems:
         return None
     return " | ".join(problems)
 
 
-def testnet_exec_unsupported_reason(
-    loaded_or_strategies: Any, *, native_brackets: bool | None = None,
+def intrabar_native_brackets_reason(
+    loaded_or_strategies: Any, *, native_brackets: bool | None,
+    lane_label: str = "TESTNET (--testnet-exec)",
+    lift: str = (
+        "(enabled automatically for interval/on_change on paper/testnet)"
+    ),
 ) -> str | None:
-    """Return a clear refusal for REAL testnet order submission (--testnet-exec).
-
-    Supervised testnet sessions accept intrabar evaluation (interval/on_change)
-    and taker LIMIT FOK/IOC entries only with native brackets. The launcher
-    automatically enables native brackets for these modes in paper/testnet and
-    installs the data pump, the periodic mass status and the project's
-    execution client; callers that spawn it (supervisor) therefore leave
-    ``native_brackets`` as None. Passing ``native_brackets=False`` explicitly
-    refuses these modes so no path can run them on testnet without brackets.
-    Testnet market data with simulated execution (--testnet, API mode=testnet)
-    remains paper-like. Mainnet has its own refusal.
-    """
+    """One shared native-bracket requirement for intrabar evaluation/FOK-IOC."""
+    if native_brackets is not False:
+        return None
     strategies = _strategies(loaded_or_strategies)
     intrabar = []
     for strategy in strategies:
@@ -119,20 +128,37 @@ def testnet_exec_unsupported_reason(
             order = getattr(execution, "entry_order", None)
             name = getattr(strategy, "name", "?")
             tif.append(f"'{name}' (execution.entry_order={order or 'limit_tif'})")
-    problems = []
-    if native_brackets is False and (intrabar or tif):
-        targets = ", ".join(intrabar + tif)
-        problems.append(
-            "real order submission on TESTNET (--testnet-exec) for intrabar "
-            "evaluation or taker LIMIT FOK/IOC entries requires native bracket "
-            "exits: "
-            + targets
-            + ". Use native brackets (--native-brackets, enabled automatically "
-            "for interval/on_change on paper/testnet)."
-        )
-    if not problems:
+    if not (intrabar or tif):
         return None
-    return " | ".join(problems)
+    targets = ", ".join(intrabar + tif)
+    return (
+        f"real order submission on {lane_label} for intrabar evaluation or "
+        "taker LIMIT FOK/IOC entries requires native bracket exits: "
+        + targets
+        + f". Use native brackets (--native-brackets, {lift})."
+    )
+
+
+def testnet_exec_unsupported_reason(
+    loaded_or_strategies: Any, *, native_brackets: bool | None = None,
+) -> str | None:
+    """Return a clear refusal for REAL testnet order submission (--testnet-exec).
+
+    Supervised testnet sessions accept intrabar evaluation (interval/on_change)
+    and taker LIMIT FOK/IOC entries only with native brackets. The launcher
+    automatically enables native brackets for these modes in paper/testnet and
+    installs the data pump, the periodic mass status and the project's
+    execution client; callers that spawn it (supervisor) therefore leave
+    ``native_brackets`` as None. Passing ``native_brackets=False`` explicitly
+    refuses these modes so no path can run them on testnet without brackets.
+    Testnet market data with simulated execution (--testnet, API mode=testnet)
+    remains paper-like. Mainnet has its own refusal.
+    """
+    return intrabar_native_brackets_reason(
+        loaded_or_strategies, native_brackets=native_brackets,
+        lane_label="TESTNET (--testnet-exec)",
+        lift="enabled automatically for interval/on_change on paper/testnet",
+    )
 
 
 testnet_unsupported_reason = testnet_exec_unsupported_reason

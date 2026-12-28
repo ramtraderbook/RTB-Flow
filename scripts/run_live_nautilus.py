@@ -374,7 +374,10 @@ def _check_latency_receipt(
         return
 
     resolved_max_age_days = _resolve_latency_receipt_max_age_days(max_age_days, _log)
-    resolved_require_generated_at = _resolve_latency_receipt_require_generated_at(require_generated_at)
+    resolved_require_generated_at = (
+        True if "mainnet" in str(lane).lower()
+        else _resolve_latency_receipt_require_generated_at(require_generated_at)
+    )
     now_ts = time.time() if now is None else now
     max_age_s = resolved_max_age_days * 86400.0
     current_yaml_hash = strategy_yaml_sha256 or (
@@ -392,8 +395,12 @@ def _check_latency_receipt(
         f"(fail-closed) -- a strategy must clear a latency-stress sweep within "
         f"the last {resolved_max_age_days:g} days before it advances to {lane}.\n"
         f"Run:\n    {_cmd}\n"
-        f"Then re-run this {lane} session (or pass --allow-latency-unvalidated "
-        f"for a diagnostic-only session)."
+        f"Then re-run this {lane} session"
+        + (
+            "" if "mainnet" in lane else
+            " (or pass --allow-latency-unvalidated for a diagnostic-only session)"
+        )
+        + "."
     )
 
     root = Path(results_root)
@@ -471,8 +478,9 @@ def _check_latency_receipt(
                 if resolved_require_generated_at:
                     _log.warning(
                         "%s-lane latency-receipt gate: %s lacks a parseable "
-                        "meta.generated_at and LATENCY_RECEIPT_REQUIRE_GENERATED_AT "
-                        "is set -- treating as EXPIRED (fail-closed), ignoring.",
+                        "meta.generated_at (required on mainnet, or by "
+                        "LATENCY_RECEIPT_REQUIRE_GENERATED_AT) -- treating as "
+                        "EXPIRED (fail-closed), ignoring.",
                         lane.capitalize(), summary_path,
                     )
                     continue
@@ -853,7 +861,27 @@ NOTE: Must be run with .venv-nautilus Python:
     )
     parser.add_argument("--campaign-id", default=None, help="Optional campaign provenance identifier.")
     parser.add_argument("--candidate-id", default=None, help="Optional minted candidate identifier.")
+    parser.add_argument(
+        "--declare-daily-result",
+        type=float,
+        default=None,
+        metavar="USDT",
+        help=(
+            "Operator-declared realized result (USDT; negative = loss) for the "
+            "current UTC day when a persisted open position vanished while no "
+            "process was alive and its result is unknown. Recorded in the "
+            "daily-loss ledger as declared; it can only lower or keep the "
+            "remaining budget, never increase it."
+        ),
+    )
     args = parser.parse_args()
+    if args.declare_daily_result is not None:
+        if not math.isfinite(args.declare_daily_result):
+            parser.error("--declare-daily-result must be a finite number (USDT).")
+        if not (getattr(args, "testnet_exec", False) or getattr(args, "mainnet_exec", False)):
+            parser.error(
+                "--declare-daily-result requires --testnet-exec or --real/--mainnet-exec."
+            )
     if args.tape_feed and args.mainnet_exec:
         parser.error("--tape-feed is restricted to paper/testnet; not --real/--mainnet-exec.")
     if args.warm_state_dir is not None:
@@ -1186,15 +1214,24 @@ def _required_depth_actors_live(loaded_strategy: Any) -> tuple[str, ...]:
 
 
 def _reject_intrabar_depth_lane_live(loaded_strategy: Any, args: Any) -> None:
-    """Paper-only all-twelve depth gate, before network or node creation."""
+    """Paper-only depth gate, before network or node creation."""
     from backend_nautilus.live.live_scope import requires_intrabar_native_brackets
 
-    if not requires_intrabar_native_brackets(loaded_strategy):
-        return
     names = _required_depth_actors_live(loaded_strategy)
     if not names:
         return
     actors = ", ".join(names)
+    is_mainnet = bool(getattr(args, "mainnet_exec", False))
+    if is_mainnet and "LayeringActor" in names:
+        print(
+            f"ERROR: paper-only depth actors cannot run on testnet/mainnet: "
+            f"{actors}. Depth is refused on mainnet always, also with "
+            "--allow-screening-depth-live.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if not requires_intrabar_native_brackets(loaded_strategy):
+        return
     allow = bool(getattr(args, "allow_screening_depth_live", False))
     log = logging.getLogger("live.feed_coverage")
     if not allow:
@@ -1209,10 +1246,14 @@ def _reject_intrabar_depth_lane_live(loaded_strategy: Any, args: Any) -> None:
     non_paper = bool(
         getattr(args, "testnet", False)
         or getattr(args, "testnet_exec", False)
-        or getattr(args, "mainnet_exec", False)
+        or is_mainnet
     )
     if non_paper:
-        not_allowed = [name for name in names if name != "LayeringActor"]
+        not_allowed = (
+            list(names)
+            if is_mainnet
+            else [name for name in names if name != "LayeringActor"]
+        )
         if not_allowed:
             print(
                 f"ERROR: paper-only depth actors cannot run on testnet/mainnet: "
@@ -1545,6 +1586,7 @@ def _install_intrabar_data_pump(node: Any, log: Any) -> Any:
 def _reject_intrabar_evaluation_live(
     loaded_strategy: Any, *, mainnet: bool = False, testnet_exec: bool = False,
     native_brackets: bool | None = None,
+    mainnet_native_protection_enabled: bool = False,
 ) -> None:
     """Rechaza intrabar/FOK-IOC en MAINNET o testnet real sin native brackets (exit 2).
 
@@ -1554,9 +1596,24 @@ def _reject_intrabar_evaluation_live(
     spawn.
     """
     if mainnet:
-        from backend_nautilus.live.live_scope import mainnet_unsupported_reason
+        from backend_nautilus.live.live_scope import (
+            intrabar_native_brackets_reason,
+            mainnet_unsupported_reason,
+        )
 
-        reason = mainnet_unsupported_reason(loaded_strategy)
+        reason = mainnet_unsupported_reason(
+            loaded_strategy,
+            native_protection_enabled=mainnet_native_protection_enabled,
+        )
+        if reason:
+            print(f"ERROR: {reason}", file=sys.stderr)
+            sys.exit(2)
+        reason = intrabar_native_brackets_reason(
+            loaded_strategy,
+            native_brackets=native_brackets,
+            lane_label="MAINNET (--real/--mainnet-exec)",
+            lift="allowed on mainnet only with MAINNET_NATIVE_PROTECTION_ENABLED=true",
+        )
         if reason:
             print(f"ERROR: {reason}", file=sys.stderr)
             sys.exit(2)
@@ -1929,6 +1986,218 @@ def _build_paper_pass_through_gate(initial_capital: float, leverage: int) -> Any
     )
 
 
+_DAILY_LOSS_LEDGER_DIR = os.path.join(PROJECT_ROOT, "logs", "daily_loss_ledger")
+_LEGACY_DAILY_LOSS_LEDGER_DIR = _DAILY_LOSS_LEDGER_DIR
+_DAILY_LOSS_LEDGER_DIR_ENV = "RTB_DAILY_LOSS_LEDGER_DIR"
+_DAILY_LOSS_ACCOUNT = "BTCUSDT-PERP.BINANCE"
+
+
+def _daily_loss_ledger_dir() -> str:
+    """One ledger directory per machine (not per checkout); env overrides for tests."""
+    override = os.getenv(_DAILY_LOSS_LEDGER_DIR_ENV)
+    if override and override.strip():
+        return override.strip()
+    if os.name == "nt":
+        local = os.getenv("LOCALAPPDATA")
+        base = local.strip() if local and local.strip() else str(
+            Path.home() / "AppData" / "Local"
+        )
+        return os.path.join(base, "RTB-Flow", "daily_loss_ledger")
+    return os.path.join(
+        str(Path.home()), ".local", "share", "RTB-Flow", "daily_loss_ledger",
+    )
+
+
+_MAINNET_NATIVE_PROTECTION_ENABLED_ENV = "MAINNET_NATIVE_PROTECTION_ENABLED"
+
+
+def _mainnet_native_protection_enabled() -> bool:
+    """Fail-closed read of MAINNET_NATIVE_PROTECTION_ENABLED: only "true" enables."""
+    raw = os.getenv(_MAINNET_NATIVE_PROTECTION_ENABLED_ENV)
+    return isinstance(raw, str) and raw.strip().lower() == "true"
+
+
+def _legacy_ledger_state_for_day(
+    path: Any, day: str, *, lane: str, account: str,
+) -> list[str]:
+    """Refusal reasons in an old checkout ledger, using the active strict loader."""
+    from backend_nautilus.live.daily_loss_ledger import (
+        DailyLossLedgerError,
+        load_ledger_data,
+    )
+
+    try:
+        data = load_ledger_data(path, lane=lane, account=account)
+    except DailyLossLedgerError as exc:
+        return [f"unreadable old ledger ({exc})"]
+    issues: list[str] = []
+    for key, value in (
+        ("realized_pnl_usdt", data["days"].get(day, 0.0)),
+        ("declared_pnl_usdt", data["declared"].get(day, 0.0)),
+    ):
+        if abs(float(value)) > 1e-12:
+            issues.append(f"{key} on {day}")
+            break
+    if day in data["tripped_days"]:
+        issues.append(f"kill switch tripped on {day}")
+    if data["session_open"] is True:
+        issues.append("session_open is true")
+    unresolved = data["unresolved_result_day"]
+    if unresolved is not None:
+        issues.append(f"unresolved result on {unresolved}")
+    return issues
+
+
+def _open_daily_loss_ledger(
+    lane: str,
+    account: str,
+    log: Any,
+    *,
+    declared_result_usdt: Optional[float] = None,
+) -> Any:
+    """Open and lock the per-lane/account UTC-day daily-loss ledger (S4).
+
+    Unreadable/low-integrity, from-the-future, or already-locked ledger files
+    refuse to arm with exit 2 (clear diagnostic). A ledger whose kill switch
+    tripped for the CURRENT UTC day also refuses to arm (a real breach stays
+    closed for that UTC day); the next UTC day arms normally without editing
+    files. A same-day unknown result of a vanished position refuses unless the
+    operator passed --declare-daily-result. Never logs credentials.
+    """
+    from backend_nautilus.live.daily_loss_ledger import (
+        DailyLossLedger,
+        DailyLossLedgerError,
+        default_ledger_path,
+    )
+
+    ledger_dir = _daily_loss_ledger_dir()
+    path = default_ledger_path(ledger_dir, lane, account)
+    old_path = default_ledger_path(_LEGACY_DAILY_LOSS_LEDGER_DIR, lane, account)
+    if (
+        os.path.exists(old_path)
+        and os.path.realpath(str(old_path)) != os.path.realpath(str(path))
+    ):
+        warning = (
+            f"AVISO: hay un ledger diario anterior en {old_path}; no se movió; "
+            f"el ledger activo está en {ledger_dir}."
+        )
+        log.warning(warning)
+        print(warning, file=sys.stderr)
+    try:
+        os.makedirs(ledger_dir, exist_ok=True)
+    except OSError as exc:
+        message = (
+            f"ERROR: {lane} daily-loss ledger refused (ledger directory could not "
+            f"be created: {ledger_dir} ({exc})). Refusing to arm."
+        )
+        log.error(message)
+        print(message, file=sys.stderr)
+        sys.exit(2)
+        raise AssertionError("unreachable")  # pragma: no cover — guards mocked sys.exit
+    try:
+        ledger = DailyLossLedger(path, lane=lane, account=account)
+    except DailyLossLedgerError as exc:
+        message = (
+            f"ERROR: {lane} daily-loss ledger refused ({exc}). "
+            "Refusing to arm; repair or unlock the ledger file or close the other live session."
+        )
+        log.error(message)
+        print(message, file=sys.stderr)
+        sys.exit(2)
+        raise AssertionError("unreachable")  # pragma: no cover — guards mocked sys.exit
+
+    today = ledger.utc_day_for_ts(None)
+    if (
+        os.path.exists(old_path)
+        and os.path.realpath(str(old_path)) != os.path.realpath(str(path))
+    ):
+        old_state = _legacy_ledger_state_for_day(
+            old_path, today, lane=lane, account=account,
+        )
+        if old_state:
+            ledger.close()
+            message = (
+                f"ERROR: {lane} daily-loss ledger refused: the old checkout "
+                f"ledger at {old_path} still has state for UTC day {today} "
+                f"({'; '.join(old_state)}). Carry that state over to "
+                f"{ledger_dir} or remove the old file before arming."
+            )
+            log.error(message)
+            print(message, file=sys.stderr)
+            sys.exit(2)
+            raise AssertionError("unreachable")  # pragma: no cover
+    refusal: Optional[str] = None
+    if ledger.tripped_on(today):
+        refusal = (
+            f"kill switch was tripped on UTC day {today}; a breach stays closed "
+            "for that UTC day (arm again on the next UTC day)"
+        )
+    elif ledger.unresolved_result_day == today and declared_result_usdt is None:
+        unresolved_day = ledger.unresolved_result_day
+        refusal = (
+            f"a realized result may be missing for UTC day {unresolved_day} (persisted open "
+            "position gone, or the previous armed session did not end in order); "
+            "refuse to arm unless the operator passes "
+            "--declare-daily-result <USDT> (0 is valid when nothing is missing)"
+        )
+    if refusal is not None:
+        ledger.close()
+        message = (
+            f"ERROR: {lane} daily-loss ledger refused ({refusal}). Refusing to arm."
+        )
+        log.error(message)
+        print(message, file=sys.stderr)
+        sys.exit(2)
+        raise AssertionError("unreachable")  # pragma: no cover
+    return ledger
+
+
+def _apply_declared_daily_result(
+    ledger: Any, raw: Any, log: Any,
+) -> float:
+    """Record an operator-declared realized result in the ledger (fail-closed)."""
+    try:
+        if isinstance(raw, bool):
+            raise ValueError("bool is not a result")
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("result must be finite")
+    except (TypeError, ValueError):
+        message = "ERROR: --declare-daily-result must be a finite number (USDT)."
+        log.error(message)
+        print(message, file=sys.stderr)
+        sys.exit(2)
+        raise AssertionError("unreachable")  # pragma: no cover
+    try:
+        effective = ledger.declare_result(value)
+        if effective == 0.0 and value < 0.0:
+            log.warning(
+                "--declare-daily-result=%s was not booked: there is no "
+                "unresolved-result mark or vanished position for this incident.",
+                value,
+            )
+    except Exception as exc:
+        message = (
+            f"ERROR: could not record --declare-daily-result in the daily-loss "
+            f"ledger ({exc}); refusing to arm."
+        )
+        log.error(message)
+        print(message, file=sys.stderr)
+        sys.exit(2)
+        raise AssertionError("unreachable")  # pragma: no cover
+    if value > 0:
+        log.warning(
+            "--declare-daily-result=%s is positive; a declared result can only "
+            "lower or keep the remaining budget (recorded effective=%.4f).",
+            value, effective,
+        )
+    log.warning(
+        "Operator-declared daily result recorded in the ledger: raw=%.4f effective=%.4f USDT.",
+        value, effective,
+    )
+    return float(effective)
+
+
 def _check_mainnet_testnet_key_collision(
     mainnet_key: Optional[str], mainnet_secret: Optional[str]
 ) -> None:
@@ -2065,6 +2334,16 @@ def _resolve_shutdown_close_wait_s() -> float:
         return SHUTDOWN_CLOSE_WAIT_S
 
 
+def _shutdown_result_incomplete_reason(
+    strategy: Any, shutdown_incomplete_reason: Optional[str],
+) -> Optional[str]:
+    """Any incomplete result of the session (booking or earlier ledger check)."""
+    if shutdown_incomplete_reason:
+        return shutdown_incomplete_reason
+    reason = getattr(strategy, "_native_result_incomplete_reason", None)
+    return str(reason) if reason else None
+
+
 def _wait_for_shutdown_close_booking(
     strategy: Any, log: Any = None, *, wait_s: Optional[float] = None,
 ) -> Optional[str]:
@@ -2199,6 +2478,94 @@ def _serialize_open_position(pos: Any) -> dict:
     if size_usdt is not None:
         payload["size_usdt"] = _finite_float_or_default(size_usdt, 0.0)
     return payload
+
+
+def _snapshot_order_id_text(value: Any) -> Optional[str]:
+    """Serialize a Nautilus order id value to plain text (or None)."""
+    if value is None:
+        return None
+    raw = getattr(value, "value", value)
+    if callable(raw):
+        raw = value
+    text = str(raw)
+    for prefix in ("ClientOrderId('", "VenueOrderId('"):
+        if text.startswith(prefix) and text.endswith("')"):
+            text = text[len(prefix):-2]
+            break
+    text = text.strip()
+    return text or None
+
+
+def _snapshot_order_enum_text(value: Any, *, int_map: dict) -> Optional[str]:
+    if value is None:
+        return None
+    name = getattr(value, "name", None)
+    if isinstance(name, str) and name:
+        return name.upper()
+    raw = getattr(value, "value", value)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return int_map.get(raw)
+    text = str(raw).strip().upper()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    if text.startswith("ORDERTYPE.") or text.startswith("ORDERSIDE."):
+        text = text.rsplit(".", 1)[-1]
+    return text or None
+
+
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _serialize_open_order_for_snapshot(order: Any) -> dict:
+    """Publish one working order in the optional snapshot `open_orders` shape."""
+    quantity = _finite_float_or_none(getattr(order, "quantity", 0.0))
+    return {
+        "client_order_id": _snapshot_order_id_text(
+            getattr(order, "client_order_id", None)
+        ),
+        "venue_order_id": _snapshot_order_id_text(
+            getattr(order, "venue_order_id", None)
+        ),
+        "type": _snapshot_order_enum_text(
+            getattr(order, "order_type", None),
+            int_map={},
+        ) or "",
+        "side": _snapshot_order_enum_text(
+            getattr(order, "side", None),
+            int_map={1: "BUY", 2: "SELL"},
+        ),
+        "quantity": quantity if quantity is not None else 0.0,
+        "reduce_only": bool(getattr(order, "is_reduce_only", False)),
+        "price": _finite_float_or_none(getattr(order, "price", None)),
+        "trigger_price": _finite_float_or_none(getattr(order, "trigger_price", None)),
+    }
+
+
+def _bounded_open_orders_for_snapshot(orders: Any, limit: int) -> list[dict]:
+    """Sort deterministically, serialize at most `limit` orders (cheap)."""
+    if not orders:
+        return []
+    items = list(orders)
+    items.sort(
+        key=lambda order: (
+            _snapshot_order_id_text(getattr(order, "client_order_id", None)) or "",
+            _snapshot_order_id_text(getattr(order, "venue_order_id", None)) or "",
+        )
+    )
+    bounded: list[dict] = []
+    cap = max(int(limit), 0)
+    for order in items[:cap]:
+        try:
+            bounded.append(_serialize_open_order_for_snapshot(order))
+        except Exception:
+            continue
+    return bounded
+
 
 def _resolve_session_paths(args: argparse.Namespace) -> tuple[str, str, str, str]:
     """Resolve per-session IO file paths from CLI args.
@@ -2412,11 +2779,14 @@ def _read_crash_recovery_state_mainnet(
     # re-defaulted to False, by the state_file fall-through returns below
     # (round-2 forensic fix, F2).
     kill_switch_tripped = False
+    kill_switch_tripped_day = None
+    refused_day = None
 
     if not snapshot_exists and not state_exists:
         return {
             "capital": default_capital, "position": None, "strategy": "",
             "recovery_status": "clean", "kill_switch_tripped": False,
+            "kill_switch_tripped_day": None, "refused_day": None,
         }
 
     if snapshot_exists:
@@ -2432,6 +2802,7 @@ def _read_crash_recovery_state_mainnet(
             return {
                 "capital": default_capital, "position": None, "strategy": "",
                 "recovery_status": "ambiguous", "kill_switch_tripped": False,
+                "kill_switch_tripped_day": None, "refused_day": None,
             }
 
         if not isinstance(snap, dict):
@@ -2443,6 +2814,7 @@ def _read_crash_recovery_state_mainnet(
             return {
                 "capital": default_capital, "position": None, "strategy": "",
                 "recovery_status": "ambiguous", "kill_switch_tripped": False,
+                "kill_switch_tripped_day": None, "refused_day": None,
             }
 
         status = snap.get("status")
@@ -2457,6 +2829,8 @@ def _read_crash_recovery_state_mainnet(
                 "restart will refuse to arm again).",
                 snapshot_file,
             )
+            raw_refused_day = snap.get("refused_day")
+            refused_day = raw_refused_day if isinstance(raw_refused_day, str) else None
             return {
                 "capital": capital,
                 "position": position,
@@ -2464,12 +2838,21 @@ def _read_crash_recovery_state_mainnet(
                 "strategy": snap.get("strategy", ""),
                 "recovery_status": "refused",
                 "kill_switch_tripped": False,
+                "kill_switch_tripped_day": snap.get("kill_switch_tripped_day"),
+                "refused_day": refused_day,
             }
 
         gate_status = snap.get("gate_status")
         kill_switch_tripped = bool(
             gate_status.get("kill_switch_tripped", False)
         ) if isinstance(gate_status, dict) else False
+        raw_tripped_day = (
+            gate_status.get("kill_switch_tripped_day")
+            if isinstance(gate_status, dict) else None
+        )
+        kill_switch_tripped_day = (
+            raw_tripped_day if isinstance(raw_tripped_day, str) else None
+        )
 
         position = snap.get("position", None)
         # No ordered end: the last snapshot may predate a fill (T37), so its
@@ -2499,6 +2882,8 @@ def _read_crash_recovery_state_mainnet(
                     "strategy": snap.get("strategy", ""),
                     "recovery_status": "ambiguous",
                     "kill_switch_tripped": kill_switch_tripped,
+                    "kill_switch_tripped_day": kill_switch_tripped_day,
+                    "refused_day": None,
                 }
             _foreign = snap.get("foreign_position")
             return {
@@ -2507,6 +2892,8 @@ def _read_crash_recovery_state_mainnet(
                 "strategy": snap.get("strategy", ""),
                 "recovery_status": "loaded",
                 "kill_switch_tripped": kill_switch_tripped,
+                "kill_switch_tripped_day": kill_switch_tripped_day,
+                "refused_day": None,
                 **({"unordered_end": True} if unordered_end else {}),
                 **({"foreign_position": _foreign} if isinstance(_foreign, dict) and _foreign else {}),
             }
@@ -2531,6 +2918,7 @@ def _read_crash_recovery_state_mainnet(
             return {
                 "capital": default_capital, "position": None, "strategy": "",
                 "recovery_status": "ambiguous", "kill_switch_tripped": False,
+                "kill_switch_tripped_day": None, "refused_day": None,
             }
         if not isinstance(state, dict):
             log.warning(
@@ -2541,6 +2929,7 @@ def _read_crash_recovery_state_mainnet(
             return {
                 "capital": default_capital, "position": None, "strategy": "",
                 "recovery_status": "ambiguous", "kill_switch_tripped": False,
+                "kill_switch_tripped_day": None, "refused_day": None,
             }
         capital = _finite_float_or_default(state.get("capital", default_capital), default_capital)
         _foreign = state.get("foreign_position")
@@ -2555,6 +2944,8 @@ def _read_crash_recovery_state_mainnet(
             # — a graceful /stop after a trip must not lose the trip when
             # the reader falls through to the state file.
             "kill_switch_tripped": kill_switch_tripped,
+            "kill_switch_tripped_day": kill_switch_tripped_day,
+            "refused_day": None,
         }
 
     # snapshot existed (offline, no position) but no state_file exists — a
@@ -2568,6 +2959,8 @@ def _read_crash_recovery_state_mainnet(
         "recovery_status": "loaded",
         # Same propagation as above (round-2 forensic fix, F2).
         "kill_switch_tripped": kill_switch_tripped,
+        "kill_switch_tripped_day": kill_switch_tripped_day,
+        "refused_day": None,
     }
 
 
@@ -3145,103 +3538,242 @@ def _resolve_session_start_equity(
     return initial_capital
 
 
+def _today_utc_day() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _resolve_vanished_position_result(
+    lane: str,
+    exc_cls: type,
+    strategy: Any,
+    persisted_state: dict,
+    declared_result_usdt: Optional[float],
+    ledger: Optional[Any],
+    today: str,
+    persisted_position: Any,
+) -> dict:
+    """Refuse a vessel-gone unknown result for today unless it was declared.
+
+    Returns extra outcome fields when the operator declared the result or the
+    refusal was from a prior UTC day (so the next day works without editing
+    files).
+    """
+    log = logging.getLogger(__name__)
+    if declared_result_usdt is not None:
+        try:
+            if isinstance(declared_result_usdt, bool):
+                raise ValueError("bool is not a result")
+            value = float(declared_result_usdt)
+            if not math.isfinite(value):
+                raise ValueError("result must be finite")
+        except (TypeError, ValueError) as exc:
+            raise exc_cls(
+                f"{lane} invalid declared daily result: {declared_result_usdt!r} "
+                "(must be a finite number of USDT)"
+            ) from exc
+        if ledger is not None:
+            incident_key = "vanished:" + today + ":" + json.dumps(
+                persisted_position, sort_keys=True, default=str,
+            )
+            try:
+                effective = ledger.declare_result(
+                    value, vanished_position=True, incident_key=incident_key,
+                )
+            except Exception as exc:
+                raise exc_cls(
+                    f"{lane} could not record the declared daily result in the "
+                    f"daily-loss ledger: {exc}"
+                ) from exc
+            if (
+                effective == 0.0
+                and getattr(ledger, "unresolved_result_day", None) is not None
+            ):
+                log.warning(
+                    "%s: persisted open position %s was already declared for "
+                    "this incident; the declaration was not booked again. The "
+                    "unresolved-result mark for %s is kept because it may stand "
+                    "for another real loss; declare that loss separately with "
+                    "--declare-daily-result on the next start.",
+                    lane, persisted_position, ledger.unresolved_result_day,
+                )
+                return {"declared_result_usdt": value}
+        log.warning(
+            "%s: persisted open position %s is gone (portfolio read FLAT); "
+            "operator declared the realized result=%s USDT — arming with the "
+            "declared result in the daily-loss ledger.",
+            lane, persisted_position, value,
+        )
+        return {"declared_result_usdt": value}
+
+    unresolved_day = None
+    if ledger is not None:
+        try:
+            unresolved_day = ledger.unresolved_result_day
+        except Exception:
+            unresolved_day = None
+    if isinstance(unresolved_day, str) and unresolved_day < today:
+        log.warning(
+            "%s: persisted open position %s is gone and its realized result was "
+            "unknown for a prior UTC day (%s); the refusal was day-scoped — "
+            "arming fresh for %s.",
+            lane, persisted_position, unresolved_day, today,
+        )
+        return {}
+    refused_day = persisted_state.get("refused_day")
+    if ledger is None and isinstance(refused_day, str) and refused_day < today:
+        log.warning(
+            "%s: persisted open position %s is gone; a prior UTC day (%s) "
+            "refused the unknown result — arming fresh for %s.",
+            lane, persisted_position, refused_day, today,
+        )
+        return {}
+    if ledger is not None:
+        try:
+            ledger.mark_unresolved_result(today)
+        except Exception as exc:
+            raise exc_cls(
+                f"{lane} unknown realized result: persisted open position is gone "
+                f"and marking the refused UTC day failed ({exc})"
+            ) from exc
+    raise exc_cls(
+        f"{lane} unknown realized result: persisted open position {persisted_position} "
+        f"is gone (portfolio read FLAT) and its realized result is unknown. "
+        f"Refusing to arm for UTC day {today} unless the operator passes "
+        "--declare-daily-result <USDT> with the result."
+    )
+
+
+def _apply_declaration_during_reconcile(
+    strategy: Any,
+    ledger: Optional[Any],
+    declared_result_usdt: Optional[float],
+    outcome_extra: dict,
+) -> bool:
+    """Apply a non-vanished declaration after reconciliation accepted it."""
+    if declared_result_usdt is None:
+        return False
+    if "declared_result_usdt" in outcome_extra:
+        return True
+    if ledger is None:
+        return False
+    had_mark = getattr(ledger, "unresolved_result_day", None) is not None
+    try:
+        if isinstance(declared_result_usdt, bool):
+            raise ValueError("bool is not a result")
+        value = float(declared_result_usdt)
+        if not math.isfinite(value):
+            raise ValueError("result must be finite")
+        ledger.declare_result(value)
+        if had_mark:
+            outcome_extra["declared_result_usdt"] = value
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _clear_prior_incomplete_after_declaration(
+    strategy: Any, declaration_given: bool, prior_incomplete: Any,
+) -> None:
+    if not declaration_given or not prior_incomplete:
+        return
+    try:
+        if getattr(strategy, "_native_result_incomplete_reason", None):
+            strategy._native_result_incomplete_reason = None
+    except Exception:
+        pass
+
+
 def _reconcile_real_state(
     strategy: Any,
     persisted_state: dict,
     portfolio_position: Optional[dict] = None,
+    *,
+    declared_result_usdt: Optional[float] = None,
+    daily_loss_ledger: Optional[Any] = None,
+    today: Optional[str] = None,
 ) -> dict:
-    """Reconcile persisted state against a REAL exchange portfolio read (WU3,
-    paso8-real-execution-cockpit — mainnet lane only).
+    """Reconcile persisted state for the mainnet lane (fail-closed).
 
-    FAIL-CLOSED POLICY (JD round-1 fix F1): `portfolio_position` is read by
-    `_read_real_portfolio_position` BEFORE `node.run()`, at which point
-    Nautilus has not yet run venue reconciliation — that read is NOT a
-    trustworthy signal of the true exchange state (see that function's
-    docstring). Silently trusting it to decide "resume" vs "flatten" could
-    either abandon a genuinely open real position (flat-restart) or adopt a
-    stale/incorrect one (resume) — both are unacceptable for real capital.
-    Therefore, unlike the paper-Sandbox sibling `_reconcile_paper_state`, this
-    function NEVER auto-resumes and NEVER auto-flattens a real position it
-    cannot verify — it REFUSES TO ARM (raises
-    `RealReconciliationRefusedError`) whenever the startup state is anything
-    other than a genuinely clean fresh start:
-
-      - Case 1 (no persisted position, portfolio read reports flat): fresh
-        start — the only case considered safe to proceed automatically.
-      - Case 2/3 (a persisted position exists, regardless of what the
-        unreliable pre-run portfolio read reports): mid-trade mainnet
-        restart — REFUSE TO ARM. Real mid-trade resume is a documented
-        Step-5 follow-up (post-run venue reconciliation, not available yet).
-        The operator must flatten/verify the position manually or start a
-        fresh session before this node may arm.
-      - Case 4 (no persisted position, but the pre-run portfolio read
-        reports OPEN): anomaly — this should never happen given the read's
-        documented pre-run limitation, but is never silently adopted as
-        authoritative either. REFUSE TO ARM.
-
-    `portfolio_position` shape: None (flat) or
-    {"side": "LONG"|"SHORT", "qty": float, "avg_price": float}.
-
-    Never used by the paper or testnet-exec paths (module-level guard: only
-    the mainnet `elif` branch in `main()` calls this function).
-
-    LEADING GUARDS (F1 item 2 / F4 item 1, forensic audit): before the
-    Case 1/2/3/4 logic below, `persisted_state` may carry two mainnet-only
-    signals produced by `_read_crash_recovery_state_mainnet` —
-
-      - `recovery_status` in `{"refused", "ambiguous"}` — a prior sticky
-        refusal, or a state that could not be positively verified as a
-        genuinely clean fresh start (corrupt/unreadable file). Both REFUSE
-        TO ARM unconditionally, before even looking at `position`.
-        `recovery_status` in `{"clean", "loaded"}` (or absent, e.g. when a
-        caller/test supplies a plain dict without this key) proceeds into
-        the existing logic below exactly as before.
-      - `kill_switch_tripped is True` — the kill switch tripped in a PRIOR
-        run of this SAME session (persisted via `gate_status` in the
-        snapshot). A restart must never silently re-seed a fresh
-        daily-loss budget — REFUSE TO ARM; an explicit operator reset or a
-        fresh session is required (contained fix — full per-UTC-day
-        accounting against real venue equity remains a deferred follow-up,
-        same category as the ledger-baseline limitation documented in
-        CLAUDE.md "Nota honesta").
+    Day-scoped guards:
+      - `recovery_status` "ambiguous" always refuses; "refused" refuses unless
+        its persisted `refused_day` is a PRIOR UTC day.
+      - `kill_switch_tripped` refuses while its `kill_switch_tripped_day` is
+        missing/today/future; a trip from a PRIOR UTC day arms fresh (operator
+        can work the next day without editing files).
+      - A persisted open position with a FLAT portfolio read means its result
+        realized while no process was alive and is unknown: refuse for that UTC
+        day unless the operator passed `declared_result_usdt` (recorded in the
+        ledger as declared). A prior UTC day's refusal expires at midnight.
     """
     log = logging.getLogger(__name__)
+    ledger = daily_loss_ledger
+    if today:
+        today_day = today
+    elif ledger is not None:
+        try:
+            today_day = str(ledger.utc_day_for_ts(None))
+        except Exception:
+            today_day = _today_utc_day()
+    else:
+        today_day = _today_utc_day()
 
     recovery_status = (
         "ambiguous" if persisted_state.get("unordered_end")
         else persisted_state.get("recovery_status")
     )
     if recovery_status in ("refused", "ambiguous"):
-        log.warning(
-            "real reconciliation: REFUSING TO ARM — recovery_status=%s "
-            "(sticky prior refusal or unverifiable recovery state); an "
-            "operator must verify the real venue state and clear the "
-            "diagnostic snapshot / start a fresh session before this node "
-            "may arm.",
-            recovery_status,
-        )
-        raise RealReconciliationRefusedError(
-            f"mainnet recovery_status={recovery_status!r}: cannot positively "
-            "confirm a clean slate (sticky prior refusal or "
-            "corrupt/unreadable crash-recovery state) — refusing to arm."
-        )
+        refused_day = persisted_state.get("refused_day")
+        if (
+            recovery_status == "refused"
+            and isinstance(refused_day, str)
+            and refused_day < today_day
+        ):
+            log.info(
+                "real reconciliation: prior refused diagnostic from UTC day %s "
+                "is day-scoped; arming for %s.", refused_day, today_day,
+            )
+        else:
+            log.warning(
+                "real reconciliation: REFUSING TO ARM — recovery_status=%s "
+                "(sticky prior refusal or unverifiable recovery state); an "
+                "operator must verify the real venue state and clear the "
+                "diagnostic snapshot / start a fresh session before this node "
+                "may arm.",
+                recovery_status,
+            )
+            raise RealReconciliationRefusedError(
+                f"mainnet recovery_status={recovery_status!r}: cannot positively "
+                "confirm a clean slate (sticky prior refusal or "
+                "corrupt/unreadable crash-recovery state) — refusing to arm."
+            )
 
     if persisted_state.get("kill_switch_tripped"):
-        log.warning(
-            "real reconciliation: REFUSING TO ARM — kill switch was tripped "
-            "in a prior run of this session; a restart must not silently "
-            "re-seed the daily-loss budget. A fresh session or explicit "
-            "operator reset is required."
-        )
-        raise RealReconciliationRefusedError(
-            "mainnet kill-switch sticky: kill switch tripped in a prior "
-            "session run; a fresh session or explicit operator reset is "
-            "required — refusing to arm."
-        )
+        trip_day = persisted_state.get("kill_switch_tripped_day")
+        if isinstance(trip_day, str) and trip_day < today_day:
+            log.info(
+                "real reconciliation: kill switch was tripped on UTC day %s "
+                "(prior day); day-scoped — arming for %s.", trip_day, today_day,
+            )
+        else:
+            log.warning(
+                "real reconciliation: REFUSING TO ARM — kill switch was tripped "
+                "in a prior run of this session; a restart must not silently "
+                "re-seed the daily-loss budget. This refusal is day-scoped: "
+                "wait for the next UTC day (a fresh session on the same UTC "
+                "day is still refused by the daily-loss ledger)."
+            )
+            raise RealReconciliationRefusedError(
+                "mainnet kill-switch sticky: kill switch tripped in a prior "
+                "session run; wait for the next UTC day (a fresh session on "
+                "the same UTC day is still refused by the daily-loss ledger) "
+                "— refusing to arm."
+            )
 
     persisted_position = persisted_state.get("position")
     persisted_capital = persisted_state.get("capital")
     portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
+    outcome_extra: dict = {}
     prior_incomplete = _prior_session_incomplete_reason(persisted_state)
     if prior_incomplete:
         log.warning(
@@ -3252,7 +3784,6 @@ def _reconcile_real_state(
         )
 
     if persisted_position is None and portfolio_position is None:
-        # Case 1: genuinely fresh start — no-op, safe to arm.
         log.info("real reconciliation: fresh start — no prior state")
         strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
         if prior_incomplete:
@@ -3262,27 +3793,28 @@ def _reconcile_real_state(
                 pass
         outcome_name = "fresh_start"
     elif persisted_position is not None:
-        # Cases 2/3 collapsed: ANY persisted open position on a mainnet
-        # restart means a mid-trade restart whose true venue state cannot be
-        # verified pre-run. Refuse rather than silently flat-restart
-        # (abandons a live position) or resume from an unverifiable read.
-        log.warning(
-            "real reconciliation: REFUSING TO ARM — persisted open position=%s "
-            "found on mainnet restart (prior unconfirmed close: %s); the real "
-            "venue position cannot be safely reconciled before node.run() "
-            "(pre-run portfolio read=%s). Flatten/verify the position manually "
-            "or start a fresh session.",
-            persisted_position, prior_incomplete, portfolio_state,
+        if portfolio_position is not None:
+            log.warning(
+                "real reconciliation: REFUSING TO ARM — persisted open position=%s "
+                "found on mainnet restart; the real venue position cannot be "
+                "safely reconciled before node.run() (pre-run portfolio read=%s). "
+                "Flatten/verify the position manually or start a fresh session.",
+                persisted_position, portfolio_state,
+            )
+            raise RealReconciliationRefusedError(
+                "mainnet mid-trade restart: real venue position cannot be safely "
+                "reconciled before node.run(); refusing to arm — flatten/verify "
+                "the position manually or start a fresh session."
+            )
+        outcome_extra = _resolve_vanished_position_result(
+            "mainnet", RealReconciliationRefusedError, strategy, persisted_state,
+            declared_result_usdt, ledger, today_day, persisted_position,
         )
-        raise RealReconciliationRefusedError(
-            "mainnet mid-trade restart: real venue position cannot be safely "
-            "reconciled before node.run(); refusing to arm — flatten/verify "
-            "the position manually or start a fresh session."
-        )
+        strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
+        if prior_incomplete:
+            strategy._native_result_incomplete_reason = prior_incomplete
+        outcome_name = "fresh_start"
     else:
-        # Case 4: no persisted state, but the pre-run portfolio read reports
-        # an open position — an anomaly given that read's documented
-        # pre-run limitation. Never silently adopt it as authoritative.
         log.warning(
             "real reconciliation: REFUSING TO ARM — ANOMALY: no persisted "
             "state, but the pre-run portfolio read reports OPEN position=%s.",
@@ -3294,18 +3826,20 @@ def _reconcile_real_state(
             "operator verifies the real venue state."
         )
 
+    _declaration_done = _apply_declaration_during_reconcile(
+        strategy, ledger, declared_result_usdt, outcome_extra,
+    )
+    _clear_prior_incomplete_after_declaration(
+        strategy, _declaration_done or declared_result_usdt is not None,
+        prior_incomplete,
+    )
     outcome = {
         "outcome": outcome_name,
         "persisted_position": persisted_position,
         "portfolio": portfolio_state,
+        **outcome_extra,
     }
 
-    # A+C invariant backstop (mirrors _reconcile_paper_state's RuntimeError
-    # guard): only "fresh_start" ever reaches this point — both refuse-to-arm
-    # branches above raise before falling through — so the strategy MUST be
-    # flat. Enforced with an explicit RuntimeError (not `assert`) for the same
-    # reason as the paper sibling: this is a fidelity-critical unattended node
-    # that may run under `python -O`, which silently strips bare asserts.
     violations: list[str] = []
     if strategy._pending_native_exit is not None:
         violations.append("_pending_native_exit is not None")
@@ -3335,6 +3869,8 @@ def _handle_mainnet_reconciliation(
     instrument_id: Any,
     args: argparse.Namespace,
     snapshot_file: str,
+    *,
+    daily_loss_ledger: Optional[Any] = None,
 ) -> dict:
     """Run mainnet reconciliation; on refusal, persist a best-effort
     diagnostic snapshot and hard-exit(2) — BEFORE `node.run()` is ever called.
@@ -3355,6 +3891,8 @@ def _handle_mainnet_reconciliation(
     try:
         return _reconcile_real_state(
             strategy_inst, paper_state, portfolio_position=portfolio_position,
+            declared_result_usdt=getattr(args, "declare_daily_result", None),
+            daily_loss_ledger=daily_loss_ledger,
         )
     except RealReconciliationRefusedError as exc:
         log.critical(
@@ -3381,6 +3919,8 @@ def _handle_mainnet_reconciliation(
                 "position": paper_state.get("position"),
                 "persisted_position": paper_state.get("position"),
                 "portfolio": "OPEN" if portfolio_position is not None else "FLAT",
+                "refused_day": _today_utc_day(),
+                "kill_switch_tripped_day": paper_state.get("kill_switch_tripped_day"),
                 "heartbeat_ts": int(time.time() * 1000),
                 "pid": os.getpid(),
                 "session_id": getattr(args, "session_id", None),
@@ -3418,72 +3958,86 @@ def _reconcile_testnet_state(
     strategy: Any,
     persisted_state: dict,
     portfolio_position: Optional[dict] = None,
+    *,
+    declared_result_usdt: Optional[float] = None,
+    daily_loss_ledger: Optional[Any] = None,
+    today: Optional[str] = None,
 ) -> dict:
-    """Reconcile persisted state for the --testnet-exec lane (G1/G2 defensive
-    fix). Mirrors `_reconcile_real_state`'s fail-closed policy, scoped to
-    testnet:
+    """Reconcile persisted state for the --testnet-exec lane (fail-closed).
 
-      - Leading guards (G2): `recovery_status in {"refused", "ambiguous"}` or
-        `kill_switch_tripped is True` REFUSE TO ARM unconditionally, before
-        even looking at `position` — a kill-switch trip in a PRIOR run of
-        this session must never be silently forgotten on restart (a fresh
-        daily-loss budget must not be silently re-seeded), and a prior
-        un-acknowledged refusal (or an unreadable/corrupt crash-recovery
-        file) must stay refused across restarts.
-      - Case 1 (no persisted position, portfolio read reports flat): fresh
-        start — the only case considered safe to proceed automatically.
-      - Case 2/3 (G1 — any persisted open position, regardless of what the
-        pre-run portfolio read reports): REFUSE TO ARM rather than silently
-        flat-restart (abandons a possibly-still-open real testnet position)
-        or resume from an unverifiable pre-run read (same documented
-        limitation as `_read_real_portfolio_position` — see that function's
-        docstring; it is best-effort here for observability only, it never
-        decides the outcome by itself).
-      - Case 4 (no persisted position, pre-run portfolio read reports OPEN):
-        anomaly — never silently adopted as authoritative. REFUSE TO ARM.
-
-    Never used by the paper (Sandbox) or mainnet paths — only the testnet-exec
-    branch in `main()`'s reconciliation dispatch calls this function; paper
-    keeps `_reconcile_paper_state` untouched (Sandbox always boots flat,
-    ADR-C) and mainnet keeps `_reconcile_real_state` untouched.
+    Same day-scoped posture as `_reconcile_real_state`: kill-switch trips and
+    refused diagnostics expire at the next UTC day; a vanished open position
+    with an unknown result refuses for that UTC day unless declared with
+    `declared_result_usdt`.
     """
     log = logging.getLogger(__name__)
+    ledger = daily_loss_ledger
+    if today:
+        today_day = today
+    elif ledger is not None:
+        try:
+            today_day = str(ledger.utc_day_for_ts(None))
+        except Exception:
+            today_day = _today_utc_day()
+    else:
+        today_day = _today_utc_day()
 
     recovery_status = (
         "ambiguous" if persisted_state.get("unordered_end")
         else persisted_state.get("recovery_status")
     )
     if recovery_status in ("refused", "ambiguous"):
-        log.warning(
-            "testnet-exec reconciliation: REFUSING TO ARM — recovery_status=%s "
-            "(sticky prior refusal or unverifiable recovery state); an "
-            "operator must verify the testnet venue state and clear the "
-            "diagnostic snapshot / start a fresh session before this node "
-            "may arm.",
-            recovery_status,
-        )
-        raise TestnetReconciliationRefusedError(
-            f"testnet-exec recovery_status={recovery_status!r}: cannot "
-            "positively confirm a clean slate (sticky prior refusal or "
-            "corrupt/unreadable crash-recovery state) — refusing to arm."
-        )
+        refused_day = persisted_state.get("refused_day")
+        if (
+            recovery_status == "refused"
+            and isinstance(refused_day, str)
+            and refused_day < today_day
+        ):
+            log.info(
+                "testnet-exec reconciliation: prior refused diagnostic from UTC "
+                "day %s is day-scoped; arming for %s.", refused_day, today_day,
+            )
+        else:
+            log.warning(
+                "testnet-exec reconciliation: REFUSING TO ARM — recovery_status=%s "
+                "(sticky prior refusal or unverifiable recovery state); an "
+                "operator must verify the testnet venue state and clear the "
+                "diagnostic snapshot / start a fresh session before this node "
+                "may arm.",
+                recovery_status,
+            )
+            raise TestnetReconciliationRefusedError(
+                f"testnet-exec recovery_status={recovery_status!r}: cannot "
+                "positively confirm a clean slate (sticky prior refusal or "
+                "corrupt/unreadable crash-recovery state) — refusing to arm."
+            )
 
     if persisted_state.get("kill_switch_tripped"):
-        log.warning(
-            "testnet-exec reconciliation: REFUSING TO ARM — kill switch was "
-            "tripped in a prior run of this session; a restart must not "
-            "silently re-seed the daily-loss budget. A fresh session or "
-            "explicit operator reset is required."
-        )
-        raise TestnetReconciliationRefusedError(
-            "testnet-exec kill-switch sticky: kill switch tripped in a prior "
-            "session run; a fresh session or explicit operator reset is "
-            "required — refusing to arm."
-        )
+        trip_day = persisted_state.get("kill_switch_tripped_day")
+        if isinstance(trip_day, str) and trip_day < today_day:
+            log.info(
+                "testnet-exec reconciliation: kill switch was tripped on UTC day "
+                "%s (prior day); day-scoped — arming for %s.", trip_day, today_day,
+            )
+        else:
+            log.warning(
+                "testnet-exec reconciliation: REFUSING TO ARM — kill switch was "
+                "tripped in a prior run of this session; a restart must not "
+                "silently re-seed the daily-loss budget. This refusal is "
+                "day-scoped: wait for the next UTC day (a fresh session on the "
+                "same UTC day is still refused by the daily-loss ledger)."
+            )
+            raise TestnetReconciliationRefusedError(
+                "testnet-exec kill-switch sticky: kill switch tripped in a prior "
+                "session run; wait for the next UTC day (a fresh session on the "
+                "same UTC day is still refused by the daily-loss ledger) — "
+                "refusing to arm."
+            )
 
     persisted_position = persisted_state.get("position")
     persisted_capital = persisted_state.get("capital")
     portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
+    outcome_extra: dict = {}
     prior_incomplete = _prior_session_incomplete_reason(persisted_state)
     if prior_incomplete:
         log.warning(
@@ -3494,7 +4048,6 @@ def _reconcile_testnet_state(
         )
 
     if persisted_position is None and portfolio_position is None:
-        # Case 1: genuinely fresh start — no-op, safe to arm.
         log.info("testnet-exec reconciliation: fresh start — no prior state")
         strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
         if prior_incomplete:
@@ -3504,27 +4057,31 @@ def _reconcile_testnet_state(
                 pass
         outcome_name = "fresh_start"
     elif persisted_position is not None:
-        # Cases 2/3 collapsed (G1): ANY persisted open position on a
-        # testnet-exec restart may still be genuinely open on the real
-        # testnet venue. Refuse rather than silently flat-restart (abandons
-        # it) or resume from an unverifiable pre-run read.
-        log.warning(
-            "testnet-exec reconciliation: REFUSING TO ARM — persisted open "
-            "position=%s found on restart (prior unconfirmed close: %s); the "
-            "testnet venue position cannot be safely reconciled before "
-            "node.run() (pre-run portfolio read=%s). Flatten/verify the "
-            "position manually on the testnet venue or start a fresh session.",
-            persisted_position, prior_incomplete, portfolio_state,
+        if portfolio_position is not None:
+            log.warning(
+                "testnet-exec reconciliation: REFUSING TO ARM — persisted open "
+                "position=%s found on restart; the testnet venue position cannot "
+                "be safely reconciled before node.run() (pre-run portfolio "
+                "read=%s). Flatten/verify the position manually on the testnet "
+                "venue or start a fresh session.",
+                persisted_position, portfolio_state,
+            )
+            raise TestnetReconciliationRefusedError(
+                "testnet-exec mid-trade restart: persisted open position cannot "
+                "be safely reconciled before node.run(); refusing to arm — "
+                "flatten/verify the position manually on the testnet venue or "
+                "start a fresh session."
+            )
+        outcome_extra = _resolve_vanished_position_result(
+            "testnet-exec", TestnetReconciliationRefusedError, strategy,
+            persisted_state, declared_result_usdt, ledger, today_day,
+            persisted_position,
         )
-        raise TestnetReconciliationRefusedError(
-            "testnet-exec mid-trade restart: testnet venue position cannot "
-            "be safely reconciled before node.run(); refusing to arm — "
-            "flatten/verify the position manually or start a fresh session."
-        )
+        strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
+        if prior_incomplete:
+            strategy._native_result_incomplete_reason = prior_incomplete
+        outcome_name = "fresh_start"
     else:
-        # Case 4: no persisted state, but the pre-run portfolio read reports
-        # an open position — an anomaly given that read's documented pre-run
-        # limitation. Never silently adopt it as authoritative.
         log.warning(
             "testnet-exec reconciliation: REFUSING TO ARM — ANOMALY: no "
             "persisted state, but the pre-run portfolio read reports OPEN "
@@ -3532,20 +4089,25 @@ def _reconcile_testnet_state(
             portfolio_position,
         )
         raise TestnetReconciliationRefusedError(
-            "testnet-exec anomaly: no persisted state but the pre-run "
-            "portfolio read reports an open position — refusing to arm "
-            "until an operator verifies the testnet venue state."
+            "testnet-exec anomaly: no persisted state but the pre-run portfolio "
+            "read reports an open position — refusing to arm until an operator "
+            "verifies the testnet venue state."
         )
 
+    _declaration_done = _apply_declaration_during_reconcile(
+        strategy, ledger, declared_result_usdt, outcome_extra,
+    )
+    _clear_prior_incomplete_after_declaration(
+        strategy, _declaration_done or declared_result_usdt is not None,
+        prior_incomplete,
+    )
     outcome = {
         "outcome": outcome_name,
         "persisted_position": persisted_position,
         "portfolio": portfolio_state,
+        **outcome_extra,
     }
 
-    # A+C invariant backstop (mirrors the paper/mainnet siblings): only
-    # "fresh_start" ever reaches this point — both refuse-to-arm branches
-    # above raise before falling through — so the strategy MUST be flat.
     violations: list[str] = []
     if strategy._pending_native_exit is not None:
         violations.append("_pending_native_exit is not None")
@@ -3575,6 +4137,8 @@ def _handle_testnet_reconciliation(
     instrument_id: Any,
     args: argparse.Namespace,
     snapshot_file: str,
+    *,
+    daily_loss_ledger: Optional[Any] = None,
 ) -> dict:
     """Run testnet-exec reconciliation (G1/G2 defensive fix); on refusal,
     persist a best-effort diagnostic snapshot and hard-exit(2) — BEFORE
@@ -3587,6 +4151,8 @@ def _handle_testnet_reconciliation(
     try:
         return _reconcile_testnet_state(
             strategy_inst, paper_state, portfolio_position=portfolio_position,
+            declared_result_usdt=getattr(args, "declare_daily_result", None),
+            daily_loss_ledger=daily_loss_ledger,
         )
     except TestnetReconciliationRefusedError as exc:
         log.critical(
@@ -3602,6 +4168,8 @@ def _handle_testnet_reconciliation(
                 "position": paper_state.get("position"),
                 "persisted_position": paper_state.get("position"),
                 "portfolio": "OPEN" if portfolio_position is not None else "FLAT",
+                "refused_day": _today_utc_day(),
+                "kill_switch_tripped_day": paper_state.get("kill_switch_tripped_day"),
                 "heartbeat_ts": int(time.time() * 1000),
                 "pid": os.getpid(),
                 "session_id": getattr(args, "session_id", None),
@@ -3810,6 +4378,7 @@ class _PublisherThread(threading.Thread):
     _MAX_TRADE_HISTORY = 2000   # safety cap — all trades up to this limit
     _MAX_SIGNAL_LOG = 200       # last N signals with full evaluation
     _MAX_OHLC_BARS = 200        # last 200 5m bars (~16h of data)
+    _MAX_OPEN_ORDERS = 20       # bounded working-order list in the snapshot
     _INTERVAL_S = 0.5
     _FINAL_WRITE_WAIT_S = 30.0
 
@@ -3844,6 +4413,7 @@ class _PublisherThread(threading.Thread):
         signing_key: Optional[tuple[str, bytes]] = None,
         market_data_getter: Optional[Any] = None,
         loop_lag_monitor: Optional[Any] = None,
+        execution_venue: Optional[str] = None,
     ) -> None:
         super().__init__(daemon=True, name="LivePublisher")
         from backend_nautilus.native.engine_provenance import engine_provenance
@@ -3854,6 +4424,10 @@ class _PublisherThread(threading.Thread):
         self._strategy = strategy
         self._registry = registry
         self._args = args
+        # S2: set by main() at the execution-client construction site (never
+        # derived from flags or from the gate). "unknown" fails closed in
+        # derive_mainnet_evidence.py.
+        self._execution_venue = str(execution_venue) if execution_venue else "unknown"
         self._start_ts = start_ts
         self._initial_capital = initial_capital
         # Optional TradingNode reference (Finding 1, paso8-real-execution-cockpit):
@@ -3867,6 +4441,12 @@ class _PublisherThread(threading.Thread):
         # has no external venue account, so the real-account read is skipped and
         # account_status always reports source="internal_ledger" there.
         self._instrument_id = instrument_id
+        # S6/S7: working orders read from the strategy cache on the engine loop
+        # thread and published as bounded `open_orders` (the publisher itself
+        # runs in a background thread and never touches the cache directly).
+        self._open_orders_lock = threading.Lock()
+        self._open_orders_snapshot: list[dict] = []
+        self._open_orders_refresh_pending = False
         # Optional _FlattenFileWatcherThread reference (JD round-1 fix F9): used
         # ONLY to read its last_result/last_error observability fields into the
         # snapshot — never to control the watcher's lifecycle from this thread.
@@ -4028,6 +4608,26 @@ class _PublisherThread(threading.Thread):
                 "leverage": int(t.get("leverage") or 1),
                 "capital_at_entry": float(t.get("capital_at_entry") or 0.0),
                 "is_partial": bool(t.get("is_partial", False)),
+                "position_id": (
+                    str(t.get("position_id")) if t.get("position_id") is not None else None
+                ),
+                "client_order_id": (
+                    str(t.get("client_order_id")) if t.get("client_order_id") is not None else None
+                ),
+                "entry_order_id": (
+                    str(t.get("entry_order_id")) if t.get("entry_order_id") is not None else None
+                ),
+                "exit_order_id": (
+                    str(t.get("exit_order_id")) if t.get("exit_order_id") is not None else None
+                ),
+                "entry_client_order_id": (
+                    str(t.get("entry_client_order_id"))
+                    if t.get("entry_client_order_id") is not None else None
+                ),
+                "exit_client_order_id": (
+                    str(t.get("exit_client_order_id"))
+                    if t.get("exit_client_order_id") is not None else None
+                ),
                 "intervened": bool(t.get("intervened", False)),
             }
         # Compat path: SimulatedTrade object with attribute access
@@ -4103,8 +4703,65 @@ class _PublisherThread(threading.Thread):
         except Exception:
             pass
 
+    def _capture_open_orders_on_loop(self) -> None:
+        """Read working orders from the cache (must run on the engine loop)."""
+        orders: Optional[list[dict]] = None
+        try:
+            strategy = self._strategy
+            cache = getattr(strategy, "cache", None)
+            instrument_id = self._instrument_id or getattr(
+                strategy, "_instrument_id", None
+            )
+            if cache is not None and instrument_id is not None:
+                raw = cache.orders_open(instrument_id=instrument_id)
+                orders = _bounded_open_orders_for_snapshot(
+                    raw, self._MAX_OPEN_ORDERS,
+                )
+            else:
+                orders = []
+        except Exception as exc:
+            # Keep the last known list on a failed read: never claim flat.
+            self._log.debug("Open-orders snapshot read failed: %s", exc)
+            orders = None
+        with self._open_orders_lock:
+            if orders is not None:
+                self._open_orders_snapshot = orders
+            self._open_orders_refresh_pending = False
+
+    def _refresh_open_orders(self) -> None:
+        """Schedule a cheap loop-thread cache read when the publisher is apart."""
+        loop = None
+        try:
+            node = self._node
+            kernel = getattr(node, "kernel", None) if node is not None else None
+            loop = getattr(kernel, "loop", None)
+        except Exception:
+            loop = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        # A stopped loop runs no callback: read here, for the final snapshot.
+        if loop is not None and loop is not running_loop and loop.is_running():
+            with self._open_orders_lock:
+                if self._open_orders_refresh_pending:
+                    return
+                self._open_orders_refresh_pending = True
+            try:
+                loop.call_soon_threadsafe(self._capture_open_orders_on_loop)
+            except Exception:
+                with self._open_orders_lock:
+                    self._open_orders_refresh_pending = False
+        else:
+            # Already on the engine loop (flush_now) or no loop in a unit
+            # harness: safe to read synchronously.
+            self._capture_open_orders_on_loop()
+
     def _build_snapshot(self) -> dict:
         """Build the live state snapshot dict from current strategy/registry state."""
+        self._refresh_open_orders()
+        with self._open_orders_lock:
+            open_orders_snapshot = [dict(order) for order in self._open_orders_snapshot]
         now_ms = int(time.time() * 1000)
         uptime_s = int(time.time() - self._start_ts)
 
@@ -4117,6 +4774,27 @@ class _PublisherThread(threading.Thread):
                     getattr(self._strategy, "_native_current_equity", self._initial_capital)
                 )
                 trade_history = list(self._strategy.native_trades_for_metrics())
+                # S2: attach the venue order ids from the raw native ledger rows
+                # without changing the metrics/export row shape (golden hashes).
+                raw_trades = getattr(self._strategy, "native_trade_history", None)
+                if isinstance(raw_trades, list):
+                    raw_by_id = {
+                        str(row.get("id")): row
+                        for row in raw_trades
+                        if isinstance(row, dict) and row.get("id") is not None
+                    }
+                    for row in trade_history:
+                        if not isinstance(row, dict):
+                            continue
+                        raw = raw_by_id.get(str(row.get("id")))
+                        if raw is None:
+                            continue
+                        for key in (
+                            "entry_order_id", "exit_order_id",
+                            "entry_client_order_id", "exit_client_order_id",
+                        ):
+                            if row.get(key) is None and raw.get(key) is not None:
+                                row[key] = raw.get(key)
             else:
                 # compat_fixed_slippage path: capital from TradeSimulator
                 sim = self._strategy._sim
@@ -4335,6 +5013,101 @@ class _PublisherThread(threading.Thread):
                     "allowed_symbols": sorted(getattr(gate, "allowed_symbols", None) or []),
                     "kill_switch_tripped": bool(getattr(gate, "_tripped", False)),
                 }
+                # S4/S2 snapshot surface: used/remaining daily loss, UTC day of
+                # exchange time, exposure and its limit.
+                _gate_open_loss = 0.0
+                if isinstance(position_data, dict):
+                    try:
+                        _up = float(position_data.get("unrealized_pnl") or 0.0)
+                    except (TypeError, ValueError):
+                        _up = 0.0
+                    if math.isfinite(_up) and _up < 0.0:
+                        _gate_open_loss = -_up
+                _gate_exchange_ts = None
+                _ts_fn = getattr(self._strategy, "_native_gate_exchange_ts_ns", None)
+                if callable(_ts_fn):
+                    try:
+                        _gate_exchange_ts = _ts_fn()
+                    except Exception:
+                        _gate_exchange_ts = None
+                if _gate_exchange_ts is None:
+                    for _ts_attr in (
+                        "_last_native_event_ts_ns", "_last_trade_ts_ns",
+                        "_last_quote_ts_ns", "_last_snapshot_ts_ns",
+                    ):
+                        try:
+                            _tv = int(getattr(self._strategy, _ts_attr, 0) or 0)
+                        except (TypeError, ValueError):
+                            _tv = 0
+                        if _tv > 0:
+                            _gate_exchange_ts = _tv
+                            break
+                try:
+                    _status_fn = getattr(gate, "daily_loss_status", None)
+                    if callable(_status_fn):
+                        _dl_status = _status_fn(
+                            open_loss_usdt=_gate_open_loss,
+                            exchange_ts_ns=_gate_exchange_ts,
+                            current_equity=capital,
+                        )
+                    else:
+                        from backend_nautilus.live.daily_loss_ledger import utc_day_for_ts_ns
+                        _dl_status = {
+                            "utc_day": utc_day_for_ts_ns(_gate_exchange_ts),
+                            "daily_loss_used_usdt": None,
+                            "daily_loss_remaining_usdt": 0.0,
+                            "daily_loss_declared_usdt": 0.0,
+                            "daily_loss_ledger_write_failed": False,
+                            "kill_switch_tripped_day": getattr(
+                                gate, "_tripped_utc_day", None,
+                            ),
+                        }
+                except Exception:
+                    _dl_status = {
+                        "utc_day": None,
+                        "daily_loss_used_usdt": None,
+                        "daily_loss_remaining_usdt": 0.0,
+                        "daily_loss_declared_usdt": 0.0,
+                        "daily_loss_ledger_write_failed": False,
+                        "kill_switch_tripped_day": getattr(
+                            gate, "_tripped_utc_day", None,
+                        ),
+                    }
+                try:
+                    _exp_fn = getattr(
+                        self._strategy, "_native_gate_existing_exposure_usdt", None,
+                    )
+                    if callable(_exp_fn):
+                        _exposure = float(_exp_fn() or 0.0)
+                    elif isinstance(position_data, dict):
+                        _exposure = float(position_data.get("size_usdt") or 0.0)
+                    else:
+                        _exposure = 0.0
+                    if not math.isfinite(_exposure) or _exposure < 0.0:
+                        _exposure = 0.0
+                except Exception:
+                    _exposure = 0.0
+                gate_status.update(
+                    {
+                        "utc_day": _dl_status.get("utc_day"),
+                        "daily_loss_used_usdt": _dl_status.get("daily_loss_used_usdt"),
+                        "daily_loss_remaining_usdt": _dl_status.get("daily_loss_remaining_usdt"),
+                        "daily_loss_declared_usdt": _dl_status.get(
+                            "daily_loss_declared_usdt", 0.0,
+                        ),
+                        "daily_loss_ledger_write_failed": bool(
+                            _dl_status.get("daily_loss_ledger_write_failed", False)
+                        ),
+                        "kill_switch_tripped_day": (
+                            _dl_status.get("kill_switch_tripped_day")
+                            or getattr(gate, "_tripped_utc_day", None)
+                        ),
+                        "exposure_usdt": round(_exposure, 4),
+                        "position_limit_usdt": float(
+                            getattr(gate, "max_position_usdt", 0.0),
+                        ),
+                    }
+                )
         except Exception:
             gate_status = None
 
@@ -4683,6 +5456,7 @@ class _PublisherThread(threading.Thread):
             "strategy": self._args.strategy,
             "symbol": "BTCUSDT-PERP",
             "mode": _mode,
+            "execution_venue": self._execution_venue,
             "capital": round(capital, 4),
             "initial_capital": round(self._initial_capital, 4),
             "pnl_total": pnl_total,
@@ -4695,6 +5469,7 @@ class _PublisherThread(threading.Thread):
                 if _incomplete_reason else {}
             ),
             "position": position_data,
+            "open_orders": open_orders_snapshot,
             **({"episode_state": episode_status} if episode_status is not None else {}),
             **({"pending_exit": {
                 "reason": pending.get("reason"),
@@ -6019,6 +6794,16 @@ def _native_bracket_venue_precheck(api_key, api_secret, environment, *, symbol="
     return None
 
 
+def _venue_flatten_hint(environment) -> str:
+    from backend_nautilus.live.venue_flatten import confirmation_token
+
+    mainnet = getattr(environment, "name", "") == "LIVE"
+    venv = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    command = f".venv-nautilus/{venv} scripts/flatten_venue.py" + (" --mainnet" if mainnet else "")
+    token = confirmation_token("mainnet" if mainnet else "testnet", "BTCUSDT")
+    return f"To see the venue: {command} ; to flatten it: {command} --flatten --confirm {token}"
+
+
 def _require_flat_live_venue(api_key, api_secret, environment) -> None:
     """Resting GTC orders can survive a crash even if the snapshot was flat."""
     problem = _native_bracket_venue_precheck(api_key, api_secret, environment)
@@ -6026,7 +6811,8 @@ def _require_flat_live_venue(api_key, api_secret, environment) -> None:
         # Do not echo signed request or transport details from private errors.
         if problem.startswith("venue state could not be read"):
             problem = "venue state could not be verified"
-        print(f"ERROR: Armed live execution refused: {problem}. Flatten and cancel all orders, then restart.",
+        print(f"ERROR: Armed live execution refused: {problem}. Flatten and cancel all orders, then restart. "
+              f"{_venue_flatten_hint(environment)}",
               file=sys.stderr)
         sys.exit(2)
 
@@ -6225,6 +7011,224 @@ def _install_armed_maker_guard(engine, strategy) -> None:
     _install_live_maker_rejection_guard(engine, strategy, binance_client=client)
 
 
+def _build_real_venue_session(
+    *,
+    lane_label: str,
+    trader_id: str,
+    binance_env: Any,
+    api_key: str,
+    api_secret: str,
+    use_reduce_only: bool,
+    max_position_usdt: float,
+    max_daily_loss_usdt: float,
+    max_leverage: int,
+    enabled: bool,
+    dry_run: bool,
+    native_brackets: bool,
+    intrabar: bool,
+    maker_strategies: list,
+    data_client_factory: Any,
+    data_client_config: Any,
+    instrument_provider_config: Any,
+    instrument_id: Any,
+    strategy_inst: Any,
+    args: Any,
+    log: Any,
+    daily_loss_lane: str,
+    max_leverage_env_name: str,
+    initial_capital: float,
+    flat_check: bool,
+    mark_armed_start_check: bool,
+    maker_guard_active: bool,
+    native_bracket_prechecked: bool,
+    node_factory: Any,
+):
+    """Build the one real-venue session used by --testnet-exec and mainnet.
+
+    Both lanes share the execution client factory, data pump, periodic venue
+    reads, user-stream watcher, market-stream resubscribe, position net,
+    native brackets and gate/ledger wiring. Only the values passed in differ:
+    credentials, URLs/environment, trader id, limits, evidence/receipts/confirm
+    gates (checked by the caller before this function), dry run and ledger lane.
+    Both real-venue lanes use RTBBinanceExecClientFactory, _captured_exec_clients,
+    for intrabar sessions (the stock factory for bar_close).
+    """
+    from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
+    from nautilus_trader.adapters.binance.common.enums import (
+        BinanceAccountType as _BinanceAccountType,
+    )
+    from nautilus_trader.adapters.binance.factories import (
+        BinanceLiveExecClientFactory,
+    )
+    from nautilus_trader.live.config import LiveRiskEngineConfig, TradingNodeConfig
+    from nautilus_trader.model.identifiers import TraderId
+    from nautilus_trader.common.config import LoggingConfig
+    from backend_nautilus.live.execution_gate import ExecutionGate
+
+    armed = bool(enabled and not dry_run)
+    if native_brackets and not native_bracket_prechecked:
+        problem = _native_bracket_venue_precheck(api_key, api_secret, binance_env)
+        if problem is not None:
+            print(
+                f"ERROR: --native-brackets refused: {problem}. Native bracket orders are not "
+                "persisted across restarts; flatten and cancel all orders (including conditional "
+                f"orders), then restart. {_venue_flatten_hint(binance_env)}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    if flat_check:
+        _require_flat_live_venue(api_key, api_secret, binance_env)
+    if mark_armed_start_check:
+        strategy_inst._armed_venue_start_check = True
+
+    exec_cfg = BinanceExecClientConfig(
+        account_type=_BinanceAccountType.USDT_FUTURES,
+        environment=binance_env,
+        api_key=api_key,
+        api_secret=api_secret,
+        # Leverage is a venue write: impossible unless the session is armed
+        # (never in dry run and never with a disabled gate).
+        futures_leverages=({"BTCUSDT": args.leverage} if armed else None),
+        use_reduce_only=use_reduce_only,
+        instrument_provider=instrument_provider_config,
+    )
+    execution_venue = (
+        "binance_testnet" if lane_label == "TESTNET-EXEC" else "binance_mainnet"
+    )
+    risk_engine_cfg = LiveRiskEngineConfig(
+        bypass=False,
+        max_order_submit_rate="5/00:00:01",
+        max_notional_per_order={
+            "BTCUSDT-PERP.BINANCE": int(max_position_usdt)
+        },
+    )
+    node_kwargs = dict(
+        trader_id=TraderId(trader_id),
+        data_clients={"BINANCE": data_client_config},
+        exec_clients={"BINANCE": exec_cfg},
+        risk_engine=risk_engine_cfg,
+        logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
+    )
+    if intrabar:
+        node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
+    node_config = TradingNodeConfig(**node_kwargs)
+
+    if lane_label == "TESTNET-EXEC":
+        log.info("Building TradingNode for testnet execution (env=TESTNET)...")
+    else:
+        log.info("Building TradingNode for MAINNET execution (env=LIVE, real capital)...")
+    _captured_exec_clients: list = []
+    if intrabar:
+        from backend_nautilus.live.binance_exec_client import (
+            RTBBinanceExecClientFactory,
+        )
+        _exec_factory = _capturing_exec_client_factory(
+            RTBBinanceExecClientFactory, _captured_exec_clients,
+        )
+    else:
+        _stock_factory = BinanceLiveExecClientFactory
+        _exec_factory = _capturing_exec_client_factory(
+            _stock_factory, _captured_exec_clients,
+        )
+    try:
+        node = node_factory(node_config)
+        node.add_data_client_factory("BINANCE", data_client_factory)
+        node.add_exec_client_factory("BINANCE", _exec_factory)
+        node.build()
+        if not native_brackets:
+            log.warning(
+                "Native brackets OFF for %s: there is NO stop at the venue; a "
+                "process death leaves the position unprotected.",
+                lane_label,
+            )
+        if intrabar:
+            _install_intrabar_data_pump(node, log)
+        if maker_guard_active:
+            _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
+        if intrabar or (
+            _captured_exec_clients
+            and getattr(getattr(node, "kernel", None), "exec_engine", None) is not None
+        ):
+            _install_intrabar_mass_status(
+                strategy_inst, node, _captured_exec_clients, instrument_id, log,
+            )
+        _install_user_stream_watch(
+            strategy_inst, node, _captured_exec_clients, log,
+        )
+        _install_market_resubscribe(node, strategy_inst, log)
+    except Exception as exc:
+        log.error("TradingNode build failed: %s", exc, exc_info=True)
+        sys.exit(1)
+
+    if lane_label == "TESTNET-EXEC":
+        log.info(
+            "Testnet-exec: skipping paper instrument pre-seed "
+            "(provider fetches real instrument on connect)"
+        )
+    else:
+        log.info(
+            "Mainnet-exec: skipping paper instrument pre-seed "
+            "(provider fetches real instrument on connect)"
+        )
+
+    exec_gate = ExecutionGate(
+        enabled=enabled,
+        dry_run=dry_run,
+        max_position_usdt=max_position_usdt,
+        max_daily_loss_usdt=max_daily_loss_usdt,
+        max_leverage=max_leverage,
+        session_start_equity=_resolve_session_start_equity(
+            strategy_inst, instrument_id, initial_capital,
+            "TESTNET-EXEC" if lane_label == "TESTNET-EXEC" else "MAINNET",
+        ),
+        daily_loss_ledger=None,
+    )
+    if args.leverage > exec_gate.max_leverage:
+        log.error(
+            "STARTUP ERROR: --leverage %d exceeds ExecutionGate.max_leverage %d. "
+            "All entries would be silently blocked (leverage_exceeded). "
+            "Either lower --leverage or raise %s in your env.",
+            args.leverage,
+            exec_gate.max_leverage,
+            max_leverage_env_name,
+        )
+        sys.exit(1)
+    if maker_strategies and native_brackets:
+        strategy_inst._config.maker_stop_requires_replace = True
+    strategy_inst._config.execution_gate = exec_gate
+    if lane_label == "TESTNET-EXEC":
+        log.info(
+            "ExecutionGate injected: enabled=%s dry_run=%s "
+            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
+            exec_gate.enabled,
+            exec_gate.dry_run,
+            exec_gate.max_position_usdt,
+            exec_gate.max_daily_loss_usdt,
+        )
+    else:
+        log.info(
+            "ExecutionGate injected (MAINNET): enabled=%s dry_run=%s "
+            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
+            exec_gate.enabled,
+            exec_gate.dry_run,
+            exec_gate.max_position_usdt,
+            exec_gate.max_daily_loss_usdt,
+        )
+
+    _require_live_session_wiring(
+        node, strategy_inst, lane=lane_label,
+        intrabar=intrabar, log=log,
+    )
+    ledger = None
+    if armed:
+        ledger = _open_daily_loss_ledger(
+            daily_loss_lane, _DAILY_LOSS_ACCOUNT, log,
+            declared_result_usdt=getattr(args, "declare_daily_result", None),
+        )
+        exec_gate.daily_loss_ledger = ledger
+    return node, exec_gate, ledger, execution_venue
+
+
 def main() -> None:
     # ── Process-start timestamp — captured as early as possible ──────────────
     # Used for stale stop-file cleanup when no parent-provided cutoff is available
@@ -6256,11 +7260,29 @@ def main() -> None:
     # ── --native-brackets is paper/testnet only (live-native-brackets S3) ────
     # Refused before any node, network or order work: the mainnet lane keeps the
     # legacy bar-close exits and its 5-gate chain until paper/testnet validation.
-    if getattr(args, "native_brackets", False) and getattr(args, "mainnet_exec", False):
+    if (
+        getattr(args, "native_brackets", False)
+        and getattr(args, "mainnet_exec", False)
+        and not _mainnet_native_protection_enabled()
+    ):
         print(
-            "ERROR: --native-brackets is only allowed for paper or --testnet-exec.\n"
-            "The mainnet lane (--real/--mainnet-exec) keeps bar-close exits until native "
-            "brackets are validated on testnet. Remove --native-brackets.",
+            "ERROR: --native-brackets is only allowed for paper or --testnet-exec. "
+            "On mainnet it requires MAINNET_NATIVE_PROTECTION_ENABLED=true.\n"
+            "The mainnet lane (--real/--mainnet-exec) keeps bar-close exits unless "
+            "MAINNET_NATIVE_PROTECTION_ENABLED is clearly true. Remove --native-brackets "
+            "or set the setting explicitly.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    # S3: the two diagnostic receipt escape hatches are refused with mainnet.
+    if getattr(args, "mainnet_exec", False) and (
+        getattr(args, "allow_latency_unvalidated", False)
+        or getattr(args, "allow_robustness_unvalidated", False)
+    ):
+        print(
+            "ERROR: --allow-latency-unvalidated and --allow-robustness-unvalidated are "
+            "refused together with --real/--mainnet-exec: mainnet requires fresh latency "
+            "and robustness receipts and has no flag that skips them.",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -6466,6 +7488,10 @@ def main() -> None:
             bool(getattr(args, "native_brackets", False))
             or _intrabar_run_requires_brackets
         ),
+        mainnet_native_protection_enabled=(
+            _mainnet_native_protection_enabled()
+            if getattr(args, "mainnet_exec", False) else False
+        ),
     )
     if (
         _intrabar_run_requires_brackets
@@ -6483,32 +7509,35 @@ def main() -> None:
         live_depth_actors=_coverage_depth_actor_names,
     )
 
-    # ── M1 (fill-fidelity R2/R4): paper + testnet-exec latency-receipt gate ────
-    # R4 (M-latency-0 hardening): extended from paper-only to ALSO cover
-    # --testnet-exec -- a strategy promoted straight to testnet previously
-    # skipped this gate entirely. MAINNET keeps its own gate chain
-    # (assert_mainnet_safe / call-site gates), untouched here.
-    if not getattr(args, "mainnet_exec", False):
-        _lane = "testnet-exec" if getattr(args, "testnet_exec", False) else "paper"
-        _strategy_yaml_path = _loaded_strategy_path
-        _check_latency_receipt(
-            args.strategy,
-            results_root=os.path.join(PROJECT_ROOT, "results", "latency_stress"),
-            allow_unvalidated=getattr(args, "allow_latency_unvalidated", False),
-            lane=_lane,
-            strategy_yaml_path=_strategy_yaml_path,
-            strategy_yaml_sha256=loaded_strategy.sha256,
-        )
+    # ── M1/6C receipts: paper, testnet-exec AND mainnet-exec (S3) ──────────────
+    # Runs BEFORE any network access (before binance_env/precheck or any venue
+    # REST query). Mainnet requires the same fresh latency and robustness
+    # receipts as paper/testnet; the two --allow-*-unvalidated escape hatches
+    # are refused earlier at startup with mainnet.
+    _lane = (
+        "mainnet-exec" if getattr(args, "mainnet_exec", False)
+        else "testnet-exec" if getattr(args, "testnet_exec", False)
+        else "paper"
+    )
+    _strategy_yaml_path = _loaded_strategy_path
+    _check_latency_receipt(
+        args.strategy,
+        results_root=os.path.join(PROJECT_ROOT, "results", "latency_stress"),
+        allow_unvalidated=getattr(args, "allow_latency_unvalidated", False),
+        lane=_lane,
+        strategy_yaml_path=_strategy_yaml_path,
+        strategy_yaml_sha256=loaded_strategy.sha256,
+    )
 
-        # ── Gate 6C: paper + testnet-exec robustness (Fase C stress-scenario) gate ──
-        _check_robustness_receipt(
-            args.strategy,
-            results_root=os.path.join(PROJECT_ROOT, "results"),
-            allow_unvalidated=getattr(args, "allow_robustness_unvalidated", False),
-            lane=_lane,
-            strategy_yaml_path=_strategy_yaml_path,
-            strategy_yaml_sha256=loaded_strategy.sha256,
-        )
+    # ── Gate 6C: paper + testnet-exec robustness (Fase C stress-scenario) gate ──
+    _check_robustness_receipt(
+        args.strategy,
+        results_root=os.path.join(PROJECT_ROOT, "results"),
+        allow_unvalidated=getattr(args, "allow_robustness_unvalidated", False),
+        lane=_lane,
+        strategy_yaml_path=_strategy_yaml_path,
+        strategy_yaml_sha256=loaded_strategy.sha256,
+    )
 
     # ── Logging setup ──────────────────────────────────────────────────────────
     log_level = logging.DEBUG if args.verbose else logging.INFO
@@ -6756,7 +7785,7 @@ def main() -> None:
                 print(
                     f"ERROR: --native-brackets refused: {_venue_problem}. Native bracket orders are not "
                     "persisted across restarts; flatten and cancel all orders (including conditional "
-                    "orders), then restart.",
+                    f"orders), then restart. {_venue_flatten_hint(_BEnv.TESTNET)}",
                     file=sys.stderr,
                 )
                 sys.exit(2)
@@ -6808,6 +7837,9 @@ def main() -> None:
         _check_mainnet_testnet_key_collision(mainnet_exec_api_key, mainnet_exec_api_secret)
 
         live_config.mainnet_exec = True
+        live_config.mainnet_native_protection_enabled = (
+            _mainnet_native_protection_enabled()
+        )
         live_config.mainnet_exec_enabled = os.getenv("MAINNET_EXEC_ENABLED", "false").lower() == "true"
         live_config.mainnet_exec_dry_run = os.getenv("MAINNET_EXEC_DRY_RUN", "true").lower() != "false"
 
@@ -6950,157 +7982,48 @@ def main() -> None:
         getattr(args, "tape_feed", False), data_client_config, prepared_warm,
     )
 
+    execution_venue = "unknown"
+    _daily_loss_ledger = None  # only the armed lanes open one
     if getattr(args, "testnet_exec", False):
         # ── Testnet exec path (WU 4.5 / ADR-2, ADR-3, ADR-4, ADR-5) ─────────
-        # assert_testnet_safe: hard-exit before TradingNode build if env != TESTNET.
-        # Called here so binance_env is already resolved (ADR-4).
+        # assert_testnet_safe: hard-exit before building the shared real-venue
+        # session if env != TESTNET. Receipts, credentials and limit checks
+        # above/below are lane-specific; node wiring is the shared builder.
         assert_testnet_safe(binance_env)
-
         armed = live_config.exec_enabled and not live_config.exec_dry_run
-        if armed:
-            # Native-bracket testnet sessions already ran the same REST check.
-            if not live_config.native_bracket_exits:
-                _require_flat_live_venue(testnet_exec_api_key, testnet_exec_api_secret, binance_env)
-            strategy_inst._armed_venue_start_check = True
-
-        # Import testnet exec client classes (ADR-3)
-        try:
-            from nautilus_trader.adapters.binance.config import (
-                BinanceExecClientConfig,
-            )
-            from nautilus_trader.adapters.binance.common.enums import (
-                BinanceAccountType as _BinanceAccountType,
-            )
-            from nautilus_trader.adapters.binance.factories import (
-                BinanceLiveExecClientFactory,
-            )
-            from nautilus_trader.live.config import LiveRiskEngineConfig
-        except ImportError as exc:
-            log.error("Cannot import Nautilus testnet-exec dependencies: %s", exc)
-            sys.exit(1)
-
-        testnet_exec_cfg = BinanceExecClientConfig(
-            account_type=_BinanceAccountType.USDT_FUTURES,
-            environment=binance_env,
+        _daily_loss_ledger = None
+        node, _gate, _ledger, execution_venue = _build_real_venue_session(
+            lane_label="TESTNET-EXEC",
+            trader_id="TESTNET-EXEC-001",
+            binance_env=binance_env,
             api_key=testnet_exec_api_key,
             api_secret=testnet_exec_api_secret,
-            futures_leverages={"BTCUSDT": args.leverage},
             use_reduce_only=live_config.use_reduce_only,
-            instrument_provider=instrument_provider_config,
-        )
-
-        risk_engine_cfg = LiveRiskEngineConfig(
-            bypass=False,
-            max_order_submit_rate="5/00:00:01",
-            max_notional_per_order={
-                "BTCUSDT-PERP.BINANCE": int(live_config.max_position_usdt)
-            },
-        )
-
-        _testnet_node_kwargs = dict(
-            trader_id=TraderId("TESTNET-EXEC-001"),
-            data_clients={"BINANCE": data_client_config},
-            exec_clients={"BINANCE": testnet_exec_cfg},
-            risk_engine=risk_engine_cfg,
-            logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
-        )
-        if _intrabar_run_requires_brackets:
-            _testnet_node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
-        node_config = TradingNodeConfig(**_testnet_node_kwargs)
-
-        log.info("Building TradingNode for testnet execution (env=TESTNET)...")
-        _captured_exec_clients: list = []
-        if _intrabar_run_requires_brackets:
-            from backend_nautilus.live.binance_exec_client import (
-                RTBBinanceExecClientFactory,
-            )
-            _exec_factory = _capturing_exec_client_factory(
-                RTBBinanceExecClientFactory, _captured_exec_clients,
-            )
-        else:
-            _stock_factory = BinanceLiveExecClientFactory
-            _exec_factory = _capturing_exec_client_factory(
-                _stock_factory, _captured_exec_clients,
-            )
-        try:
-            node = TradingNode(config=node_config)
-            node.add_data_client_factory("BINANCE", data_client_factory)
-            node.add_exec_client_factory("BINANCE", _exec_factory)
-            node.build()
-            if _intrabar_run_requires_brackets:
-                _install_intrabar_data_pump(node, log)
-            if armed and maker_strategies:
-                _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
-            if _intrabar_run_requires_brackets or (
-                _captured_exec_clients
-                and getattr(getattr(node, "kernel", None), "exec_engine", None)
-                is not None
-            ):
-                _install_intrabar_mass_status(
-                    strategy_inst, node, _captured_exec_clients, INSTRUMENT_ID, log,
-                )
-            _install_user_stream_watch(
-                strategy_inst, node, _captured_exec_clients, log,
-            )
-            _install_market_resubscribe(node, strategy_inst, log)
-        except Exception as exc:
-            log.error("TradingNode build failed: %s", exc, exc_info=True)
-            sys.exit(1)
-
-        # ADR-5: Skip paper instrument pre-seed — BinanceFuturesInstrumentProvider
-        # fetches the real instrument on connect (avoids fee-model conflict).
-        log.info(
-            "Testnet-exec: skipping paper instrument pre-seed "
-            "(provider fetches real instrument on connect)"
-        )
-
-        # Build and inject ExecutionGate into the strategy config (ADR-1)
-        # session_start_equity: seeded from the operator-supplied
-        # initial_capital (mainnet hardening JD fix — see
-        # `_resolve_session_start_equity`'s docstring for why anchoring this
-        # baseline to real venue equity here was a no-op, and why that is a
-        # tracked deferred follow-up rather than built now).
-        exec_gate = ExecutionGate(
-            enabled=live_config.exec_enabled,
-            dry_run=live_config.exec_dry_run,
             max_position_usdt=live_config.max_position_usdt,
             max_daily_loss_usdt=live_config.max_daily_loss_usdt,
             max_leverage=live_config.max_leverage,
-            session_start_equity=_resolve_session_start_equity(
-                strategy_inst, INSTRUMENT_ID, initial_capital, "TESTNET-EXEC"
-            ),
+            enabled=live_config.exec_enabled,
+            dry_run=live_config.exec_dry_run,
+            native_brackets=live_config.native_bracket_exits,
+            intrabar=_intrabar_run_requires_brackets,
+            maker_strategies=maker_strategies,
+            data_client_factory=data_client_factory,
+            data_client_config=data_client_config,
+            instrument_provider_config=instrument_provider_config,
+            instrument_id=INSTRUMENT_ID,
+            strategy_inst=strategy_inst,
+            args=args,
+            log=log,
+            daily_loss_lane="testnet",
+            max_leverage_env_name="TESTNET_MAX_LEVERAGE",
+            initial_capital=initial_capital,
+            flat_check=armed and not live_config.native_bracket_exits,
+            mark_armed_start_check=armed,
+            maker_guard_active=armed and bool(maker_strategies),
+            native_bracket_prechecked=True,
+            node_factory=lambda config: TradingNode(config=config),
         )
-
-        # Startup check: --leverage must not exceed the gate's configured ceiling.
-        # If it does, every entry would be silently blocked by leverage_exceeded.
-        # Hard-exit here so the operator knows immediately, before any orders are
-        # attempted (fail loud, fail early).
-        if args.leverage > exec_gate.max_leverage:
-            log.error(
-                "STARTUP ERROR: --leverage %d exceeds ExecutionGate.max_leverage %d. "
-                "All entries would be silently blocked (leverage_exceeded). "
-                "Either lower --leverage or raise TESTNET_MAX_LEVERAGE in your env.",
-                args.leverage,
-                exec_gate.max_leverage,
-            )
-            sys.exit(1)
-        if maker_strategies and live_config.native_bracket_exits:
-            strategy_inst._config.maker_stop_requires_replace = True
-        strategy_inst._config.execution_gate = exec_gate
-        log.info(
-            "ExecutionGate injected: enabled=%s dry_run=%s "
-            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
-            exec_gate.enabled,
-            exec_gate.dry_run,
-            exec_gate.max_position_usdt,
-            exec_gate.max_daily_loss_usdt,
-        )
-        # Fail closed if the node built without the execution client or the
-        # intrabar protections (checked after build, before node.run/connect).
-        _require_live_session_wiring(
-            node, strategy_inst, lane="TESTNET-EXEC",
-            intrabar=_intrabar_run_requires_brackets, log=log,
-        )
+        _daily_loss_ledger = _ledger
 
         # NOTE (jd-fix per CRITICAL #3): the NAUTILUS_SMOKE_MODE synthetic guard was removed.
         # Synthetic R01 observables for the automated dry_run gate are now supplied by the
@@ -7109,9 +8032,11 @@ def main() -> None:
 
     elif getattr(args, "mainnet_exec", False):
         # ── Mainnet exec path (WU2, paso8-real-execution-cockpit) ───────────
-        # assert_mainnet_safe: hard-exit before TradingNode build unless env=LIVE,
-        # MAINNET_EXEC_ENABLED=true, AND valid sustained-testnet evidence exist.
-        # Gate 4 (confirm token) is checked here too — before any client is built.
+        # assert_mainnet_safe: hard-exit before building the shared real-venue
+        # session unless env=LIVE, MAINNET_EXEC_ENABLED=true, AND valid
+        # sustained-testnet evidence exist. Gate 4 (confirm token) is checked
+        # here too — before any client is built. The shared builder then wires
+        # the same protection as testnet.
         from backend_nautilus.live.execution_gate import (
             ExecutionGate,
             assert_mainnet_safe,
@@ -7122,13 +8047,13 @@ def main() -> None:
             binance_env,
             live_config.mainnet_evidence_path,
             live_config.mainnet_min_testnet_sessions,
+            args.strategy,
+            loaded_strategy.sha256,
         )
 
         # Gate 4 — operator confirm token. Mismatch/missing → exit 2. Never logs
         # the token value itself (only whether it matched). Constant-time
-        # comparison (hmac.compare_digest) via check_mainnet_confirm_token —
-        # extracted to execution_gate.py so it is a pure, unit-testable gate
-        # like the other 3 (JD round-1 fix F4).
+        # comparison (hmac.compare_digest) via check_mainnet_confirm_token.
         _confirm_token_env = os.getenv("MAINNET_CONFIRM_TOKEN")
         if not check_mainnet_confirm_token(args.confirm_mainnet, _confirm_token_env):
             log.error(
@@ -7137,148 +8062,52 @@ def main() -> None:
             )
             sys.exit(2)
 
-        if maker_strategies and not live_config.mainnet_use_reduce_only:
-            print("ERROR: Maker execution requires reduce-only exits. Unset MAINNET_USE_REDUCE_ONLY=false.",
-                  file=sys.stderr)
+        if not live_config.mainnet_use_reduce_only:
+            print(
+                "ERROR: Maker execution requires reduce-only exits. "
+                "Mainnet requires reduce-only exits for every strategy; "
+                "MAINNET_USE_REDUCE_ONLY=false is refused. Unset MAINNET_USE_REDUCE_ONLY=false.",
+                file=sys.stderr,
+            )
             sys.exit(2)
-        if not live_config.mainnet_exec_dry_run:
-            _require_flat_live_venue(mainnet_exec_api_key, mainnet_exec_api_secret, binance_env)
-            strategy_inst._armed_venue_start_check = True
-
-        # Import mainnet exec client classes (same stock factory as testnet, only
-        # `environment` differs — design decision "Exec-client factory").
-        try:
-            from nautilus_trader.adapters.binance.config import (
-                BinanceExecClientConfig,
-            )
-            from nautilus_trader.adapters.binance.common.enums import (
-                BinanceAccountType as _BinanceAccountType,
-            )
-            from nautilus_trader.adapters.binance.factories import (
-                BinanceLiveExecClientFactory,
-            )
-            from nautilus_trader.live.config import LiveRiskEngineConfig
-        except ImportError as exc:
-            log.error("Cannot import Nautilus mainnet-exec dependencies: %s", exc)
-            sys.exit(1)
-
-        mainnet_exec_cfg = BinanceExecClientConfig(
-            account_type=_BinanceAccountType.USDT_FUTURES,
-            environment=binance_env,
+        _daily_loss_ledger = None
+        node, _gate, _ledger, execution_venue = _build_real_venue_session(
+            lane_label="MAINNET-EXEC",
+            trader_id="MAINNET-EXEC-001",
+            binance_env=binance_env,
             api_key=mainnet_exec_api_key,
             api_secret=mainnet_exec_api_secret,
-            futures_leverages={"BTCUSDT": args.leverage},
             use_reduce_only=live_config.mainnet_use_reduce_only,
-            instrument_provider=instrument_provider_config,
-        )
-
-        # LiveRiskEngineConfig configured INDEPENDENTLY from the testnet instance
-        # (design Env-Var Separation Invariant) — no shared object/values.
-        mainnet_risk_engine_cfg = LiveRiskEngineConfig(
-            bypass=False,
-            max_order_submit_rate="5/00:00:01",
-            max_notional_per_order={
-                "BTCUSDT-PERP.BINANCE": int(live_config.mainnet_max_position_usdt)
-            },
-        )
-
-        _mainnet_node_kwargs = dict(
-            trader_id=TraderId("MAINNET-EXEC-001"),
-            data_clients={"BINANCE": data_client_config},
-            exec_clients={"BINANCE": mainnet_exec_cfg},
-            risk_engine=mainnet_risk_engine_cfg,
-            logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
-        )
-        if _intrabar_run_requires_brackets:
-            _mainnet_node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
-        node_config = TradingNodeConfig(**_mainnet_node_kwargs)
-
-        log.info("Building TradingNode for MAINNET execution (env=LIVE, real capital)...")
-        _captured_exec_clients = []
-        if _intrabar_run_requires_brackets:
-            from backend_nautilus.live.binance_exec_client import (
-                RTBBinanceExecClientFactory,
-            )
-            _exec_factory = _capturing_exec_client_factory(
-                RTBBinanceExecClientFactory, _captured_exec_clients,
-            )
-        else:
-            _stock_factory = BinanceLiveExecClientFactory
-            _exec_factory = _capturing_exec_client_factory(
-                _stock_factory, _captured_exec_clients,
-            )
-        try:
-            node = TradingNode(config=node_config)
-            node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
-            node.add_exec_client_factory("BINANCE", _exec_factory)
-            node.build()
-            if _intrabar_run_requires_brackets:
-                _install_intrabar_data_pump(node, log)
-            if not live_config.mainnet_exec_dry_run and maker_strategies:
-                _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
-            if _intrabar_run_requires_brackets or (
-                _captured_exec_clients
-                and getattr(getattr(node, "kernel", None), "exec_engine", None)
-                is not None
-            ):
-                _install_intrabar_mass_status(
-                    strategy_inst, node, _captured_exec_clients, INSTRUMENT_ID, log,
-                )
-            _install_user_stream_watch(
-                strategy_inst, node, _captured_exec_clients, log,
-            )
-            _install_market_resubscribe(node, strategy_inst, log)
-        except Exception as exc:
-            log.error("TradingNode build failed: %s", exc, exc_info=True)
-            sys.exit(1)
-
-        log.info(
-            "Mainnet-exec: skipping paper instrument pre-seed "
-            "(provider fetches real instrument on connect)"
-        )
-
-        # Build and inject ExecutionGate — reused dataclass with mainnet caps
-        # (design decision: no MainnetExecutionGate subclass).
-        # session_start_equity: seeded from the operator-supplied
-        # initial_capital (mainnet hardening JD fix — see
-        # `_resolve_session_start_equity`'s docstring for why anchoring this
-        # baseline to real venue equity here was a no-op, and why that is a
-        # tracked deferred follow-up rather than built now).
-        exec_gate = ExecutionGate(
-            enabled=live_config.mainnet_exec_enabled,
-            dry_run=live_config.mainnet_exec_dry_run,
             max_position_usdt=live_config.mainnet_max_position_usdt,
             max_daily_loss_usdt=live_config.mainnet_max_daily_loss_usdt,
             max_leverage=live_config.mainnet_max_leverage,
-            session_start_equity=_resolve_session_start_equity(
-                strategy_inst, INSTRUMENT_ID, initial_capital, "MAINNET"
+            enabled=live_config.mainnet_exec_enabled,
+            dry_run=live_config.mainnet_exec_dry_run,
+            native_brackets=live_config.native_bracket_exits,
+            intrabar=_intrabar_run_requires_brackets,
+            maker_strategies=maker_strategies,
+            data_client_factory=data_client_factory,
+            data_client_config=data_client_config,
+            instrument_provider_config=instrument_provider_config,
+            instrument_id=INSTRUMENT_ID,
+            strategy_inst=strategy_inst,
+            args=args,
+            log=log,
+            daily_loss_lane="mainnet",
+            max_leverage_env_name="MAINNET_MAX_LEVERAGE",
+            initial_capital=initial_capital,
+            flat_check=(
+                not live_config.mainnet_exec_dry_run
+                and not live_config.native_bracket_exits
             ),
+            mark_armed_start_check=not live_config.mainnet_exec_dry_run,
+            maker_guard_active=(
+                not live_config.mainnet_exec_dry_run and bool(maker_strategies)
+            ),
+            native_bracket_prechecked=False,
+            node_factory=lambda config: TradingNode(config=config),
         )
-
-        if args.leverage > exec_gate.max_leverage:
-            log.error(
-                "STARTUP ERROR: --leverage %d exceeds ExecutionGate.max_leverage %d. "
-                "All entries would be silently blocked (leverage_exceeded). "
-                "Either lower --leverage or raise MAINNET_MAX_LEVERAGE in your env.",
-                args.leverage,
-                exec_gate.max_leverage,
-            )
-            sys.exit(1)
-        strategy_inst._config.execution_gate = exec_gate
-        log.info(
-            "ExecutionGate injected (MAINNET): enabled=%s dry_run=%s "
-            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
-            exec_gate.enabled,
-            exec_gate.dry_run,
-            exec_gate.max_position_usdt,
-            exec_gate.max_daily_loss_usdt,
-        )
-        # Fail closed if the node built without the execution client (checked
-        # after build, before node.run/connect).
-        _require_live_session_wiring(
-            node, strategy_inst, lane="MAINNET-EXEC",
-            intrabar=_intrabar_run_requires_brackets, log=log,
-        )
+        _daily_loss_ledger = _ledger
 
     else:
         # ── Paper (Sandbox) path — native by default (nautilus-paper-native-same-path) ─
@@ -7314,6 +8143,8 @@ def main() -> None:
             # trade-fed venue configuration unchanged.
             trade_execution=not _intrabar_run_requires_brackets,
         )
+        # S2: execution venue recorded where the execution client is built.
+        execution_venue = "simulated"
 
         node_config = TradingNodeConfig(
             trader_id=TraderId("LIVE-PAPER-001"),
@@ -7439,6 +8270,7 @@ def main() -> None:
         # NEVER returns in that case, so node.run() (below) is unreachable.
         reconciliation_result = _handle_mainnet_reconciliation(
             node, strategy_inst, _mainnet_paper_state, INSTRUMENT_ID, args, _snapshot_file,
+            daily_loss_ledger=_daily_loss_ledger,
         )
     elif getattr(args, "testnet_exec", False):
         # (G2) Testnet-exec: re-read crash-recovery state via the SAME reader
@@ -7457,11 +8289,65 @@ def main() -> None:
         # NEVER returns in that case, so node.run() (below) is unreachable.
         reconciliation_result = _handle_testnet_reconciliation(
             node, strategy_inst, _testnet_paper_state, INSTRUMENT_ID, args, _snapshot_file,
+            daily_loss_ledger=_daily_loss_ledger,
         )
     else:
         reconciliation_result = _reconcile_paper_state(
             strategy_inst, paper_state, portfolio_position=None
         )
+
+    # JD-A-009: a declaration is booked only after reconciliation accepted the
+    # launch, and only for an unresolved mark (vanished positions already booked
+    # their own declaration inside reconciliation). A refused launch books none.
+    if (
+        _daily_loss_ledger is not None
+        and getattr(args, "declare_daily_result", None) is not None
+        and not (
+            isinstance(reconciliation_result, dict)
+            and reconciliation_result.get("declared_result_usdt") is not None
+        )
+    ):
+        _had_mark = _daily_loss_ledger.unresolved_result_day is not None
+        _apply_declared_daily_result(
+            _daily_loss_ledger, args.declare_daily_result, log,
+        )
+        if _had_mark:
+            try:
+                strategy_inst._native_result_incomplete_reason = None
+            except Exception:
+                pass
+    if (
+        isinstance(reconciliation_result, dict)
+        and reconciliation_result.get("declared_result_usdt") is not None
+    ):
+        try:
+            if getattr(strategy_inst, "_native_result_incomplete_reason", None):
+                strategy_inst._native_result_incomplete_reason = None
+        except Exception:
+            pass
+
+    # L20: no armed start may proceed after the declaration was processed while
+    # the ledger still holds an unresolved-result mark (when in doubt, refuse).
+    if _daily_loss_ledger is not None:
+        _pending_mark_day = _daily_loss_ledger.unresolved_result_day
+        if _pending_mark_day is not None:
+            _lane_name = "mainnet" if getattr(args, "mainnet_exec", False) else "testnet"
+            message = (
+                f"ERROR: {_lane_name} daily-loss ledger refused: UTC day "
+                f"{_pending_mark_day} still has an unresolved-result mark after "
+                "the declaration was processed. Refusing to arm. Declare the "
+                "separate loss for that UTC day with --declare-daily-result <USDT> "
+                "(0 is valid when nothing is missing) and start again with the same "
+                "--session-id; the next declaration is booked once against the mark "
+                "and clears it (no new session id is needed)."
+            )
+            try:
+                _daily_loss_ledger.close()
+            except Exception:
+                pass
+            log.error(message)
+            print(message, file=sys.stderr)
+            sys.exit(2)
 
     # ── LiveTradeRecorder: side-car actor (SDD-3 PR2) ──────────────────────────
     # Captures live TradeTick objects to day-bucketed parquet under data/live_capture/
@@ -7739,6 +8625,7 @@ def main() -> None:
         market_data_getter=(lambda: _bot_market_data(data_client_factory.client, prepared_warm))
         if getattr(args, 'tape_feed', False) else None,
         loop_lag_monitor=loop_lag_monitor,
+        execution_venue=execution_venue,
     )
     publisher.start()
 
@@ -7774,6 +8661,17 @@ def main() -> None:
     publisher.loop_stall.start()
 
     try:
+        if _daily_loss_ledger is not None:
+            try:
+                _daily_loss_ledger.begin_session()
+            except Exception as exc:
+                message = (
+                    f"ERROR: could not write the daily-loss session mark "
+                    f"({_daily_loss_ledger.path}): {exc}; refusing to arm."
+                )
+                log.error("%s", message, exc_info=True)
+                print(message, file=sys.stderr)
+                sys.exit(2)
         # node.run() blocks until shutdown
         node.run()
     except KeyboardInterrupt:
@@ -7884,6 +8782,10 @@ def main() -> None:
                 pass
 
         # Only now, with the close booked, may a slow disk make us wait (T37).
+        if _daily_loss_ledger is not None:
+            _daily_loss_ledger.close(clean=not _shutdown_result_incomplete_reason(
+                strategy_inst, shutdown_incomplete_reason,
+            ))
         if l2_recorder is not None:
             try:
                 l2_recorder.close()
