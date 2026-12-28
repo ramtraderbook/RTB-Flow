@@ -34,6 +34,7 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - S26 — No session ends with an own order of unknown outcome. At shutdown an entry that was sent and not answered is asked at the venue, cancelled if it lives, and if it filled the position gets its stop and is closed; what remains after the time limit has a stop at the venue, or the message says plainly that it has none.
 - S30 — Every position of a session with orders at a real venue has, besides its working stop, one net: a STOP_MARKET with `closePosition=true`, that Binance sizes by itself when it fires. It is placed once per episode, after the first fill, a little beyond the initial stop; it never moves and is never resized; it is cancelled when the position is flat. The working stop, the trailing, the targets and the closes do not change and never wait for it. It exists for what the bot cannot see: a working stop that vanished, a wrong size, a hand add. Venue rule: one `closePosition` stop per direction (-4130).
 - S10 — One L2 idea at second-level cadence is tested in fresh Replay. Its result does not condition S2-S9.
+- S31 — A bar_close or maker session with orders at a venue never keeps a filled entry without knowing it. When the venue answers that an entry to be cancelled does not exist (-2011), or the user stream does not deliver, the bot asks the venue for that order at once and protects or closes what was filled within a few seconds; the end of the session does not leave such a position without a stop.
 
 ## Tasks
 
@@ -84,6 +85,7 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - [x] T6 — S8 — Judgment Day (ESCALATED, L25; remaining defect repaired in T5h)
 - [x] T7a — S9 — writer — commit: `feat(live): compare a paper session with its Replay` (branch feat/paper-replay-compare)
 - [x] T7 — S9 — paper run and comparison — parent
+- [ ] T45 — S31 — writer — commit: `fix(live): find the fill of an entry whose cancel is refused`
 
 ## Log
 
@@ -230,3 +232,4 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - L142 (T41): the first stall caught with its reason: the loop thread was Ready, machine at 93.7 %, no hard fault: it did not get a processor. A second one of 0.7 s waited on a lock (WrAlertByThreadId). The memory theory of L138 is refuted.
 - L143 (T41): with 80 busy threads on 20 processors the loop had 36 stalls over 300 ms (max 1.2 s) at NORMAL priority and none at ABOVE_NORMAL; a live session raises itself to ABOVE_NORMAL (`RTB_LIVE_ABOVE_NORMAL=0` switches it off). Open: the wait on a lock coincides with the L2 recorder writing a 32 MB parquet shard (some 2 s, once a minute, only in sessions with depth strategies): correlation, not proof; nothing changed there.
 - L144 (correction of L142 and L143): the paper tool `run_paper.py` started the bot at BELOW_NORMAL priority on purpose, so the stall for lack of processor of short120d was measured at that priority, not at the NORMAL one of a real launch. The experiment of L143 compares NORMAL with ABOVE_NORMAL and stands by itself. The tool now starts it at NORMAL.
+- L147 (owner, asked for a supervised maker session on testnet, answer: "si"; first real maker orders, 2026-12-28, `results/event_testnet/maker/run2`): the second entry, a LIMIT BUY of 0.0041, filled; the user stream was connected but gave no event (the watcher named it deaf at the first order, opened it again in 1.5 s, still deaf); the cancel at the timeout was answered -2011; the bot wrote "drain remains locked", asked nothing and had no position and no stop; the watchdog of the tool stopped the session 5 s later and the end left the position open without a stop. Closed by the parent with flatten_venue.py. bar_close sessions use the stock client; the 24 hour day used the custom one of the event modes.
