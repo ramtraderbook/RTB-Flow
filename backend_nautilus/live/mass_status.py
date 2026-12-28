@@ -1479,19 +1479,17 @@ class PeriodicMassStatusReconciler:
         fast_due = self._fast_confirmation_due
         self._ask_for_leftover_protection(now)
         requested = self._read_requested
-        # bar_close lanes keep their behaviour while the stream is alive: they
-        # read only when it is down or after it was reopened.
+        # A flat, quiet bar_close session with a healthy stream keeps its
+        # behaviour; an exposed one reads at the exposure cadence.
         intrabar = getattr(
             type(self._strategy), "_live_intrabar_protection_active", None,
         )
-        waiting_trades = bool(
-            getattr(self._strategy, "_bar_close_trade_waiting", False)
-        )
         if (
             intrabar is not None and not intrabar(self._strategy)
+            and not exposed
             and not (
                 stream_down or requested or fast_due
-                or self._final_absence_cids or waiting_trades
+                or self._final_absence_cids
                 or self._pending_difference is not None
             )
         ):
@@ -1502,7 +1500,7 @@ class PeriodicMassStatusReconciler:
             # A reconnect read starts at once unless the previous read started
             # less than the normal retry interval ago; reconnects in a row can
             # never turn into a zero-spacing read loop.
-            if self._last_attempt_ms is not None:
+            if self._last_attempt_ms is not None and self._last_result is not None:
                 min_start = self._last_attempt_ms + self._retry_interval_ms
                 if now < min_start - 1e-9:
                     return
@@ -4503,6 +4501,12 @@ class PeriodicMassStatusReconciler:
                             self._unproved_in_a_row = 0
                             self._repaired_count += 1
                             self._last_repaired_ts_ms = now_ms
+                            sync = getattr(self._strategy, "_sync_live_episode_state", None)
+                            if callable(sync):
+                                try:
+                                    sync(force=True)
+                                except Exception:
+                                    pass
                             if abs(float(context.get("venue_net") or 0.0)) <= 1e-9:
                                 repaired_net = self._cache_net()
                                 if repaired_net is not None and abs(repaired_net) <= 1e-9:
