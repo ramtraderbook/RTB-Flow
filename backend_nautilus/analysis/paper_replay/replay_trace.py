@@ -170,8 +170,8 @@ def run_traced_replay(
         orig_eval_forced = TriggerEvaluator.evaluate_strategy
         orig_cooldown = YAMLSignalStrategy._check_cooldown
 
-        def _forced_maybe(self, now_ms, ts_event, price, *, discontinuity=False):
-            result = orig_maybe_forced(self, now_ms, ts_event, price, discontinuity=discontinuity)
+        def _forced_maybe(self, now_ms, ts_event, price, *args, **kwargs):
+            result = orig_maybe_forced(self, now_ms, ts_event, price, *args, **kwargs)
             try:
                 st = forced_state
                 if st is not None:

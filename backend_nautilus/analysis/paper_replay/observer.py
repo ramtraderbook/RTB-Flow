@@ -786,13 +786,14 @@ def install_observer(
         patches.append((target, name, original, had_own))
 
     def wrap_maybe(original):
-        def wrapped(self, now_ms, ts_event, price, *, discontinuity=False):
+        def wrapped(self, now_ms, ts_event, price, *args, **kwargs):
             proc = obs.proc_ms()
+            discontinuity = bool(kwargs.get("discontinuity", False))
             try:
                 obs.ensure_header(self)
             except Exception as exc:
                 obs.fail("ensure_header", exc)
-            result = original(self, now_ms, ts_event, price, discontinuity=discontinuity)
+            result = original(self, now_ms, ts_event, price, *args, **kwargs)
             try:
                 obs.record_condition(
                     self, now_ms, ts_event, price,
