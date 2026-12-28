@@ -386,7 +386,15 @@ reconnect: depth on `wss://fstream.binance.com/public`, markPrice on
 
 1. the raw `RawL2Snapshot` at the 100 ms cadence to each required raw actor
    (`Layering`, `Pulling`, `Spoofing`, `Flipping`, `LTHT`,
-   `PassiveAbsorption`, `PayMovement`, `Refreshing`); and
+   `PassiveAbsorption`, `PayMovement`, `Refreshing`), using the shared
+   exchange-time grid of `backend_nautilus/data/depth_sampling.py`: at each
+   100 ms UTC boundary `T` the snapshot contains every diff with
+   `timestamp <= T`, and is delivered once the first diff after `T` proves the
+   boundary complete (delay at most one diff, ~100 ms; empty slots repeat the
+   state as Replay does). A lost/repeated diff triggers the normal gap/no_data
+   handling: live re-seeds from REST and resumes on the next proven grid
+   boundary, while Replay reconstructs the recorded diffs and checkpoints with
+   `gap`/`reseed` flags; and
 2. once per exchange second (and on the first valid recovery sample), a
    `BucketedDepthSnapshot` built from the SAME book with the recorder's exact
    `$100` bucketing (`floor(price/100)*100`), shared bid/ask bucket population,

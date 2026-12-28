@@ -68,6 +68,7 @@ from collections import deque
 from typing import Any, Callable, Optional
 
 from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.data.depth_sampling import DepthGridSampler
 from backend_nautilus.indicators.depth.book_view import (
     BUCKETED_STORAGE_SAFETY_LEVELS_PER_SIDE,
 )
@@ -210,6 +211,9 @@ class LiveL2BookReconstructor:
         self._seed_bid_levels = 0
         self._seed_ask_levels = 0
         self._pruned_ever = False
+        self._grid = DepthGridSampler()
+        self._grid_gap_pending = False
+        self._last_diff_ts_ms: int | None = None
 
     def _prune_book(self) -> None:
         band = self._price_band_per_side_usd
@@ -310,6 +314,9 @@ class LiveL2BookReconstructor:
         self._seed_bid_levels = 0
         self._seed_ask_levels = 0
         self._pruned_ever = False
+        self._grid.reset()
+        self._grid_gap_pending = False
+        self._last_diff_ts_ms = None
 
     def apply_snapshot(self, last_update_id: int, bids: dict[float, float], asks: dict[float, float]) -> None:
         """Seed the local book from a REST snapshot. Must be called before
@@ -331,6 +338,9 @@ class LiveL2BookReconstructor:
         # Force the NEXT diff to re-validate the U/u bridge against this
         # fresh snapshot (see `process_diff`'s `_prev_u is None` branch).
         self._prev_u = None
+        self._grid.reset()
+        self._grid_gap_pending = False
+        self._last_diff_ts_ms = None
 
     def process_diff(
         self,
@@ -400,6 +410,10 @@ class LiveL2BookReconstructor:
         reseed = self._pending_reseed
         self._pending_reseed = False
         self._has_emitted = True
+        return self._snapshot_at(ts_ms, gap=gap, reseed=reseed)
+
+    def _snapshot_at(self, ts_ms: int, *, gap: bool = False,
+                     reseed: bool = False) -> RawL2Snapshot:
         ts_ns = int(ts_ms) * 1_000_000
         bid_prices = sorted(self._bids.keys(), reverse=True)
         ask_prices = sorted(self._asks.keys())
@@ -415,6 +429,87 @@ class LiveL2BookReconstructor:
             ts_event=ts_ns,
             ts_init=ts_ns,
         )
+
+    def _emit_grid_boundaries(self, boundaries: list[int]) -> list[RawL2Snapshot]:
+        out: list[RawL2Snapshot] = []
+        for ts in boundaries:
+            gap = self._grid_gap_pending
+            reseed = self._pending_reseed
+            if reseed:
+                self._pending_reseed = False
+            if gap:
+                self._grid_gap_pending = False
+            self._has_emitted = True
+            out.append(self._snapshot_at(ts, gap=gap, reseed=reseed))
+        return out
+
+    def process_diff_grid(
+        self,
+        *,
+        first_update_id: int,
+        final_update_id: int,
+        prev_final_update_id: int,
+        ts_ms: int,
+        bids: list[tuple[float, float]],
+        asks: list[tuple[float, float]],
+    ) -> list[RawL2Snapshot]:
+        """Apply one diff and return the Replay-grid snapshots it proves.
+
+        Boundaries strictly before the diff's exchange time belong to the
+        state before this diff; they are emitted now because this diff proves
+        they are complete.  The diff itself then belongs to the boundary at or
+        after ``ts_ms``, emitted later when a diff after that boundary (or an
+        explicit flush) proves it complete.
+        """
+        if not self._synced:
+            return []
+        if final_update_id <= self._last_update_id:
+            return []
+        due = self._grid.boundaries_before(ts_ms)
+        out = self._emit_grid_boundaries(due)
+
+        gap = False
+        if self._prev_u is None:
+            if not (first_update_id <= self._last_update_id + 1 <= final_update_id):
+                gap = True
+        elif prev_final_update_id != -1 and prev_final_update_id != self._prev_u:
+            gap = True
+        if gap:
+            self._desynced = True
+
+        for price, qty in bids:
+            if qty == 0:
+                self._bids.pop(price, None)
+            else:
+                self._bids[price] = qty
+        for price, qty in asks:
+            if qty == 0:
+                self._asks.pop(price, None)
+            else:
+                self._asks[price] = qty
+        self._prune_book()
+        self._prev_u = final_update_id
+        self._last_diff_ts_ms = int(ts_ms)
+        if gap:
+            self._grid_gap_pending = True
+        if self._desynced:
+            self._synced = False
+            # No later diff can complete this episode's pending boundary:
+            # deliver it now with its flags before the caller re-seeds.
+            out.extend(self._emit_grid_boundaries(
+                self._grid.boundaries_through(ts_ms),
+            ))
+        return out
+
+    def flush_grid(self) -> list[RawL2Snapshot]:
+        """Deliver pending grid boundaries at stream end (no later diff)."""
+        if self._last_diff_ts_ms is None:
+            return []
+        if not (self._has_emitted or self._pending_reseed or self._grid_gap_pending
+                or self._grid.next_boundary_ms is not None):
+            return []
+        boundaries = self._grid.boundaries_through(self._last_diff_ts_ms)
+        return self._emit_grid_boundaries(boundaries)
 
     @staticmethod
     def no_data_snapshot(instrument_id: Any, ts_ms: int) -> RawL2Snapshot:
@@ -819,7 +914,7 @@ class LiveL2FeedThread(threading.Thread):
                         leftover_nonempty = False
                         redesynced = False
                         for i, m in enumerate(replay):
-                            self._apply_and_emit(m)
+                            self._apply_and_emit(m, flush=False)
                             if not self._reconstructor.synced:
                                 # Fix #1's latch fired AGAIN mid-replay (the
                                 # fresh snapshot itself didn't cleanly
@@ -860,12 +955,16 @@ class LiveL2FeedThread(threading.Thread):
                             snapshot_fetch_failures = 0
                     continue
 
-                self._apply_and_emit(msg)
+                self._apply_and_emit(msg, flush=False)
                 # `process_diff` may itself latch a desync mid-stream (fix
                 # #1) — no extra handling needed here: the NEXT loop
                 # iteration re-checks `self._reconstructor.synced` and
                 # falls straight into the pre-sync buffering branch above,
                 # starting a fresh episode with an empty buffer.
+        # Stream closed cleanly: no later diff can complete the last pending
+        # grid boundary, so deliver it with its accumulated state.
+        for snapshot in self._reconstructor.flush_grid():
+            self._emit(snapshot)
 
     def _warn_buffer_drop_rate_limited(self) -> None:
         now = time.monotonic()  # I/O-scheduling diagnostic only.
@@ -878,8 +977,8 @@ class LiveL2FeedThread(threading.Thread):
                 _MAX_PRESYNC_BUFFER,
             )
 
-    def _apply_and_emit(self, msg: dict) -> None:
-        snap = self._reconstructor.process_diff(
+    def _apply_and_emit(self, msg: dict, *, flush: bool = True) -> None:
+        snapshots = self._reconstructor.process_diff_grid(
             first_update_id=msg["U"],
             final_update_id=msg["u"],
             prev_final_update_id=msg["pu"],
@@ -887,8 +986,10 @@ class LiveL2FeedThread(threading.Thread):
             bids=msg["bids"],
             asks=msg["asks"],
         )
-        if snap is not None:
-            self._emit(snap)
+        if flush:
+            snapshots.extend(self._reconstructor.flush_grid())
+        for snapshot in snapshots:
+            self._emit(snapshot)
 
     def _emit(self, snapshot: RawL2Snapshot) -> None:
         try:
