@@ -21,18 +21,32 @@ logger = logging.getLogger(__name__)
 # El selector comparte los modelos Zen vigentes del Generador. Las etiquetas
 # existentes y las recomendaciones de temperatura siguen siendo propias de Analysis.
 _ANALYSIS_LABELS = {
+    "claude-opus-5-6": "Claude Opus 5.6",
+    "claude-sonnet-5-6": "Claude Sonnet 5.6",
     "claude-sonnet-5-5": "Claude Sonnet 5.5",
     "claude-opus-5-5": "Claude Opus 5.5",
     "claude-fable-5-2": "Claude Fable 5.2",
     "claude-haiku-5-5": "Claude Haiku 5.5",
+    "gpt-6.3-astra": "GPT 6.3 Astra",
+    "gpt-6.2-astra": "GPT 6.2 Astra",
+    "gpt-6.2-sol": "GPT 6.2 Sol",
     "gpt-5.6-sol": "GPT 5.6 Sol",
     "gpt-5.6-terra": "GPT 5.6 Terra",
-    "gemini-3.1-pro": "Gemini 3.1 Pro",
-    "gemini-3.5-flash": "Gemini 3.5 Flash",
+    "gemini-3.6-flash": "Gemini 3.6 Flash",
+    "gemini-3.7-flash": "Gemini 3.7 Flash",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-argon": "Gemini 4 Argon",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-helium": "Gemini Helium",
+    "deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
     "deepseek-v4-pro": "DeepSeek V4 Pro",
-    "glm-5.2": "GLM 5.2",
+    "glm-5.3": "GLM 5.3",
+    "qwen3.8-flash": "Qwen 3.8 Flash",
+    "kimi-k3": "Kimi K3",
 }
-_ANALYSIS_TEMP_OVERRIDES = {"gemini-3.5-flash": 0.6, "deepseek-v4-pro": 0.6, "glm-5.2": 0.6}
+_ANALYSIS_TEMP_OVERRIDES = {"gemini-3.8-flash": 0.6, "deepseek-v4-pro": 0.6, "glm-5.3": 0.6}
 _ANALYSIS_DEFAULT = "claude-sonnet-5-5"
 _ZEN_PROVIDER = "opencode_zen"
 

@@ -27,7 +27,7 @@ def test_retired_claude_is_rejected_before_launch_and_reported_by_preflight(prov
     assert launch.status_code == 400
     message = launch.json()['detail']
     assert preflight.json()['launch']['config_errors'] == [message]
-    for model in ('claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-haiku-5-5'):
+    for model in ('claude-sonnet-5-6', 'claude-opus-5-6', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-haiku-5-5'):
         assert model in message
     assert 'claude-sonnet-4-5' in message
 

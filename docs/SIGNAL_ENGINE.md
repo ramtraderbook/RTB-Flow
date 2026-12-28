@@ -718,7 +718,13 @@ same kind of snapshot events as Replay, delivered on the node's event loop after
 every required depth actor processed that snapshot. One public book produces
 both the 100 ms raw snapshot for raw-L2 actors and a once-per-second `$100`
 bucketed snapshot (recorder bucketing/order/range/mark price) for the bucketed
-actors. Depth arrives from the routed `/public` WS and markPrice from `/market`
+actors. Raw snapshots follow the same exchange-time sampling rule as Replay
+(`backend_nautilus/data/depth_sampling.py`): one snapshot at every 100 ms UTC
+grid boundary `T`, containing every diff with `timestamp <= T`; a boundary is
+delivered when the first diff with `timestamp > T` proves it complete (at most
+one diff of delay, ~100 ms; duplicate states on empty slots are kept). Live and
+Replay therefore publish the same raw-L2 actor values (Pulling included) from
+the same diffs. Depth arrives from the routed `/public` WS and markPrice from `/market`
 on an independent connection; a bucketed snapshot requires a present mark price
 at most 10 s older than the snapshot timestamp from the recorder's `@markPrice@1s`
 semantics. Missing/stale mark price blocks only strategies reading bucketed

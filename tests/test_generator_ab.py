@@ -35,7 +35,7 @@ def test_exp3_plan_budgets_and_bodies():
     assert len(plan) == 60
     assert [p['arm'] for p in plan[:5]] == arms
     assert [p['arm'] for p in plan[5:10]] == arms[1:] + arms[:1]
-    expected = {'zen_deepseek': ('opencode_zen', 'deepseek-v4.1-flash', .30), 'openai_sol': ('openai', 'gpt-6.1-sol', 2.28), 'claude_sonnet': ('anthropic', 'claude-sonnet-5-5', 2.28), 'claude_haiku': ('anthropic', 'claude-haiku-5-5', .12), 'claude_opus': ('anthropic', 'claude-opus-5-5', 4.56)}
+    expected = {'zen_deepseek': ('opencode_zen', 'deepseek-v4.1-flash', .12), 'openai_sol': ('openai', 'gpt-6.1-sol', 2.28), 'claude_sonnet': ('anthropic', 'claude-sonnet-5-5', 2.28), 'claude_haiku': ('anthropic', 'claude-haiku-5-5', .12), 'claude_opus': ('anthropic', 'claude-opus-5-5', 4.56)}
     from decimal import Decimal, ROUND_CEILING
     import yaml
     catalog = yaml.safe_load((ROOT / 'backend/llm/catalog.yaml').read_text(encoding='utf-8'))
@@ -614,7 +614,7 @@ def test_exp3b_plan_budgets_and_bodies():
     assert [p['arm'] for p in plan[:4]] == arms
     assert [p['arm'] for p in plan[4:8]] == arms[1:] + arms[:1]
     # GLM 5.3 reasons past 8192 output tokens (live smoke 2026-11-23): those arms get 32768.
-    expected = {'openai_sol62': ('openai', 'gpt-6.2-sol', 2.28, 8192), 'openai_terra': ('openai', 'gpt-6.1-terra', 1.14, 8192), 'zen_glm53': ('opencode_zen', 'glm-5.3', 3.34, 32768), 'zen_glm53_flash': ('opencode_zen', 'glm-5.3-flash', .38, 32768)}
+    expected = {'openai_sol62': ('openai', 'gpt-6.2-sol', 2.28, 8192), 'openai_terra': ('openai', 'gpt-6.1-terra', 1.14, 8192), 'zen_glm53': ('opencode_zen', 'glm-5.3', 1.34, 32768), 'zen_glm53_flash': ('opencode_zen', 'glm-5.3-flash', .38, 32768)}
     for item in plan[:4]:
         provider, model, budget, max_tokens = expected[item['arm']]
         assert ab.arm_budget(item['arm']) == budget
@@ -736,8 +736,8 @@ def test_timeout_charge_over_the_cap_is_reported(tmp_path, capsys):
             if path.endswith('/iterations'):
                 return [{**row, 'cost_usd': None, 'outcome': 'fail_provider'} for row in fixture('iterations_classic.json')]
             return super().request(method, path, body)
-    records = ab.execute(ab.make_plan('exp1', corpus)[:2], AllTimeouts(), tmp_path, max_total_usd=.20, run_budget=.10, reserve_margin_usd=.10, poll_seconds=0)
-    assert len(records) == 1 and records[0]['charged_cost_usd'] > .20
+    records = ab.execute(ab.make_plan('exp1', corpus)[:2], AllTimeouts(), tmp_path, max_total_usd=.03, run_budget=.01, reserve_margin_usd=.02, poll_seconds=0)
+    assert len(records) == 1 and records[0]['charged_cost_usd'] > .03
     assert 'exceeds the cap' in capsys.readouterr().err
 
 

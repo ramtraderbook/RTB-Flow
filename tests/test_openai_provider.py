@@ -93,6 +93,8 @@ def test_catalog_declares_openai_provider_with_confirmed_models_and_prices():
         model_id: (m.input_price_per_1m, m.output_price_per_1m, m.context_window, m.family)
         for model_id, m in info.models.items()
     } == {
+        "gpt-6.3-astra": (8.00, 40.00, 1050000, "gpt"),
+        "gpt-6.2-astra": (8.00, 40.00, 1050000, "gpt"),
         "gpt-6-astra": (10.00, 50.00, 1050000, "gpt"),
         "gpt-6.1-sol": (2.00, 10.00, 1050000, "gpt"),
         "gpt-6.2-sol": (2.00, 10.00, 1050000, "gpt"),
@@ -105,7 +107,7 @@ def test_catalog_declares_openai_provider_with_confirmed_models_and_prices():
 
 def test_existing_provider_catalog_entries_are_unchanged():
     assert get_provider_info("anthropic").default_model == "claude-sonnet-5-5"
-    current = {"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"}
+    current = {"claude-sonnet-5-6", "claude-opus-5-6", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"}
     assert set(get_provider_info("anthropic").models) == current
     assert {m for m in get_provider_info("opencode_zen").models if m.startswith("claude-")} == current
     assert get_provider_info("opencode_zen").default_model == "deepseek-v4.1-flash"  # owner decision 2026-11-18
@@ -194,7 +196,8 @@ def test_provider_listing_reports_each_provider_from_its_own_key(keys, expected)
     openai_entry = next(entry for entry in listing if entry["provider"] == "openai")
     assert openai_entry["default_model"] == "gpt-6.1-sol"
     assert openai_entry["models"] == [
-        "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
+        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.2-sol",
+        "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
     ]
 
 
