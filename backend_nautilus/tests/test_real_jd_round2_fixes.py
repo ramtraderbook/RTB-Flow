@@ -359,7 +359,7 @@ def test_008_b_old_checkout_ledger_without_today_state_is_only_named(
         "days": {"2026-12-25": {"realized_pnl_usdt": -5.0, "declared_pnl_usdt": 0.0}},
         "updated_at_ts": time.time(),
         "tripped_days": ["2026-12-25"],
-        "unresolved_result_day": "2026-12-25",
+        "unresolved_result_day": None,
         "declared_incidents": [], "session_open": False,
     }
     old_file.write_text(json.dumps(payload), encoding="utf-8")

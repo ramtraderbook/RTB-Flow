@@ -2018,17 +2018,19 @@ def _mainnet_native_protection_enabled() -> bool:
 
 
 def _legacy_ledger_state_for_day(path: Any, day: str) -> list[str]:
-    """Today's material state in an old checkout ledger, if readable."""
+    """Refusal reasons in an old checkout ledger; unreadable refuses too."""
     try:
         raw = Path(path).read_text(encoding="utf-8")
         data = json.loads(raw)
-    except Exception:
-        return []
+    except Exception as exc:
+        return [f"unreadable old ledger ({type(exc).__name__}: {exc})"]
     if not isinstance(data, dict):
-        return []
+        return ["unreadable old ledger (not a JSON object)"]
     issues: list[str] = []
     entries = data.get("days")
-    if isinstance(entries, dict):
+    if entries is not None and not isinstance(entries, dict):
+        issues.append("unreadable old ledger (days is not an object)")
+    elif isinstance(entries, dict):
         entry = entries.get(day)
         if isinstance(entry, dict):
             for key in ("realized_pnl_usdt", "declared_pnl_usdt"):
@@ -2042,8 +2044,11 @@ def _legacy_ledger_state_for_day(path: Any, day: str) -> list[str]:
     tripped = data.get("tripped_days")
     if isinstance(tripped, list) and day in tripped:
         issues.append(f"kill switch tripped on {day}")
-    if data.get("unresolved_result_day") == day:
-        issues.append(f"unresolved result on {day}")
+    if data.get("session_open") is True:
+        issues.append("session_open is true")
+    unresolved = data.get("unresolved_result_day")
+    if unresolved is not None:
+        issues.append(f"unresolved result on {unresolved}")
     return issues
 
 
@@ -3580,7 +3585,7 @@ def _resolve_vanished_position_result(
                 persisted_position, sort_keys=True, default=str,
             )
             try:
-                ledger.declare_result(
+                effective = ledger.declare_result(
                     value, vanished_position=True, incident_key=incident_key,
                 )
             except Exception as exc:
@@ -3588,6 +3593,19 @@ def _resolve_vanished_position_result(
                     f"{lane} could not record the declared daily result in the "
                     f"daily-loss ledger: {exc}"
                 ) from exc
+            if (
+                effective == 0.0 and value < 0.0
+                and getattr(ledger, "unresolved_result_day", None) is not None
+            ):
+                log.warning(
+                    "%s: persisted open position %s was already declared for "
+                    "this incident; the declaration was not booked again. The "
+                    "unresolved-result mark for %s is kept because it may stand "
+                    "for another real loss; declare that loss separately with "
+                    "--declare-daily-result.",
+                    lane, persisted_position, ledger.unresolved_result_day,
+                )
+                return {"declared_result_usdt": value}
         log.warning(
             "%s: persisted open position %s is gone (portfolio read FLAT); "
             "operator declared the realized result=%s USDT — arming with the "

@@ -599,6 +599,18 @@ class DailyLossLedger:
         key = incident_key
         if key is None and vanished_position:
             key = f"vanished:{day}:{effective:.8f}"
+        if key is not None and key in self._declared_incidents:
+            if has_mark:
+                # The vanished incident was already booked, so never count it
+                # again; keep the mark because it may stand for another loss.
+                _log.warning(
+                    "[gate] declared result for already-booked incident %s was "
+                    "not booked again; the unresolved-result mark for %s is kept "
+                    "because it may stand for another real loss. Declare that "
+                    "loss separately to clear the mark.",
+                    key, self._unresolved_result_day,
+                )
+            return 0.0
         if has_mark:
             # The present mark is a new incident: resolve it and book once,
             # atomically, whatever its value (0 included).

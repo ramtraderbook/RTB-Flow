@@ -21,7 +21,7 @@ Branch `feat/real-operation-backend`, on top of `feat/open-intrabar-testnet` (se
 - [x] T2 — S1, S5, S6 — writer — commit: `feat(live): flatten from the venue and alert on a dead session`
 - [x] T3 — S7 — writer, after T1 and T2 — commit: `docs(live): operator guide for real operation`
 - [x] T4 — S8 — after the testnet session — commit: `feat(live): install intrabar protection in the mainnet lane, closed`
-- [ ] T6 — S1, S4, S9 — one extra round granted by the owner, four closed points (L18) — writer — commit: `fix(live): the four points of the extra round`
+- [x] T6 — S1, S4, S9 — one extra round granted by the owner, four closed points (L18) — writer — commit: `fix(live): the four points of the extra round`
 - [ ] T5 — Judgment Day of the whole branch, then merge with the gates closed
 
 ## Log
@@ -44,3 +44,4 @@ Branch `feat/real-operation-backend`, on top of `feat/open-intrabar-testnet` (se
 - L16 (minor findings of round 1): the 12 reproduced and are repaired: honest guide, alert `terminó sin confirmar plano`, the limit by the UTC day of the ledger across midnight, strict loading of the ledger, lock kept while a write can land, receipt without generated_at refused on mainnet, Layering refused there also with the override, the mark carries the day of the dead session, the supervisor reads the switch, one ledger directory per machine, a mark that cannot be written refuses with exit 2. 718 tests of the lane pass. Six campaign and approval tests fail the same on master 33bf5076 (checked by the parent).
 - L17 (Judgment Day, round 2 of 2, 91d211a5): judge B finds the six scenarios repaired and two WARNING; judge A keeps three CRITICAL. The rounds are spent and nothing was merged.
 - L18 (owner, asked with the options; answer: "Una ronda más, corta"): repair only these four points and look once more. (1) JD-A-002: the retried clean-up cancels every reduce-only order of the instrument, also the stop of a position opened by hand after the close of the bot. (2) JD-A-007: an amount that belongs to no row and appears after midnight is booked on the day of the earlier one. (3) JD-A-008: an old checkout ledger with `session_open: true` is not seen. (4) JD-A-009: a vanished position already declared is booked again when a new mark exists.
+- L19 (T6): own orders recognised by tracked id or by the `RTB-LEG` tag, a stop placed by hand is not touched; amounts without a row kept per UTC day; an old ledger with an open session, any mark or not readable refuses; a vanished position already declared is not booked again and the mark stays for another loss. 13 tests (12 red before), 1,393 related tests pass, hash 58fcc43c78e8010e.

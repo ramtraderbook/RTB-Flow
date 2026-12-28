@@ -145,7 +145,7 @@ En sesiones con órdenes y native brackets (testnet, o mainnet con `MAINNET_NATI
 | `ERROR: paper-only depth actors cannot run on testnet/mainnet` / `ERROR: replay-only depth actors cannot run live` | Quitar los actores de profundidad no permitidos fuera de paper; la profundidad sigue siempre rechazada en testnet/mainnet |
 | `Native brackets OFF ... there is NO stop at the venue` | No hay stop en el venue para esa sesión: usar native brackets si se quiere stop persistente en el venue |
 
-`--declare-daily-result <USDT>` registra el resultado realizado del día UTC cuando una posición desapareció sin proceso vivo; un valor positivo no aumenta el presupuesto disponible. Credenciales faltantes: se informa `BINANCE_FUTURES_TESTNET_API_KEY is not set` o `BINANCE_API_KEY is not set`.
+`--declare-daily-result <USDT>` registra el resultado realizado del día UTC cuando una posición desapareció sin proceso vivo; un valor positivo no aumenta el presupuesto disponible. Si la misma posición desaparecida ya fue declarada, no se vuelve a contar: la marca de resultado pendiente se conserva porque puede representar otra pérdida real, que hay que declarar aparte (el mensaje lo indica). Un ledger anterior de otro checkout con `session_open: true`, con una marca de resultado pendiente de cualquier día o ilegible también rechaza el arranque armado. Credenciales faltantes: se informa `BINANCE_FUTURES_TESTNET_API_KEY is not set` o `BINANCE_API_KEY is not set`.
 
 ## 8. Límites y lo que no cubren
 

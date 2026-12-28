@@ -9818,6 +9818,54 @@ class YAMLSignalStrategy(Strategy):
             pass
         return 0.0
 
+    def _owned_protective_order_ids(self) -> set[str]:
+        """Client order ids provably created by this bot (session or restored state).
+
+        Recognised from the tracked bracket legs, intrabar stops and the set of
+        every client order id this strategy submitted; orders restored from saved
+        state populate those same attributes.
+        """
+        ids: set[str] = set()
+        for attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
+            text = _order_cid_text(getattr(self, attr, None))
+            if text:
+                ids.add(text)
+        for attr in ("_intrabar_stop_order_ids", "_native_submitted_client_ids"):
+            values = getattr(self, attr, None)
+            if isinstance(values, (set, frozenset, list, tuple)):
+                for value in values:
+                    text = _order_cid_text(value)
+                    if text:
+                        ids.add(text)
+        return ids
+
+    def _is_own_protective_order(
+        self, order: Any, owned_ids: Optional[set[str]] = None,
+    ) -> bool:
+        """True only when a reduce-only order is provably ours.
+
+        Ownership comes from a tracked client order id (tracked bracket/stop ids,
+        session-submitted ids, or ids restored from saved state), or from the
+        RTB-LEG protective tags this strategy alone writes on its own legs. A
+        hand-opened order with its own stop carries neither.
+        """
+        if order is None or not getattr(order, "is_reduce_only", False):
+            return False
+        if not isinstance(owned_ids, set):
+            owned_ids = YAMLSignalStrategy._owned_protective_order_ids(self)
+        cid = _order_cid_text(getattr(order, "client_order_id", None))
+        if cid and cid in owned_ids:
+            return True
+        for tag in getattr(order, "tags", None) or ():
+            text = str(tag)
+            if text in ("RTB-LEG:stop_loss", "RTB-LEG:provisional_stop"):
+                return True
+            if text.startswith((
+                "RTB-LEG:take_profit", "RTB-LEG:exit", "RTB-LEG:corrective_stop",
+            )):
+                return True
+        return False
+
     def _native_bar_close_protection_remains(self) -> bool:
         for attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
             cid = getattr(self, attr, None)
@@ -9838,10 +9886,11 @@ class YAMLSignalStrategy(Strategy):
             orders = cache.orders_open(instrument_id=iid) or []
         except Exception:
             return True
+        owned_ids = YAMLSignalStrategy._owned_protective_order_ids(self)
         return any(
             order is not None
-            and getattr(order, "is_reduce_only", False)
             and not getattr(order, "is_closed", False)
+            and YAMLSignalStrategy._is_own_protective_order(self, order, owned_ids)
             for order in orders
         )
 
@@ -9959,7 +10008,14 @@ class YAMLSignalStrategy(Strategy):
         ):
             return
         try:
-            orphans = [o for o in self.cache.orders_open(instrument_id=self._instrument_id) if o.is_reduce_only]
+            owned_ids = YAMLSignalStrategy._owned_protective_order_ids(self)
+            open_orders = self.cache.orders_open(
+                instrument_id=self._instrument_id,
+            ) or []
+            orphans = [
+                o for o in open_orders
+                if YAMLSignalStrategy._is_own_protective_order(self, o, owned_ids)
+            ]
         except Exception as exc:
             logger.warning("[native][bracket] orphan sweep could not read open orders: %s", exc)
             YAMLSignalStrategy._schedule_bar_close_cancel_retry(self, now)
@@ -9984,8 +10040,8 @@ class YAMLSignalStrategy(Strategy):
                 o for o in self.cache.orders_open(
                     instrument_id=self._instrument_id,
                 ) or []
-                if getattr(o, "is_reduce_only", False)
-                and not getattr(o, "is_closed", False)
+                if not getattr(o, "is_closed", False)
+                and YAMLSignalStrategy._is_own_protective_order(self, o, owned_ids)
             ]
         except Exception:
             remaining = list(orphans)
@@ -15413,9 +15469,10 @@ class YAMLSignalStrategy(Strategy):
     def _apply_unattributed_gate_adjustment(self, delta: float) -> None:
         """Book or reverse the part of an equity change that belongs to no row.
 
-        One tracked amount remembers the UTC day it was first booked; every
-        later change and the final release are sent to that same day, in both
-        signs, so the day totals cancel exactly.
+        The temporary amount keeps the UTC day of every booked piece: a new or
+        larger amount that appears today is booked today, and a release first
+        undoes the booked amounts on the days where they were booked (newest
+        first), so no day loses its own loss while another day keeps a credit.
         """
         try:
             change = float(delta)
@@ -15423,13 +15480,31 @@ class YAMLSignalStrategy(Strategy):
             return
         if not math.isfinite(change) or abs(change) <= 1e-12:
             return
-        old = self._native_float(
-            self.__dict__.get("_native_unattributed_gate_adjustment", 0.0),
-        )
-        old_day = self.__dict__.get("_native_unattributed_gate_adjustment_day")
-        new = old + change
-        if abs(new) <= 1e-12:
-            new = 0.0
+
+        raw_lots = self.__dict__.get("_native_unattributed_gate_adjustment_lots")
+        lots: list[list] = []
+        if isinstance(raw_lots, list):
+            for item in raw_lots:
+                try:
+                    day_text = str(item[0])
+                    amount = float(item[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if day_text and math.isfinite(amount) and abs(amount) > 1e-12:
+                    lots.append([day_text, amount])
+        else:
+            old_total = self._native_float(
+                self.__dict__.get("_native_unattributed_gate_adjustment", 0.0),
+            )
+            if math.isfinite(old_total) and abs(old_total) > 1e-12:
+                old_day = self.__dict__.get("_native_unattributed_gate_adjustment_day")
+                lots.append([
+                    str(old_day) if old_day else self._ledger_current_utc_day(),
+                    old_total,
+                ])
+        total = math.fsum(amount for _, amount in lots)
+        if abs(total) <= 1e-12:
+            total = 0.0
 
         def _send(amount: float, day: str) -> None:
             if abs(amount) <= 1e-12:
@@ -15439,30 +15514,44 @@ class YAMLSignalStrategy(Strategy):
                 self, amount, {"ts_event": ts}, allow_latest_fallback=False,
             )
 
-        if abs(old) <= 1e-12 and new != 0.0:
-            day = self._ledger_current_utc_day()
-            _send(new, day)
-            self.__dict__["_native_unattributed_gate_adjustment"] = new
-            self.__dict__["_native_unattributed_gate_adjustment_day"] = day
-            return
-        if abs(old) > 1e-12 and new == 0.0:
-            day = old_day or self._ledger_current_utc_day()
-            _send(change, day)
+        today = self._ledger_current_utc_day()
+        if abs(total) <= 1e-12 or (total > 0.0) == (change > 0.0):
+            # A new amount, or a larger amount appearing today, is booked today.
+            _send(change, today)
+            lots.append([today, change])
+        else:
+            # A release first undoes the amounts on the days they were booked.
+            remaining = change
+            for lot in reversed(lots):
+                if abs(remaining) <= 1e-12:
+                    break
+                lot_day, lot_amount = lot
+                if abs(lot_amount) <= 1e-12:
+                    continue
+                if (lot_amount > 0.0) == (remaining > 0.0):
+                    continue
+                take = min(abs(lot_amount), abs(remaining))
+                sign = 1.0 if lot_amount > 0.0 else -1.0
+                undone = -sign * take
+                _send(undone, lot_day)
+                lot[1] = lot_amount + undone
+                remaining = remaining - undone
+            lots = [lot for lot in lots if abs(lot[1]) > 1e-12]
+            if abs(remaining) > 1e-12:
+                # Crossed zero: the rest is a new signed amount booked today.
+                _send(remaining, today)
+                lots.append([today, remaining])
+        new_total = math.fsum(amount for _, amount in lots)
+        if abs(new_total) <= 1e-12:
+            new_total = 0.0
+        if lots:
+            self.__dict__["_native_unattributed_gate_adjustment_lots"] = lots
+            self.__dict__["_native_unattributed_gate_adjustment"] = new_total
+            self.__dict__["_native_unattributed_gate_adjustment_day"] = lots[-1][0]
+        else:
+            self.__dict__.pop("_native_unattributed_gate_adjustment_lots", None)
             self.__dict__.pop("_native_unattributed_gate_adjustment", None)
             self.__dict__.pop("_native_unattributed_gate_adjustment_day", None)
-            return
-        if abs(old) > 1e-12 and (old > 0.0) != (new > 0.0):
-            old_anchor_day = old_day or self._ledger_current_utc_day()
-            _send(-old, old_anchor_day)
-            day = self._ledger_current_utc_day()
-            _send(new, day)
-            self.__dict__["_native_unattributed_gate_adjustment"] = new
-            self.__dict__["_native_unattributed_gate_adjustment_day"] = day
-            return
-        day = old_day or self._ledger_current_utc_day()
-        _send(change, day)
-        self.__dict__["_native_unattributed_gate_adjustment"] = new
-        self.__dict__["_native_unattributed_gate_adjustment_day"] = day
 
     def _forward_reconciled_equity_change(
         self, applied: float, row_deltas: list[tuple[float, int]],
