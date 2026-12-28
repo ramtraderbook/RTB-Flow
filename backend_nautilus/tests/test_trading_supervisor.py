@@ -1596,6 +1596,18 @@ class TestFleetStatePublisher:
             "restart_due_at": None,
             "last_exit_code": None,
             "heartbeat_ts": None,
+            "possible_open_position": None,
+            "died_with_position": False,
+            "unconfirmed_flat": False,
+            "flatten_command": None,
+            "protection_fault_count": None,
+            "safety_net_count": None,
+            "data_delay_entry_hold": None,
+            "unproved_in_a_row": None,
+            "kill_switch_tripped": None,
+            "flatten_failure": None,
+            "daily_loss_used_usdt": None,
+            "daily_loss_limit_usdt": None,
         }
 
     def test_to_fleet_dict_carries_per_node_heartbeat_ts(self, tmp_path: Any) -> None:

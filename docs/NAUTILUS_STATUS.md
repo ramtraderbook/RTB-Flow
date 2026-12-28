@@ -15,10 +15,10 @@
 
 The Rust ports and final pilot results are summarized in [program closure](research/RUST_VP_AND_CACHE_SPEED_2026_12.md). The Rust engine merged in #318–#323; Lab defaults to all 27 Rust slots since #324. The rebuilt Cribado cache (#325) has `code_hash=c8a6bfa8ef1f62c8` and covers 299 days, 2026-01-01 through 2026-10-26.
 
-- #308 adds opt-in `--native-brackets` for paper/testnet: native exchange SL/TP like backtest, default OFF; mainnet refuses it. #311 requires Campaign Replay and WFO to pass both native and `--legacy-bar-exits`; the dual pair adds no search-cost trials. Pre-existing Cribado/Replay double counting remains tracked.
-- T4 (live event trading): `evaluation.mode: interval`/`on_change` and taker LIMIT `limit_fok`/`limit_ioc` run in paper (and simulated `--testnet`) with automatic native brackets, real quote stream subscription for intrabar live (bar_close subscriptions unchanged), event-time cadence, freshness/warm-up gates, deferred execution-gate re-check, live-adapted S24-S37 (including immediate market close on a stop rejected as already triggerable when a processed trade passed it), and session/API metadata (`evaluation_mode`, `evaluation_interval_seconds`, `entry_order`, `entries_killed`) plus per-entry decision/submit/fill time and price. Real testnet order submission (`--testnet-exec`) and mainnet reject these modes/orders before any network or node work in CLI/API/supervisor (T5k/S17 closes testnet real submission until T8 is verified); `bar_close` on `--testnet-exec` is unchanged. `bar_close` live behavior and subscriptions are unchanged. Still uncovered: multi-slice growth of a partial IOC after its stop was already accepted (conservative sizing on first fill/while pending) and empirical testnet order-by-order validation remains owner-run.
+- #308 adds opt-in `--native-brackets` for paper/testnet: native exchange SL/TP like backtest, default OFF; mainnet accepts it only with `MAINNET_NATIVE_PROTECTION_ENABLED=true` (false by default, fail-closed). #311 requires Campaign Replay and WFO to pass both native and `--legacy-bar-exits`; the dual pair adds no search-cost trials. Pre-existing Cribado/Replay double counting remains tracked.
+- T4 (live event trading): `evaluation.mode: interval`/`on_change` and taker LIMIT `limit_fok`/`limit_ioc` run in paper (and simulated `--testnet`) with automatic native brackets, real quote stream subscription for intrabar live (bar_close subscriptions unchanged), event-time cadence, freshness/warm-up gates, deferred execution-gate re-check, live-adapted S24-S37 (including immediate market close on a stop rejected as already triggerable when a processed trade passed it), and session/API metadata (`evaluation_mode`, `evaluation_interval_seconds`, `entry_order`, `entries_killed`) plus per-entry decision/submit/fill time and price. Supervised testnet real order submission (`--testnet-exec`) accepts these modes/orders with native brackets (automatic for intrabar; refused without native brackets before any network or node work in CLI/API/supervisor); the supervised testnet sessions passed on 2026-12-25, and unattended use is not recommended until T17 of `odd/tasks/event-trading-live.md` is verified. Mainnet shares the testnet protection builder (T4/S9) and accepts these modes/orders/native brackets only with MAINNET_NATIVE_PROTECTION_ENABLED=true (false by default, fail-closed; the same five gates remain; depth stays refused; HTTP and supervisor never set it nor arm mainnet). `bar_close` on `--testnet-exec`, live behavior and subscriptions are unchanged. Still uncovered: multi-slice growth of a partial IOC after its stop was already accepted (conservative sizing on first fill/while pending) and empirical testnet order-by-order validation remains owner-run.
 - T5 (S7 paper L2 depth): `evaluation.mode: interval`/`on_change` paper accepts all twelve Module 3.2 depth actors behind `--allow-screening-depth-live` (SCREENING-only, non-promotable). The gate rejects before network/node without the flag; testnet/mainnet reject the eleven non-Layering actors even with the flag; existing Layering behavior outside paper and bar-close paths are unchanged. One public live book feeds raw actors at 100 ms and recorder-identical `$100` bucketed actors at 1 s (shared extractions, top-20 range/order, mark price) with all actors before the strategy on the owner loop. Gaps/reseed/disconnect/stale/REST failure hold/clear keys, block entries, keep open-position protection/exits and recover on a valid book; newest-book coalescing reports skipped counts and holds decisions on lag/superseded books in `depth_feed` snapshot/API. Load measured offline on 2,000 levels/side stays ~2–22 ms median per raw snapshot (max ~30 ms); S9 recording is already covered by Data `DepthL2RawRecorder` + `DepthHFRecorder`, no second heavy recorder added.
-- T5k (S17): real testnet order submission (`--testnet-exec`, all argparse abbreviations and supervisor refusals) is closed for `interval`/`on_change` and `limit_fok`/`limit_ioc` before network/node creation until T8 is verified; paper and simulated `--testnet` still run them, `bar_close` on testnet-exec is unchanged, and mainnet stays rejected/blocked. Protection faults are bounded in `owner.faults`, counted per session with the last fault in snapshot/API (`protection_faults`, `protection_fault_count`, `protection_fault_last`), log once per position, and `_service_corrective`/`_last_price_fallback` use the same guard. Docs: `NAUTILUS_BACKTESTER_USAGE.md`.
+- T5k (S17): real testnet order submission (`--testnet-exec`, all argparse abbreviations and supervisor paths) is closed for `interval`/`on_change` and `limit_fok`/`limit_ioc` without native brackets before network/node creation; T18 opened supervised testnet with native brackets (automatic for intrabar). The supervised testnet sessions passed on 2026-12-25; unattended use is not recommended until T17 of `odd/tasks/event-trading-live.md` is verified. Paper and simulated `--testnet` still run them and `bar_close` on testnet-exec is unchanged. Mainnet now shares the protection builder (T4/S9) and accepts these modes/orders/native brackets only with `MAINNET_NATIVE_PROTECTION_ENABLED=true`; the same five gates remain and depth stays refused. Protection faults are bounded in `owner.faults`, counted per session with the last fault in snapshot/API (`protection_faults`, `protection_fault_count`, `protection_fault_last`), log once per position, and `_service_corrective`/`_last_price_fallback` use the same guard. Docs: `NAUTILUS_BACKTESTER_USAGE.md`.
 - #309 adds testnet market data support (TRADING_HALT shim and BTCUSDT precheck, exit 2), real USDT equity, cache-based venue position reads and snapshot signature retry. #312 loads the traded instrument in execution clients so fills carry real commission and trade_id, and records every partial fill. #313 retains live Footprint trades arriving before their bar; backtest remains byte-identical to master. #310 makes approval rejection free of SQLite side effects.
 - First real native-bracket testnet trade, session `diag-forced110-902a3ea7-05`: entry 0.0018 BTC at 59,703; native STOP_MARKET SL filled at 59,669.9 in two partials, TPs expired, price loss −0.06 USDT.
 - Bit-exact backtest/live equality is not achievable given latency and real tick order; the goal is the same exit model with a measured, bounded residual. Still pending: one authorized 0.002 BTC testnet session (valid on both testnet's 0.0001 and backtest's 0.001 step) and trade-by-trade Replay comparison of its captured tape. A fill update lacking commission fields still records zero (ledger change deferred); FlowEma DeltaSnapshot subscription is routed to the venue client in live; backtest discards a trade after an empty period (pre-existing, ~0 on mainnet).
@@ -95,7 +95,7 @@ Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cer
 | Paper/live same-path gate (Phase 4) | ✅ DONE (2026-06-12) | Paper usa `nautilus_trade_fill`; `test_paper_parity` + `LiveTradeRecorder` es el gate estructural |
 | Testnet automation (B4) | ✅ DONE | Checklist/gate automatizado de smoke testnet |
 | Capital real — lane (Paso 8, `paso8-real-execution-cockpit`) | ✅ BUILT, gated OFF | `--real`/`--mainnet-exec` en `run_live_nautilus.py`; default `MAINNET_EXEC_ENABLED=false` + `MAINNET_EXEC_DRY_RUN=true` → cero órdenes. `assert_mainnet_safe` bloquea el build de `TradingNode` salvo 3 gates simultáneos (env=LIVE, `MAINNET_EXEC_ENABLED=true`, evidencia válida) + gate 4 (`--confirm-mainnet` == `MAINNET_CONFIRM_TOKEN`). HTTP (`/start`) NUNCA puede armar mainnet (solo `mode: paper\|testnet`, 400 en cualquier otro valor). Ver §4.3 |
-| Capital real (B5) — validación empírica | ⛔ BLOCKED | El lane existe pero NO está validado: falta evidencia de PnL sostenido en testnet acumulada en `logs/mainnet_evidence.json` y arming manual deliberado del operador |
+| Capital real (B5) — validación empírica | ⛔ BLOCKED | El lane existe pero NO está validado: falta evidencia de PnL sostenido de sesiones testnet reales (con prueba de venue) derivada a `logs/mainnet_evidence.json` y arming manual deliberado del operador |
 | Benchmark targets de performance | ⏳ PENDING | El playbook documenta comandos/metadata, no objetivos de velocidad |
 | Módulo 3.2 Depth en Nautilus | 🟡 PARCIAL (SCREENING) | DOM/WALLS/STACKING/EXHAUSTION (bucketed) + LAYERING (feed L2 crudo, piloto) portados como actores (SCREENING-only; requieren fresh Replay Nautilus, no Cribado). Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement también portados para Replay SCREENING, con rechazo live incondicional. Refreshing agrega Replay y API privada de observación; no prueba adquisición/paridad real ni permite ejecución live. lthttf_* sigue pendiente. El carril actual nunca promueve; cualquier promoción futura requiere evidencia empírica separada y una decisión explícita del owner; los actores depth permanecen SCREENING-only. |
 | Liquidation halt (maintenance-margin) | ✅ DONE (v1, native lane only) | `_check_liquidation` en `YAMLSignalStrategy.on_bar` (5m), AFTER el exit loop SL/TP/condition — **bar-close conservador**, NO una reescritura intrabar del `SimulatedExchange` (fast-follow diferido). Fuerza el close al precio de liquidación cross-margin (`backend_nautilus/backtest/margin_tiers.py`, tabla MMR versionada BTCUSDT USDT-M en `backend_nautilus/backtest/data/`) cuando la posición sigue abierta tras el exit loop y el peor precio del bar cruzó `liq`. Métrica evento-based `liquidation_halts` (NO reusa el flag de depleción `liquidated`); `breach_but_escaped` disclosa los casos residuales (TP-escape, dip de la vela de entrada) que el modelo bar-close no resuelve. Solo carril `nautilus_trade_fill`; compat (`TradeSimulator`) sin halt (fast-follow separado). Flag `--no-liquidation-halt` (rollback/debug). Ver `openspec/changes/archive/2026-07-12-nautilus-liquidation-halt/design.md` y `docs/NAUTILUS_BACKTESTER_USAGE.md`. **PENDIENTE**: verificar la tabla MMR seed contra el schedule LIVE de Binance antes de confiar resultados con leverage alto/posiciones grandes. |
@@ -139,6 +139,10 @@ Hasta entonces, el carril sigue siendo evidencia de sensibilidad EXPERIMENTAL; p
 
 ## 4.3 Mainnet execution lane — construido, apagado por diseño (Paso 8)
 
+**Guía del operador:** [`docs/REAL_OPERATION_GUIDE.md`](REAL_OPERATION_GUIDE.md)
+(español: antes de armar, arming en dry run y real, alertas, parada/desarme,
+rechazos y límites). Este §4.3 es la fuente del detalle técnico.
+
 `openspec/changes/archive/2026-07-07-paso8-real-execution-cockpit/` construyó el carril de ejecución mainnet
 completo pero **hard-gated OFF**. Construir el carril NO desbloqueó capital real — sigue
 requiriendo evidencia sostenida de testnet + arming manual explícito del operador.
@@ -156,13 +160,19 @@ Gates 1-3 — dentro de `assert_mainnet_safe(environment, evidence_path, min_ses
 1. `environment` resuelve a `LIVE`/mainnet (no `TESTNET`, no `None`).
 2. `MAINNET_EXEC_ENABLED=true`.
 3. `validate_mainnet_evidence(evidence_path, min_sessions)` retorna `True` — valida
-   `MAINNET_EVIDENCE_PATH` (default `logs/mainnet_evidence.json`) contra el schema
-   `{"sessions": [{"net_pnl_usdt", "ended_at", "mode": "testnet"}, ...]}`. Cada sesión
-   contada DEBE tener `mode == "testnet"` (sesión `"mainnet"`/`"backtest"`/sin `mode`
-   se descarta, nunca cuenta). Cuenta sesiones netas positivas
-   `>= max(MAINNET_MIN_TESTNET_SESSIONS, 1)` (default 20; **el operador fija N, el gate
-   nunca lo pinea en código**). `MAINNET_MIN_TESTNET_SESSIONS <= 0` es tratado como
-   mis-configuración y **nunca** auto-pasa (fail-closed, no "sin requisito").
+   `MAINNET_EVIDENCE_PATH` (default `logs/mainnet_evidence.json`) derivado por
+   `scripts/derive_mainnet_evidence.py` (nunca a mano). Schema:
+   `{"sessions": [{"session_id", "net_pnl_usdt", "ended_at", "mode": "testnet",
+   "execution_venue": "binance_testnet", "venue_order_ids": [...]}]}`. Cada sesión
+   contada DEBE tener `mode == "testnet"`, `execution_venue == "binance_testnet"` y
+   al menos un id de orden del venue no vacío en `venue_order_ids` (prueba de fills
+   reales; una sesión `--testnet` con fills simulados o un snapshot viejo nunca
+   cuenta). Además: `session_id` no vacío y distinto (dedupe), `ended_at` ISO-8601
+   no futuro/no vencido según `MAINNET_EVIDENCE_MAX_AGE_DAYS` (default 30) y
+   `net_pnl_usdt` numérico finito y `> 0`. Cuenta sesiones netas positivas
+   `>= max(MAINNET_MIN_TESTNET_SESSIONS, 1)` (`MAINNET_MIN_TESTNET_SESSIONS` default
+   20, el operador puede fijar otro valor; `<= 0` se trata como mis-configuración y
+   **nunca** auto-pasa, fail-closed).
 
 Gates 4-5 — en el call site (`scripts/run_live_nautilus.py`, fuera de
 `assert_mainnet_safe`), estrictamente DESPUÉS de que gates 1-3 pasan:
@@ -177,6 +187,18 @@ Gates 4-5 — en el call site (`scripts/run_live_nautilus.py`, fuera de
 Cualquier gate que falla → `sys.exit(2)` (gates 1-4) o queda en dry-run (gate 5); ningún
 `TradingNode` se construye si falla 1-4, y el mensaje de error identifica el gate sin
 revelar valores de `BINANCE_API_KEY`/`BINANCE_API_SECRET`.
+
+**Requisitos adicionales del arranque (fail-closed, fuera de los 5 gates):**
+mainnet exige los mismos recibos frescos de latencia y robustez que paper/testnet y
+rechaza `--allow-latency-unvalidated`/`--allow-robustness-unvalidated`; exige
+`--session-id`; rechaza `interval`/`on_change`, `limit_fok`/`limit_ioc` y
+`--native-brackets` antes de red/nodo (la negativa dice qué está cerrado y que la
+levanta una tarea posterior que instale la protección en mainnet; la sesión
+supervisada de testnet ya pasó el 2026-12-25); `--leverage` no puede superar
+`MAINNET_MAX_LEVERAGE` (default 3); antes de construir con ejecución real verifica
+por REST que el venue esté plano y abre el ledger de pérdida diaria UTC por
+lane/cuenta (si el ledger es ilegible, está bloqueado por otra sesión o el kill
+switch del día UTC sigue activado, se niega a armar).
 
 **La cadena mainnet además REQUIERE `--session-id`** (JD round-1 fix F6): sin él,
 `_resolve_session_paths` retorna los paths singleton legacy (compartidos con la
@@ -224,7 +246,9 @@ fuerte → snapshot de diagnóstico `status=reconciliation_refused` en el snapsh
 sesión → `sys.exit(2)`, todo antes de `node.run()`). El mismo refuse-to-arm aplica a la
 anomalía "sin estado persistido pero el portfolio pre-run reporta OPEN". El único caso
 que arma automáticamente es el fresh-start genuino (sin posición persistida, portfolio
-pre-run flat). El resume real mid-trade (reconciliación post-`node.run()` contra el
+pre-run flat). Un kill switch activado el mismo día UTC no se evita con una sesión
+nueva: el ledger compartido por lane/cuenta la sigue rechazando; hay que esperar al
+siguiente día UTC. El resume real mid-trade (reconciliación post-`node.run()` contra el
 venue real) es un **follow-up documentado de Paso 5**, no implementado hoy. Los paths
 paper/testnet nunca ejecutan esta reconciliación.
 
@@ -239,9 +263,10 @@ afectado (sin cambios en indicadores/señales/replay).
 | Área | Implementado en código | Límite / pendiente real |
 |------|------------------------|------------------------|
 | Balance y equity visibles | `scripts/run_live_nautilus.py`, `_read_real_account_status`: lectura best-effort del venue y `account_status.source="venue"`; fallback explícito `"internal_ledger"` | Es telemetría, no certificación de la cuenta ni del control de pérdidas. `connected` no debe interpretarse como prueba de salud del socket del venue |
-| Baseline del kill-switch | Comparación en el marco del ledger interno, inicializado con `--capital` | El helper `reanchor_session_start_equity` existe, **pero su programación automática está deshabilitada** en el publicador. Cambiar solo el baseline mezclaría equity del venue con equity interno. Falta alinear ambos lados y validar en testnet; no basta con activar el helper |
+| Límite de pérdida diaria | Ledger persistente por lane/cuenta/día UTC (`backend_nautilus/live/daily_loss_ledger.py`): resultados realizados con comisiones más pérdida abierta; reinicios y `session_id` nuevos no resetean el presupuesto; ledger ilegible o bloqueado niega el arming; `--declare-daily-result <USDT>` registra un resultado realizado desconocido de una posición desaparecida | Usa el ledger de sesión/lane/cuenta, **no** el saldo/equity real del venue; las operaciones manuales en la misma cuenta no se cuentan (pueden desalinear el límite). El tope de posición cuenta exposición abierta + entradas en curso + orden nueva. Los límites bloquean entradas y no cierran posiciones por sí solos. El baseline de sesión sigue sembrado con `--capital` (re-anclaje al equity del venue deshabilitado a propósito, falta validar ambos lados) |
 | Acceso a la API live | `backend_nautilus/api/live_routes.py`: token opt-in `RTB_LIVE_API_TOKEN` para mutaciones; guard adicional fail-closed para stop/flatten de sesiones identificadas como mainnet | Sin token, mantener la API en loopback. No presentar estos guards como autenticación de todos los endpoints ni como permiso para exposición pública |
-| Evidencia mainnet | `scripts/derive_mainnet_evidence.py` deriva el artefacto de snapshots de sesiones testnet completadas. `backend_nautilus/live/execution_gate.py` comprueba modo, PnL positivo finito, fechas válidas/frescas, IDs distintos y cantidad requerida | La herramienta existe; no prueba que se haya ejecutado ni que la evidencia actual sea suficiente. El agregado `logs/mainnet_evidence.json` no sustituye la evidencia por candidato/YAML de Campaign ni certifica autenticidad del venue |
+| Venue plano y alertas | `scripts/flatten_venue.py` (testnet por defecto, solo lectura; `--flatten` exige confirmación; mainnet con `--mainnet` y su confirmación) y `scripts/data_freshness_monitor.py` / Fleet / lista de sesiones muestran muerte con posible posición, falla de protección, kill switch, retención de entradas y diferencia sin probar; el snapshot publica `open_orders` acotado | El supervisor nunca aplana por su cuenta: muestra el comando exacto. Si el proceso muere con posición abierta, el stop queda en Binance (probado en testnet); orden: detener el bot, mirar el venue y aplanar si hace falta. La primera lectura real del comando debe hacerse en testnet antes de usarlo en mainnet |
+| Evidencia mainnet | `scripts/derive_mainnet_evidence.py` deriva el artefacto de snapshots de sesiones testnet completadas. `backend_nautilus/live/execution_gate.py` comprueba `mode=testnet`, prueba de venue (`execution_venue=binance_testnet` + `venue_order_ids`), PnL positivo finito, fechas válidas/frescas, `session_id` distintos y cantidad requerida | La herramienta existe; no prueba que se haya ejecutado ni que la evidencia actual sea suficiente. El agregado `logs/mainnet_evidence.json` no sustituye la evidencia por candidato/YAML de Campaign ni certifica autenticidad del venue. Seguí la `docs/REAL_OPERATION_GUIDE.md` para el paso a paso |
 
 El carril está construido y gateado; **no está habilitado ni validado para capital real por
 esta revisión documental**. Evidencia sostenida de testnet, configuración operativa y arming

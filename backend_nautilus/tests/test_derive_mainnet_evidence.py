@@ -80,6 +80,18 @@ def _base_snapshot(**overrides) -> dict:
         # count as evidence. Tests that need to exercise the paper-fill or
         # dry-run rejection paths override/remove this explicitly.
         "gate_status": _real_gate_status(),
+        # S2: venue where the execution client was built + proof of a real
+        # closed fill with venue order ids.
+        "execution_venue": "binance_testnet",
+        "strategy": "momentum_long",
+        "strategy_yaml_sha256": "a" * 64,
+        "trade_history": [
+            {
+                "status": "CLOSED",
+                "entry_order_id": "venue-entry-1",
+                "exit_order_id": "venue-exit-1",
+            }
+        ],
     }
     base.update(overrides)
     return base
@@ -102,8 +114,30 @@ def test_derives_genuine_testnet_positive_session(tmp_path):
             "net_pnl_usdt": 42.0,
             "ended_at": "2026-05-28T20:26:40+00:00",
             "mode": "testnet",
+            "execution_venue": "binance_testnet",
+            "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "momentum_long",
+            "strategy_yaml_sha256": "a" * 64,
         }
     ]
+
+
+def test_evidence_requires_strategy_identity(tmp_path):
+    sessions_dir = tmp_path / "sessions"
+    for sid, field in (
+        ("sess-no-strategy", "strategy"),
+        ("sess-no-sha", "strategy_yaml_sha256"),
+    ):
+        snap = _base_snapshot(session_id=sid, pnl_total=42.0)
+        del snap[field]
+        _write_snapshot(sessions_dir, sid, snap)
+
+    evidence, n_found, n_testnet_offline, n_written = deriver.build_evidence(sessions_dir)
+
+    assert n_found == 2
+    assert n_testnet_offline == 2
+    assert n_written == 0
+    assert evidence["sessions"] == []
 
 
 def test_negative_pnl_testnet_session_excluded_by_default(tmp_path):
@@ -316,7 +350,12 @@ def test_candidate_evidence_is_separate_and_bound_to_snapshot_bytes(tmp_path):
     sessions_dir = tmp_path / "sessions"
     _write_snapshot(sessions_dir, "s1", _base_snapshot(
         session_id="s1", campaign_id="c", candidate_id="id", strategy="S",
-        strategy_yaml_sha256="a" * 64, trade_history=[{"status": "CLOSED"}],
+        strategy_yaml_sha256="a" * 64,
+        trade_history=[{
+            "status": "CLOSED",
+            "entry_order_id": "venue-entry-1",
+            "exit_order_id": "venue-exit-1",
+        }],
     ))
     evidence = deriver.build_candidate_evidence(sessions_dir)
     assert evidence["sessions"][0]["snapshot_path"] == "s1/snapshot.json"
@@ -530,3 +569,74 @@ def test_roundtrip_deriver_output_all_stale_fails_validation(tmp_path):
     assert validate_mainnet_evidence(
         str(out_path), min_sessions=3, max_age_days=30, now=now,
     ) is False
+
+
+# ── S2: only real testnet venue sessions with filled trades count ───────────
+
+def test_snapshot_without_execution_venue_is_skipped_with_reason(tmp_path, caplog):
+    sessions_dir = tmp_path / "sessions"
+    snap = _base_snapshot(session_id="old-snapshot")
+    del snap["execution_venue"]
+    _write_snapshot(sessions_dir, "old-snapshot", snap)
+
+    with caplog.at_level("INFO"):
+        evidence, _, _, n_written = deriver.build_evidence(sessions_dir)
+
+    assert n_written == 0
+    assert evidence["sessions"] == []
+    assert "execution_venue" in caplog.text
+
+
+def test_simulated_and_mainnet_execution_venue_never_count(tmp_path):
+    sessions_dir = tmp_path / "sessions"
+    for sid, venue in (("sim", "simulated"), ("mn", "binance_mainnet"), ("bad", None)):
+        snap = _base_snapshot(session_id=sid, execution_venue=venue)
+        if venue is None:
+            del snap["execution_venue"]
+        _write_snapshot(sessions_dir, sid, snap)
+
+    evidence, _, _, n_written = deriver.build_evidence(sessions_dir)
+    assert n_written == 0
+    assert evidence["sessions"] == []
+
+
+def test_testnet_venue_without_closed_trade_venue_ids_never_counts(tmp_path, caplog):
+    sessions_dir = tmp_path / "sessions"
+    cases = [
+        ("no-trades", []),
+        ("open-trade", [{"status": "OPEN", "entry_order_id": "oe", "exit_order_id": "xe"}]),
+        ("no-venue-ids", [{"status": "CLOSED"}]),
+        ("entry-only", [{"status": "CLOSED", "entry_order_id": "oe"}]),
+        ("exit-only", [{"status": "CLOSED", "exit_order_id": "xe"}]),
+    ]
+    for sid, trades in cases:
+        _write_snapshot(
+            sessions_dir, sid,
+            _base_snapshot(session_id=sid, trade_history=trades),
+        )
+
+    with caplog.at_level("INFO"):
+        evidence, _, _, n_written = deriver.build_evidence(sessions_dir)
+
+    assert n_written == 0
+    assert evidence["sessions"] == []
+    assert "venue order ids" in caplog.text
+
+
+def test_real_testnet_venue_snapshot_with_venue_filled_closed_trade_counts(tmp_path):
+    sessions_dir = tmp_path / "sessions"
+    _write_snapshot(
+        sessions_dir, "real-venue",
+        _base_snapshot(
+            session_id="real-venue", pnl_total=7.5,
+            trade_history=[
+                {"status": "OPEN", "entry_order_id": "oe0"},
+                {"status": "CLOSED", "entry_order_id": "oe1", "exit_order_id": "xe1"},
+            ],
+        ),
+    )
+    evidence, _, _, n_written = deriver.build_evidence(sessions_dir)
+    assert n_written == 1
+    entry = evidence["sessions"][0]
+    assert entry["execution_venue"] == "binance_testnet"
+    assert entry["venue_order_ids"] == ["oe1", "xe1"]

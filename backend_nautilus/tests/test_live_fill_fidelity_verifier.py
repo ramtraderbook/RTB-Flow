@@ -54,7 +54,13 @@ def test_legacy_and_evidence(tmp_path):
     session.mkdir(parents=True)
     (session / "snapshot.json").write_text(json.dumps(dict(
         mode="testnet", status="offline", pnl_total=10, heartbeat_ts=1796206080420,
-        gate_status=dict(enabled=True, dry_run=False)
+        gate_status=dict(enabled=True, dry_run=False),
+        execution_venue="binance_testnet",
+        trade_history=[{
+            "status": "CLOSED",
+            "entry_order_id": "venue-entry-1",
+            "exit_order_id": "venue-exit-1",
+        }],
     )), encoding="utf-8")
     before = derive_sessions(root)
     assert before[0][0]["net_pnl_usdt"] == 10

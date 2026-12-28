@@ -23,6 +23,7 @@
  */
 import { useCallback, useState } from 'react'
 import useFleetState, { type FleetNode } from '../hooks/useFleetState'
+import SessionSafetySummary from '../components/nautilus/SessionSafetySummary'
 
 // ── Shared styles (mirrors SessionSelector CARD/LABEL) ──────────────────────
 
@@ -223,79 +224,83 @@ function FleetNodeRow({
       data-session-id={node.session_id}
       style={{
         display: 'flex',
-        alignItems: 'center',
-        gap: 12,
+        flexDirection: 'column',
+        gap: 4,
         padding: '8px 10px',
         borderRadius: 4,
         border: '1px solid var(--color-border)',
         marginBottom: 6,
       }}
     >
-      <StatusDot state={state} />
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <StatusDot state={state} />
 
-      <span
-        style={{
-          fontFamily: 'monospace',
-          fontSize: 12,
-          color: 'var(--color-text)',
-          flex: '1 1 auto',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-        }}
-        title={node.session_id}
-      >
-        {node.strategy ?? node.name ?? node.session_id}
-      </span>
+        <span
+          style={{
+            fontFamily: 'monospace',
+            fontSize: 12,
+            color: 'var(--color-text)',
+            flex: '1 1 auto',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+          title={node.session_id}
+        >
+          {node.strategy ?? node.name ?? node.session_id}
+        </span>
 
-      <span style={{ fontFamily: 'monospace', fontSize: 10, color: 'var(--color-text-muted)', minWidth: 90, textAlign: 'right' }}>
-        {node.session_id}
-      </span>
+        <span style={{ fontFamily: 'monospace', fontSize: 10, color: 'var(--color-text-muted)', minWidth: 90, textAlign: 'right' }}>
+          {node.session_id}
+        </span>
 
-      <span style={{ minWidth: 74, textAlign: 'right' }}>
-        <StatusBadge state={state} />
-      </span>
+        <span style={{ minWidth: 74, textAlign: 'right' }}>
+          <StatusBadge state={state} />
+        </span>
 
-      <span style={{ fontFamily: 'monospace', fontSize: 11, color: 'var(--color-text-secondary)', minWidth: 40, textAlign: 'right' }}>
-        {typeof node.restarts_in_window === 'number' ? node.restarts_in_window : '—'}
-      </span>
+        <span style={{ fontFamily: 'monospace', fontSize: 11, color: 'var(--color-text-secondary)', minWidth: 40, textAlign: 'right' }}>
+          {typeof node.restarts_in_window === 'number' ? node.restarts_in_window : '—'}
+        </span>
 
-      <span data-testid="fleet-age-cell" style={{ fontFamily: 'monospace', fontSize: 11, color: 'var(--color-text-muted)', minWidth: 44, textAlign: 'right' }}>
-        {fmtAge(node.heartbeat_ts != null && observedAt != null ? observedAt - node.heartbeat_ts : null)}
-      </span>
+        <span data-testid="fleet-age-cell" style={{ fontFamily: 'monospace', fontSize: 11, color: 'var(--color-text-muted)', minWidth: 44, textAlign: 'right' }}>
+          {fmtAge(node.heartbeat_ts != null && observedAt != null ? observedAt - node.heartbeat_ts : null)}
+        </span>
 
-      <span style={{ fontFamily: 'monospace', fontSize: 10, color: 'var(--color-text-muted)', minWidth: 70, textAlign: 'right' }}>
-        {backoffInfo(node)}
-      </span>
+        <span style={{ fontFamily: 'monospace', fontSize: 10, color: 'var(--color-text-muted)', minWidth: 70, textAlign: 'right' }}>
+          {backoffInfo(node)}
+        </span>
 
-      <div style={{ display: 'flex', gap: 6, minWidth: 190, justifyContent: 'flex-end', alignItems: 'center' }}>
-        {feedback && (
-          <span style={{ fontFamily: 'monospace', fontSize: 9, color: feedback.color, marginRight: 4 }}>
-            {feedback.text}
-          </span>
-        )}
-        <ActionButton
-          label="START"
-          color="#22c55e"
-          disabled={!canStart}
-          pending={pending}
-          onClick={() => onStart(node.session_id)}
-        />
-        <ActionButton
-          label="STOP"
-          color="#ef4444"
-          disabled={!canStop}
-          pending={pending}
-          onClick={() => onStop(node.session_id)}
-        />
-        <ActionButton
-          label="RESTART"
-          color="#f59e0b"
-          disabled={false}
-          pending={pending}
-          onClick={() => onRestart(node.session_id)}
-        />
+        <div style={{ display: 'flex', gap: 6, minWidth: 190, justifyContent: 'flex-end', alignItems: 'center' }}>
+          {feedback && (
+            <span style={{ fontFamily: 'monospace', fontSize: 9, color: feedback.color, marginRight: 4 }}>
+              {feedback.text}
+            </span>
+          )}
+          <ActionButton
+            label="START"
+            color="#22c55e"
+            disabled={!canStart}
+            pending={pending}
+            onClick={() => onStart(node.session_id)}
+          />
+          <ActionButton
+            label="STOP"
+            color="#ef4444"
+            disabled={!canStop}
+            pending={pending}
+            onClick={() => onStop(node.session_id)}
+          />
+          <ActionButton
+            label="RESTART"
+            color="#f59e0b"
+            disabled={false}
+            pending={pending}
+            onClick={() => onRestart(node.session_id)}
+          />
+        </div>
       </div>
+
+      <SessionSafetySummary fields={node} />
     </div>
   )
 }

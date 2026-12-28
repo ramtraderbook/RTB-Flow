@@ -210,6 +210,14 @@ def _make_publisher(args_kwargs, node, reconciliation=FRESH_START):
     return pub, strategy
 
 
+def _scheduled_position_checks(loop):
+    """Only the post-connect check calls, ignoring other loop callbacks."""
+    return [
+        call for call in loop.call_soon_threadsafe.call_args_list
+        if call.args and call.args[0] is runner._run_post_connect_position_check
+    ]
+
+
 def test_publisher_schedules_check_once_on_real_lane_when_running():
     node = MagicMock()
     node.is_running = True
@@ -220,13 +228,13 @@ def test_publisher_schedules_check_once_on_real_lane_when_running():
 
     pub._build_snapshot()
     assert pub._post_connect_check_scheduled is True
-    assert loop.call_soon_threadsafe.call_count == 1
-    scheduled_fn = loop.call_soon_threadsafe.call_args[0][0]
-    assert scheduled_fn is runner._run_post_connect_position_check
+    scheduled = _scheduled_position_checks(loop)
+    assert len(scheduled) == 1
+    assert scheduled[0].args[0] is runner._run_post_connect_position_check
 
     # Second tick: latch prevents a second schedule call.
     pub._build_snapshot()
-    assert loop.call_soon_threadsafe.call_count == 1
+    assert len(_scheduled_position_checks(loop)) == 1
 
 
 def test_publisher_never_schedules_on_paper_lane():
@@ -239,7 +247,7 @@ def test_publisher_never_schedules_on_paper_lane():
 
     pub._build_snapshot()
     assert pub._post_connect_check_scheduled is False
-    assert loop.call_soon_threadsafe.call_count == 0
+    assert _scheduled_position_checks(loop) == []
 
 
 def test_publisher_waits_for_is_running_before_scheduling():
@@ -252,12 +260,12 @@ def test_publisher_waits_for_is_running_before_scheduling():
 
     pub._build_snapshot()
     assert pub._post_connect_check_scheduled is False
-    assert loop.call_soon_threadsafe.call_count == 0
+    assert _scheduled_position_checks(loop) == []
 
     node.is_running = True
     pub._build_snapshot()
     assert pub._post_connect_check_scheduled is True
-    assert loop.call_soon_threadsafe.call_count == 1
+    assert len(_scheduled_position_checks(loop)) == 1
 
 
 def test_publisher_snapshot_surfaces_alert_field(monkeypatch):

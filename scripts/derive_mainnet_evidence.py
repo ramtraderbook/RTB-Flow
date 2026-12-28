@@ -130,6 +130,31 @@ def _read_snapshot(session_dir: Path) -> Optional[dict]:
     return data
 
 
+def _closed_trade_venue_order_ids(snapshot: dict) -> list[str]:
+    """Venue order ids from CLOSED trades in the snapshot (S2 proof).
+
+    A trade row must carry BOTH its venue entry order id and venue exit order
+    id; a closed trade without venue ids cannot prove real venue fills.
+    """
+    ids: set[str] = set()
+    trades = snapshot.get("trade_history")
+    if not isinstance(trades, list):
+        return []
+    for trade in trades:
+        if not isinstance(trade, dict) or trade.get("status") != "CLOSED":
+            continue
+        entry_id = trade.get("entry_order_id")
+        exit_id = trade.get("exit_order_id")
+        if isinstance(entry_id, bool) or isinstance(exit_id, bool):
+            continue
+        entry_text = str(entry_id).strip() if entry_id is not None else ""
+        exit_text = str(exit_id).strip() if exit_id is not None else ""
+        if entry_text and exit_text:
+            ids.add(entry_text)
+            ids.add(exit_text)
+    return sorted(ids)
+
+
 def _derive_entry(session_dir: Path, snapshot: dict) -> Optional[dict]:
     """Extrae una entrada de evidencia desde un snapshot crudo, o None si la
     sesion no califica (con el motivo logueado).
@@ -150,6 +175,11 @@ def _derive_entry(session_dir: Path, snapshot: dict) -> Optional[dict]:
         cuando la strategy tiene un `execution_gate` inyectado — None en
         el path paper default. Sin este chequeo, N sesiones de puro
         paper-fill podrian satisfacer el gate de capital real.
+      - execution_venue == "binance_testnet" (S2): el snapshot declara
+        donde se construyo el execution client; solo el testnet real cuenta.
+        Un snapshot viejo sin el campo no cuenta (y se loguea el motivo).
+      - al menos un trade CLOSED con venue order ids (entry_order_id y
+        exit_order_id no vacios): prueba que hubo fills reales en el venue.
       - pnl_total presente y numerico (se mapea a net_pnl_usdt).
       - heartbeat_ts presente y valido (epoch ms) — se usa como ended_at
         porque la escritura final ('status'='offline') se hace luego de
@@ -198,6 +228,25 @@ def _derive_entry(session_dir: Path, snapshot: dict) -> Optional[dict]:
         )
         return None
 
+    execution_venue = snapshot.get("execution_venue")
+    if execution_venue != "binance_testnet":
+        _log.info(
+            "skip %s: execution_venue=%r (a session only counts when its orders "
+            "executed at the testnet venue, 'binance_testnet'; missing/old "
+            "snapshots and simulated fills do not count)",
+            session_dir.name, execution_venue,
+        )
+        return None
+
+    venue_order_ids = _closed_trade_venue_order_ids(snapshot)
+    if not venue_order_ids:
+        _log.info(
+            "skip %s: no CLOSED trade with venue order ids (entry_order_id/exit_order_id) "
+            "— cannot prove orders really filled at the testnet venue",
+            session_dir.name,
+        )
+        return None
+
     pnl_raw = snapshot.get("pnl_total")
     try:
         net_pnl_usdt = float(pnl_raw)
@@ -213,12 +262,30 @@ def _derive_entry(session_dir: Path, snapshot: dict) -> Optional[dict]:
         return None
 
     session_id = snapshot.get("session_id") or session_dir.name
+    strategy = snapshot.get("strategy")
+    strategy_yaml_sha256 = snapshot.get("strategy_yaml_sha256")
+    if (
+        not isinstance(strategy, str) or not strategy.strip()
+        or not isinstance(strategy_yaml_sha256, str)
+        or not strategy_yaml_sha256.strip()
+    ):
+        _log.info(
+            "skip %s for mainnet evidence: strategy=%r strategy_yaml_sha256=%r "
+            "(evidence must carry the strategy identity that traded)",
+            session_dir.name, strategy, strategy_yaml_sha256,
+        )
+        strategy = None
+        strategy_yaml_sha256 = None
 
     return {
         "session_id": str(session_id),
         "net_pnl_usdt": net_pnl_usdt,
         "ended_at": ended_at_dt.isoformat(),
         "mode": "testnet",
+        "execution_venue": "binance_testnet",
+        "venue_order_ids": venue_order_ids,
+        "strategy": strategy,
+        "strategy_yaml_sha256": strategy_yaml_sha256,
     }
 
 
@@ -269,7 +336,13 @@ def build_evidence(
     mantiene el artefacto alineado 1:1 con lo que el gate realmente cuenta.
     """
     entries, n_found, n_testnet_offline = derive_sessions(sessions_dir)
-    qualifying = [e for e in entries if e["net_pnl_usdt"] > min_net_pnl]
+    qualifying = [
+        e for e in entries
+        if e["net_pnl_usdt"] > min_net_pnl
+        and isinstance(e.get("strategy"), str) and e["strategy"].strip()
+        and isinstance(e.get("strategy_yaml_sha256"), str)
+        and e["strategy_yaml_sha256"].strip()
+    ]
     return {"sessions": qualifying}, n_found, n_testnet_offline, len(qualifying)
 
 
@@ -283,9 +356,10 @@ def build_candidate_evidence(sessions_dir: Path) -> dict:
         gate = snapshot.get("gate_status")
         fields = ("campaign_id", "candidate_id", "strategy", "strategy_yaml_sha256")
         if not (snapshot.get("status") == "offline" and snapshot.get("mode") == "testnet"
+                and snapshot.get("execution_venue") == "binance_testnet"
                 and isinstance(gate, dict) and gate.get("enabled") is True
                 and gate.get("dry_run") is False and all(isinstance(snapshot.get(k), str) and snapshot[k] for k in fields)
-                and any(isinstance(t, dict) and t.get("status") == "CLOSED" for t in snapshot.get("trade_history", []))):
+                and _closed_trade_venue_order_ids(snapshot)):
             continue
         path = session_dir / "snapshot.json"
         references.append({"session_id": str(snapshot.get("session_id") or session_dir.name),
