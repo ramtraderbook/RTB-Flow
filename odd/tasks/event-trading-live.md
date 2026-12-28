@@ -84,6 +84,7 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - [x] T6 — S8 — Judgment Day (ESCALATED, L25; remaining defect repaired in T5h)
 - [x] T7a — S9 — writer — commit: `feat(live): compare a paper session with its Replay` (branch feat/paper-replay-compare)
 - [x] T7 — S9 — paper run and comparison — parent
+- [ ] T43 — S26 — find and repair what is left of the depth difference in a real live session (L145) — commit: `fix(live): count each trade in the depth sample it belongs to`
 
 ## Log
 
@@ -230,3 +231,4 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - L142 (T41): the first stall caught with its reason: the loop thread was Ready, machine at 93.7 %, no hard fault: it did not get a processor. A second one of 0.7 s waited on a lock (WrAlertByThreadId). The memory theory of L138 is refuted.
 - L143 (T41): with 80 busy threads on 20 processors the loop had 36 stalls over 300 ms (max 1.2 s) at NORMAL priority and none at ABOVE_NORMAL; a live session raises itself to ABOVE_NORMAL (`RTB_LIVE_ABOVE_NORMAL=0` switches it off). Open: the wait on a lock coincides with the L2 recorder writing a 32 MB parquet shard (some 2 s, once a minute, only in sessions with depth strategies): correlation, not proof; nothing changed there.
 - L144 (correction of L142 and L143): the paper tool `run_paper.py` started the bot at BELOW_NORMAL priority on purpose, so the stall for lack of processor of short120d was measured at that priority, not at the NORMAL one of a real launch. The experiment of L143 compares NORMAL with ABOVE_NORMAL and stands by itself. The tool now starts it at NORMAL.
+- L145 (short90f, 90 minutes of paper SHORT with T41 and T42 at normal launch priority): no stall, accounts exact, 99.9 % of the live samples on the 100 ms grid. Pulling pairs equal to Replay 11.85 % (0 % before), typical difference 0.5 BTC (4.8 before), same side of the condition 98.88 % (96.5 before); the difference comes and goes, it does not grow. 21 of 53 trades matched, 58 of the 61 unmatched follow from a shift of position or cooldown, 3 at the start unexplained. L141 was measured with the trades fed in order of exchange time, which a live session does not have: suspicion, not proved, trades arrive after the book sample they belong to (median delay 280 ms against 145 ms of the quotes).
