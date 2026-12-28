@@ -20,7 +20,7 @@ Branch `feat/real-operation-backend`, on top of `feat/open-intrabar-testnet` (se
 - [x] T1 — S1, S2, S3, S4 — writer — commit: `fix(live): count only real testnet evidence and keep the daily loss`
 - [x] T2 — S1, S5, S6 — writer — commit: `feat(live): flatten from the venue and alert on a dead session`
 - [x] T3 — S7 — writer, after T1 and T2 — commit: `docs(live): operator guide for real operation`
-- [ ] T4 — S8 — after the testnet session — commit: `feat(live): install intrabar protection in the mainnet lane, closed`
+- [x] T4 — S8 — after the testnet session — commit: `feat(live): install intrabar protection in the mainnet lane, closed`
 - [ ] T5 — Judgment Day of the whole branch, then merge with the gates closed
 
 ## Log
@@ -38,3 +38,4 @@ Branch `feat/real-operation-backend`, on top of `feat/open-intrabar-testnet` (se
 - L11 (merge of origin/master with testnet open, PR #441): the ledger was opened before the wiring check, so a refused start left its lock held; now it is opened after. Guide and documents say that testnet accepts event modes under supervision. T4 is unblocked by the supervised sessions and waits for T17 of the event document.
 - L12 (joined with master 261d9977, 2026-12-27): 8 conflicts, both sides kept. The daily loss ledger counts each close once, also the late shutdown booking and later corrections; a writer thread saves it, so the loop never waits for the disk; the file is marked as open before the node runs, and after a death the next armed start of that UTC day refuses until `--declare-daily-result`. An armed start already asked the venue for the position and the orders before it built the node; the refusal now shows the flatten command. The 12 refusals of event modes on mainnet are the same as before. 3,646 tests pass in parts and 585 after the last edit. Known: a position opened by hand while the bot is flat does not count in the limit; giving up of the supervisor shows in the fleet page and not in Telegram.
 - L13 (decision of the parent, 2026-12-28): the supervised testnet day passed (23 h, 29,243 of 29,243 reads with the full stop) and the closePosition net was proved on testnet, so T4 starts with S9. The owner opens it when they need it, by configuration and not by an edit of the code; nothing is armed by this work.
+- L14 (T4): one builder for testnet-exec and mainnet; `MAINNET_NATIVE_PROTECTION_ENABLED` false by default; in dry run every writing call is blocked: the four order methods of the strategy, the direct HTTP calls of the net and of the reconciler, and the leverage at connect; after a kill switch trip stops, closes and the net keep working (the parent checked that every place that disables the gate also marks the trip). 725 tests of the lane pass. Judgment Day follows.

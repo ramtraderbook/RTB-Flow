@@ -743,7 +743,7 @@ synthetic dry_run reachability + emission check.
    `limit_fok`/`limit_ioc` with native brackets (automatic for intrabar;
    refused without them); the supervised testnet sessions passed on
    2026-12-25. Unattended use is not recommended until T17 of
-   `odd/tasks/event-trading-live.md` is verified; mainnet keeps refusing them.
+   `odd/tasks/event-trading-live.md` is verified. Mainnet shares the same protection and accepts them only with `MAINNET_NATIVE_PROTECTION_ENABLED=true` (false by default, fail-closed; the same five gates remain; depth stays refused; HTTP and supervisor never set it nor arm mainnet).
 
 **Run:**
 ```bash
@@ -907,12 +907,13 @@ only (trades still drive the strategy but do not advance the simulated book
 clock); the strategy submits at the decision trade when that book is not older
 than the decision, never from a stale burst. After a TP1 partial the live stop
 is resized to the confirmed remainder for all intrabar entry types. Mainnet
-(`--real`/`--mainnet-exec`) also rejects `interval`/`on_change`,
-`limit_fok`/`limit_ioc` and `--native-brackets` with exit 2 before any network
-or node work (CLI, API and supervisor); it stays refused until a later task
-installs their protection in the mainnet lane (the supervised testnet session
-already passed). Depth actors remain SCREENING-only and are rejected outside
-paper as documented in the operator guide. Testnet restart with a persisted
+(`--real`/`--mainnet-exec`) shares the same protection builder as testnet and
+accepts `interval`/`on_change`, `limit_fok`/`limit_ioc` and `--native-brackets`
+only when `MAINNET_NATIVE_PROTECTION_ENABLED=true` (false by default,
+fail-closed); with it false every refusal stays as before (exit 2 before
+network/node work), and with it true the same five gates still apply. Depth
+actors remain SCREENING-only and are rejected outside paper as documented in
+the operator guide. Testnet restart with a persisted
 open position still refuses to arm (fail-closed reconciliation); paper Sandbox
 boots flat. Session snapshots/API listings include `evaluation_mode`,
 `evaluation_interval_seconds`, `entry_order`, `entries_killed`, and per-entry
@@ -1037,7 +1038,7 @@ in live mode, regardless of `BacktestConfig.native_bracket_exits`; `--native-bra
 is the paper/testnet opt-in for bar-close strategies. Exception: intrabar
 `evaluation.mode: interval`/`on_change` strategies always use native brackets in
 paper/testnet (automatic, logged) because there is no bar-close exit alternative
-inside the bar; mainnet rejects those modes. Default B remains the bar-close
+inside the bar; mainnet accepts those modes only with `MAINNET_NATIVE_PROTECTION_ENABLED=true` (the same five gates remain). Default B remains the bar-close
 model for SL and other exits; maker paper/testnet may opt into a resting
 post-only TP without changing the SL model. See `docs/NAUTILUS_STATUS.md` for
 the default-flip criteria.

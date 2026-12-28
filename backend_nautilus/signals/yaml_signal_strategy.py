@@ -59,7 +59,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, DataType, TradeTick
-from nautilus_trader.model.enums import BarAggregation, OrderType, PriceType
+from nautilus_trader.model.enums import (
+    BarAggregation, OrderSide, OrderType, PositionSide, PriceType, TimeInForce,
+)
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
@@ -510,6 +512,82 @@ class YAMLSignalStrategy(Strategy):
     # None), so a same-bar re-entered position can never be wrongly wiped.
     _TENTATIVE_POSITION_ID = object()
     _OWNER_FAULT = object()
+
+    # ── Live write gate (T4/S9): dry run or a disabled gate writes nothing ───
+    def _live_write_allowed(self) -> bool:
+        """True when a live-venue write may leave this process.
+
+        Backtest and paper without a gate stay unchanged. On the real-venue
+        lanes the same gate governs every write: dry_run blocks all of them,
+        a gate disabled before arming blocks all, and after a kill-switch trip
+        (`_tripped`) protection writes (stops, cancels, closes, net) stay
+        allowed while entries remain blocked upstream by allow_entry.
+        """
+        cfg = getattr(self, "_config", None)
+        if not getattr(cfg, "live_mode", False):
+            return True
+        gate = getattr(cfg, "execution_gate", None)
+        if gate is None:
+            return True
+        if getattr(gate, "dry_run", True):
+            return False
+        return bool(getattr(gate, "enabled", False) or getattr(gate, "_tripped", False))
+
+    def _block_live_write(self, what: str) -> None:
+        logger.warning(
+            "[gate] %s blocked: live writes are closed by dry run or a disabled gate",
+            what,
+        )
+
+    def submit_order(self, order, position_id=None, client_id=None, params=None):
+        if not self._live_write_allowed():
+            self._block_live_write("submit_order")
+            return False
+        return super().submit_order(
+            order, position_id=position_id, client_id=client_id, params=params,
+        )
+
+    def cancel_order(self, order, client_id=None, params=None):
+        if not self._live_write_allowed():
+            self._block_live_write("cancel_order")
+            return False
+        return super().cancel_order(order, client_id=client_id, params=params)
+
+    def modify_order(self, order, quantity=None, price=None, trigger_price=None,
+                     client_id=None, params=None):
+        if not self._live_write_allowed():
+            self._block_live_write("modify_order")
+            return False
+        return super().modify_order(
+            order, quantity=quantity, price=price, trigger_price=trigger_price,
+            client_id=client_id, params=params,
+        )
+
+    def close_all_positions(
+        self, instrument_id, position_side=PositionSide.NO_POSITION_SIDE,
+        client_id=None, tags=None, time_in_force=TimeInForce.GTC,
+        reduce_only=True, quote_quantity=False, params=None,
+    ):
+        if not self._live_write_allowed():
+            self._block_live_write("close_all_positions")
+            return False
+        return super().close_all_positions(
+            instrument_id, position_side=position_side, client_id=client_id,
+            tags=tags, time_in_force=time_in_force, reduce_only=reduce_only,
+            quote_quantity=quote_quantity, params=params,
+        )
+
+    def cancel_all_orders(
+        self, instrument_id, order_side=OrderSide.NO_ORDER_SIDE,
+        client_id=None, params=None,
+    ):
+        if not self._live_write_allowed():
+            self._block_live_write("cancel_all_orders")
+            return False
+        return super().cancel_all_orders(
+            instrument_id, order_side=order_side, client_id=client_id,
+            params=params,
+        )
 
     # ── Live intrabar protection owner (T5j) ──────────────────────────────
     def _protection_owner(self) -> IntrabarProtection:
@@ -2497,6 +2575,9 @@ class YAMLSignalStrategy(Strategy):
 
         It gets one reduce-only STOP_MARKET at the stop level of its own signal
         when the venue/cache position is untracked; never a guessed level."""
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "shutdown late entry protect")
+            return False
         pos = self.__dict__.get("_shutdown_late_position")
         if pos is None:
             return False
@@ -2563,6 +2644,9 @@ class YAMLSignalStrategy(Strategy):
 
     def _shutdown_late_stop_answered(self, now_ms: float) -> bool:
         """True once the close of a late fill may leave (stop first)."""
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "shutdown late entry protect")
+            return False
         if self.__dict__.get("_shutdown_late_stop_refused", False):
             return True
         cid = self.__dict__.get("_shutdown_late_stop_cid")
@@ -8969,6 +9053,9 @@ class YAMLSignalStrategy(Strategy):
 
     def _submit_bracket_sl(self, side, quantity, trigger_price) -> bool:
         from nautilus_trader.model.enums import TriggerType
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "stop_loss submit")
+            return False
 
         try:
             sl = self.order_factory.stop_market(
@@ -9007,6 +9094,9 @@ class YAMLSignalStrategy(Strategy):
         self, leg: int, side: Any, quantity: Any, price: Any, *, post_only: bool,
         fallback: bool = False,
     ) -> None:
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, f"take_profit_{leg} submit")
+            return
         id_attr = f"_bracket_tp{leg}_id"
         # Opt-in orders bind their ID before submit so a synchronous reject or
         # fallback fill resolves the right leg and cannot lose the new ID.
@@ -9109,6 +9199,9 @@ class YAMLSignalStrategy(Strategy):
         resized to the exchange-confirmed remainder on the TP1 partial close (see
         `_resize_bracket_sl_to_remaining`), not because reduce_only would cap it.
         """
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "protective orders")
+            return False
         if _live_intrabar_active(self):
             now = self._owner_now_ms(None)
             if grow:
@@ -9353,6 +9446,9 @@ class YAMLSignalStrategy(Strategy):
         # quantity). Never send one live; the venue stop keeps its last accepted
         # trigger (booked as stop_loss) and the strategy level is enforced by the
         # bar-close backstop. reduce-only caps an oversized SL quantity.
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "stop_loss modify")
+            return False
         if self._live_native_brackets_active():
             self._bracket_sl_venue_stale = True
             return False
@@ -9403,6 +9499,9 @@ class YAMLSignalStrategy(Strategy):
         on each confirmed partial-close event; only ever shrinks, never enlarges,
         and no-ops when the SL order is missing/closed. Deterministic: driven
         solely by sim-time position events (no wall-clock/random)."""
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "stop_loss resize")
+            return
         # Live T9: Binance rejects any modify of a STOP_MARKET (trigger or
         # quantity). Never send one live; the venue stop keeps its last accepted
         # trigger (booked as stop_loss) and the strategy level is enforced by the
@@ -9511,6 +9610,9 @@ class YAMLSignalStrategy(Strategy):
         fill can truncate the fill once a ``LatencyModel`` (``--cancel-latency-ms``)
         lets the cancel win the race against the fill. The filling leg finalizes on
         its own and closes the position; its id is cleared below regardless."""
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "cancel bracket orders")
+            return
         if _live_intrabar_active(self):
             YAMLSignalStrategy._owner_call(
                 self, "_cancel_bracket_orders", "cancel_brackets", exclude_cid,
@@ -9592,6 +9694,9 @@ class YAMLSignalStrategy(Strategy):
                 YAMLSignalStrategy._intrabar_stop_ids(self).discard(_oid)
 
     def _cancel_routine_bracket_order(self, order: Any) -> bool:
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "cancel routine bracket order")
+            return False
         cid = _order_cid_text(order.client_order_id)
         if not hasattr(self, "_native_routine_cancel_ids"):
             self._native_routine_cancel_ids = set()
@@ -9622,6 +9727,9 @@ class YAMLSignalStrategy(Strategy):
             getattr(getattr(self, "_config", None), "live_mode", False)
             and getattr(self, "_native_bracket_exits", False)
         ):
+            return
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "sweep orphan protective orders")
             return
         if _live_intrabar_active(self):
             # Live intrabar: the protection owner budgets every cancel and
@@ -11015,6 +11123,9 @@ class YAMLSignalStrategy(Strategy):
         flips sign, and this guard never submits — behavior is byte-unchanged.
         """
         if not (getattr(self, "_native_bracket_exits", False) or getattr(self, "_maker_drain", None)):
+            return
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "overfill flatten")
             return
         instrument_id = getattr(self, "_instrument_id", None)
         if instrument_id is None:
@@ -12882,6 +12993,9 @@ class YAMLSignalStrategy(Strategy):
 
     def _resubmit_pending_partial_exit(self, rejection_type: str, reason: Any) -> None:
         """Retry the same bounded reduce-only partial exit intent."""
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "partial exit resubmit")
+            return
         pending = self._pending_native_exit
         if pending is None or self._instrument_id is None:
             return
@@ -13293,6 +13407,9 @@ class YAMLSignalStrategy(Strategy):
 
     def _shutdown_intervened_close(self, now_ms: float, price: float) -> bool:
         """S24/T24: close the whole intervened venue position, stop alive."""
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "shutdown intervened close")
+            return False
         if not self._shutdown_intervened_active():
             return False
         net = self._live_venue_net()
@@ -13370,6 +13487,9 @@ class YAMLSignalStrategy(Strategy):
 
     def _native_close_wants_confirmation_read(self) -> bool:
         """A close without a strategy exit (or with trailing) checks the venue."""
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "shutdown intervened close")
+            return False
         if getattr(self, "_pending_native_exit", None) is None:
             return True
         for strategy in (getattr(self, "_strategies", None) or {}).values():
@@ -16631,6 +16751,9 @@ class YAMLSignalStrategy(Strategy):
         reassign `self._native_open_trade` to the fresh remainder row when it
         fires, so `trade` is (re)read AFTER this call, never before.
         """
+        if not YAMLSignalStrategy._live_write_allowed(self):
+            YAMLSignalStrategy._block_live_write(self, "liquidation flatten")
+            return
         self._finalize_deferred_partial_leg_before_full_close(
             {}, allow_terminal_full_qty_leg=True, closing_reason="liquidation"
         )

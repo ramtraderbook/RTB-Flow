@@ -5,8 +5,9 @@ Guía para el dueño que opera, no para programar. Todo se ejecuta en Windows. L
 ## 1. Qué está listo y qué sigue bloqueado
 
 - **Listo:** el carril real (`--real`/`--mainnet-exec`) existe con los **cinco gates cerrados por defecto**; `--testnet-exec` opera contra Binance testnet; `scripts/flatten_venue.py` muestra y aplana desde el venue; Fleet, sesiones y Telegram muestran los alertas de sesión.
-- **Sigue bloqueado en mainnet:** `evaluation.mode: interval` y `on_change`, las entradas LIMIT takers `limit_fok` y `limit_ioc`, y `--native-brackets`. En testnet/mainnet se rechazan los once actores de profundidad no-Layering incluso con `--allow-screening-depth-live`; `LayeringActor` sigue SCREENING-only detrás del override y no promociona (los doce juntos corren solo en paper). En `--testnet-exec` se aceptan `interval`/`on_change` y `limit_fok`/`limit_ioc` con native brackets (las sesiones supervisadas de testnet pasaron el 2026-12-25); la sesión debe ser supervisada y no se recomienda uso desatendido hasta verificar T17 de [`odd/tasks/event-trading-live.md`](../odd/tasks/event-trading-live.md).
-- No hay bandera HTTP que arme mainnet: el arming es CLI y variables del operador. `--execution-mode compat_fixed_slippage` se rechaza en todo carril live. `--tape-feed` se rechaza en mainnet.
+- **`MAINNET_NATIVE_PROTECTION_ENABLED` (mainnet):** por defecto **apagado** y fail-closed: ausente, vacío o cualquier valor que no sea `true` claro = apagado. Con `true`, `interval`/`on_change`, `limit_fok`/`limit_ioc` y `--native-brackets` pasan el control de alcance en mainnet y corren con la **misma protección que testnet** (cliente de ejecución, data pump, lecturas periódicas del venue, watcher del user stream, native brackets, red `closePosition`); sigue exigiendo los mismos **cinco gates** y no abre ninguno. Con `false` los rechazos son los de siempre. Los once actores de profundidad no-Layering siguen rechazados siempre en testnet/mainnet incluso con `--allow-screening-depth-live`; `LayeringActor` sigue SCREENING-only y no promociona (los doce juntos corren solo en paper).
+- En `--testnet-exec` se aceptan `interval`/`on_change` y `limit_fok`/`limit_ioc` con native brackets (las sesiones supervisadas de testnet pasaron el 2026-12-25); la sesión debe ser supervisada y no se recomienda uso desatendido hasta verificar T17 de [`odd/tasks/event-trading-live.md`](../odd/tasks/event-trading-live.md).
+- No hay bandera HTTP que arme mainnet ni que ponga `MAINNET_NATIVE_PROTECTION_ENABLED`: el arming es CLI y variables del operador; el supervisor tampoco la pone ni arma mainnet. `--execution-mode compat_fixed_slippage` se rechaza en todo carril live. `--tape-feed` se rechaza en mainnet.
 
 ## 2. Los cinco gates de mainnet
 
@@ -21,6 +22,8 @@ Guía para el dueño que opera, no para programar. Todo se ejecuta en Windows. L
 Si falla 1, 2, 3 o 4 el proceso sale con código 2 antes de construir el nodo. El gate 5 no rechaza el proceso: con `MAINNET_EXEC_DRY_RUN` en su valor por defecto corre en **dry run** y no se envía ninguna orden; las órdenes reales se envían solo cuando esa variable fue cambiada a mano a su valor de ejecución real. Además de los cinco, el arranque exige `--session-id`, los recibos de latencia y robustez, el venue plano y el ledger de pérdida diaria.
 
 ## 3. Antes de armar
+
+0. **Decidir si mainnet usa la protección nativa.** Si la estrategia necesita `interval`/`on_change`, `limit_fok`/`limit_ioc` o `--native-brackets`, exportar `MAINNET_NATIVE_PROTECTION_ENABLED=true` en el entorno del proceso que lanza el runner (no en `.env` salvo que ya lo use para las demás `MAINNET_*`). Si no se usa, no se define: todo sigue rechazado y el arranque sin native brackets avisa en una línea que **no hay stop en el venue** (la posición queda sin stop si muere el proceso). La profundidad sigue siempre rechazada.
 
 1. **Sesiones de testnet que cuenten como evidencia.** Deben ser sesiones `--testnet-exec --session-id <id>` terminadas (snapshot `offline`) con `gate_status.enabled`, `gate_status.dry_run` desactivado, `execution_venue` = `binance_testnet` y al menos un trade `CLOSED` con `entry_order_id` y `exit_order_id`. Una sesión `--testnet` normal (fills simulados) o un snapshot viejo nunca cuentan. Variables: `BINANCE_FUTURES_TESTNET_API_KEY`, `BINANCE_FUTURES_TESTNET_API_SECRET`, `TESTNET_EXEC_ENABLED`, `TESTNET_EXEC_DRY_RUN`, `TESTNET_MAX_POSITION_USDT`, `TESTNET_MAX_DAILY_LOSS_USDT`, `TESTNET_MAX_LEVERAGE`, `TESTNET_USE_REDUCE_ONLY`.
 2. **Derivar la evidencia** (nunca escribir el JSON a mano):
@@ -72,13 +75,13 @@ Debe verse `Posición plana confirmada.` y `Resultado: PLANO`. **Orden recomenda
 
 Debe verse `ExecutionGate injected: enabled=True dry_run=True` y, si hay señal, `[gate] Entry DRY-RUN — reason=dry_run` (no se envía ninguna orden). Recién cuando esté listo, cambie `TESTNET_EXEC_DRY_RUN` a su valor de ejecución real y repita: debe verse `ExecutionGate injected: enabled=True dry_run=False`.
 
-**Mainnet, dry run.** Con `BINANCE_API_KEY`, `BINANCE_API_SECRET`, `MAINNET_EXEC_ENABLED`, `MAINNET_CONFIRM_TOKEN`, `MAINNET_MAX_POSITION_USDT`, `MAINNET_MAX_DAILY_LOSS_USDT`, `MAINNET_MAX_LEVERAGE`, `MAINNET_USE_REDUCE_ONLY`, `MAINNET_EVIDENCE_PATH`, `MAINNET_MIN_TESTNET_SESSIONS`, `MAINNET_EVIDENCE_MAX_AGE_DAYS` configuradas y `MAINNET_EXEC_DRY_RUN` en su valor por defecto:
+**Mainnet, dry run.** Con `BINANCE_API_KEY`, `BINANCE_API_SECRET`, `MAINNET_EXEC_ENABLED`, `MAINNET_CONFIRM_TOKEN`, `MAINNET_MAX_POSITION_USDT`, `MAINNET_MAX_DAILY_LOSS_USDT`, `MAINNET_MAX_LEVERAGE`, `MAINNET_USE_REDUCE_ONLY`, `MAINNET_EVIDENCE_PATH`, `MAINNET_MIN_TESTNET_SESSIONS`, `MAINNET_EVIDENCE_MAX_AGE_DAYS` configuradas, `MAINNET_EXEC_DRY_RUN` en su valor por defecto y, si se usan modos de evento/FOK-IOC/native brackets, `MAINNET_NATIVE_PROTECTION_ENABLED=true`:
 
 ```cmd
 .venv-nautilus\Scripts\python.exe scripts\run_live_nautilus.py --strategy <nombre> --real --confirm-mainnet <token> --session-id <id-unico> --leverage <n>
 ```
 
-Debe verse `ExecutionGate injected (MAINNET): enabled=True dry_run=True` y ninguna orden enviada. `--leverage` debe ser menor o igual a `MAINNET_MAX_LEVERAGE` (por defecto 3; el de la CLI es 5 y sería rechazado). Recién cuando esté listo, cambie `MAINNET_EXEC_DRY_RUN` a su valor de ejecución real y repita el mismo comando: debe verse `ExecutionGate injected (MAINNET): enabled=True dry_run=False`. En la ejecución real (no dry run), antes de construir el nodo el runner verifica que el venue esté plano y abre el ledger diario.
+Debe verse `ExecutionGate injected (MAINNET): enabled=True dry_run=True` y ninguna orden enviada. En dry run la sesión se construye completa y protegida (cliente real, data pump, lecturas del venue, watcher del stream, native brackets y red `closePosition`) pero **no escribe nada en el venue**: ni órdenes, ni algos, ni cancelaciones, ni leverage; la red directa también queda bloqueada por el mismo gate. `--leverage` debe ser menor o igual a `MAINNET_MAX_LEVERAGE` (por defecto 3; el de la CLI es 5 y sería rechazado). Recién cuando esté listo, cambie `MAINNET_EXEC_DRY_RUN` a su valor de ejecución real y repita el mismo comando: debe verse `ExecutionGate injected (MAINNET): enabled=True dry_run=False`. En la ejecución real (no dry run), antes de construir el nodo el runner verifica que el venue esté plano y abre el ledger diario.
 
 ## 5. Qué mirar y qué significa cada alerta
 
@@ -96,6 +99,10 @@ Las alertas se ven en Fleet, en la lista de sesiones (LIVE) y en Telegram (que l
 | `PÉRDIDA DIARIA` | Gastado / límite del día | Si se acerca al límite, preparar salida; al tope se bloquean entradas |
 
 Telegram avisa una vez por episodio y emite `RECUPERACIÓN SESIÓN` al desaparecer.
+
+## 5b. La red `closePosition` (S30)
+
+En sesiones con órdenes y native brackets (testnet, o mainnet con `MAINNET_NATIVE_PROTECTION_ENABLED=true`), después del primer fill de una entrada propia se envía una única orden `STOP_MARKET` con `closePosition=true`, 20 bps más allá del stop inicial (Binance la dimensiona sola al dispararse). No se mueve ni se redimensiona, no reemplaza al stop de trabajo, no bloquea entradas/cierres y se cancela al quedar plano o al cerrar la sesión. Existe para lo que el bot no ve: un stop de trabajo que desapareció, un tamaño equivocado o una add manual. Si dispara, el trade se registra como salida propia del episodio (`position_net`) y su resultado cuenta para el límite diario. Después de un kill switch la red sigue funcionando igual que stops y cierres. Binance permite una sola `closePosition` por dirección (`-4130`).
 
 ## 6. Parar y desarmar
 
@@ -118,7 +125,7 @@ Telegram avisa una vez por episodio y emite `RECUPERACIÓN SESIÓN` al desaparec
 | `[gate] MAINNET BLOCK: evidence gate failed` | Derivar evidencia nueva con `derive_mainnet_evidence.py`; revisar cantidad, frescura y PnL |
 | `MAINNET BLOCK: --confirm-mainnet does not match MAINNET_CONFIRM_TOKEN` | Pasar `--confirm-mainnet` con el mismo valor que `MAINNET_CONFIRM_TOKEN` |
 | `--real/--mainnet-exec requires --session-id` / `--testnet-exec requires --session-id` | Agregar `--session-id <id-unico>` |
-| `ERROR: --native-brackets is only allowed for paper or --testnet-exec` | Quitar `--native-brackets` en mainnet |
+| `ERROR: --native-brackets is only allowed for paper or --testnet-exec` | En mainnet, activar `MAINNET_NATIVE_PROTECTION_ENABLED=true` o quitar `--native-brackets` |
 | `ERROR: --allow-latency-unvalidated and --allow-robustness-unvalidated are refused together with --real/--mainnet-exec` | Quitar esas banderas; mainnet no las admite |
 | `ERROR: Maker execution requires reduce-only exits.` / `MAINNET_USE_REDUCE_ONLY=false is refused` | Dejar `TESTNET_USE_REDUCE_ONLY`/`MAINNET_USE_REDUCE_ONLY` en su valor por defecto |
 | `ERROR: --execution-mode compat_fixed_slippage is not permitted for any live lane` | Omitir `--execution-mode` o usar `nautilus_trade_fill` |
@@ -134,8 +141,9 @@ Telegram avisa una vez por episodio y emite `RECUPERACIÓN SESIÓN` al desaparec
 | `--declare-daily-result requires --testnet-exec or --real/--mainnet-exec.` | Usarlo solo con `--testnet-exec` o `--real` |
 | `MAINNET ARM REFUSED — reconciliation could not safely proceed:` / `TESTNET-EXEC ARM REFUSED` | `mid-trade restart`/`anomaly`: aplanar/verificar el venue y sesión nueva. `kill-switch sticky`: esperar al siguiente día UTC; una sesión nueva el mismo día UTC también se rechaza por el ledger diario. `unknown realized result`: pasar `--declare-daily-result <USDT>` con el resultado real |
 | `--native-brackets refused:` (testnet) | Aplanar y cancelar todas las órdenes, incluida la condicional, y reiniciar |
-| `requires native bracket exits` (testnet) / `not supported on MAINNET` | En testnet usar native brackets (se activan solos para `interval`/`on_change`; sesión supervisada, no desatendida hasta verificar T17). En mainnet quitar `interval`/`on_change` o `limit_fok`/`limit_ioc` (usar `bar_close`/`market`); queda rechazado hasta la tarea posterior que instale la protección en mainnet |
-| `ERROR: paper-only depth actors cannot run on testnet/mainnet` / `ERROR: replay-only depth actors cannot run live` | Quitar los actores de profundidad no permitidos fuera de paper |
+| `requires native bracket exits` (testnet) / `not supported on MAINNET` | En testnet usar native brackets (se activan solos para `interval`/`on_change`; sesión supervisada, no desatendida hasta verificar T17). En mainnet activar `MAINNET_NATIVE_PROTECTION_ENABLED=true` o quitar `interval`/`on_change`/`limit_fok`/`limit_ioc` (usar `bar_close`/`market`); aun activado siguen los cinco gates |
+| `ERROR: paper-only depth actors cannot run on testnet/mainnet` / `ERROR: replay-only depth actors cannot run live` | Quitar los actores de profundidad no permitidos fuera de paper; la profundidad sigue siempre rechazada en testnet/mainnet |
+| `Native brackets OFF ... there is NO stop at the venue` | No hay stop en el venue para esa sesión: usar native brackets si se quiere stop persistente en el venue |
 
 `--declare-daily-result <USDT>` registra el resultado realizado del día UTC cuando una posición desapareció sin proceso vivo; un valor positivo no aumenta el presupuesto disponible. Credenciales faltantes: se informa `BINANCE_FUTURES_TESTNET_API_KEY is not set` o `BINANCE_API_KEY is not set`.
 
@@ -145,4 +153,4 @@ Telegram avisa una vez por episodio y emite `RECUPERACIÓN SESIÓN` al desaparec
 - El tope de posición cuenta exposición abierta más entradas en curso más la orden nueva (`over_position_cap`).
 - El límite de pérdida diaria usa el **ledger de sesión/lane/cuenta** (resultados realizados con comisiones más pérdida abierta), **no el saldo/equity real del venue**. Un reinicio o un `session_id` nuevo no regala presupuesto nuevo; el mismo día UTC y la misma cuenta comparten el ledger.
 - Las operaciones hechas a mano en la misma cuenta **no se cuentan** en ese ledger: pueden desalinear el límite respecto de la cuenta real. Si se opera a mano, verificar y aplanar con `flatten_venue.py` antes de volver a armar.
-- El ledger cerrado o ilegible impide armar; el kill switch no se reinicia por reiniciar el proceso. Las salidas de barra viven al cierre de vela 5m: un hueco puede saltar el stop; en testnet con `interval`/`on_change` los native brackets actúan dentro de la vela. Por eso seguí mirando la posición y el venue.
+- El ledger cerrado o ilegible impide armar; el kill switch no se reinicia por reiniciar el proceso. Las salidas de barra viven al cierre de vela 5m: un hueco puede saltar el stop; en testnet y en mainnet con `MAINNET_NATIVE_PROTECTION_ENABLED=true`, `interval`/`on_change` usan native brackets que actúan dentro de la vela. La red `closePosition` cubre un stop ausente o una add manual, pero no sustituye el stop de trabajo ni garantiza precio de salida. Por eso seguí mirando la posición y el venue.

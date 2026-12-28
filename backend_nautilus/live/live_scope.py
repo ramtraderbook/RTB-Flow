@@ -40,12 +40,16 @@ def requires_intrabar_native_brackets(loaded_or_strategies: Any) -> bool:
     return any(uses_intrabar_evaluation(s) for s in _strategies(loaded_or_strategies))
 
 
-def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
+def mainnet_unsupported_reason(
+    loaded_or_strategies: Any, *, native_protection_enabled: bool = False,
+) -> str | None:
     """Return a clear mainnet refusal for intrabar modes / FOK-IOC entries.
 
-    Mainnet keeps refusing them: the supervised testnet session has passed,
-    but a later task must install their protection in the mainnet lane.
+    The mainnet lane installs their protection behind the closed-by-default
+    MAINNET_NATIVE_PROTECTION_ENABLED=true setting; false keeps every refusal.
     """
+    if native_protection_enabled:
+        return None
     strategies = _strategies(loaded_or_strategies)
     intrabar = []
     for strategy in strategies:
@@ -75,8 +79,9 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             + ", ".join(intrabar)
             + ". interval/on_change run in paper and testnet only; use "
             "evaluation.mode=bar_close or omit evaluation. This refusal stays "
-            "until a later task installs their protection in the mainnet lane "
-            "(the supervised testnet session has passed with these modes)."
+            "unless MAINNET_NATIVE_PROTECTION_ENABLED=true (the supervised "
+            "testnet session has passed with these modes; the setting is one "
+            "more lock and opens none of the five gates)."
         )
     if tif:
         problems.append(
@@ -84,9 +89,10 @@ def mainnet_unsupported_reason(loaded_or_strategies: Any) -> str | None:
             "are not supported on MAINNET (--real/--mainnet-exec): "
             + ", ".join(tif)
             + ". limit_fok/limit_ioc run in paper and testnet only; use "
-            "execution.entry_order=market. This refusal stays until a later task "
-            "installs their protection in the mainnet lane (the supervised "
-            "testnet session has passed with these modes)."
+            "execution.entry_order=market. This refusal stays unless "
+            "MAINNET_NATIVE_PROTECTION_ENABLED=true (the supervised testnet "
+            "session has passed with these modes; the setting is one more lock "
+            "and opens none of the five gates)."
         )
     if not problems:
         return None

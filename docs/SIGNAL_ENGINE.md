@@ -72,8 +72,9 @@
 > espaciamiento normal. Replay Nautilus
 > fresco y live paper (y `--testnet` simulado) y en sesiones testnet supervisadas
 > (`--testnet-exec`) con `nautilus_trade_fill` (native brackets automáticos y stream
-> de cotizaciones real); se rechaza en `bar_close`, Cribado, compat, L2 y mainnet
-> (mainnet antes de red/nodo). Detalle y métricas (`entry_order`,
+> de cotizaciones real); se rechaza en `bar_close`, Cribado, compat y L2. En mainnet
+> se acepta solo con `MAINNET_NATIVE_PROTECTION_ENABLED=true` (apagado por defecto;
+> la misma protección que testnet y los mismos cinco gates). Detalle y métricas (`entry_order`,
 > `max_slippage_bps`, `liquidity_assumption`, `entries_killed`,
 > `entries_refused`, `entries_refused_by_reason`) en
 > `manual/MANUAL_YAML.md` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
@@ -1202,7 +1203,7 @@ En live, nada entre el fill de una entrada y el envío de su stop espera disco, 
 
 ## Close-position net (S30)
 
-Testnet and mainnet code (which stays closed), only with native brackets (intrabar, or bar_close with `--native-brackets`). Paper and Replay have none.
+Testnet and mainnet (the latter only with `MAINNET_NATIVE_PROTECTION_ENABLED=true`, and the same five gates), only with native brackets (intrabar, or bar_close with `--native-brackets`). Paper and Replay have none.
 
 After the first fill of an own entry, `backend_nautilus/live/position_net.py` sends one `STOP_MARKET` with `closePosition=true` (client id `RTBNET-...`), 20 bps beyond the initial stop, on last price like the working stop. It is not a Nautilus order, never moves, is never resized and nothing waits for it. It is cancelled when the position is flat, also at the ordered end of the session. A refusal or unknown answer is retried once, then only logged. Snapshot field `position_net`: `none`, `working`, `refused`. If it fires, the fill is part of the episode with exit reason `position_net`.
 

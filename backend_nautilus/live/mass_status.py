@@ -659,7 +659,24 @@ class PeriodicMassStatusReconciler:
         else:
             self._prior_unresolved.pop(cid, None)
 
+    def _writes_allowed(self) -> bool:
+        """Same dry-run / kill-switch gate as the strategy's protection writes."""
+        gate = getattr(
+            getattr(self._strategy, "_config", None), "execution_gate", None,
+        )
+        if gate is None:
+            return True
+        if getattr(gate, "dry_run", True):
+            return False
+        return bool(getattr(gate, "enabled", False) or getattr(gate, "_tripped", False))
+
     async def _cancel_prior_order(self, cid: str, report: Any) -> None:
+        if not self._writes_allowed():
+            logger.warning(
+                "[live] earlier-session order %s not cancelled: writes blocked "
+                "by the execution gate (dry run or gate disabled)", cid,
+            )
+            return
         account = _futures_account(self._client)
         symbol = self._instrument_id.symbol.value
         if report.order_type != OrderType.STOP_MARKET:
@@ -1522,6 +1539,8 @@ class PeriodicMassStatusReconciler:
         self, open_orders: Any, open_algo: Any, positions: Any = None,
     ) -> None:
         """An order declared absent that a read shows open is cancelled."""
+        if not self._writes_allowed():
+            return
         for rows, key, method, param in (
             (open_orders, "clientOrderId", "cancel_order", "orig_client_order_id"),
             (open_algo, "clientAlgoId", "cancel_algo_order", "client_algo_id"),

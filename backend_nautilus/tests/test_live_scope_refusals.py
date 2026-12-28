@@ -101,6 +101,7 @@ def test_mainnet_refusal_table(tmp_path, monkeypatch, capsys, flag, row):
             extra = {"execution": {"entry_order": entry_order, "max_slippage_bps": 10}}
         _write_yaml(tmp_path, name, evaluation=evaluation, extra=extra)
     monkeypatch.setattr(live, "_load_dotenv", lambda root: None)
+    monkeypatch.delenv("MAINNET_NATIVE_PROTECTION_ENABLED", raising=False)
     for boundary in ("_check_live_feed_coverage", "_precheck_market_data_or_exit",
                      "_build_actors_and_strategy"):
         monkeypatch.setattr(
@@ -116,3 +117,100 @@ def test_mainnet_refusal_table(tmp_path, monkeypatch, capsys, flag, row):
     print(f"| {label} | {flag} | exit {exc.value.code} | refused |")
     assert exc.value.code == 2
     assert expected in err
+
+# ── Full refusal table by lane and mode, before and after the setting ───────
+
+_LANE_MODE_TABLE = []
+for _lane in ("paper", "testnet", "testnet-exec", "mainnet-false", "mainnet-true"):
+    for _mode in ("bar_close", "interval", "on_change", "limit_fok",
+                  "limit_ioc", "native_brackets", "depth"):
+        if _mode in ("limit_fok", "limit_ioc") and _lane == "paper":
+            _refused = False
+        elif _mode == "depth":
+            # Only paper admits the non-Layering depth actors (with the flag).
+            _refused = _lane != "paper"
+        elif _lane == "mainnet-false":
+            _refused = _mode in (
+                "interval", "on_change", "limit_fok", "limit_ioc",
+                "native_brackets",
+            )
+        else:
+            _refused = False
+        _LANE_MODE_TABLE.append((_lane, _mode, _refused))
+
+
+@pytest.mark.parametrize(
+    "lane,mode,refused", _LANE_MODE_TABLE,
+    ids=[f"{lane}-{mode}" for lane, mode, _ in _LANE_MODE_TABLE],
+)
+def test_refusal_table_by_lane_and_mode_before_and_after(
+    tmp_path, monkeypatch, capsys, lane, mode, refused,
+):
+    import scripts.run_live_nautilus as live
+    from backend_nautilus.tests.test_intrabar_evaluation import _write_yaml
+    from backend_nautilus.tests.test_live_l2_paper_depth import _write_intrabar_yaml
+
+    name = f"t4_table_{lane}_{mode}".replace("-", "_")
+    flags = []
+    if lane == "testnet":
+        flags.append("--testnet")
+    elif lane == "testnet-exec":
+        flags.append("--testnet-exec")
+    elif lane.startswith("mainnet"):
+        flags += ["--real"]
+    if mode == "native_brackets":
+        flags.append("--native-brackets")
+        _write_yaml(tmp_path, name, evaluation={"mode": "bar_close"})
+    elif mode == "depth":
+        flags.append("--allow-screening-depth-live")
+        _write_intrabar_yaml(tmp_path, name, ["dom_mid_price"])
+    elif mode in ("limit_fok", "limit_ioc"):
+        _write_yaml(
+            tmp_path, name,
+            evaluation={"mode": "on_change"},
+            extra={"execution": {"entry_order": mode, "max_slippage_bps": 10}},
+        )
+    else:
+        evaluation = {"mode": mode}
+        if mode == "interval":
+            evaluation["interval_seconds"] = 0.5
+        _write_yaml(tmp_path, name, evaluation=evaluation)
+
+    monkeypatch.setattr(live, "_load_dotenv", lambda root: None)
+    monkeypatch.setenv(
+        "MAINNET_NATIVE_PROTECTION_ENABLED",
+        "true" if lane == "mainnet-true" else "false",
+    )
+    monkeypatch.setattr(
+        live, "_check_live_feed_coverage",
+        lambda *a, **k: (_ for _ in ()).throw(_Reached("coverage")),
+    )
+    monkeypatch.setattr(
+        live, "_precheck_market_data_or_exit",
+        lambda *a, **k: (_ for _ in ()).throw(_Reached("network")),
+    )
+    monkeypatch.setattr(
+        live, "_build_actors_and_strategy",
+        lambda *a, **k: (_ for _ in ()).throw(_Reached("build")),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "run_live_nautilus.py", "--strategy", name,
+        "--strategies-dir", str(tmp_path), "--session-id", "t4-table", *flags,
+    ])
+    if refused:
+        with pytest.raises(SystemExit) as exc:
+            live.main()
+        assert exc.value.code == 2
+    else:
+        try:
+            live.main()
+        except _Reached:
+            pass
+        except SystemExit as exc:
+            pytest.fail(f"{lane}/{mode} was refused with {exc.code}: {capsys.readouterr().err}")
+        else:
+            pytest.fail(f"{lane}/{mode} did not reach the post-check boundary")
+
+
+class _Reached(RuntimeError):
+    pass

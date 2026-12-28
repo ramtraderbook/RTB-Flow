@@ -1569,6 +1569,7 @@ def _install_intrabar_data_pump(node: Any, log: Any) -> Any:
 def _reject_intrabar_evaluation_live(
     loaded_strategy: Any, *, mainnet: bool = False, testnet_exec: bool = False,
     native_brackets: bool | None = None,
+    mainnet_native_protection_enabled: bool = False,
 ) -> None:
     """Rechaza intrabar/FOK-IOC en MAINNET o testnet real sin native brackets (exit 2).
 
@@ -1580,7 +1581,10 @@ def _reject_intrabar_evaluation_live(
     if mainnet:
         from backend_nautilus.live.live_scope import mainnet_unsupported_reason
 
-        reason = mainnet_unsupported_reason(loaded_strategy)
+        reason = mainnet_unsupported_reason(
+            loaded_strategy,
+            native_protection_enabled=mainnet_native_protection_enabled,
+        )
         if reason:
             print(f"ERROR: {reason}", file=sys.stderr)
             sys.exit(2)
@@ -1955,6 +1959,15 @@ def _build_paper_pass_through_gate(initial_capital: float, leverage: int) -> Any
 
 _DAILY_LOSS_LEDGER_DIR = os.path.join(PROJECT_ROOT, "logs", "daily_loss_ledger")
 _DAILY_LOSS_ACCOUNT = "BTCUSDT-PERP.BINANCE"
+
+
+_MAINNET_NATIVE_PROTECTION_ENABLED_ENV = "MAINNET_NATIVE_PROTECTION_ENABLED"
+
+
+def _mainnet_native_protection_enabled() -> bool:
+    """Fail-closed read of MAINNET_NATIVE_PROTECTION_ENABLED: only "true" enables."""
+    raw = os.getenv(_MAINNET_NATIVE_PROTECTION_ENABLED_ENV)
+    return isinstance(raw, str) and raw.strip().lower() == "true"
 
 
 def _open_daily_loss_ledger(
@@ -6773,6 +6786,228 @@ def _install_armed_maker_guard(engine, strategy) -> None:
     _install_live_maker_rejection_guard(engine, strategy, binance_client=client)
 
 
+def _build_real_venue_session(
+    *,
+    lane_label: str,
+    trader_id: str,
+    binance_env: Any,
+    api_key: str,
+    api_secret: str,
+    use_reduce_only: bool,
+    max_position_usdt: float,
+    max_daily_loss_usdt: float,
+    max_leverage: int,
+    enabled: bool,
+    dry_run: bool,
+    native_brackets: bool,
+    intrabar: bool,
+    maker_strategies: list,
+    data_client_factory: Any,
+    data_client_config: Any,
+    instrument_provider_config: Any,
+    instrument_id: Any,
+    strategy_inst: Any,
+    args: Any,
+    log: Any,
+    daily_loss_lane: str,
+    max_leverage_env_name: str,
+    initial_capital: float,
+    flat_check: bool,
+    mark_armed_start_check: bool,
+    maker_guard_active: bool,
+    native_bracket_prechecked: bool,
+    node_factory: Any,
+):
+    """Build the one real-venue session used by --testnet-exec and mainnet.
+
+    Both lanes share the execution client factory, data pump, periodic venue
+    reads, user-stream watcher, market-stream resubscribe, position net,
+    native brackets and gate/ledger wiring. Only the values passed in differ:
+    credentials, URLs/environment, trader id, limits, evidence/receipts/confirm
+    gates (checked by the caller before this function), dry run and ledger lane.
+    Both real-venue lanes use RTBBinanceExecClientFactory, _captured_exec_clients,
+    for intrabar sessions (the stock factory for bar_close).
+    """
+    from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
+    from nautilus_trader.adapters.binance.common.enums import (
+        BinanceAccountType as _BinanceAccountType,
+    )
+    from nautilus_trader.adapters.binance.factories import (
+        BinanceLiveExecClientFactory,
+    )
+    from nautilus_trader.live.config import LiveRiskEngineConfig, TradingNodeConfig
+    from nautilus_trader.model.identifiers import TraderId
+    from nautilus_trader.common.config import LoggingConfig
+    from backend_nautilus.live.execution_gate import ExecutionGate
+
+    armed = bool(enabled and not dry_run)
+    if native_brackets and not native_bracket_prechecked:
+        problem = _native_bracket_venue_precheck(api_key, api_secret, binance_env)
+        if problem is not None:
+            print(
+                f"ERROR: --native-brackets refused: {problem}. Native bracket orders are not "
+                "persisted across restarts; flatten and cancel all orders (including conditional "
+                f"orders), then restart. {_venue_flatten_hint(binance_env)}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    if flat_check:
+        _require_flat_live_venue(api_key, api_secret, binance_env)
+    if mark_armed_start_check:
+        strategy_inst._armed_venue_start_check = True
+
+    exec_cfg = BinanceExecClientConfig(
+        account_type=_BinanceAccountType.USDT_FUTURES,
+        environment=binance_env,
+        api_key=api_key,
+        api_secret=api_secret,
+        # Leverage is a venue write: impossible unless the session is armed
+        # (never in dry run and never with a disabled gate).
+        futures_leverages=({"BTCUSDT": args.leverage} if armed else None),
+        use_reduce_only=use_reduce_only,
+        instrument_provider=instrument_provider_config,
+    )
+    execution_venue = (
+        "binance_testnet" if lane_label == "TESTNET-EXEC" else "binance_mainnet"
+    )
+    risk_engine_cfg = LiveRiskEngineConfig(
+        bypass=False,
+        max_order_submit_rate="5/00:00:01",
+        max_notional_per_order={
+            "BTCUSDT-PERP.BINANCE": int(max_position_usdt)
+        },
+    )
+    node_kwargs = dict(
+        trader_id=TraderId(trader_id),
+        data_clients={"BINANCE": data_client_config},
+        exec_clients={"BINANCE": exec_cfg},
+        risk_engine=risk_engine_cfg,
+        logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
+    )
+    if intrabar:
+        node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
+    node_config = TradingNodeConfig(**node_kwargs)
+
+    if lane_label == "TESTNET-EXEC":
+        log.info("Building TradingNode for testnet execution (env=TESTNET)...")
+    else:
+        log.info("Building TradingNode for MAINNET execution (env=LIVE, real capital)...")
+    _captured_exec_clients: list = []
+    if intrabar:
+        from backend_nautilus.live.binance_exec_client import (
+            RTBBinanceExecClientFactory,
+        )
+        _exec_factory = _capturing_exec_client_factory(
+            RTBBinanceExecClientFactory, _captured_exec_clients,
+        )
+    else:
+        _stock_factory = BinanceLiveExecClientFactory
+        _exec_factory = _capturing_exec_client_factory(
+            _stock_factory, _captured_exec_clients,
+        )
+    try:
+        node = node_factory(node_config)
+        node.add_data_client_factory("BINANCE", data_client_factory)
+        node.add_exec_client_factory("BINANCE", _exec_factory)
+        node.build()
+        if not native_brackets:
+            log.warning(
+                "Native brackets OFF for %s: there is NO stop at the venue; a "
+                "process death leaves the position unprotected.",
+                lane_label,
+            )
+        if intrabar:
+            _install_intrabar_data_pump(node, log)
+        if maker_guard_active:
+            _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
+        if intrabar or (
+            _captured_exec_clients
+            and getattr(getattr(node, "kernel", None), "exec_engine", None) is not None
+        ):
+            _install_intrabar_mass_status(
+                strategy_inst, node, _captured_exec_clients, instrument_id, log,
+            )
+        _install_user_stream_watch(
+            strategy_inst, node, _captured_exec_clients, log,
+        )
+        _install_market_resubscribe(node, strategy_inst, log)
+    except Exception as exc:
+        log.error("TradingNode build failed: %s", exc, exc_info=True)
+        sys.exit(1)
+
+    if lane_label == "TESTNET-EXEC":
+        log.info(
+            "Testnet-exec: skipping paper instrument pre-seed "
+            "(provider fetches real instrument on connect)"
+        )
+    else:
+        log.info(
+            "Mainnet-exec: skipping paper instrument pre-seed "
+            "(provider fetches real instrument on connect)"
+        )
+
+    exec_gate = ExecutionGate(
+        enabled=enabled,
+        dry_run=dry_run,
+        max_position_usdt=max_position_usdt,
+        max_daily_loss_usdt=max_daily_loss_usdt,
+        max_leverage=max_leverage,
+        session_start_equity=_resolve_session_start_equity(
+            strategy_inst, instrument_id, initial_capital,
+            "TESTNET-EXEC" if lane_label == "TESTNET-EXEC" else "MAINNET",
+        ),
+        daily_loss_ledger=None,
+    )
+    if args.leverage > exec_gate.max_leverage:
+        log.error(
+            "STARTUP ERROR: --leverage %d exceeds ExecutionGate.max_leverage %d. "
+            "All entries would be silently blocked (leverage_exceeded). "
+            "Either lower --leverage or raise %s in your env.",
+            args.leverage,
+            exec_gate.max_leverage,
+            max_leverage_env_name,
+        )
+        sys.exit(1)
+    if maker_strategies and native_brackets:
+        strategy_inst._config.maker_stop_requires_replace = True
+    strategy_inst._config.execution_gate = exec_gate
+    if lane_label == "TESTNET-EXEC":
+        log.info(
+            "ExecutionGate injected: enabled=%s dry_run=%s "
+            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
+            exec_gate.enabled,
+            exec_gate.dry_run,
+            exec_gate.max_position_usdt,
+            exec_gate.max_daily_loss_usdt,
+        )
+    else:
+        log.info(
+            "ExecutionGate injected (MAINNET): enabled=%s dry_run=%s "
+            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
+            exec_gate.enabled,
+            exec_gate.dry_run,
+            exec_gate.max_position_usdt,
+            exec_gate.max_daily_loss_usdt,
+        )
+
+    _require_live_session_wiring(
+        node, strategy_inst, lane=lane_label,
+        intrabar=intrabar, log=log,
+    )
+    ledger = None
+    if armed:
+        ledger = _open_daily_loss_ledger(
+            daily_loss_lane, _DAILY_LOSS_ACCOUNT, log,
+            declared_result_usdt=getattr(args, "declare_daily_result", None),
+        )
+        exec_gate.daily_loss_ledger = ledger
+        if getattr(args, "declare_daily_result", None) is not None:
+            _apply_declared_daily_result(
+                ledger, args.declare_daily_result, log,
+            )
+    return node, exec_gate, ledger, execution_venue
+
+
 def main() -> None:
     # ── Process-start timestamp — captured as early as possible ──────────────
     # Used for stale stop-file cleanup when no parent-provided cutoff is available
@@ -6804,11 +7039,17 @@ def main() -> None:
     # ── --native-brackets is paper/testnet only (live-native-brackets S3) ────
     # Refused before any node, network or order work: the mainnet lane keeps the
     # legacy bar-close exits and its 5-gate chain until paper/testnet validation.
-    if getattr(args, "native_brackets", False) and getattr(args, "mainnet_exec", False):
+    if (
+        getattr(args, "native_brackets", False)
+        and getattr(args, "mainnet_exec", False)
+        and not _mainnet_native_protection_enabled()
+    ):
         print(
-            "ERROR: --native-brackets is only allowed for paper or --testnet-exec.\n"
-            "The mainnet lane (--real/--mainnet-exec) keeps bar-close exits until native "
-            "brackets are validated on testnet. Remove --native-brackets.",
+            "ERROR: --native-brackets is only allowed for paper or --testnet-exec "
+            "(or on mainnet with MAINNET_NATIVE_PROTECTION_ENABLED=true).\n"
+            "The mainnet lane (--real/--mainnet-exec) keeps bar-close exits unless "
+            "MAINNET_NATIVE_PROTECTION_ENABLED is clearly true. Remove --native-brackets "
+            "or set the setting explicitly.",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -7025,6 +7266,10 @@ def main() -> None:
         native_brackets=(
             bool(getattr(args, "native_brackets", False))
             or _intrabar_run_requires_brackets
+        ),
+        mainnet_native_protection_enabled=(
+            _mainnet_native_protection_enabled()
+            if getattr(args, "mainnet_exec", False) else False
         ),
     )
     if (
@@ -7366,6 +7611,9 @@ def main() -> None:
         _check_mainnet_testnet_key_collision(mainnet_exec_api_key, mainnet_exec_api_secret)
 
         live_config.mainnet_exec = True
+        live_config.mainnet_native_protection_enabled = (
+            _mainnet_native_protection_enabled()
+        )
         live_config.mainnet_exec_enabled = os.getenv("MAINNET_EXEC_ENABLED", "false").lower() == "true"
         live_config.mainnet_exec_dry_run = os.getenv("MAINNET_EXEC_DRY_RUN", "true").lower() != "false"
 
@@ -7509,173 +7757,44 @@ def main() -> None:
     _daily_loss_ledger = None  # only the armed lanes open one
     if getattr(args, "testnet_exec", False):
         # ── Testnet exec path (WU 4.5 / ADR-2, ADR-3, ADR-4, ADR-5) ─────────
-        # assert_testnet_safe: hard-exit before TradingNode build if env != TESTNET.
-        # Called here so binance_env is already resolved (ADR-4).
+        # assert_testnet_safe: hard-exit before building the shared real-venue
+        # session if env != TESTNET. Receipts, credentials and limit checks
+        # above/below are lane-specific; node wiring is the shared builder.
         assert_testnet_safe(binance_env)
-
         armed = live_config.exec_enabled and not live_config.exec_dry_run
-        if armed:
-            # Native-bracket testnet sessions already ran the same REST check.
-            if not live_config.native_bracket_exits:
-                _require_flat_live_venue(testnet_exec_api_key, testnet_exec_api_secret, binance_env)
-            strategy_inst._armed_venue_start_check = True
-
-        # Import testnet exec client classes (ADR-3)
-        try:
-            from nautilus_trader.adapters.binance.config import (
-                BinanceExecClientConfig,
-            )
-            from nautilus_trader.adapters.binance.common.enums import (
-                BinanceAccountType as _BinanceAccountType,
-            )
-            from nautilus_trader.adapters.binance.factories import (
-                BinanceLiveExecClientFactory,
-            )
-            from nautilus_trader.live.config import LiveRiskEngineConfig
-        except ImportError as exc:
-            log.error("Cannot import Nautilus testnet-exec dependencies: %s", exc)
-            sys.exit(1)
-
-        testnet_exec_cfg = BinanceExecClientConfig(
-            account_type=_BinanceAccountType.USDT_FUTURES,
-            environment=binance_env,
+        _daily_loss_ledger = None
+        node, _gate, _ledger, execution_venue = _build_real_venue_session(
+            lane_label="TESTNET-EXEC",
+            trader_id="TESTNET-EXEC-001",
+            binance_env=binance_env,
             api_key=testnet_exec_api_key,
             api_secret=testnet_exec_api_secret,
-            futures_leverages={"BTCUSDT": args.leverage},
             use_reduce_only=live_config.use_reduce_only,
-            instrument_provider=instrument_provider_config,
-        )
-        # S2: execution venue recorded where the execution client is built.
-        execution_venue = "binance_testnet"
-
-        risk_engine_cfg = LiveRiskEngineConfig(
-            bypass=False,
-            max_order_submit_rate="5/00:00:01",
-            max_notional_per_order={
-                "BTCUSDT-PERP.BINANCE": int(live_config.max_position_usdt)
-            },
-        )
-
-        _testnet_node_kwargs = dict(
-            trader_id=TraderId("TESTNET-EXEC-001"),
-            data_clients={"BINANCE": data_client_config},
-            exec_clients={"BINANCE": testnet_exec_cfg},
-            risk_engine=risk_engine_cfg,
-            logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
-        )
-        if _intrabar_run_requires_brackets:
-            _testnet_node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
-        node_config = TradingNodeConfig(**_testnet_node_kwargs)
-
-        log.info("Building TradingNode for testnet execution (env=TESTNET)...")
-        _captured_exec_clients: list = []
-        if _intrabar_run_requires_brackets:
-            from backend_nautilus.live.binance_exec_client import (
-                RTBBinanceExecClientFactory,
-            )
-            _exec_factory = _capturing_exec_client_factory(
-                RTBBinanceExecClientFactory, _captured_exec_clients,
-            )
-        else:
-            _stock_factory = BinanceLiveExecClientFactory
-            _exec_factory = _capturing_exec_client_factory(
-                _stock_factory, _captured_exec_clients,
-            )
-        try:
-            node = TradingNode(config=node_config)
-            node.add_data_client_factory("BINANCE", data_client_factory)
-            node.add_exec_client_factory("BINANCE", _exec_factory)
-            node.build()
-            if _intrabar_run_requires_brackets:
-                _install_intrabar_data_pump(node, log)
-            if armed and maker_strategies:
-                _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
-            if _intrabar_run_requires_brackets or (
-                _captured_exec_clients
-                and getattr(getattr(node, "kernel", None), "exec_engine", None)
-                is not None
-            ):
-                _install_intrabar_mass_status(
-                    strategy_inst, node, _captured_exec_clients, INSTRUMENT_ID, log,
-                )
-            _install_user_stream_watch(
-                strategy_inst, node, _captured_exec_clients, log,
-            )
-            _install_market_resubscribe(node, strategy_inst, log)
-        except Exception as exc:
-            log.error("TradingNode build failed: %s", exc, exc_info=True)
-            sys.exit(1)
-
-        # ADR-5: Skip paper instrument pre-seed — BinanceFuturesInstrumentProvider
-        # fetches the real instrument on connect (avoids fee-model conflict).
-        log.info(
-            "Testnet-exec: skipping paper instrument pre-seed "
-            "(provider fetches real instrument on connect)"
-        )
-
-        # Build and inject ExecutionGate into the strategy config (ADR-1)
-        # session_start_equity: seeded from the operator-supplied
-        # initial_capital (mainnet hardening JD fix — see
-        # `_resolve_session_start_equity`'s docstring for why anchoring this
-        # baseline to real venue equity here was a no-op, and why that is a
-        # tracked deferred follow-up rather than built now).
-        _daily_loss_ledger = None
-        exec_gate = ExecutionGate(
-            enabled=live_config.exec_enabled,
-            dry_run=live_config.exec_dry_run,
             max_position_usdt=live_config.max_position_usdt,
             max_daily_loss_usdt=live_config.max_daily_loss_usdt,
             max_leverage=live_config.max_leverage,
-            session_start_equity=_resolve_session_start_equity(
-                strategy_inst, INSTRUMENT_ID, initial_capital, "TESTNET-EXEC"
-            ),
-            daily_loss_ledger=None,
+            enabled=live_config.exec_enabled,
+            dry_run=live_config.exec_dry_run,
+            native_brackets=live_config.native_bracket_exits,
+            intrabar=_intrabar_run_requires_brackets,
+            maker_strategies=maker_strategies,
+            data_client_factory=data_client_factory,
+            data_client_config=data_client_config,
+            instrument_provider_config=instrument_provider_config,
+            instrument_id=INSTRUMENT_ID,
+            strategy_inst=strategy_inst,
+            args=args,
+            log=log,
+            daily_loss_lane="testnet",
+            max_leverage_env_name="TESTNET_MAX_LEVERAGE",
+            initial_capital=initial_capital,
+            flat_check=armed and not live_config.native_bracket_exits,
+            mark_armed_start_check=armed,
+            maker_guard_active=armed and bool(maker_strategies),
+            native_bracket_prechecked=True,
+            node_factory=lambda config: TradingNode(config=config),
         )
-
-        # Startup check: --leverage must not exceed the gate's configured ceiling.
-        # If it does, every entry would be silently blocked by leverage_exceeded.
-        # Hard-exit here so the operator knows immediately, before any orders are
-        # attempted (fail loud, fail early).
-        if args.leverage > exec_gate.max_leverage:
-            log.error(
-                "STARTUP ERROR: --leverage %d exceeds ExecutionGate.max_leverage %d. "
-                "All entries would be silently blocked (leverage_exceeded). "
-                "Either lower --leverage or raise TESTNET_MAX_LEVERAGE in your env.",
-                args.leverage,
-                exec_gate.max_leverage,
-            )
-            sys.exit(1)
-        if maker_strategies and live_config.native_bracket_exits:
-            strategy_inst._config.maker_stop_requires_replace = True
-        strategy_inst._config.execution_gate = exec_gate
-        log.info(
-            "ExecutionGate injected: enabled=%s dry_run=%s "
-            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
-            exec_gate.enabled,
-            exec_gate.dry_run,
-            exec_gate.max_position_usdt,
-            exec_gate.max_daily_loss_usdt,
-        )
-
-        # Fail closed if the node built without the execution client or the
-        # intrabar protections (checked after build, before node.run/connect).
-        # Run BEFORE opening the daily-loss ledger: nothing that holds a lock
-        # (the ledger lock) may stay open when this check exits.
-        _require_live_session_wiring(
-            node, strategy_inst, lane="TESTNET-EXEC",
-            intrabar=_intrabar_run_requires_brackets, log=log,
-        )
-
-        if armed:
-            _daily_loss_ledger = _open_daily_loss_ledger(
-                "testnet", _DAILY_LOSS_ACCOUNT, log,
-                declared_result_usdt=getattr(args, "declare_daily_result", None),
-            )
-            exec_gate.daily_loss_ledger = _daily_loss_ledger
-            if getattr(args, "declare_daily_result", None) is not None:
-                _apply_declared_daily_result(
-                    _daily_loss_ledger, args.declare_daily_result, log,
-                )
+        _daily_loss_ledger = _ledger
 
         # NOTE (jd-fix per CRITICAL #3): the NAUTILUS_SMOKE_MODE synthetic guard was removed.
         # Synthetic R01 observables for the automated dry_run gate are now supplied by the
@@ -7684,9 +7803,11 @@ def main() -> None:
 
     elif getattr(args, "mainnet_exec", False):
         # ── Mainnet exec path (WU2, paso8-real-execution-cockpit) ───────────
-        # assert_mainnet_safe: hard-exit before TradingNode build unless env=LIVE,
-        # MAINNET_EXEC_ENABLED=true, AND valid sustained-testnet evidence exist.
-        # Gate 4 (confirm token) is checked here too — before any client is built.
+        # assert_mainnet_safe: hard-exit before building the shared real-venue
+        # session unless env=LIVE, MAINNET_EXEC_ENABLED=true, AND valid
+        # sustained-testnet evidence exist. Gate 4 (confirm token) is checked
+        # here too — before any client is built. The shared builder then wires
+        # the same protection as testnet.
         from backend_nautilus.live.execution_gate import (
             ExecutionGate,
             assert_mainnet_safe,
@@ -7701,9 +7822,7 @@ def main() -> None:
 
         # Gate 4 — operator confirm token. Mismatch/missing → exit 2. Never logs
         # the token value itself (only whether it matched). Constant-time
-        # comparison (hmac.compare_digest) via check_mainnet_confirm_token —
-        # extracted to execution_gate.py so it is a pure, unit-testable gate
-        # like the other 3 (JD round-1 fix F4).
+        # comparison (hmac.compare_digest) via check_mainnet_confirm_token.
         _confirm_token_env = os.getenv("MAINNET_CONFIRM_TOKEN")
         if not check_mainnet_confirm_token(args.confirm_mainnet, _confirm_token_env):
             log.error(
@@ -7720,161 +7839,44 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
-        if not live_config.mainnet_exec_dry_run:
-            _require_flat_live_venue(mainnet_exec_api_key, mainnet_exec_api_secret, binance_env)
-            strategy_inst._armed_venue_start_check = True
-
-        # Import mainnet exec client classes (same stock factory as testnet, only
-        # `environment` differs — design decision "Exec-client factory").
-        try:
-            from nautilus_trader.adapters.binance.config import (
-                BinanceExecClientConfig,
-            )
-            from nautilus_trader.adapters.binance.common.enums import (
-                BinanceAccountType as _BinanceAccountType,
-            )
-            from nautilus_trader.adapters.binance.factories import (
-                BinanceLiveExecClientFactory,
-            )
-            from nautilus_trader.live.config import LiveRiskEngineConfig
-        except ImportError as exc:
-            log.error("Cannot import Nautilus mainnet-exec dependencies: %s", exc)
-            sys.exit(1)
-
-        mainnet_exec_cfg = BinanceExecClientConfig(
-            account_type=_BinanceAccountType.USDT_FUTURES,
-            environment=binance_env,
+        _daily_loss_ledger = None
+        node, _gate, _ledger, execution_venue = _build_real_venue_session(
+            lane_label="MAINNET-EXEC",
+            trader_id="MAINNET-EXEC-001",
+            binance_env=binance_env,
             api_key=mainnet_exec_api_key,
             api_secret=mainnet_exec_api_secret,
-            futures_leverages={"BTCUSDT": args.leverage},
             use_reduce_only=live_config.mainnet_use_reduce_only,
-            instrument_provider=instrument_provider_config,
-        )
-        # S2: execution venue recorded where the execution client is built.
-        execution_venue = "binance_mainnet"
-
-        # LiveRiskEngineConfig configured INDEPENDENTLY from the testnet instance
-        # (design Env-Var Separation Invariant) — no shared object/values.
-        mainnet_risk_engine_cfg = LiveRiskEngineConfig(
-            bypass=False,
-            max_order_submit_rate="5/00:00:01",
-            max_notional_per_order={
-                "BTCUSDT-PERP.BINANCE": int(live_config.mainnet_max_position_usdt)
-            },
-        )
-
-        _mainnet_node_kwargs = dict(
-            trader_id=TraderId("MAINNET-EXEC-001"),
-            data_clients={"BINANCE": data_client_config},
-            exec_clients={"BINANCE": mainnet_exec_cfg},
-            risk_engine=mainnet_risk_engine_cfg,
-            logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
-        )
-        if _intrabar_run_requires_brackets:
-            _mainnet_node_kwargs["exec_engine"] = _intrabar_real_venue_exec_engine_config()
-        node_config = TradingNodeConfig(**_mainnet_node_kwargs)
-
-        log.info("Building TradingNode for MAINNET execution (env=LIVE, real capital)...")
-        _captured_exec_clients = []
-        if _intrabar_run_requires_brackets:
-            from backend_nautilus.live.binance_exec_client import (
-                RTBBinanceExecClientFactory,
-            )
-            _exec_factory = _capturing_exec_client_factory(
-                RTBBinanceExecClientFactory, _captured_exec_clients,
-            )
-        else:
-            _stock_factory = BinanceLiveExecClientFactory
-            _exec_factory = _capturing_exec_client_factory(
-                _stock_factory, _captured_exec_clients,
-            )
-        try:
-            node = TradingNode(config=node_config)
-            node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
-            node.add_exec_client_factory("BINANCE", _exec_factory)
-            node.build()
-            if _intrabar_run_requires_brackets:
-                _install_intrabar_data_pump(node, log)
-            if not live_config.mainnet_exec_dry_run and maker_strategies:
-                _install_armed_maker_guard(node.kernel.exec_engine, strategy_inst)
-            if _intrabar_run_requires_brackets or (
-                _captured_exec_clients
-                and getattr(getattr(node, "kernel", None), "exec_engine", None)
-                is not None
-            ):
-                _install_intrabar_mass_status(
-                    strategy_inst, node, _captured_exec_clients, INSTRUMENT_ID, log,
-                )
-            _install_user_stream_watch(
-                strategy_inst, node, _captured_exec_clients, log,
-            )
-            _install_market_resubscribe(node, strategy_inst, log)
-        except Exception as exc:
-            log.error("TradingNode build failed: %s", exc, exc_info=True)
-            sys.exit(1)
-
-        log.info(
-            "Mainnet-exec: skipping paper instrument pre-seed "
-            "(provider fetches real instrument on connect)"
-        )
-
-        # Build and inject ExecutionGate — reused dataclass with mainnet caps
-        # (design decision: no MainnetExecutionGate subclass).
-        # session_start_equity: seeded from the operator-supplied
-        # initial_capital (mainnet hardening JD fix — see
-        # `_resolve_session_start_equity`'s docstring for why anchoring this
-        # baseline to real venue equity here was a no-op, and why that is a
-        # tracked deferred follow-up rather than built now).
-        _daily_loss_ledger = None
-        exec_gate = ExecutionGate(
-            enabled=live_config.mainnet_exec_enabled,
-            dry_run=live_config.mainnet_exec_dry_run,
             max_position_usdt=live_config.mainnet_max_position_usdt,
             max_daily_loss_usdt=live_config.mainnet_max_daily_loss_usdt,
             max_leverage=live_config.mainnet_max_leverage,
-            session_start_equity=_resolve_session_start_equity(
-                strategy_inst, INSTRUMENT_ID, initial_capital, "MAINNET"
+            enabled=live_config.mainnet_exec_enabled,
+            dry_run=live_config.mainnet_exec_dry_run,
+            native_brackets=live_config.native_bracket_exits,
+            intrabar=_intrabar_run_requires_brackets,
+            maker_strategies=maker_strategies,
+            data_client_factory=data_client_factory,
+            data_client_config=data_client_config,
+            instrument_provider_config=instrument_provider_config,
+            instrument_id=INSTRUMENT_ID,
+            strategy_inst=strategy_inst,
+            args=args,
+            log=log,
+            daily_loss_lane="mainnet",
+            max_leverage_env_name="MAINNET_MAX_LEVERAGE",
+            initial_capital=initial_capital,
+            flat_check=(
+                not live_config.mainnet_exec_dry_run
+                and not live_config.native_bracket_exits
             ),
-            daily_loss_ledger=None,
+            mark_armed_start_check=not live_config.mainnet_exec_dry_run,
+            maker_guard_active=(
+                not live_config.mainnet_exec_dry_run and bool(maker_strategies)
+            ),
+            native_bracket_prechecked=False,
+            node_factory=lambda config: TradingNode(config=config),
         )
-
-        if args.leverage > exec_gate.max_leverage:
-            log.error(
-                "STARTUP ERROR: --leverage %d exceeds ExecutionGate.max_leverage %d. "
-                "All entries would be silently blocked (leverage_exceeded). "
-                "Either lower --leverage or raise MAINNET_MAX_LEVERAGE in your env.",
-                args.leverage,
-                exec_gate.max_leverage,
-            )
-            sys.exit(1)
-        strategy_inst._config.execution_gate = exec_gate
-        log.info(
-            "ExecutionGate injected (MAINNET): enabled=%s dry_run=%s "
-            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
-            exec_gate.enabled,
-            exec_gate.dry_run,
-            exec_gate.max_position_usdt,
-            exec_gate.max_daily_loss_usdt,
-        )
-
-        # Fail closed if the node built without the execution client (checked
-        # after build, before node.run/connect). Run BEFORE opening the
-        # daily-loss ledger so its lock cannot stay open when this check exits.
-        _require_live_session_wiring(
-            node, strategy_inst, lane="MAINNET-EXEC",
-            intrabar=_intrabar_run_requires_brackets, log=log,
-        )
-
-        if live_config.mainnet_exec_enabled and not live_config.mainnet_exec_dry_run:
-            _daily_loss_ledger = _open_daily_loss_ledger(
-                "mainnet", _DAILY_LOSS_ACCOUNT, log,
-                declared_result_usdt=getattr(args, "declare_daily_result", None),
-            )
-            exec_gate.daily_loss_ledger = _daily_loss_ledger
-            if getattr(args, "declare_daily_result", None) is not None:
-                _apply_declared_daily_result(
-                    _daily_loss_ledger, args.declare_daily_result, log,
-                )
+        _daily_loss_ledger = _ledger
 
     else:
         # ── Paper (Sandbox) path — native by default (nautilus-paper-native-same-path) ─

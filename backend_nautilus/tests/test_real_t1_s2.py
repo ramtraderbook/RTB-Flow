@@ -164,21 +164,17 @@ def test_snapshot_trade_rows_carry_venue_order_ids():
 
 def test_execution_venue_set_at_each_exec_client_construction_site():
     src = inspect.getsource(runner.main)
-    for marker, venue in (
-        ("BinanceExecClientConfig(", None),
-        ("SandboxExecutionClientConfig(", None),
-    ):
-        assert marker in src
-    assert 'execution_venue = "binance_testnet"' in src
-    assert 'execution_venue = "binance_mainnet"' in src
+    shared = inspect.getsource(runner._build_real_venue_session)
+    # Real venue (testnet + mainnet) is built by one shared function.
+    assert "BinanceExecClientConfig(" in shared
+    assert 'execution_venue = (\n        "binance_testnet" if lane_label == "TESTNET-EXEC" else "binance_mainnet"\n    )' in shared
+    assert 'execution_venue = "binance_testnet"' not in src
+    assert 'execution_venue = "binance_mainnet"' not in src
+    # Paper keeps its Sandbox config and simulated venue marker.
+    assert "SandboxExecutionClientConfig(" in src
     assert 'execution_venue = "simulated"' in src
-    # Each assignment follows its exec-client config construction.
-    assert src.index("testnet_exec_cfg = BinanceExecClientConfig(") < src.index(
-        'execution_venue = "binance_testnet"'
-    )
-    assert src.index("mainnet_exec_cfg = BinanceExecClientConfig(") < src.index(
-        'execution_venue = "binance_mainnet"'
-    )
     assert src.index("paper_exec_cfg = SandboxExecutionClientConfig(") < src.index(
         'execution_venue = "simulated"'
     )
+    # Both real lanes pass through the shared builder.
+    assert src.count("_build_real_venue_session(") >= 2
