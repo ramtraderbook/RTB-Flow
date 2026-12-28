@@ -462,6 +462,69 @@ off until session restart and invalidates depth keys to `None`. The legacy
 `create_layering_dispatcher` keeps its bounded coalescing contract for the
 Layering-only lane.
 
+### Live trade-order gate (T43)
+
+A live depth snapshot at boundary `T` used to reach the raw actors before
+trades with exchange timestamp `<= T` could arrive: the snapshot is emitted by
+the first diff after `T` (~218 ms median processing delay) while a trade is
+taken to the strategy ~196 ms (per-event) later, with a 280 ms median for the
+latest trade of each 100 ms window.  `RawBookTracker` drops a late trade whose
+timestamp is not newer than the last processed snapshot, so its book reduction
+was classified `PULLING` instead of `EXECUTION` (short90f: first divergence at
+`T=1798443329500`, trade `1798443329412` arrived 18.37 ms after the snapshot;
+ask `48094.3` fell 0.056 and Replay counted the 0.085 trade as execution while
+live counted 0.056 as pulling).  The live depth session now holds a snapshot
+`T` until the trade stream has passed `T` (a trade timestamp strictly greater
+than `T`), or, in a quiet market, until a quote exchange timestamp reaches
+`T + 200 ms`, with a hard maximum hold of 250 ms per snapshot.  The gate lives
+only in the live depth session (`LiveDepthSession` + `DepthTradeGateActor`);
+Replay is unchanged.  Over the 50,709 post-warm-up snapshots of short90f the
+modelled added delay was median 75 ms, p99 173 ms, max 180 ms (with the median
+quote delay; the hard cap bounds the worst case to 250 ms).  This gate only
+delays depth samples; quotes, trades, stops and closes keep their paths.
+At session stop held samples are dropped and the timer cancelled before any
+stopped actor can be called; a trade-stream break releases at the 250 ms cap.
+
+T43b (short90g evaluation schedule): the gate used to mark earlier queued
+snapshots superseded when a release batch had newer ones, so the strategy
+skipped them and later evaluated their changed registry values on a trade tick
+(second 90 s paper session: 25,692 condition events at only 10,830 grid times
+vs Replay 56,939 at 53,088).  Now every gate-released snapshot is delivered to
+the strategy and evaluated once at its own exchange time T (`on_data` uses
+the sample clock for trigger/conditions), while live clocks and order data
+stay on the newest market: `_live_market_tick_ms` + last trade/quote time
+drive cooldown, daily reset, live close-retry service, freshness/stale guards
+and `_last_signal_time`; the last trade price is never moved back and the
+entry order price uses that newest price.  Replay takes the same code with
+`clock_ms=None` (unchanged).  Offline on the captured short90f/short90g data:
+short90f 50,793/50,811 equal values (99.96 %), 100 % equal condition side,
+49,756/49,756 condition-change times shared, entries 49/49 equal; short90g
+50,657/50,799 equal values (99.72 %), 50,798/50,799 equal side, 49,644/49,645
+change times (all 49,644 live times in Replay), entries 47/47 within 100 ms
+(46 exact).  Gate cap 250 ms reached by 855/50,796 samples (1.68 %) under the
+recorded per-100 ms max-latency model (17 with median per-event latencies);
+evaluated snapshot delays showed 0.26 % >= 400 ms.
+
+Measured on the same session: the live trade capture timestamp differed from
+the Replay `aggTrades_tape` timestamp by 0 or -1 ms for 37.45 % (53,798 of
+143,648) of trades.  Source: Nautilus 1.231 `millis_to_nanos` multiplies
+milliseconds in binary64; at 2026 epoch values ULP is 256 ns, so 37.5 % of
+millisecond residues floor to `ms - 1` in `ts_event // 1_000_000`.  The live
+launcher now calls `backend_nautilus/live/exact_time.py` at session start
+(paper/testnet/mainnet), which idempotently replaces `millis_to_nanos` in the
+two Binance market schema modules (and, consistently, the futures order,
+account and execution schema modules plus our `binance_exec_client`; all are
+exchange millisecond integer fields, so exact conversion preserves ordering
+and equality used by the ledger/reconciliation; missing names warn once and
+never fail).  Site-packages and Replay are untouched.  Measured after exact
+times: an exchange-order simulation with the exact trade timestamps matches
+Replay in 50,691 of 50,709 samples (99.96 %) — identical to the exact-time
+Replay-tape simulation.  The 18 remaining samples (`1798443909300` to
+`1798443912000`) come from a live-capture book difference: at
+`1798443909200` capture lacks canonical bid `47589.4` x `1.46` and has an
+extra `47564.1` x `0.002`, consistent with a fresh live REST seed versus
+Data's continuous checkpoint book.
+
 ### Recording for later comparison (S9)
 
 No second heavy recorder is added. The Data program already runs

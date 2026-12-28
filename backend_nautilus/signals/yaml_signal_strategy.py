@@ -5040,17 +5040,27 @@ class YAMLSignalStrategy(Strategy):
         if not isinstance(data, (RawL2Snapshot, BucketedDepthSnapshot)):
             return
         ts_event = int(data.ts_event)
+        sample_ms = ts_event // 1_000_000
+        live_mode = bool(getattr(getattr(self, "_config", None), "live_mode", False))
+        live_now_ms = None
+        if live_mode:
+            live_now_ms = max(
+                float(sample_ms),
+                float(self.__dict__.get("_live_market_tick_ms", 0.0) or 0.0),
+                float(int(getattr(self, "_last_trade_ts_ns", 0) or 0) // 1_000_000),
+                float(int(getattr(self, "_last_quote_ts_ns", 0) or 0) // 1_000_000),
+            )
         self._last_snapshot_ts_ns = ts_event
-        if getattr(getattr(self, "_config", None), "live_mode", False):
+        if live_mode:
             YAMLSignalStrategy._record_data_delay(self, "l2", ts_event)
-        self._maybe_daily_reset(ts_event // 1_000_000)
-        if getattr(getattr(self, "_config", None), "live_mode", False):
-            self._service_live_close_retry(ts_event / 1_000_000.0)
+        self._maybe_daily_reset(live_now_ms if live_now_ms is not None else sample_ms)
+        if live_mode:
+            self._service_live_close_retry(live_now_ms)
         previous_in_snapshot = getattr(self, "_in_snapshot_evaluation", False)
         self._in_snapshot_evaluation = True
         try:
             self._maybe_evaluate_on_change(
-                ts_event // 1_000_000,
+                sample_ms,
                 ts_event,
                 getattr(self, "_last_trade_price", None),
                 discontinuity=bool(
@@ -5058,6 +5068,7 @@ class YAMLSignalStrategy(Strategy):
                     or getattr(data, "no_data", False)
                     or getattr(data, "reseed", False)
                 ),
+                clock_ms=live_now_ms,
             )
         finally:
             self._in_snapshot_evaluation = previous_in_snapshot
@@ -5776,7 +5787,9 @@ class YAMLSignalStrategy(Strategy):
         price: Optional[float],
         *,
         discontinuity: bool = False,
+        clock_ms: Optional[float] = None,
     ) -> None:
+        guard_now_ms = float(clock_ms) if clock_ms is not None else float(now_ms)
         cfg = self._evaluation_config()
         if not getattr(self, "_evaluation_scope_validated", False):
             self._validate_evaluation_scope(cfg)
@@ -5846,41 +5859,41 @@ class YAMLSignalStrategy(Strategy):
                 # is not evaluated; its non-depth changes stay pending until the
                 # book is valid again.
                 pending.update(held_blocked)
-            depth_reason = self.live_depth_block_reason(now_ms)
+            depth_reason = self.live_depth_block_reason(guard_now_ms)
             if depth_reason is not None:
                 pending.update(target)
                 pending.update(held_blocked)
-                self._record_entry_eval_blocked(depth_reason, now_ms)
+                self._record_entry_eval_blocked(depth_reason, guard_now_ms)
                 return
             if price is None:
                 pending.update(target)
-                self._record_entry_eval_blocked("missing_price", now_ms)
+                self._record_entry_eval_blocked("missing_price", guard_now_ms)
                 return
-            guard = self._intrabar_entry_guards_reason(now_ms, ts_event, price)
+            guard = self._intrabar_entry_guards_reason(guard_now_ms, ts_event, price)
             if guard is not None:
                 pending.update(target)
-                self._record_entry_eval_blocked(guard, now_ms)
+                self._record_entry_eval_blocked(guard, guard_now_ms)
                 return
             if not target:
                 if held_blocked:
                     self._record_entry_eval_blocked(
-                        self.live_depth_block_reason(now_ms) or "depth_hold", now_ms,
+                        self.live_depth_block_reason(guard_now_ms) or "depth_hold", guard_now_ms,
                     )
                 return
-            self._evaluate_on_change_target(target, now_ms, price)
+            self._evaluate_on_change_target(target, now_ms, price, clock_ms=guard_now_ms)
             return
         if not pending:
             return
-        depth_reason = self.live_depth_block_reason(now_ms)
+        depth_reason = self.live_depth_block_reason(guard_now_ms)
         if depth_reason is not None:
-            self._record_entry_eval_blocked(depth_reason, now_ms)
+            self._record_entry_eval_blocked(depth_reason, guard_now_ms)
             return
         if price is None:
-            self._record_entry_eval_blocked("missing_price", now_ms)
+            self._record_entry_eval_blocked("missing_price", guard_now_ms)
             return
-        guard = self._intrabar_entry_guards_reason(now_ms, ts_event, price)
+        guard = self._intrabar_entry_guards_reason(guard_now_ms, ts_event, price)
         if guard is not None:
-            self._record_entry_eval_blocked(guard, now_ms)
+            self._record_entry_eval_blocked(guard, guard_now_ms)
             return
         strategy_keys = self._on_change_strategy_watched_keys_map()
         held_keys = set(holds.keys())
@@ -5901,23 +5914,28 @@ class YAMLSignalStrategy(Strategy):
         )
         if not target:
             self._record_entry_eval_blocked(
-                self.live_depth_block_reason(now_ms) or "depth_hold", now_ms,
+                self.live_depth_block_reason(guard_now_ms) or "depth_hold", guard_now_ms,
             )
             return
-        self._evaluate_on_change_target(target, now_ms, price)
+        self._evaluate_on_change_target(target, now_ms, price, clock_ms=guard_now_ms)
 
     def _evaluate_on_change_target(
         self,
         target: frozenset[str],
         now_ms: float,
         price: float,
+        *,
+        clock_ms: Optional[float] = None,
     ) -> None:
         previous_target = getattr(self, "_on_change_eval_target", None)
+        previous_clock = getattr(self, "_on_change_eval_clock_ms", None)
         self._on_change_eval_target = target
+        self._on_change_eval_clock_ms = clock_ms
         try:
             self._evaluate(now_ms, price_override=float(price))
         finally:
             self._on_change_eval_target = previous_target
+            self._on_change_eval_clock_ms = previous_clock
 
     def _clear_on_change_refusal_state(self, name: str) -> None:
         emitted = getattr(self, "_on_change_refusal_emitted", None)
@@ -6340,6 +6358,8 @@ class YAMLSignalStrategy(Strategy):
         the caller supplies the triggering trade price via `price_override` (S4);
         the default bar-close call site leaves it None and keeps the registry source.
         """
+        clock_ms = getattr(self, "_on_change_eval_clock_ms", None)
+        clock_now = float(clock_ms) if clock_ms is not None else float(now_ms)
         on_change_target = None
         if getattr(self._evaluation_config(), "is_on_change", False):
             on_change_target = getattr(self, "_on_change_eval_target", None)
@@ -6353,7 +6373,7 @@ class YAMLSignalStrategy(Strategy):
             if pending is not None:
                 pending.update(names)
 
-        depth_reason = self.live_depth_block_reason(now_ms)
+        depth_reason = self.live_depth_block_reason(clock_now)
         if depth_reason is not None:
             _mark_blocked(remaining_target)
             self._record_entry_eval_blocked(depth_reason, now_ms)
@@ -6405,10 +6425,10 @@ class YAMLSignalStrategy(Strategy):
 
         # Context validity check (replica engine.py:362-367)
         ctx_was_valid = (
-            self._context.is_valid(now_ms) and not self._context.is_stale(now_ms)
+            self._context.is_valid(clock_now) and not self._context.is_stale(clock_now)
         )
         if not ctx_was_valid:
-            self._update_context(now_ms)
+            self._update_context(clock_now)
 
         # CAPA 2: per-strategy triggers
         evaluated_any = False
@@ -6443,7 +6463,7 @@ class YAMLSignalStrategy(Strategy):
                 _conditions_met = getattr(
                     self._trigger_evaluator, "entry_conditions_met", None,
                 )
-                if not self._check_cooldown(name, strategy.cooldown_seconds, now_ms):
+                if not self._check_cooldown(name, strategy.cooldown_seconds, clock_now):
                     if blocked_guard is None:
                         blocked_guard = "cooldown"
                     # B3-006: only a met entry decision is a refused entry;
@@ -6682,13 +6702,13 @@ class YAMLSignalStrategy(Strategy):
                             "prev_last_signal_time": self._last_signal_time.get(name),
                             "signal": sig,
                             "daily_day": (
-                                int(now_ms // 86_400_000)
+                                int(clock_now // 86_400_000)
                                 if self._is_intrabar_mode() else None
                             ),
                         }
                     else:
                         self._pending_entry_refund = None
-                    self._record_consumed_signal(name, sig, now_ms)
+                    self._record_consumed_signal(name, sig, clock_now)
         if evaluated_any:
             self._record_entry_eval_allowed()
         else:

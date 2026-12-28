@@ -1214,3 +1214,14 @@ Testnet and mainnet (the latter only with `MAINNET_NATIVE_PROTECTION_ENABLED=tru
 After the first fill of an own entry, `backend_nautilus/live/position_net.py` sends one `STOP_MARKET` with `closePosition=true` (client id `RTBNET-...`), 20 bps beyond the initial stop, on last price like the working stop. It is not a Nautilus order, never moves, is never resized and nothing waits for it. It is cancelled when the position is flat, also at the ordered end of the session. A refusal or unknown answer is retried once, then only logged. Snapshot field `position_net`: `none`, `working`, `refused`. If it fires, the fill is part of the episode with exit reason `position_net`.
 
 Known noise: Nautilus 1.231 cannot read a `closePosition` order without quantity and logs "Skipping algo order during reconciliation" when it reconciles with the net resting.
+
+
+## T43 — live depth evaluation clock (S7, S9)
+
+In live intrabar `on_change`, a held depth sample is evaluated once at its
+sample exchange time T, but live clocks (price, protection, cooldown, daily
+reset, max hold, freshness/stale guards) and the entry order price keep the
+newest market data.  A late sample never moves back the last price or a live
+clock; Replay's evaluation path is unchanged.  The offline short90f/short90g
+comparison and the 250 ms gate cap measurement are in
+[NAUTILUS_RAW_DEPTH_REPLAY.md](NAUTILUS_RAW_DEPTH_REPLAY.md).
