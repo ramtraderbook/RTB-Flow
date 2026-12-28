@@ -217,14 +217,19 @@ class DailyLossLedger:
         self._lock.acquire()
         try:
             self._load()
+            today = datetime.fromtimestamp(
+                float(self._now_fn()), tz=timezone.utc,
+            ).strftime("%Y-%m-%d")
             if self._session_open:
                 self._session_open = False
-                died_day = None
-                if self._loaded_updated_at_ts is not None:
-                    died_day = datetime.fromtimestamp(
-                        self._loaded_updated_at_ts, tz=timezone.utc,
-                    ).strftime("%Y-%m-%d")
-                self.mark_unresolved_result(died_day)
+                self.mark_unresolved_result(today)
+            elif (
+                self._unresolved_result_day is not None
+                and self._unresolved_result_day != today
+            ):
+                # A death mark from an earlier day still asks today: an armed
+                # start after any death declares once (0 is a valid result).
+                self.mark_unresolved_result(today)
         except Exception:
             self._lock.release()
             self._closed = True
@@ -591,21 +596,25 @@ class DailyLossLedger:
         effective = min(0.0, value)
         day = self.utc_day_for_ts(exchange_ts_ns)
         has_mark = self._unresolved_result_day == day
-        if not has_mark and not vanished_position:
-            return 0.0
         key = incident_key
         if key is None and vanished_position:
             key = f"vanished:{day}:{effective:.8f}"
+        if has_mark:
+            # The present mark is a new incident: resolve it and book once,
+            # atomically, whatever its value (0 included).
+            self._declared[day] = self._declared.get(day, 0.0) + effective
+            self._unresolved_result_day = None
+            if key is not None:
+                self._declared_incidents.add(key)
+            self._persist()
+            return effective
+        if not vanished_position:
+            return 0.0
+        if key is not None and key in self._declared_incidents:
+            return 0.0
         if key is not None:
-            if key in self._declared_incidents:
-                if has_mark:
-                    self._unresolved_result_day = None
-                    self._persist()
-                return 0.0
             self._declared_incidents.add(key)
         self._declared[day] = self._declared.get(day, 0.0) + effective
-        if has_mark:
-            self._unresolved_result_day = None
         self._persist()
         return effective
 
@@ -623,12 +632,19 @@ class DailyLossLedger:
         return day in self._tripped_days
 
     def mark_unresolved_result(self, day: Optional[str] = None) -> str:
-        """Record a UTC day refused for an unknown result of a vanished position."""
+        """Record the UTC day refused for an unknown result.
+
+        A mark whose day is not today also marks today, so an armed start after
+        any death asks once for the declaration (0 is valid).
+        """
         resolved = day or self.utc_day_for_ts(None)
         try:
             datetime.strptime(resolved, "%Y-%m-%d")
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid UTC day: {resolved!r}") from exc
+        today = self.utc_day_for_ts(None)
+        if resolved != today:
+            resolved = today
         self._unresolved_result_day = resolved
         self._persist()
         return resolved

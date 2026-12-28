@@ -2017,6 +2017,36 @@ def _mainnet_native_protection_enabled() -> bool:
     return isinstance(raw, str) and raw.strip().lower() == "true"
 
 
+def _legacy_ledger_state_for_day(path: Any, day: str) -> list[str]:
+    """Today's material state in an old checkout ledger, if readable."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    issues: list[str] = []
+    entries = data.get("days")
+    if isinstance(entries, dict):
+        entry = entries.get(day)
+        if isinstance(entry, dict):
+            for key in ("realized_pnl_usdt", "declared_pnl_usdt"):
+                try:
+                    if abs(float(entry.get(key, 0.0) or 0.0)) > 1e-12:
+                        issues.append(f"{key} on {day}")
+                        break
+                except (TypeError, ValueError):
+                    issues.append(f"{key} on {day}")
+                    break
+    tripped = data.get("tripped_days")
+    if isinstance(tripped, list) and day in tripped:
+        issues.append(f"kill switch tripped on {day}")
+    if data.get("unresolved_result_day") == day:
+        issues.append(f"unresolved result on {day}")
+    return issues
+
+
 def _open_daily_loss_ledger(
     lane: str,
     account: str,
@@ -2076,6 +2106,23 @@ def _open_daily_loss_ledger(
         raise AssertionError("unreachable")  # pragma: no cover — guards mocked sys.exit
 
     today = ledger.utc_day_for_ts(None)
+    if (
+        os.path.exists(old_path)
+        and os.path.realpath(str(old_path)) != os.path.realpath(str(path))
+    ):
+        old_state = _legacy_ledger_state_for_day(old_path, today)
+        if old_state:
+            ledger.close()
+            message = (
+                f"ERROR: {lane} daily-loss ledger refused: the old checkout "
+                f"ledger at {old_path} still has state for UTC day {today} "
+                f"({'; '.join(old_state)}). Carry that state over to "
+                f"{ledger_dir} or remove the old file before arming."
+            )
+            log.error(message)
+            print(message, file=sys.stderr)
+            sys.exit(2)
+            raise AssertionError("unreachable")  # pragma: no cover
     refusal: Optional[str] = None
     if ledger.tripped_on(today):
         refusal = (
@@ -2088,7 +2135,7 @@ def _open_daily_loss_ledger(
             f"a realized result may be missing for UTC day {unresolved_day} (persisted open "
             "position gone, or the previous armed session did not end in order); "
             "refuse to arm unless the operator passes "
-            "--declare-daily-result <USDT>"
+            "--declare-daily-result <USDT> (0 is valid when nothing is missing)"
         )
     if refusal is not None:
         ledger.close()
@@ -2102,7 +2149,9 @@ def _open_daily_loss_ledger(
     return ledger
 
 
-def _apply_declared_daily_result(ledger: Any, raw: Any, log: Any) -> float:
+def _apply_declared_daily_result(
+    ledger: Any, raw: Any, log: Any,
+) -> float:
     """Record an operator-declared realized result in the ledger (fail-closed)."""
     try:
         if isinstance(raw, bool):
@@ -3585,6 +3634,47 @@ def _resolve_vanished_position_result(
     )
 
 
+def _apply_declaration_during_reconcile(
+    strategy: Any,
+    ledger: Optional[Any],
+    declared_result_usdt: Optional[float],
+    outcome_extra: dict,
+) -> bool:
+    """Apply a non-vanished declaration after reconciliation accepted it."""
+    if declared_result_usdt is None:
+        return False
+    if "declared_result_usdt" in outcome_extra:
+        return True
+    if ledger is None:
+        return False
+    had_mark = getattr(ledger, "unresolved_result_day", None) is not None
+    try:
+        if isinstance(declared_result_usdt, bool):
+            raise ValueError("bool is not a result")
+        value = float(declared_result_usdt)
+        if not math.isfinite(value):
+            raise ValueError("result must be finite")
+        ledger.declare_result(value)
+        if had_mark:
+            outcome_extra["declared_result_usdt"] = value
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _clear_prior_incomplete_after_declaration(
+    strategy: Any, declaration_given: bool, prior_incomplete: Any,
+) -> None:
+    if not declaration_given or not prior_incomplete:
+        return
+    try:
+        if getattr(strategy, "_native_result_incomplete_reason", None):
+            strategy._native_result_incomplete_reason = None
+    except Exception:
+        pass
+
+
 def _reconcile_real_state(
     strategy: Any,
     persisted_state: dict,
@@ -3608,8 +3698,16 @@ def _reconcile_real_state(
         ledger as declared). A prior UTC day's refusal expires at midnight.
     """
     log = logging.getLogger(__name__)
-    today_day = today or _today_utc_day()
     ledger = _resolve_reconcile_ledger(strategy, daily_loss_ledger)
+    if today:
+        today_day = today
+    elif ledger is not None:
+        try:
+            today_day = str(ledger.utc_day_for_ts(None))
+        except Exception:
+            today_day = _today_utc_day()
+    else:
+        today_day = _today_utc_day()
 
     recovery_status = (
         "ambiguous" if persisted_state.get("unordered_end")
@@ -3719,6 +3817,13 @@ def _reconcile_real_state(
             "operator verifies the real venue state."
         )
 
+    _declaration_done = _apply_declaration_during_reconcile(
+        strategy, ledger, declared_result_usdt, outcome_extra,
+    )
+    _clear_prior_incomplete_after_declaration(
+        strategy, _declaration_done or declared_result_usdt is not None,
+        prior_incomplete,
+    )
     outcome = {
         "outcome": outcome_name,
         "persisted_position": persisted_position,
@@ -3854,8 +3959,16 @@ def _reconcile_testnet_state(
     `declared_result_usdt`.
     """
     log = logging.getLogger(__name__)
-    today_day = today or _today_utc_day()
     ledger = _resolve_reconcile_ledger(strategy, daily_loss_ledger)
+    if today:
+        today_day = today
+    elif ledger is not None:
+        try:
+            today_day = str(ledger.utc_day_for_ts(None))
+        except Exception:
+            today_day = _today_utc_day()
+    else:
+        today_day = _today_utc_day()
 
     recovery_status = (
         "ambiguous" if persisted_state.get("unordered_end")
@@ -3969,6 +4082,13 @@ def _reconcile_testnet_state(
             "verifies the testnet venue state."
         )
 
+    _declaration_done = _apply_declaration_during_reconcile(
+        strategy, ledger, declared_result_usdt, outcome_extra,
+    )
+    _clear_prior_incomplete_after_declaration(
+        strategy, _declaration_done or declared_result_usdt is not None,
+        prior_incomplete,
+    )
     outcome = {
         "outcome": outcome_name,
         "persisted_position": persisted_position,
@@ -8162,9 +8282,24 @@ def main() -> None:
             and reconciliation_result.get("declared_result_usdt") is not None
         )
     ):
+        _had_mark = _daily_loss_ledger.unresolved_result_day is not None
         _apply_declared_daily_result(
             _daily_loss_ledger, args.declare_daily_result, log,
         )
+        if _had_mark:
+            try:
+                strategy_inst._native_result_incomplete_reason = None
+            except Exception:
+                pass
+    if (
+        isinstance(reconciliation_result, dict)
+        and reconciliation_result.get("declared_result_usdt") is not None
+    ):
+        try:
+            if getattr(strategy_inst, "_native_result_incomplete_reason", None):
+                strategy_inst._native_result_incomplete_reason = None
+        except Exception:
+            pass
 
     # ── LiveTradeRecorder: side-car actor (SDD-3 PR2) ──────────────────────────
     # Captures live TradeTick objects to day-bucketed parquet under data/live_capture/

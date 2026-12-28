@@ -150,12 +150,14 @@ def test_clean_stop_is_not_marked_as_died_with_position(tmp_path):
     assert entry["flatten_command"] is None
 
 
-@pytest.mark.parametrize("overrides", [
-    {"position": POSITION},
-    {"open_orders": [{"id": "1"}]},
-    {"result_incomplete_reason": "unexplained_result"},
+@pytest.mark.parametrize("overrides,has_exposure", [
+    ({"position": POSITION}, True),
+    ({"open_orders": [{"id": "1"}]}, True),
+    ({"result_incomplete_reason": "unexplained_result"}, False),
 ])
-def test_offline_snapshot_not_flat_is_unconfirmed_flat(tmp_path, overrides):
+def test_offline_snapshot_not_flat_is_unconfirmed_flat(
+    tmp_path, overrides, has_exposure,
+):
     snapshot = _snapshot(
         status="offline", position=None, heartbeat_ts=100_000,
     )
@@ -168,7 +170,12 @@ def test_offline_snapshot_not_flat_is_unconfirmed_flat(tmp_path, overrides):
     entry = node.to_fleet_dict()
     assert entry["unconfirmed_flat"] is True
     assert entry["died_with_position"] is False
-    assert entry["flatten_command"] == _expected_command("testnet", "BTCUSDT", fresh=False)
+    if has_exposure:
+        assert entry["flatten_command"] == _expected_command(
+            "testnet", "BTCUSDT", fresh=False,
+        )
+    else:
+        assert entry["flatten_command"] is None
 
 
 def test_missing_snapshot_reports_unknown_not_flat(tmp_path):

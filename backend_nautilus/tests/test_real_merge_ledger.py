@@ -278,17 +278,15 @@ def test_death_mark_carries_the_day_the_session_died(tmp_path):
 
     first = at()
     first.begin_session()
-    died_day = first.utc_day_for_ts(None)
     _die(first)
     first._stop_writer()
     now[0] += 86400
     second = at()
-    assert second.unresolved_result_day == died_day
-    assert second.unresolved_result_day < second.utc_day_for_ts(None)
+    assert second.unresolved_result_day == second.utc_day_for_ts(None)
     second.close()
     now[0] += 86400
     third = at()
-    assert third.unresolved_result_day == died_day
+    assert third.unresolved_result_day == third.utc_day_for_ts(None)
     third.close()
 
 

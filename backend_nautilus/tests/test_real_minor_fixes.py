@@ -231,10 +231,16 @@ def test_unresolved_mark_carries_death_day_and_next_day_arms(
     first._stop_writer()
 
     log = logging.getLogger("test")
-    opened = runner._open_daily_loss_ledger("testnet", account, log)
+    with pytest.raises(SystemExit) as exc:
+        runner._open_daily_loss_ledger("testnet", account, log)
+    assert exc.value.code == 2
+    opened = runner._open_daily_loss_ledger(
+        "testnet", account, log, declared_result_usdt=0.0,
+    )
     try:
-        assert opened.unresolved_result_day == died_day
-        assert opened.unresolved_result_day < opened.utc_day_for_ts(None)
+        assert opened.unresolved_result_day == opened.utc_day_for_ts(None)
+        runner._apply_declared_daily_result(opened, 0.0, log)
+        assert opened.unresolved_result_day is None
     finally:
         opened.close()
 

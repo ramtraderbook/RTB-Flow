@@ -213,7 +213,7 @@ def _flatten_command(snapshot: dict, *, fresh: bool = False) -> str | None:
         parts += ["--mainnet", "--flatten", "--confirm", f"FLATTEN-MAINNET-{symbol}"]
     else:
         parts += ["--flatten", "--confirm", f"FLATTEN-{symbol}"]
-    if fresh:
+    if fresh and str(snapshot.get("status") or "").lower() != "offline":
         parts.append("--confirm-live-process")
     return " ".join(parts)
 
@@ -299,7 +299,7 @@ def _fleet_safety_fields(
         "unconfirmed_flat": unconfirmed_flat,
         "flatten_command": (
             _flatten_command(snapshot, fresh=fresh)
-            if (possible or unconfirmed_flat) else None
+            if possible else None
         ),
         "protection_fault_count": protection_fault_count,
         "safety_net_count": safety_net_count,

@@ -479,7 +479,7 @@ class SessionAlerts:
                 **inactive,
                 'unconfirmed_flat': (
                     unconfirmed,
-                    _session_flatten_command(snapshot) if unconfirmed else None,
+                    _session_flatten_command(snapshot) if possible else None,
                 ),
             }
 
@@ -549,7 +549,10 @@ class SessionAlerts:
                     f'ALERTA SESIÓN {sid}: terminó sin confirmar plano — '
                     f'aplanar con: {detail}'
                 )
-            return f'ALERTA SESIÓN {sid}: terminó sin confirmar plano'
+            return (
+                f'ALERTA SESIÓN {sid}: terminó sin confirmar plano — '
+                'verificar el venue en modo solo lectura'
+            )
         if code == 'protection_fault':
             return f'ALERTA SESIÓN {sid}: falla de protección (count={detail})'
         if code == 'unproved_difference':

@@ -394,6 +394,11 @@ _FUNDING_GRID_MS = funding_rates.FUNDING_GRID_MS
 # sigue abierta) para que un supervisor/operador pueda actuar manualmente.
 _MAX_EXIT_REJECTION_RETRIES: int = 3
 
+# Live bar-close native brackets: a kept stop/target cancel is retried at a
+# bounded exchange-time pace until the venue reports the order ended.
+_BAR_CLOSE_CANCEL_RETRY_BASE_MS: float = 1000.0
+_BAR_CLOSE_CANCEL_RETRY_MAX_MS: float = 8000.0
+
 # Live intrabar protection recovery: bounded retries spaced in exchange event
 # time before closing the uncovered exposure at market.
 _MAX_INTRABAR_STOP_RETRIES: int = 3
@@ -896,6 +901,8 @@ class YAMLSignalStrategy(Strategy):
         self._last_trade_ts_ns: int = 0
         self._last_quote_price: Optional[float] = None
         self._last_quote_ts_ns: int = 0
+        self._last_bid_price: Optional[float] = None
+        self._last_ask_price: Optional[float] = None
         self._last_book_price: Optional[float] = None
         self._last_book_ts_ns: int = 0
         self._live_market_tick_ms: float = 0.0
@@ -1125,6 +1132,8 @@ class YAMLSignalStrategy(Strategy):
         # by `_cancel_bracket_orders`; consumed (discard-and-return) at the top
         # of `_handle_exit_rejection`.
         self._native_routine_cancel_ids: set = set()
+        self._bar_close_cancel_retry_at_ms: Optional[float] = None
+        self._bar_close_cancel_retry_count: int = 0
         # G4 (JD RONDA 2 re-audit, live-only): guards `cancel_pending_native_entry`
         # against re-entrant/spammy cancels while a defensive cancel of a stuck
         # in-flight ENTRY order is already submitted (mirrors
@@ -1396,6 +1405,8 @@ class YAMLSignalStrategy(Strategy):
         self._last_trade_ts_ns = 0
         self._last_quote_price = None
         self._last_quote_ts_ns = 0
+        self._last_bid_price = None
+        self._last_ask_price = None
         self._last_book_price = None
         self._last_book_ts_ns = 0
         self._last_full_quote_ts_ns = 0
@@ -3778,6 +3789,7 @@ class YAMLSignalStrategy(Strategy):
             self._service_live_close_retry(now_ms)
             self._poll_live_mass_status(now_ms)
         elif getattr(getattr(self, "_config", None), "live_mode", False):
+            self._service_bar_close_bracket_cancel_retry(now_ms)
             self._poll_live_mass_status(now_ms)
         entry_bar = getattr(self, "_legacy_limit_bar", None)
         if entry_bar is not None:
@@ -6163,8 +6175,10 @@ class YAMLSignalStrategy(Strategy):
             # Live only (T6): when flat with nothing in flight, cancel leftover
             # reduce-only orders (failed/rejected cancels). The helper checks
             # live mode, the opt-in and in-flight entries/exits itself.
+            self.__dict__["_sweep_on_bar"] = True
             if self._current_position is None:
                 self._live_sweep_orphan_protective_orders()
+            self.__dict__.pop("_sweep_on_bar", None)
             if self._current_position is not None and not _entry_in_flight:
                 ts_last = now_ms  # ts_last = bar close timestamp
                 _intrabar_stop_close_pending = (
@@ -7304,19 +7318,9 @@ class YAMLSignalStrategy(Strategy):
                 )
                 _tif_execution = getattr(_entry_strategy, "execution", None)
                 if getattr(_tif_execution, "uses_limit_tif_entry", False):
-                    _instrument = self._resolve_instrument()
-                    if _instrument is not None:
-                        try:
-                            _worst = worst_entry_price(
-                                price,
-                                float(_tif_execution.max_slippage_bps),
-                                _instrument.price_increment.as_decimal(),
-                                buy=side == OrderSide.BUY,
-                            )
-                            if _worst.is_finite() and _worst > 0:
-                                gate_price = float(_instrument.make_price(_worst))
-                        except Exception:
-                            pass
+                    gate_price = YAMLSignalStrategy._native_tif_cap_price(
+                        self, sig, side, _tif_execution, price,
+                    )
             existing_exposure, open_loss, gate_input_reason = self._native_gate_entry_inputs(
                 gate, gate_price,
             )
@@ -7569,6 +7573,19 @@ class YAMLSignalStrategy(Strategy):
                 (pending_meta or {}).get("limit_price", price)
                 if isinstance(pending_meta, dict) else price
             )
+            if (
+                isinstance(pending_meta, dict)
+                and pending_meta.get("limit_tif")
+                and deferred.get("side") != OrderSide.BUY
+            ):
+                _strategy = (getattr(self, "_strategies", {}) or {}).get(
+                    sig.strategy_name,
+                )
+                _tif_execution = getattr(_strategy, "execution", None)
+                gate_price = YAMLSignalStrategy._native_tif_cap_price(
+                    self, sig, deferred.get("side"), _tif_execution,
+                    float(getattr(sig, "price", gate_price)),
+                )
             notional = qty_meta * gate_price
             leverage = int(getattr(
                 self._config.backtest_config
@@ -7641,6 +7658,14 @@ class YAMLSignalStrategy(Strategy):
             if ts_event >= prev_quote_ts:
                 self._last_quote_price = _quote_px
                 self._last_quote_ts_ns = max(prev_quote_ts, ts_event)
+                if _bid is not None and math.isfinite(_bid) and _bid > 0:
+                    self._last_bid_price = _bid
+                else:
+                    self._last_bid_price = None
+                if _ask is not None and math.isfinite(_ask) and _ask > 0:
+                    self._last_ask_price = _ask
+                else:
+                    self._last_ask_price = None
         if intrabar_live:
             self.__dict__["_live_market_tick_ms"] = max(
                 float(self.__dict__.get("_live_market_tick_ms", 0.0) or 0.0),
@@ -7676,6 +7701,7 @@ class YAMLSignalStrategy(Strategy):
             self._service_live_close_retry(now_ms)
             self._poll_live_mass_status(now_ms)
         elif getattr(getattr(self, "_config", None), "live_mode", False):
+            self._service_bar_close_bracket_cancel_retry(now_ms)
             self._poll_live_mass_status(now_ms)
         if intrabar_live and not stale_quote:
             last_price = getattr(self, "_last_trade_price", None)
@@ -9761,6 +9787,114 @@ class YAMLSignalStrategy(Strategy):
             _o = YAMLSignalStrategy._cached_order(self, _oid)
             if _o is None or _o.is_closed:
                 YAMLSignalStrategy._intrabar_stop_ids(self).discard(_oid)
+        if (
+            not _live_intrabar_active(self)
+            and _live
+            and getattr(self, "_sim", None) is None
+            and YAMLSignalStrategy._native_bar_close_protection_remains(self)
+        ):
+            YAMLSignalStrategy._schedule_bar_close_cancel_retry(self)
+
+    def _native_bracket_cancel_now_ms(self) -> float:
+        try:
+            clock = getattr(self, "clock", None)
+            if clock is not None:
+                ts = int(clock.timestamp_ns()) // 1_000_000
+                if ts > 0:
+                    return float(ts)
+        except Exception:
+            pass
+        for attr in (
+            "_last_trade_ts_ns", "_last_quote_ts_ns", "_last_snapshot_ts_ns",
+        ):
+            value = int(getattr(self, attr, 0) or 0)
+            if value > 0:
+                return float(value // 1_000_000)
+        try:
+            value = float(getattr(self, "_last_eval_ms", 0.0) or 0.0)
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+        return 0.0
+
+    def _native_bar_close_protection_remains(self) -> bool:
+        for attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
+            cid = getattr(self, attr, None)
+            if cid is None:
+                continue
+            order = YAMLSignalStrategy._cached_order(self, cid)
+            if order is None or not getattr(order, "is_closed", False):
+                return True
+        for oid in YAMLSignalStrategy._intrabar_stop_ids(self):
+            order = YAMLSignalStrategy._cached_order(self, oid)
+            if order is not None and not getattr(order, "is_closed", False):
+                return True
+        cache = getattr(self, "cache", None)
+        iid = getattr(self, "_instrument_id", None)
+        if cache is None:
+            return True
+        try:
+            orders = cache.orders_open(instrument_id=iid) or []
+        except Exception:
+            return True
+        return any(
+            order is not None
+            and getattr(order, "is_reduce_only", False)
+            and not getattr(order, "is_closed", False)
+            for order in orders
+        )
+
+    def _schedule_bar_close_cancel_retry(
+        self, now_ms: Optional[float] = None,
+    ) -> None:
+        if _live_intrabar_active(self):
+            return
+        now = (
+            YAMLSignalStrategy._native_bracket_cancel_now_ms(self)
+            if now_ms is None else float(now_ms)
+        )
+        count = int(
+            self.__dict__.get("_bar_close_cancel_retry_count", 0) or 0,
+        ) + 1
+        delay = min(
+            _BAR_CLOSE_CANCEL_RETRY_MAX_MS,
+            _BAR_CLOSE_CANCEL_RETRY_BASE_MS * (2 ** (min(count, 4) - 1)),
+        )
+        self.__dict__["_bar_close_cancel_retry_count"] = count
+        self.__dict__["_bar_close_cancel_retry_at_ms"] = now + delay
+
+    def _clear_bar_close_cancel_retry(self) -> None:
+        self.__dict__.pop("_bar_close_cancel_retry_at_ms", None)
+        self.__dict__.pop("_bar_close_cancel_retry_count", None)
+
+    def _service_bar_close_bracket_cancel_retry(self, now_ms: float) -> None:
+        if _live_intrabar_active(self):
+            return
+        cfg = getattr(self, "_config", None)
+        if not (
+            getattr(cfg, "live_mode", False)
+            and getattr(self, "_native_bracket_exits", False)
+            and getattr(self, "_sim", None) is None
+        ):
+            return
+        retry_at = self.__dict__.get("_bar_close_cancel_retry_at_ms")
+        if retry_at is None:
+            return
+        if (
+            getattr(self, "_current_position", None) is not None
+            or getattr(self, "_pending_native_exit", None) is not None
+            or getattr(self, "_pending_native_entry", None) is not None
+        ):
+            return
+        try:
+            if float(now_ms) + 1e-9 < float(retry_at):
+                return
+        except (TypeError, ValueError):
+            return
+        YAMLSignalStrategy._live_sweep_orphan_protective_orders(
+            self, now_ms=float(now_ms),
+        )
 
     def _cancel_routine_bracket_order(self, order: Any) -> bool:
         if not YAMLSignalStrategy._live_write_allowed(self):
@@ -9786,7 +9920,9 @@ class YAMLSignalStrategy(Strategy):
         except Exception:
             return True  # unknown: never confirm a flatten on it
 
-    def _live_sweep_orphan_protective_orders(self) -> None:
+    def _live_sweep_orphan_protective_orders(
+        self, now_ms: Optional[float] = None,
+    ) -> None:
         """Live T6: when flat with nothing in flight, cancel leftover reduce-only orders.
 
         Covers cancels that failed or were rejected by the venue: the cache (fed by
@@ -9811,21 +9947,52 @@ class YAMLSignalStrategy(Strategy):
                 or getattr(self, "_pending_native_exit", None) is not None
                 or getattr(self, "_pending_native_entry", None) is not None):
             return
+        now = (
+            YAMLSignalStrategy._native_bracket_cancel_now_ms(self)
+            if now_ms is None else float(now_ms)
+        )
+        retry_at = self.__dict__.get("_bar_close_cancel_retry_at_ms")
+        if (
+            retry_at is not None
+            and now + 1e-9 < float(retry_at)
+            and not self.__dict__.get("_sweep_on_bar")
+        ):
+            return
         try:
             orphans = [o for o in self.cache.orders_open(instrument_id=self._instrument_id) if o.is_reduce_only]
         except Exception as exc:
             logger.warning("[native][bracket] orphan sweep could not read open orders: %s", exc)
+            YAMLSignalStrategy._schedule_bar_close_cancel_retry(self, now)
+            return
+        if not orphans:
+            YAMLSignalStrategy._clear_bar_close_cancel_retry(self)
             return
         for order in orphans:
             if not hasattr(self, "_native_routine_cancel_ids"):
                 self._native_routine_cancel_ids = set()
             self._native_routine_cancel_ids.add(str(order.client_order_id))
             try:
-                self.cancel_order(order)
+                result = self.cancel_order(order)
+                if result is False:
+                    raise RuntimeError("cancel dispatch refused")
                 logger.warning("[native][bracket] cancelling orphan protective order %s", order.client_order_id)
             except Exception as exc:
                 self._native_routine_cancel_ids.discard(str(order.client_order_id))
                 logger.warning("[native][bracket] orphan cancel %s failed: %s", order.client_order_id, exc)
+        try:
+            remaining = [
+                o for o in self.cache.orders_open(
+                    instrument_id=self._instrument_id,
+                ) or []
+                if getattr(o, "is_reduce_only", False)
+                and not getattr(o, "is_closed", False)
+            ]
+        except Exception:
+            remaining = list(orphans)
+        if remaining:
+            YAMLSignalStrategy._schedule_bar_close_cancel_retry(self, now)
+        else:
+            YAMLSignalStrategy._clear_bar_close_cancel_retry(self)
 
     def request_maker_flatten(self, *, cancel_entry: bool = True) -> None:
         """Retain close intent for late fills; the stale watchdog cancels independently."""
@@ -10261,6 +10428,45 @@ class YAMLSignalStrategy(Strategy):
             )
             return False
         return True
+
+    def _native_tif_cap_price(
+        self, sig: Signal, side: Any, execution: Any, signal_price: float,
+    ) -> float:
+        """Highest price at which a taker LIMIT FOK/IOC order can cost.
+
+        BUY uses its worst (highest) limit. SELL uses the greater of the signal
+        price and the present bid, never its lower limit.
+        """
+        from nautilus_trader.model.enums import OrderSide
+
+        try:
+            price = float(signal_price)
+        except (TypeError, ValueError):
+            price = 0.0
+        if not getattr(execution, "uses_limit_tif_entry", False):
+            return price
+        if side != OrderSide.BUY:
+            present_bid = YAMLSignalStrategy._native_valid_price(
+                getattr(self, "_last_bid_price", None),
+            )
+            if present_bid is not None and present_bid > price:
+                return float(present_bid)
+            return price
+        instrument = self._resolve_instrument()
+        if instrument is None:
+            return price
+        try:
+            worst = worst_entry_price(
+                price,
+                float(execution.max_slippage_bps),
+                instrument.price_increment.as_decimal(),
+                buy=True,
+            )
+            if worst.is_finite() and worst > 0:
+                return float(instrument.make_price(worst))
+        except Exception:
+            pass
+        return price
 
     def _native_entry_quantity(self, sig: Signal, price: float) -> float:
         """Calculate native order quantity using rolling equity as capital base.
@@ -15166,6 +15372,122 @@ class YAMLSignalStrategy(Strategy):
                 type(exc).__name__, exc,
             )
 
+    @staticmethod
+    def _utc_day_anchor_ts_ns(day: str) -> int:
+        from datetime import datetime, timezone
+        dt = datetime.strptime(day, "%Y-%m-%d").replace(
+            hour=12, tzinfo=timezone.utc,
+        )
+        return int(dt.timestamp() * 1_000_000_000)
+
+    def _ledger_current_utc_day(self) -> str:
+        gate = getattr(getattr(self, "_config", None), "execution_gate", None)
+        ledger = getattr(gate, "daily_loss_ledger", None)
+        if ledger is not None:
+            fn = getattr(ledger, "utc_day_for_ts", None)
+            if callable(fn):
+                try:
+                    return str(fn(None))
+                except Exception:
+                    pass
+        try:
+            ts = self._native_gate_exchange_ts_ns()
+        except Exception:
+            ts = None
+        if ts:
+            from datetime import datetime, timezone
+            try:
+                value = float(ts)
+                if value > 1e17:
+                    value /= 1_000_000_000.0
+                elif value > 1e11:
+                    value /= 1_000.0
+                return datetime.fromtimestamp(
+                    value, tz=timezone.utc,
+                ).strftime("%Y-%m-%d")
+            except Exception:
+                pass
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def _apply_unattributed_gate_adjustment(self, delta: float) -> None:
+        """Book or reverse the part of an equity change that belongs to no row.
+
+        One tracked amount remembers the UTC day it was first booked; every
+        later change and the final release are sent to that same day, in both
+        signs, so the day totals cancel exactly.
+        """
+        try:
+            change = float(delta)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(change) or abs(change) <= 1e-12:
+            return
+        old = self._native_float(
+            self.__dict__.get("_native_unattributed_gate_adjustment", 0.0),
+        )
+        old_day = self.__dict__.get("_native_unattributed_gate_adjustment_day")
+        new = old + change
+        if abs(new) <= 1e-12:
+            new = 0.0
+
+        def _send(amount: float, day: str) -> None:
+            if abs(amount) <= 1e-12:
+                return
+            ts = YAMLSignalStrategy._utc_day_anchor_ts_ns(day)
+            YAMLSignalStrategy._forward_gate_realized_delta(
+                self, amount, {"ts_event": ts}, allow_latest_fallback=False,
+            )
+
+        if abs(old) <= 1e-12 and new != 0.0:
+            day = self._ledger_current_utc_day()
+            _send(new, day)
+            self.__dict__["_native_unattributed_gate_adjustment"] = new
+            self.__dict__["_native_unattributed_gate_adjustment_day"] = day
+            return
+        if abs(old) > 1e-12 and new == 0.0:
+            day = old_day or self._ledger_current_utc_day()
+            _send(change, day)
+            self.__dict__.pop("_native_unattributed_gate_adjustment", None)
+            self.__dict__.pop("_native_unattributed_gate_adjustment_day", None)
+            return
+        if abs(old) > 1e-12 and (old > 0.0) != (new > 0.0):
+            old_anchor_day = old_day or self._ledger_current_utc_day()
+            _send(-old, old_anchor_day)
+            day = self._ledger_current_utc_day()
+            _send(new, day)
+            self.__dict__["_native_unattributed_gate_adjustment"] = new
+            self.__dict__["_native_unattributed_gate_adjustment_day"] = day
+            return
+        day = old_day or self._ledger_current_utc_day()
+        _send(change, day)
+        self.__dict__["_native_unattributed_gate_adjustment"] = new
+        self.__dict__["_native_unattributed_gate_adjustment_day"] = day
+
+    def _forward_reconciled_equity_change(
+        self, applied: float, row_deltas: list[tuple[float, int]],
+    ) -> None:
+        deltas = [
+            [float(delta), int(row_ts or 0)]
+            for delta, row_ts in row_deltas if abs(float(delta)) > 1e-12
+        ]
+        row_sum = math.fsum(delta for delta, _ in deltas)
+        residual = float(applied) - row_sum
+        if abs(residual) <= 1e-12 and abs(residual) > 0.0 and deltas:
+            # Float addition order only: keep the exact applied total on the row.
+            deltas[-1][0] += residual
+            row_sum = float(applied)
+            residual = 0.0
+        for row_delta, row_ts in deltas:
+            YAMLSignalStrategy._forward_gate_realized_delta(
+                self, row_delta, {"ts_event": row_ts},
+                allow_latest_fallback=False,
+            )
+        if abs(residual) > 1e-12:
+            YAMLSignalStrategy._apply_unattributed_gate_adjustment(
+                self, residual,
+            )
+
     def _is_ledger_rounding(self, old: float, new: float) -> bool:
         """True when a money difference is explained by Nautilus rounding."""
         # Money rounds each fill to 1e-8 and each float addition adds one ulp.
@@ -15304,43 +15626,44 @@ class YAMLSignalStrategy(Strategy):
             except (TypeError, ValueError):
                 position_ts = 0
             late_correction = position_ts <= 0
-            late_row_deltas: list[tuple[float, int]] = []
-            if late_correction:
-                old_by_id = {
-                    r.get("id"): r for r in old_rows if isinstance(r, dict)
-                }
-                new_by_id = {
-                    r.get("id"): r for r in new_rows if isinstance(r, dict)
-                }
-                ids = list(old_by_id) + [
-                    k for k in new_by_id if k not in old_by_id
-                ]
-                for row_id in ids:
-                    old_row = old_by_id.get(row_id)
-                    new_row = new_by_id.get(row_id)
-                    old_pnl = (
-                        self._native_float(old_row.get("realized_pnl"))
-                        if old_row else 0.0
-                    )
-                    new_pnl = (
-                        self._native_float(new_row.get("realized_pnl"))
-                        if new_row else 0.0
-                    )
-                    delta = new_pnl - old_pnl
-                    if abs(delta) <= 1e-12:
-                        continue
-                    row = new_row or old_row or {}
-                    raw_ts = (
-                        row.get("exit_time")
-                        or row.get("exit_fill_time")
-                        or row.get("entry_time")
-                        or 0
-                    )
-                    try:
-                        row_ts = int(self._native_float(raw_ts))
-                    except (TypeError, ValueError):
-                        row_ts = 0
-                    late_row_deltas.append((delta, row_ts))
+            row_deltas: list[tuple[float, int]] = []
+            old_by_id = {
+                r.get("id"): r for r in old_rows if isinstance(r, dict)
+            }
+            new_by_id = {
+                r.get("id"): r for r in new_rows if isinstance(r, dict)
+            }
+            ids = list(old_by_id) + [
+                k for k in new_by_id if k not in old_by_id
+            ]
+            for row_id in ids:
+                old_row = old_by_id.get(row_id)
+                new_row = new_by_id.get(row_id)
+                old_pnl = (
+                    self._native_float(old_row.get("realized_pnl"))
+                    if old_row else 0.0
+                )
+                new_pnl = (
+                    self._native_float(new_row.get("realized_pnl"))
+                    if new_row else 0.0
+                )
+                delta = new_pnl - old_pnl
+                if abs(delta) <= 1e-12:
+                    continue
+                row = new_row or old_row or {}
+                raw_ts = (
+                    row.get("exit_time")
+                    or row.get("exit_fill_time")
+                    or row.get("entry_time")
+                    or 0
+                )
+                try:
+                    row_ts = int(self._native_float(raw_ts))
+                except (TypeError, ValueError):
+                    row_ts = 0
+                if row_ts <= 0 and position_ts > 0:
+                    row_ts = position_ts
+                row_deltas.append((delta, row_ts))
             self.native_trade_history[:] = new_rows
             self.__dict__["_native_trade_counter"] = max(
                 int(self.__dict__.get("_native_trade_counter", 0) or 0),
@@ -15406,43 +15729,23 @@ class YAMLSignalStrategy(Strategy):
                 "changes": list(changes),
             }
             if apply_equity:
-                if late_correction:
-                    before_equity = self._native_current_equity
-                    self.__dict__["_suppress_gate_forward"] = True
-                    try:
-                        if incomplete:
-                            YAMLSignalStrategy._apply_incomplete_ledger_equity(
-                                self, position, info, force=force,
-                            )
-                        else:
-                            YAMLSignalStrategy._native_equity_follows_rows(
-                                self, position, force=force,
-                            )
-                    finally:
-                        self.__dict__.pop("_suppress_gate_forward", None)
-                    applied = self._native_current_equity - before_equity
-                    row_sum = 0.0
-                    for row_delta, row_ts in late_row_deltas:
-                        row_sum += row_delta
-                        YAMLSignalStrategy._forward_gate_realized_delta(
-                            self, row_delta, {"ts_event": row_ts},
-                            allow_latest_fallback=False,
+                before_equity = self._native_current_equity
+                self.__dict__["_suppress_gate_forward"] = True
+                try:
+                    if incomplete:
+                        YAMLSignalStrategy._apply_incomplete_ledger_equity(
+                            self, position, info, force=force,
                         )
-                    residual = applied - row_sum
-                    if residual < -1e-12:
-                        # Unknown correction day: a loss counts today.
-                        YAMLSignalStrategy._forward_gate_realized_delta(
-                            self, residual, {"ts_event": 0},
-                            allow_latest_fallback=False,
+                    else:
+                        YAMLSignalStrategy._native_equity_follows_rows(
+                            self, position, force=force,
                         )
-                elif incomplete:
-                    YAMLSignalStrategy._apply_incomplete_ledger_equity(
-                        self, position, info, force=force,
-                    )
-                else:
-                    YAMLSignalStrategy._native_equity_follows_rows(
-                        self, position, force=force,
-                    )
+                finally:
+                    self.__dict__.pop("_suppress_gate_forward", None)
+                applied = self._native_current_equity - before_equity
+                YAMLSignalStrategy._forward_reconciled_equity_change(
+                    self, applied, row_deltas,
+                )
             owner = self.__dict__.get("_intrabar_protection_owner")
             if owner is not None:
                 crow = getattr(owner, "corrective_row", None)
@@ -15484,7 +15787,36 @@ class YAMLSignalStrategy(Strategy):
         # go negative, which would cause _native_entry_quantity to return 0 or a
         # meaningless negative quantity and corrupt the sizing ledger.
         self._native_current_equity = max(self._native_current_equity, 0.0)
-        self._record_gate_realized_result(delta, position)
+        _adjustment_change = None
+        if equity_target is not None:
+            _start = self.__dict__.get("_native_session_start_equity")
+            _rows = [
+                r for r in getattr(self, "native_trade_history", []) or []
+                if isinstance(r, dict)
+            ]
+            if _start is not None and not any(
+                r.get("status") != "CLOSED" for r in _rows
+            ):
+                _desired_adj = float(equity_target) - (
+                    float(_start) + math.fsum(
+                        self._native_float(r.get("realized_pnl")) for r in _rows
+                    )
+                )
+                _old_adj = self._native_float(
+                    self.__dict__.get(
+                        "_native_unattributed_gate_adjustment", 0.0,
+                    ),
+                )
+                _adjustment_change = _desired_adj - _old_adj
+        if _adjustment_change is not None:
+            _row_delta = float(delta) - _adjustment_change
+            if abs(_row_delta) > 1e-12:
+                self._record_gate_realized_result(_row_delta, position)
+            YAMLSignalStrategy._apply_unattributed_gate_adjustment(
+                self, _adjustment_change,
+            )
+        else:
+            self._record_gate_realized_result(delta, position)
         self._native_peak_equity = max(self._native_peak_equity, self._native_current_equity)
         # F-2: the MTM peak also tracks realized highs (flat periods contribute their
         # realized equity as the running high-water mark for the intra-trade DD).

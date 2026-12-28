@@ -146,12 +146,14 @@ def test_old_clean_offline_session_never_alerts(tmp_path):
     assert _observe(alerts, root, now_s=NOW) == []
 
 
-@pytest.mark.parametrize("overrides", [
-    {"position": POSITION},
-    {"open_orders": [{"id": "1"}]},
-    {"result_incomplete_reason": "unexplained_result"},
+@pytest.mark.parametrize("overrides,has_exposure", [
+    ({"position": POSITION}, True),
+    ({"open_orders": [{"id": "1"}]}, True),
+    ({"result_incomplete_reason": "unexplained_result"}, False),
 ])
-def test_offline_snapshot_not_flat_is_unconfirmed_flat_alert(tmp_path, overrides):
+def test_offline_snapshot_not_flat_is_unconfirmed_flat_alert(
+    tmp_path, overrides, has_exposure,
+):
     root = tmp_path / "sessions"
     snap = _snapshot(
         status="offline", heartbeat_ts=_hb_ms(age_s=120.0), position=None,
@@ -160,10 +162,16 @@ def test_offline_snapshot_not_flat_is_unconfirmed_flat_alert(tmp_path, overrides
     _write_session(root, "off1", snap)
     alerts = monitor.SessionAlerts(stale_seconds=45.0)
     first = _observe(alerts, root)
-    assert first == [
-        "ALERTA SESIÓN off1: terminó sin confirmar plano — aplanar con: "
-        + _expected_command("testnet", "BTCUSDT")
-    ]
+    if has_exposure:
+        assert first == [
+            "ALERTA SESIÓN off1: terminó sin confirmar plano — aplanar con: "
+            + _expected_command("testnet", "BTCUSDT")
+        ]
+    else:
+        assert first == [
+            "ALERTA SESIÓN off1: terminó sin confirmar plano — "
+            "verificar el venue en modo solo lectura"
+        ]
     assert _observe(alerts, root) == []
     _write_session(root, "off1", _snapshot(
         status="offline", heartbeat_ts=_hb_ms(age_s=120.0), position=None,
@@ -182,7 +190,10 @@ def test_offline_unconfirmed_flat_without_venue_has_no_flatten_command(tmp_path)
     snap.pop("execution_venue", None)
     _write_session(root, "simoff", snap)
     msgs = _observe(monitor.SessionAlerts(stale_seconds=45.0), root)
-    assert msgs == ["ALERTA SESIÓN simoff: terminó sin confirmar plano"]
+    assert msgs == [
+        "ALERTA SESIÓN simoff: terminó sin confirmar plano — "
+        "verificar el venue en modo solo lectura"
+    ]
 
 
 def test_unreadable_snapshot_after_alert_is_unknown_never_recovered(tmp_path):

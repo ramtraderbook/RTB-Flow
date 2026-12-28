@@ -476,7 +476,7 @@ def test_unknown_realized_result_refuses_today_and_allows_next_day(tmp_path):
     finally:
         ledger.close()
 
-    # Next UTC day works without editing files (the refusal was day-scoped).
+    # An earlier-day unresolved mark now asks today too (0 is valid).
     next_day_file = tmp_path / "next_day"
     data_path = default_ledger_path(next_day_file, "mainnet", ACCOUNT)
     data_path.parent.mkdir(parents=True, exist_ok=True)
@@ -490,6 +490,7 @@ def test_unknown_realized_result_refuses_today_and_allows_next_day(tmp_path):
         data_path, lane="mainnet", account=ACCOUNT,
     )
     try:
+        assert ledger_next.unresolved_result_day == ledger_next.utc_day_for_ts(None)
         strategy = _make_reconcile_strategy(ledger_next)
         persisted = {
             "position": {"side": "LONG", "qty": 0.01, "avg_price": 50_000.0},
@@ -497,7 +498,7 @@ def test_unknown_realized_result_refuses_today_and_allows_next_day(tmp_path):
         }
         outcome = runner._reconcile_real_state(
             strategy, persisted, portfolio_position=None,
-            daily_loss_ledger=ledger_next,
+            daily_loss_ledger=ledger_next, declared_result_usdt=0.0,
         )
         assert outcome["outcome"] == "fresh_start"
         assert strategy._calls["flat_restart"] == [500.0]
