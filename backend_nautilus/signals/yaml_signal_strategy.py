@@ -15437,7 +15437,12 @@ class YAMLSignalStrategy(Strategy):
         )
         return int(dt.timestamp() * 1_000_000_000)
 
-    def _ledger_current_utc_day(self) -> str:
+    def _ledger_current_utc_day(self) -> Optional[str]:
+        """UTC day from the ledger, the exchange time at hand or the clock.
+
+        Never the wall clock: backtest and live decisions share this path.
+        Returns None when no deterministic day source is available.
+        """
         gate = getattr(getattr(self, "_config", None), "execution_gate", None)
         ledger = getattr(gate, "daily_loss_ledger", None)
         if ledger is not None:
@@ -15447,10 +15452,16 @@ class YAMLSignalStrategy(Strategy):
                     return str(fn(None))
                 except Exception:
                     pass
+        ts: Optional[int] = None
         try:
             ts = self._native_gate_exchange_ts_ns()
         except Exception:
             ts = None
+        if not ts:
+            try:
+                ts = int(self.clock.timestamp_ns())
+            except Exception:
+                ts = None
         if ts:
             from datetime import datetime, timezone
             try:
@@ -15464,8 +15475,7 @@ class YAMLSignalStrategy(Strategy):
                 ).strftime("%Y-%m-%d")
             except Exception:
                 pass
-        from datetime import datetime, timezone
-        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return None
 
     def _apply_unattributed_gate_adjustment(self, delta: float) -> None:
         """Book or reverse the part of an equity change that belongs to no row.
@@ -15480,6 +15490,14 @@ class YAMLSignalStrategy(Strategy):
         except (TypeError, ValueError):
             return
         if not math.isfinite(change) or abs(change) <= 1e-12:
+            return
+
+        today = self._ledger_current_utc_day()
+        if not today:
+            logger.warning(
+                "[gate] unattributed adjustment not booked: no UTC day "
+                "available from the ledger, exchange time or strategy clock",
+            )
             return
 
         raw_lots = self.__dict__.get("_native_unattributed_gate_adjustment_lots")
@@ -15500,7 +15518,7 @@ class YAMLSignalStrategy(Strategy):
             if math.isfinite(old_total) and abs(old_total) > 1e-12:
                 old_day = self.__dict__.get("_native_unattributed_gate_adjustment_day")
                 lots.append([
-                    str(old_day) if old_day else self._ledger_current_utc_day(),
+                    str(old_day) if old_day else today,
                     old_total,
                 ])
         total = math.fsum(amount for _, amount in lots)
@@ -15515,7 +15533,6 @@ class YAMLSignalStrategy(Strategy):
                 self, amount, {"ts_event": ts}, allow_latest_fallback=False,
             )
 
-        today = self._ledger_current_utc_day()
         if abs(total) <= 1e-12 or (total > 0.0) == (change > 0.0):
             # A new amount, or a larger amount appearing today, is booked today.
             _send(change, today)

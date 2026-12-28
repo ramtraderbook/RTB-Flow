@@ -1431,8 +1431,9 @@ def test_interval_rejection_messages_preserve_07fa798c_text(tmp_path, monkeypatc
         "supported on MAINNET (--real/--mainnet-exec): 'interval_msg_probe' "
         "(evaluation.mode=interval, interval_seconds=5). interval/on_change run "
         "in paper and testnet only; use evaluation.mode=bar_close or omit evaluation. "
-        "This refusal stays until a later task installs their protection in the "
-        "mainnet lane (the supervised testnet session has passed with these modes)."
+        "This refusal stays unless MAINNET_NATIVE_PROTECTION_ENABLED=true (the "
+        "supervised testnet session has passed with these modes; the setting is one "
+        "more lock and opens none of the five gates)."
     )
 
     # Cribado single and batch exact messages.

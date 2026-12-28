@@ -3542,13 +3542,6 @@ def _today_utc_day() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-def _resolve_reconcile_ledger(strategy: Any, daily_loss_ledger: Optional[Any]) -> Optional[Any]:
-    if daily_loss_ledger is not None:
-        return daily_loss_ledger
-    gate = getattr(getattr(strategy, "_config", None), "execution_gate", None)
-    return getattr(gate, "daily_loss_ledger", None)
-
-
 def _resolve_vanished_position_result(
     lane: str,
     exc_cls: type,
@@ -3714,7 +3707,7 @@ def _reconcile_real_state(
         ledger as declared). A prior UTC day's refusal expires at midnight.
     """
     log = logging.getLogger(__name__)
-    ledger = _resolve_reconcile_ledger(strategy, daily_loss_ledger)
+    ledger = daily_loss_ledger
     if today:
         today_day = today
     elif ledger is not None:
@@ -3876,6 +3869,8 @@ def _handle_mainnet_reconciliation(
     instrument_id: Any,
     args: argparse.Namespace,
     snapshot_file: str,
+    *,
+    daily_loss_ledger: Optional[Any] = None,
 ) -> dict:
     """Run mainnet reconciliation; on refusal, persist a best-effort
     diagnostic snapshot and hard-exit(2) — BEFORE `node.run()` is ever called.
@@ -3897,6 +3892,7 @@ def _handle_mainnet_reconciliation(
         return _reconcile_real_state(
             strategy_inst, paper_state, portfolio_position=portfolio_position,
             declared_result_usdt=getattr(args, "declare_daily_result", None),
+            daily_loss_ledger=daily_loss_ledger,
         )
     except RealReconciliationRefusedError as exc:
         log.critical(
@@ -3975,7 +3971,7 @@ def _reconcile_testnet_state(
     `declared_result_usdt`.
     """
     log = logging.getLogger(__name__)
-    ledger = _resolve_reconcile_ledger(strategy, daily_loss_ledger)
+    ledger = daily_loss_ledger
     if today:
         today_day = today
     elif ledger is not None:
@@ -4141,6 +4137,8 @@ def _handle_testnet_reconciliation(
     instrument_id: Any,
     args: argparse.Namespace,
     snapshot_file: str,
+    *,
+    daily_loss_ledger: Optional[Any] = None,
 ) -> dict:
     """Run testnet-exec reconciliation (G1/G2 defensive fix); on refusal,
     persist a best-effort diagnostic snapshot and hard-exit(2) — BEFORE
@@ -4154,6 +4152,7 @@ def _handle_testnet_reconciliation(
         return _reconcile_testnet_state(
             strategy_inst, paper_state, portfolio_position=portfolio_position,
             declared_result_usdt=getattr(args, "declare_daily_result", None),
+            daily_loss_ledger=daily_loss_ledger,
         )
     except TestnetReconciliationRefusedError as exc:
         log.critical(
@@ -8263,6 +8262,7 @@ def main() -> None:
         # NEVER returns in that case, so node.run() (below) is unreachable.
         reconciliation_result = _handle_mainnet_reconciliation(
             node, strategy_inst, _mainnet_paper_state, INSTRUMENT_ID, args, _snapshot_file,
+            daily_loss_ledger=_daily_loss_ledger,
         )
     elif getattr(args, "testnet_exec", False):
         # (G2) Testnet-exec: re-read crash-recovery state via the SAME reader
@@ -8281,6 +8281,7 @@ def main() -> None:
         # NEVER returns in that case, so node.run() (below) is unreachable.
         reconciliation_result = _handle_testnet_reconciliation(
             node, strategy_inst, _testnet_paper_state, INSTRUMENT_ID, args, _snapshot_file,
+            daily_loss_ledger=_daily_loss_ledger,
         )
     else:
         reconciliation_result = _reconcile_paper_state(

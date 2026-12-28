@@ -485,9 +485,24 @@ def test_snapshot_reports_mass_status_last_time_result_and_count(tmp_path):
 
 
 def test_install_is_not_for_paper_sessions():
-    """The reconciler is only installed on the real-venue intrabar path."""
+    """The reconciler is only installed on the shared real-venue builder."""
+    import inspect
     from scripts import run_live_nautilus as runner
 
     src = Path(runner.__file__).read_text(encoding="utf-8")
-    assert src.count("_install_intrabar_mass_status(") == 3  # def + 2 lanes
+    # One definition + one call, inside the builder shared by testnet/mainnet.
+    assert src.count("_install_intrabar_mass_status(") == 2
+    assert "_install_intrabar_mass_status(" in inspect.getsource(
+        runner._build_real_venue_session,
+    )
+    main_src = inspect.getsource(runner.main)
+    assert main_src.count("_build_real_venue_session(") == 2
+    paper_start = main_src.index("# ── Paper (Sandbox) path — native by default")
+    paper_end = main_src.index(
+        "Register actors and strategy with the trader", paper_start,
+    )
+    paper_block = main_src[paper_start:paper_end]
+    assert "_build_real_venue_session(" not in paper_block
+    assert "_install_intrabar_mass_status(" not in paper_block
+    assert "_live_mass_status_reconciler" not in paper_block
     assert runner._intrabar_real_venue_exec_engine_config().reconciliation is True
