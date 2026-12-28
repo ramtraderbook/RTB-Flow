@@ -1519,6 +1519,7 @@ def _install_user_stream_watch(strategy: Any, node: Any, captured_clients: list,
         loop=loop,
         on_recovery=_recovery_read,
         on_heartbeat=poll_now if callable(poll_now) else None,
+        ignore_trade_lite=not bool(getattr(client, "_use_trade_lite", False)),
     )
     try:
         setattr(client, "rtb_user_stream_watcher", watcher)

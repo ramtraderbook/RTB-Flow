@@ -697,6 +697,23 @@ class PeriodicMassStatusReconciler:
         self.note_unknown_submit(client_order_id)
         self._service_unanswered_entries(self._signed_now_ms())
 
+    def query_entry_now(self, client_order_id: Any) -> None:
+        """Ask one entry by client id at once (S31, weight 1), then retry."""
+        cid = _cid_text(client_order_id)
+        if not cid:
+            return
+        now = self._age_now_ms()
+        info = self._unanswered_entries.get(cid)
+        if info is None:
+            info = {"submitted_ms": now, "attempts": 0}
+            self._unanswered_entries[cid] = info
+        info["submitted_ms"] = min(
+            float(info.get("submitted_ms", now)), now - ENTRY_ANSWER_TIMEOUT_MS,
+        )
+        info.pop("next_ms", None)
+        self._unanswered_failures.pop(cid, None)
+        self._service_unanswered_entries(self._signed_now_ms())
+
     def _age_now_ms(self) -> float:
         """Ages of orders and retry pauses; see binance_exec_client.age_ms."""
         clock = getattr(self._client, "_clock", None)
@@ -841,6 +858,51 @@ class PeriodicMassStatusReconciler:
         self._unanswered_entries[cid] = info
         self._unanswered_failures.pop(cid, None)
 
+    def _is_bar_close_lane(self) -> bool:
+        fn = getattr(type(self._strategy), "_live_intrabar_protection_active", None)
+        if fn is None:
+            return False
+        try:
+            return not bool(fn(self._strategy))
+        except Exception:
+            return False
+
+    def _track_resting_entries(self) -> None:
+        """S31 bar_close: keep asking an accepted resting entry by client id."""
+        if not self._is_bar_close_lane():
+            return
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return
+        getter = getattr(cache, "orders_open", None)
+        if not callable(getter):
+            return
+        try:
+            orders = list(getter(instrument_id=self._instrument_id) or [])
+        except Exception:
+            try:
+                orders = list(getter() or [])
+            except Exception:
+                return
+        age_now = self._age_now_ms()
+        for order in orders:
+            if order is None or getattr(order, "is_closed", False):
+                continue
+            if getattr(order, "is_reduce_only", False):
+                continue
+            if "RTB-LEG:entry" not in {
+                str(t) for t in (getattr(order, "tags", None) or ())
+            }:
+                continue
+            cid = _cid_text(getattr(order, "client_order_id", None))
+            if not cid or cid in self._unanswered_entries:
+                continue
+            self._unanswered_entries[cid] = {
+                "submitted_ms": age_now - ENTRY_ANSWER_TIMEOUT_MS,
+                "attempts": 0,
+                "next_ms": age_now + ENTRY_ANSWER_TIMEOUT_MS,
+            }
+
     def _service_unanswered_entries(self, now_ms: float) -> None:
         """Ask REST for every entry whose answer is overdue (1 to 2 s)."""
         if not self._unanswered_entries:
@@ -855,6 +917,9 @@ class PeriodicMassStatusReconciler:
                 continue
             backoff = self._unanswered_failures.get(cid)
             if backoff is not None and age_now < float(backoff.get("next_ms", 0.0)):
+                continue
+            next_ms = info.get("next_ms")
+            if next_ms is not None and age_now < float(next_ms):
                 continue
             if age_now - info["submitted_ms"] < ENTRY_ANSWER_TIMEOUT_MS - 1e-9:
                 continue
@@ -973,8 +1038,19 @@ class PeriodicMassStatusReconciler:
                         cid, order, report, now_ms,
                     )
                     if ok:
-                        self._unanswered_entries.pop(cid, None)
-                        self._unanswered_failures.pop(cid, None)
+                        if (
+                            getattr(report, "is_open", False)
+                            and not getattr(report, "reduce_only", False)
+                            and self._is_bar_close_lane()
+                        ):
+                            info["next_ms"] = (
+                                self._age_now_ms() + ENTRY_ANSWER_TIMEOUT_MS
+                            )
+                            info["submitted_ms"] = self._age_now_ms()
+                            self._unanswered_failures.pop(cid, None)
+                        else:
+                            self._unanswered_entries.pop(cid, None)
+                            self._unanswered_failures.pop(cid, None)
                     else:
                         failures = self._unanswered_failures.get(cid, {})
                         attempts = int(failures.get("attempts", 0) or 0) + 1
@@ -1230,6 +1306,7 @@ class PeriodicMassStatusReconciler:
         self._last_now_ms = max(self._last_now_ms, now)
         if self._session_first_activity_ms is None:
             self._session_first_activity_ms = now
+        self._track_resting_entries()
         self._service_unanswered_entries(now)
         if (
             self._prior_unresolved and not self._prior_inflight

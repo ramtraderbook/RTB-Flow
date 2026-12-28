@@ -3308,6 +3308,9 @@ class YAMLSignalStrategy(Strategy):
             or self.__dict__.get("_live_mass_status_reconciler") is None
         ):
             return False
+        resting = getattr(self, "_limit_entry", None)
+        if resting is not None and not getattr(resting.order, "is_closed", False):
+            return True
         entries = self._shutdown_unanswered_entry_orders()
         if (
             entries
@@ -12626,6 +12629,32 @@ class YAMLSignalStrategy(Strategy):
             cid, getattr(event, "reason", ""),
         )
 
+    @staticmethod
+    def _cancel_rejection_means_not_open(reason: Any) -> bool:
+        """The venue refused a cancel because the order is no longer open."""
+        text = str(reason or "")
+        if re.search(r"\bcode['\"]?\s*[:=]\s*(['\"]?)(-2011|-2013)\1", text):
+            return True
+        lowered = text.lower()
+        return "unknown order" in lowered or "does not exist" in lowered
+
+    def _ask_entry_outcome_now(self, cid: str, entry: Any = None) -> None:
+        reconciler = self.__dict__.get("_live_mass_status_reconciler")
+        ask = getattr(reconciler, "query_entry_now", None)
+        if callable(ask):
+            try:
+                ask(cid)
+                return
+            except Exception:
+                logger.exception("[maker] Could not ask the venue for LIMIT entry %s.", cid)
+        order = getattr(entry, "order", None)
+        if order is None:
+            return
+        try:
+            self.query_order(order)
+        except Exception:
+            logger.exception("[maker] Could not query LIMIT entry %s.", cid)
+
     def on_order_cancel_rejected(self, event: Any) -> None:
         YAMLSignalStrategy._stamp_native_event_time(self, event)
         entry = getattr(self, "_limit_entry", None)
@@ -12638,8 +12667,15 @@ class YAMLSignalStrategy(Strategy):
             if res is YAMLSignalStrategy._OWNER_FAULT or res:
                 return
         if entry is not None and cid == _order_cid_text(entry.order.client_order_id) and entry.cancel_requested:
-            logger.critical("[maker] LIMIT entry cancel refused (%s); drain remains locked. "
-                            "Verify and cancel the resting order on the venue.", cid)
+            if YAMLSignalStrategy._cancel_rejection_means_not_open(getattr(event, "reason", "")):
+                logger.warning(
+                    "[maker] LIMIT entry cancel refused (%s) because the order is "
+                    "not open; asking the venue for its outcome.", cid,
+                )
+                self._ask_entry_outcome_now(cid, entry)
+            else:
+                logger.critical("[maker] LIMIT entry cancel refused (%s); drain remains locked. "
+                                "Verify and cancel the resting order on the venue.", cid)
         elif (cid == _order_cid_text(getattr(self, "_bracket_sl_id", None))
               and cid in getattr(self, "_limit_pending_bracket_totals", ())
               and self._stop_resize_requires_replace()):
