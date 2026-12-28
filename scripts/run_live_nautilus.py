@@ -1514,12 +1514,20 @@ def _install_user_stream_watch(strategy: Any, node: Any, captured_clients: list,
                 await result
 
     poll_now = getattr(strategy, "_live_status_poll_now", None)
+
+    def _dropped_trade_lite(cid: str, trade_id: str) -> None:
+        reconciler = getattr(strategy, "_live_mass_status_reconciler", None)
+        handler = getattr(reconciler, "note_trade_lite", None)
+        if callable(handler):
+            handler(cid, trade_id)
+
     watcher = UserStreamWatcher(
         ws_client,
         loop=loop,
         on_recovery=_recovery_read,
         on_heartbeat=poll_now if callable(poll_now) else None,
         ignore_trade_lite=not bool(getattr(client, "_use_trade_lite", False)),
+        on_trade_lite=_dropped_trade_lite,
     )
     try:
         setattr(client, "rtb_user_stream_watcher", watcher)

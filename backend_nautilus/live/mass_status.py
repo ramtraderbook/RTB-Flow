@@ -173,6 +173,10 @@ ENTRY_LOOKUP_RETRY_MAX_S = 5.0
 # room for repairs inside Binance's 2,400/min budget.
 USER_STREAM_DOWN_READ_INTERVAL_S = 1.5
 USER_STREAM_DOWN_READ_INTERVAL_MS = USER_STREAM_DOWN_READ_INTERVAL_S * 1000.0
+# T45: a dropped TRADE_LITE frame asks its open order once now, then at most
+# once after the last slice of a burst; frames closer than this are coalesced.
+TRADE_LITE_QUERY_PACE_MS = 1_000.0
+TRADE_LITE_SEEN_MAX = 5_000
 
 # A discarded/incomplete/activity read is retried after this spacing.
 DIFFERENCE_RETRY_INTERVAL_S = 1.0
@@ -557,6 +561,8 @@ class PeriodicMassStatusReconciler:
         self._identity_unconfirmed_attempts = 0
         self._identity_last_log_ms: Optional[float] = None
         self._lookup_backoff: dict[str, dict[str, Any]] = {}
+        self._trade_lite_seen: dict[tuple[str, str], None] = {}
+        self._trade_lite_state: dict[str, dict[str, Any]] = {}
         self._proof_stale = False
         self._flat_answer_seq: Optional[int] = None
         self._own_trade_identity_cid: Optional[str] = None
@@ -696,6 +702,103 @@ class PeriodicMassStatusReconciler:
         """Ask now, also when the strategy is not polling."""
         self.note_unknown_submit(client_order_id)
         self._service_unanswered_entries(self._signed_now_ms())
+
+    def _own_open_order(self, cid: str) -> Any:
+        cache = getattr(self._strategy, "cache", None)
+        if cache is None:
+            return None
+        try:
+            order = cache.order(ClientOrderId(cid))
+        except Exception:
+            return None
+        if order is None or getattr(order, "is_closed", False):
+            return None
+        if getattr(order, "instrument_id", None) not in (None, self._instrument_id):
+            return None
+        if str(getattr(order, "strategy_id", "")) == "EXTERNAL":
+            return None
+        return order
+
+    def _ask_trade_lite_order(self, cid: str, order: Any) -> None:
+        # Entry: the existing per-order resolver.  Reduce-only (stop, target,
+        # close): there is no per-entry resolver for them, so ask the mass
+        # status at once (request_read) and let its venue answer decide.
+        if getattr(order, "is_reduce_only", False):
+            self.request_read()
+        else:
+            self.query_entry_now(cid)
+
+    def note_trade_lite(self, client_order_id: Any, trade_id: Any = None) -> None:
+        """A TRADE_LITE frame the client drops named one of our open orders.
+
+        Never books a fill from the frame: it only asks the venue for the
+        order (entry) or the mass status (reduce-only), once per order and
+        trade id, coalescing a burst into one now + one after the last slice.
+        """
+        cid = _cid_text(client_order_id)
+        if not cid:
+            return
+        tid = "" if trade_id is None else str(trade_id)
+        if tid:
+            key = (cid, tid)
+            if key in self._trade_lite_seen:
+                return
+            self._trade_lite_seen[key] = None
+            while len(self._trade_lite_seen) > TRADE_LITE_SEEN_MAX:
+                del self._trade_lite_seen[next(iter(self._trade_lite_seen))]
+        order = self._own_open_order(cid)
+        if order is None:
+            self._trade_lite_state.pop(cid, None)
+            return
+        now = self._age_now_ms()
+        state = self._trade_lite_state.get(cid)
+        if state is None:
+            self._trade_lite_state[cid] = {
+                "last_ask_ms": now, "last_frame_ms": now, "pending": False,
+            }
+            self._ask_trade_lite_order(cid, order)
+            return
+        state["last_frame_ms"] = now
+        if (
+            not state["pending"]
+            and now - float(state["last_ask_ms"]) >= TRADE_LITE_QUERY_PACE_MS - 1e-9
+        ):
+            state["last_ask_ms"] = now
+            self._ask_trade_lite_order(cid, order)
+        else:
+            state["pending"] = True
+            if not getattr(order, "is_reduce_only", False):
+                info = self._unanswered_entries.get(cid)
+                if isinstance(info, dict):
+                    due = max(float(state["last_frame_ms"]), float(state["last_ask_ms"])) + TRADE_LITE_QUERY_PACE_MS
+                    info["next_ms"] = max(float(info.get("next_ms") or 0.0), due)
+
+    def _service_trade_lite_pending(self) -> None:
+        if not self._trade_lite_state:
+            return
+        now = self._age_now_ms()
+        for cid, state in list(self._trade_lite_state.items()):
+            if not state.get("pending"):
+                continue
+            order = self._own_open_order(cid)
+            if order is None:
+                self._trade_lite_state.pop(cid, None)
+                continue
+            due = max(
+                float(state.get("last_frame_ms", now)),
+                float(state.get("last_ask_ms", now)),
+            ) + TRADE_LITE_QUERY_PACE_MS
+            if not getattr(order, "is_reduce_only", False):
+                info = self._unanswered_entries.get(cid)
+                if isinstance(info, dict):
+                    info["next_ms"] = max(float(info.get("next_ms") or 0.0), due)
+            if now < due - 1e-9:
+                continue
+            if not getattr(order, "is_reduce_only", False) and cid in self._unanswered_inflight:
+                continue
+            state["last_ask_ms"] = now
+            state["pending"] = False
+            self._ask_trade_lite_order(cid, order)
 
     def query_entry_now(self, client_order_id: Any) -> None:
         """Ask one entry by client id at once (S31, weight 1), then retry."""
@@ -1307,6 +1410,7 @@ class PeriodicMassStatusReconciler:
         if self._session_first_activity_ms is None:
             self._session_first_activity_ms = now
         self._track_resting_entries()
+        self._service_trade_lite_pending()
         self._service_unanswered_entries(now)
         if (
             self._prior_unresolved and not self._prior_inflight
