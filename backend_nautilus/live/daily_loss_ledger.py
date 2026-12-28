@@ -181,6 +181,160 @@ class _ExclusiveFileLock:
                     _HELD_PATHS.discard(self._key)
 
 
+def load_ledger_data(
+    path: str | Path,
+    *,
+    lane: str,
+    account: str,
+    now_fn: Callable[[], float] = time.time,
+    max_future_skew_s: float = FUTURE_SKEW_S,
+) -> dict:
+    """Read and strictly validate an existing ledger file without locking or writing."""
+    file_path = Path(path)
+    try:
+        raw = file_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise DailyLossLedgerUnreadable(
+            f"daily-loss ledger could not be read/parsed: {file_path} ({exc})"
+        ) from exc
+    if not isinstance(data, dict):
+        raise DailyLossLedgerUnreadable("daily-loss ledger is not a JSON object")
+    if data.get("schema") != SCHEMA_VERSION:
+        raise DailyLossLedgerUnreadable(
+            f"daily-loss ledger schema mismatch: {data.get('schema')!r}"
+        )
+    if data.get("lane") != lane or data.get("account") != account:
+        raise DailyLossLedgerUnreadable(
+            "daily-loss ledger lane/account mismatch "
+            f"(file={data.get('lane')!r}/{data.get('account')!r}, "
+            f"expected={lane!r}/{account!r})"
+        )
+    required = (
+        "updated_at_ts", "days", "tripped_days", "unresolved_result_day",
+        "session_open",
+    )
+    missing = [key for key in required if key not in data]
+    if missing:
+        raise DailyLossLedgerUnreadable(
+            f"daily-loss ledger is missing required field(s): {', '.join(missing)}"
+        )
+    now_ts = float(now_fn())
+    today = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+    updated_ts = data.get("updated_at_ts")
+    if (
+        isinstance(updated_ts, bool)
+        or not isinstance(updated_ts, (int, float))
+        or not math.isfinite(float(updated_ts))
+    ):
+        raise DailyLossLedgerUnreadable("daily-loss ledger updated_at_ts is not numeric")
+    if float(updated_ts) > now_ts + float(max_future_skew_s):
+        raise DailyLossLedgerFuture(
+            f"daily-loss ledger update timestamp is in the future: {file_path}"
+        )
+    days = data.get("days")
+    if not isinstance(days, dict):
+        raise DailyLossLedgerUnreadable("daily-loss ledger 'days' is missing/not an object")
+    parsed: dict[str, float] = {}
+    declared: dict[str, float] = {}
+    for day, entry in days.items():
+        if not isinstance(day, str):
+            raise DailyLossLedgerUnreadable("daily-loss ledger day key is not a string")
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError as exc:
+            raise DailyLossLedgerUnreadable(
+                f"daily-loss ledger has invalid UTC day key: {day!r}"
+            ) from exc
+        if day > today:
+            raise DailyLossLedgerFuture(
+                f"daily-loss ledger contains a future UTC day ({day}): {file_path}"
+            )
+        if not isinstance(entry, dict):
+            raise DailyLossLedgerUnreadable(f"daily-loss ledger day {day} is not an object")
+        if "realized_pnl_usdt" not in entry or "declared_pnl_usdt" not in entry:
+            raise DailyLossLedgerUnreadable(
+                f"daily-loss ledger day {day} is missing realized_pnl_usdt/declared_pnl_usdt"
+            )
+        value = entry["realized_pnl_usdt"]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+        ):
+            raise DailyLossLedgerUnreadable(
+                f"daily-loss ledger realized_pnl_usdt for {day} is not finite numeric"
+            )
+        parsed[day] = float(value)
+        declared_raw = entry["declared_pnl_usdt"]
+        if (
+            isinstance(declared_raw, bool)
+            or not isinstance(declared_raw, (int, float))
+            or not math.isfinite(float(declared_raw))
+        ):
+            raise DailyLossLedgerUnreadable(
+                f"daily-loss ledger declared_pnl_usdt for {day} is not finite numeric"
+            )
+        # A declared result may only lower or keep the remaining budget.
+        declared[day] = min(0.0, float(declared_raw))
+    tripped_raw = data.get("tripped_days")
+    if not isinstance(tripped_raw, list):
+        raise DailyLossLedgerUnreadable("daily-loss ledger 'tripped_days' is not a list")
+    tripped: set[str] = set()
+    for day in tripped_raw:
+        if not isinstance(day, str):
+            raise DailyLossLedgerUnreadable("daily-loss ledger tripped day is not a string")
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError as exc:
+            raise DailyLossLedgerUnreadable(
+                f"daily-loss ledger has invalid tripped UTC day: {day!r}"
+            ) from exc
+        if day > today:
+            raise DailyLossLedgerFuture(
+                f"daily-loss ledger contains a future tripped day ({day}): {file_path}"
+            )
+        tripped.add(day)
+    unresolved_raw = data.get("unresolved_result_day")
+    if unresolved_raw is not None:
+        if not isinstance(unresolved_raw, str):
+            raise DailyLossLedgerUnreadable(
+                "daily-loss ledger unresolved_result_day is not a string"
+            )
+        try:
+            datetime.strptime(unresolved_raw, "%Y-%m-%d")
+        except ValueError as exc:
+            raise DailyLossLedgerUnreadable(
+                f"daily-loss ledger has invalid unresolved_result_day: {unresolved_raw!r}"
+            ) from exc
+        if unresolved_raw > today:
+            raise DailyLossLedgerFuture(
+                f"daily-loss ledger unresolved_result_day is in the future: {file_path}"
+            )
+    # An older file may predate declared_incidents: absent is an empty set.
+    incidents_raw = data.get("declared_incidents", [])
+    if not isinstance(incidents_raw, list) or any(
+        not isinstance(item, str) or not item for item in incidents_raw
+    ):
+        raise DailyLossLedgerUnreadable(
+            "daily-loss ledger declared_incidents is not a list of strings"
+        )
+    session_open_raw = data.get("session_open")
+    if not isinstance(session_open_raw, bool):
+        raise DailyLossLedgerUnreadable(
+            "daily-loss ledger session_open is not a boolean"
+        )
+    return {
+        "days": parsed,
+        "declared": declared,
+        "tripped_days": tripped,
+        "unresolved_result_day": unresolved_raw,
+        "declared_incidents": set(incidents_raw),
+        "session_open": session_open_raw,
+        "updated_at_ts": float(updated_ts),
+    }
+
+
 class DailyLossLedger:
     """In-memory view + atomic persistence of one lane/account daily ledger."""
 
@@ -324,145 +478,17 @@ class DailyLossLedger:
             self._unresolved_result_day = None
             self._loaded_updated_at_ts = None
             return
-        try:
-            raw = self.path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise DailyLossLedgerUnreadable(
-                f"daily-loss ledger could not be read/parsed: {self.path} ({exc})"
-            ) from exc
-        if not isinstance(data, dict):
-            raise DailyLossLedgerUnreadable("daily-loss ledger is not a JSON object")
-        if data.get("schema") != SCHEMA_VERSION:
-            raise DailyLossLedgerUnreadable(
-                f"daily-loss ledger schema mismatch: {data.get('schema')!r}"
-            )
-        if data.get("lane") != self.lane or data.get("account") != self.account:
-            raise DailyLossLedgerUnreadable(
-                "daily-loss ledger lane/account mismatch "
-                f"(file={data.get('lane')!r}/{data.get('account')!r}, "
-                f"expected={self.lane!r}/{self.account!r})"
-            )
-        required = (
-            "updated_at_ts", "days", "tripped_days", "unresolved_result_day",
-            "declared_incidents", "session_open",
+        data = load_ledger_data(
+            self.path, lane=self.lane, account=self.account,
+            now_fn=self._now_fn, max_future_skew_s=self._max_future_skew_s,
         )
-        missing = [key for key in required if key not in data]
-        if missing:
-            raise DailyLossLedgerUnreadable(
-                f"daily-loss ledger is missing required field(s): {', '.join(missing)}"
-            )
-        now_ts = float(self._now_fn())
-        today = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
-        updated_ts = data.get("updated_at_ts")
-        if (
-            isinstance(updated_ts, bool)
-            or not isinstance(updated_ts, (int, float))
-            or not math.isfinite(float(updated_ts))
-        ):
-            raise DailyLossLedgerUnreadable("daily-loss ledger updated_at_ts is not numeric")
-        if float(updated_ts) > now_ts + self._max_future_skew_s:
-            raise DailyLossLedgerFuture(
-                f"daily-loss ledger update timestamp is in the future: {self.path}"
-            )
-        days = data.get("days")
-        if not isinstance(days, dict):
-            raise DailyLossLedgerUnreadable("daily-loss ledger 'days' is missing/not an object")
-        parsed: dict[str, float] = {}
-        declared: dict[str, float] = {}
-        for day, entry in days.items():
-            if not isinstance(day, str):
-                raise DailyLossLedgerUnreadable("daily-loss ledger day key is not a string")
-            try:
-                datetime.strptime(day, "%Y-%m-%d")
-            except ValueError as exc:
-                raise DailyLossLedgerUnreadable(
-                    f"daily-loss ledger has invalid UTC day key: {day!r}"
-                ) from exc
-            if day > today:
-                raise DailyLossLedgerFuture(
-                    f"daily-loss ledger contains a future UTC day ({day}): {self.path}"
-                )
-            if not isinstance(entry, dict):
-                raise DailyLossLedgerUnreadable(f"daily-loss ledger day {day} is not an object")
-            if "realized_pnl_usdt" not in entry or "declared_pnl_usdt" not in entry:
-                raise DailyLossLedgerUnreadable(
-                    f"daily-loss ledger day {day} is missing realized_pnl_usdt/declared_pnl_usdt"
-                )
-            value = entry["realized_pnl_usdt"]
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-            ):
-                raise DailyLossLedgerUnreadable(
-                    f"daily-loss ledger realized_pnl_usdt for {day} is not finite numeric"
-                )
-            parsed[day] = float(value)
-            declared_raw = entry["declared_pnl_usdt"]
-            if (
-                isinstance(declared_raw, bool)
-                or not isinstance(declared_raw, (int, float))
-                or not math.isfinite(float(declared_raw))
-            ):
-                raise DailyLossLedgerUnreadable(
-                    f"daily-loss ledger declared_pnl_usdt for {day} is not finite numeric"
-                )
-            # A declared result may only lower or keep the remaining budget.
-            declared[day] = min(0.0, float(declared_raw))
-        tripped_raw = data.get("tripped_days")
-        if not isinstance(tripped_raw, list):
-            raise DailyLossLedgerUnreadable("daily-loss ledger 'tripped_days' is not a list")
-        tripped: set[str] = set()
-        for day in tripped_raw:
-            if not isinstance(day, str):
-                raise DailyLossLedgerUnreadable("daily-loss ledger tripped day is not a string")
-            try:
-                datetime.strptime(day, "%Y-%m-%d")
-            except ValueError as exc:
-                raise DailyLossLedgerUnreadable(
-                    f"daily-loss ledger has invalid tripped UTC day: {day!r}"
-                ) from exc
-            if day > today:
-                raise DailyLossLedgerFuture(
-                    f"daily-loss ledger contains a future tripped day ({day}): {self.path}"
-                )
-            tripped.add(day)
-        unresolved_raw = data.get("unresolved_result_day")
-        if unresolved_raw is not None:
-            if not isinstance(unresolved_raw, str):
-                raise DailyLossLedgerUnreadable(
-                    "daily-loss ledger unresolved_result_day is not a string"
-                )
-            try:
-                datetime.strptime(unresolved_raw, "%Y-%m-%d")
-            except ValueError as exc:
-                raise DailyLossLedgerUnreadable(
-                    f"daily-loss ledger has invalid unresolved_result_day: {unresolved_raw!r}"
-                ) from exc
-            if unresolved_raw > today:
-                raise DailyLossLedgerFuture(
-                    f"daily-loss ledger unresolved_result_day is in the future: {self.path}"
-                )
-        incidents_raw = data.get("declared_incidents")
-        if not isinstance(incidents_raw, list) or any(
-            not isinstance(item, str) or not item for item in incidents_raw
-        ):
-            raise DailyLossLedgerUnreadable(
-                "daily-loss ledger declared_incidents is not a list of strings"
-            )
-        session_open_raw = data.get("session_open")
-        if not isinstance(session_open_raw, bool):
-            raise DailyLossLedgerUnreadable(
-                "daily-loss ledger session_open is not a boolean"
-            )
-        self._days = parsed
-        self._declared = declared
-        self._declared_incidents = set(incidents_raw)
-        self._tripped_days = tripped
-        self._unresolved_result_day = unresolved_raw
-        self._session_open = session_open_raw
-        self._loaded_updated_at_ts = float(updated_ts)
+        self._days = data["days"]
+        self._declared = data["declared"]
+        self._declared_incidents = data["declared_incidents"]
+        self._tripped_days = data["tripped_days"]
+        self._unresolved_result_day = data["unresolved_result_day"]
+        self._session_open = data["session_open"]
+        self._loaded_updated_at_ts = data["updated_at_ts"]
 
     def _persist(self) -> None:
         payload = self._payload()
@@ -548,8 +574,11 @@ class DailyLossLedger:
 
         Profitable realized results offset losses; an open position only adds
         its loss (open profit is never counted as extra budget). Constant cost,
-        no disk access.
+        no disk access. While an unresolved-result mark is pending the whole
+        day is fail-closed (returns infinity), so no entry can pass.
         """
+        if self._unresolved_result_day is not None:
+            return float("inf")
         try:
             open_loss = float(open_loss_usdt)
         except (TypeError, ValueError):
@@ -603,6 +632,10 @@ class DailyLossLedger:
             if has_mark:
                 # The vanished incident was already booked, so never count it
                 # again; keep the mark because it may stand for another loss.
+                # Release the already-used key so the next declaration books
+                # that separate loss against the mark (clearing it) once.
+                self._declared_incidents.discard(key)
+                self._persist()
                 _log.warning(
                     "[gate] declared result for already-booked incident %s was "
                     "not booked again; the unresolved-result mark for %s is kept "

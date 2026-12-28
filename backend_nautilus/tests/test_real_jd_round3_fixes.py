@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 import scripts.run_live_nautilus as runner
+from backend_nautilus.tests.test_t18_real_node import live_loop  # noqa: F401
 from backend_nautilus.live.daily_loss_ledger import (
     DailyLossLedger,
     default_ledger_path,
@@ -371,3 +372,205 @@ def test_009_two_deaths_same_day_still_book_both(tmp_path):
         assert ledger.unresolved_result_day is None
     finally:
         ledger.close()
+
+
+
+# ── T7/L20: bad old ledger, pending mark after declaration, operator way out ─
+
+_DAY = "2026-03-10"
+
+
+def _day_stamp(year, month, day):
+    return int(datetime(year, month, day, 12, tzinfo=timezone.utc).timestamp())
+
+
+@pytest.mark.parametrize("kind", ["open", "mark", "bad_json", "bad_schema", "old_version", "harmless"])
+def test_008_old_checkout_ledger_is_validated_like_the_active_one(
+    tmp_path, monkeypatch, capsys, kind,
+):
+    active, old = tmp_path / "active", tmp_path / "old"
+    monkeypatch.setenv("RTB_DAILY_LOSS_LEDGER_DIR", str(active))
+    monkeypatch.setattr(runner, "_LEGACY_DAILY_LOSS_LEDGER_DIR", str(old))
+    old.mkdir()
+    path = default_ledger_path(old, "testnet", "acct")
+    today = runner._today_utc_day()
+    data = dict(
+        schema=1, lane="testnet", account="acct", days={}, tripped_days=[],
+        session_open=False, unresolved_result_day=None, declared_incidents=[],
+        updated_at_ts=datetime.now(timezone.utc).timestamp(),
+    )
+    if kind == "open":
+        data["session_open"] = True
+    if kind == "mark":
+        data["unresolved_result_day"] = _DAY
+    if kind == "bad_schema":
+        data["days"] = {today: "not a balance row"}
+    if kind == "old_version":
+        data.pop("declared_incidents")
+        data["days"] = {_DAY: dict(realized_pnl_usdt=-4.0, declared_pnl_usdt=0.0)}
+    if kind == "harmless":
+        data["days"] = {_DAY: dict(realized_pnl_usdt=-4.0, declared_pnl_usdt=0.0)}
+    path.write_text("broken {" if kind == "bad_json" else json.dumps(data), encoding="utf-8")
+    before = path.read_bytes()
+    try:
+        ledger = runner._open_daily_loss_ledger(
+            "testnet", "acct", logging.getLogger("test"), declared_result_usdt=0.0,
+        )
+    except SystemExit as exc:
+        err = capsys.readouterr().err
+        assert exc.code == 2
+        expected = {
+            "open": "session_open is true",
+            "mark": "unresolved result",
+            "bad_json": "unreadable old ledger",
+            "bad_schema": "unreadable old ledger",
+        }[kind]
+        assert expected in err
+    else:
+        ledger.close()
+        assert kind in ("old_version", "harmless")
+    finally:
+        assert path.read_bytes() == before
+
+
+def test_009_second_loss_while_mark_pending_does_not_arm(tmp_path):
+    clock = [_day_stamp(2026, 3, 10)]
+    ledger = _r3_ledger(tmp_path, clock)
+    gate = ExecutionGate(
+        enabled=True, dry_run=False, max_position_usdt=10000.0,
+        max_daily_loss_usdt=25.0, max_leverage=5, session_start_equity=1000.0,
+        daily_loss_ledger=ledger,
+    )
+    try:
+        s = y.YAMLSignalStrategy.__new__(y.YAMLSignalStrategy)
+        s.__dict__.update({
+            "_config": SimpleNamespace(live_mode=True, execution_gate=gate),
+            "_pending_native_exit": None,
+            "_pending_native_exit_reason": None,
+            "_current_position": None,
+            "_native_open_trade": None,
+            "_native_result_incomplete_reason": None,
+            "reconcile_flat_restart": lambda persisted_capital=None: None,
+        })
+        persisted = {
+            "position": dict(side="LONG", qty=0.01, entry_price=83500.0),
+            "capital": 1000.0,
+        }
+        ledger.mark_unresolved_result(_DAY)
+        assert runner._reconcile_testnet_state(
+            s, persisted, portfolio_position=None, declared_result_usdt=-4.0,
+            daily_loss_ledger=ledger, today=_DAY,
+        )["outcome"] == "fresh_start"
+        assert ledger.declared_for_day(_DAY) == pytest.approx(-4.0)
+        ledger.mark_unresolved_result(_DAY)
+        runner._reconcile_testnet_state(
+            s, persisted, portfolio_position=None, declared_result_usdt=-30.0,
+            daily_loss_ledger=ledger, today=_DAY,
+        )
+        assert ledger.declared_for_day(_DAY) == pytest.approx(-4.0)
+        assert ledger.unresolved_result_day == _DAY
+        ledger.begin_session()
+        assert ledger.used_loss(_DAY) == float("inf")
+        assert not gate.allow_entry(
+            symbol="BTCUSDT-PERP.BINANCE", notional_usdt=10.0, leverage=1,
+            current_equity=1000.0, exchange_ts_ns=_day_stamp(2026, 3, 10) * 10**9,
+        )
+    finally:
+        ledger.close()
+
+
+def test_009_operator_way_out_without_new_session_end_to_end(
+    tmp_path, monkeypatch, capsys, live_loop,
+):
+    import asyncio
+
+    from nautilus_trader.live import node as node_module
+
+    import scripts.run_live_nautilus as live
+    from backend_nautilus.tests.test_real_venue_start import _venue
+    from backend_nautilus.tests.test_t18_real_node import (
+        _BoundaryReached, _offline_launcher, _run_launcher, _testnet_env,
+    )
+
+    name = "r3_way_out"
+    real_mainnet_reader = live._read_crash_recovery_state_mainnet
+    real_paper_reader = live._read_crash_recovery_state
+    _offline_launcher(monkeypatch, live, tmp_path, name, mode="bar_close")
+    _testnet_env(monkeypatch, armed=True)
+    monkeypatch.setattr(live, "_read_crash_recovery_state_mainnet", real_mainnet_reader)
+    monkeypatch.setattr(live, "_read_crash_recovery_state", real_paper_reader)
+    loop = asyncio.get_event_loop()
+    real_precheck = live._native_bracket_venue_precheck
+
+    def precheck(*args, **kwargs):
+        try:
+            return real_precheck(*args, **kwargs)
+        finally:
+            asyncio.set_event_loop(loop)
+
+    monkeypatch.setattr(live, "_native_bracket_venue_precheck", precheck)
+    _venue(monkeypatch)
+    position = {"direction": "LONG", "quantity": 0.01}
+    (tmp_path / "session_1").write_text(json.dumps({
+        "status": "offline", "capital": 1000.0, "strategy": name,
+        "position": position,
+    }), encoding="utf-8")
+
+    ledger_path = default_ledger_path(
+        tmp_path / "daily_loss_ledger", "testnet", runner._DAILY_LOSS_ACCOUNT,
+    )
+    seeded = DailyLossLedger(
+        ledger_path, lane="testnet", account=runner._DAILY_LOSS_ACCOUNT,
+    )
+    today = seeded.utc_day_for_ts(None)
+    incident_key = "vanished:" + today + ":" + json.dumps(
+        position, sort_keys=True, default=str,
+    )
+    seeded.mark_unresolved_result(today)
+    assert seeded.declare_result(
+        -4.0, vanished_position=True, incident_key=incident_key,
+    ) == pytest.approx(-4.0)
+    seeded.mark_unresolved_result(today)
+    seeded.close()
+
+    opened = []
+    real_open = live._open_daily_loss_ledger
+
+    def capture_open(*args, **kwargs):
+        ledger = real_open(*args, **kwargs)
+        opened.append(ledger)
+        return ledger
+
+    monkeypatch.setattr(live, "_open_daily_loss_ledger", capture_open)
+
+    def stop_after_declaration(*args, **kwargs):
+        raise _BoundaryReached("armed")
+
+    import backend_nautilus.live.live_recorder as live_recorder
+    monkeypatch.setattr(live_recorder, "LiveTradeRecorder", stop_after_declaration)
+    argv = [
+        "--strategy", name, "--strategies-dir", str(tmp_path),
+        "--session-id", "venue-start", "--capital", "1000", "--leverage", "1",
+        "--declare-daily-result", "-30", "--testnet-exec",
+        "--allow-latency-unvalidated", "--allow-robustness-unvalidated",
+    ]
+    _run_launcher(monkeypatch, live, node_module, argv=argv)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            live.main()
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert today in err
+        assert "--declare-daily-result" in err
+        assert "same --session-id" in err or "without a new session" in err
+
+        assert opened[-1].declared_for_day(today) == pytest.approx(-4.0)
+        assert opened[-1].unresolved_result_day == today
+
+        with pytest.raises(_BoundaryReached, match="armed"):
+            live.main()
+        assert opened[-1].declared_for_day(today) == pytest.approx(-34.0)
+        assert opened[-1].unresolved_result_day is None
+    finally:
+        for ledger in opened:
+            ledger.close()

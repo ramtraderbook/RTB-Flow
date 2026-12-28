@@ -307,7 +307,13 @@ def test_old_checkout_ledger_is_named_not_moved(
     account = runner._DAILY_LOSS_ACCOUNT
     old_file = default_ledger_path(old_root, "testnet", account)
     old_file.parent.mkdir(parents=True)
-    old_file.write_text("{}", encoding="utf-8")
+    old_text = json.dumps({
+        "schema": 1, "lane": "testnet", "account": account,
+        "days": {"2026-12-25": {"realized_pnl_usdt": -5.0, "declared_pnl_usdt": 0.0}},
+        "tripped_days": [], "unresolved_result_day": None,
+        "session_open": False, "updated_at_ts": time.time(),
+    })
+    old_file.write_text(old_text, encoding="utf-8")
 
     log = logging.getLogger("test")
     with caplog.at_level(logging.WARNING):
@@ -315,7 +321,7 @@ def test_old_checkout_ledger_is_named_not_moved(
     try:
         combined = caplog.text + capsys.readouterr().err
         assert str(old_file) in combined
-        assert old_file.read_text(encoding="utf-8") == "{}"
+        assert old_file.read_text(encoding="utf-8") == old_text
     finally:
         ledger.close()
 

@@ -2017,36 +2017,32 @@ def _mainnet_native_protection_enabled() -> bool:
     return isinstance(raw, str) and raw.strip().lower() == "true"
 
 
-def _legacy_ledger_state_for_day(path: Any, day: str) -> list[str]:
-    """Refusal reasons in an old checkout ledger; unreadable refuses too."""
+def _legacy_ledger_state_for_day(
+    path: Any, day: str, *, lane: str, account: str,
+) -> list[str]:
+    """Refusal reasons in an old checkout ledger, using the active strict loader."""
+    from backend_nautilus.live.daily_loss_ledger import (
+        DailyLossLedgerError,
+        load_ledger_data,
+    )
+
     try:
-        raw = Path(path).read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except Exception as exc:
-        return [f"unreadable old ledger ({type(exc).__name__}: {exc})"]
-    if not isinstance(data, dict):
-        return ["unreadable old ledger (not a JSON object)"]
+        data = load_ledger_data(path, lane=lane, account=account)
+    except DailyLossLedgerError as exc:
+        return [f"unreadable old ledger ({exc})"]
     issues: list[str] = []
-    entries = data.get("days")
-    if entries is not None and not isinstance(entries, dict):
-        issues.append("unreadable old ledger (days is not an object)")
-    elif isinstance(entries, dict):
-        entry = entries.get(day)
-        if isinstance(entry, dict):
-            for key in ("realized_pnl_usdt", "declared_pnl_usdt"):
-                try:
-                    if abs(float(entry.get(key, 0.0) or 0.0)) > 1e-12:
-                        issues.append(f"{key} on {day}")
-                        break
-                except (TypeError, ValueError):
-                    issues.append(f"{key} on {day}")
-                    break
-    tripped = data.get("tripped_days")
-    if isinstance(tripped, list) and day in tripped:
+    for key, value in (
+        ("realized_pnl_usdt", data["days"].get(day, 0.0)),
+        ("declared_pnl_usdt", data["declared"].get(day, 0.0)),
+    ):
+        if abs(float(value)) > 1e-12:
+            issues.append(f"{key} on {day}")
+            break
+    if day in data["tripped_days"]:
         issues.append(f"kill switch tripped on {day}")
-    if data.get("session_open") is True:
+    if data["session_open"] is True:
         issues.append("session_open is true")
-    unresolved = data.get("unresolved_result_day")
+    unresolved = data["unresolved_result_day"]
     if unresolved is not None:
         issues.append(f"unresolved result on {unresolved}")
     return issues
@@ -2115,7 +2111,9 @@ def _open_daily_loss_ledger(
         os.path.exists(old_path)
         and os.path.realpath(str(old_path)) != os.path.realpath(str(path))
     ):
-        old_state = _legacy_ledger_state_for_day(old_path, today)
+        old_state = _legacy_ledger_state_for_day(
+            old_path, today, lane=lane, account=account,
+        )
         if old_state:
             ledger.close()
             message = (
@@ -3594,7 +3592,7 @@ def _resolve_vanished_position_result(
                     f"daily-loss ledger: {exc}"
                 ) from exc
             if (
-                effective == 0.0 and value < 0.0
+                effective == 0.0
                 and getattr(ledger, "unresolved_result_day", None) is not None
             ):
                 log.warning(
@@ -3602,7 +3600,7 @@ def _resolve_vanished_position_result(
                     "this incident; the declaration was not booked again. The "
                     "unresolved-result mark for %s is kept because it may stand "
                     "for another real loss; declare that loss separately with "
-                    "--declare-daily-result.",
+                    "--declare-daily-result on the next start.",
                     lane, persisted_position, ledger.unresolved_result_day,
                 )
                 return {"declared_result_usdt": value}
@@ -8318,6 +8316,29 @@ def main() -> None:
                 strategy_inst._native_result_incomplete_reason = None
         except Exception:
             pass
+
+    # L20: no armed start may proceed after the declaration was processed while
+    # the ledger still holds an unresolved-result mark (when in doubt, refuse).
+    if _daily_loss_ledger is not None:
+        _pending_mark_day = _daily_loss_ledger.unresolved_result_day
+        if _pending_mark_day is not None:
+            _lane_name = "mainnet" if getattr(args, "mainnet_exec", False) else "testnet"
+            message = (
+                f"ERROR: {_lane_name} daily-loss ledger refused: UTC day "
+                f"{_pending_mark_day} still has an unresolved-result mark after "
+                "the declaration was processed. Refusing to arm. Declare the "
+                "separate loss for that UTC day with --declare-daily-result <USDT> "
+                "(0 is valid when nothing is missing) and start again with the same "
+                "--session-id; the next declaration is booked once against the mark "
+                "and clears it (no new session id is needed)."
+            )
+            try:
+                _daily_loss_ledger.close()
+            except Exception:
+                pass
+            log.error(message)
+            print(message, file=sys.stderr)
+            sys.exit(2)
 
     # ── LiveTradeRecorder: side-car actor (SDD-3 PR2) ──────────────────────────
     # Captures live TradeTick objects to day-bucketed parquet under data/live_capture/

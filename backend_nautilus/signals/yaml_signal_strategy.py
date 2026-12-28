@@ -9819,11 +9819,12 @@ class YAMLSignalStrategy(Strategy):
         return 0.0
 
     def _owned_protective_order_ids(self) -> set[str]:
-        """Client order ids provably created by this bot (session or restored state).
+        """Client order ids provably created by this bot in this process session.
 
         Recognised from the tracked bracket legs, intrabar stops and the set of
-        every client order id this strategy submitted; orders restored from saved
-        state populate those same attributes.
+        every client order id this strategy submitted in this session. Saved
+        state does not restore these order ids after a restart; an armed start
+        with resting orders is refused before this runs.
         """
         ids: set[str] = set()
         for attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
@@ -9844,10 +9845,10 @@ class YAMLSignalStrategy(Strategy):
     ) -> bool:
         """True only when a reduce-only order is provably ours.
 
-        Ownership comes from a tracked client order id (tracked bracket/stop ids,
-        session-submitted ids, or ids restored from saved state), or from the
-        RTB-LEG protective tags this strategy alone writes on its own legs. A
-        hand-opened order with its own stop carries neither.
+        Ownership comes from a tracked client order id (tracked bracket/stop ids
+        or ids submitted in this session; saved state does not restore these
+        ids), or from the RTB-LEG protective tags this strategy alone writes on
+        its own legs. A hand-opened order with its own stop carries neither.
         """
         if order is None or not getattr(order, "is_reduce_only", False):
             return False
