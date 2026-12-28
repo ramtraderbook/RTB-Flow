@@ -1187,6 +1187,10 @@ state persists capital, position, pending exit and the incomplete reason;
 `is_partial`; the daily trade count and cooldown come from `_daily_count` and
 `_last_signal_time`, never from the projected rows.
 
+## T46 — comisiones reales en el libro de una sesión `bar_close` (S24, S31)
+
+El libro S24 aplica a todo carril live con venue real (`_live_venue_ledger_active`: modos de evento y `bar_close`; paper y Replay no). En `bar_close`, al cerrar un episodio con comisión estimada, fill inferido o `trade_id` sintético se pide la lectura existente del reconciliador (`request_read`), que trae los trades del venue por el journal y la misma reconciliación (fila, equity y pérdida diaria), con reintentos acotados (3) al mismo ritmo. El apagado de `bar_close` entra en la misma resolución S26 que los modos de evento (cota corta), y la prueba de esa resolución (`_shutdown_finish_unanswered_entry`) limpia la marca de entrada sin respuesta; un apagado ordenado con el venue plano y la fila cerrada —como `p2-near-short` de run6— termina completo cuando el venue responde.
+
 ## Vigilancia del user stream (T31/S25) y apagado (S26)
 
 `backend_nautilus/live/user_stream.py` (`UserStreamWatcher`) vigila el cliente real de la librería en toda sesión con venue real (intrabar y `bar_close`, testnet y mainnet; mainnet sigue cerrado). NautilusTrader 1.231 deja de intentar tras una reapertura fallida.

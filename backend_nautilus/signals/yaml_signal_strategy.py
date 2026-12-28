@@ -153,6 +153,16 @@ def _live_intrabar_active(strategy: object) -> bool:
         return False
 
 
+def _live_venue_ledger_active(strategy: object) -> bool:
+    """S24 ledger applies to live venue lanes: event modes and bar_close."""
+    if _live_intrabar_active(strategy):
+        return True
+    cfg = getattr(strategy, "_config", None)
+    if not getattr(cfg, "live_mode", False) or getattr(strategy, "_sim", None) is not None:
+        return False
+    return getattr(strategy, "_live_mass_status_reconciler", None) is not None
+
+
 def _user_stream_down_reason(strategy: object) -> Optional[str]:
     """S25: no new entry while a stream of the live session is known lost."""
     cfg = getattr(strategy, "_config", None)
@@ -1698,8 +1708,10 @@ class YAMLSignalStrategy(Strategy):
         """Nautilus cancels every clock timer on stop; live intrabar keeps a
         bounded shutdown-close retry timer armed after the base stop."""
         super().stop()
-        if _live_intrabar_active(self) or self.__dict__.get(
-            "_shutdown_unanswered_entry", False,
+        if (
+            _live_intrabar_active(self)
+            or _live_venue_ledger_active(self)
+            or self.__dict__.get("_shutdown_unanswered_entry", False)
         ):
             # The base stop cancelled every timer after on_stop armed it.
             self.__dict__["_shutdown_retry_armed"] = False
@@ -1923,6 +1935,7 @@ class YAMLSignalStrategy(Strategy):
         if (
             (
                 _live_intrabar_active(self)
+                or _live_venue_ledger_active(self)
                 or self.__dict__.get("_shutdown_unanswered_entry", False)
             )
             and getattr(self, "_instrument_id", None) is not None
@@ -3386,6 +3399,7 @@ class YAMLSignalStrategy(Strategy):
             self._rollback_tentative_native_entry()
         self._current_position = None
         self._pending_native_entry = None
+        self.__dict__["_shutdown_unanswered_entry"] = False
         self.__dict__["_shutdown_unanswered_done"] = True
         self._flush_live_snapshot_now()
         self._shutdown_end_tasks()
@@ -3399,7 +3413,11 @@ class YAMLSignalStrategy(Strategy):
 
     def _run_live_shutdown_close_retry(self, now_ms: Optional[float] = None) -> None:
         unanswered = self.__dict__.get("_shutdown_unanswered_entry", False)
-        if not _live_intrabar_active(self) and not unanswered:
+        if (
+            not _live_intrabar_active(self)
+            and not _live_venue_ledger_active(self)
+            and not unanswered
+        ):
             return
         if now_ms is None:
             try:
@@ -3412,6 +3430,12 @@ class YAMLSignalStrategy(Strategy):
             return
         if unanswered:
             self._run_shutdown_unanswered_entry(now_ms)
+            return
+        if (not _live_intrabar_active(self)
+                and (not self._shutdown_close_needs_booking()
+                     or not YAMLSignalStrategy._shutdown_unresolved_orders(self))):
+            self.__dict__["_shutdown_retry_done"] = True
+            self._cancel_live_shutdown_close_retry_timer()
             return
         if YAMLSignalStrategy._shutdown_leave_foreign_position(self) is not None:
             self.__dict__["_shutdown_retry_done"] = True
@@ -12361,7 +12385,7 @@ class YAMLSignalStrategy(Strategy):
             # daily-loss gate reads the value; otherwise a sticky trip can fire
             # on the wrong first value (or miss the corrected one).
             _equity_target = None
-            if _live_intrabar_active(self):
+            if _live_venue_ledger_active(self):
                 _ledger_info = YAMLSignalStrategy._reconcile_native_ledger_on_close(
                     self, position, apply_equity=False,
                 )
@@ -12452,8 +12476,22 @@ class YAMLSignalStrategy(Strategy):
             self._intrabar_stop_queued_target = None
             YAMLSignalStrategy._intrabar_stop_retry_reset(self)
 
-        if _live_intrabar_active(self):
+        if _live_venue_ledger_active(self):
             YAMLSignalStrategy._reconcile_native_ledger_on_close(self, position)
+            if (not _live_intrabar_active(self)
+                    and YAMLSignalStrategy._bar_close_episode_uncertain(self)):
+                self.__dict__["_bar_close_trade_waiting"] = True
+                self.__dict__["_bar_close_trade_reads"] = 0
+                request = getattr(
+                    self.__dict__.get("_live_mass_status_reconciler"),
+                    "request_read", None,
+                )
+                if callable(request):
+                    try:
+                        request()
+                    except Exception:
+                        pass
+        if _live_intrabar_active(self):
             self._owner_call(
                 "on_position_closed", "on_position_closed",
             )
@@ -14055,6 +14093,41 @@ class YAMLSignalStrategy(Strategy):
         except Exception:
             return None
 
+    def _bar_close_episode_uncertain(self) -> bool:
+        """True while a closed bar_close episode has guessed/synthetic fills."""
+        if _live_intrabar_active(self) or not _live_venue_ledger_active(self):
+            return False
+        try:
+            ledger = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
+        except Exception:
+            return False
+        for episode in (ledger or {}).get("episodes") or []:
+            if episode.get("open"):
+                continue
+            for trade in episode.get("trades") or []:
+                if (trade.get("commission_imputed") or trade.get("synthetic")
+                        or trade.get("invented_residual")
+                        or str(trade.get("commission_reason") or "")
+                        in ("commission_imputed", "synthetic_fill_used")
+                        or not str(trade.get("trade_id") or "").strip().isdigit()):
+                    return True
+        return False
+
+    def _bar_close_note_trade_read(self) -> bool:
+        """Bounded existing-pace retries while a bar_close episode waits."""
+        if not self.__dict__.get("_bar_close_trade_waiting"):
+            return False
+        if not self._bar_close_episode_uncertain():
+            self.__dict__.pop("_bar_close_trade_waiting", None)
+            self.__dict__.pop("_bar_close_trade_reads", None)
+            return False
+        reads = int(self.__dict__.get("_bar_close_trade_reads", 0)) + 1
+        self.__dict__["_bar_close_trade_reads"] = reads
+        if reads >= 3:
+            self.__dict__.pop("_bar_close_trade_waiting", None)
+            return False
+        return True
+
     # ── S24: episodes from flat to flat (venue trades are the only source) ─
     def record_live_venue_trades(self, trades: Any) -> None:
         """Remember real venue trades read by the mass status, by trade id."""
@@ -14135,7 +14208,7 @@ class YAMLSignalStrategy(Strategy):
                 for old in list(store)[:1024]:
                     store.pop(old, None)
             self.__dict__["_episode_state_dirty"] = True
-            if _live_intrabar_active(self):
+            if _live_venue_ledger_active(self):
                 state = YAMLSignalStrategy._sync_live_episode_state(self, force=True)
                 if (
                     isinstance(state, dict)
@@ -14143,6 +14216,10 @@ class YAMLSignalStrategy(Strategy):
                     and not state.get("intervened_active")
                     and getattr(self, "_current_position", None) is None
                     and getattr(self, "_native_open_trade", None) is None
+                    and (
+                        _live_intrabar_active(self)
+                        or not state.get("incomplete_reason")
+                    )
                 ):
                     YAMLSignalStrategy._reconcile_native_ledger_on_close(
                         self, {"ts_event": 0}, force=True,
@@ -14383,7 +14460,7 @@ class YAMLSignalStrategy(Strategy):
                     row["intervened"] = True
 
     def _sync_live_episode_state(self, *, force: bool = False) -> Optional[dict]:
-        if not _live_intrabar_active(self) and not force:
+        if not _live_venue_ledger_active(self) and not force:
             return None
         dirty = bool(self.__dict__.get("_episode_state_dirty", True))
         state = self.__dict__.get("_live_episode_state")
@@ -15715,7 +15792,7 @@ class YAMLSignalStrategy(Strategy):
         self, position: dict, *, force: bool = False, apply_equity: bool = True,
     ) -> Optional[dict]:
         """Apply the S24 episode ledger to rows, equity, saved state and daily loss."""
-        if not _live_intrabar_active(self) and not force:
+        if not _live_venue_ledger_active(self) and not force:
             return
         try:
             iid = getattr(self, "_instrument_id", None)

@@ -85,8 +85,8 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - [x] T6 — S8 — Judgment Day (ESCALATED, L25; remaining defect repaired in T5h)
 - [x] T7a — S9 — writer — commit: `feat(live): compare a paper session with its Replay` (branch feat/paper-replay-compare)
 - [x] T7 — S9 — paper run and comparison — parent
-- [ ] T45 — S31 — writer — commit: `fix(live): find the fill of an entry whose cancel is refused`
-- [ ] T46 — S31, S24 — writer — commit: `fix(live): real commissions in the ledger of a bar_close session`
+- [x] T45 — S31 — writer — commit: `fix(live): find the fill of an entry whose cancel is refused`
+- [x] T46 — S31, S24 — writer — commit: `fix(live): real commissions in the ledger of a bar_close session`
 
 ## Log
 
@@ -239,3 +239,4 @@ No Cribado-hashed file is edited: hash stays `58fcc43c78e8010e`. Mainnet stays b
 - L150 (run3 and run4): a maker entry filled in one slice never got the fixed net of S30 (it was asked before the position existed); repaired, one net per episode, LONG and SHORT. run4 sent no order: the armed start was refused because run3 ended with a result not confirmed, as the owner's rule wants; the tool now reads the venue and declares the missing loss.
 - L151 (run5): declaration, expiry, cancel, a fill in two slices, stop and net worked with real orders, 2.2 s from the first fill to the stop; stopped because the library fails on the ALGO_UPDATE of our own net (quantity 0). Repair: every real lane uses `RTBBinanceExecClientFactory` (one client, the one of the 24 hour day); messages of the net never reach the library; when more has filled between the two answers the order is asked again at once (0.75 s in the test with round trips of 250 ms).
 - L152 (run6 on 80cb7a30, stream still deaf): phases 1 (LONG) and 2 (SHORT) near the price ran whole: 4 of 5 entries of phase 1 expired and were cancelled well; one stop refused with -2021 because the price was already beyond it, closed at market at once; Ctrl+C with a SHORT position passed. Stopped at the end of phase 2 by a difference of 0.04 USDT: exits learned without their commission (stop by ALGO_UPDATE, close inferred) are booked with an estimate of 5 bps and, unlike in the event modes, never corrected with the trade of the venue (4 bps). The first drill, a cut with a position, did not happen: no covered position in its time.
+- L153 (run7 on 80cb7a30): phases 3 and 4 (entries 30 bps away, LONG and SHORT) complete, exit 0, no alarm: every entry expired and was cancelled; a cut of three connections with a resting entry and a Ctrl+C with a resting entry passed. T46: the ledger rule of S24 and the end of session of S26 were limited to the event modes; one predicate widens them to bar_close with a venue, no new query (97 lines; a first version of 575 with a second mechanism was not accepted). Left: take profit post-only, LONG and SHORT, and the cut with an open position.

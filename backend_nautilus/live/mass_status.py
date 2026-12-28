@@ -1475,9 +1475,15 @@ class PeriodicMassStatusReconciler:
         intrabar = getattr(
             type(self._strategy), "_live_intrabar_protection_active", None,
         )
+        waiting_trades = bool(
+            getattr(self._strategy, "_bar_close_trade_waiting", False)
+        )
         if (
             intrabar is not None and not intrabar(self._strategy)
-            and not (stream_down or requested or fast_due or self._final_absence_cids)
+            and not (
+                stream_down or requested or fast_due
+                or self._final_absence_cids or waiting_trades
+            )
         ):
             return
         if fast_due:
@@ -4439,6 +4445,11 @@ class PeriodicMassStatusReconciler:
                                 trades = await self._fetch_proof_trades(now_ms)
                             if trades is not None:
                                 self._record_venue_trades(trades)
+                        note = getattr(
+                            self._strategy, "_bar_close_note_trade_read", None,
+                        )
+                        if callable(note) and note():
+                            retry_soon = True
                     except Exception:
                         pass
                     return
