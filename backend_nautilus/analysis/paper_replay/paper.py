@@ -341,6 +341,14 @@ def parse_paper_session(
             )
             if key in depth_feed
         },
+        "bucketed_warmup": (
+            dict(depth_feed.get("bucketed_warmup") or {})
+            if isinstance(depth_feed.get("bucketed_warmup"), dict) else None
+        ),
+        "bucketed_warmup_completed_ts_ms": (
+            (depth_feed.get("bucketed_warmup") or {}).get("completed_ts_ms")
+            if isinstance(depth_feed.get("bucketed_warmup"), dict) else None
+        ),
         "loop_lag": snapshot.get("loop_lag"),
         "log_evaluations": len(evaluator_rows),
         "log_submitted": len(submitted_rows),

@@ -480,6 +480,37 @@ def _cooldown_ms(session: SessionData) -> int:
     return 0
 
 
+def _paper_ready_ts_ms(paper: SessionData) -> int | None:
+    """Latest exchange time before which live paper could not evaluate yet.
+
+    The live bucketed 300 s warm-up has no Replay equivalent; paper also
+    starts evaluating only once its first evaluation point exists.  Entries
+    before this instant are left out of the match (reported separately).
+    """
+    meta = paper.meta or {}
+    candidates: list[int] = []
+    raw_ready = meta.get("paper_ready_ts_ms")
+    if isinstance(raw_ready, (int, float)) and not isinstance(raw_ready, bool):
+        if raw_ready > 0:
+            candidates.append(int(raw_ready))
+    raw_warmup = meta.get("bucketed_warmup_completed_ts_ms")
+    if isinstance(raw_warmup, (int, float)) and not isinstance(raw_warmup, bool):
+        if raw_warmup > 0:
+            candidates.append(int(raw_warmup))
+    warmup = meta.get("bucketed_warmup")
+    if isinstance(warmup, dict):
+        v = warmup.get("completed_ts_ms")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            candidates.append(int(v))
+    eval_ts = [
+        int(e.timestamp_ms) for e in (paper.evaluations or ())
+        if getattr(e, "timestamp_ms", None) is not None and int(e.timestamp_ms) > 0
+    ]
+    if eval_ts:
+        candidates.append(min(eval_ts))
+    return max(candidates) if candidates else None
+
+
 def _group_spans(groups: list[tuple[tuple[int, str], list[TradeLeg]]]) -> dict[tuple[int, str], dict[str, Any]]:
     spans = {}
     for key, legs in groups:
@@ -581,6 +612,51 @@ def _classify_unmatched(
         state, _dist, _delta = _state_at(sorted(session.conditions, key=lambda s: int(s.timestamp_ms)), int(t))
         return state
 
+    def _cause_from_sub(sub: dict[str, Any], other: str, okey: tuple[int, str]) -> dict[str, Any]:
+        """Follow an earlier unmatched entry to its first cause (chain)."""
+        details = dict(sub.get("details") or {})
+        if sub.get("classification") == "position_or_cooldown_shift":
+            root_cause = details.get("root_cause")
+            if root_cause is None and sub.get("named_exit") is not None:
+                root_cause = {
+                    "side": other,
+                    "decision_time_ms": int(okey[0]),
+                    "direction": str(okey[1]),
+                    "classification": sub["classification"],
+                    "matched_entry_decision_ms": (
+                        sub["named_exit"].get("matched_entry_decision_ms")
+                        if isinstance(sub.get("named_exit"), dict) else None
+                    ),
+                }
+            if root_cause is None:
+                root_cause = {
+                    "side": other,
+                    "decision_time_ms": int(okey[0]),
+                    "direction": str(okey[1]),
+                    "classification": sub["classification"],
+                }
+            return root_cause
+        return {
+            "side": other,
+            "decision_time_ms": int(okey[0]),
+            "direction": str(okey[1]),
+            "classification": sub.get("classification"),
+        }
+
+    def _consequence(sub: dict[str, Any], other: str, okey: tuple[int, str],
+                     cause: str) -> dict[str, Any]:
+        details: dict[str, Any] = {
+            "blocked_by_entry_decision_ms": int(okey[0]),
+            "blocked_by_side": other,
+            "cause": cause,
+            "root_cause": _cause_from_sub(sub, other, okey),
+        }
+        return {
+            "classification": "position_or_cooldown_shift",
+            "named_exit": sub.get("named_exit"),
+            "details": details,
+        }
+
     def classify(which: str, key: tuple[int, str], depth: int = 0, *, source_killed: bool = False) -> dict[str, Any]:
         if source_killed:
             return {
@@ -591,7 +667,7 @@ def _classify_unmatched(
         memo_key = (which, key)
         if memo_key in memo:
             return memo[memo_key]
-        if depth > 16 or memo_key in stack:
+        if depth > 512 or memo_key in stack:
             return {"classification": "unexplained", "named_exit": None, "details": {"reason": "causal_cycle"}}
         stack.add(memo_key)
         try:
@@ -638,28 +714,10 @@ def _classify_unmatched(
                 other_matched = (okey in (p_to_r if other == "paper" else r_to_p))
                 if not other_matched:
                     sub = classify(other, okey, depth + 1)
-                    if sub["classification"] == "position_or_cooldown_shift" and sub.get("named_exit"):
-                        return {
-                            "classification": "position_or_cooldown_shift",
-                            "named_exit": sub["named_exit"],
-                            "details": {
-                                "blocked_by_entry_decision_ms": int(okey[0]),
-                                "blocked_by_side": other,
-                                "cause": "position_open",
-                                "via": sub.get("details"),
-                            },
-                        }
-                    if sub["classification"] == "signal_difference":
-                        return {
-                            "classification": "signal_difference",
-                            "named_exit": None,
-                            "details": {
-                                "blocked_by_entry_decision_ms": int(okey[0]),
-                                "blocked_by_side": other,
-                                "cause": "unmatched_position_from_signal_difference",
-                            },
-                        }
-            # 3) other side is in cooldown after a closed position
+                    return _consequence(sub, other, okey, "position_open")
+            # 3) other side is in cooldown after a closed position.  Follow the
+            # whole chain of earlier entries/cooldowns on either side to the
+            # first cause, not just one link.
             cooldown_ms = cooldown_by_side.get(other, 0)
             if cooldown_ms > 0:
                 closed = [
@@ -670,10 +728,6 @@ def _classify_unmatched(
                     closed.sort(key=lambda item: (item[0], item[1]))
                     _, okey = closed[-1]
                     root = _root_for_other(other, okey)
-                    if root is None and okey not in (p_to_r if other == "paper" else r_to_p):
-                        sub = classify(other, okey, depth + 1)
-                        if sub["classification"] == "position_or_cooldown_shift":
-                            root = sub.get("named_exit")
                     if root is not None:
                         return {
                             "classification": "position_or_cooldown_shift",
@@ -684,6 +738,10 @@ def _classify_unmatched(
                                 "cause": "cooldown_after_exit",
                             },
                         }
+                    other_matched = (okey in (p_to_r if other == "paper" else r_to_p))
+                    if not other_matched:
+                        sub = classify(other, okey, depth + 1)
+                        return _consequence(sub, other, okey, "cooldown_after_exit")
             # 4) condition difference at the same exchange instant
             p_state = _other_state(paper, t)
             r_state = _other_state(replay, t)
@@ -706,12 +764,14 @@ def _classify_unmatched(
             }
         finally:
             stack.discard(memo_key)
+            if memo_key in stack:
+                pass
 
     items: list[dict[str, Any]] = []
     for i in t_p_only:
         key, legs = p_groups[i]
         res = classify("paper", key)
-        items.append({
+        item = {
             "unmatched_side": "paper_only",
             "decision_time_ms": int(key[0]),
             "direction": str(key[1]),
@@ -720,11 +780,13 @@ def _classify_unmatched(
             "named_exit": res["named_exit"],
             "details": res["details"],
             "defect_candidate": res["classification"] == "unexplained",
-        })
+        }
+        items.append(item)
+        memo[("paper", key)] = res
     for j in t_r_only:
         key, legs = r_groups[j]
         res = classify("replay", key)
-        items.append({
+        item = {
             "unmatched_side": "replay_only",
             "decision_time_ms": int(key[0]),
             "direction": str(key[1]),
@@ -733,15 +795,44 @@ def _classify_unmatched(
             "named_exit": res["named_exit"],
             "details": res["details"],
             "defect_candidate": res["classification"] == "unexplained",
-        })
+        }
+        items.append(item)
+        memo[("replay", key)] = res
     items.sort(key=lambda x: (x["decision_time_ms"], x["unmatched_side"]))
     counts: dict[str, int] = {}
     for item in items:
         counts[item["classification"]] = counts.get(item["classification"], 0) + 1
+    consequences = [
+        {
+            "unmatched_side": x["unmatched_side"],
+            "decision_time_ms": x["decision_time_ms"],
+            "direction": x["direction"],
+            "root_cause": (x.get("details") or {}).get("root_cause"),
+            "matched_entry_decision_ms": (
+                x["named_exit"].get("matched_entry_decision_ms")
+                if isinstance(x.get("named_exit"), dict) else None
+            ),
+        }
+        for x in items if x["classification"] == "position_or_cooldown_shift"
+    ]
+    first_causes = [
+        {
+            "unmatched_side": x["unmatched_side"],
+            "decision_time_ms": x["decision_time_ms"],
+            "direction": x["direction"],
+            "classification": x["classification"],
+            "defect_candidate": x["defect_candidate"],
+        }
+        for x in items if x["classification"] != "position_or_cooldown_shift"
+    ]
     return {
         "items": items,
         "counts": counts,
         "defect_candidates": [x for x in items if x["defect_candidate"]],
+        "first_cause_count": len(first_causes),
+        "consequence_count": len(consequences),
+        "first_causes": first_causes,
+        "consequences": consequences,
     }
 
 
@@ -899,7 +990,28 @@ def compare_sessions(
 ) -> dict[str, Any]:
     """Compare one paper session against a fresh Replay of the same span."""
     p_dec = list(paper.decisions)
-    r_dec = list(replay.decisions)
+    r_dec_all = list(replay.decisions)
+    paper_ready_ms = _paper_ready_ts_ms(paper)
+    if paper_ready_ms is not None:
+        r_dec_excluded = [d for d in r_dec_all if int(d.timestamp_ms) < paper_ready_ms]
+        r_dec = [d for d in r_dec_all if int(d.timestamp_ms) >= paper_ready_ms]
+    else:
+        r_dec_excluded = []
+        r_dec = r_dec_all
+    excluded_before_paper_ready = {
+        "paper_ready_ms": paper_ready_ms,
+        "replay_decisions": len(r_dec_excluded),
+        "replay_entries": 0,
+        "decisions": [
+            {
+                "decision_time_ms": int(d.timestamp_ms),
+                "side": str(d.side),
+                "status": str(d.status),
+            }
+            for d in r_dec_excluded
+        ],
+        "entries": [],
+    }
     d_matched, d_p_only, d_r_only = _match_by_time(p_dec, r_dec, decision_tolerance_ms)
     p_to_r = {i: j for i, j in d_matched}
 
@@ -1041,6 +1153,7 @@ def compare_sessions(
             post_metrics["state_time_agreement_pct"] if post_metrics else None
         ),
         "condition_edge_differences": edge_diffs,
+        "excluded_before_paper_ready": excluded_before_paper_ready,
         "paper_condition_trace_available": bool(p_cond),
         "replay_condition_trace_available": bool(r_cond),
         "paper_true_intervals": [[int(a), int(b)] for a, b in p_intervals_out],
@@ -1054,7 +1167,31 @@ def compare_sessions(
 
     # -- Trades: entry-group matching + fill diffs ---------------------------
     p_groups = _group_trades(paper.trades)
-    r_groups = _group_trades(replay.trades)
+    r_groups_all = _group_trades(replay.trades)
+    if paper_ready_ms is not None:
+        r_groups_excluded = [
+            (key, legs) for key, legs in r_groups_all
+            if int(key[0]) < paper_ready_ms
+        ]
+        r_groups = [
+            (key, legs) for key, legs in r_groups_all
+            if int(key[0]) >= paper_ready_ms
+        ]
+    else:
+        r_groups_excluded = []
+        r_groups = r_groups_all
+    excluded_before_paper_ready["replay_entries"] = len(r_groups_excluded)
+    excluded_before_paper_ready["entries"] = [
+        {
+            "decision_time_ms": int(key[0]),
+            "side": str(key[1]),
+            "exit_reasons": _reason_list(legs),
+            "pnl_net_usdt": round(
+                sum(float(l.pnl_net or 0.0) for l in legs), 8,
+            ),
+        }
+        for key, legs in r_groups_excluded
+    ]
     t_matched, t_p_only, t_r_only = _match_by_time(
         [k for k, _ in p_groups], [k for k, _ in r_groups], trade_tolerance_ms,
     )
@@ -1129,6 +1266,52 @@ def compare_sessions(
     roots = _root_exit_events(fill_diffs)
     cooldown_map = {"paper": _cooldown_ms(paper), "replay": _cooldown_ms(replay)}
 
+    def _trade_item_for(other: str, okey: tuple[int, str]):
+        side_key = f"{other}_only"
+        for item in trade_classification["items"]:
+            if (
+                item["unmatched_side"] == side_key
+                and int(item["decision_time_ms"]) == int(okey[0])
+                and str(item["direction"]) == str(okey[1])
+            ):
+                return item
+        return None
+
+    def _decision_cause(other: str, okey: tuple[int, str]):
+        item = _trade_item_for(other, okey)
+        if item is None:
+            return {
+                "side": other,
+                "decision_time_ms": int(okey[0]),
+                "direction": str(okey[1]),
+                "classification": None,
+            }, None
+        if item["classification"] == "position_or_cooldown_shift":
+            root = item.get("named_exit")
+            root_cause = (item.get("details") or {}).get("root_cause")
+            if root_cause is None and root is not None:
+                root_cause = {
+                    "side": other,
+                    "decision_time_ms": int(okey[0]),
+                    "direction": str(okey[1]),
+                    "classification": item["classification"],
+                    "matched_entry_decision_ms": root.get("matched_entry_decision_ms"),
+                }
+            if root_cause is None:
+                root_cause = {
+                    "side": other,
+                    "decision_time_ms": int(okey[0]),
+                    "direction": str(okey[1]),
+                    "classification": item["classification"],
+                }
+            return root_cause, root
+        return {
+            "side": other,
+            "decision_time_ms": int(okey[0]),
+            "direction": str(okey[1]),
+            "classification": item["classification"],
+        }, None
+
     def _classify_single(which: str, t: int, direction: str, status: str) -> dict[str, Any]:
         if str(status) in ("killed", "refused"):
             return {"classification": "refused_or_killed_entry", "named_exit": None, "details": {"status": str(status)}}
@@ -1152,16 +1335,16 @@ def compare_sessions(
                 root = roots.get(okey if okey in p_to_r_keys else None)
             else:
                 root = roots.get(r_to_p_keys.get(okey))
-            if root is None:
-                # propagate via trade classification item if available
-                for item in trade_classification["items"]:
-                    if item["decision_time_ms"] == int(okey[0]) and item["direction"] == str(okey[1]):
-                        if item["classification"] == "position_or_cooldown_shift":
-                            root = item["named_exit"]
-                        break
             if root is not None:
                 return {"classification": "position_or_cooldown_shift", "named_exit": root,
                         "details": {"blocked_by_entry_decision_ms": int(okey[0]), "blocked_by_side": other}}
+            other_matched = okey in (p_to_r_keys if other == "paper" else r_to_p_keys)
+            if not other_matched:
+                root_cause, item_root = _decision_cause(other, okey)
+                return {"classification": "position_or_cooldown_shift", "named_exit": item_root,
+                        "details": {"blocked_by_entry_decision_ms": int(okey[0]),
+                                    "blocked_by_side": other, "cause": "position_open",
+                                    "root_cause": root_cause}}
         cd_ms = cooldown_map.get(other, 0)
         if cd_ms > 0:
             closed = [(s["end"], k) for k, s in other_spans.items()
@@ -1174,6 +1357,13 @@ def compare_sessions(
                     return {"classification": "position_or_cooldown_shift", "named_exit": root,
                             "details": {"blocked_by_entry_decision_ms": int(okey[0]),
                                         "blocked_by_side": other, "cause": "cooldown_after_exit"}}
+                other_matched = okey in (p_to_r_keys if other == "paper" else r_to_p_keys)
+                if not other_matched:
+                    root_cause, item_root = _decision_cause(other, okey)
+                    return {"classification": "position_or_cooldown_shift", "named_exit": item_root,
+                            "details": {"blocked_by_entry_decision_ms": int(okey[0]),
+                                        "blocked_by_side": other, "cause": "cooldown_after_exit",
+                                        "root_cause": root_cause}}
         p_state = _state_at(sorted(paper.conditions, key=lambda s: int(s.timestamp_ms)), t)[0] if paper.conditions else None
         r_state = _state_at(sorted(replay.conditions, key=lambda s: int(s.timestamp_ms)), t)[0] if replay.conditions else None
         if p_state is not None and r_state is not None and bool(p_state.full_condition) != bool(r_state.full_condition):
@@ -1203,10 +1393,37 @@ def compare_sessions(
     decision_counts: dict[str, int] = {}
     for item in decision_items:
         decision_counts[item["classification"]] = decision_counts.get(item["classification"], 0) + 1
+    decision_consequences = [
+        x for x in decision_items if x["classification"] == "position_or_cooldown_shift"
+    ]
+    decision_first_causes = [
+        x for x in decision_items if x["classification"] != "position_or_cooldown_shift"
+    ]
     decision_classification = {
         "items": decision_items,
         "counts": decision_counts,
         "defect_candidates": [x for x in decision_items if x["defect_candidate"]],
+        "first_cause_count": len(decision_first_causes),
+        "consequence_count": len(decision_consequences),
+        "first_causes": [
+            {
+                "unmatched_side": x["unmatched_side"],
+                "decision_time_ms": x["decision_time_ms"],
+                "direction": x["direction"],
+                "classification": x["classification"],
+                "defect_candidate": x["defect_candidate"],
+            }
+            for x in decision_first_causes
+        ],
+        "consequences": [
+            {
+                "unmatched_side": x["unmatched_side"],
+                "decision_time_ms": x["decision_time_ms"],
+                "direction": x["direction"],
+                "root_cause": (x.get("details") or {}).get("root_cause"),
+            }
+            for x in decision_consequences
+        ],
     }
 
     # -- Position-independent exit check ------------------------------------
@@ -1322,6 +1539,7 @@ def compare_sessions(
             "meta": dict(replay.meta),
         },
         "views": views,
+        "excluded_before_paper_ready": excluded_before_paper_ready,
         "signals": signals_section,
         "trades": trades_section,
         "unmatched_trade_classification": trade_classification,
@@ -1356,6 +1574,16 @@ def render_markdown(result: dict[str, Any]) -> str:
         for warning in views["warnings"]:
             lines.append(f"- {warning}")
         lines.append("")
+    excluded = result.get("excluded_before_paper_ready") or sig.get("excluded_before_paper_ready") or {}
+    if excluded.get("paper_ready_ms") is not None:
+        lines.extend([
+            "## Excluded before paper could evaluate",
+            "",
+            f"- paper ready ms: {excluded.get('paper_ready_ms')}",
+            f"- replay decisions excluded: {excluded.get('replay_decisions')}",
+            f"- replay entries excluded: {excluded.get('replay_entries')}",
+            "",
+        ])
     lines.extend([
         "## Signals",
         "",
@@ -1461,5 +1689,15 @@ def render_markdown(result: dict[str, Any]) -> str:
         lines.append("|---|---:|")
         for kind in sorted(counts):
             lines.append(f"| {kind} | {counts[kind]} |")
+    dec_cls = result.get("unmatched_decision_classification") or {}
+    lines.extend([
+        "",
+        "## Unmatched first causes and consequences",
+        "",
+        f"- trades: first causes={cls.get('first_cause_count')} "
+        f"consequences={cls.get('consequence_count')}",
+        f"- decisions: first causes={dec_cls.get('first_cause_count')} "
+        f"consequences={dec_cls.get('consequence_count')}",
+    ])
     lines.append("")
     return "\n".join(lines)
