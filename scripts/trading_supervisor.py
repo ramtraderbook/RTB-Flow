@@ -228,6 +228,7 @@ def _fleet_safety_fields(
         return {
             "possible_open_position": None,
             "died_with_position": False,
+            "unconfirmed_flat": False,
             "flatten_command": None,
             "protection_fault_count": None,
             "safety_net_count": None,
@@ -251,6 +252,11 @@ def _fleet_safety_fields(
             died = True
         elif state in (NodeState.RUNNING, NodeState.STARTING) and not fresh:
             died = True
+    incomplete_reason = snapshot.get("result_incomplete_reason")
+    incomplete = isinstance(incomplete_reason, str) and bool(incomplete_reason.strip())
+    unconfirmed_flat = bool(
+        snapshot_status == "offline" and (possible or incomplete)
+    )
     protection_fault_count = _int_or_none(snapshot.get("protection_fault_count"))
     if protection_fault_count is None and isinstance(snapshot.get("protection_faults"), dict):
         protection_fault_count = _int_or_none(snapshot["protection_faults"].get("count"))
@@ -290,7 +296,11 @@ def _fleet_safety_fields(
     return {
         "possible_open_position": possible,
         "died_with_position": died,
-        "flatten_command": _flatten_command(snapshot, fresh=fresh) if possible else None,
+        "unconfirmed_flat": unconfirmed_flat,
+        "flatten_command": (
+            _flatten_command(snapshot, fresh=fresh)
+            if (possible or unconfirmed_flat) else None
+        ),
         "protection_fault_count": protection_fault_count,
         "safety_net_count": safety_net_count,
         "data_delay_entry_hold": data_delay_entry_hold,
@@ -506,7 +516,14 @@ class NodeSupervisor:
             self._strategies_dir_for_validation(),
             strategy_name=self.spec.strategy, strict=True,
         )
-        reason = mainnet_unsupported_reason(strategies)
+        raw_native = os.getenv("MAINNET_NATIVE_PROTECTION_ENABLED")
+        native_protection_enabled = (
+            isinstance(raw_native, str) and raw_native.strip().lower() == "true"
+        )
+        reason = mainnet_unsupported_reason(
+            strategies,
+            native_protection_enabled=native_protection_enabled,
+        )
         if reason:
             raise ValueError(
                 f"[{self.spec.name}] mainnet launch refused before spawn: {reason}"

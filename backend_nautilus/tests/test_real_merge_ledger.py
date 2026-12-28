@@ -242,7 +242,7 @@ def _die(ledger):
 
 
 def test_death_before_the_write_refuses_until_declared(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "_DAILY_LOSS_LEDGER_DIR", str(tmp_path))
+    monkeypatch.setenv("RTB_DAILY_LOSS_LEDGER_DIR", str(tmp_path))
     log = logging.getLogger("t")
     open_ = runner._open_daily_loss_ledger
     ledger = open_("testnet", "acct", log)
@@ -269,7 +269,7 @@ def test_death_before_the_write_refuses_until_declared(tmp_path, monkeypatch):
     after.close()
 
 
-def test_death_on_an_earlier_day_still_refuses_today_then_clears(tmp_path):
+def test_death_mark_carries_the_day_the_session_died(tmp_path):
     now = [time.time() - 3 * 86400]
     path = tmp_path / "l.json"
 
@@ -278,15 +278,17 @@ def test_death_on_an_earlier_day_still_refuses_today_then_clears(tmp_path):
 
     first = at()
     first.begin_session()
+    died_day = first.utc_day_for_ts(None)
     _die(first)
     first._stop_writer()
     now[0] += 86400
     second = at()
-    assert second.unresolved_result_day == second.utc_day_for_ts(None)
+    assert second.unresolved_result_day == died_day
+    assert second.unresolved_result_day < second.utc_day_for_ts(None)
     second.close()
     now[0] += 86400
     third = at()
-    assert third.unresolved_result_day < third.utc_day_for_ts(None)
+    assert third.unresolved_result_day == died_day
     third.close()
 
 

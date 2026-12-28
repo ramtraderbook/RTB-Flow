@@ -208,9 +208,12 @@ def test_http_and_supervisor_never_set_the_setting_or_arm_mainnet(monkeypatch, t
     import backend_nautilus.api.live_routes as routes
     import scripts.trading_supervisor as sup
 
-    for module in (routes, sup):
-        source = inspect.getsource(module)
-        assert "MAINNET_NATIVE_PROTECTION_ENABLED" not in source
+    # Supervisor READS the setting to validate scope (never writes/sets it);
+    # HTTP routes neither read nor set it.
+    assert "MAINNET_NATIVE_PROTECTION_ENABLED" not in inspect.getsource(routes)
+    sup_source = inspect.getsource(sup)
+    assert 'os.environ["MAINNET_NATIVE_PROTECTION_ENABLED"]' not in sup_source
+    assert 'os.environ.setdefault("MAINNET_NATIVE_PROTECTION_ENABLED"' not in sup_source
     # HTTP /start command never carries mainnet/native-protection arming.
     monkeypatch.setattr(routes, "_get_paper_venv_python", lambda: sys.executable)
     monkeypatch.setattr(routes, "_session_is_live", lambda: False)
@@ -595,8 +598,8 @@ def test_position_net_counts_for_daily_loss_and_works_after_kill_switch(tmp_path
         D.enter(s, v)
         R8._run(s, v, 2_000)
         assert s._live_position_net.state == "working"
-        # Trip the kill switch while the position is open.
-        gate.check_daily_loss_and_maybe_trip(0.0)
+        # Trip the kill switch while the position is open (ledger open loss).
+        gate.check_daily_loss_and_maybe_trip(100_000.0, open_loss_usdt=1_500.0)
         assert gate._tripped is True and gate.enabled is False
         # The net keeps working after the trip: remove the working stops and
         # let the closePosition net fire at a loss.
@@ -647,7 +650,7 @@ def test_stops_and_closes_keep_working_after_kill_switch_trip(tmp_path):
         D.enter(s, v)
         R8._run(s, v, 2_000)
         assert v.pos != 0
-        gate.check_daily_loss_and_maybe_trip(0.0)
+        gate.check_daily_loss_and_maybe_trip(100_000.0, open_loss_usdt=1_500.0)
         assert gate._tripped is True
         # Explicit close is allowed after the trip.
         s._submit_native_exit(D.ExitSignal("max_hold_time", v.px), v.px, D.B + v.t)

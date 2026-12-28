@@ -349,7 +349,7 @@ def test_kill_switch_trip_days_recorded_and_restart_next_day_allowed(
 
     # Same-day restart with the same lane/account ledger refuses to arm.
     log = logging.getLogger("test")
-    monkeypatch.setattr(runner, "_DAILY_LOSS_LEDGER_DIR", str(tmp_path))
+    monkeypatch.setenv("RTB_DAILY_LOSS_LEDGER_DIR", str(tmp_path))
     with pytest.raises(SystemExit) as exc:
         runner._open_daily_loss_ledger("testnet", ACCOUNT, log)
     assert exc.value.code == 2
@@ -410,7 +410,7 @@ def test_kill_switch_trip_days_recorded_and_restart_next_day_allowed(
     data_path = default_ledger_path(today_path, "testnet", ACCOUNT)
     data_path.parent.mkdir(parents=True, exist_ok=True)
     data_path.write_text(json.dumps(data), encoding="utf-8")
-    monkeypatch.setattr(runner, "_DAILY_LOSS_LEDGER_DIR", str(today_path))
+    monkeypatch.setenv("RTB_DAILY_LOSS_LEDGER_DIR", str(today_path))
     opened = runner._open_daily_loss_ledger("testnet", ACCOUNT, log)
     opened.close()
 
@@ -484,6 +484,7 @@ def test_unknown_realized_result_refuses_today_and_allows_next_day(tmp_path):
         "schema": 1, "lane": "mainnet", "account": ACCOUNT,
         "days": {}, "updated_at_ts": time.time(),
         "tripped_days": [], "unresolved_result_day": yesterday,
+        "declared_incidents": [], "session_open": False,
     }), encoding="utf-8")
     ledger_next = DailyLossLedger(
         data_path, lane="mainnet", account=ACCOUNT,
@@ -583,7 +584,7 @@ def test_runner_ledger_refuses_unresolved_today_unless_declared(
         ledger.mark_unresolved_result(today)
     finally:
         ledger.close()
-    monkeypatch.setattr(runner, "_DAILY_LOSS_LEDGER_DIR", str(tmp_path))
+    monkeypatch.setenv("RTB_DAILY_LOSS_LEDGER_DIR", str(tmp_path))
     log = logging.getLogger("test")
     with pytest.raises(SystemExit) as exc:
         runner._open_daily_loss_ledger("testnet", ACCOUNT, log)

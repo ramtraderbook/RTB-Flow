@@ -374,7 +374,10 @@ def _check_latency_receipt(
         return
 
     resolved_max_age_days = _resolve_latency_receipt_max_age_days(max_age_days, _log)
-    resolved_require_generated_at = _resolve_latency_receipt_require_generated_at(require_generated_at)
+    resolved_require_generated_at = (
+        True if "mainnet" in str(lane).lower()
+        else _resolve_latency_receipt_require_generated_at(require_generated_at)
+    )
     now_ts = time.time() if now is None else now
     max_age_s = resolved_max_age_days * 86400.0
     current_yaml_hash = strategy_yaml_sha256 or (
@@ -475,8 +478,9 @@ def _check_latency_receipt(
                 if resolved_require_generated_at:
                     _log.warning(
                         "%s-lane latency-receipt gate: %s lacks a parseable "
-                        "meta.generated_at and LATENCY_RECEIPT_REQUIRE_GENERATED_AT "
-                        "is set -- treating as EXPIRED (fail-closed), ignoring.",
+                        "meta.generated_at (required on mainnet, or by "
+                        "LATENCY_RECEIPT_REQUIRE_GENERATED_AT) -- treating as "
+                        "EXPIRED (fail-closed), ignoring.",
                         lane.capitalize(), summary_path,
                     )
                     continue
@@ -1210,15 +1214,24 @@ def _required_depth_actors_live(loaded_strategy: Any) -> tuple[str, ...]:
 
 
 def _reject_intrabar_depth_lane_live(loaded_strategy: Any, args: Any) -> None:
-    """Paper-only all-twelve depth gate, before network or node creation."""
+    """Paper-only depth gate, before network or node creation."""
     from backend_nautilus.live.live_scope import requires_intrabar_native_brackets
 
-    if not requires_intrabar_native_brackets(loaded_strategy):
-        return
     names = _required_depth_actors_live(loaded_strategy)
     if not names:
         return
     actors = ", ".join(names)
+    is_mainnet = bool(getattr(args, "mainnet_exec", False))
+    if is_mainnet and "LayeringActor" in names:
+        print(
+            f"ERROR: paper-only depth actors cannot run on testnet/mainnet: "
+            f"{actors}. Depth is refused on mainnet always, also with "
+            "--allow-screening-depth-live.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if not requires_intrabar_native_brackets(loaded_strategy):
+        return
     allow = bool(getattr(args, "allow_screening_depth_live", False))
     log = logging.getLogger("live.feed_coverage")
     if not allow:
@@ -1233,10 +1246,14 @@ def _reject_intrabar_depth_lane_live(loaded_strategy: Any, args: Any) -> None:
     non_paper = bool(
         getattr(args, "testnet", False)
         or getattr(args, "testnet_exec", False)
-        or getattr(args, "mainnet_exec", False)
+        or is_mainnet
     )
     if non_paper:
-        not_allowed = [name for name in names if name != "LayeringActor"]
+        not_allowed = (
+            list(names)
+            if is_mainnet
+            else [name for name in names if name != "LayeringActor"]
+        )
         if not_allowed:
             print(
                 f"ERROR: paper-only depth actors cannot run on testnet/mainnet: "
@@ -1970,7 +1987,25 @@ def _build_paper_pass_through_gate(initial_capital: float, leverage: int) -> Any
 
 
 _DAILY_LOSS_LEDGER_DIR = os.path.join(PROJECT_ROOT, "logs", "daily_loss_ledger")
+_LEGACY_DAILY_LOSS_LEDGER_DIR = _DAILY_LOSS_LEDGER_DIR
+_DAILY_LOSS_LEDGER_DIR_ENV = "RTB_DAILY_LOSS_LEDGER_DIR"
 _DAILY_LOSS_ACCOUNT = "BTCUSDT-PERP.BINANCE"
+
+
+def _daily_loss_ledger_dir() -> str:
+    """One ledger directory per machine (not per checkout); env overrides for tests."""
+    override = os.getenv(_DAILY_LOSS_LEDGER_DIR_ENV)
+    if override and override.strip():
+        return override.strip()
+    if os.name == "nt":
+        local = os.getenv("LOCALAPPDATA")
+        base = local.strip() if local and local.strip() else str(
+            Path.home() / "AppData" / "Local"
+        )
+        return os.path.join(base, "RTB-Flow", "daily_loss_ledger")
+    return os.path.join(
+        str(Path.home()), ".local", "share", "RTB-Flow", "daily_loss_ledger",
+    )
 
 
 _MAINNET_NATIVE_PROTECTION_ENABLED_ENV = "MAINNET_NATIVE_PROTECTION_ENABLED"
@@ -2004,7 +2039,30 @@ def _open_daily_loss_ledger(
         default_ledger_path,
     )
 
-    path = default_ledger_path(_DAILY_LOSS_LEDGER_DIR, lane, account)
+    ledger_dir = _daily_loss_ledger_dir()
+    path = default_ledger_path(ledger_dir, lane, account)
+    old_path = default_ledger_path(_LEGACY_DAILY_LOSS_LEDGER_DIR, lane, account)
+    if (
+        os.path.exists(old_path)
+        and os.path.realpath(str(old_path)) != os.path.realpath(str(path))
+    ):
+        warning = (
+            f"AVISO: hay un ledger diario anterior en {old_path}; no se movió; "
+            f"el ledger activo está en {ledger_dir}."
+        )
+        log.warning(warning)
+        print(warning, file=sys.stderr)
+    try:
+        os.makedirs(ledger_dir, exist_ok=True)
+    except OSError as exc:
+        message = (
+            f"ERROR: {lane} daily-loss ledger refused (ledger directory could not "
+            f"be created: {ledger_dir} ({exc})). Refusing to arm."
+        )
+        log.error(message)
+        print(message, file=sys.stderr)
+        sys.exit(2)
+        raise AssertionError("unreachable")  # pragma: no cover — guards mocked sys.exit
     try:
         ledger = DailyLossLedger(path, lane=lane, account=account)
     except DailyLossLedgerError as exc:
@@ -2025,8 +2083,9 @@ def _open_daily_loss_ledger(
             "for that UTC day (arm again on the next UTC day)"
         )
     elif ledger.unresolved_result_day == today and declared_result_usdt is None:
+        unresolved_day = ledger.unresolved_result_day
         refusal = (
-            f"a realized result may be missing for UTC day {today} (persisted open "
+            f"a realized result may be missing for UTC day {unresolved_day} (persisted open "
             "position gone, or the previous armed session did not end in order); "
             "refuse to arm unless the operator passes "
             "--declare-daily-result <USDT>"
@@ -8417,7 +8476,16 @@ def main() -> None:
 
     try:
         if _daily_loss_ledger is not None:
-            _daily_loss_ledger.begin_session()
+            try:
+                _daily_loss_ledger.begin_session()
+            except Exception as exc:
+                message = (
+                    f"ERROR: could not write the daily-loss session mark "
+                    f"({_daily_loss_ledger.path}): {exc}; refusing to arm."
+                )
+                log.error("%s", message, exc_info=True)
+                print(message, file=sys.stderr)
+                sys.exit(2)
         # node.run() blocks until shutdown
         node.run()
     except KeyboardInterrupt:

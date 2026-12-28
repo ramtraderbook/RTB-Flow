@@ -242,9 +242,11 @@ class ExecutionGate:
             )
             return False
 
-        # 4. Kill-switch: daily loss check
+        # 4. Kill-switch: daily loss check. With a persisted ledger the daily
+        # limit uses ONLY the ledger's UTC day (never the session cumulative
+        # loss, which would leak yesterday's result into today after midnight).
         session_loss = self.session_start_equity - current_equity
-        if daily_loss_reached(
+        if self.daily_loss_ledger is None and daily_loss_reached(
             self.session_start_equity, current_equity, self.max_daily_loss_usdt,
         ):
             self.enabled = False
@@ -404,7 +406,7 @@ class ExecutionGate:
             return False
 
         session_loss = self.session_start_equity - current_equity
-        if daily_loss_reached(
+        if self.daily_loss_ledger is None and daily_loss_reached(
             self.session_start_equity, current_equity, self.max_daily_loss_usdt,
         ):
             self.enabled = False

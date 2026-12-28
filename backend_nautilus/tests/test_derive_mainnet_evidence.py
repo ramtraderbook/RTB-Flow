@@ -83,6 +83,8 @@ def _base_snapshot(**overrides) -> dict:
         # S2: venue where the execution client was built + proof of a real
         # closed fill with venue order ids.
         "execution_venue": "binance_testnet",
+        "strategy": "momentum_long",
+        "strategy_yaml_sha256": "a" * 64,
         "trade_history": [
             {
                 "status": "CLOSED",
@@ -114,8 +116,28 @@ def test_derives_genuine_testnet_positive_session(tmp_path):
             "mode": "testnet",
             "execution_venue": "binance_testnet",
             "venue_order_ids": ["venue-entry-1", "venue-exit-1"],
+            "strategy": "momentum_long",
+            "strategy_yaml_sha256": "a" * 64,
         }
     ]
+
+
+def test_evidence_requires_strategy_identity(tmp_path):
+    sessions_dir = tmp_path / "sessions"
+    for sid, field in (
+        ("sess-no-strategy", "strategy"),
+        ("sess-no-sha", "strategy_yaml_sha256"),
+    ):
+        snap = _base_snapshot(session_id=sid, pnl_total=42.0)
+        del snap[field]
+        _write_snapshot(sessions_dir, sid, snap)
+
+    evidence, n_found, n_testnet_offline, n_written = deriver.build_evidence(sessions_dir)
+
+    assert n_found == 2
+    assert n_testnet_offline == 2
+    assert n_written == 0
+    assert evidence["sessions"] == []
 
 
 def test_negative_pnl_testnet_session_excluded_by_default(tmp_path):

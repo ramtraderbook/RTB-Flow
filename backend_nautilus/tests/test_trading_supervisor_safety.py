@@ -146,7 +146,29 @@ def test_clean_stop_is_not_marked_as_died_with_position(tmp_path):
     assert entry["state"] == NodeState.STOPPED.value
     assert entry["possible_open_position"] is False
     assert entry["died_with_position"] is False
+    assert entry["unconfirmed_flat"] is False
     assert entry["flatten_command"] is None
+
+
+@pytest.mark.parametrize("overrides", [
+    {"position": POSITION},
+    {"open_orders": [{"id": "1"}]},
+    {"result_incomplete_reason": "unexplained_result"},
+])
+def test_offline_snapshot_not_flat_is_unconfirmed_flat(tmp_path, overrides):
+    snapshot = _snapshot(
+        status="offline", position=None, heartbeat_ts=100_000,
+    )
+    snapshot.update(overrides)
+    node, proc, _ = _node(tmp_path, snapshot)
+    node.start(100.0)
+    proc.poll.return_value = 0
+    node.request_stop()
+    node.tick(101.0)
+    entry = node.to_fleet_dict()
+    assert entry["unconfirmed_flat"] is True
+    assert entry["died_with_position"] is False
+    assert entry["flatten_command"] == _expected_command("testnet", "BTCUSDT", fresh=False)
 
 
 def test_missing_snapshot_reports_unknown_not_flat(tmp_path):

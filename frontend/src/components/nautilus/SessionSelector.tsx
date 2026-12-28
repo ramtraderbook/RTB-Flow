@@ -39,6 +39,7 @@ const STATUS_CFG = {
   // S6: process died / heartbeat stopped with a position or live orders in its
   // last snapshot — distinct from a clean stop (offline).
   dead_with_position: { color: '#ef4444', glow: '0 0 6px #ef4444', label: 'POSICIÓN ABIERTA' },
+  unconfirmed_flat: { color: '#ef4444', glow: '0 0 6px #ef4444', label: 'SIN CONFIRMAR PLANO' },
   // NEW-4: a session whose reconciliation refused to arm must stand out
   // distinctly (danger red) from a merely halted/offline session — an
   // operator scanning the picker needs to spot it immediately.
@@ -191,7 +192,7 @@ export default function SessionSelector({ sessions, selectedId, onSelect, isLoad
   // is an alarm state — grouped right below running/near the top so an
   // operator scanning the picker sees it immediately), then halted, then offline.
   const sorted = useMemo(() => {
-    const order = { running: 0, dead_with_position: 1, refused: 2, halted: 3, offline: 4 }
+    const order = { running: 0, dead_with_position: 1, unconfirmed_flat: 2, refused: 3, halted: 4, offline: 5 }
     return [...sessions].sort((a, b) => {
       const oa = order[a.status] ?? 5
       const ob = order[b.status] ?? 5

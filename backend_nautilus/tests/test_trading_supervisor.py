@@ -1598,6 +1598,7 @@ class TestFleetStatePublisher:
             "heartbeat_ts": None,
             "possible_open_position": None,
             "died_with_position": False,
+            "unconfirmed_flat": False,
             "flatten_command": None,
             "protection_fault_count": None,
             "safety_net_count": None,

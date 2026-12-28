@@ -265,6 +265,33 @@ describe('SessionSelector', () => {
     )
   })
 
+  it('shows a distinct unconfirmed-flat alert and flatten command', () => {
+    const unconfirmed = {
+      ...OFFLINE_SESSION,
+      session_id: 'off_unconfirmed_001',
+      strategy: 'off_unconfirmed_strategy',
+      status: 'unconfirmed_flat',
+      possible_open_position: false,
+      unconfirmed_flat: true,
+      flatten_command: '.venv-nautilus/Scripts/python.exe scripts/flatten_venue.py --flatten --confirm FLATTEN-BTCUSDT',
+    }
+    render(
+      <SessionSelector
+        sessions={[unconfirmed]}
+        selectedId={null}
+        onSelect={() => {}}
+        isLoading={false}
+      />
+    )
+    expect(screen.getByText('SIN CONFIRMAR PLANO')).toBeInTheDocument()
+    expect(screen.getByTestId('unconfirmed-flat').textContent).toBe(
+      'TERMINÓ SIN CONFIRMAR PLANO',
+    )
+    expect(screen.getByTestId('flatten-command').textContent).toContain(
+      'scripts/flatten_venue.py --flatten --confirm FLATTEN-BTCUSDT',
+    )
+  })
+
   it('sorts dead-with-position sessions right after running', () => {
     const deadSession = {
       ...OFFLINE_SESSION,

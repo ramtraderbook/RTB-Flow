@@ -413,6 +413,22 @@ describe('FleetPage', () => {
     )
   })
 
+  it('shows a distinct unconfirmed-flat alert and flatten command', () => {
+    const unconfirmed = {
+      ...STOPPED_NODE,
+      unconfirmed_flat: true,
+      flatten_command: '.venv-nautilus/Scripts/python.exe scripts/flatten_venue.py --flatten --confirm FLATTEN-BTCUSDT',
+    }
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [unconfirmed] }))
+    render(<FleetPage />)
+    expect(screen.getByTestId('unconfirmed-flat').textContent).toBe(
+      'TERMINÓ SIN CONFIRMAR PLANO',
+    )
+    expect(screen.getByTestId('flatten-command').textContent).toContain(
+      'scripts/flatten_venue.py --flatten --confirm FLATTEN-BTCUSDT',
+    )
+  })
+
   it('shows missing safety data as SIN DATO, never as fine', () => {
     vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [RUNNING_NODE] }))
     render(<FleetPage />)

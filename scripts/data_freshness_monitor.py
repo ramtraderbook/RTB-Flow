@@ -343,6 +343,7 @@ class DailyHeartbeat:
 
 _SESSION_CONDITIONS = (
     "dead_with_position",
+    "unconfirmed_flat",
     "protection_fault",
     "unproved_difference",
     "kill_switch",
@@ -351,6 +352,7 @@ _SESSION_CONDITIONS = (
 
 _SESSION_CONDITION_LABELS = {
     "dead_with_position": "muerte con posible posición abierta",
+    "unconfirmed_flat": "terminó sin confirmar plano",
     "protection_fault": "falla de protección",
     "unproved_difference": "diferencia sin probar con el venue",
     "kill_switch": "kill switch activado",
@@ -374,6 +376,11 @@ def _session_snapshot_has_open_exposure(snapshot):
         if isinstance(value, list) and value:
             return True
     return False
+
+
+def _session_has_incomplete_result(snapshot):
+    reason = snapshot.get('result_incomplete_reason')
+    return isinstance(reason, str) and bool(reason.strip())
 
 
 def _session_flatten_symbol(snapshot):
@@ -460,10 +467,21 @@ class SessionAlerts:
     def _conditions(self, sid, path, snapshot, now_s):
         inactive = {code: (False, None) for code in _SESSION_CONDITIONS}
         status = snapshot.get('status')
-        if status in ('offline', 'reconciliation_refused'):
-            # A clean end (or an arm-refusal diagnostic) never alerts.
+        if status == 'reconciliation_refused':
             self._entry_hold_since.pop(sid, None)
             return inactive
+        if status == 'offline':
+            self._entry_hold_since.pop(sid, None)
+            possible = _session_snapshot_has_open_exposure(snapshot)
+            incomplete = _session_has_incomplete_result(snapshot)
+            unconfirmed = possible or incomplete
+            return {
+                **inactive,
+                'unconfirmed_flat': (
+                    unconfirmed,
+                    _session_flatten_command(snapshot) if unconfirmed else None,
+                ),
+            }
 
         fresh = _session_snapshot_is_fresh(snapshot, path, now_s, self.stale_seconds)
         dead = not fresh
@@ -503,6 +521,7 @@ class SessionAlerts:
                 dead_with_position,
                 _session_flatten_command(snapshot) if dead_with_position else None,
             ),
+            'unconfirmed_flat': (False, None),
             'protection_fault': (protection_fault, protection_fault_count),
             'unproved_difference': (unproved_difference, unproved),
             'kill_switch': (kill_switch, None),
@@ -524,6 +543,13 @@ class SessionAlerts:
                 f'ALERTA SESIÓN {sid}: muerte con posible posición abierta '
                 '(sin comando de flatten: ejecución simulada)'
             )
+        if code == 'unconfirmed_flat':
+            if detail:
+                return (
+                    f'ALERTA SESIÓN {sid}: terminó sin confirmar plano — '
+                    f'aplanar con: {detail}'
+                )
+            return f'ALERTA SESIÓN {sid}: terminó sin confirmar plano'
         if code == 'protection_fault':
             return f'ALERTA SESIÓN {sid}: falla de protección (count={detail})'
         if code == 'unproved_difference':
@@ -557,15 +583,23 @@ class SessionAlerts:
                     messages.append(
                         f'RECUPERACIÓN SESIÓN {sid}: {_SESSION_CONDITION_LABELS[code]}'
                     )
+        unreadable_ids = set()
+        if sessions_dir:
+            root = Path(sessions_dir)
+            if root.is_dir():
+                for path in root.glob('*/snapshot.json'):
+                    sid = path.parent.name
+                    if sid not in current_ids and path.exists():
+                        unreadable_ids.add(sid)
         for key in list(self._active):
             sid, code = key
-            if sid not in current_ids:
+            if sid not in current_ids and sid not in unreadable_ids:
                 self._active.pop(key, None)
                 messages.append(
                     f'RECUPERACIÓN SESIÓN {sid}: {_SESSION_CONDITION_LABELS[code]}'
                 )
         for sid in list(self._entry_hold_since):
-            if sid not in current_ids:
+            if sid not in current_ids and sid not in unreadable_ids:
                 self._entry_hold_since.pop(sid, None)
         return messages
 

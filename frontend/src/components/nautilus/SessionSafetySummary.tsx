@@ -11,6 +11,7 @@ import { formatNumber, formatUSD } from '../../utils/format'
 export interface SessionSafetyFields {
   possible_open_position?: boolean | null
   died_with_position?: boolean | null
+  unconfirmed_flat?: boolean | null
   flatten_command?: string | null
   protection_fault_count?: number | null
   safety_net_count?: number | null
@@ -84,6 +85,7 @@ function Cell({
 export default function SessionSafetySummary({ fields }: { fields: SessionSafetyFields }) {
   const died = fields.died_with_position === true
   const possible = fields.possible_open_position === true
+  const unconfirmed = fields.unconfirmed_flat === true
   const command = fields.flatten_command ?? null
   const killSwitch = fields.kill_switch_tripped
   const flattenFailure = fields.flatten_failure
@@ -108,6 +110,19 @@ export default function SessionSafetySummary({ fields }: { fields: SessionSafety
           }}
         >
           SESIÓN MUERTA CON POSICIÓN ABIERTA POSIBLE
+        </span>
+      )}
+      {unconfirmed && (
+        <span
+          data-testid="unconfirmed-flat"
+          style={{
+            ...cellStyle,
+            color: DANGER,
+            fontWeight: 700,
+            letterSpacing: '0.04em',
+          }}
+        >
+          TERMINÓ SIN CONFIRMAR PLANO
         </span>
       )}
       <Cell
@@ -160,12 +175,12 @@ export default function SessionSafetySummary({ fields }: { fields: SessionSafety
         color={NEUTRAL}
         testId="safety-daily-loss"
       />
-      {(died || possible) && command && (
+      {(died || possible || unconfirmed) && command && (
         <span
           data-testid="flatten-command"
           style={{
             ...cellStyle,
-            color: died ? DANGER : WARNING,
+            color: (died || unconfirmed) ? DANGER : WARNING,
             whiteSpace: 'normal',
             wordBreak: 'break-all',
           }}

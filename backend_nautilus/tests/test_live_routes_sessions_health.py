@@ -174,7 +174,23 @@ def test_clean_stop_is_distinct_from_dead_with_position(client, tmp_path):
     assert entry["status"] == "offline"
     assert entry["possible_open_position"] is False
     assert entry["died_with_position"] is False
+    assert entry["unconfirmed_flat"] is False
     assert entry["flatten_command"] is None
+
+
+@pytest.mark.parametrize("overrides", [
+    {"position": POSITION},
+    {"open_orders": [{"id": "1"}]},
+    {"result_incomplete_reason": "unexplained_result"},
+])
+def test_offline_snapshot_not_flat_is_unconfirmed_flat(client, tmp_path, overrides):
+    snapshot = _stale_snapshot(status="offline", position=None)
+    snapshot.update(overrides)
+    entry = _list(client, tmp_path, sessions={"off_unconfirmed": snapshot})[0]
+    assert entry["status"] == "unconfirmed_flat"
+    assert entry["unconfirmed_flat"] is True
+    assert entry["died_with_position"] is False
+    assert entry["flatten_command"] == _expected_command("testnet", "BTCUSDT", fresh=False)
 
 
 def test_stale_session_without_position_remains_offline(client, tmp_path):

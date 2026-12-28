@@ -46,6 +46,7 @@ export interface FleetNode {
   /** S6 safety fields (missing data is null/absent, never coerced to false). */
   possible_open_position?: boolean | null
   died_with_position?: boolean | null
+  unconfirmed_flat?: boolean | null
   flatten_command?: string | null
   protection_fault_count?: number | null
   safety_net_count?: number | null

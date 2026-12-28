@@ -213,12 +213,18 @@ class DailyLossLedger:
         self._writer_stop = False
         self._lock = _ExclusiveFileLock(self.path.with_suffix(self.path.suffix + ".lock"))
         self._closed = False
+        self._loaded_updated_at_ts: Optional[float] = None
         self._lock.acquire()
         try:
             self._load()
             if self._session_open:
                 self._session_open = False
-                self.mark_unresolved_result()
+                died_day = None
+                if self._loaded_updated_at_ts is not None:
+                    died_day = datetime.fromtimestamp(
+                        self._loaded_updated_at_ts, tz=timezone.utc,
+                    ).strftime("%Y-%m-%d")
+                self.mark_unresolved_result(died_day)
         except Exception:
             self._lock.release()
             self._closed = True
@@ -228,7 +234,11 @@ class DailyLossLedger:
     def begin_session(self) -> None:
         """Mark the file as in use, then persist off the caller's thread."""
         self._session_open = True
-        self._write(self._payload())
+        try:
+            self._write(self._payload())
+        except Exception:
+            self._session_open = False
+            raise
         self._writer_stop = False
         self._writer = threading.Thread(
             target=self._write_loop, name="daily-loss-ledger", daemon=True,
@@ -271,9 +281,17 @@ class DailyLossLedger:
         if self._closed:
             return
         self._closed = True
+        drained = False
         try:
             drained = self._stop_writer()
-            if self._session_open and drained:
+            if not drained:
+                _log.critical(
+                    "[gate] daily-loss ledger writer did not stop in time; "
+                    "keeping the exclusive lock %s until the process ends",
+                    self.path,
+                )
+                return
+            if self._session_open:
                 self._session_open = not clean
                 self._write(self._payload())
         except Exception:
@@ -282,7 +300,8 @@ class DailyLossLedger:
                 self.path, exc_info=True,
             )
         finally:
-            self._lock.release()
+            if drained:
+                self._lock.release()
 
     def __enter__(self) -> "DailyLossLedger":
         return self
@@ -298,6 +317,7 @@ class DailyLossLedger:
             self._declared_incidents = set()
             self._tripped_days = set()
             self._unresolved_result_day = None
+            self._loaded_updated_at_ts = None
             return
         try:
             raw = self.path.read_text(encoding="utf-8")
@@ -318,20 +338,28 @@ class DailyLossLedger:
                 f"(file={data.get('lane')!r}/{data.get('account')!r}, "
                 f"expected={self.lane!r}/{self.account!r})"
             )
+        required = (
+            "updated_at_ts", "days", "tripped_days", "unresolved_result_day",
+            "declared_incidents", "session_open",
+        )
+        missing = [key for key in required if key not in data]
+        if missing:
+            raise DailyLossLedgerUnreadable(
+                f"daily-loss ledger is missing required field(s): {', '.join(missing)}"
+            )
         now_ts = float(self._now_fn())
         today = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
         updated_ts = data.get("updated_at_ts")
-        if updated_ts is not None:
-            if (
-                isinstance(updated_ts, bool)
-                or not isinstance(updated_ts, (int, float))
-                or not math.isfinite(float(updated_ts))
-            ):
-                raise DailyLossLedgerUnreadable("daily-loss ledger updated_at_ts is not numeric")
-            if float(updated_ts) > now_ts + self._max_future_skew_s:
-                raise DailyLossLedgerFuture(
-                    f"daily-loss ledger update timestamp is in the future: {self.path}"
-                )
+        if (
+            isinstance(updated_ts, bool)
+            or not isinstance(updated_ts, (int, float))
+            or not math.isfinite(float(updated_ts))
+        ):
+            raise DailyLossLedgerUnreadable("daily-loss ledger updated_at_ts is not numeric")
+        if float(updated_ts) > now_ts + self._max_future_skew_s:
+            raise DailyLossLedgerFuture(
+                f"daily-loss ledger update timestamp is in the future: {self.path}"
+            )
         days = data.get("days")
         if not isinstance(days, dict):
             raise DailyLossLedgerUnreadable("daily-loss ledger 'days' is missing/not an object")
@@ -352,7 +380,11 @@ class DailyLossLedger:
                 )
             if not isinstance(entry, dict):
                 raise DailyLossLedgerUnreadable(f"daily-loss ledger day {day} is not an object")
-            value = entry.get("realized_pnl_usdt", 0.0)
+            if "realized_pnl_usdt" not in entry or "declared_pnl_usdt" not in entry:
+                raise DailyLossLedgerUnreadable(
+                    f"daily-loss ledger day {day} is missing realized_pnl_usdt/declared_pnl_usdt"
+                )
+            value = entry["realized_pnl_usdt"]
             if (
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
@@ -362,7 +394,7 @@ class DailyLossLedger:
                     f"daily-loss ledger realized_pnl_usdt for {day} is not finite numeric"
                 )
             parsed[day] = float(value)
-            declared_raw = entry.get("declared_pnl_usdt", 0.0)
+            declared_raw = entry["declared_pnl_usdt"]
             if (
                 isinstance(declared_raw, bool)
                 or not isinstance(declared_raw, (int, float))
@@ -373,7 +405,7 @@ class DailyLossLedger:
                 )
             # A declared result may only lower or keep the remaining budget.
             declared[day] = min(0.0, float(declared_raw))
-        tripped_raw = data.get("tripped_days", [])
+        tripped_raw = data.get("tripped_days")
         if not isinstance(tripped_raw, list):
             raise DailyLossLedgerUnreadable("daily-loss ledger 'tripped_days' is not a list")
         tripped: set[str] = set()
@@ -407,19 +439,25 @@ class DailyLossLedger:
                 raise DailyLossLedgerFuture(
                     f"daily-loss ledger unresolved_result_day is in the future: {self.path}"
                 )
-        incidents_raw = data.get("declared_incidents", [])
+        incidents_raw = data.get("declared_incidents")
         if not isinstance(incidents_raw, list) or any(
             not isinstance(item, str) or not item for item in incidents_raw
         ):
             raise DailyLossLedgerUnreadable(
                 "daily-loss ledger declared_incidents is not a list of strings"
             )
+        session_open_raw = data.get("session_open")
+        if not isinstance(session_open_raw, bool):
+            raise DailyLossLedgerUnreadable(
+                "daily-loss ledger session_open is not a boolean"
+            )
         self._days = parsed
         self._declared = declared
         self._declared_incidents = set(incidents_raw)
         self._tripped_days = tripped
         self._unresolved_result_day = unresolved_raw
-        self._session_open = bool(data.get("session_open", False))
+        self._session_open = session_open_raw
+        self._loaded_updated_at_ts = float(updated_ts)
 
     def _persist(self) -> None:
         payload = self._payload()

@@ -362,6 +362,7 @@ def _session_safety_fields(snapshot: Optional[dict], *, fresh: bool) -> dict:
         return {
             "possible_open_position": None,
             "died_with_position": False,
+            "unconfirmed_flat": False,
             "flatten_command": None,
             "protection_fault_count": None,
             "safety_net_count": None,
@@ -378,6 +379,11 @@ def _session_safety_fields(snapshot: Optional[dict], *, fresh: bool) -> dict:
         possible
         and not fresh
         and snapshot_status not in ("offline", "reconciliation_refused")
+    )
+    incomplete_reason = snapshot.get("result_incomplete_reason")
+    incomplete = isinstance(incomplete_reason, str) and bool(incomplete_reason.strip())
+    unconfirmed_flat = bool(
+        snapshot_status == "offline" and (possible or incomplete)
     )
     protection_fault_count = _int_or_none(snapshot.get("protection_fault_count"))
     if protection_fault_count is None and isinstance(snapshot.get("protection_faults"), dict):
@@ -418,7 +424,11 @@ def _session_safety_fields(snapshot: Optional[dict], *, fresh: bool) -> dict:
     return {
         "possible_open_position": possible,
         "died_with_position": died,
-        "flatten_command": _flatten_command(snapshot, fresh=fresh) if possible else None,
+        "unconfirmed_flat": unconfirmed_flat,
+        "flatten_command": (
+            _flatten_command(snapshot, fresh=fresh)
+            if (possible or unconfirmed_flat) else None
+        ),
         "protection_fault_count": protection_fault_count,
         "safety_net_count": safety_net_count,
         "data_delay_entry_hold": data_delay_entry_hold,
@@ -534,6 +544,8 @@ def _discover_sessions() -> list:
                 # surfaced to the operator instead of being masked as "running".
                 declared = snapshot.get("status")
                 status = declared if declared in _ALIVE_STATUSES else "running"
+            elif safety["unconfirmed_flat"]:
+                status = "unconfirmed_flat"
             elif safety["died_with_position"]:
                 # Process died / heartbeat stopped with a position or live
                 # orders in its last snapshot — distinct from a clean stop.
@@ -573,6 +585,8 @@ def _discover_sessions() -> list:
             # surfaced to the operator instead of being masked as "running".
             declared = snapshot.get("status")
             status = declared if declared in _ALIVE_STATUSES else "running"
+        elif safety["unconfirmed_flat"]:
+            status = "unconfirmed_flat"
         elif safety["died_with_position"]:
             status = "dead_with_position"
         else:

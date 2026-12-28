@@ -100,13 +100,19 @@ def test_ledger_refuses_bad_files(tmp_path, kind):
     elif kind == "future_day":
         path.write_text(json.dumps({
             "schema": 1, "lane": "testnet", "account": "acct",
-            "days": {"2999-01-01": {"realized_pnl_usdt": -5.0}},
+            "days": {"2999-01-01": {
+                "realized_pnl_usdt": -5.0, "declared_pnl_usdt": 0.0,
+            }},
+            "tripped_days": [], "unresolved_result_day": None,
+            "declared_incidents": [], "session_open": False,
             "updated_at_ts": clock[0],
         }), encoding="utf-8")
         expected = DailyLossLedgerFuture
     else:
         path.write_text(json.dumps({
             "schema": 1, "lane": "testnet", "account": "acct", "days": {},
+            "tripped_days": [], "unresolved_result_day": None,
+            "declared_incidents": [], "session_open": False,
             "updated_at_ts": clock[0] + 3600,
         }), encoding="utf-8")
         expected = DailyLossLedgerFuture
@@ -123,7 +129,7 @@ def test_second_session_same_lane_is_refused_by_lock(tmp_path):
 
 
 def test_runner_ledger_helper_refuses_unreadable_future_or_locked(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(runner, "_DAILY_LOSS_LEDGER_DIR", str(tmp_path))
+    monkeypatch.setenv("RTB_DAILY_LOSS_LEDGER_DIR", str(tmp_path))
     account = runner._DAILY_LOSS_ACCOUNT
     log = logging.getLogger("test")
     path = default_ledger_path(tmp_path, "testnet", account)
@@ -137,7 +143,11 @@ def test_runner_ledger_helper_refuses_unreadable_future_or_locked(tmp_path, monk
 
     path.write_text(json.dumps({
         "schema": 1, "lane": "testnet", "account": account,
-        "days": {"2999-01-01": {"realized_pnl_usdt": -1.0}},
+        "days": {"2999-01-01": {
+            "realized_pnl_usdt": -1.0, "declared_pnl_usdt": 0.0,
+        }},
+        "tripped_days": [], "unresolved_result_day": None,
+        "declared_incidents": [], "session_open": False,
         "updated_at_ts": time.time(),
     }), encoding="utf-8")
     with pytest.raises(SystemExit) as exc:

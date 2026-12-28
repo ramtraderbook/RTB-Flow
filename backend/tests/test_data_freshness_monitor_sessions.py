@@ -136,7 +136,7 @@ def test_old_clean_offline_session_never_alerts(tmp_path):
         "status": "offline",
         "mode": "testnet",
         "heartbeat_ts": _hb_ms(age_s=86400.0),
-        "position": POSITION,
+        "position": None,
         "protection_fault_count": 3,
         "gate_status": {"kill_switch_tripped": True},
     })
@@ -144,6 +144,62 @@ def test_old_clean_offline_session_never_alerts(tmp_path):
     os.utime(path, (old, old))
     alerts = monitor.SessionAlerts(stale_seconds=45.0)
     assert _observe(alerts, root, now_s=NOW) == []
+
+
+@pytest.mark.parametrize("overrides", [
+    {"position": POSITION},
+    {"open_orders": [{"id": "1"}]},
+    {"result_incomplete_reason": "unexplained_result"},
+])
+def test_offline_snapshot_not_flat_is_unconfirmed_flat_alert(tmp_path, overrides):
+    root = tmp_path / "sessions"
+    snap = _snapshot(
+        status="offline", heartbeat_ts=_hb_ms(age_s=120.0), position=None,
+    )
+    snap.update(overrides)
+    _write_session(root, "off1", snap)
+    alerts = monitor.SessionAlerts(stale_seconds=45.0)
+    first = _observe(alerts, root)
+    assert first == [
+        "ALERTA SESIÓN off1: terminó sin confirmar plano — aplanar con: "
+        + _expected_command("testnet", "BTCUSDT")
+    ]
+    assert _observe(alerts, root) == []
+    _write_session(root, "off1", _snapshot(
+        status="offline", heartbeat_ts=_hb_ms(age_s=120.0), position=None,
+    ))
+    assert _observe(alerts, root) == [
+        "RECUPERACIÓN SESIÓN off1: terminó sin confirmar plano"
+    ]
+
+
+def test_offline_unconfirmed_flat_without_venue_has_no_flatten_command(tmp_path):
+    root = tmp_path / "sessions"
+    snap = _snapshot(
+        status="offline", heartbeat_ts=_hb_ms(age_s=120.0), position=None,
+        result_incomplete_reason="unexplained_result",
+    )
+    snap.pop("execution_venue", None)
+    _write_session(root, "simoff", snap)
+    msgs = _observe(monitor.SessionAlerts(stale_seconds=45.0), root)
+    assert msgs == ["ALERTA SESIÓN simoff: terminó sin confirmar plano"]
+
+
+def test_unreadable_snapshot_after_alert_is_unknown_never_recovered(tmp_path):
+    root = tmp_path / "sessions"
+    _write_session(root, "u1", _snapshot(gate_status={"kill_switch_tripped": True}))
+    alerts = monitor.SessionAlerts()
+    assert _observe(alerts, root) == ["ALERTA SESIÓN u1: kill switch activado"]
+    (root / "u1" / "snapshot.json").write_text("{broken", encoding="utf-8")
+    assert _observe(alerts, root) == []
+    assert _observe(alerts, root) == []
+    # Readable again and still bad: no new alert (the episode never recovered).
+    _write_session(root, "u1", _snapshot(gate_status={"kill_switch_tripped": True}))
+    assert _observe(alerts, root) == []
+    _write_session(root, "u1", _snapshot(gate_status={"kill_switch_tripped": False}))
+    assert _observe(alerts, root) == [
+        "RECUPERACIÓN SESIÓN u1: kill switch activado"
+    ]
 
 
 # ── Protection fault / unproved difference / kill switch ─────────────────────

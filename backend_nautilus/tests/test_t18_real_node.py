@@ -40,8 +40,12 @@ def _offline_launcher(monkeypatch, live, tmp_path, name: str, *, mode: str):
         lambda args: tuple(str(tmp_path / f"session_{idx}") for idx in range(4)),
     )
     monkeypatch.setattr(live, "_resolve_flatten_file", lambda args: str(tmp_path / "flatten"))
+    monkeypatch.setenv(
+        "RTB_DAILY_LOSS_LEDGER_DIR", str(tmp_path / "daily_loss_ledger"),
+    )
     monkeypatch.setattr(
         live, "_DAILY_LOSS_LEDGER_DIR", str(tmp_path / "daily_loss_ledger"),
+        raising=False,
     )
     monkeypatch.setattr(
         live, "_read_crash_recovery_state",
@@ -479,6 +483,41 @@ def test_testnet_exec_armed_keeps_ledger_and_exposure_gate(
     finally:
         if ledger_to_close is not None:
             ledger_to_close.close()
+
+
+def test_unwritable_session_mark_refuses_arm_with_exit_2(
+    tmp_path, monkeypatch, live_loop, capsys,
+):
+    from nautilus_trader.live import node as node_module
+
+    import scripts.run_live_nautilus as live
+    from backend_nautilus.live.daily_loss_ledger import DailyLossLedger
+
+    name = "t18_mark_write_failure"
+    _offline_launcher(monkeypatch, live, tmp_path, name, mode="bar_close")
+    _testnet_env(monkeypatch, armed=True)
+    monkeypatch.setattr(
+        live, "_handle_testnet_reconciliation",
+        lambda *a, **k: {"outcome": "fresh_start"},
+    )
+
+    def fail_begin(self):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(DailyLossLedger, "begin_session", fail_begin)
+    real_cls = node_module.TradingNode
+
+    class NoRunNode(real_cls):
+        def run(self):
+            raise _BoundaryReached("node.run reached")
+
+    monkeypatch.setattr(node_module, "TradingNode", NoRunNode)
+    _run_launcher(monkeypatch, live, node_module, argv=_testnet_argv(name, tmp_path))
+    with pytest.raises(SystemExit) as exc:
+        live.main()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "daily-loss" in err.lower() or "session mark" in err.lower()
 
 
 def test_intrabar_testnet_exec_fails_closed_without_mass_status(
