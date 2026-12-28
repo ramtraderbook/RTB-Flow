@@ -485,6 +485,26 @@ delays depth samples; quotes, trades, stops and closes keep their paths.
 At session stop held samples are dropped and the timer cancelled before any
 stopped actor can be called; a trade-stream break releases at the 250 ms cap.
 
+T43b (short90g evaluation schedule): the gate used to mark earlier queued
+snapshots superseded when a release batch had newer ones, so the strategy
+skipped them and later evaluated their changed registry values on a trade tick
+(second 90 s paper session: 25,692 condition events at only 10,830 grid times
+vs Replay 56,939 at 53,088).  Now every gate-released snapshot is delivered to
+the strategy and evaluated once at its own exchange time T (`on_data` uses
+the sample clock for trigger/conditions), while live clocks and order data
+stay on the newest market: `_live_market_tick_ms` + last trade/quote time
+drive cooldown, daily reset, live close-retry service, freshness/stale guards
+and `_last_signal_time`; the last trade price is never moved back and the
+entry order price uses that newest price.  Replay takes the same code with
+`clock_ms=None` (unchanged).  Offline on the captured short90f/short90g data:
+short90f 50,793/50,811 equal values (99.96 %), 100 % equal condition side,
+49,756/49,756 condition-change times shared, entries 49/49 equal; short90g
+50,657/50,799 equal values (99.72 %), 50,798/50,799 equal side, 49,644/49,645
+change times (all 49,644 live times in Replay), entries 47/47 within 100 ms
+(46 exact).  Gate cap 250 ms reached by 855/50,796 samples (1.68 %) under the
+recorded per-100 ms max-latency model (17 with median per-event latencies);
+evaluated snapshot delays showed 0.26 % >= 400 ms.
+
 Measured on the same session: the live trade capture timestamp differed from
 the Replay `aggTrades_tape` timestamp by 0 or -1 ms for 37.45 % (53,798 of
 143,648) of trades.  Source: Nautilus 1.231 `millis_to_nanos` multiplies

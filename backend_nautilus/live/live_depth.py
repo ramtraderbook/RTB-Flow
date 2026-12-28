@@ -997,12 +997,12 @@ class LiveDepthSession:
             self._trade_gate_pending.popleft()
             (raw_snapshot, mark_price, mark_price_ts_ms, lagging,
              superseded, stats, _ts_ms, _deadline) = item
-            if self._trade_gate_pending:
-                superseded = lambda: True
+            # Gate releases every held sample to the strategy at its own time;
+            # queued samples are never turned into superseded strategy skips.
             self._process_snapshot_now(
                 raw_snapshot, mark_price,
                 mark_price_ts_ms=mark_price_ts_ms,
-                lagging=lagging, superseded=superseded, stats=stats,
+                lagging=False, superseded=None, stats=stats,
             )
         if self._trade_gate_pending:
             self._schedule_trade_gate_timer()
