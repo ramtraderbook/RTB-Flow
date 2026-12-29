@@ -213,8 +213,10 @@ MARKET ya supere el costo maker de ida y vuelta. Ver el registro L22 en
   el snapshot live conserva el ledger, incluidas filas `OPEN`, y marca
   `maker_cycle_undrained: true` si el ciclo no estaba drenado al iniciar la
   parada. No cambia la negativa de Replay a puntuar un ciclo ambiguo.
-  No hay validación empírica maker en testnet/mainnet en esta entrega;
-  el soporte de órdenes no demuestra fidelidad ni autoriza trading.
+  Validación en testnet el 2026-12-28 con órdenes reales, LONG y SHORT: entradas
+  cerca y lejos del precio, TP post-only, cortes de conexión y cierres con orden
+  en reposo y con posición (`odd/tasks/event-trading-live.md`, L147 a L159). Prueba
+  el manejo de órdenes, no la tasa de fills ni rentabilidad; mainnet sin validar.
 - **Un solo cliente real y net/fill (run5).** Todos los carriles con venue real
   usan `RTBBinanceExecClientFactory` (también `bar_close` y maker), con registro
   único de fills ALGO, offset de reloj al conectar, deadlines de envío y
