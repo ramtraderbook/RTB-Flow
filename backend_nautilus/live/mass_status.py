@@ -820,6 +820,23 @@ class PeriodicMassStatusReconciler:
         self._unanswered_failures.pop(cid, None)
         self._service_unanswered_entries(self._signed_now_ms())
 
+    def end_entry_query(self, client_order_id: Any) -> None:
+        """Stop asking one order and drop its callback (terminal proof ended)."""
+        cid = _cid_text(client_order_id)
+        if not cid:
+            return
+        info = self._unanswered_entries.get(cid)
+        if isinstance(info, dict):
+            info.pop("callback", None)
+        order = self._own_open_order(cid)
+        if (
+            order is None
+            or getattr(order, "is_closed", False)
+            or getattr(order, "is_reduce_only", False)
+        ):
+            self._unanswered_entries.pop(cid, None)
+            self._unanswered_failures.pop(cid, None)
+
     def _age_now_ms(self) -> float:
         """Ages of orders and retry pauses; see binance_exec_client.age_ms."""
         clock = getattr(self._client, "_clock", None)
@@ -4264,6 +4281,17 @@ class PeriodicMassStatusReconciler:
                 self._counted_reads += 1
                 self._last_read_ts_ms = now_ms
                 context = self._compare_snapshot(snapshot, now_ms)
+                read_hook = getattr(
+                    self._strategy, "_bar_close_on_complete_read", None,
+                )
+                if callable(read_hook):
+                    try:
+                        read_hook(snapshot, now_ms)
+                    except Exception as exc:
+                        logger.warning(
+                            "[live] complete-read stop hook failed: %s: %s",
+                            type(exc).__name__, exc,
+                        )
                 flat_answer_ok = True
                 positions = snapshot.get("positions") or []
                 if any(

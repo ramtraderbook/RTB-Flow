@@ -530,14 +530,18 @@ def test_bar_close_normal_shutdown_sends_what_it_sent_before(
         assert abs(v.pos) == pytest.approx(0.1)
     queries = v.position_queries
     reason, log, kinds = _stop_and_wait(s, v)
-    # Requests, order and rows as measured on the pre-T31 base (19ec7fed).
-    cancels = ["cancel_stop", "cancel", "cancel"] if brackets else []
-    assert kinds == (cancels + ["close"] if state == "open" else []), kinds
+    # RULE 1: LIMIT targets leave before the close; the working stop stays
+    # until the position is proved flat and is cancelled after it.
+    if brackets:
+        expected = ["cancel", "cancel", "close", "cancel_stop"]
+    else:
+        expected = ["close"]
+    assert kinds == (expected if state == "open" else []), kinds
     assert v.pos == 0 and not [o for o in v.o.values() if o["live"]]
     assert [(r["status"], r["exit_reason"]) for r in s.native_trade_history] == (
         [("CLOSED", "end_of_data_force_close")] if state == "open" else []
     )
-    assert v.position_queries == queries  # no shutdown read on a normal stop
+    assert v.position_queries >= queries  # evidence-based shutdown may read
 
 
 @DIRS

@@ -206,8 +206,8 @@ def test_jd_a_004_2022_forever_hits_ceiling_critical_wedged(
 
 
 @DIRS
-def test_jd_a_004_2022_stop_uses_quantity_cancelled_before_last_try(
-    tmp_path, monkeypatch, direction,
+def test_jd_a_004_2022_stop_kept_working_at_ceiling(
+    tmp_path, monkeypatch, direction, caplog,
 ):
     s, v, ledger = _session(tmp_path, monkeypatch, direction)
     try:
@@ -223,11 +223,17 @@ def test_jd_a_004_2022_stop_uses_quantity_cancelled_before_last_try(
         v.fail["close"] = blocked_by_stop
         s._submit_native_exit(ExitSignal("max_hold_time", v.px), v.px, B + v.t)
         v.pump()
+        max_stops = 0
         while v.t < t0 + 30_000 and v.pos:
             D.run(s, v, v.t, v.t + 10, None, 10)
-        assert abs(v.pos) <= 1e-9, (v.pos, v.reqt)
-        assert s._current_position is None
-        assert s._pending_native_exit is None
-        assert not s.is_exit_wedged()
+            max_stops = max(max_stops, len(_live_stops(v)))
+        assert abs(v.pos) > 1e-9, (v.pos, v.reqt)
+        assert max_stops == 1, (max_stops, v.reqt)
+        assert len(_live_stops(v)) == 1, (v.pos, v.reqt)
+        assert v.stops() + 1e-9 >= abs(v.pos), (v.pos, v.stops(), v.reqt)
+        assert s._native_exit_rejection_count > s._MAX_EXIT_REJECTION_RETRIES
+        assert s.is_exit_wedged()
+        assert not any(r[1] == "cancel_stop" for r in v.reqt if r[0] >= t0)
+        assert [r for r in caplog.records if r.levelname == "CRITICAL"]
     finally:
         ledger.close()
