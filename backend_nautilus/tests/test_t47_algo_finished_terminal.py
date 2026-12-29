@@ -275,7 +275,9 @@ def test_real_cancel_answer_at_once_restores_protection_quickly(
         )
         assert elapsed is not None and elapsed <= 250, (elapsed, v.reqt)
         if mode == "bar_close":
-            assert _unprotected_logged(caplog)
+            assert not _unprotected_logged(caplog)
+            R8._run(s, v, v.t + 1_200, v.px)
+            assert _protected(v), v.reqt
         else:
             R8._run(s, v, v.t + 1_200, v.px)
             assert _protected(v), v.reqt
@@ -311,7 +313,9 @@ def test_real_cancel_with_venue_not_answering_falls_back_at_bound(
         assert attempts, v.reqt
         assert 1_950 <= elapsed <= 2_150, (elapsed, attempts, v.reqt)
         if mode == "bar_close":
-            assert _unprotected_logged(caplog)
+            assert not _unprotected_logged(caplog)
+            R8._run(s, v, v.t + 1_200, v.px)
+            assert _protected(v), v.reqt
         else:
             R8._run(s, v, v.t + 1_200, v.px)
             assert _protected(v), v.reqt
@@ -365,7 +369,7 @@ def test_filled_stop_answer_after_bound_books_once(
             elapsed, v.reqt,
         )
         if mode == "bar_close":
-            assert _unprotected_logged(caplog)
+            assert not _unprotected_logged(caplog)
         else:
             R8._run(s, v, v.t + 1_200, v.px)
             assert _protected(v), v.reqt
@@ -428,9 +432,8 @@ def test_second_end_event_while_pending_replays_once(
         after = v.reqt[before:]
         assert not s._terminal_proofs
         if mode == "bar_close":
-            assert len(after) == 0, after
-            crit = [r for r in caplog.records if "UNPROTECTED" in r.getMessage()]
-            assert len(crit) == 1, crit
+            assert len(after) == 1, after
+            assert not _unprotected_logged(caplog)
         else:
             assert len(after) == 1, after
     finally:

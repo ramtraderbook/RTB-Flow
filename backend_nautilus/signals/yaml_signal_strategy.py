@@ -8215,6 +8215,8 @@ class YAMLSignalStrategy(Strategy):
         entry = getattr(self, "_limit_entry", None)
         raw_cid = event.client_order_id
         cid = _order_cid_text(raw_cid)
+        if cid == _order_cid_text(getattr(self, "_bracket_sl_id", None)):
+            self.__dict__["_bar_close_stop_reject_count"] = 0
         if entry is not None and entry.cancel_requested and _order_cid_text(entry.order.client_order_id) == cid:
             self._cancel_limit_entry()
         if _live_intrabar_active(self):
@@ -12500,6 +12502,8 @@ class YAMLSignalStrategy(Strategy):
             self._pending_intrabar_stop_exit = None
             self._intrabar_stop_replacement = None
             self._intrabar_stop_queued_target = None
+            self.__dict__.pop("_bar_close_stop_loss_ms", None)
+            self.__dict__.pop("_bar_close_stop_reject_count", None)
             YAMLSignalStrategy._intrabar_stop_retry_reset(self)
 
         if _live_venue_ledger_active(self):
@@ -12795,6 +12799,50 @@ class YAMLSignalStrategy(Strategy):
         price = self._get_current_price() or pos.current_sl
         if not self._submit_native_exit(ExitSignal(reason, price), price, now_ms):
             logger.critical("[maker] Defensive close not dispatched; verify exposure and retry flatten.")
+
+    def _restore_lost_bar_close_stop(self, rejection_type, reason, ts_event, cid) -> bool:
+        """S32: place a bar_close/maker working stop again when the venue lost it."""
+        pos, trade = getattr(self, "_current_position", None), getattr(self, "_native_open_trade", None)
+        if not (self._live_native_brackets_active() and _live_venue_ledger_active(self)
+                and not _live_intrabar_active(self)):
+            return False
+        pending = getattr(self, "_pending_native_exit", None)
+        if pos is None or trade is None or (pending and pending.get("source") != "bracket_fill"):
+            return False
+        qty, sl = self._intrabar_protection_open_qty(trade), getattr(pos, "current_sl", None)
+        inst = self.cache.instrument(self._instrument_id) if getattr(self, "_instrument_id", None) is not None else None
+        if qty <= 1e-12 or sl is None or inst is None:
+            return False
+        sl_trigger = self._stop_trigger_price(sl, inst)
+        now_ms = float(ts_event) / 1_000_000.0 if ts_event else YAMLSignalStrategy._intrabar_event_now_ms(self)
+        if rejection_type in ("rejected", "denied"):
+            text = str(reason or "").lower()
+            beyond = ("-2021" in text or "was in the market" in text or "immediately trigger" in text)
+            count = int(self.__dict__.get("_bar_close_stop_reject_count", 0)) + 1
+            self.__dict__["_bar_close_stop_reject_count"] = count
+            if beyond or count >= 2:
+                return self._close_bar_close_lost_stop(
+                    "stop_price_beyond" if beyond else "stop_replacement_refused", ts_event)
+        else:
+            times = [t for t in self.__dict__.get("_bar_close_stop_loss_ms", []) if now_ms - t <= 60_000.0]
+            times.append(now_ms)
+            self.__dict__["_bar_close_stop_loss_ms"] = times
+            if len(times) >= 3:
+                return self._close_bar_close_lost_stop("stop_lost_three_times", ts_event)
+        quantity = self._safe_native_quantity(qty)
+        side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
+        if quantity is not None and self._submit_bracket_sl(side, quantity, sl_trigger):
+            logger.warning("[native][bracket] working stop %s lost (%s); placed again %s at %s for %s",
+                           _order_cid_text(cid), reason, _order_cid_text(self._bracket_sl_id), sl, qty)
+            return True
+        count = int(self.__dict__.get("_bar_close_stop_reject_count", 0)) + 1
+        self.__dict__["_bar_close_stop_reject_count"] = count
+        if count >= 2:
+            return self._close_bar_close_lost_stop("stop_replacement_refused", ts_event)
+        return False
+    def _close_bar_close_lost_stop(self, reason: str, ts_event: Any) -> bool:
+        self._close_after_maker_stop_resize_failure(reason, ts_event, _wait=False)
+        return True
 
     def _defer_terminal_proof(self, cid: Any, kind: str, event: Any) -> bool:
         """T47/S31: only the venue's proof may count a protective leg cancelled."""
@@ -13405,12 +13453,15 @@ class YAMLSignalStrategy(Strategy):
                 # / JD-B-004 intent).
                 self._bracket_sl_id = None
                 YAMLSignalStrategy._retire_order_ids(self, _cid_str)
-                logger.critical(
-                    "[native][bracket] SL order %s (reason=%s) — "
-                    "position is UNPROTECTED; manual intervention required.",
-                    rejection_type.upper(),
-                    reason,
-                )
+                if not YAMLSignalStrategy._restore_lost_bar_close_stop(
+                    self, rejection_type, reason, ts_event, _cid_str,
+                ):
+                    logger.critical(
+                        "[native][bracket] SL order %s (reason=%s) — "
+                        "position is UNPROTECTED; manual intervention required.",
+                        rejection_type.upper(),
+                        reason,
+                    )
                 _matched_bracket_leg = True
             else:
                 for _tp_attr, _tp_label in (
