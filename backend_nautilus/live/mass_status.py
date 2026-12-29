@@ -778,11 +778,11 @@ class PeriodicMassStatusReconciler:
             return
         now = self._age_now_ms()
         for cid, state in list(self._trade_lite_state.items()):
-            if not state.get("pending"):
-                continue
             order = self._own_open_order(cid)
             if order is None:
                 self._trade_lite_state.pop(cid, None)
+                continue
+            if not state.get("pending"):
                 continue
             due = max(
                 float(state.get("last_frame_ms", now)),
@@ -812,12 +812,30 @@ class PeriodicMassStatusReconciler:
             self._unanswered_entries[cid] = info
         if callable(callback):
             info["callback"] = callback
+        info["generation"] = int(info.get("generation", 0)) + 1
         info["submitted_ms"] = min(
             float(info.get("submitted_ms", now)), now - ENTRY_ANSWER_TIMEOUT_MS,
         )
         info.pop("next_ms", None)
         self._unanswered_failures.pop(cid, None)
         self._service_unanswered_entries(self._signed_now_ms())
+
+    def end_entry_query(self, client_order_id: Any) -> None:
+        """Stop asking one order and drop its callback (terminal proof ended)."""
+        cid = _cid_text(client_order_id)
+        if not cid:
+            return
+        info = self._unanswered_entries.get(cid)
+        if isinstance(info, dict):
+            info.pop("callback", None)
+        order = self._own_open_order(cid)
+        if (
+            order is None
+            or getattr(order, "is_closed", False)
+            or getattr(order, "is_reduce_only", False)
+        ):
+            self._unanswered_entries.pop(cid, None)
+            self._unanswered_failures.pop(cid, None)
 
     def _age_now_ms(self) -> float:
         """Ages of orders and retry pauses; see binance_exec_client.age_ms."""
@@ -1084,12 +1102,24 @@ class PeriodicMassStatusReconciler:
     async def _answer_unanswered_entry(
         self, cid: str, info: dict[str, Any], now_ms: float,
     ) -> None:
+        generation = int(info.get("generation", 0)) if isinstance(info, dict) else 0
         try:
             async with self._lock:
                 async with self._order_apply_lock(cid):
                     report, status = await self._single_order_report(
                         cid, None, now_ms,
                     )
+                    current_info = self._unanswered_entries.get(cid)
+                    if (
+                        not isinstance(info, dict)
+                        or current_info is not info
+                        or int(info.get("generation", 0)) != generation
+                    ):
+                        # This lookup left before a newer query (for example a
+                        # terminal-proof notice): its answer proves nothing.
+                        if isinstance(current_info, dict):
+                            current_info["next_ms"] = self._age_now_ms()
+                        return
                     cache = getattr(self._strategy, "cache", None)
                     order = None
                     if cache is not None:
@@ -1099,7 +1129,7 @@ class PeriodicMassStatusReconciler:
                             order = None
                     if report is not None:
                         self._note_watcher_rest_status(cid, report)
-                    callback = info.pop("callback", None) if isinstance(info, dict) else None
+                    callback = info.get("callback") if isinstance(info, dict) else None
                     if report is None:
                         if status == "not_found":
                             if order is not None:
@@ -1147,11 +1177,14 @@ class PeriodicMassStatusReconciler:
                         cid, order, report, now_ms,
                     )
                     if ok:
-                        if (
-                            getattr(report, "is_open", False)
-                            and not getattr(report, "reduce_only", False)
-                            and self._is_bar_close_lane()
-                        ):
+                        keep_open = bool(getattr(report, "is_open", False)) and (
+                            callable(callback)
+                            or (
+                                not getattr(report, "reduce_only", False)
+                                and self._is_bar_close_lane()
+                            )
+                        )
+                        if keep_open:
                             info["next_ms"] = (
                                 self._age_now_ms() + ENTRY_ANSWER_TIMEOUT_MS
                             )
@@ -1160,6 +1193,8 @@ class PeriodicMassStatusReconciler:
                         else:
                             self._unanswered_entries.pop(cid, None)
                             self._unanswered_failures.pop(cid, None)
+                            if isinstance(info, dict):
+                                info.pop("callback", None)
                         if callable(callback):
                             try: callback(order, "open" if getattr(report, "is_open", False) else "terminal", report)
                             except Exception: pass
@@ -1181,6 +1216,11 @@ class PeriodicMassStatusReconciler:
             )
         finally:
             self._unanswered_inflight.discard(cid)
+            if cid in self._unanswered_entries:
+                try:
+                    self._service_unanswered_entries(self._signed_now_ms())
+                except Exception:
+                    pass
 
     async def _apply_order_report(
         self, cid: str, cache_order: Any, report: Any, now_ms: float,
@@ -1491,6 +1531,7 @@ class PeriodicMassStatusReconciler:
                 stream_down or requested or fast_due
                 or self._final_absence_cids
                 or self._pending_difference is not None
+                or bool(getattr(self._strategy, "_bar_close_trade_waiting", False))
             )
         ):
             return
@@ -4240,6 +4281,17 @@ class PeriodicMassStatusReconciler:
                 self._counted_reads += 1
                 self._last_read_ts_ms = now_ms
                 context = self._compare_snapshot(snapshot, now_ms)
+                read_hook = getattr(
+                    self._strategy, "_bar_close_on_complete_read", None,
+                )
+                if callable(read_hook):
+                    try:
+                        read_hook(snapshot, now_ms)
+                    except Exception as exc:
+                        logger.warning(
+                            "[live] complete-read stop hook failed: %s: %s",
+                            type(exc).__name__, exc,
+                        )
                 flat_answer_ok = True
                 positions = snapshot.get("positions") or []
                 if any(

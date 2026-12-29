@@ -104,6 +104,8 @@ Telegram avisa una vez por episodio y emite `RECUPERACIÓN SESIÓN` al desaparec
 
 En sesiones con órdenes y native brackets (testnet, o mainnet con `MAINNET_NATIVE_PROTECTION_ENABLED=true`), después del primer fill de una entrada propia se envía una única orden `STOP_MARKET` con `closePosition=true`, 20 bps más allá del stop inicial (Binance la dimensiona sola al dispararse). No se mueve ni se redimensiona, no reemplaza al stop de trabajo, no bloquea entradas/cierres y se cancela al quedar plano o al cerrar la sesión. Existe para lo que el bot no ve: un stop de trabajo que desapareció, un tamaño equivocado o una add manual. Si dispara, el trade se registra como salida propia del episodio (`position_net`) y su resultado cuenta para el límite diario. Después de un kill switch la red sigue funcionando igual que stops y cierres. Binance permite una sola `closePosition` por dirección (`-4130`).
 
+Si se cancela a mano el stop de trabajo en la web del venue (o el venue lo cancela, vence o falta en una lectura completa sin que el bot lo haya pedido), el bot lo vuelve a colocar en el acto para toda la cantidad abierta; si el precio ya lo pasó o el venue lo rechaza, cierra reduce-only a mercado.
+
 ## 6. Parar y desarmar
 
 - **Parar** una sesión: Ctrl+C en su consola; escribe el snapshot final `status=offline`, guarda el estado y termina. Ctrl+C en el supervisor de bots pide la parada de sus nodos.
@@ -154,4 +156,5 @@ En sesiones con órdenes y native brackets (testnet, o mainnet con `MAINNET_NATI
 - El tope de posición cuenta exposición abierta más entradas en curso más la orden nueva (`over_position_cap`).
 - El límite de pérdida diaria usa el **ledger de sesión/lane/cuenta** (resultados realizados con comisiones más pérdida abierta), **no el saldo/equity real del venue**. Un reinicio o un `session_id` nuevo no regala presupuesto nuevo; el mismo día UTC y la misma cuenta comparten el ledger.
 - Las operaciones hechas a mano en la misma cuenta **no se cuentan** en ese ledger: pueden desalinear el límite respecto de la cuenta real. Si se opera a mano, verificar y aplanar con `flatten_venue.py` antes de volver a armar.
+- **No operar BTCUSDT a mano en la misma cuenta de un bot `bar_close` mientras el bot tiene posición:** al parar el bot (Ctrl+C), su cierre puede tomar también la posición abierta a mano. Con el bot plano, una posición abierta a mano no se toca: el bot no la adopta, no la protege ni la cuenta en el ledger.
 - El ledger cerrado o ilegible impide armar; el kill switch no se reinicia por reiniciar el proceso. Las salidas de barra viven al cierre de vela 5m: un hueco puede saltar el stop; en testnet y en mainnet con `MAINNET_NATIVE_PROTECTION_ENABLED=true`, `interval`/`on_change` usan native brackets que actúan dentro de la vela. La red `closePosition` cubre un stop ausente o una add manual, pero no sustituye el stop de trabajo ni garantiza precio de salida. Por eso seguí mirando la posición y el venue.

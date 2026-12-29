@@ -639,6 +639,14 @@ class YAMLSignalStrategy(Strategy):
         ):
             return
         noted.add(cid)
+        if (not _live_intrabar_active(self)
+                and order.is_reduce_only
+                and order.order_type == OrderType.STOP_MARKET):
+            # The stop may still rest at the venue: send the case into the
+            # existing lost-stop close path instead of placing a second stop.
+            ts_ms = int(YAMLSignalStrategy._terminal_proof_now_ms(self) * 1_000_000.0)
+            self._close_bar_close_lost_stop("stop_result_unknown", ts_ms)
+            return
         # bar_close: same route as a refused close or bracket leg, which sends
         # it again; the order itself is not terminal and stays asked.
         self._handle_exit_rejection("rejected", "result unknown", client_order_id=cid)
@@ -1898,6 +1906,9 @@ class YAMLSignalStrategy(Strategy):
                 )
             else:
                 self._pending_native_exit_reason = "end_of_data_force_close"
+                if (self._has_venue_protection() and not _live_intrabar_stop
+                        and self._live_native_brackets_active()):
+                    self.__dict__["_shutdown_keep_stop"] = True
                 try:
                     intended_price = self._get_current_price()
                 except Exception:
@@ -1917,7 +1928,10 @@ class YAMLSignalStrategy(Strategy):
                 # has really filled; a refused, partial or unanswered close keeps
                 # the remaining quantity covered at the venue.
                 if self._has_venue_protection() and not _live_intrabar_stop:
-                    self._cancel_bracket_orders()
+                    if self._live_native_brackets_active():
+                        self._cancel_bracket_orders(stop=False)
+                    else:
+                        self._cancel_bracket_orders()
                 try:
                     drain = getattr(self, "_maker_drain", None)
                     if drain is None:
@@ -2570,14 +2584,23 @@ class YAMLSignalStrategy(Strategy):
         return math.copysign(min(abs(own), abs(net)), net)
 
     def _shutdown_stop_quantity(self) -> float:
-        """Leaves of own reduce-only stops that are live or on their way."""
+        """Leaves of own reduce-only stops that are live, pending cancel or arriving."""
         total = 0.0
-        for order in YAMLSignalStrategy._shutdown_unresolved_orders(self).values():
-            if (
-                order.is_reduce_only and order.order_type == OrderType.STOP_MARKET
-                and not order.is_pending_cancel
-            ):
-                total += float(order.leaves_qty)
+        seen: set[str] = set()
+        for cid, order in YAMLSignalStrategy._shutdown_unresolved_orders(self).items():
+            if order.is_reduce_only and order.order_type == OrderType.STOP_MARKET:
+                total += max(float(order.leaves_qty), 0.0)
+                seen.add(cid)
+        tracked = YAMLSignalStrategy._cached_order(
+            self, getattr(self, "_bracket_sl_id", None),
+        )
+        if (
+            tracked is not None and not getattr(tracked, "is_closed", False)
+            and _order_cid_text(getattr(tracked, "client_order_id", None)) not in seen
+            and tracked.is_reduce_only
+            and tracked.order_type == OrderType.STOP_MARKET
+        ):
+            total += max(float(tracked.leaves_qty), 0.0)
         return total
 
     def _shutdown_own_uncovered(self) -> float:
@@ -2854,16 +2877,15 @@ class YAMLSignalStrategy(Strategy):
         if self.__dict__.get("_shutdown_retry_scheduled", False):
             return
         loop = self.__dict__.get("_live_silence_loop")
-        if loop is not None and not loop.is_closed():
-            try:
-                self.__dict__["_shutdown_retry_scheduled"] = True
-                loop.call_soon_threadsafe(
-                    self._run_live_shutdown_close_retry_scheduled,
-                )
-                return
-            except Exception:
-                self.__dict__["_shutdown_retry_scheduled"] = False
-        self._run_live_shutdown_close_retry_scheduled()
+        if loop is None or loop.is_closed():
+            return
+        try:
+            self.__dict__["_shutdown_retry_scheduled"] = True
+            loop.call_soon_threadsafe(
+                self._run_live_shutdown_close_retry_scheduled,
+            )
+        except Exception:
+            self.__dict__["_shutdown_retry_scheduled"] = False
 
     def _run_live_shutdown_close_retry_scheduled(self) -> None:
         self.__dict__["_shutdown_retry_scheduled"] = False
@@ -3434,6 +3456,7 @@ class YAMLSignalStrategy(Strategy):
             self._run_shutdown_unanswered_entry(now_ms)
             return
         if (not _live_intrabar_active(self)
+                and not YAMLSignalStrategy._shutdown_has_bot_position(self)
                 and (not self._shutdown_close_needs_booking()
                      or not YAMLSignalStrategy._shutdown_unresolved_orders(self))
                 and not self._bar_close_episode_uncertain()):
@@ -3539,6 +3562,9 @@ class YAMLSignalStrategy(Strategy):
             # The first close of a late fill leaves with the stop's answer.
             self.__dict__["_shutdown_late_close_sent"] = True
             self.__dict__["_shutdown_retry_last_close_ms"] = 0.0
+        if (exposure and not working_entry
+                and YAMLSignalStrategy._shutdown_has_bot_position(self)):
+            YAMLSignalStrategy._shutdown_restore_bar_close_stop(self, now_ms)
         if exposure and not working_entry and not late_close_wait:
             last_close = self.__dict__.get("_shutdown_retry_last_close_ms")
             try:
@@ -3605,6 +3631,7 @@ class YAMLSignalStrategy(Strategy):
                     owner.cancel_brackets()
             except Exception:
                 pass
+            self._shutdown_release_kept_stop()
             self._shutdown_cancel_late_stop()
             self._shutdown_cancel_all_own_orders(now_ms)
             # Fills dispatched to a stopped strategy (a late entry slice and its
@@ -8215,6 +8242,10 @@ class YAMLSignalStrategy(Strategy):
         entry = getattr(self, "_limit_entry", None)
         raw_cid = event.client_order_id
         cid = _order_cid_text(raw_cid)
+        if (self._live_native_brackets_active()
+                and not _live_intrabar_active(self)
+                and cid == _order_cid_text(getattr(self, "_bracket_sl_id", None))):
+            self.__dict__["_bar_close_stop_reject_count"] = 0
         if entry is not None and entry.cancel_requested and _order_cid_text(entry.order.client_order_id) == cid:
             self._cancel_limit_entry()
         if _live_intrabar_active(self):
@@ -8680,7 +8711,7 @@ class YAMLSignalStrategy(Strategy):
             "[native] on_stop during a bracket fill (%s): cancelling protective orders "
             "and closing the remainder.", pending.get("reason"),
         )
-        self._cancel_bracket_orders()
+        self._cancel_bracket_orders(stop=False)
         try:
             self.close_all_positions(self._instrument_id)
         except Exception as exc:
@@ -9745,7 +9776,9 @@ class YAMLSignalStrategy(Strategy):
         except Exception:
             return False
 
-    def _cancel_bracket_orders(self, exclude_cid: Any = None) -> None:
+    def _cancel_bracket_orders(
+        self, exclude_cid: Any = None, *, stop: bool = True,
+    ) -> None:
         """Cancel any still-working native protective orders (SL/TP1/TP2). Called on
         full position close (`on_position_closed`) and before a condition exit's
         market close — the protective orders are reduce_only (cannot open a reverse)
@@ -9770,7 +9803,9 @@ class YAMLSignalStrategy(Strategy):
         # Live T6: an id whose cancel FAILED is kept so a later pass retries it
         # (forgetting it left a resting order the strategy no longer tracked).
         _failed: set = set()
-        _extra_stop_ids = [
+        _stop_attrs = ("_bracket_sl_id",) if stop else ()
+        _leg_attrs = _stop_attrs + ("_bracket_tp1_id", "_bracket_tp2_id")
+        _extra_stop_ids = [] if not stop else [
             oid for oid in list(YAMLSignalStrategy._intrabar_stop_ids(self))
             if oid != _order_cid_text(getattr(self, "_bracket_sl_id", None))
             and oid not in {
@@ -9778,7 +9813,7 @@ class YAMLSignalStrategy(Strategy):
                 _order_cid_text(getattr(self, "_bracket_tp2_id", None)),
             }
         ]
-        for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
+        for _attr in _leg_attrs:
             cid = getattr(self, _attr, None)
             if cid is None:
                 continue
@@ -9821,7 +9856,7 @@ class YAMLSignalStrategy(Strategy):
                 YAMLSignalStrategy._note_canceled_bracket_id(self, _oid)
                 self._cancel_routine_bracket_order(_o)
         _live = self._live_native_brackets_active()
-        for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
+        for _attr in _leg_attrs:
             if not _live:
                 setattr(self, _attr, None)  # backtest: unchanged (always cleared)
                 continue
@@ -10244,12 +10279,9 @@ class YAMLSignalStrategy(Strategy):
                 self._cancel_limit_entry()
 
         maker_cycle = getattr(self, "_maker_drain", None) is not None
-        # Keep maker protection intact if a live full close cannot be dispatched.
-        defer_bracket_cancel = maker_cycle and self._config.live_mode and close_pct >= 100.0
-        # JD-A-002: live bar-close native-bracket non-maker closes keep the
-        # working reduce-only stop until on_position_closed cancels it after the
-        # close fill (both are reduce-only); a refused/unfilled close must not
-        # strand the position without its venue stop.
+        # RULE 1: live bar_close/maker native-bracket closes keep the working
+        # reduce-only stop until the position is proved flat; only LIMIT
+        # targets may be cancelled before the close.
         _is_intrabar_mode = getattr(self, "_is_intrabar_mode", None)
         _is_intrabar = False
         if callable(_is_intrabar_mode):
@@ -10260,19 +10292,22 @@ class YAMLSignalStrategy(Strategy):
         keep_stop_until_filled = bool(
             getattr(self._config, "live_mode", False)
             and getattr(self, "_native_bracket_exits", False)
-            and close_pct >= 100.0
-            and not maker_cycle
             and not _is_intrabar
         )
         if (
             self._has_venue_protection()
             and self._sim is None
-            and not defer_bracket_cancel
-            and not keep_stop_until_filled
             and not keep_stop
             and not self.__dict__.get("_shutdown_keep_stop", False)
         ):
-            self._cancel_bracket_orders()
+            if keep_stop_until_filled:
+                if any(
+                    getattr(self, _a, None) is not None
+                    for _a in ("_bracket_tp1_id", "_bracket_tp2_id")
+                ):
+                    self._cancel_bracket_orders(stop=False)
+            else:
+                self._cancel_bracket_orders()
 
         if close_pct >= 100.0:
             # If a PARTIAL bracket TP1 leg (tp1_close_pct < 100) was still deferred
@@ -10388,9 +10423,6 @@ class YAMLSignalStrategy(Strategy):
                      "pending gate preserved. Manual intervention required."),
                 )
                 return False
-            if (defer_bracket_cancel and self._pending_native_exit is pending_full_exit
-                    and self._has_venue_protection() and self._sim is None):
-                self._cancel_bracket_orders()
             # In backtest mode, Nautilus BacktestEngine fills exit orders
             # synchronously within close_all_positions.  Clear _current_position
             # immediately so _evaluate can fire a re-entry in the same bar
@@ -12500,6 +12532,18 @@ class YAMLSignalStrategy(Strategy):
             self._pending_intrabar_stop_exit = None
             self._intrabar_stop_replacement = None
             self._intrabar_stop_queued_target = None
+            self.__dict__.pop("_bar_close_stop_loss_ms", None)
+            self.__dict__.pop("_bar_close_stop_reject_count", None)
+            self.__dict__.pop("_bar_close_ceiling_stop_tried", None)
+            self.__dict__.pop("_bar_close_ceiling_stop_cid", None)
+            self.__dict__.pop("_bar_close_unproven_stop", None)
+            handover = self.__dict__.pop("_bar_close_unproven_open_ids", None)
+            rec = self.__dict__.get("_live_mass_status_reconciler")
+            held = getattr(rec, "_final_absence_cids", None)
+            if handover and isinstance(held, set):
+                for _cid in handover:
+                    if _cid:
+                        held.add(_order_cid_text(_cid))
             YAMLSignalStrategy._intrabar_stop_retry_reset(self)
 
         if _live_venue_ledger_active(self):
@@ -12796,6 +12840,52 @@ class YAMLSignalStrategy(Strategy):
         if not self._submit_native_exit(ExitSignal(reason, price), price, now_ms):
             logger.critical("[maker] Defensive close not dispatched; verify exposure and retry flatten.")
 
+    def _restore_lost_bar_close_stop(self, rejection_type, reason, ts_event, cid) -> bool:
+        """S32: place a bar_close/maker working stop again when the venue lost it."""
+        pos, trade = getattr(self, "_current_position", None), getattr(self, "_native_open_trade", None)
+        if not (self._live_native_brackets_active() and _live_venue_ledger_active(self)
+                and not _live_intrabar_active(self)):
+            return False
+        if (rejection_type in ("rejected", "denied")
+                and _order_cid_text(cid) == _order_cid_text(self.__dict__.get("_bar_close_ceiling_stop_cid"))):
+            return True
+        if pos is None or trade is None:
+            return False
+        qty, sl = self._intrabar_protection_open_qty(trade), getattr(pos, "current_sl", None)
+        inst = self.cache.instrument(self._instrument_id) if getattr(self, "_instrument_id", None) is not None else None
+        if qty <= 1e-12 or sl is None or inst is None:
+            return False
+        sl_trigger = self._stop_trigger_price(sl, inst)
+        now_ms = float(ts_event) / 1_000_000.0 if ts_event else YAMLSignalStrategy._intrabar_event_now_ms(self)
+        if rejection_type in ("rejected", "denied"):
+            text = str(reason or "").lower()
+            beyond = ("-2021" in text or "was in the market" in text or "immediately trigger" in text)
+            count = int(self.__dict__.get("_bar_close_stop_reject_count", 0)) + 1
+            self.__dict__["_bar_close_stop_reject_count"] = count
+            if beyond or count >= 2:
+                return self._close_bar_close_lost_stop(
+                    "stop_price_beyond" if beyond else "stop_replacement_refused", ts_event)
+        else:
+            times = [t for t in self.__dict__.get("_bar_close_stop_loss_ms", []) if now_ms - t <= 60_000.0]
+            times.append(now_ms)
+            self.__dict__["_bar_close_stop_loss_ms"] = times
+            if len(times) >= 3:
+                return self._close_bar_close_lost_stop("stop_lost_three_times", ts_event)
+        quantity = self._safe_native_quantity(qty)
+        side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
+        if quantity is not None and self._submit_bracket_sl(side, quantity, sl_trigger):
+            logger.warning("[native][bracket] working stop %s lost (%s); placed again %s at %s for %s",
+                           _order_cid_text(cid), reason, _order_cid_text(self._bracket_sl_id), sl, qty)
+            return True
+        count = int(self.__dict__.get("_bar_close_stop_reject_count", 0)) + 1
+        self.__dict__["_bar_close_stop_reject_count"] = count
+        if count >= 2:
+            return self._close_bar_close_lost_stop("stop_replacement_refused", ts_event)
+        return False
+    def _close_bar_close_lost_stop(self, reason: str, ts_event: Any) -> bool:
+        self._close_after_maker_stop_resize_failure(reason, ts_event, _wait=False)
+        return True
+
     def _defer_terminal_proof(self, cid: Any, kind: str, event: Any) -> bool:
         """T47/S31: only the venue's proof may count a protective leg cancelled."""
         if not _live_venue_ledger_active(self):
@@ -12838,7 +12928,8 @@ class YAMLSignalStrategy(Strategy):
         if not (_live_venue_ledger_active(self) and not _live_intrabar_active(self) and callable(req) and callable(status)): return False
         wait = self.__dict__.get("_bar_close_venue_wait")
         if wait is None:
-            now = float(ts_event) / 1e6 if ts_event else YAMLSignalStrategy._terminal_proof_now_ms(self); self.__dict__["_bar_close_venue_wait"] = wait = {"kind": kind, "reason": reason, "cid": cid, "deadline": now + LIVE_TERMINAL_PROOF_BOUND_MS, "count": int(status().get("count", 0))}
+            now = float(ts_event) / 1e6 if ts_event else YAMLSignalStrategy._terminal_proof_now_ms(self)
+            self.__dict__["_bar_close_venue_wait"] = wait = {"kind": kind, "reason": reason, "cid": cid, "deadline": now + LIVE_TERMINAL_PROOF_BOUND_MS, "count": int(status().get("count", 0))}
         wait["reason"] = reason
         try: req()
         except Exception: pass
@@ -12848,7 +12939,9 @@ class YAMLSignalStrategy(Strategy):
         reason = wait.get("reason")
         if wait.get("kind") == "close":
             if getattr(self, "_pending_native_exit", None) is not None:
-                self._handle_exit_rejection("rejected", reason, client_order_id=wait.get("cid"), ts_event=int(now_ms * 1e6), charge_retry=not answered)
+                # A close re-asserted after the venue answer is a retry; the
+                # ceiling must be reachable even when every read is unchanged.
+                self._handle_exit_rejection("rejected", reason, client_order_id=wait.get("cid"), ts_event=int(now_ms * 1e6), charge_retry=True)
         elif getattr(self, "_current_position", None) is not None:
             self._close_after_maker_stop_resize_failure(reason or "stop_resize_cancel_rejected", int(now_ms * 1e6), _wait=False)
         self.__dict__.pop("_bar_close_venue_wait", None)
@@ -12856,6 +12949,8 @@ class YAMLSignalStrategy(Strategy):
         clock = getattr(self, "clock", None)
         if clock is None:
             return
+        # Market callbacks run on the event loop: remember it for the timer thread.
+        self._shutdown_loop_for_tasks()
         try:
             names = getattr(clock, "timer_names", None)
             names = list(names() if callable(names) else (names or []))
@@ -12882,17 +12977,16 @@ class YAMLSignalStrategy(Strategy):
             pass
 
     def _on_terminal_proof_timer(self, event: Any = None) -> None:
-        loop = self._shutdown_loop_for_tasks()
-        if loop is not None and loop.is_running():
-            if self.__dict__.get("_terminal_proof_timer_scheduled"):
-                return
-            self.__dict__["_terminal_proof_timer_scheduled"] = True
-            try:
-                loop.call_soon_threadsafe(self._run_terminal_proof_timer)
-                return
-            except Exception:
-                self.__dict__["_terminal_proof_timer_scheduled"] = False
-        self._run_terminal_proof_timer()
+        if self.__dict__.get("_terminal_proof_timer_scheduled"):
+            return
+        loop = self.__dict__.get("_live_silence_loop")
+        if loop is None or loop.is_closed():
+            return
+        self.__dict__["_terminal_proof_timer_scheduled"] = True
+        try:
+            loop.call_soon_threadsafe(self._run_terminal_proof_timer)
+        except Exception:
+            self.__dict__["_terminal_proof_timer_scheduled"] = False
 
     def _run_terminal_proof_timer(self) -> None:
         self.__dict__["_terminal_proof_timer_scheduled"] = False
@@ -12904,9 +12998,30 @@ class YAMLSignalStrategy(Strategy):
             answered = int(st.get("count", 0)) > int(wait.get("count", 0)) and st.get("result") in ("unchanged", "repaired")
             if answered or now_ms >= float(wait.get("deadline", 0.0)):
                 YAMLSignalStrategy._resume_venue_wait(self, wait, answered, now_ms)
+        last_answers = self.__dict__.get("_terminal_proof_last") or {}
         for cid in [c for c, item in pending.items() if now_ms >= item[2]]:
             item = pending.pop(cid, None)
-            if item is not None:
+            last = last_answers.pop(cid, None)
+            if last == "open":
+                # The venue last said the leg is working: no replay; the next
+                # complete read decides, and its query/callback ends now.
+                YAMLSignalStrategy._end_terminal_proof_query(self, cid)
+                self.__dict__.setdefault("_bar_close_unproven_open_ids", set()).add(
+                    _order_cid_text(cid),
+                )
+                if _order_cid_text(cid) == _order_cid_text(getattr(self, "_bracket_sl_id", None)):
+                    self.__dict__["_bar_close_unproven_stop"] = (cid, float(now_ms))
+                    rec = self.__dict__.get("_live_mass_status_reconciler")
+                    request_read = getattr(rec, "request_read", None)
+                    poll = getattr(rec, "poll", None)
+                    try:
+                        if callable(request_read):
+                            request_read()
+                        if callable(poll):
+                            poll(float(now_ms), exposed=True)
+                    except Exception:
+                        pass
+            elif item is not None:
                 YAMLSignalStrategy._replay_terminal_proof(self, cid, item)
         if not (pending or self.__dict__.get("_bar_close_venue_wait")):
             YAMLSignalStrategy._cancel_terminal_proof_timer(self)
@@ -12919,16 +13034,73 @@ class YAMLSignalStrategy(Strategy):
         finally:
             self.__dict__.pop("_terminal_proof_replay", None)
 
+    def _bar_close_on_complete_read(self, snapshot: Any, now_ms: float) -> None:
+        """The complete read after a stale-open proof decides the stop leg."""
+        watch = self.__dict__.get("_bar_close_unproven_stop")
+        if not watch:
+            return
+        cid, started_ms = watch if isinstance(watch, tuple) else (watch, 0.0)
+        cid_text = _order_cid_text(cid)
+        if not cid_text or cid_text != _order_cid_text(getattr(self, "_bracket_sl_id", None)):
+            self.__dict__.pop("_bar_close_unproven_stop", None)
+            return
+        if float(now_ms or 0.0) < float(started_ms):
+            return  # this read began before the watch
+        from backend_nautilus.live.mass_status import PeriodicMassStatusReconciler
+        positions = (snapshot or {}).get("positions")
+        if not isinstance(positions, list) or abs(
+            PeriodicMassStatusReconciler._net_from_position_rows(positions)
+        ) <= 1e-9:
+            return  # flat/stale rows or unknown exposure: decide nothing
+        open_ids = PeriodicMassStatusReconciler._venue_live_ids(
+            snapshot or {"open_orders": [], "open_algo": []},
+        )
+        if cid_text in open_ids:
+            return  # the venue shows the stop working: keep watching
+        self.__dict__.pop("_bar_close_unproven_stop", None)
+        old = YAMLSignalStrategy._cached_order(self, cid)
+        if old is None or getattr(old, "is_closed", False):
+            self._bracket_sl_id = None
+        ts_ms = int(float(now_ms) * 1_000_000) if now_ms else None
+        YAMLSignalStrategy._restore_lost_bar_close_stop(
+            self, "canceled", "complete_read_stop_missing", ts_ms, cid,
+        )
+
+    def _end_terminal_proof_query(self, cid: str) -> None:
+        rec = self.__dict__.get("_live_mass_status_reconciler")
+        end = getattr(rec, "end_entry_query", None)
+        if callable(end):
+            try:
+                end(cid)
+            except Exception as exc:
+                logger.warning("[native] terminal proof query end failed: %s", exc)
+
     def _finish_terminal_proof(self, cid: str, order: Any, outcome: str, report: Any) -> None:
-        item = (self.__dict__.get("_terminal_proofs") or {}).pop(cid, None)
+        pending = self.__dict__.get("_terminal_proofs") or {}
+        item = pending.get(cid)
         if item is None:
             return
+        last_answers = self.__dict__.setdefault("_terminal_proof_last", {})
+        if outcome == "open":
+            last_answers[cid] = "open"  # still pending until the bound or terminal
+            return
+        last_answers.pop(cid, None)
+        pending.pop(cid, None)
+        YAMLSignalStrategy._end_terminal_proof_query(self, cid)
         if not (self.__dict__.get("_terminal_proofs") or self.__dict__.get("_bar_close_venue_wait")):
             YAMLSignalStrategy._cancel_terminal_proof_timer(self)
-        filled = self._native_float(getattr(order, "filled_qty", 0.0)) if order is not None else 0.0
+        filled = max(
+            self._native_float(getattr(order, "filled_qty", 0.0)) if order is not None else 0.0,
+            self._native_float(getattr(report, "filled_qty", 0.0)) if report is not None else 0.0,
+        )
+        quantity = self._native_float(getattr(order, "quantity", 0.0)) if order is not None else 0.0
+        if quantity <= 1e-12 and report is not None:
+            quantity = self._native_float(getattr(report, "quantity", 0.0))
         status = str(getattr(getattr(report, "order_status", None), "name", getattr(report, "order_status", ""))).upper()
-        if (outcome == "open" or filled > 1e-12 or status in ("FILLED", "PARTIALLY_FILLED")
-                or self._native_float(getattr(report, "filled_qty", 0.0)) > 1e-12):
+        if quantity > 1e-12:
+            if filled >= quantity - 1e-9:
+                return
+        elif status == "FILLED":
             return
         YAMLSignalStrategy._replay_terminal_proof(self, cid, item)
 
@@ -13213,6 +13385,39 @@ class YAMLSignalStrategy(Strategy):
             float(now_ms), price,
         )
 
+    def _working_reduce_only_uses_position(self) -> bool:
+        """True when own working reduce-only orders cover the open position."""
+        iid = getattr(self, "_instrument_id", None)
+        pf = getattr(self, "portfolio", None)
+        cache = getattr(self, "cache", None)
+        if iid is None or pf is None or cache is None:
+            return False
+        try:
+            net = abs(float(pf.net_position(iid)))
+        except Exception:
+            return False
+        if not math.isfinite(net) or net <= 1e-9:
+            return False
+        sid = str(getattr(self, "id", "") or "")
+        cover = 0.0
+        try:
+            orders = list(cache.orders_open(instrument_id=iid) or [])
+        except Exception:
+            return False
+        for order in orders:
+            if order is None or getattr(order, "is_closed", False):
+                continue
+            osid = str(getattr(order, "strategy_id", "") or "")
+            if osid == "EXTERNAL" or (sid and osid and osid != sid):
+                continue
+            if not getattr(order, "is_reduce_only", False):
+                continue
+            try:
+                cover += max(float(getattr(order, "leaves_qty", 0.0)), 0.0)
+            except Exception:
+                continue
+        return cover + 1e-9 >= net
+
     def _handle_exit_rejection(
         self, rejection_type: str, reason: Any, *, client_order_id: Any = None,
         ts_event: Any = None, charge_retry: bool = True,
@@ -13405,12 +13610,15 @@ class YAMLSignalStrategy(Strategy):
                 # / JD-B-004 intent).
                 self._bracket_sl_id = None
                 YAMLSignalStrategy._retire_order_ids(self, _cid_str)
-                logger.critical(
-                    "[native][bracket] SL order %s (reason=%s) — "
-                    "position is UNPROTECTED; manual intervention required.",
-                    rejection_type.upper(),
-                    reason,
-                )
+                if not YAMLSignalStrategy._restore_lost_bar_close_stop(
+                    self, rejection_type, reason, ts_event, _cid_str,
+                ):
+                    logger.critical(
+                        "[native][bracket] SL order %s (reason=%s) — "
+                        "position is UNPROTECTED; manual intervention required.",
+                        rejection_type.upper(),
+                        reason,
+                    )
                 _matched_bracket_leg = True
             else:
                 for _tp_attr, _tp_label in (
@@ -13532,7 +13740,18 @@ class YAMLSignalStrategy(Strategy):
                 )
                 return
 
-        self._native_exit_rejection_count += int(charge_retry)
+        next_count = self._native_exit_rejection_count + int(charge_retry)
+        if (
+            charge_retry
+            and self._live_native_brackets_active()
+            and not _live_intrabar_active(self)
+            and next_count == self._MAX_EXIT_REJECTION_RETRIES
+            and float(self._pending_native_exit.get("close_pct") or 100.0) >= 100.0
+            and YAMLSignalStrategy._working_reduce_only_uses_position(self)
+        ):
+            # Keep the working stop; only LIMIT targets may leave before the try.
+            self._cancel_bracket_orders(stop=False)
+        self._native_exit_rejection_count = next_count
 
         if self._handle_live_intrabar_close_rejection(
             rejection_type, reason, ts_event,
@@ -13540,6 +13759,11 @@ class YAMLSignalStrategy(Strategy):
             return
 
         if charge_retry and self._native_exit_rejection_count > self._MAX_EXIT_REJECTION_RETRIES:
+            if self._live_native_brackets_active() and not _live_intrabar_active(self):
+                # RULE 1: at the ceiling the stop must still be working.
+                YAMLSignalStrategy._ensure_bar_close_stop_at_ceiling(
+                    self, rejection_type, reason, ts_event,
+                )
             logger.critical(
                 "[native] exit order %s (reason=%s) — retry ceiling %d exhausted; "
                 "position remains open, _pending_native_exit stays set. "
@@ -15087,6 +15311,101 @@ class YAMLSignalStrategy(Strategy):
                 return row
         return None
 
+    def _shutdown_has_bot_position(self) -> bool:
+        """True only with evidence that the open position belongs to the bot."""
+        if getattr(self, "_current_position", None) is not None:
+            return True
+        trade = getattr(self, "_native_open_trade", None)
+        if isinstance(trade, dict) and str(trade.get("status") or "OPEN") == "OPEN":
+            return True
+        if YAMLSignalStrategy._shutdown_open_row(self) is not None:
+            return True
+        if isinstance(getattr(self, "_pending_native_exit", None), dict):
+            return True
+        return False
+
+    def _ensure_bar_close_stop_at_ceiling(
+        self, rejection_type: Any, reason: Any, ts_event: Any,
+    ) -> None:
+        if not (self._live_native_brackets_active()
+                and not _live_intrabar_active(self)):
+            return
+        if self.__dict__.get("_bar_close_ceiling_stop_tried"):
+            return
+        if YAMLSignalStrategy._shutdown_stop_quantity(self) > 1e-9:
+            return
+        pos = getattr(self, "_current_position", None)
+        trade = getattr(self, "_native_open_trade", None)
+        if pos is None or trade is None:
+            return
+        cid = getattr(self, "_bracket_sl_id", None)
+        stale = YAMLSignalStrategy._cached_order(self, cid)
+        if stale is not None and getattr(stale, "is_closed", False):
+            self._bracket_sl_id = None
+        qty = self._intrabar_protection_open_qty(trade)
+        sl = getattr(pos, "current_sl", None)
+        inst = (self.cache.instrument(self._instrument_id)
+                if getattr(self, "_instrument_id", None) is not None else None)
+        if qty <= 1e-12 or sl is None or inst is None:
+            return
+        self.__dict__["_bar_close_ceiling_stop_tried"] = True
+        trigger = self._stop_trigger_price(sl, inst)
+        side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
+        quantity = self._safe_native_quantity(qty)
+        if quantity is not None and self._submit_bracket_sl(side, quantity, trigger):
+            self.__dict__["_bar_close_ceiling_stop_cid"] = _order_cid_text(self._bracket_sl_id)
+            logger.warning(
+                "[native][bracket] ceiling: placed working stop %s at %s for %s",
+                _order_cid_text(self._bracket_sl_id), sl, qty,
+            )
+
+    def _shutdown_restore_bar_close_stop(self, now_ms: float) -> None:
+        """Place the bar_close stop again while exposure survives shutdown."""
+        if not (self._live_native_brackets_active()
+                and _live_venue_ledger_active(self)
+                and not _live_intrabar_active(self)):
+            return
+        pos = getattr(self, "_current_position", None)
+        trade = getattr(self, "_native_open_trade", None)
+        if pos is None or trade is None:
+            return
+        if YAMLSignalStrategy._shutdown_stop_quantity(self) > 1e-9:
+            return
+        try:
+            net_now = float(self.portfolio.net_position(self._instrument_id))
+        except Exception:
+            net_now = None
+        if net_now is None or not math.isfinite(net_now) or abs(net_now) <= 1e-9:
+            return
+        qty = self._intrabar_protection_open_qty(trade)
+        sl = getattr(pos, "current_sl", None)
+        inst = (self.cache.instrument(self._instrument_id)
+                if getattr(self, "_instrument_id", None) is not None else None)
+        if qty <= 1e-12 or sl is None or inst is None:
+            return
+        trigger = self._stop_trigger_price(sl, inst)
+        side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
+        quantity = self._safe_native_quantity(qty)
+        if quantity is not None and self._submit_bracket_sl(side, quantity, trigger):
+            self.__dict__["_shutdown_keep_stop"] = True
+            logger.warning(
+                "[shutdown] bar_close position still open at %.4f; placed "
+                "reduce-only stop %s again at %s",
+                qty, _order_cid_text(self._bracket_sl_id), sl,
+            )
+
+    def _shutdown_release_kept_stop(self) -> None:
+        """Cancel the stop kept until a shutdown close filled."""
+        if not self.__dict__.get("_shutdown_keep_stop", False):
+            return
+        try:
+            if _live_intrabar_active(self):
+                self._protection_owner().cancel_brackets()
+            else:
+                self._cancel_bracket_orders()
+        except Exception:
+            pass
+
     def _shutdown_close_needs_booking(self) -> bool:
         if getattr(self, "_sim", None) is not None:
             return False
@@ -15111,6 +15430,8 @@ class YAMLSignalStrategy(Strategy):
         if self._shutdown_open_row() is not None:
             return True
         # An entry on its way at Ctrl+C may have filled after on_stop.
+        if not _live_intrabar_active(self):
+            return False
         try:
             net = float(self.portfolio.net_position(self._instrument_id))
         except Exception:
@@ -15193,10 +15514,7 @@ class YAMLSignalStrategy(Strategy):
                             self._native_exit_rejection_count = 0
                             self._native_last_realized_pnl = 0.0
                             if self.__dict__.get("_shutdown_keep_stop", False):
-                                try:
-                                    self._protection_owner().cancel_brackets()
-                                except Exception:
-                                    pass
+                                self._shutdown_release_kept_stop()
                             self._flush_live_snapshot_now()
                             return True
                 except Exception as exc:
@@ -15209,15 +15527,8 @@ class YAMLSignalStrategy(Strategy):
                 # No open ledger row but tracked position/pending exit remains:
                 # only clear once cache is flat, no entry is working and no exit
                 # is pending.
-                if (
-                    _live_intrabar_active(self)
-                    and self.__dict__.get("_shutdown_keep_stop", False)
-                ):
-                    try:
-                        owner = self._protection_owner()
-                        owner.cancel_brackets()
-                    except Exception:
-                        pass
+                if self.__dict__.get("_shutdown_keep_stop", False):
+                    self._shutdown_release_kept_stop()
                 self._current_position = None
                 self._pending_native_entry = None
                 self._pending_native_exit = None
@@ -15267,15 +15578,8 @@ class YAMLSignalStrategy(Strategy):
             self._pending_native_exit_dispatch_retry = None
             self._native_exit_rejection_count = 0
             self._native_last_realized_pnl = 0.0
-            if (
-                _live_intrabar_active(self)
-                and self.__dict__.get("_shutdown_keep_stop", False)
-            ):
-                try:
-                    owner = self._protection_owner()
-                    owner.cancel_brackets()
-                except Exception:
-                    pass
+            if self.__dict__.get("_shutdown_keep_stop", False):
+                self._shutdown_release_kept_stop()
             self._flush_live_snapshot_now()
             return True
         except Exception as exc:

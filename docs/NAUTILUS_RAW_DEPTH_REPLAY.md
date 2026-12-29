@@ -392,9 +392,11 @@ reconnect: depth on `wss://fstream.binance.com/public`, markPrice on
    `timestamp <= T`, and is delivered once the first diff after `T` proves the
    boundary complete (delay at most one diff, ~100 ms; empty slots repeat the
    state as Replay does). A lost/repeated diff triggers the normal gap/no_data
-   handling: live re-seeds from REST and resumes on the next proven grid
-   boundary, while Replay reconstructs the recorded diffs and checkpoints with
-   `gap`/`reseed` flags; and
+   handling: the predecessor id is checked before emitting elapsed boundaries,
+   so every boundary after the last good diff is flagged `gap=True` (the break
+   proves those slots unproven), live re-seeds from REST and resumes on the
+   next proven grid boundary, while Replay reconstructs the recorded diffs and
+   checkpoints with `gap`/`reseed` flags; and
 2. once per exchange second (and on the first valid recovery sample), a
    `BucketedDepthSnapshot` built from the SAME book with the recorder's exact
    `$100` bucketing (`floor(price/100)*100`), shared bid/ask bucket population,
