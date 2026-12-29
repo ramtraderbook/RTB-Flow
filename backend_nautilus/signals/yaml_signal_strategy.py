@@ -12528,6 +12528,8 @@ class YAMLSignalStrategy(Strategy):
             self._intrabar_stop_queued_target = None
             self.__dict__.pop("_bar_close_stop_loss_ms", None)
             self.__dict__.pop("_bar_close_stop_reject_count", None)
+            self.__dict__.pop("_bar_close_ceiling_stop_tried", None)
+            self.__dict__.pop("_bar_close_ceiling_stop_cid", None)
             YAMLSignalStrategy._intrabar_stop_retry_reset(self)
 
         if _live_venue_ledger_active(self):
@@ -12830,6 +12832,9 @@ class YAMLSignalStrategy(Strategy):
         if not (self._live_native_brackets_active() and _live_venue_ledger_active(self)
                 and not _live_intrabar_active(self)):
             return False
+        if (rejection_type in ("rejected", "denied")
+                and _order_cid_text(cid) == _order_cid_text(self.__dict__.get("_bar_close_ceiling_stop_cid"))):
+            return True
         if pos is None or trade is None:
             return False
         qty, sl = self._intrabar_protection_open_qty(trade), getattr(pos, "current_sl", None)
@@ -12986,18 +12991,19 @@ class YAMLSignalStrategy(Strategy):
             if last == "open":
                 # The venue last said the leg is working: no replay; the next
                 # complete read decides, and its query/callback ends now.
-                self.__dict__["_bar_close_unproven_stop"] = cid
                 YAMLSignalStrategy._end_terminal_proof_query(self, cid)
-                rec = self.__dict__.get("_live_mass_status_reconciler")
-                request_read = getattr(rec, "request_read", None)
-                poll = getattr(rec, "poll", None)
-                try:
-                    if callable(request_read):
-                        request_read()
-                    if callable(poll):
-                        poll(float(now_ms), exposed=True)
-                except Exception:
-                    pass
+                if _order_cid_text(cid) == _order_cid_text(getattr(self, "_bracket_sl_id", None)):
+                    self.__dict__["_bar_close_unproven_stop"] = cid
+                    rec = self.__dict__.get("_live_mass_status_reconciler")
+                    request_read = getattr(rec, "request_read", None)
+                    poll = getattr(rec, "poll", None)
+                    try:
+                        if callable(request_read):
+                            request_read()
+                        if callable(poll):
+                            poll(float(now_ms), exposed=True)
+                    except Exception:
+                        pass
             elif item is not None:
                 YAMLSignalStrategy._replay_terminal_proof(self, cid, item)
         if not (pending or self.__dict__.get("_bar_close_venue_wait")):
@@ -13017,14 +13023,21 @@ class YAMLSignalStrategy(Strategy):
         if not cid:
             return
         cid_text = _order_cid_text(cid)
-        open_ids: set[str] = set()
-        for key in ("open_orders", "open_algo"):
-            for report in (snapshot or {}).get(key) or []:
-                for attr in ("client_order_id", "client_algo_id"):
-                    value = getattr(report, attr, None)
-                    if value:
-                        open_ids.add(str(value))
-        if cid_text and cid_text in open_ids:
+        if not cid_text or cid_text != _order_cid_text(getattr(self, "_bracket_sl_id", None)):
+            return
+        from backend_nautilus.live.mass_status import PeriodicMassStatusReconciler
+        open_ids = PeriodicMassStatusReconciler._venue_live_ids(
+            snapshot or {"open_orders": [], "open_algo": []},
+        )
+        if cid_text in open_ids:
+            old = YAMLSignalStrategy._cached_order(self, cid)
+            if old is None or getattr(old, "is_closed", False):
+                # False notice marked it closed locally: keep it tracked and let
+                # the next read cancel it at the venue once the position is flat.
+                rec = self.__dict__.get("_live_mass_status_reconciler")
+                held = getattr(rec, "_final_absence_cids", None)
+                if isinstance(held, set):
+                    held.add(cid_text)
             return  # the venue shows the stop working
         old = YAMLSignalStrategy._cached_order(self, cid)
         if old is None or getattr(old, "is_closed", False):
@@ -15292,24 +15305,34 @@ class YAMLSignalStrategy(Strategy):
     def _ensure_bar_close_stop_at_ceiling(
         self, rejection_type: Any, reason: Any, ts_event: Any,
     ) -> None:
+        if self.__dict__.get("_bar_close_ceiling_stop_tried"):
+            return
         if YAMLSignalStrategy._shutdown_stop_quantity(self) > 1e-9:
             return
         pos = getattr(self, "_current_position", None)
         trade = getattr(self, "_native_open_trade", None)
         if pos is None or trade is None:
             return
-        now_ms = (
-            float(ts_event) / 1e6 if ts_event
-            else YAMLSignalStrategy._terminal_proof_now_ms(self)
-        )
         cid = getattr(self, "_bracket_sl_id", None)
         stale = YAMLSignalStrategy._cached_order(self, cid)
         if stale is not None and getattr(stale, "is_closed", False):
             self._bracket_sl_id = None
-        YAMLSignalStrategy._restore_lost_bar_close_stop(
-            self, rejection_type or "expired", reason or "ceiling",
-            int(now_ms * 1_000_000), cid,
-        )
+        qty = self._intrabar_protection_open_qty(trade)
+        sl = getattr(pos, "current_sl", None)
+        inst = (self.cache.instrument(self._instrument_id)
+                if getattr(self, "_instrument_id", None) is not None else None)
+        if qty <= 1e-12 or sl is None or inst is None:
+            return
+        self.__dict__["_bar_close_ceiling_stop_tried"] = True
+        trigger = self._stop_trigger_price(sl, inst)
+        side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
+        quantity = self._safe_native_quantity(qty)
+        if quantity is not None and self._submit_bracket_sl(side, quantity, trigger):
+            self.__dict__["_bar_close_ceiling_stop_cid"] = _order_cid_text(self._bracket_sl_id)
+            logger.warning(
+                "[native][bracket] ceiling: placed working stop %s at %s for %s",
+                _order_cid_text(self._bracket_sl_id), sl, qty,
+            )
 
     def _shutdown_restore_bar_close_stop(self, now_ms: float) -> None:
         """Place the bar_close stop again while exposure survives shutdown."""
@@ -15322,6 +15345,12 @@ class YAMLSignalStrategy(Strategy):
         if pos is None or trade is None:
             return
         if YAMLSignalStrategy._shutdown_stop_quantity(self) > 1e-9:
+            return
+        try:
+            net_now = float(self.portfolio.net_position(self._instrument_id))
+        except Exception:
+            net_now = None
+        if net_now is None or not math.isfinite(net_now) or abs(net_now) <= 1e-9:
             return
         qty = self._intrabar_protection_open_qty(trade)
         sl = getattr(pos, "current_sl", None)
