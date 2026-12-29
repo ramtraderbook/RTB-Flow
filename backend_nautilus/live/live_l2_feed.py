@@ -437,8 +437,6 @@ class LiveL2BookReconstructor:
             reseed = self._pending_reseed
             if reseed:
                 self._pending_reseed = False
-            if gap:
-                self._grid_gap_pending = False
             self._has_emitted = True
             out.append(self._snapshot_at(ts, gap=gap, reseed=reseed))
         return out
@@ -465,8 +463,6 @@ class LiveL2BookReconstructor:
             return []
         if final_update_id <= self._last_update_id:
             return []
-        due = self._grid.boundaries_before(ts_ms)
-        out = self._emit_grid_boundaries(due)
 
         gap = False
         if self._prev_u is None:
@@ -476,6 +472,12 @@ class LiveL2BookReconstructor:
             gap = True
         if gap:
             self._desynced = True
+            # A broken predecessor proves nothing after the last good diff:
+            # the elapsed boundaries are not proven either.
+            self._grid_gap_pending = True
+
+        due = self._grid.boundaries_before(ts_ms)
+        out = self._emit_grid_boundaries(due)
 
         for price, qty in bids:
             if qty == 0:
@@ -490,8 +492,6 @@ class LiveL2BookReconstructor:
         self._prune_book()
         self._prev_u = final_update_id
         self._last_diff_ts_ms = int(ts_ms)
-        if gap:
-            self._grid_gap_pending = True
         if self._desynced:
             self._synced = False
             # No later diff can complete this episode's pending boundary:

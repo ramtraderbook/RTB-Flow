@@ -2862,16 +2862,15 @@ class YAMLSignalStrategy(Strategy):
         if self.__dict__.get("_shutdown_retry_scheduled", False):
             return
         loop = self.__dict__.get("_live_silence_loop")
-        if loop is not None and not loop.is_closed():
-            try:
-                self.__dict__["_shutdown_retry_scheduled"] = True
-                loop.call_soon_threadsafe(
-                    self._run_live_shutdown_close_retry_scheduled,
-                )
-                return
-            except Exception:
-                self.__dict__["_shutdown_retry_scheduled"] = False
-        self._run_live_shutdown_close_retry_scheduled()
+        if loop is None or loop.is_closed():
+            return
+        try:
+            self.__dict__["_shutdown_retry_scheduled"] = True
+            loop.call_soon_threadsafe(
+                self._run_live_shutdown_close_retry_scheduled,
+            )
+        except Exception:
+            self.__dict__["_shutdown_retry_scheduled"] = False
 
     def _run_live_shutdown_close_retry_scheduled(self) -> None:
         self.__dict__["_shutdown_retry_scheduled"] = False
@@ -12947,6 +12946,8 @@ class YAMLSignalStrategy(Strategy):
         clock = getattr(self, "clock", None)
         if clock is None:
             return
+        # Market callbacks run on the event loop: remember it for the timer thread.
+        self._shutdown_loop_for_tasks()
         try:
             names = getattr(clock, "timer_names", None)
             names = list(names() if callable(names) else (names or []))
@@ -12973,17 +12974,16 @@ class YAMLSignalStrategy(Strategy):
             pass
 
     def _on_terminal_proof_timer(self, event: Any = None) -> None:
-        loop = self._shutdown_loop_for_tasks()
-        if loop is not None and loop.is_running():
-            if self.__dict__.get("_terminal_proof_timer_scheduled"):
-                return
-            self.__dict__["_terminal_proof_timer_scheduled"] = True
-            try:
-                loop.call_soon_threadsafe(self._run_terminal_proof_timer)
-                return
-            except Exception:
-                self.__dict__["_terminal_proof_timer_scheduled"] = False
-        self._run_terminal_proof_timer()
+        if self.__dict__.get("_terminal_proof_timer_scheduled"):
+            return
+        loop = self.__dict__.get("_live_silence_loop")
+        if loop is None or loop.is_closed():
+            return
+        self.__dict__["_terminal_proof_timer_scheduled"] = True
+        try:
+            loop.call_soon_threadsafe(self._run_terminal_proof_timer)
+        except Exception:
+            self.__dict__["_terminal_proof_timer_scheduled"] = False
 
     def _run_terminal_proof_timer(self) -> None:
         self.__dict__["_terminal_proof_timer_scheduled"] = False
@@ -13011,9 +13011,13 @@ class YAMLSignalStrategy(Strategy):
             self.__dict__.pop("_terminal_proof_replay", None)
 
     def _finish_terminal_proof(self, cid: str, order: Any, outcome: str, report: Any) -> None:
-        item = (self.__dict__.get("_terminal_proofs") or {}).pop(cid, None)
+        pending = self.__dict__.get("_terminal_proofs") or {}
+        item = pending.get(cid)
         if item is None:
             return
+        if outcome == "open":
+            return  # still pending: ask again at the existing pace until the bound
+        pending.pop(cid, None)
         if not (self.__dict__.get("_terminal_proofs") or self.__dict__.get("_bar_close_venue_wait")):
             YAMLSignalStrategy._cancel_terminal_proof_timer(self)
         filled = max(
@@ -13024,8 +13028,6 @@ class YAMLSignalStrategy(Strategy):
         if quantity <= 1e-12 and report is not None:
             quantity = self._native_float(getattr(report, "quantity", 0.0))
         status = str(getattr(getattr(report, "order_status", None), "name", getattr(report, "order_status", ""))).upper()
-        if outcome == "open":
-            return
         if quantity > 1e-12:
             if filled >= quantity - 1e-9:
                 return
