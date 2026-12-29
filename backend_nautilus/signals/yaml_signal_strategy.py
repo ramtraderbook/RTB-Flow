@@ -3435,7 +3435,8 @@ class YAMLSignalStrategy(Strategy):
             return
         if (not _live_intrabar_active(self)
                 and (not self._shutdown_close_needs_booking()
-                     or not YAMLSignalStrategy._shutdown_unresolved_orders(self))):
+                     or not YAMLSignalStrategy._shutdown_unresolved_orders(self))
+                and not self._bar_close_episode_uncertain()):
             self.__dict__["_shutdown_retry_done"] = True
             self._cancel_live_shutdown_close_retry_timer()
             return
@@ -3617,9 +3618,12 @@ class YAMLSignalStrategy(Strategy):
             except Exception:
                 booked = False
             if booked and not YAMLSignalStrategy._shutdown_own_orders_left(self):
-                self.__dict__["_shutdown_retry_done"] = True
-                self._cancel_live_shutdown_close_retry_timer()
-                return
+                if self._bar_close_episode_uncertain():
+                    self._poll_live_mass_status(now_ms)
+                else:
+                    self.__dict__["_shutdown_retry_done"] = True
+                    self._cancel_live_shutdown_close_retry_timer()
+                    return
         if now_ms - float(started) >= LIVE_SHUTDOWN_CLOSE_BOUND_MS - 1e-9:
             qty = YAMLSignalStrategy._shutdown_remaining_quantity(self)
             if not self.__dict__.get("_shutdown_retry_critical_logged", False):
